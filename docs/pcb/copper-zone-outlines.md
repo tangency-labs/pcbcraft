@@ -326,8 +326,8 @@ is a polygon in board coordinates. Pass an empty array to clear existing holes.
 ## Storage and limits
 
 Current board files use [format 59](../formats/native-project-storage.md#current-board-records),
-or format 70 when a zone has several copper layers (71 when the board also has
-length-matching groups). A one-layer zone stores
+or format 70 when a zone has several copper layers (79 when the board also has
+length-matching groups or a solder mask entry). A one-layer zone stores
 `layer`; a zone on several layers stores `layers` instead, so projects whose
 zones each have one layer save with unchanged bytes. Releases that predate
 format 70 refuse such a board as newer.

@@ -177,6 +177,7 @@ impl PcbApp {
         let mut reference_pick = None;
         let mut net_rules = false;
         let mut via_net_pick = None;
+        let mut outline_corners_pick: Option<crate::board_outline_corners::OpenRequest> = None;
         let (properties, collapse) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show(
             ui,
             host.with("properties"),
@@ -213,23 +214,41 @@ impl PcbApp {
                 }
                 if let Some(id) = state.drawing.selected.as_deref().and_then(|id| id.parse().ok())
                     && let Some(drawing) = target.drawings_for_ids(&std::collections::BTreeSet::from([id])).pop()
-                    && let Some(mut text) = drawing.text
                 {
-                    ui.add_enabled_ui(settings_enabled && !state.editing_footprint(), |ui| {
-                        let key = ui.scope_id().with(("board_text", id, revision));
-                        let mut draft = ui.data_mut(|data| data.get_temp::<String>(key)).unwrap_or_else(|| text.content.clone());
-                        let submit = pcbcraft_chrome::properties::text_action(ui, "Silkscreen text", &mut draft, "Apply", Some("board-text"));
-                        ui.data_mut(|data| data.insert_temp(key, draft.clone()));
-                        if submit && draft != text.content {
-                            text.content = draft;
-                            copper_edit = Some((
-                                pcbcraft_engine::SET_DRAWING,
-                                serde_json::json!({
-                                    "drawing":id, "points":drawing.points, "closed":false, "text":text
-                                }),
-                            ));
-                        }
+                    if let Some(mut text) = drawing.text {
+                        ui.add_enabled_ui(settings_enabled && !state.editing_footprint(), |ui| {
+                            let key = ui.scope_id().with(("board_text", id, revision));
+                            let mut draft = ui.data_mut(|data| data.get_temp::<String>(key)).unwrap_or_else(|| text.content.clone());
+                            let submit = pcbcraft_chrome::properties::text_action(ui, "Silkscreen text", &mut draft, "Apply", Some("board-text"));
+                            ui.data_mut(|data| data.insert_temp(key, draft.clone()));
+                            if submit && draft != text.content {
+                                text.content = draft;
+                                copper_edit = Some((
+                                    pcbcraft_engine::SET_DRAWING,
+                                    serde_json::json!({
+                                        "drawing":id, "points":drawing.points, "closed":false, "text":text
+                                    }),
+                                ));
+                            }
+                        });
+                        return;
+                    }
+                    let layer_name =
+                        target.layers().into_iter().find(|layer| layer.id == drawing.layer).map_or_else(|| "Drawing".to_owned(), |layer| layer.name);
+                    egui::Grid::new("board_drawing_properties").num_columns(2).show(ui, |ui| {
+                        property(ui, "Layer", &layer_name);
+                        property(ui, "Chain", if drawing.closed { "Closed" } else { "Open" });
+                        property(ui, "Vertices", &drawing.points.len().to_string());
                     });
+                    ui.add_space(6.0);
+                    let can_open = settings_enabled && !state.editing_footprint() && input.is_some();
+                    let button =
+                        pcbcraft_chrome::controls::named_button(ui, can_open, "Chamfer corners…", format!("outline_corners:{}:open", view_id.0));
+                    if button.clicked()
+                        && let Some(source) = input
+                    {
+                        outline_corners_pick = Some(crate::board_outline_corners::OpenRequest { source, drawing: id, corners: None });
+                    }
                     return;
                 }
                 if state.zones.selected.is_some() {
@@ -372,6 +391,9 @@ impl PcbApp {
         if let Some(footprint) = reference_pick {
             self.views.select_board_reference(footprint, &self.session, self.preferences.selection_follow);
             self.repaint_editors(ui.ctx());
+        }
+        if let Some(request) = outline_corners_pick {
+            self.begin_outline_corners(request);
         }
         if let Some((ids, selection)) = via_net_pick
             && let Some(source) = input

@@ -527,6 +527,14 @@
                   "warning"
                 ],
                 "type": "string"
+              },
+              "symbol.contact.mixed": {
+                "enum": [
+                  "error",
+                  "warning",
+                  "info"
+                ],
+                "type": "string"
               }
             },
             "type": "object"
@@ -7269,6 +7277,57 @@
         "type": "object"
       }
     },
+    "pcb.edit_outline_corners": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "corners": {
+            "items": {
+              "maximum": 2047,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 2048,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "drawing": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "size_nm": {
+            "maximum": 987300000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "style": {
+            "enum": [
+              "chamfer"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "drawing",
+          "style",
+          "size_nm"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.edit_relation": {
       "params": {
         "additionalProperties": false,
@@ -7924,6 +7983,10 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "assembly_profile": {
+            "format": "uuid",
+            "type": "string"
+          },
           "board": {
             "format": "uuid",
             "type": "string"
@@ -20039,6 +20102,11 @@
             "default": true,
             "type": "boolean"
           },
+          "columns": {
+            "maximum": 32,
+            "minimum": 1,
+            "type": "integer"
+          },
           "definition": {
             "maxLength": 64,
             "minLength": 1,
@@ -20270,10 +20338,36 @@
             "format": "uuid",
             "type": "string"
           },
+          "spacing_nm": {
+            "maximum": 254000000,
+            "minimum": 0,
+            "type": "integer"
+          },
           "unit": {
             "maxLength": 64,
             "minLength": 1,
             "type": "string"
+          },
+          "units": {
+            "oneOf": [
+              {
+                "enum": [
+                  "all"
+                ],
+                "type": "string"
+              },
+              {
+                "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 32,
+                "minItems": 1,
+                "type": "array",
+                "uniqueItems": true
+              }
+            ]
           },
           "value": {
             "type": "string"

@@ -127,6 +127,7 @@ pub(super) struct Interaction {
     pub(super) properties: Option<PropertiesTarget>,
     pub(super) drawing_edit: Option<crate::board_drawing::Command>,
     pub(super) zone_edit: Option<crate::board_drawing::Command>,
+    pub(super) outline_corners: Option<crate::board_outline_corners::OpenRequest>,
     /// A validated outline command from the canvas's own open context menu.
     pub(super) vertex_menu_edit: bool,
     pub(super) track_edit: Option<crate::board_drawing::Command>,
@@ -254,6 +255,7 @@ pub(super) fn show(
     inspection: &[pcbcraft_engine::board::correspondence::Source],
     overlays: Overlays<'_>,
     unit: pcbcraft_chrome::units::Unit,
+    outline_preview: Option<&crate::board_outline_corners::CanvasPreview<'_>>,
 ) -> Interaction {
     let circular = !project.arc_tracks().is_empty();
     if let Err(error) = project.require_linear_copper() {
@@ -767,6 +769,9 @@ pub(super) fn show(
     crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette);
     crate::board_drawing::paint(&context, rect, camera, project, &mut state.zones, state.tracks.width_nm, &state.hidden_layers, appearance, palette);
     crate::board_drawing::paint(&context, rect, camera, project, &mut state.drawing, state.tracks.width_nm, &state.hidden_layers, appearance, None);
+    if let Some(preview) = outline_preview {
+        crate::board_outline_corners::paint_canvas_preview(&p, rect, camera, preview);
+    }
     // A transform committed in this frame is painted at its new pose. The engine applies it after
     // this pass, so painting the stored pose here would make the footprint spring back for a frame.
     // Tracks on its pads are painted where the move carries them.
@@ -1025,6 +1030,11 @@ pub(super) fn show(
                 };
                 if let Some(command) = menu.show(ui, source, outline, &state.hidden_layers, selectable) {
                     *edit = Some(command);
+                    out.vertex_menu_edit = true;
+                    return;
+                }
+                if let Some(request) = menu.show_chamfer(ui, source, outline, &state.hidden_layers, selectable) {
+                    out.outline_corners = Some(request);
                     out.vertex_menu_edit = true;
                     return;
                 }
@@ -2435,6 +2445,7 @@ mod tests {
                     &[],
                     Overlays::default(),
                     pcbcraft_chrome::units::Unit::Mm,
+                    None,
                 );
                 projected = hole_circle(&opening, &camera, rect);
             });
@@ -2520,6 +2531,7 @@ mod tests {
                     &[],
                     Overlays::default(),
                     pcbcraft_chrome::units::Unit::Mm,
+                    None,
                 );
                 center = camera.screen(opening, rect);
             });
@@ -2658,6 +2670,7 @@ mod tests {
                 &[],
                 Overlays::default(),
                 pcbcraft_chrome::units::Unit::Mm,
+                None,
             );
             let moved = |point: Point| {
                 let (x, y) = rotate(point.x_nm, point.y_nm, 1);
