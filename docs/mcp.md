@@ -502,7 +502,8 @@ another net through two-pad series parts, such as a termination resistor. It
 reports each net's segment as `pcb.measure_routes` reports a path, each series
 part's pad-centre to pad-centre span, and the total. The parts come from
 `through` (footprint IDs) or from the only chain with the fewest two-pad parts;
-a tie is `ambiguous` and a branching `through` list `unsupported`. See
+a tie, or a found chain crossing a net that joins other pads (a possible shunt),
+is `ambiguous`, and a branching `through` list `unsupported`. See
 [Signal paths](pcb/route-length.md#signal-paths-through-series-parts).
 
 ## Board regions

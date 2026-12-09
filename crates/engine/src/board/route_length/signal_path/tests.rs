@@ -318,3 +318,97 @@ fn a_segment_awaiting_a_board_update_is_unsupported() {
     assert_eq!(segments[1]["status"], "measured", "{}", segments[1]["reasons"]);
     assert_eq!(segments[1]["length_nm"], second);
 }
+
+/// Two shunt capacitors through a shared ground net are a shorter chain (two
+/// parts) than the intended three series resistors, and each has an ordinary
+/// pad on its end net, so copper alone cannot tell them apart. Found
+/// automatically that is `ambiguous`, naming the shunt chain's parts; naming the
+/// series chain in `through` measures it.
+#[test]
+fn a_shorter_shunt_path_is_ambiguous_and_the_named_series_chain_is_measured() {
+    let capacitor = || ("capacitor", "capacitor-0603", json!({"1":"1","2":"2"}));
+    // 0 and 4 carry the end pads, 1 to 3 are the series chain, 5 and 6 shunt the
+    // end nets to ground and 7 is a further load on ground.
+    let parts = [resistor(), resistor(), resistor(), resistor(), resistor(), capacitor(), capacitor(), capacitor()];
+    let connections = [
+        ((0, "2"), (1, "1")),
+        ((1, "2"), (2, "1")),
+        ((2, "2"), (3, "1")),
+        ((3, "2"), (4, "1")),
+        ((5, "1"), (0, "2")),
+        ((6, "1"), (4, "1")),
+        ((5, "2"), (6, "2")),
+        ((7, "1"), (5, "2")),
+    ];
+    let (mut session, footprints) = chain_fixture(&parts, &connections);
+    let (from, from_net, from_center) = netted_pad(&session, &footprints[0]);
+    let (to, to_net, to_center) = netted_pad(&session, &footprints[4]);
+
+    let found = measure(&mut session, &from, &to, None);
+    assert_eq!(found["status"], "ambiguous", "reasons: {}", found["reasons"]);
+    assert_eq!(found["candidates"], json!([footprints[5], footprints[6]]));
+    assert!(found["reasons"][0].as_str().unwrap().contains("joins 3 pads"), "{}", found["reasons"]);
+    assert!(found["length_nm"].is_null());
+
+    // Route the series chain: each segment joins one part's exit pad to the next part's entry pad.
+    let mut nets = vec![from_net];
+    for part in &footprints[1..4] {
+        let entry = *nets.last().unwrap();
+        let exit = pads(&session, part).into_iter().filter_map(|(_, net, _)| net).find(|net| *net != entry).unwrap();
+        nets.push(exit);
+    }
+    assert_eq!(nets.last(), Some(&to_net), "the series chain reaches the to net");
+    let mut ends = vec![from_center];
+    for (part, (entry, exit)) in footprints[1..4].iter().zip(nets.iter().zip(&nets[1..])) {
+        ends.push(pad_on(&session, part, *entry).1);
+        ends.push(pad_on(&session, part, *exit).1);
+    }
+    ends.push(to_center);
+    let mut routed = 0;
+    for pair in ends.chunks(2) {
+        routed += route_u(&mut session, pair[0], pair[1], -3_000_000);
+    }
+    let through: Vec<&str> = footprints[1..4].iter().map(String::as_str).collect();
+    let named = measure(&mut session, &from, &to, Some(&through));
+    assert_eq!(named["status"], "measured", "reasons: {}", named["reasons"]);
+    let spans: i64 = named["series_parts"].as_array().unwrap().iter().map(|part| part["span_nm"].as_i64().unwrap()).sum();
+    assert_eq!(named["series_parts"].as_array().unwrap().len(), 3);
+    assert_eq!(named["length_nm"], routed + spans);
+}
+
+/// On a larger registered board, a long automatic chain resolves every segment's
+/// registry identity from one table built per request, and that table agrees
+/// with resolving each active record on its own.
+#[test]
+fn a_long_chain_on_a_registered_board_resolves_each_segment_identity() {
+    const SERIES: usize = 24;
+    let parts: Vec<_> = (0..SERIES + 2).map(|_| resistor()).collect();
+    let connections: Vec<_> = (0..=SERIES).map(|index| ((index, "2"), (index + 1, "1"))).collect();
+    let (mut session, footprints) = chain_fixture(&parts, &connections);
+    let (from, ..) = netted_pad(&session, &footprints[0]);
+    let (to, ..) = netted_pad(&session, &footprints[SERIES + 1]);
+
+    let report = measure(&mut session, &from, &to, None);
+    assert_eq!(report["status"], "not_connected", "the chain is found; nothing is routed. reasons: {}", report["reasons"]);
+    assert_eq!(report["series_parts"].as_array().unwrap().len(), SERIES);
+    let targets: std::collections::BTreeSet<String> = report["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|segment| segment["net"]["target"]["net"].as_str().expect("every segment net is registered").to_owned())
+        .collect();
+    assert_eq!(targets.len(), SERIES + 1, "each segment has its own identity");
+
+    let project = session.project().unwrap();
+    let board = view(&session);
+    let table = super::persistent_nets(project, &board.net_counterparts());
+    let mut expected = std::collections::BTreeMap::new();
+    for record in project.net_registry.records.iter().filter(|record| matches!(record.state, crate::nets::State::Active {})) {
+        let target = crate::nets::ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: record.id };
+        if let Ok((membership, _)) = crate::board::power::resolve_net_membership(project, board, &target) {
+            expected.entry(membership).or_insert(record.id);
+        }
+    }
+    assert!(expected.len() > SERIES, "the board is registered");
+    assert_eq!(table, expected);
+}

@@ -5,7 +5,8 @@
 //! segment, measured by the same pad-to-pad walk as `pcb.measure_routes`
 //! ([`super::path_report`]); each series part between two segments adds the
 //! straight distance between its two pad centres. The series parts are either
-//! named in `through` or found as the only shortest chain of two-pad parts.
+//! named in `through` or found as the only shortest chain of two-pad parts
+//! whose intermediate nets join nothing else.
 //! Any choice the board does not settle (two candidate chains, a branching
 //! `through` list, a part with more than two pads) is a status with a reason,
 //! never a guess.
@@ -14,10 +15,10 @@ use super::{conventions, path_report, stackup_layers, unmeasured};
 use crate::{
     CommandError, Project, Session,
     board::{
-        power::{pad_name, resolve_net_membership, voltage_drop::graph},
-        view::{BoardView, NetCounterpart},
+        power::{pad_name, voltage_drop::graph},
+        view::{NetCounterpart, NetCounterparts},
     },
-    nets::{ClassTarget, State},
+    nets::State,
     schematic::Point,
 };
 use serde_json::{Value, json};
@@ -186,8 +187,19 @@ fn distances(parts: &[SeriesPart], adjacency: &BTreeMap<usize, Vec<usize>>, star
 /// No chain is `unsupported`. Two or more chains of that length are
 /// `ambiguous`, naming the parts that lie on any of them. Longer chains are not
 /// considered, so a detour through supply nets never competes with a direct
-/// termination.
-fn automatic_chain(parts: &[SeriesPart], from_net: usize, to_net: usize, name: &dyn Fn(usize) -> String) -> Chain {
+/// termination. The fewest parts can still be the wrong path: two shunt parts
+/// joined through a shared reference net are shorter than a series chain of
+/// three. So every net the chosen chain crosses between its parts must join
+/// exactly the two pads of those parts (`pad_counts` holds every placed pad per
+/// net); a crossed net with any other pad makes the result `ambiguous`, naming
+/// the chain's parts, and leaves the choice to `through`.
+fn automatic_chain(
+    parts: &[SeriesPart],
+    from_net: usize,
+    to_net: usize,
+    pad_counts: &BTreeMap<usize, usize>,
+    name: &dyn Fn(usize) -> String,
+) -> Chain {
     let mut adjacency: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (index, part) in parts.iter().enumerate() {
         for (_, net, _) in &part.pads {
@@ -233,16 +245,50 @@ fn automatic_chain(parts: &[SeriesPart], from_net: usize, to_net: usize, name: &
         net = *before;
     }
     steps.reverse();
+    let shared: Vec<String> = steps[..steps.len().saturating_sub(1)]
+        .iter()
+        .filter_map(|&(part, entry)| {
+            let net = parts[part].pads[1 - entry].1;
+            let pads = pad_counts.get(&net).copied().unwrap_or_default();
+            (pads != 2).then(|| format!("net {} after {} joins {pads} pads, not only the two of the chain", name(net), parts[part].label()))
+        })
+        .collect();
+    if !shared.is_empty() {
+        let mut reasons = shared;
+        reasons.push("the fewest-part chain may be a shunt through a shared net rather than the series path; name the parts in through".into());
+        return Chain::Refused("ambiguous", reasons, steps.iter().map(|&(part, _)| parts[part].footprint.clone()).collect());
+    }
     Chain::Found(steps)
 }
 
-/// The active registry net whose board counterpart is `membership`, used for
-/// zone matching and the reported segment target.
-fn persistent_net(project: &Project, view: BoardView<'_>, membership: usize) -> Option<Uuid> {
-    project.net_registry.records.iter().filter(|record| matches!(record.state, State::Active {})).map(|record| record.id).find(|net| {
-        let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: *net };
-        matches!(resolve_net_membership(project, view, &target), Ok((resolved, _)) if resolved == membership)
-    })
+/// Each board membership's active registry identity, used for zone matching and
+/// the reported segment targets, resolved once per request from `counterparts`.
+///
+/// A record resolves as a persistent target does in
+/// [`crate::board::power::resolve_net_membership`]: its primary anchor gives the
+/// current schematic net, and that net's matched board membership is the
+/// record's. A record with no terminal counterpart falls back to its via-intent
+/// membership; one whose net awaits a board update maps to nothing, and
+/// board-local nets have no record. When two records reach one membership, the
+/// first active one in registry order is kept.
+fn persistent_nets(project: &Project, counterparts: &NetCounterparts) -> BTreeMap<usize, Uuid> {
+    let connectivity = project.borrowed_electrical_connectivity();
+    let intent = project.board_intent_memberships();
+    let mut nets = BTreeMap::new();
+    for record in project.net_registry.records.iter().filter(|record| matches!(record.state, State::Active {})) {
+        let Some(index) = project.anchor_endpoint(&record.primary).and_then(|endpoint| connectivity.net_index_for_endpoint(endpoint)) else {
+            continue;
+        };
+        let membership = match counterparts.schematic_to_board(index) {
+            NetCounterpart::Matched(membership) => Some(membership),
+            NetCounterpart::PendingUpdate => None,
+            NetCounterpart::Unavailable => intent.ids.get(&record.id).copied(),
+        };
+        if let Some(membership) = membership {
+            nets.entry(membership).or_insert(record.id);
+        }
+    }
+    nets
 }
 
 /// A `footprint:pad` geometry name as its two parts.
@@ -265,7 +311,8 @@ impl Session {
     /// parts, or `unsupported` when `through` names parts they would leave
     /// unused. With `through`, those footprints are the series parts, ordered by
     /// walking from `from`; without it, the only shortest chain of two-pad parts
-    /// is used, never passing through the footprints that carry the end pads.
+    /// is used, never passing through the footprints that carry the end pads, and
+    /// only when each net it crosses joins just the two pads of the chain there.
     /// Footprints pending removal by a board update are never series parts: named
     /// in `through` they make the path `unsupported`. An unknown pad or `through`
     /// footprint is `NotFound`; a chain that cannot be chosen is reported with a
@@ -330,7 +377,15 @@ impl Session {
         let chain = match refusal {
             Some((status, reasons)) => Chain::Refused(status, reasons, Vec::new()),
             None if explicit.is_some() => explicit_chain(&parts, from_net, to_net, &name),
-            None => automatic_chain(&parts, from_net, to_net, &name),
+            None => {
+                let mut pad_counts: BTreeMap<usize, usize> = BTreeMap::new();
+                for pad in footprints.iter().flat_map(|placed| &placed.pads) {
+                    if let Some(net) = pad.net_membership {
+                        *pad_counts.entry(net).or_default() += 1;
+                    }
+                }
+                automatic_chain(&parts, from_net, to_net, &pad_counts, &name)
+            }
         };
 
         let mut report = json!({
@@ -371,8 +426,9 @@ impl Session {
         let mut segments: Vec<Value> = Vec::new();
         let mut layers = None;
         let counterparts = view.net_counterparts();
+        let registered = persistent_nets(project, &counterparts);
         for (index, (net, start, end)) in segment_ends.iter().enumerate() {
-            let persistent = persistent_net(project, view, *net);
+            let persistent = registered.get(net).copied();
             let mut segment = if counterparts.board_to_schematic(*net) == NetCounterpart::PendingUpdate {
                 // The net's registry identity, and so its filled zones, cannot be
                 // matched until the update is reviewed.
@@ -456,7 +512,7 @@ fn signal_conventions() -> Value {
     conventions["series_span"] = json!("a series part adds the straight distance between its two pad centres; copper inside its pads is not counted");
     conventions["segments"] = json!("each net crossed is one segment, measured between its two pads as pcb.measure_routes measures a path");
     conventions["series_selection"] = json!(
-        "without through, the chain with the fewest two-pad series parts is used and a tie is ambiguous; parts with more than two pads and the footprints carrying the end pads are never followed"
+        "without through, the chain with the fewest two-pad series parts is used; a tie, or a chain crossing a net that joins any pad besides the chain's own two, is ambiguous; parts with more than two pads and the footprints carrying the end pads are never followed"
     );
     conventions
 }
