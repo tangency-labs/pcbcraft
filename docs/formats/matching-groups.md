@@ -169,11 +169,18 @@ is `measured`, or one of:
 
 - `not_connected`: no routed copper joins the two pads, including a partly
   routed net;
-- `ambiguous`: parallel copper or a zone pour makes the length not unique;
+- `ambiguous`: parallel copper or a filled same-net zone makes the length not
+  unique;
 - `unsupported`: the net has other than two pads, or the copper model refuses a
   contact;
 - `unavailable`: the net is retired or ambiguous in the registry, has no board
   counterpart, or a board update is pending.
+
+Zone contacts come from the board's current zone fill, as in
+`pcb.measure_routes`: the report does not fill zones itself. While a board's
+zones are unfilled, a member whose copper touches a same-net pour can report
+`measured` rather than `ambiguous`. Run `pcb.refill_zones` before relying on a
+`pass` for a board with pours.
 
 An unmeasured member has `reasons` and `null` lengths, deviation and verdict.
 
