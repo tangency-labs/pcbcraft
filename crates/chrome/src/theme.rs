@@ -448,7 +448,8 @@ impl Tokens {
         if solidcraft_theme::contrast_ratio(d.text, themed.canvas) < 3.0 {
             d.text = legible_on(d.text, &surfaces, 3.0);
         }
-        d.text_dim = legible_on(themed.text_dim, &surfaces, 3.0);
+        // Symbol selection outlines and the origin cross draw in it over the body fill too.
+        d.text_dim = legible_on(themed.text_dim, &[themed.canvas, themed.schematic_paper, themed.symbol_body], 3.0);
         d.error = legible_on(themed.error, &surfaces, 3.0);
         d
     }
@@ -870,25 +871,29 @@ mod tests {
                 }
             }
             assert!(contrast(d.accent, d.symbol_body) >= 3.0, "{}: selected artwork on the symbol body", theme.id);
+            assert!(contrast(d.text_dim, d.symbol_body) >= 3.0, "{}: markers on the symbol body", theme.id);
             assert_eq!(d.canvas, Tokens::get().canvas, "{}", theme.id);
         }
         apply(&ctx, false);
         assert_eq!(Tokens::drawing(), Tokens::light());
     }
 
-    /// A mid-grey accent that reads on a white canvas and light paper but not on the derived
-    /// symbol body is darkened until selected symbol artwork reads on the body too.
+    /// A mid-grey accent and dim text that read on a white canvas and light paper but not on the
+    /// derived symbol body are darkened until selected artwork and markers read on the body too.
     #[test]
-    fn the_drawing_accent_reads_on_the_symbol_body() {
+    fn the_drawing_accent_and_dim_text_read_on_the_symbol_body() {
         let mut themed = Tokens::light();
         themed.canvas = Color32::WHITE;
         themed.schematic_paper = Color32::from_rgb(0xf0, 0xf0, 0xf0);
         themed.symbol_body = Color32::from_rgb(0xc0, 0xc0, 0xc0);
         themed.accent = Color32::from_rgb(0x80, 0x80, 0x80);
+        themed.text_dim = Color32::from_rgb(0x88, 0x88, 0x88);
         assert!(contrast(themed.accent, themed.symbol_body) < 3.0, "the case needs an accent that fails on the body");
+        assert!(contrast(themed.text_dim, themed.symbol_body) < 3.0, "and dim text that fails on it");
         let d = Tokens::drawing_palette(false, &themed);
         for surface in [themed.canvas, themed.schematic_paper, themed.symbol_body] {
             assert!(contrast(d.accent, surface) >= 3.0, "accent {:?} on {surface:?}", d.accent);
+            assert!(contrast(d.text_dim, surface) >= 3.0, "dim text {:?} on {surface:?}", d.text_dim);
         }
     }
 
