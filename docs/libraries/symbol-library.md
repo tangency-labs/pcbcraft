@@ -166,7 +166,8 @@ The native parser and placement commands support:
   symbol origin on each axis. Formats 6 and 7 store exact nanometer coordinates
   within 100 mm of the origin. Format 7 allows distinct terminals to share a
   contact in the same unit. Format 8 extends the range of pins, pin leads and
-  drawings to 500 mm. A placement must keep its pins within the sheet bounds.
+  drawings to 500 mm. The Symbol Editor moves a draft to format 6 or 8 when an
+  edit needs it. A placement must keep its pins within the sheet bounds.
 
 ## Native sources
 
