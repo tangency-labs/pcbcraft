@@ -1,0 +1,425 @@
+//! Assembly outputs: a per-part BOM, a grouped BOM and a placement file, generated from one
+//! project snapshot for one physical board, for Base or one named [`variants`] build.
+//! A variant's fitted choice replaces Base DNP below; it changes nothing else.
+//!
+//! The BOM counts physical part instances, so a multi-unit part is one row. It lists every part
+//! that belongs on the board (not `exclude_from_board`) and is not `exclude_from_bom`, placed or
+//! not. Do-not-populate parts stay in the per-part BOM marked `DNP` and are left out of the grouped
+//! quantities and the placement file. The placement file lists the placed parts with a schematic
+//! owner that are populated and not `exclude_from_position_files`, in the generic
+//! `viewed_from_top` frame of [`super::origin::Frame::place`]. When the request names an
+//! assembly profile the board adopts, each row instead carries that revision's bottom-side
+//! convention and centroid and rotation corrections, computed by the same function as
+//! [`super::assembly_profile::PREVIEW_ASSEMBLY_PROFILE`]'s affected rows.
+//!
+//! Every file is UTF-8 CSV with CRLF line ends, RFC 4180 quoting (only cells holding a comma,
+//! a double quote or a line break are quoted) and rows in natural reference order. A cell a
+//! spreadsheet would read as a formula gets a leading single quote (see [`cell`]).
+use super::{
+    Footprint,
+    assembly_profile::AssemblyProfile,
+    assignment::Assignment,
+    fabrication::{Archive, Manifest, Output, file_part, mm},
+    origin::Resolved,
+    view::BoardView,
+};
+use crate::{CommandError, Project, Session, schematic::PartInstance};
+use serde_json::{Value, json};
+use std::{
+    borrow::Cow,
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+};
+use variants::Variant;
+
+/// Generate the BOM and placement files of a board, for Base or one variant, without editing it.
+pub const EXPORT_ASSEMBLY: &str = "pcb.export_assembly";
+
+/// Standard fields with their own columns, after Manufacturer and MPN.
+const NAMED: [(&str, &str); 2] = [("datasheet", "Datasheet"), ("description", "Description")];
+/// Standard fields that are the Manufacturer and MPN columns.
+const ORDERING: [&str; 2] = ["manufacturer", "manufacturer_part_number"];
+
+/// The suggested archive name, using the same portable name rules as its members: the
+/// project name, then the variant's name when one is exported.
+pub fn archive_name(project: &str, variant: Option<&str>) -> String {
+    format!("{}-assembly.zip", stem(project, variant))
+}
+
+/// The file-name stem of one export: `<project>` for Base, `<project>-<variant>` for a variant.
+pub(crate) fn stem(project: &str, variant: Option<&str>) -> String {
+    match variant {
+        Some(variant) => format!("{}-{}", file_part(project), file_part(variant)),
+        None => file_part(project),
+    }
+}
+
+impl Session {
+    /// Generate the addressed board's BOM, grouped BOM and placement file without editing: for
+    /// Base when `variant` is absent or null, else for that variant of the board. An unknown
+    /// variant or one with stale choices is refused. An `assembly_profile` UUID applies that
+    /// profile's revision adopted by the board to the placement rows; a profile the board has
+    /// not adopted is refused. Without it the placement rows are the generic ones.
+    pub fn export_assembly(&self, params: &Value) -> Result<Vec<Output>, CommandError> {
+        self.assembly(params).map(|(_, files)| files)
+    }
+
+    /// Capture the same files and their manifest in one deterministic ZIP without editing.
+    pub fn export_assembly_archive(&self, params: &Value) -> Result<Archive, CommandError> {
+        Archive::new(&self.export_assembly(params)?).map_err(CommandError::Unavailable)
+    }
+
+    /// Return the file text, the resolved placement origin and the ZIP manifest's member records.
+    pub(crate) fn assembly_report(&self, params: &Value) -> Result<Value, CommandError> {
+        let (origin, files) = self.assembly(params)?;
+        let manifest = Manifest::from_outputs(&files, false);
+        Ok(json!({"files": files, "origin": origin, "manifest": manifest}))
+    }
+
+    /// Resolve the board, its placement origin, the build and the optional adopted profile, then
+    /// generate the three files from that one snapshot. Edits nothing.
+    fn assembly(&self, params: &Value) -> Result<(Resolved, Vec<Output>), CommandError> {
+        let project = self.open_project()?;
+        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let profile = match params.get("assembly_profile") {
+            Some(value) => {
+                let id = serde_json::from_value(value.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+                Some(view.adopted_profile(id).map_err(CommandError::InvalidParams)?)
+            }
+            None => None,
+        };
+        let origin = view.placement_origin().map_err(CommandError::Unavailable)?;
+        let project = view.project();
+        let variant = project.selected_variant(params)?;
+        unsynchronized(project)?;
+        let stem = stem(&project.name, variant.map(|variant| variant.name.as_str()));
+        let files = Tables::new(project, variant)?.files(&stem, origin, profile);
+        Ok((origin, files))
+    }
+}
+
+/// Refuse a board whose placed parts no longer match the schematic: the BOM would then list
+/// parts the board does not carry, or packages it does not have. Update PCB resolves each.
+fn unsynchronized(project: &Project) -> Result<(), CommandError> {
+    let assignments = project.package_assignments();
+    let [mut removed, mut package, mut mapping] = [Vec::new(), Vec::new(), Vec::new()];
+    for footprint in project.board.footprints() {
+        let Some(owner) = footprint.schematic_owner() else { continue };
+        let reference = footprint.reference_on(project).unwrap_or("?");
+        if !project.component_is_board_eligible(owner) {
+            removed.push(reference);
+            continue;
+        }
+        let Some(wanted) = assignments.get(&owner) else { continue };
+        match Assignment::from_placement(footprint) {
+            Some(placed) if placed == *wanted => {}
+            Some(placed) if placed.key() == wanted.key() => mapping.push(reference),
+            _ => package.push(reference),
+        }
+    }
+    // An accepted but unplaced part has no footprint to compare; its baseline says what is pending.
+    for (id, accepted) in project.board.baseline.iter().flat_map(|baseline| &baseline.components) {
+        if project.board.by_component.contains_key(id) {
+            continue;
+        }
+        if !project.component_is_board_eligible(*id) {
+            removed.push(accepted.reference.as_str());
+        } else if accepted.package.is_some() && !assignments.contains_key(id) {
+            // A cleared choice has no assignment for the loop below to compare.
+            package.push(accepted.reference.as_str());
+        }
+    }
+    for assignment in assignments.values() {
+        if !project.board.by_component.contains_key(&assignment.component) && assignment.pending_update(project) {
+            package.push(project.components.get(&assignment.component).map_or("?", PartInstance::reference));
+        }
+    }
+    let mut reasons = Vec::new();
+    for (references, reason) in [
+        (removed, "removed from the schematic or kept off the board"),
+        (package, "assigned a different package"),
+        (mapping, "given a different pad map"),
+    ] {
+        if !references.is_empty() {
+            reasons.push(format!("{} {reason}", natural_list(references)));
+        }
+    }
+    if reasons.is_empty() {
+        return Ok(());
+    }
+    Err(CommandError::Unavailable(format!(
+        "The board does not match the schematic: {}. Apply Update PCB, then export the BOM and placement files again.",
+        reasons.join("; ")
+    )))
+}
+
+/// The most custom-field cells one BOM may hold: 2048 parts with 2048 distinct custom fields.
+const MAX_CUSTOM_CELLS: usize = 1 << 22;
+
+/// Refuse a BOM whose custom columns would need more cells than any real one, before allocating.
+fn custom_cell_budget(parts: usize, columns: usize) -> Result<(), CommandError> {
+    if parts.saturating_mul(columns) <= MAX_CUSTOM_CELLS {
+        return Ok(());
+    }
+    Err(CommandError::Unavailable(format!(
+        "The BOM would have {columns} custom field columns for {parts} parts, more than {MAX_CUSTOM_CELLS} cells. Use fewer distinct custom field names."
+    )))
+}
+
+fn natural_list(mut references: Vec<&str>) -> String {
+    references.sort_by(|a, b| reference_order(a, b));
+    references.join(", ")
+}
+
+/// One BOM part: its row cells after the reference, and how it is populated.
+struct Part<'a> {
+    part: &'a PartInstance,
+    cells: Vec<String>,
+}
+
+/// A BOM as raw cell text: the header, then one row per part or group.
+pub(crate) struct Grid {
+    pub(crate) header: Vec<String>,
+    pub(crate) rows: Vec<Vec<String>>,
+}
+
+impl Grid {
+    /// The CSV file of the module docs: RFC 4180 cells, formula-like cells guarded, CRLF.
+    pub(crate) fn csv(&self) -> String {
+        csv(std::iter::once(&self.header).chain(&self.rows).map(|row| row.iter().map(|text| cell(text)).collect::<Vec<_>>().join(",")))
+    }
+}
+
+/// The three tables of one snapshot, sharing one column set. The BOM needs only the schematic;
+/// the placement file also needs the board's placements and origin.
+pub(crate) struct Tables<'a> {
+    /// Parts that belong on the board, in natural reference order.
+    parts: Vec<&'a PartInstance>,
+    /// Custom field columns: lower-case name to its header, the spelling first seen.
+    custom: BTreeMap<String, String>,
+    /// Each part's placement; board-only placements have no part.
+    placed: BTreeMap<u64, &'a Footprint>,
+    /// Each part's package name: its package choice's definition, else a legacy placement's.
+    footprints: BTreeMap<u64, String>,
+    /// The exported variant; none exports Base.
+    variant: Option<&'a Variant>,
+}
+
+impl<'a> Tables<'a> {
+    /// Collect the parts, columns and packages of `project` for Base or `variant`. A project
+    /// with no board has no placements, so its footprints come from the package choices alone.
+    pub(crate) fn new(project: &'a Project, variant: Option<&'a Variant>) -> Result<Self, CommandError> {
+        let mut parts: Vec<_> = project.components.values().filter(|part| !part.metadata.attributes.exclude_from_board).collect();
+        parts.sort_by(|a, b| reference_order(a.reference(), b.reference()).then(a.ordinal.cmp(&b.ordinal)));
+        let mut custom = BTreeMap::new();
+        for part in parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom) {
+            for (id, field) in &part.metadata.fields {
+                if is_custom(id) {
+                    custom.entry(field.name.to_lowercase()).or_insert_with(|| field.name.clone());
+                }
+            }
+        }
+        custom_cell_budget(parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom).count(), custom.len())?;
+        // Mark a custom header as in the component table until no fixed or earlier header is
+        // written the same, comparing the cells as written (after the formula guard).
+        let mut headers: BTreeSet<_> = FIXED.iter().map(|fixed| fixed.to_lowercase()).collect();
+        for header in custom.values_mut() {
+            while !headers.insert(cell(header).to_lowercase()) {
+                header.push_str(" (custom field)");
+            }
+        }
+        let placed: BTreeMap<_, _> =
+            project.board.footprints().iter().filter_map(|footprint| Some((footprint.schematic_owner()?, footprint))).collect();
+        let mut footprints: BTreeMap<_, _> = project
+            .effective_package_assignments()
+            .into_values()
+            .map(|assignment| {
+                let name = project
+                    .assignment_definition(&assignment.key())
+                    .map_or_else(|| assignment.definition.clone(), |definition| definition.name.clone());
+                (assignment.component, name)
+            })
+            .collect();
+        for (owner, footprint) in &placed {
+            footprints.entry(*owner).or_insert_with(|| {
+                project.board.definition_for(footprint).map_or_else(|| footprint.definition.clone(), |definition| definition.name.clone())
+            });
+        }
+        Ok(Self { parts, custom, placed, footprints, variant })
+    }
+
+    /// Whether the exported build fits `part`: the variant's choice, else Base DNP.
+    fn fitted(&self, part: &PartInstance) -> bool {
+        self.variant.map_or(!part.metadata.attributes.do_not_populate, |variant| variant.fitted(part))
+    }
+
+    /// The per-part BOM, grouped BOM and placement file; `profile` affects only the placement.
+    fn files(&self, stem: &str, origin: Resolved, profile: Option<&AssemblyProfile>) -> Vec<Output> {
+        vec![
+            Output { name: format!("{stem}-BOM.csv"), contents: self.grid(false).csv() },
+            Output { name: format!("{stem}-BOM_Grouped.csv"), contents: self.grid(true).csv() },
+            Output { name: format!("{stem}-Placement.csv"), contents: self.placement(origin, profile) },
+        ]
+    }
+
+    /// The per-part BOM, or the grouped BOM when `grouped`.
+    pub(crate) fn grid(&self, grouped: bool) -> Grid {
+        let bom: Vec<_> = self.parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom).map(|part| self.bom_part(part)).collect();
+        if grouped { self.grouped(&bom) } else { self.bom(&bom) }
+    }
+
+    /// Value, Footprint, Manufacturer, MPN, then the named and custom field cells.
+    fn bom_part(&self, part: &'a PartInstance) -> Part<'a> {
+        let field = |id: &str| part.metadata.fields.get(id).map_or("", |field| field.value.as_str()).to_owned();
+        // Each custom name's first field, looked up once per column below.
+        let mut named = BTreeMap::new();
+        for (_, field) in part.metadata.fields.iter().filter(|(id, _)| is_custom(id)) {
+            named.entry(field.name.to_lowercase()).or_insert(field.value.as_str());
+        }
+        let mut cells = vec![part.display_value().into_owned(), self.footprint(part)];
+        cells.extend(ORDERING.iter().chain(NAMED.iter().map(|(id, _)| id)).map(|id| field(id)));
+        cells.extend(self.custom.keys().map(|name| named.get(name).copied().unwrap_or_default().to_owned()));
+        Part { part, cells }
+    }
+
+    fn footprint(&self, part: &PartInstance) -> String {
+        self.footprints.get(&part.ordinal).cloned().unwrap_or_default()
+    }
+
+    fn columns(&self) -> impl Iterator<Item = &str> {
+        ["Value", "Footprint", "Manufacturer", "MPN"]
+            .into_iter()
+            .chain(NAMED.iter().map(|(_, header)| *header))
+            .chain(self.custom.values().map(String::as_str))
+    }
+
+    fn bom(&self, parts: &[Part]) -> Grid {
+        let header = std::iter::once("Reference").chain(self.columns()).chain(["DNP", "Component ID", "Quantity"]).map(str::to_owned).collect();
+        let rows = parts
+            .iter()
+            .map(|Part { part, cells }| {
+                let dnp = if self.fitted(part) { "" } else { "DNP" };
+                std::iter::once(part.reference().to_owned()).chain(cells.iter().cloned()).chain([dnp.to_owned(), part.id(), "1".to_owned()]).collect()
+            })
+            .collect();
+        Grid { header, rows }
+    }
+
+    /// Populated parts with equal cells share a row; references keep their natural order.
+    fn grouped(&self, parts: &[Part]) -> Grid {
+        let mut groups: Vec<(&[String], Vec<&str>)> = Vec::new();
+        let mut index = BTreeMap::<&[String], usize>::new();
+        for Part { part, cells } in parts.iter().filter(|part| self.fitted(part.part)) {
+            match index.entry(cells.as_slice()) {
+                Entry::Occupied(entry) => groups[*entry.get()].1.push(part.reference()),
+                Entry::Vacant(entry) => {
+                    entry.insert(groups.len());
+                    groups.push((cells, vec![part.reference()]));
+                }
+            }
+        }
+        let header = std::iter::once("References").chain(self.columns()).chain(["Quantity"]).map(str::to_owned).collect();
+        let rows = groups
+            .iter()
+            .map(|(cells, references)| {
+                std::iter::once(references.join(",")).chain(cells.iter().cloned()).chain([references.len().to_string()]).collect()
+            })
+            .collect();
+        Grid { header, rows }
+    }
+
+    /// Placed, populated parts measured from the origin in millimeters, X right and Y up: the
+    /// generic `viewed_from_top` rows, or with `profile` its convention and corrections, exactly
+    /// as its adoption preview reports them.
+    fn placement(&self, origin: Resolved, profile: Option<&AssemblyProfile>) -> String {
+        let frame = origin.frame();
+        let header = "Reference,Value,Footprint,X (mm),Y (mm),Rotation (deg),Side,Component ID".to_owned();
+        let rows = self.parts.iter().filter(|part| self.fitted(part) && !part.metadata.attributes.exclude_from_position_files).filter_map(|part| {
+            let footprint = self.placed.get(&part.ordinal)?;
+            let placed = BoardView::profile_row(footprint, profile, frame);
+            let side = if footprint.bottom { "bottom" } else { "top" };
+            let row = [
+                part.reference().to_owned(),
+                part.display_value().into_owned(),
+                self.footprint(part),
+                mm(placed.at.x_nm, 4),
+                mm(placed.at.y_nm, 4),
+                placed.rotation.to_string(),
+                side.to_owned(),
+                part.id(),
+            ];
+            Some(row.iter().map(|text| cell(text)).collect::<Vec<_>>().join(","))
+        });
+        csv(std::iter::once(header).chain(rows))
+    }
+}
+
+/// Whether a field ID is a custom field rather than one with a fixed column.
+fn is_custom(id: &str) -> bool {
+    !ORDERING.contains(&id) && !NAMED.iter().any(|(named, _)| *named == id)
+}
+
+/// Every fixed column header of the three files.
+const FIXED: [&str; 11] =
+    ["Reference", "References", "Value", "Footprint", "Manufacturer", "MPN", "Datasheet", "Description", "DNP", "Component ID", "Quantity"];
+
+fn csv(lines: impl Iterator<Item = String>) -> String {
+    lines.map(|line| line + "\r\n").collect()
+}
+
+/// RFC 4180: quote a cell that holds a comma, a double quote or a line break, doubling quotes.
+/// A cell a spreadsheet would read as a formula (it starts with `=`, `+`, `-`, `@`, a tab or a
+/// carriage return, CWE-1236) gets a leading single quote first. A plain decimal number, such
+/// as a negative coordinate, is not a formula and keeps its sign.
+fn cell(text: &str) -> Cow<'_, str> {
+    let text = guard(text);
+    if text.contains([',', '"', '\r', '\n']) { format!("\"{}\"", text.replace('"', "\"\"")).into() } else { text }
+}
+
+/// Give a cell a spreadsheet would read as a formula a leading single quote (see [`cell`]).
+pub(crate) fn guard(text: &str) -> Cow<'_, str> {
+    if text.starts_with(['=', '+', '-', '@', '\t', '\r']) && !is_number(text) { format!("'{text}").into() } else { text.into() }
+}
+
+/// An optionally signed decimal number: digits with at most one interior decimal point.
+fn is_number(text: &str) -> bool {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    whole.len() + fraction.len() > 0 && whole.bytes().chain(fraction.bytes()).all(|byte| byte.is_ascii_digit())
+}
+
+/// Order references naturally: digit runs compare as numbers and text runs as text, in order, so
+/// R2 precedes R10, R1A falls between R1 and R2, and R1A2 precedes R1A10.
+fn reference_order(a: &str, b: &str) -> Ordering {
+    fn runs(mut rest: &str) -> impl Iterator<Item = &str> {
+        std::iter::from_fn(move || {
+            let digit = rest.chars().next()?.is_ascii_digit();
+            let (run, tail) = rest.split_at(rest.find(|c: char| c.is_ascii_digit() != digit).unwrap_or(rest.len()));
+            rest = tail;
+            Some(run)
+        })
+    }
+    let (mut runs_a, mut runs_b) = (runs(a), runs(b));
+    loop {
+        let order = match (runs_a.next(), runs_b.next()) {
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(x), Some(y)) if x.starts_with(|c: char| c.is_ascii_digit()) && y.starts_with(|c: char| c.is_ascii_digit()) => {
+                let (x, y) = (x.trim_start_matches('0'), y.trim_start_matches('0'));
+                x.len().cmp(&y.len()).then(x.cmp(y))
+            }
+            (Some(x), Some(y)) => x.cmp(y),
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+}
+
+pub mod bom;
+pub mod variants;
+
+#[cfg(test)]
+mod tests;

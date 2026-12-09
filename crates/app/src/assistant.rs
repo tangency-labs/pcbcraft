@@ -273,7 +273,7 @@ impl Assistant {
     /// Move the conversation into a native viewport and remember where it was on this run.
     fn show_window(&mut self, ctx: &Context, session: &Session, can_edit: bool, has_document: bool) -> Option<chrome::Action> {
         let title = session.project().map_or_else(|| "Assistant".to_owned(), |p| format!("{} — Assistant", p.name));
-        let mut builder = egui::ViewportBuilder::default().with_title(title).with_min_inner_size([320.0, 320.0]);
+        let mut builder = egui::ViewportBuilder::default().with_title(title).with_app_id(crate::APP_ID).with_min_inner_size([320.0, 320.0]);
         if !self.window_placed {
             builder = match self.window_place {
                 Some((position, size)) => builder.with_position(position).with_inner_size(size),
@@ -1018,7 +1018,8 @@ mod tests {
     fn assistant_window_actions_keep_the_conversation() -> Result<(), Box<dyn std::error::Error>> {
         let mut app = PcbApp::default().with_integrated_titlebar(true);
         app.session.apply("project.new", &json!({"name": "Assistant fixture"}))?;
-        let mut harness = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_ui_state(|ui, app| app.frame(ui), app);
+        // Going through Home can need several preview frames before the editor settles.
+        let mut harness = Harness::builder().with_max_steps(16).with_size(egui::vec2(1280.0, 800.0)).build_ui_state(|ui, app| app.frame(ui), app);
         harness.run();
         assert!(harness.query_by_label("Pop out Assistant").is_none());
 

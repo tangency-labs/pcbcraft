@@ -10,8 +10,11 @@
   files, output name and coordinate origin before generation. Save the settings as a board
   recipe or generate a ZIP from the current draft. Gerber X2 supports copper, mask, paste, silkscreen and
   outline layers with aperture functions, including [poured copper zones](../pcb/copper-zone-outlines.md#fabrication-output)
-  as conductor regions with exact arcs. The deterministic archive contains plated and, when
+  as conductor regions with exact arcs and [circular tracks](../pcb/circular-copper-records.md#gerber-export)
+  as native circular strokes. The deterministic archive contains plated and, when
   present, [non-plated Excellon drill files](../manufacturing/drill-files.md) under portable names.
+  Boards with [via protection](../pcb/via-protection.md#fabrication-output) open the mask only
+  over uncovered via faces and add a `-Via-Protection.csv` schedule of protected vias.
 - **Gerber X3 assembly layers** are an optional deliverable of the same recipe and
   `pcb.export_fabrication` configuration. They are generated from the board snapshot, origin
   and coordinate frame of the Gerber X2 and Excellon files, listed in the ZIP manifest, and
@@ -20,10 +23,25 @@
 - The embedded manifest records member byte sizes and SHA-256. Desktop saves one ZIP and the browser
   requests one download. [Fabrication through MCP](../manufacturing/fabrication-mcp.md) returns file
   text, the resolved origin and member integrity metadata.
+- **BOM table** from **Analyze → Reports → BOM** in both design workspaces, with or without a
+  board: per part or grouped, for Base or a variant, sortable, and saved as CSV, TSV, XLSX or
+  HTML; agents read the same rows with `project.bom` and the files with `project.export_bom`.
+  See [BOM and placement files](../manufacturing/bom-and-placement.md).
+- **BOM and placement ZIP** from the BOM table's **Export assembly ZIP**
+  and [`pcb.export_assembly`](../manufacturing/bom-and-placement.md): a per-part BOM, a grouped
+  BOM and a placement CSV in one ZIP with a manifest, honoring do-not-populate and the BOM,
+  pick-and-place and board exclusions. The export is refused until Update PCB has applied
+  pending removals and package or pad-map changes.
+- **Assembly variants** from **Analyze → Reports → Variants** and the `project.*_variant`
+  commands: up to 128 named builds per project, no board needed, each choosing fitted or not
+  fitted per part over Base, picked as the build in the BOM table. See
+  [assembly variants](../manufacturing/bom-and-placement.md#assembly-variants).
 - A named placement origin can be board zero, the outline's lower-left corner or a fixed point.
 - Immutable [assembly profiles](../automation/board-commands.md#assembly-output-profiles) pin
   bottom-side conventions and per-definition rotation and centroid corrections. The commands
   support a read-only correction preview, digest-checked board adoption, retirement and Undo/Redo.
+  The BOM and placement export can apply an adopted profile to the placement file, with the
+  values the preview reports.
   Project format 36 supports up to 64 profile identities, 128 retained revisions and 4,096 corrections.
   Adoptions require board format 22 or a later compatible format.
 - Read-only [`pcb.check_assembly`](../automation/board-commands.md#assembly-orientation-check)
@@ -33,9 +51,13 @@
 
 ## Remaining scope
 
-- The manifest does not identify a board revision. Third-party archives, slot plotting and release
-  comparison are outside this slice. Placement file and BOM export, assembly variants, assembly
-  drawings and a profile management UI remain open.
+- The manifest does not identify a board revision. Straight slots are routed in the drill files. A
+  non-plated slot whose footprint enables a mask opening is drawn slot-shaped in Gerber solder
+  mask; a plated slot gets its pad's mask aperture on each face where the pad opens mask, and that aperture can be smaller than the slot. The Outline (Profile)
+  file carries only the board outline, not slot contours. Third-party archives and release
+  comparison are outside this slice. Assembly drawings,
+  a profile management UI, and variant choices other than fitted or not fitted (such as a
+  substituted value or part) remain open.
 
 ## Implementation notes
 

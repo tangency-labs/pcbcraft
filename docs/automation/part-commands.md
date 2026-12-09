@@ -11,6 +11,12 @@ and work without an open project. [The native contracts](../libraries/part-schem
 distinguish part definitions from placed part instances. `schematic.place_part`
 pins the full native dependency set; `part.set_selection` edits package, MPN and
 typed requirements through the same revision-checked command path as the GUI.
+Both fill the instance's standard and custom fields from the pinned records when
+the orderable is set or changed. A field follows the new record only while it
+is empty or still holds the previous record's value, so typed text that matches
+that value follows too, and other text stays; read them back with
+`part.inspect_fields`. See
+[library data in instance fields](../libraries/part-schema.md#library-data-in-instance-fields).
 
 `library.check` takes transported `documents` with an optional footprint `item`
 or generic part `record` and returns typed findings for repeated pad numbers and
@@ -39,6 +45,33 @@ a stored `0.000001 F` (see [canonical quantities](../libraries/part-schema.md#ca
 accepts `select_unit` and `add_unit` actions. See the
 [multi-unit contract](../libraries/symbol-schema.md#multiple-schematic-units).
 
+`schematic.place_part` places the definition's first unit, or the one named by
+`unit`. To place more units of the new part in the same undo step, pass
+`units`: `"all"` for every unit in definition order, or a list of unit IDs in
+the order to place them. Don't pass `unit` with it. The first unit goes at
+`x_nm`/`y_nm`. The rest fill rows of `columns` cells (default 1, a single
+column) left to right, then downward. Each cell is sized from its units'
+bodies and pin ends, and `spacing_nm` sets the clear gap between cells
+(default 5.08 mm, four grid steps). Each unit is offset from the first by
+whole 1.27 mm grid steps, and `rotation` applies to every unit. An unknown unit, a repeated one, or a layout
+that would put a unit past the schematic coordinate bounds is refused, and
+nothing changes. A layout can still extend past the drawing frame, as a single
+placement can.
+
+The reply adds `placed_part`, with or without `inspect: false`:
+`{component, reference, units: [{unit, symbol, display_reference, x_nm, y_nm}]}`,
+one row per placed unit in placement order. `schematic.place_part` always
+creates a new part, so units left out of `units` stay unplaced. Add them later
+with `schematic.place_unit`, one unit per call.
+
+`display_reference` is display text, not an identity. For a part with one unit
+it equals `reference`, such as `R1`. For a multi-unit part it is the reference,
+a space and the unit ID in upper case, such as `U10 A` or `U10 PWR`, while
+`project.export_netlist` lists `U10`. Clients should match placed units on
+`reference` plus `unit`, or on `component_id` plus `unit`, which also survives
+re-annotation. Schematic inspection reports all three next to
+`display_reference` for each placed symbol.
+
 `schematic.complete_packages` requires `expected_revision`. Set `scope` to
 `"sheet"` (include the addressed `sheet` UUID when several sheets exist) or
 `"project"` to opt in; omission or `"none"` does nothing. Set `dry_run: true` to
@@ -61,6 +94,20 @@ deadline no longer ends the reply wait. A client timeout or transport failure ca
 still lose the reply to a committed edit; inspect before retrying. See [package
 completion](../libraries/symbol-schema.md#complete-loose-packages) for the matching and
 electrical restrictions.
+
+On a board with relations, Preview and Apply check relation references the same
+way as other board edits, after the nets are reconciled. Package completion has
+no relation review, so a relation that would need a remap or would lose a
+reference refuses the command with `unavailable` and `details.reason`
+`remap_required` or `would_lose`; `details.rows` lists the relations. Nothing
+is edited. For these two reasons, delete the listed relations, complete the
+packages, then add the relations again.
+
+A short in a changed copper island that holds a relation's footprint refuses
+the command with `details.reason` `affected_short`. Here `details.rows` is
+`{"nets": [a, b]}`, the two nets that would be shorted, not relations, and
+nothing is edited. Resolve the short (for example, reroute or remove the copper
+that joins those nets), then retry package completion.
 
 `part.set_fields` edits several physical components as one revision-checked undo
 step, for a component table or an agent. `edits` holds one row per

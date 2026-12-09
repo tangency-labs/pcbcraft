@@ -9,7 +9,10 @@ pub mod pin_table;
 pub mod publishing;
 #[cfg(test)]
 mod publishing_tests;
+pub mod rectangle_resize;
 pub mod remap;
+#[cfg(test)]
+mod symbol_source_tests;
 use crate::{
     board::definition as footprint,
     library,
@@ -40,6 +43,8 @@ const PADSTACK_ITEM_FORMAT: &str = "pcbcraft-library-item/9";
 const USER_ARTWORK_ITEM_FORMAT: &str = "pcbcraft-library-item/10";
 /// Library item format 10 plus separate paste openings on a footprint pad.
 const WINDOWED_PASTE_ITEM_FORMAT: &str = "pcbcraft-library-item/11";
+/// A version-9 symbol draft, which may carry the symbol's own `source` provenance record.
+const SOURCED_SYMBOL_FORMAT: &str = "pcbcraft-library-item/12";
 const HISTORY: usize = 64;
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
@@ -80,11 +85,25 @@ pub struct SymbolSettings {
     /// Omission preserves the binding; an explicit null clears it.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_category")]
     pub category: Option<Option<library::parts::CategoryBinding>>,
+    /// The symbol's own provenance record. Omission preserves it; an explicit null clears it.
+    /// Recording one keeps the draft in the version-9 symbol format.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_source")]
+    pub source: Option<Option<footprint::Source>>,
+}
+
+/// Preserve the distinction between an omitted source update and an explicit null.
+fn present_source<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Option<footprint::Source>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
 }
 
 /// Preserve the distinction between an omitted category update and an explicit null.
 fn present_category<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Option<library::parts::CategoryBinding>>, D::Error> {
     Option::deserialize(deserializer).map(Some)
+}
+
+/// Preserve the distinction between an omitted assembly label update and an explicit null.
+fn present_assembly_label<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Box<Option<footprint::AssemblyLabel>>>, D::Error> {
+    Option::deserialize(deserializer).map(|label| Some(Box::new(label)))
 }
 
 /// Generated reference settings owned by the footprint definition, independent of board instances.
@@ -264,7 +283,13 @@ pub struct Item {
     pub reference_font: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_offset: Option<Point>,
+    /// Optional assembly label defaults: position, rotation and text size. An optional record in
+    /// every footprint editor format, so adding or removing it never changes the format.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::board::reference::present")]
+    pub assembly_label: Option<footprint::AssemblyLabel>,
     /// Read-only provenance from a forked footprint, independent of its editable source summary.
+    /// For a symbol it is the definition's own `source` record, kept across edits and forks and
+    /// written back only by the version-9 symbol format.
     pub original_source: Option<footprint::Source>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_layers: Vec<crate::board::user_artwork::Layer>,
@@ -298,6 +323,11 @@ pub struct Item {
     allocation: Allocation,
     #[serde(deserialize_with = "unique_objects")]
     pub objects: BTreeMap<u64, Primitive>,
+    /// Set when an edit moved this symbol draft to format 8 from a format without shared
+    /// contacts. Later edits in this session keep refusing coincident pins; Undo restores the
+    /// earlier value with the earlier draft. Not saved: a reopened draft follows format 8.
+    #[serde(skip)]
+    refuses_shared_contacts: bool,
 }
 
 /// Persist allocation watermarks outside undo so save/reopen cannot reuse deleted object IDs
@@ -419,6 +449,15 @@ pub enum Action {
     ReplaceMany {
         primitives: BTreeMap<u64, Primitive>,
     },
+    /// Resize one rectangle to `min`/`max` and move the symbol pins attached to each side that
+    /// moves, as one step; `shape_only` resizes the rectangle alone (see [`rectangle_resize::plan`]).
+    ResizeRectangle {
+        object: u64,
+        min: Point,
+        max: Point,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shape_only: bool,
+    },
     /// Change, add and remove symbol pins in any unit as one transaction, keeping terminal numbers.
     EditPins {
         changes: Vec<pin_edit::PinChange>,
@@ -465,6 +504,10 @@ pub enum Action {
         symbol_settings: Option<SymbolSettings>,
         #[serde(default)]
         footprint_reference: Option<FootprintReferenceSettings>,
+        /// Omission preserves the assembly label settings; an explicit null resets them to the defaults.
+        /// Boxed so this rare edit does not enlarge every action.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_assembly_label")]
+        assembly_label: Option<Box<Option<footprint::AssemblyLabel>>>,
     },
     /// Replace the footprint-local layer catalog and its artwork in one undoable edit.
     SetUserArtwork {
@@ -519,6 +562,12 @@ pub enum Action {
 }
 
 impl Item {
+    /// The library-item document format this draft carries (read by tests outside this module).
+    #[cfg(test)]
+    pub(crate) fn format(&self) -> &str {
+        &self.format
+    }
+
     /// Resolve an authored symbol through the same native parser used for pinned copies.
     /// Footprint documents return an error rather than producing a placeholder symbol.
     pub fn symbol(&self) -> Result<Arc<SymbolDefinition>, String> {
@@ -534,6 +583,15 @@ impl Item {
             return Err("This document is a symbol.".into());
         }
         serde_json::from_value(self.native()?).map_err(|e| e.to_string())
+    }
+
+    /// Resolve a footprint draft for editor previews and defaults through draft validation, so a
+    /// draft that has no pads or holes yet still resolves. Export and pinned copies use `footprint`.
+    pub fn draft_footprint(&self) -> Result<footprint::FootprintDefinition, String> {
+        if self.kind != Kind::Footprint {
+            return Err("This document is a symbol.".into());
+        }
+        serde_json::from_value(self.native_mode(true)?).map_err(|e| e.to_string())
     }
 
     /// Create an original starting definition with a fresh portable identity.
@@ -560,6 +618,7 @@ impl Item {
             other_units: BTreeMap::new(),
             reference_font: None,
             reference_offset: None,
+            assembly_label: None,
             original_source: None,
             user_layers: Vec::new(),
             layer_artwork: Vec::new(),
@@ -576,6 +635,7 @@ impl Item {
             reference_images: Vec::new(),
             allocation: Allocation { object: 3, revision: 1 },
             objects: BTreeMap::new(),
+            refuses_shared_contacts: false,
         };
         let point = |x_nm, y_nm| Point { x_nm, y_nm };
         if kind == Kind::Symbol {
@@ -682,6 +742,7 @@ impl Item {
         item.behavior = definition.behavior.clone();
         item.defaults = definition.defaults.clone();
         item.category = definition.category.clone();
+        item.original_source = definition.source.clone();
         item.allocation.object = 0;
         for unit in &definition.units {
             let mut consumed = std::collections::BTreeSet::new();
@@ -720,6 +781,7 @@ impl Item {
             item.format = MULTI_UNIT_FORMAT.into();
         }
         match definition.format() {
+            library::SYMBOL_FORMAT_V9 => item.format = SOURCED_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V8 => item.format = WIDE_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V7 => item.format = SHARED_CONTACT_FORMAT.into(),
             library::SYMBOL_FORMAT_V6 => item.format = EXACT_SYMBOL_FORMAT.into(),
@@ -761,6 +823,7 @@ impl Item {
         item.license = definition.license.clone();
         item.reference_font = definition.reference.clone();
         item.reference_offset = definition.reference_offset;
+        item.assembly_label = definition.assembly_label;
         item.original_source = Some(definition.source.clone());
         item.user_layers.clone_from(&definition.user_layers);
         item.layer_artwork.clone_from(&definition.layer_artwork);
@@ -924,6 +987,7 @@ impl Item {
             }
             let terminals: Vec<_> = terminal_order.iter().map(|id| &terminal_map[id]).collect();
             let format = match self.format.as_str() {
+                SOURCED_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V9,
                 WIDE_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V8,
                 SHARED_CONTACT_FORMAT => library::SYMBOL_FORMAT_V7,
                 EXACT_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V6,
@@ -939,6 +1003,9 @@ impl Item {
             }
             if let Some(category) = &self.category {
                 value["category"] = json!(category);
+            }
+            if let Some(source) = &self.original_source {
+                value["source"] = json!(source);
             }
             if draft {
                 library::read_saved_draft(value.clone())?;
@@ -962,39 +1029,15 @@ impl Item {
                     _ => return Err("A footprint cannot contain schematic primitives.".into()),
                 }
             }
-            let format = if pads.iter().any(footprint::RectPad::has_paste_openings) {
-                footprint::WINDOWED_PASTE_FORMAT
-            } else if !self.user_layers.is_empty()
-                || !self.layer_artwork.is_empty()
-                || !self.fields.is_empty()
-                || self.process.is_some()
-                || pads.iter().any(|pad| pad.process.is_some() || pad.has_concave_polygon() || pad.has_analytic_lands() || !pad.machining.is_empty())
-                || non_plated_holes.iter().any(|hole| !hole.machining.is_empty())
-                || !self.outline_cutouts.is_empty()
-                || !self.outline_segments.is_empty()
-                || !self.mechanical_slots.is_empty()
-                || !self.net_ties.is_empty()
-                || !self.jumper_groups.is_empty()
-                || !self.rule_areas.is_empty()
-                || !self.assets.is_empty()
-                || !self.imported_body_models.is_empty()
-                || !self.reference_images.is_empty()
-            {
-                footprint::USER_ARTWORK_FORMAT
-            } else if pads.iter().any(footprint::RectPad::has_polygon) {
-                footprint::POLYGON_PAD_FORMAT
-            } else if pads.iter().any(|pad| pad.pad_stack.is_some()) {
-                for pad in &mut pads {
-                    pad.adopt_legacy_stack();
-                }
-                footprint::LAYER_PADSTACK_FORMAT
-            } else if pads.iter().any(|pad| pad.opposite_copper.is_some()) {
-                footprint::PADSTACK_FORMAT
-            } else {
-                footprint::CURRENT_FORMAT
-            };
+            // Upgrade any legacy opposite-face land into a per-layer pad stack before writing
+            // format 21; an invalid pad carrying both representations stays untouched for validation.
+            for pad in &mut pads {
+                pad.adopt_legacy_stack();
+            }
             let definition = footprint::FootprintDefinition {
-                format: format.into(),
+                // Every footprint the editor writes is a new revision in the current format, including
+                // a fork of a footprint saved in an earlier one. Existing files keep their format.
+                format: footprint::CURRENT_FORMAT.into(),
                 library: self.library.clone(),
                 id: self.id.clone(),
                 revision: self.revision,
@@ -1022,6 +1065,7 @@ impl Item {
                 reference: self.reference_font.clone(),
                 reference_offset: self.reference_offset,
                 orientation: None,
+                assembly_label: self.assembly_label,
             };
             if draft {
                 definition.validate_draft()?;
@@ -1035,11 +1079,23 @@ impl Item {
     /// Maximum primitives permitted in each drawing for this document kind and format.
     pub(super) fn max_objects(&self) -> usize {
         match self.kind {
-            Kind::Symbol if matches!(self.format.as_str(), EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT) => {
+            Kind::Symbol
+                if matches!(self.format.as_str(), EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT | SOURCED_SYMBOL_FORMAT) =>
+            {
                 MAX_EXACT_SYMBOL_OBJECTS
             }
             Kind::Symbol => MAX_SYMBOL_OBJECTS,
             Kind::Footprint => MAX_FOOTPRINT_OBJECTS,
+        }
+    }
+
+    /// The object limit of the widest format an edit can move this draft to: the exact-symbol
+    /// limit for a symbol draft that [`Self::promote_symbol_format`] can widen, otherwise
+    /// [`Self::max_objects`]. Batch preflights use it so final validation picks the format.
+    pub(super) fn reachable_max_objects(&self) -> usize {
+        match (self.kind, self.format.as_str()) {
+            (Kind::Symbol, FORMAT | MULTI_UNIT_FORMAT | PIN_FUNCTION_FORMAT) => MAX_EXACT_SYMBOL_OBJECTS,
+            _ => self.max_objects(),
         }
     }
     /// Bound the editor envelope as well as the derived native geometry and electrical metadata.
@@ -1059,8 +1115,10 @@ impl Item {
                 | WIDE_SYMBOL_FORMAT
                 | PADSTACK_ITEM_FORMAT
                 | USER_ARTWORK_ITEM_FORMAT
+                | SOURCED_SYMBOL_FORMAT
                 | WINDOWED_PASTE_ITEM_FORMAT
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
+            || (self.kind == Kind::Symbol && self.original_source.is_some() && self.format != SOURCED_SYMBOL_FORMAT)
             || (self.kind == Kind::Symbol
                 && matches!(
                     self.format.as_str(),
@@ -1080,8 +1138,12 @@ impl Item {
                     || !self.assets.is_empty()
                     || !self.imported_body_models.is_empty()
                     || !self.reference_images.is_empty()))
-            || (!matches!(self.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT)
-                && self.has_alternate_functions())
+            || (self.kind == Kind::Symbol && self.assembly_label.is_some())
+            || self.assembly_label.is_some_and(|label| label.validate().is_err())
+            || (!matches!(
+                self.format.as_str(),
+                PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT | SOURCED_SYMBOL_FORMAT
+            ) && self.has_alternate_functions())
             || (!self.other_units.is_empty() && (self.format == FORMAT || self.kind != Kind::Symbol))
             || (!self.unit_order.is_empty()
                 && (self.unit_order.len() != self.other_units.len() + 1
@@ -1110,6 +1172,59 @@ impl Item {
         }
         self.native_mode(true)?;
         Ok(())
+    }
+
+    /// Move a symbol draft that its current format refused to the smallest wider format that
+    /// accepts it, such as format 6 for a pin off the 1.27 mm grid or beyond 12.7 mm and format 8
+    /// for geometry beyond 100 mm. `error` is the current format's refusal.
+    ///
+    /// Promotion widens reach and the object limit, never adds shared contacts: a draft moved to
+    /// format 8 (which includes format 7's shared contacts) from format 5 or 6 is marked to keep
+    /// refusing coincident pins (see [`Self::check_promoted_contacts`]). A format-7 draft moves
+    /// to format 8 with its shared contacts. Footprints, drafts already in format 8 or 9 and
+    /// drafts no wider format accepts keep their format and return the refusal of the widest
+    /// format tried, such as the 500 mm limit.
+    fn promote_symbol_format(&mut self, error: String) -> Result<(), String> {
+        let wider: &[&str] = match (self.kind, self.format.as_str()) {
+            (Kind::Symbol, FORMAT | MULTI_UNIT_FORMAT | PIN_FUNCTION_FORMAT) => &[EXACT_SYMBOL_FORMAT, WIDE_SYMBOL_FORMAT],
+            (Kind::Symbol, EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT) => &[WIDE_SYMBOL_FORMAT],
+            _ => return Err(error),
+        };
+        let shared_contacts = self.format == SHARED_CONTACT_FORMAT;
+        let original = self.format.clone();
+        let mut refusal = error;
+        for format in wider {
+            self.format = (*format).into();
+            match self.validate() {
+                Ok(()) => {
+                    self.refuses_shared_contacts |= !shared_contacts && *format == WIDE_SYMBOL_FORMAT;
+                    return Ok(());
+                }
+                Err(next) => refusal = next,
+            }
+        }
+        self.format = original;
+        Err(refusal)
+    }
+
+    /// Refuse coincident pins in a draft that promotion moved to format 8 from a format without
+    /// shared contacts; other drafts follow their format's validation.
+    fn check_promoted_contacts(&self) -> Result<(), String> {
+        match self.refuses_shared_contacts.then(|| self.shared_pin_position()).flatten() {
+            Some(number) => Err(format!("pin {number} shares a position with another pin")),
+            None => Ok(()),
+        }
+    }
+
+    /// The number of the first pin that shares its position with another pin in the same unit.
+    fn shared_pin_position(&self) -> Option<String> {
+        std::iter::once(&self.objects).chain(self.other_units.values()).find_map(|objects| {
+            let mut positions = std::collections::BTreeSet::new();
+            objects.values().find_map(|object| match object {
+                Primitive::Pin { number, at, .. } if !positions.insert((at.x_nm, at.y_nm)) => Some(number.clone()),
+                _ => None,
+            })
+        })
     }
 
     /// Decode a bounded editor document before opening it; no project or source file is changed.
@@ -1326,7 +1441,10 @@ impl Session {
                         if next.kind != Kind::Symbol || !footprint::valid_id(&unit) || unit == next.unit || next.other_units.contains_key(&unit) {
                             return Err("A new symbol unit needs an unused portable identity.".into());
                         }
-                        if !matches!(next.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT) {
+                        if !matches!(
+                            next.format.as_str(),
+                            PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT | SOURCED_SYMBOL_FORMAT
+                        ) {
                             next.format = MULTI_UNIT_FORMAT.into();
                         }
                         if next.unit_order.is_empty() {
@@ -1349,6 +1467,10 @@ impl Session {
                             return Err("Unknown or empty primitive replacement batch.".into());
                         }
                         next.objects.extend(primitives);
+                    }
+                    Action::ResizeRectangle { object, min, max, shape_only } => {
+                        let changes = rectangle_resize::plan(&next, object, min, max, shape_only)?;
+                        next.objects.extend(changes);
                     }
                     Action::EditPins { changes } => pin_edit::apply(&mut next, changes, &mut cursor)?,
                     Action::RemapPins { pins } => remap::apply(&mut next, &pins)?,
@@ -1385,7 +1507,7 @@ impl Session {
                             ball_grid_spec = Some((rows, columns));
                         } else {
                             let originals = operations::selected(&next, &objects)?;
-                            let limit = next.max_objects();
+                            let limit = next.reachable_max_objects();
                             let count = usize::from(columns) * usize::from(rows);
                             if columns == 0
                                 || rows == 0
@@ -1409,7 +1531,16 @@ impl Session {
                             }
                         }
                     }
-                    Action::Metadata { name, license, source, reference_prefix, default_value, symbol_settings, footprint_reference } => {
+                    Action::Metadata {
+                        name,
+                        license,
+                        source,
+                        reference_prefix,
+                        default_value,
+                        symbol_settings,
+                        footprint_reference,
+                        assembly_label,
+                    } => {
                         next.name = name;
                         next.license = license;
                         next.source = source;
@@ -1424,6 +1555,12 @@ impl Session {
                             if let Some(category) = settings.category {
                                 next.category = category;
                             }
+                            if let Some(source) = settings.source {
+                                if source.is_some() {
+                                    next.format = SOURCED_SYMBOL_FORMAT.into();
+                                }
+                                next.original_source = source;
+                            }
                         }
                         if let Some(settings) = footprint_reference {
                             if next.kind != Kind::Footprint {
@@ -1435,6 +1572,16 @@ impl Session {
                             } else {
                                 next.reference_font = None;
                                 next.reference_offset = None;
+                            }
+                        }
+                        if let Some(label) = assembly_label.map(|label| *label) {
+                            if next.kind != Kind::Footprint && label.is_some() {
+                                return Err("Assembly label settings require a footprint document.".into());
+                            }
+                            // Empty settings mean the defaults, which are stored by omission.
+                            next.assembly_label = label.filter(|label| *label != footprint::AssemblyLabel::default());
+                            if let Some(label) = &next.assembly_label {
+                                label.validate()?;
                             }
                         }
                     }
@@ -1543,14 +1690,17 @@ impl Session {
                         alternates.clone_from(shared_alternates);
                     }
                 }
-                if !matches!(next.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT)
-                    && next.has_alternate_functions()
+                if !matches!(
+                    next.format.as_str(),
+                    PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT | SOURCED_SYMBOL_FORMAT
+                ) && next.has_alternate_functions()
                 {
                     next.format = PIN_FUNCTION_FORMAT.into();
                 }
                 next.revision = self.next_content_revision;
                 next.allocation = Allocation { object: cursor - 1, revision: self.next_content_revision };
-                next.validate()?;
+                next.validate().or_else(|error| next.promote_symbol_format(error))?;
+                next.check_promoted_contacts()?;
                 // Every action that adds courtyard artwork, changes a primitive into courtyard
                 // artwork, or changes a courtyard's stroke must satisfy the minimum courtyard
                 // stroke; geometry-only edits preserve a stroke that was valid when saved. Any
@@ -1618,6 +1768,10 @@ impl Item {
         if self.reference_font.is_some() {
             self.reference_offset = Some(transform.point(self.reference_offset.unwrap_or(crate::board::DEFAULT_REFERENCE_OFFSET))?);
         }
+        // An explicit label position moves with the body; an omitted one keeps following the body centre.
+        if let Some(position) = self.assembly_label.as_mut().and_then(|label| label.position.as_mut()) {
+            *position = transform.point(*position)?;
+        }
         for at in self.outline_cutouts.iter_mut().chain(&mut self.outline_segments).flatten() {
             *at = transform.point(*at)?;
         }
@@ -1656,6 +1810,7 @@ fn action_name(action: &Action) -> &'static str {
         Action::Insert { .. } => "insert",
         Action::Replace { .. } => "replace",
         Action::ReplaceMany { .. } => "replace_many",
+        Action::ResizeRectangle { .. } => "resize_rectangle",
         Action::EditPins { .. } => "edit_pins",
         Action::RemapPins { .. } => "remap_pins",
         Action::Delete { .. } => "delete",
@@ -1816,6 +1971,33 @@ mod tests {
         assert_eq!(restored.layer_artwork, before.layer_artwork);
     }
 
+    /// An explicit assembly label position moves with the body when the origin is rebased, an
+    /// omitted one stays omitted, and a move past the offset limit is refused before commit.
+    #[test]
+    fn set_origin_moves_an_explicit_assembly_label_position() {
+        let point = |x_nm, y_nm| Point { x_nm, y_nm };
+        let mut item = Item::new(Kind::Footprint).unwrap();
+        item.assembly_label = Some(footprint::AssemblyLabel { position: Some(point(3_000_000, -1_000_000)), rotation: Some(90), size: None });
+        item.format = item.footprint_format().into();
+        let mut session = Session::new(item.clone(), true).unwrap();
+        session.execute(0, Action::SetOrigin { at: point(2_000_000, 4_000_000) }).unwrap();
+        let label = session.snapshot().assembly_label.unwrap();
+        assert_eq!(label.position, Some(point(1_000_000, -5_000_000)), "the explicit position moves with the body");
+        assert_eq!(label.rotation, Some(90), "other settings are kept");
+
+        item.assembly_label = Some(footprint::AssemblyLabel { position: None, rotation: Some(90), size: None });
+        let mut session = Session::new(item.clone(), true).unwrap();
+        session.execute(0, Action::SetOrigin { at: point(2_000_000, 4_000_000) }).unwrap();
+        assert_eq!(session.snapshot().assembly_label.unwrap().position, None, "an omitted position keeps following the body centre");
+
+        item.assembly_label = Some(footprint::AssemblyLabel { position: Some(point(90_000_000, 0)), rotation: None, size: None });
+        let mut session = Session::new(item, true).unwrap();
+        let before = session.snapshot();
+        assert!(session.execute(0, Action::SetOrigin { at: point(-20_000_000, 0) }).is_err(), "the moved label would pass the offset limit");
+        assert_eq!(session.snapshot().assembly_label, before.assembly_label, "a refused move commits nothing");
+        assert_eq!(session.revision(), 0);
+    }
+
     #[test]
     fn pad_stack_features_follow_authoring_transform() {
         use crate::board::padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack};
@@ -1873,7 +2055,7 @@ mod tests {
         let stack = PadStack { mounting_mask: Some(LayerFeature::Omitted), ..PadStack::default() };
         current.pad_stack = Some(Box::new(stack.clone()));
         let exported = draft.native().unwrap();
-        assert_eq!(exported["format"], footprint::LAYER_PADSTACK_FORMAT);
+        assert_eq!(exported["format"], footprint::CURRENT_FORMAT);
         assert_eq!(exported["pads"][0]["pad_stack"]["copper"][0]["layer"]["side"], "opposite");
         assert_eq!(exported["pads"][1]["pad_stack"]["mounting_mask"]["kind"], "omitted");
 
@@ -1969,7 +2151,7 @@ mod tests {
                         name,
                         electrical_type,
                         alternates: Vec::new(),
-                        at: Point { x_nm: 1, y_nm: 0 },
+                        at: Point { x_nm: 500_000_001, y_nm: 0 },
                         appearance: None
                     }
                 }
@@ -1977,6 +2159,87 @@ mod tests {
             .is_err()
         );
         assert!(!s.dirty());
+    }
+    /// Replace pin 1 (object 1) of a new symbol draft with a copy at `at`.
+    fn move_pin(s: &mut Session, at: Point) -> Result<u64, String> {
+        let Primitive::Pin { number, name, electrical_type, alternates, appearance, .. } = s.snapshot().objects[&1].clone() else {
+            panic!("pin expected")
+        };
+        s.execute(
+            s.revision(),
+            Action::Replace { object: 1, primitive: Primitive::Pin { number, name, electrical_type, alternates, at, appearance } },
+        )
+    }
+    /// An edit beyond the format-5 pin grid or reach moves a draft to the smallest format that
+    /// holds it in the same Undo step; symbols that still fit keep their format and bytes.
+    #[test]
+    fn symbol_drafts_move_to_the_smallest_format_that_holds_their_pins() {
+        let mut s = Session::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+        let original = s.snapshot().export_native().unwrap().to_string();
+        // Inside 12.7 mm on the grid: no promotion, and undo restores the exact bytes.
+        move_pin(&mut s, Point { x_nm: -5_080_000, y_nm: 12_700_000 }).unwrap();
+        assert_eq!(s.snapshot().format(), FORMAT);
+        assert_eq!(s.snapshot().native().unwrap()["format"], library::SYMBOL_FORMAT_V5);
+        s.execute(s.revision(), Action::Undo).unwrap();
+        assert_eq!(s.snapshot().export_native().unwrap().to_string(), original);
+        // Pin 8 of a seven-pin column at 2.54 mm pitch: format 6 is enough.
+        let pin_8 = Point { x_nm: -5_080_000, y_nm: 15_240_000 };
+        move_pin(&mut s, pin_8).unwrap();
+        assert_eq!(s.snapshot().format(), EXACT_SYMBOL_FORMAT);
+        let exported = library::parse_symbol(&s.snapshot().export_native().unwrap().to_string()).unwrap();
+        assert_eq!(exported.format(), library::SYMBOL_FORMAT_V6);
+        assert_eq!(exported.pins()[0].offset, pin_8);
+        let reopened = Item::decode(&s.snapshot().encode().unwrap()).unwrap();
+        assert_eq!(reopened.encode().unwrap(), s.snapshot().encode().unwrap());
+        // Off the grid within 12.7 mm also needs format 6.
+        s.execute(s.revision(), Action::Undo).unwrap();
+        assert_eq!(s.snapshot().format(), FORMAT);
+        assert_eq!(s.snapshot().export_native().unwrap().to_string(), original);
+        move_pin(&mut s, Point { x_nm: -5_080_001, y_nm: 0 }).unwrap();
+        assert_eq!(s.snapshot().format(), EXACT_SYMBOL_FORMAT);
+        // Beyond 100 mm needs format 8; beyond 500 mm stays refused with the wide limit.
+        move_pin(&mut s, Point { x_nm: -5_080_000, y_nm: 150_000_000 }).unwrap();
+        assert_eq!(s.snapshot().format(), WIDE_SYMBOL_FORMAT);
+        assert_eq!(s.snapshot().native().unwrap()["format"], library::SYMBOL_FORMAT_V8);
+        let revision = s.revision();
+        assert!(move_pin(&mut s, Point { x_nm: -5_080_000, y_nm: 600_000_000 }).unwrap_err().contains("500 mm"));
+        assert_eq!((s.revision(), s.snapshot().format()), (revision, WIDE_SYMBOL_FORMAT));
+        for _ in 0..2 {
+            s.execute(s.revision(), Action::Undo).unwrap();
+        }
+        assert_eq!(s.snapshot().format(), FORMAT);
+        // Promotion never turns coincident pins into a shared contact.
+        assert!(move_pin(&mut s, Point { x_nm: 5_080_000, y_nm: 0 }).unwrap_err().contains("shares a position"));
+        let mut far = Session::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+        let rectangle = Primitive::Rectangle { min: Point { x_nm: 0, y_nm: 0 }, max: Point { x_nm: 1_000_000, y_nm: 150_000_000 } };
+        far.execute(0, Action::Replace { object: 2, primitive: rectangle }).unwrap();
+        assert_eq!(far.snapshot().format(), WIDE_SYMBOL_FORMAT);
+        far.execute(far.revision(), Action::Undo).unwrap();
+        assert_eq!(far.snapshot().format(), FORMAT);
+    }
+    /// A draft promoted to format 8 keeps refusing coincident pins in later edits, while a
+    /// format-7 draft moves to format 8 with its shared contacts and may add more.
+    #[test]
+    fn promoted_drafts_keep_refusing_shared_contacts() {
+        let far = Primitive::Rectangle { min: Point { x_nm: 0, y_nm: 0 }, max: Point { x_nm: 1_000_000, y_nm: 150_000_000 } };
+        let onto_pin_2 = Point { x_nm: 5_080_000, y_nm: 0 };
+        let mut s = Session::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+        s.execute(0, Action::Replace { object: 2, primitive: far.clone() }).unwrap();
+        assert_eq!(s.snapshot().format(), WIDE_SYMBOL_FORMAT);
+        move_pin(&mut s, Point { x_nm: -7_620_000, y_nm: 0 }).unwrap();
+        let revision = s.revision();
+        assert!(move_pin(&mut s, onto_pin_2).unwrap_err().contains("shares a position"));
+        assert_eq!(s.revision(), revision);
+
+        let mut item = Item::new(Kind::Symbol).unwrap();
+        item.format = SHARED_CONTACT_FORMAT.into();
+        let mut s = Session::new(item, false).unwrap();
+        move_pin(&mut s, onto_pin_2).unwrap();
+        s.execute(s.revision(), Action::Replace { object: 2, primitive: far }).unwrap();
+        assert_eq!(s.snapshot().format(), WIDE_SYMBOL_FORMAT);
+        assert_eq!(s.snapshot().shared_pin_position().as_deref(), Some("2"));
+        move_pin(&mut s, Point { x_nm: -7_620_000, y_nm: 0 }).unwrap();
+        move_pin(&mut s, onto_pin_2).unwrap();
     }
     /// Standalone exports use existing schemas and cannot bypass an unrecorded source license.
     #[test]

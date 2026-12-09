@@ -8,6 +8,23 @@ The README uses the unmodified [Blacksmith sponsorship banner from SolidCraft](h
 The banner is used to recognize PCBcraft's CI sponsorship. The Blacksmith logo
 and brand remain Blacksmith's.
 
+## Bottom-right frame-rate counter and frame-time details
+
+The bottom-right FPS readout, EWMA smoothing, zero-wake idle repaint discipline,
+pane-avoidance layout (`beside_panes`), 240-frame bar graph and 9-bucket
+frame-time histogram in `crates/chrome/src/frame_rate.rs` are ported from
+[SolidCraft](https://github.com/tangency-labs/solidcraft) at revision
+`7cfef2ea6af42414ab48dc1e182523439ec364c3` (`crates/ui-egui/src/frame_rate.rs`,
+MIT OR Apache-2.0, copyright 2026 SolidCraft contributors), alongside the
+`show_frame_rate` and `frame_rate_details` preference semantics from
+`crates/ui-egui/src/prefs/fields/graphics.rs` and `crates/ui-egui/src/prefs/graphics.rs`.
+PCBCraft adapts the module to `crates/chrome` with explicit workspace, card,
+navigation-bar and telemetry inputs; removes SolidCraft's 3D triangle,
+line-segment, draw-call and scene-build rows; wires Preferences under
+Appearance; and publishes PCBCraft UI automation handles (`viewport:frame_rate`,
+`viewport:frame_details`, `prefs:show_frame_rate`, `prefs:frame_rate_details`).
+No SolidCraft brand assets, icons or dependency pin changes were imported.
+
 ## Planar copper intersections
 
 PCBcraft uses the segment intersection and spatial index APIs of [Cavalier Contours 0.9.0](https://github.com/jbuckmccready/cavalier_contours) (MIT OR Apache-2.0) to intersect straight lines and circular arcs. PCBcraft owns the material classification, contour assembly and SolidCore fallback in its geometry adapter.
@@ -309,6 +326,29 @@ zoom slots and leaves out the customisable bar and its context menu. The
 plus, a minus or a filled square. The toolkit and look revision was already a
 dependency, so this adds no package.
 
+The theme picker in `crates/chrome/src/theme_picker.rs` (#1035) follows the
+host composition of SolidCraft's Appearance theme browser in
+`crates/ui-egui/src/prefs/theme_picker.rs` and its import handling in
+`crates/ui-egui/src/prefs.rs` (`import_theme`, `remove_theme`) at revision
+`de3c68956eebed3aa0ac0ba26e91492fa6adaea8` (MIT OR Apache-2.0, copyright (c)
+2026 SolidCraft contributors). Kept: cards drawn from each theme's resolved
+tokens, the 20:1 high-contrast mark, revealing the theme in use when the picker
+comes back into view, importing through `theme_files::parse` and `add`, and an
+imported theme's removal handing over to its base. PCBcraft offers System, Dark
+and Light as cards, leaves out the Day/Night slots, filters, carousel, export,
+paste, drop, follow and theme options, and keeps its own canvas and layer
+colours. The built-in theme files and the picker parts come from the pinned
+`solidcraft-look` and `solidcraft-ui-kit`, already dependencies under the
+licence recorded in [the shared UI migration notes](docs/design/shared-ui-migration.md#source-and-licence-record),
+so this adds no package.
+
+The theme-matched PCB canvas schemes in `crates/chrome/src/canvas_scheme_themes.rs`
+(#1074) copy no colours into PCBcraft's source. At first use they read the
+built-in theme files of the pinned `solidcraft-look`
+(`solidcraft_look::themes::BUILTIN`, same revision and licence as above) and map
+named theme colours to canvas items; the scheme names and IDs are the themes'.
+No theme file, palette or other asset is added.
+
 `crates/craft-agents/` recreates SolidCraft's agent chat core from
 `crates/ui-egui/src/agent_chat/` at `c553365a2197a689e749389a6fbf707a38df9b61`
 (MIT OR Apache-2.0, copyright (c) 2026 SolidCraft contributors) until SolidCraft
@@ -446,8 +486,13 @@ the drawing glyph from `assets/icons/ui/design/svg/workspace/ws_drawing.svg`
 at that same revision, rendered with theme colors in `crates/chrome/src/workspace.rs`.
 
 The application bar follows the brand, quick actions and document title in
-PCBcraft Next's `src/desktop/mod.rs` at the revision above. The mark in
-`crates/chrome/src/shell.rs` adapts its original `assets/original/pcbcraft.svg`.
+PCBcraft Next's `src/desktop/mod.rs` at the revision above. The former title-bar
+mark adapted its original `assets/original/pcbcraft.svg`. The current logo in
+`assets/branding/pcbcraft.svg` is original PCBcraft vector artwork selected by
+@travle1 on December 7, 2026, under MIT OR Apache-2.0. It depicts three rounded
+green/gold boards without traces. The title bar embeds that master; the desktop
+SVG, 256 px PNG and macOS ICNS are generated from it. No external artwork or
+SolidCraft brand mark is included. See [the asset guide](assets/branding/README.md).
 The right-side utilities follow SolidCraft's `toolbar.rs::app_bar`. The File
 popup follows PCBcraft Next's `src/desktop/controls.rs` and `src/desktop/mod.rs`.
 The glyphs in `crates/chrome/src/menu/icons.rs` are simplified,
@@ -1684,9 +1729,10 @@ was incorporated. Existing passive/LED/package notices remain with the pinned
 records. Project documents and archives are generated through shared native
 commands and production codecs; the tests independently state the intended nets.
 
-The revised SOT-23 body outline and sensor-node SOT-563 pin-one mark are original
-PCBcraft silkscreen drawings under MIT OR Apache-2.0. Both revisions retain the
-previous land geometry and its source notices.
+The revised SOT-23 body outline and the SOT-563 pin-one mark, in the sensor-node
+library and in Basic components revision 2, are original PCBcraft silkscreen
+drawings under MIT OR Apache-2.0. These revisions retain the previous land
+geometry and its source notices.
 
 The ferrite bead redraw follows @travle1's further visual feedback. Its tilted
 rectangular outline and leads ending at the body follow the schematic convention

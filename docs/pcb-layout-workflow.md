@@ -36,10 +36,10 @@ both PCB Layout and the 3D viewer for that layer.
 
 | Step | What works | Where |
 | --- | --- | --- |
-| Set up | Copper count, stackup and materials, silkscreen settings | Layout › Board › Board setup |
+| Set up | Copper count, stackup and materials, silkscreen settings | Layout › Board › Setup |
 | Place | Assign packages, place, move (M or drag), rotate (R), flip to the bottom side (F), exact X/Y/rotation/side in Properties, align and distribute | Layout › Place / Modify, Properties |
-| Draw | Active-layer lines and rectangle outlines: conductive copper segments or non-copper graphics with physical strokes; Board Outline vertex, segment and whole-shape edits | Draw |
-| Route | Tracks with an explicit width and clearance-aware 45° walkaround. Stable snapping to pads, track ends and vias. Through vias with V or PgUp/PgDn mid-route, plus standalone vias | Layout › Route |
+| Draw | Active-layer lines and rectangle outlines: conductive copper segments or non-copper graphics with physical strokes; Board Outline vertex, segment, whole-shape and corner chamfer edits | Draw |
+| Route | Tracks with an explicit width and clearance-aware 45° walkaround, **Shift+Left Click** or **Place next section** (with dimmed-tail preview while holding **Shift** or hovering the button, and **Ctrl+Shift+Click** for off-grid placement) to commit only the first previewed leg. Stable snapping to pads, track ends and vias. Through vias with V or PgUp/PgDn mid-route, plus standalone vias | Layout › Route |
 | Modify | Click, box and U (connected) selection. Selection filters for tracks and vias. M and selection moves, held track drags and D with the [active router policy](pcb/route-planning.md#track-shove), width and via size in Properties, per-track/via locks, Delete | Layout › Modify, Properties |
 | Inspect | Net highlight (`), ruler (Ctrl+Shift+M), DRC with canvas markers, [DC voltage drop](pcb/voltage-drop.md#check-a-routed-net-in-pcb-layout) for a selected track's network, board summary when nothing is selected | Analyze, Properties |
 | Output | Gerber X2 copper with net and pin attributes, mask, paste, silkscreen and outline layers, plus separate [Excellon drill files](manufacturing/drill-files.md#fabrication-drill-files) in one archive | Manufacture › Fabrication › Output Setup |
@@ -53,8 +53,17 @@ directly.
 
 For closed Board Outline graphics, select an edge, then drag the edge to move
 that side parallel to itself. Drag inside the selected outline to move the whole
-shape or drag a corner to reshape it. Right-click a selected edge or corner to
-add or remove a vertex. The [zone editing guide](pcb/copper-zone-outlines.md#drawing-and-editing)
+shape or drag a corner to reshape it. Right-click a selected edge to add a
+vertex or choose **Chamfer corners…**, or right-click a selected corner to
+remove a vertex or choose **Chamfer corner…** / **Chamfer all corners…**.
+You can also chamfer selected corners or the whole outline from **Draw → Corners →
+Chamfer** or **Properties → Chamfer corners…**. Enter the chamfer distance in the
+board's display units (remembered for the next use), review the live preview on
+the canvas and in the dialog, and apply the chamfer as one undo step. The command
+refuses without changing the board—and names the offending corner—when the
+distance does not fit an adjoining edge, two chamfers on one edge would overlap,
+a selected corner is not between two straight edges, or the outline is not a
+closed chain. The [zone editing guide](pcb/copper-zone-outlines.md#drawing-and-editing)
 describes the shared axis alignment and vertex controls.
 
 Copper connectivity is derived from overlap on shared layers. Track edits and
@@ -125,8 +134,8 @@ footprints.
 ### Check the board
 
 Choose **Analyze → DRC**. The DRC card lists findings and the canvas shows where
-they occur. Select a finding to center it, then run the check again after
-editing. The removed track from the routing exercise produces the unrouted
+they occur. Select a finding to select and frame its objects, then run the
+check again after editing; an out-of-date finding does not navigate. The removed track from the routing exercise produces the unrouted
 connection in this example.
 
 [![DRC reports one unrouted connection on the LED flasher and marks it on the board.](book/images/drc-unrouted.png)](book/images/drc-unrouted.png)
@@ -208,9 +217,11 @@ use the open board geometry, including edits before Save.
 - <a name="unroute-one-connection"></a>[Unroute one connection](pcb/unroute.md)
 - <a name="set-pitch-distribution"></a>[Set-pitch distribution](pcb/set-pitch-distribution.md)
 - <a name="align-to-a-reference-footprint"></a>[Align to a reference footprint](pcb/align-to-reference-footprint.md)
+- <a name="tidy-reference-text"></a>[Tidy reference text](pcb/tidy-reference-text.md)
 - <a name="placed-footprint-locks"></a>[Placed-footprint locks](pcb/locks.md#placed-footprint-locks) and
   <a name="fixed-tracks-and-vias"></a>[fixed tracks and vias](pcb/locks.md#fixed-tracks-and-vias)
 - <a name="fabrication-drill-files"></a>[Fabrication drill files](manufacturing/drill-files.md)
+- [Circular copper records, transforms and clipboard](pcb/circular-copper-records.md)
 
 ## Format changes at a glance
 

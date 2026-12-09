@@ -224,6 +224,9 @@ pub(super) struct BoardState {
     pub(super) router_settings_collapsed: bool,
     /// The last design rules check run from this view, with its card and focused finding.
     pub(super) drc: crate::board_drc::Drc,
+    /// View-scoped, disposable geometry report and native worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) reference_check: crate::board_reference_check::State,
     /// A request-local voltage-drop trial and result, tied to this board view.
     pub(super) voltage_drop: crate::board_voltage_drop::Card,
     /// The view-only ruler and whether its tool is armed.
@@ -287,7 +290,8 @@ impl BoardState {
         {
             return Ok(cache.connectivity.clone());
         }
-        let pcbcraft_engine::board::track::CopperPresentation { copper, names, net_memberships, net_ids } = board.copper_presentation(include_ids)?;
+        let pcbcraft_engine::board::track::CopperPresentation { copper, names, net_memberships, net_ids, .. } =
+            board.copper_presentation(include_ids)?;
         let connectivity = Arc::new(crate::board_appearance::Connectivity {
             copper,
             nets: names,
@@ -850,6 +854,11 @@ impl EditorView {
         Some((self.input(session)?, target))
     }
 
+    /// Capture current project input only when it addresses a schematic sheet.
+    pub(super) fn sheet_input(&self, session: &Session) -> Option<ViewInput> {
+        self.input(session).filter(|input| matches!(input.target, Some(DocumentTarget::Sheet(_))))
+    }
+
     /// Permit layout controls for definition and unavailable views without granting project edit
     /// authority. Definition tokens include runtime document identity and the view's input epoch.
     pub(super) fn control_input(&self, session: &Session) -> Option<ViewInput> {
@@ -875,9 +884,22 @@ impl EditorView {
         self.input(session) == Some(input)
     }
 
+    /// Cancel a pending deferred frame on this view's board camera, whether the board is active
+    /// or parked behind the schematic workspace.
+    pub(super) fn cancel_board_pending_frame(&mut self) {
+        match self.workspace {
+            Workspace::Board => self.camera.cancel_pending_frame(),
+            Workspace::Schematic => self.parked_camera.cancel_pending_frame(),
+        }
+    }
+
     /// Drop unfinished gestures without altering selection or the document.
     pub(super) fn cancel_gesture(&mut self) {
-        self.board.drc.cancel();
+        if self.board.drc.cancel() {
+            self.cancel_board_pending_frame();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.board.reference_check.cancel();
         self.schematic.clipboard = crate::clipboard::State::default();
         self.board.clipboard = crate::board_clipboard::State::default();
         self.board.movement.cancel();
@@ -1041,11 +1063,15 @@ impl EditorView {
                 self.schematic.selection = Selection::default();
                 self.schematic.selected_hierarchy = None;
             }
-            let placed: std::collections::BTreeSet<_> =
-                self.board.target.and_then(|target| project.board_view(target)).into_iter().flat_map(|board| board.footprint_ids()).collect();
-            self.board.selection.retain(|id| placed.contains(id));
-            if self.board.reference.selected.as_ref().is_some_and(|id| !placed.contains(id)) {
-                self.board.reference = Default::default();
+            // A freshly bound view has neither selection. Do not enumerate the whole PCB
+            // just to prune an empty selection and reference.
+            if !self.board.selection.is_empty() || self.board.reference.selected.is_some() {
+                let placed: std::collections::BTreeSet<_> =
+                    self.board.target.and_then(|target| project.board_view(target)).into_iter().flat_map(|board| board.footprint_ids()).collect();
+                self.board.selection.retain(|id| placed.contains(id));
+                if self.board.reference.selected.as_ref().is_some_and(|id| !placed.contains(id)) {
+                    self.board.reference = Default::default();
+                }
             }
             let board = self.board.target.and_then(|target| project.board_view(target));
             if snapshot_changed
@@ -1098,6 +1124,10 @@ impl EditorView {
                 self.board.default_outline_active = setup.is_none() && self.board.active_layer.is_some();
             }
         }
+        if self.board.drc.invalidate_stale_deferred_frame(session, self.board.target) {
+            self.cancel_board_pending_frame();
+        }
+        self.board.drc.refresh_hidden_layers_hint(session, self.board.target, &self.board.hidden_layers);
         changed
     }
 }
