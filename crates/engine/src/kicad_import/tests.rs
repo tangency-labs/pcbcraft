@@ -1834,6 +1834,7 @@ fn bus_sheet_pins_and_interface_labels_are_refused() {
     assert_eq!(reasons(&[("DATA", at(50, 50))], &[]), "");
     assert!(reasons(&[], &[("{SDA SCL}", at(50, 50))]).contains("hierarchical label `{SDA SCL}` carries a bus"));
     assert!(reasons(&[], &[("D[0..127]", at(50, 50))]).contains("hierarchical label `D[0..127]` carries a bus"));
+}
 
 /// Imports that worked before #1029 still give the same bytes. Each committed fixture, each
 /// committed board with the divider, and a small hierarchy are imported and packed, and the
@@ -1908,7 +1909,10 @@ fn every_refused_sheet_of_a_hierarchy_is_named_in_one_refusal() {
         other => panic!("expected a refusal, got {other:?}"),
     };
     assert!(message.starts_with(SCHEMATIC_REFUSED), "{message}");
-    assert!(message.contains(&format!("\n- bus.kicad_sch (/{ROOT}/{A}): a bus from (0.00 mm, 20.00 mm) to (5.00 mm, 25.00 mm) is diagonal")), "{message}");
+    assert!(
+        message.contains(&format!("\n- bus.kicad_sch (/{ROOT}/{A}): a bus from (0.00 mm, 20.00 mm) to (5.00 mm, 25.00 mm) is diagonal")),
+        "{message}"
+    );
     assert!(
         message.contains(&format!("\n- diagonal.kicad_sch (/{ROOT}/{B}): a wire from (0.00 mm, 0.00 mm) to (2.54 mm, 2.54 mm) is diagonal")),
         "{message}"
@@ -1938,5 +1942,8 @@ fn lost_content_and_other_sheet_reasons_are_named_together() {
         other => panic!("expected a refusal, got {other:?}"),
     };
     assert!(message.contains(&format!("\n- lost.kicad_sch (/{ROOT}/{A}): wire without two points")), "{message}");
-    assert!(message.contains(&format!("\n- bus.kicad_sch (/{ROOT}/{B}): a bus from (0.00 mm, 20.00 mm) to (5.00 mm, 25.00 mm) is diagonal")), "{message}");
+    assert!(
+        message.contains(&format!("\n- bus.kicad_sch (/{ROOT}/{B}): a bus from (0.00 mm, 20.00 mm) to (5.00 mm, 25.00 mm) is diagonal")),
+        "{message}"
+    );
 }
