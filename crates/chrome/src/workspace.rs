@@ -1101,6 +1101,20 @@ pub fn ribbon_group_with_popups(
     ribbon_group_inner(ui, title, tools, &menu_tools, popup)
 }
 
+/// Shared body of the public ribbon-group helpers: draws `tools` as ribbon buttons and lists them,
+/// followed by `menu_tools` after a separator, in the group's caption menu.
+///
+/// The returned index addresses the visible tools first (`0..tools.len()`), then the menu-only
+/// entries (`tools.len() + i` for `menu_tools[i]`), whether the pick came from a button or a menu row.
+///
+/// Each menu row's automation handle is `toolbar:{title}:menu:{key}` and its egui id is salted with
+/// `key`, where a visible tool's key is its label and a menu-only tool's key is the first element
+/// of its pair. Callers keep these keys unique within the group (user-named items take keys distinct
+/// from built-in labels and from each other), or handles and row ids collide.
+///
+/// `popup` runs once per visible button with its index and response, so the host owns any choice
+/// popup it attaches to that button and handles the choice after the ribbon pass; chrome owns only
+/// the group's caption menu.
 fn ribbon_group_inner(
     ui: &mut Ui,
     title: &str,
