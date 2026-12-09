@@ -429,13 +429,7 @@ pub fn ribbon_with_controls(
     let wide = ui.available_width() >= 600.0;
     let tab_gap = if wide { t.space_6 } else { t.space_2 };
     let tab_padding = if wide { t.space_8 } else { t.space_4 };
-    let tab_width = tabs
-        .iter()
-        .map(|title| {
-            ui.painter().layout_no_wrap((*title).to_owned(), FontId::proportional(t.font_body), t.text).size().x + 2.0 * tab_padding + tab_gap
-        })
-        .sum::<f32>()
-        + trailing_min;
+    let tab_width = tabs.iter().map(|title| ribbon_tab_label_width(ui, title) + 2.0 * tab_padding + tab_gap).sum::<f32>() + trailing_min;
     let tab_room = (ui.available_width() - if wide { WORKSPACE_WIDTH + t.space_8 * 5.0 } else { t.space_8 * 4.0 }).max(1.0);
     let extra_tab_rows = (tab_width / tab_room).ceil().max(1.0) - 1.0;
     let field_width = t.control_height * 6.0;
@@ -890,12 +884,14 @@ fn workspace_row(ui: &mut Ui, entry: &Workspace<'_>, width: f32, native: bool) -
     (response, actions)
 }
 
-/// Draw one ribbon tab as PCBcraft Next does: a quiet 22 point button in regular text, with the
-/// selection fill on the tab shown.
+/// Draw one ribbon tab as PCBcraft Next does, a quiet button, with the selected one marked as in
+/// the shared toolkit's `ribbon::tabs`: a semibold label on the tab style's fill. The weight still
+/// tells it apart where the selected fill is the ribbon's own colour (1-bit). The style's outline
+/// is drawn too; the toolkit gives one only to contextual tabs.
 fn ribbon_tab(ui: &mut Ui, title: &str, selected: bool, wide: bool) -> Response {
     let t = Tokens::get();
-    let galley = ui.painter().layout_no_wrap(title.to_owned(), FontId::proportional(t.font_body), t.text);
-    let size = vec2(galley.size().x + 2.0 * if wide { t.space_8 } else { t.space_4 }, t.space_24);
+    let width = ribbon_tab_label_width(ui, title);
+    let size = vec2(width + 2.0 * if wide { t.space_8 } else { t.space_4 }, t.space_24);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| WidgetInfo::selected(Role::Tab, true, selected, title));
     crate::automation::publish(ui, &response, format!("tab:{title}"));
@@ -909,10 +905,22 @@ fn ribbon_tab(ui: &mut Ui, title: &str, selected: bool, wide: bool) -> Response 
             response.hovered() || response.has_focus(),
         );
         let p = ui.painter();
-        p.rect_filled(rect, t.radius_sm, style.fill);
-        p.galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, style.ink);
+        p.rect(rect, t.radius_sm, style.fill, Stroke::new(1.0, style.outline), egui::StrokeKind::Inside);
+        p.text(rect.center(), Align2::CENTER_CENTER, title, ribbon_tab_font(selected, t.font_body), style.ink);
     }
     response
+}
+
+/// The width of a ribbon tab's label, measured semibold whether or not the tab is selected: a tab
+/// keeps its width when selected, and the ribbon's height counts the rows the tabs really take.
+fn ribbon_tab_label_width(ui: &Ui, title: &str) -> f32 {
+    let t = Tokens::get();
+    ui.painter().layout_no_wrap(title.to_owned(), fonts::semibold(t.font_body), t.text).size().x
+}
+
+/// The face of a ribbon tab's label: semibold when the tab is selected, regular otherwise.
+fn ribbon_tab_font(selected: bool, size: f32) -> FontId {
+    if selected { fonts::semibold(size) } else { FontId::proportional(size) }
 }
 
 /// Draw one Browser row with a stable `id`, so a press and its release stay on the same row
@@ -2011,6 +2019,57 @@ pub fn ribbon_licenses(ui: &mut Ui) {
 #[cfg(test)]
 mod ribbon_tests {
     use super::*;
+
+    /// The selected ribbon tab stands out under PCBcraft's Dark and Light and every built-in theme,
+    /// 1-bit included, where its fill is the ribbon's own white: its label is semibold where the
+    /// others are regular, its ink reads on its fill, and selecting it does not change its width.
+    #[test]
+    fn selected_ribbon_tab_stands_out_under_every_built_in_theme() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let builtin = crate::theme::theme_files::builtin();
+        assert!(builtin.iter().any(|theme| theme.id == "1-bit"), "1-bit is built in");
+        let plain = [("Dark", true, None), ("Light", false, None)];
+        let themes = plain.into_iter().chain(builtin.iter().map(|theme| (theme.id.as_str(), theme.base.is_dark(), Some(theme))));
+        for (id, dark, theme) in themes {
+            crate::theme::apply_theme(&ctx, dark, theme);
+            let mut tabs = Vec::new();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for selected in [true, false] {
+                            tabs.push(ribbon_tab(ui, "Layout", selected, true).rect);
+                        }
+                    });
+                });
+            });
+            output.textures_delta.clear();
+            assert_eq!(tabs[0].size(), tabs[1].size(), "{id}: selecting a tab keeps its width");
+            let fill_of = |tab: Rect| {
+                output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                    Shape::Rect(rect) if rect.rect == tab => Some(rect.fill),
+                    _ => None,
+                })
+            };
+            let label_of = |tab: Rect| {
+                output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                    Shape::Text(text) if tab.contains(text.pos) => {
+                        let format = &text.galley.job.sections[0].format;
+                        Some((format.font_id.clone(), format.color))
+                    }
+                    _ => None,
+                })
+            };
+            let (font, ink) = label_of(tabs[0]).expect("the selected tab has a label");
+            let (idle_font, _) = label_of(tabs[1]).expect("the other tab has a label");
+            let size = Tokens::get().font_body;
+            assert_eq!(font, fonts::semibold(size), "{id}: the selected label is semibold");
+            assert_eq!(idle_font, FontId::proportional(size), "{id}: other labels stay regular");
+            let fill = fill_of(tabs[0]).expect("the selected tab has a fill");
+            assert!(solidcraft_theme::contrast_ratio(ink, fill) >= 4.5, "{id}: selected label {ink:?} on {fill:?}");
+        }
+        crate::theme::apply(&ctx, false);
+    }
 
     /// Extra window width must not expand the Board command group. Its tool pair and caption
     /// stay centered in their compact allocation beside the preceding command groups.
