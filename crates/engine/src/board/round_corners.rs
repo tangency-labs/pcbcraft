@@ -199,14 +199,7 @@ impl Corner {
 
     /// The same corner travelled the other way: the segments swap roles and the turn reverses.
     fn reversed(&self) -> Self {
-        Self {
-            incoming: self.outgoing,
-            outgoing: self.incoming,
-            d1: scale(self.d2, -1.),
-            d2: scale(self.d1, -1.),
-            turn: -self.turn,
-            ..self.clone()
-        }
+        Self { incoming: self.outgoing, outgoing: self.incoming, d1: scale(self.d2, -1.), d2: scale(self.d1, -1.), turn: -self.turn, ..self.clone() }
     }
 
     /// The angle the path turns through at this corner, in radians, strictly between 0 and π.
@@ -390,7 +383,7 @@ fn arc_end(centre: Point, start: Point, ideal: Vec2) -> Point {
             let candidate = Point { x_nm: base.x_nm + dx, y_nm: base.y_nm + dy };
             let radial = (squared(centre, candidate) - target).abs() as f64;
             let key = (radial > radius, norm(sub(float(candidate), ideal)));
-            if best.as_ref().is_none_or(|(best, _)| key.0 < best.0 || (key.0 == best.0 && key.1 < best.1)) {
+            if best.as_ref().is_none_or(|(best, _)| (key.0, key.1).partial_cmp(&(best.0, best.1)) == Some(std::cmp::Ordering::Less)) {
                 best = Some((key, candidate));
             }
         }
@@ -568,10 +561,8 @@ fn plan(project: &Project, view: BoardView<'_>, selected: &[Uuid], radius: Radiu
         board.local_nets = Arc::new(nets);
     }
     let report = report(&planned, &corners, &bends, &skipped, radius, &removed, tracks);
-    let arcs = planned
-        .iter()
-        .map(|plan| (plan.arc.id, plan.corner.at, [tracks[plan.corner.incoming.0].id, tracks[plan.corner.outgoing.0].id]))
-        .collect();
+    let arcs =
+        planned.iter().map(|plan| (plan.arc.id, plan.corner.at, [tracks[plan.corner.incoming.0].id, tracks[plan.corner.outgoing.0].id])).collect();
     Ok(Outcome { next, report, added: planned.iter().map(|plan| plan.arc.id).collect(), arcs, removed })
 }
 
@@ -672,8 +663,7 @@ fn check_candidate(
     let context = super::class_rules::NetRules::new(after, effective)?.map(|rules| rules.capture(after, &geometry)).transpose()?;
     let reach = context.as_ref().map_or(clearance, |context| context.max_clearance(clearance));
     let reach = geometry.items.iter().map(|item| item.local_clearance_nm).fold(reach, i64::max);
-    let index_of =
-        |items: &[super::clearance::Object]| items.iter().enumerate().map(|(i, item)| (item.name.clone(), i)).collect::<BTreeMap<_, _>>();
+    let index_of = |items: &[super::clearance::Object]| items.iter().enumerate().map(|(i, item)| (item.name.clone(), i)).collect::<BTreeMap<_, _>>();
     let (after_index, before_index) = (index_of(geometry.items.as_slice()), index_of(source.items.as_slice()));
     let origins: BTreeMap<String, Vec<String>> =
         arcs.iter().map(|(id, _, tracks)| (id.to_string(), tracks.iter().map(Uuid::to_string).collect())).collect();
@@ -732,11 +722,8 @@ fn check_candidate(
             keep(format!("pad {} of {}", key.1, key.0), was, now)?;
         }
     }
-    let objects = [
-        ("track", &old.copper.tracks, &new.copper.tracks),
-        ("via", &old.copper.vias, &new.copper.vias),
-        ("arc", &old.copper.arcs, &new.copper.arcs),
-    ];
+    let objects =
+        [("track", &old.copper.tracks, &new.copper.tracks), ("via", &old.copper.vias, &new.copper.vias), ("arc", &old.copper.arcs, &new.copper.arcs)];
     for (kind, before_map, after_map) in objects {
         for (id, &was) in before_map {
             if removed.contains(id) {
@@ -760,8 +747,7 @@ impl Session {
         self.validate_project_command(ROUND_CORNERS, params)?;
         self.check_revision(params)?;
         let radius = Radius::parse(params)?;
-        let selected: Vec<Uuid> =
-            serde_json::from_value(params["tracks"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+        let selected: Vec<Uuid> = serde_json::from_value(params["tracks"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
         let dry_run = params["dry_run"].as_bool() == Some(true);
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;

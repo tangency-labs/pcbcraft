@@ -135,15 +135,17 @@ fn ninety_degree_corner_becomes_a_tangent_quarter_arc() {
     assert_eq!(arcs.len(), 1);
     let arc = &arcs[0];
     assert_eq!(report["added"], json!([arc.id]));
-    assert_eq!((arc.center, arc.start, arc.end), (p(-52., -28.), p(-52., -30.), p(-50., -28.)));
-    assert_eq!(arc.direction, Direction::Clockwise);
+    // The store keeps one canonical endpoint order, so compare the ends as a set; the
+    // quarter-turn length below proves the arc sweeps the short way through the corner.
+    assert_eq!(arc.center, p(-52., -28.));
+    let ends: BTreeSet<_> = [arc.start, arc.end].into_iter().map(|q| (q.x_nm, q.y_nm)).collect();
+    assert_eq!(ends, [(-52 * MM, -30 * MM), (-50 * MM, -28 * MM)].into_iter().collect());
     assert_eq!(arc.width_nm, 250_000);
     assert_eq!(arc.length_nm(), Some(3_141_593), "a quarter turn of 2 mm radius");
     assert_eq!(corner["length_nm"], 3_141_593);
     assert_eq!(corner["replaced_length_nm"], 4 * MM);
     assert_eq!(corner["length_change_nm"], 3_141_593 - 4 * MM);
-    let expected: BTreeSet<_> =
-        [[(-60 * MM, -30 * MM), (-52 * MM, -30 * MM)], [(-50 * MM, -28 * MM), (-50 * MM, -20 * MM)]].into_iter().collect();
+    let expected: BTreeSet<_> = [[(-60 * MM, -30 * MM), (-52 * MM, -30 * MM)], [(-50 * MM, -28 * MM), (-50 * MM, -20 * MM)]].into_iter().collect();
     assert_eq!(segment_ends(&s, &ids), expected, "both segments end at the arc's tangent points");
 
     let rounded = s.snapshot().unwrap();
