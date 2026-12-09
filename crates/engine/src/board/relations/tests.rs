@@ -1850,16 +1850,15 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
     }
 }
 
-/// Compare the complete retained v1 base and require the only changes to existing engine
-/// contracts to be optional ECO, dry-run, design-check paging and drill-spacing inputs,
-/// optional circular arc selection lists, the additive `segment_widths_nm` guard on
-/// `pcb.add_tracks`, and the ignored inspection-only arc record fields. The fixture is the exact
-/// main snapshot at `076617f63e8d`.
+/// Check that existing contracts differ from the retained base only in the compatibility
+/// cases below, including the additive `segment_widths_nm` guard on `pcb.add_tracks`. The
+/// fixture starts at the `076617f63e8d` pre-relations snapshot and includes the API version 2
+/// update and `annotate.preview.options`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
     use sha2::{Digest, Sha256};
     let frozen = include_bytes!("base-command-contracts.json");
-    assert_eq!(format!("{:x}", Sha256::digest(frozen)), "f7777bc639423be298bc4de8facc46a8496a9e0e4af71284570953ec1c509f12");
+    assert_eq!(format!("{:x}", Sha256::digest(frozen)), "eb8b26560c267d3c5222ed95972591961326061b0836bac70dc807ee39a9b8a4");
     let base: Value = serde_json::from_slice(frozen).unwrap();
     let current: Value = serde_json::from_str(include_str!("../../../../../docs/schemas/command-contracts.json")).unwrap();
     let described: Vec<_> = crate::CATALOG.iter().map(crate::Command::to_json).collect();
@@ -1889,6 +1888,12 @@ fn a_eco_compat_exact_base_command_contracts() {
         }
         let props = now["params"]["properties"].as_object_mut().unwrap();
         match name.as_str() {
+            crate::library::check::CHECK => {
+                // The optional mixed-contact warning (#968) adds one severity override. Only that
+                // rule is removed, so any other change to the check's contract still shows as drift.
+                let severity = props["severity"]["properties"].as_object_mut().unwrap();
+                assert!(severity.remove("symbol.contact.mixed").is_some());
+            }
             update::PREVIEW_UPDATE => {
                 assert!(props.remove("remap_choices").is_some());
             }
@@ -1912,6 +1917,12 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::board::rules::SET_RULES => {
                 assert!(props.remove("hole_spacing").is_some());
             }
+            // Optional solder mask entries added to the shared stackup schema (#907).
+            board::identity::CREATE_BOARD | crate::INITIALIZE_BOARD_SETUP | crate::PREVIEW_BOARD_SETUP | crate::SET_BOARD_SETUP => {
+                let stackup = props["setup"]["properties"]["stackup"]["properties"].as_object_mut().unwrap();
+                assert!(stackup.remove("front_solder_mask").is_some());
+                assert!(stackup.remove("back_solder_mask").is_some());
+            }
             board::arc::SET_ARCS => {
                 // Inspection-only arc fields are accepted and ignored on replacement (#925). The
                 // list is spelled out so a new field in the implementation still shows as drift,
@@ -1920,6 +1931,25 @@ fn a_eco_compat_exact_base_command_contracts() {
                 for field in ["net", "net_id", "net_status", "connected_to_pad", "geometry_error"] {
                     assert_eq!(item.remove(field), Some(json!({})), "{field}");
                 }
+            }
+            // Optional multi-unit placement (#917): which units, columns and the gap between them.
+            crate::part_instances::PLACE_PART => {
+                for field in ["units", "columns", "spacing_nm"] {
+                    assert!(props.remove(field).is_some(), "{field}");
+                }
+            }
+            crate::no_connect::SET => {
+                // Bulk marking (#918): optional `targets` lists the frozen `target` objects, and
+                // `target` is optional because either form may be sent; a top-level `oneOf`
+                // requires exactly one of them. Nothing else changes.
+                let targets = props.remove("targets").expect("targets");
+                let items = json!({"oneOf": prior["params"]["properties"]["target"]["oneOf"]});
+                assert_eq!(targets, json!({"type":"array","minItems":1,"maxItems":4096,"items":items}));
+                let exclusive = now["params"].as_object_mut().unwrap().remove("oneOf");
+                assert_eq!(exclusive, Some(json!([{"required":["target"]},{"required":["targets"]}])));
+                let required = now["params"]["required"].as_array_mut().unwrap();
+                assert!(!required.contains(&json!("target")));
+                required.insert(1, json!("target"));
             }
             // Optional global label shape (#876): one of five strings, or null to clear it.
             crate::net_labels::ADD | crate::net_labels::SET => {

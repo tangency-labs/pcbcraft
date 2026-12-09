@@ -3,9 +3,11 @@ mod arcs;
 
 use std::io::Cursor;
 
+mod catalog_cache;
 mod command_api;
 #[cfg(not(target_arch = "wasm32"))]
 mod library_updates;
+mod pin_contacts;
 
 use pcbcraft_engine::{CONNECT_PINS, PLACE_RESISTOR, PLACE_SYMBOL, Session};
 use serde_json::{Value, json};
@@ -575,6 +577,26 @@ fn server() -> Server {
     Server::new(Box::new(Headless::default()))
 }
 
+/// Headless model import preparation returns its record and asset identity with inspection
+/// disabled, leaves the project unchanged and never echoes the STEP bytes.
+#[test]
+fn model_import_preparation_mcp_returns_the_record_and_asset_identity() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mut s = server();
+    let initial = body(&call(&mut s, "execute", json!({"command":"project.new","params":{}})));
+    let manifest = pcbcraft_engine::authoring::publishing::new_library("workshop", "Workshop", "MIT").unwrap();
+    let step = include_bytes!("../../geometry/tests/fixtures/step/box.step");
+    let metadata = json!({"id":"box","name":"Box","license":"CC0-1.0","redistribution":"allowed","source":{"kind":"original","reference":"pcbcraft","locator":"tests"}});
+    let params = json!({"documents":{"library.json":manifest},"metadata":metadata,"step_base64":STANDARD.encode(step)});
+    let result = body(&call(&mut s, "execute", json!({"command":"library.prepare_model_import","params":params,"inspect":false})));
+    assert_eq!(result["address"], json!({"library":"workshop","id":"box","revision":1}));
+    assert_eq!(result["asset"]["size_bytes"], step.len());
+    assert_eq!(result["saved"], false);
+    assert!(result["documents"]["models/box-r1.json"].is_string(), "{result}");
+    assert!(result.get("step_base64").is_none());
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), initial);
+}
+
 /// Native publication preparation returns transported documents even with inspection disabled;
 /// it never accepts a filesystem destination or reports a successful durable save.
 #[test]
@@ -1075,6 +1097,7 @@ fn native_source_search_and_placement_share_the_mcp_session() {
         "library.list_sources",
         "library.load_source",
         "library.parse_quantity",
+        "library.prepare_model_import",
         "library.prepare_part_publication",
         "library.prepare_publication",
         "library.preview_adoption",
@@ -1302,14 +1325,13 @@ fn discovery_reports_the_api_version_and_catalog_revision() {
     assert_eq!(failed["structuredContent"]["error"]["code"], "unknown_command");
 }
 
-/// Net appearance commands are backward-compatible catalog additions: discovery keeps API version
-/// 1, publishes their full patch schema, and the catalog revision still changes when they are absent.
+/// Net appearance commands are catalog additions: discovery reports the current API version,
+/// publishes their full patch schema, and reports a different catalog revision without them.
 #[test]
-fn net_appearance_commands_are_version_one_catalog_additions() {
+fn net_appearance_commands_are_catalog_additions() {
     use pcbcraft_engine::command_api::{COMMAND_API_VERSION, catalog_revision};
     use pcbcraft_engine::nets::{INSPECT_APPEARANCE, MAX_PROPERTY_TARGETS, SET_APPEARANCE, SET_PROPERTIES};
 
-    assert_eq!(COMMAND_API_VERSION, 1);
     let mut s = server();
     let listed = call(&mut s, "list_commands", json!({"detail": true}));
     assert_eq!(listed["structuredContent"]["command_api_version"], json!(COMMAND_API_VERSION));
@@ -1601,6 +1623,8 @@ fn failures_carry_published_codes_and_details() {
         code(&call(&mut s, "execute", json!({"command": "view.fit", "params": {"view": 0}})), "this MCP session has none"),
         "needs_live_editor"
     );
+    let import = json!({"command": "app.library_import_model", "params": {"source": "workshop", "path": "/tmp/box.step"}});
+    assert_eq!(code(&call(&mut s, "execute", import), "this MCP session has none"), "needs_live_editor");
     assert_eq!(code(&call(&mut s, "inspect_editor", json!({})), "this MCP session has none"), "needs_live_editor");
     assert_eq!(code(&call(&mut s, "cross_probe", json!({})), "provide either a terminal or a pad"), "invalid_params");
     assert_eq!(body(&call(&mut s, "inspect_project", json!({})))["revision"], revision);
@@ -2420,6 +2444,31 @@ fn mcp_slides_wire_segments_and_rejects_stale_retries() {
     assert_eq!(undone["project"], drawn["project"]);
 }
 
+/// A T-join over MCP with `inspect: false` names the split wire and its pieces, so the next
+/// join targets a returned ID without reading the project back.
+#[test]
+fn mcp_draw_wire_reports_split_wires_without_inspection() {
+    let mut server = server();
+    body(&call(&mut server, "execute", json!({"command":"project.new","params":{"name":"Bus"}})));
+    let point = |x: i64, y: i64| json!({"x_nm":x * 1_270_000,"y_nm":y * 1_270_000});
+    let mut draw = |from: Value, to: Value, revision: &Value| {
+        body(&call(
+            &mut server,
+            "execute",
+            json!({"command":pcbcraft_engine::DRAW_WIRE,"params":{"from":from,"to":to,"bends":[],"expected_revision":revision},"inspect":false}),
+        ))
+    };
+    let bus = draw(point(0, 0), point(40, 0), &json!(1));
+    assert!(bus.get("project").is_none());
+    let wire = bus["wire_changes"]["created"][0]["wire"].clone();
+    let joined = draw(json!({"wire":wire,"at":point(10,0)}), point(10, 6), &bus["revision"]);
+    let split = &joined["wire_changes"]["split"][0];
+    assert_eq!(split["wire"], wire);
+    let right = split["into"].as_array().unwrap().iter().find(|piece| piece["wire"] != wire).unwrap()["wire"].clone();
+    let again = draw(json!({"wire":right,"at":point(20,0)}), point(20, 6), &joined["revision"]);
+    assert_eq!(again["wire_changes"]["split"][0]["wire"], right);
+}
+
 /// Headless MCP discovers the strict attachment schema and connects explicit endpoints through
 /// the shared command; stale retries fail without affecting the one-step undo history.
 #[test]
@@ -2481,7 +2530,7 @@ fn mcp_can_disable_automatic_healing_and_heal_later() {
 }
 
 /// MCP previews a wire cleanup without editing, applies the same routes and undoes them in
-/// one step.
+/// one step. Both replies list no obstructed wires.
 #[test]
 fn mcp_previews_and_applies_wire_cleanup() {
     let mut server = server();
@@ -2498,9 +2547,11 @@ fn mcp_previews_and_applies_wire_cleanup() {
     assert_eq!(report["wire_cleanup"]["before"]["bends"], 4);
     assert_eq!(report["wire_cleanup"]["after"], json!({"bends":0,"crossings":0,"length_nm":12_700_000}));
     assert_eq!(report["wire_cleanup"]["wires"][0]["after"], json!([p(0, 0), p(10, 0)]));
+    assert_eq!(report["wire_cleanup"]["obstructed"], json!([]));
     assert_eq!(body(&call(&mut server, "inspect_project", json!({})))["project"], drawn["project"]);
     let cleaned = body(&call(&mut server, "execute", json!({"command":clean,"params":{"items":items,"expected_revision":drawn["revision"]}})));
     assert_eq!(cleaned["project"]["schematic"]["wires"][0]["bends"], json!([]));
+    assert_eq!(cleaned["wire_cleanup"], json!({"obstructed":[]}));
     let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
     assert_eq!(undone["project"], drawn["project"]);
 }
@@ -2663,6 +2714,8 @@ fn mcp_branches_into_wire_segments_and_heals_selection() {
         "params":{"from":point(10,10),"to":{"wire":wire,"at":point(10,0)},"bends":[],"expected_revision":state["revision"]}}),
     ));
     assert_eq!(state["project"]["schematic"]["wires"].as_array().unwrap().len(), 3);
+    // Only the draw reply reports its wire changes; the inspection is otherwise the same.
+    assert!(state.as_object_mut().unwrap().remove("wire_changes").is_some());
     let request = json!({"command":command,"params":{"items":{"symbols":[],"wires":[wire]},"expected_revision":state["revision"]}});
     let healed = body(&call(&mut server, "execute", request.clone()));
     assert_eq!(healed, state, "this branch is already normalized");
@@ -2778,6 +2831,47 @@ fn footprint_assignment_is_discoverable_and_separate_from_placement() {
     );
     assert_eq!(stale["isError"], true);
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), body(&placed));
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({"board_view":"compatibility"}))), body(&placed));
+}
+
+/// `inspect_project` places footprints under the addressed board on request, without the
+/// compatibility copy; an unknown `board_view` is refused rather than falling back.
+#[test]
+fn inspect_project_board_view_moves_footprints_to_the_addressed_board() {
+    use pcbcraft_engine::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT};
+    let mut s = server();
+    call(&mut s, "execute", json!({"command":"project.new","params":{"create_board":true}}));
+    call(&mut s, "execute", json!({"command":PLACE_RESISTOR,"params":{"x_nm":0,"y_nm":0,"expected_revision":1}}));
+    let before = body(&call(&mut s, "inspect_project", json!({})));
+    let component = before["project"]["components"][0]["id"].clone();
+    let package = before["footprint_catalog"].as_array().unwrap().iter().find(|p| p["id"] == "resistor-0402").unwrap();
+    call(
+        &mut s,
+        "execute",
+        json!({"command":ASSIGN_FOOTPRINT,"params":{
+        "component":component,"library":package["library"],"definition":package["id"],"definition_revision":package["revision"],
+        "mapping":{"1":"1","2":"2"},"expected_revision":2}}),
+    );
+    let placed = body(&call(
+        &mut s,
+        "execute",
+        json!({"command":PLACE_ASSIGNED_FOOTPRINT,"params":{"component":component,"x_nm":0,"y_nm":0,"expected_revision":3}}),
+    ));
+    let footprints = &placed["project"]["board"]["footprints"];
+    assert_eq!(footprints.as_array().unwrap().len(), 1);
+    assert!(placed["project"]["boards"][0].get("footprints").is_none());
+
+    let boards = body(&call(&mut s, "inspect_project", json!({"board_view":"boards"})));
+    assert_eq!(&boards["project"]["boards"][0]["footprints"], footprints);
+    assert!(boards["project"]["board"].get("footprints").is_none());
+    assert_eq!(boards["project"]["board"]["assignments"], placed["project"]["board"]["assignments"]);
+    let both = body(&call(&mut s, "inspect_project", json!({"board_view":"both"})));
+    assert_eq!(&both["project"]["boards"][0]["footprints"], footprints);
+    assert_eq!(&both["project"]["board"]["footprints"], footprints);
+
+    let refused = call(&mut s, "inspect_project", json!({"board_view":"board"}));
+    assert_eq!(refused["isError"], true);
+    assert_eq!(refused["structuredContent"]["error"]["code"], "invalid_params");
 }
 
 /// Headless clients start schematic-only and create the same addressed board as the GUI.
@@ -3794,6 +3888,93 @@ fn merging_tracks_over_mcp_returns_the_diff() {
     assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
 }
 
+/// Headless and live dispatch both list `pcb.replace_track_path` and answer it with the same
+/// removed/added report when inspection is suppressed; one Undo restores the original run.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn replacing_a_track_path_matches_over_headless_and_live() {
+    use crate::{
+        Backend,
+        live::{Editor, call_editor},
+    };
+    struct OpenEditor(Session);
+    impl Editor for OpenEditor {
+        /// The live dispatcher uses this same command session.
+        fn session(&mut self) -> &mut Session {
+            &mut self.0
+        }
+        /// This fixture has no modal interaction.
+        fn refusal(&self, _command: &str) -> Option<String> {
+            None
+        }
+        /// The fixture exposes engine commands only.
+        fn window_commands(&self) -> Vec<Value> {
+            vec![]
+        }
+        /// No editor-local state participates in a track edit.
+        fn inspect(&self) -> Value {
+            json!({})
+        }
+        /// A mistaken window dispatch fails explicitly with an unavailable failure.
+        fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), crate::Failure> {
+            Err("not a window operation".into())
+        }
+    }
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":setup.revision()})).unwrap();
+    let board = setup.project().unwrap().board_target().unwrap();
+    let layer = setup
+        .project()
+        .unwrap()
+        .board_view(board)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+        .unwrap()
+        .id;
+    let route = json!({"board":board.board,"layer":layer,"width_nm":250_000,
+        "points":[{"x_nm":0,"y_nm":0},{"x_nm":6_000_000,"y_nm":0}],"expected_revision":setup.revision()});
+    setup.apply(pcbcraft_engine::ADD_TRACKS, &route).unwrap();
+    let track = setup.project().unwrap().board_view(board).unwrap().tracks()[0].id;
+    let snapshot = setup.snapshot().unwrap();
+    let mut headless = Headless::with_project(snapshot.clone());
+    let mut live = Session::default();
+    live.open_snapshot(snapshot);
+    let mut editor = OpenEditor(live);
+    let listed = |commands: Value| commands.as_array().unwrap().iter().any(|c| c["id"] == pcbcraft_engine::REPLACE_TRACK_PATH);
+    assert!(listed(headless.call("engine.commands", json!({})).unwrap()));
+    assert!(listed(call_editor(&mut editor, &json!({"method":"engine.commands","params":{}})).unwrap()));
+    let before = headless.call("project.inspect", json!({})).unwrap();
+    let meander = json!([{"x_nm":0,"y_nm":0},{"x_nm":2_000_000,"y_nm":0},{"x_nm":2_000_000,"y_nm":1_000_000},
+        {"x_nm":4_000_000,"y_nm":1_000_000},{"x_nm":4_000_000,"y_nm":0},{"x_nm":6_000_000,"y_nm":0}]);
+    let params = json!({"board":board.board,"tracks":[track],"points":meander,"expected_revision":before["revision"]});
+    let request = json!({"command":pcbcraft_engine::REPLACE_TRACK_PATH,"params":params,"inspect":false});
+    let from_headless = headless.call("engine.execute", request.clone()).unwrap();
+    let from_live = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
+    for reply in [&from_headless, &from_live] {
+        assert_eq!(reply["replace_track_path"]["removed"], json!([track]), "{reply}");
+        assert_eq!(reply["replace_track_path"]["added"].as_array().unwrap().len(), 5);
+        assert!(reply.get("project").is_none(), "inspect: false returns the report alone");
+    }
+    assert_eq!(from_headless["revision"], from_live["revision"]);
+    let undone = headless.call("engine.execute", json!({"command":"edit.undo","params":{}})).unwrap();
+    assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
+}
+
+/// The largest `pcb.replace_track_path` report, a run of the most tracks a board holds replaced
+/// by the longest path, fits the live editor's reply frame.
+#[test]
+fn the_largest_track_path_report_fits_the_live_reply_limit() {
+    let id = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+    let removed = vec![id; pcbcraft_engine::board::track::MAX_TRACKS];
+    let added = vec![id; pcbcraft_engine::board::track::MAX_PATH_POINTS - 1];
+    let reply = json!({"result":{"revision":u64::MAX,"replace_track_path":{"dry_run":false,"removed":removed,"added":added,
+        "segments":added.len(),"layer":id,"width_nm":pcbcraft_engine::board::track::MAX_WIDTH_NM}}});
+    assert!(serde_json::to_vec(&reply).unwrap().len() <= crate::live::MAX_REPLY_BYTES);
+}
+
 /// The largest merge report the engine accepts still fits the live editor's reply frame with
 /// its wrapper, so a merge is never published and then refused by the transport.
 #[test]
@@ -4089,6 +4270,114 @@ fn connected_shove_drag_over_mcp_matches_the_editor_command() {
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), dragged);
     let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
     assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
+}
+
+/// MCP `pcb.edit_outline_corners` supports contract discovery, dry-run preview and commit with
+/// `inspect:false`, single-step undo, and atomic stale/geometry refusals.
+#[test]
+fn edit_outline_corners_mcp_supports_dry_run_commit_inspect_false_and_refusals() {
+    let mut s = server();
+    let described = body(&call(&mut s, "describe_command", json!({"command": pcbcraft_engine::EDIT_OUTLINE_CORNERS})));
+    assert_eq!(described["id"], pcbcraft_engine::EDIT_OUTLINE_CORNERS);
+
+    let created = body(&call(&mut s, "execute", json!({"command": "project.new", "params": {"create_board": true}})));
+    let outline_layer =
+        created["project"]["boards"][0]["layers"].as_array().unwrap().iter().find(|layer| layer["purpose"] == "outline").unwrap()["id"].clone();
+    let added = body(&call(
+        &mut s,
+        "execute",
+        json!({
+            "command": pcbcraft_engine::ADD_DRAWING,
+            "params": {
+                "expected_revision": created["revision"],
+                "layer": outline_layer,
+                "points": [
+                    {"x_nm": 0, "y_nm": 0},
+                    {"x_nm": 20_000_000, "y_nm": 0},
+                    {"x_nm": 20_000_000, "y_nm": 10_000_000},
+                    {"x_nm": 0, "y_nm": 10_000_000}
+                ],
+                "closed": true
+            }
+        }),
+    ));
+    let rev = added["revision"].as_u64().unwrap();
+    let drawing = added["project"]["boards"][0]["drawings"][0]["id"].clone();
+
+    // Dry-run with inspect:false retains outline_corners and leaves revision unchanged.
+    let preview = call(
+        &mut s,
+        "execute",
+        json!({
+            "command": pcbcraft_engine::EDIT_OUTLINE_CORNERS,
+            "inspect": false,
+            "params": {
+                "expected_revision": rev,
+                "drawing": drawing,
+                "style": "chamfer",
+                "size_nm": 2_000_000,
+                "corners": [0],
+                "dry_run": true
+            }
+        }),
+    );
+    assert_ne!(preview["isError"], true, "{preview}");
+    let preview_body = body(&preview);
+    assert_eq!(preview_body["revision"], rev);
+    assert!(preview_body.get("project").is_none());
+    assert_eq!(preview_body["outline_corners"]["dry_run"], true);
+    assert_eq!(preview_body["outline_corners"]["corners"], json!([0]));
+    assert_eq!(preview_body["outline_corners"]["after"].as_array().unwrap().len(), 5);
+
+    // Refusals: stale revision and distance too long.
+    let stale = call(
+        &mut s,
+        "execute",
+        json!({
+            "command": pcbcraft_engine::EDIT_OUTLINE_CORNERS,
+            "params": {"expected_revision": rev + 5, "drawing": drawing, "style": "chamfer", "size_nm": 2_000_000}
+        }),
+    );
+    assert_eq!(stale["isError"], true);
+    assert_eq!(stale["structuredContent"]["error"]["code"], "stale_revision");
+
+    let too_long = call(
+        &mut s,
+        "execute",
+        json!({
+            "command": pcbcraft_engine::EDIT_OUTLINE_CORNERS,
+            "params": {"expected_revision": rev, "drawing": drawing, "style": "chamfer", "size_nm": 6_000_000}
+        }),
+    );
+    assert_eq!(too_long["isError"], true);
+    assert_eq!(too_long["structuredContent"]["error"]["code"], "invalid_params");
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({})))["revision"], rev);
+
+    // Commit with inspect:false advances revision and returns outline_corners.
+    let committed = call(
+        &mut s,
+        "execute",
+        json!({
+            "command": pcbcraft_engine::EDIT_OUTLINE_CORNERS,
+            "inspect": false,
+            "params": {
+                "expected_revision": rev,
+                "drawing": drawing,
+                "style": "chamfer",
+                "size_nm": 2_000_000,
+                "corners": [0]
+            }
+        }),
+    );
+    assert_ne!(committed["isError"], true, "{committed}");
+    let committed_body = body(&committed);
+    assert_eq!(committed_body["revision"], rev + 1);
+    assert_eq!(committed_body["outline_corners"]["dry_run"], false);
+    assert_eq!(committed_body["outline_corners"]["after"].as_array().unwrap().len(), 5);
+
+    // Undo restores the 4-vertex rectangle in one step.
+    let undone = body(&call(&mut s, "execute", json!({"command": "edit.undo", "params": {}})));
+    assert_eq!(undone["project"]["boards"][0]["drawings"][0]["points"].as_array().unwrap().len(), 4);
 }
 
 /// `describe_commands` returns descriptors in the requested order with the same metadata as

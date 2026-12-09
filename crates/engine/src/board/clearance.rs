@@ -84,6 +84,10 @@ impl Authority {
     pub(crate) fn view(&self) -> Option<BoardView<'_>> {
         self.snapshot.board_view(self.target)
     }
+    /// Check whether two captures address the same board in the same open session.
+    pub(super) fn same_open_board(&self, other: &Self) -> bool {
+        self.target == other.target && self.opening == other.opening && Arc::ptr_eq(&self.session, &other.session)
+    }
     /// Prepare footprint routing restrictions once for each captured geometry authority.
     fn route_keepouts(&self) -> Result<&CopperKeepouts, CommandError> {
         self.route_keepouts
@@ -210,10 +214,18 @@ pub struct Results {
     pub probe_rules: Option<super::class_rules::Applied>,
 }
 
+/// Whether prepared geometry represents the complete board or is only suitable for probes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Coverage {
+    Complete,
+    Projection,
+}
+
 /// A prepared query over one immutable board snapshot and its captured per-object requirements.
 /// Local queries reuse a packed index (or a small-board scan); all-board pairs retain their sweep.
 pub struct ClearanceQuery {
     authority: Authority,
+    coverage: Coverage,
     geometry: Arc<BoardGeometry>,
     copper_layers: Vec<Uuid>,
     net_rules: Option<super::class_rules::NetRules>,
@@ -279,13 +291,14 @@ impl Session {
                 effective: rules,
             },
             geometry,
+            if teardrop_projection { Coverage::Projection } else { Coverage::Complete },
         )
     }
 }
 
 impl ClearanceQuery {
-    /// Resolve policy over prepared contacts, preserving the source's session and board authority.
-    pub(super) fn from_geometry(source: &super::work::Source, geometry: Arc<BoardGeometry>) -> Result<Self, CommandError> {
+    /// Resolve policy over prepared contacts, preserving source authority and geometry coverage.
+    fn from_geometry(source: &super::work::Source, geometry: Arc<BoardGeometry>, coverage: Coverage) -> Result<Self, CommandError> {
         let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable".into()))?;
         let rules = source.effective.clone();
         let copper_layers = view.layers().into_iter().filter(|l| l.purpose == super::setup::LayerPurpose::Copper).map(|l| l.id).collect();
@@ -309,6 +322,7 @@ impl ClearanceQuery {
                 route_keepouts: Arc::new(OnceLock::new()),
             },
             geometry,
+            coverage,
             trace_chains: std::sync::Mutex::new(super::track::chains::Cache::default()),
             copper_layers,
             net_rules,
@@ -340,9 +354,19 @@ impl ClearanceQuery {
                 tie_probe_source: false,
                 index: OnceLock::new(),
             }),
+            Coverage::Projection,
         )?;
         query.authority.route_keepouts = self.authority.route_keepouts.clone();
         Ok(query)
+    }
+
+    /// Bind full-board consumers to a canonical capture. An authentic source authority alone
+    /// does not prove coverage: disposable projections retain the same source and revision.
+    pub(super) fn complete_view(&self) -> Result<BoardView<'_>, CommandError> {
+        if self.coverage != Coverage::Complete {
+            return Err(CommandError::InvalidParams("a complete copper query is required, not a projection".into()));
+        }
+        self.authority.view().ok_or_else(|| CommandError::Unavailable("Board unavailable".into()))
     }
 
     /// Share immutable inputs with a topology continuation without retaining the
@@ -350,6 +374,7 @@ impl ClearanceQuery {
     pub(super) fn chain_source(&self) -> Self {
         Self {
             authority: self.authority.clone(),
+            coverage: self.coverage,
             geometry: self.geometry.clone(),
             copper_layers: self.copper_layers.clone(),
             net_rules: self.net_rules.clone(),
@@ -375,6 +400,10 @@ impl ClearanceQuery {
             clearance_nm: authority.clearance_nm,
             rules: authority.rules.clone(),
         }
+    }
+    /// Borrow checking geometry and both connectivity projections from this exact capture.
+    pub(super) fn geometry(&self) -> &BoardGeometry {
+        &self.geometry
     }
     /// Stable pad/track/via order within this snapshot. Indices expire with this authority.
     pub fn objects(&self) -> &[Object] {

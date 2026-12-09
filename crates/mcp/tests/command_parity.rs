@@ -91,6 +91,8 @@ enum Mode {
     Edit,
     /// Request a full result for an authored edit that attaches named report fields to inspection.
     EditWith(&'static [&'static str]),
+    /// An authored edit that returns a named report field alongside the revision without inspection.
+    EditReport(&'static str),
     /// A project parameter edit whose stored values are only visible through `parameter.list`.
     ParameterEdit,
     /// A variant edit whose authored choices are visible through `project.inspect_variants`.
@@ -113,7 +115,8 @@ enum Mode {
     AllocateWith(&'static str, &'static [&'static [&'static str]]),
 }
 use Mode::{
-    Allocate, AllocateWith, CaptureEdit, CaptureRevision, Cut, Edit, EditWith, ParameterEdit, Payload, PreparedClipboard, Read, Revision, VariantEdit,
+    Allocate, AllocateWith, CaptureEdit, CaptureRevision, Cut, Edit, EditReport, EditWith, ParameterEdit, Payload, PreparedClipboard, Read, Revision,
+    VariantEdit,
 };
 
 /// Paths within a group are aliases of one fresh UUID. Different groups may not alias.
@@ -350,6 +353,7 @@ impl Coverage {
                     assert_eq!(before, after, "read-only command {id} changed the project or history");
                 }
                 Edit
+                | EditReport(_)
                 | EditWith(_)
                 | ParameterEdit
                 | VariantEdit
@@ -390,6 +394,11 @@ impl Coverage {
                         assert!(extra.is_some_and(|value| !value.is_null()), "{id} did not return {field}");
                     }
                     assert_eq!(reply, after, "{id} did not return project inspection");
+                }
+                EditReport(field) => {
+                    let extra = reply.as_object_mut().and_then(|object| object.remove(field));
+                    assert!(extra.is_some_and(|value| !value.is_null()), "{id} did not return {field}");
+                    assert_eq!(reply, json!({"revision":after["revision"]}), "{id} did not suppress inspection");
                 }
                 Revision | CaptureRevision | Allocate(_) => {
                     assert_eq!(reply, json!({"revision":after["revision"]}), "{id} did not suppress inspection");
@@ -438,6 +447,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ),
             ("net_classes.inspect", Read, json!({})),
             ("net_classes.resolve", Read, json!({"classes":[]})),
+            ("nets.find_class_candidates", Payload("candidates"), json!({"pattern":"SIG*"})),
             ("parameter.list", Read, json!({"scope":"project"})),
             ("parameter.resolve", Read, json!({"sheet":sheet,"text":"@project.TITLE"})),
             ("parameter.set", ParameterEdit, json!({"scope":"project","name":"TITLE","value":"Parity","expected_revision":null})),
@@ -614,6 +624,11 @@ fn board_cases(coverage: &mut Coverage) {
             ("pcb.delete_drawing", Edit, json!({"drawing":drawing,"expected_revision":null})),
             ("pcb.delete_footprints", Edit, json!({"footprints":[footprint],"expected_revision":null})),
             ("pcb.delete_items", Edit, json!({"items":items,"expected_revision":null})),
+            (
+                "pcb.edit_outline_corners",
+                EditReport("outline_corners"),
+                json!({"drawing":drawing,"style":"chamfer","size_nm":2_000_000,"corners":[0],"expected_revision":null}),
+            ),
             ("pcb.export_fabrication", Payload("fabrication"), json!({})),
             ("pcb.move_items", Revision, json!({"items":items,"dx_nm":2_000_000,"dy_nm":0,"expected_revision":null})),
             (
@@ -625,6 +640,16 @@ fn board_cases(coverage: &mut Coverage) {
                 "pcb.prepare_coordinate_paste",
                 PreparedClipboard { board: true },
                 json!({"text":"0,0\n10,0\n10,5","units":"mm","closed":true,"expected_revision":null}),
+            ),
+            // An applied path edit allocates fresh track IDs that both replies and the UUID-sorted
+            // track list expose, so compare the dry runs: same validation and report, no edit.
+            (
+                "pcb.replace_track_path",
+                Payload("replace_track_path"),
+                json!({"tracks":[track],"points":[
+                    {"x_nm":4_000_000,"y_nm":3_000_000},{"x_nm":5_000_000,"y_nm":4_000_000},
+                    {"x_nm":8_000_000,"y_nm":4_000_000},{"x_nm":9_000_000,"y_nm":3_000_000}
+                ],"dry_run":true,"expected_revision":null}),
             ),
             ("pcb.set_board_setup", Edit, json!({"setup":setup,"expected_revision":null})),
             ("pcb.route_rules", Payload("route_rules"), json!({"layer":copper,"at":a})),
@@ -690,6 +715,24 @@ fn placement_cases(coverage: &mut Coverage) {
     let footprints: Vec<_> = state["project"]["board"]["footprints"].as_array().unwrap().iter().map(|footprint| &footprint["id"]).collect();
     let align = json!({"footprints":footprints,"mode":"top","expected_revision":null});
     coverage.run(&s, &[("pcb.align_footprints", EditWith(&["dragged_tracks", "courtyard_overlaps"]), align)]);
+
+    // Two footprints stacked at one point put each reference over the other's pads and
+    // reference, so tidying them moves at least one reference.
+    let mut stacked = Session::default();
+    stacked.execute("project.new", &json!({"create_board":true})).unwrap();
+    let a = seed(&mut stacked, "schematic.place_resistor", json!({"x_nm":0,"y_nm":0}));
+    let state = seed(&mut stacked, "schematic.place_resistor", json!({"x_nm":10_160_000,"y_nm":0}));
+    let components = [a["project"]["components"][0]["id"].clone(), state["project"]["components"][1]["id"].clone()];
+    let package = state["footprint_catalog"].as_array().unwrap().iter().find(|package| package["id"] == "resistor-0402").unwrap();
+    for component in &components {
+        let assignment = json!({"component":component,"library":package["library"],"definition":package["id"],"definition_revision":package["revision"],"mapping":{"1":"1","2":"2"}});
+        seed(&mut stacked, "pcb.assign_footprint", assignment);
+    }
+    seed(&mut stacked, "pcb.place_assigned_footprint", json!({"component":components[0],"x_nm":0,"y_nm":0}));
+    let state = seed(&mut stacked, "pcb.place_assigned_footprint", json!({"component":components[1],"x_nm":0,"y_nm":0}));
+    let footprints: Vec<_> = state["project"]["board"]["footprints"].as_array().unwrap().iter().map(|footprint| footprint["id"].clone()).collect();
+    let tidy = json!({"footprints":footprints,"include_moved":true,"expected_revision":null});
+    coverage.run(&stacked, &[("pcb.tidy_footprint_references", Edit, tidy)]);
 }
 
 /// Compare variant edits and BOM payloads from a schematic without a board. Seed the first
@@ -784,6 +827,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.add_tracks",
             "pcb.add_via",
             "pcb.check_design",
+            "pcb.check_reference_copper",
             "pcb.delete_tracks",
             "pcb.move_tracks",
             "pcb.reshape_tracks",
@@ -833,6 +877,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
         "no synthetic native library documents, pinned part or publication candidate supplied to these adapters",
         &[
             "library.load_source",
+            "library.prepare_model_import",
             "library.prepare_part_publication",
             "library.prepare_publication",
             "library.preview_pin_remap",
@@ -843,6 +888,11 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
     ),
     ("no synthetic ambiguous net lineage prepared", &["nets.resolve_ambiguity"]),
     ("no authored zone in the board fixture", &["pcb.delete_zones", "pcb.set_zone"]),
+    (
+        "desktop defers matching-group edits to its own edit worker; this harness does not compare that path",
+        &["matching_groups.create", "matching_groups.remove", "matching_groups.update"],
+    ),
+    ("no authored matching group in the board fixture", &["matching_groups.inspect"]),
     ("no authored assembly profile in the board fixture", &["pcb.set_assembly_profile"]),
     (
         "no editable dangling junction, routed segment, corner or explicit healing scenario in the wire fixture",

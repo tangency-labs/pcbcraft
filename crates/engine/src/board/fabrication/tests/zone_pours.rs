@@ -419,7 +419,7 @@ fn read_copper(s: &Session, read: &ReadGerber, frame: crate::board::origin::Fram
                     radius: read.apertures[&code].width as f64 / 2.,
                 });
             }
-            Drawn::Region => panic!("no pad regions on this board"),
+            Drawn::Region | Drawn::Arc => panic!("no pad regions or circular tracks on this board"),
         }
     }
     (pours, objects)
@@ -849,6 +849,42 @@ fn fabrication_writes_only_the_current_pour() {
     refused(&mut s, "Copper zones could not be poured: Kernel refused the pour. Use Pour copper to try again.");
 }
 
+/// A read-only session exports a board whose zones were never poured in one call (#1111). Pour
+/// copper is out of scope there, so the command pours in memory, as `pcb.check_design` does, and
+/// leaves the revision, history, shared snapshot and encoded project documents unchanged.
+#[test]
+fn read_only_export_pours_a_missing_fill_in_memory() {
+    use crate::{SessionScope, persistence::encode_documents};
+    use std::sync::Arc;
+
+    let mut author = notched_board();
+    add_pours(&mut author, Connection::Solid, false);
+    let project = author.snapshot().unwrap();
+    let documents = encode_documents(project.clone()).unwrap();
+    let mut reader = Session::with_scope(SessionScope::ReadOnly);
+    reader.open_snapshot(project.clone());
+    let (revision, root) = (reader.revision(), reader.history_root_revision());
+    let params = json!({});
+    let state = |reader: &mut Session| reader.execute(INSPECT_FILL, &params).unwrap()["zone_fill"]["result"]["state"].clone();
+    assert_eq!(state(&mut reader), "pending");
+    assert!(matches!(reader.execute(REFILL_ZONES, &params), Err(CommandError::OutOfScope { .. })));
+
+    let report = reader.execute(EXPORT_FABRICATION, &params).unwrap_or_else(|error| panic!("{error}"));
+    let top = report["fabrication"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|output| output["name"].as_str().is_some_and(|name| name.ends_with("-Top.gbr")))
+        .expect("top copper");
+    assert!(top["contents"].as_str().unwrap().contains("G36*"), "the pour is written");
+    assert_eq!(state(&mut reader), "ready");
+    assert_eq!(reader.apply(EXPORT_FABRICATION, &params).unwrap(), revision);
+
+    assert_eq!((reader.revision(), reader.history_root_revision()), (revision, root));
+    assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
+    assert_eq!(encode_documents(reader.snapshot().unwrap()).unwrap(), documents);
+}
+
 /// The Manufacturing review opens a package with pours and draws their copper: the marks a pour
 /// adds to each copper layer cover the analytic fill area of that layer, within the display
 /// flattening of arcs.
@@ -897,4 +933,87 @@ fn manufacturing_review_draws_pour_copper() {
             .sum();
         assert!(drawn > 0. && (drawn - exact).abs() <= exact * 1e-4, "layer {index}: drawn {drawn} against {exact}");
     }
+}
+
+/// Adding circular tracks invalidates the cached zone fill until Pour copper runs again; drill-only
+/// recipes stay available while copper export refuses stale pours. After Refill zones, copper
+/// fabrication emits both native circular track strokes and the current arc-aware zone regions,
+/// keeps pad and pour net attributes while omitting routed .N, and opens in Manufacturing review.
+#[test]
+fn circular_tracks_require_current_zone_pour_and_export_after_refill() {
+    use crate::board::arc::{ArcTrack, Direction, SET_ARCS};
+    use std::sync::Arc;
+
+    let mut s = pour_board(Connection::Solid);
+    let board = view(&s).target.board;
+    let [top, _] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    let arc = ArcTrack {
+        id: Uuid::from_u128(0xa1c0),
+        layer: top,
+        width_nm: 200_000,
+        center: at(16 * MM, 27 * MM),
+        start: at(19 * MM, 27 * MM),
+        end: at(16 * MM, 30 * MM),
+        direction: Direction::Clockwise,
+    };
+    s.apply(SET_ARCS, &json!({"board": board, "expected_revision": s.revision(), "arcs": [arc]})).unwrap();
+
+    let params = json!({"board": board});
+    let revision = s.revision();
+    let snapshot = s.snapshot().unwrap();
+    assert_eq!(s.execute(INSPECT_FILL, &params).unwrap()["zone_fill"]["result"]["state"], "pending");
+    let pending = "Copper zones are not poured for the current board yet. Use Pour copper";
+    for error in [s.export_fabrication_archive(&params).unwrap_err(), s.execute(EXPORT_FABRICATION, &params).unwrap_err()] {
+        assert!(matches!(&error, CommandError::Unavailable(message) if message.contains(pending)), "{error:?}");
+    }
+    let drill_only = json!({
+        "board": board,
+        "configuration": {
+            "name": "Drill",
+            "board": board,
+            "units": "mm",
+            "file_stem": "drill",
+            "gerber_layers": [],
+            "drill": true,
+        },
+    });
+    let drill_files = s.export_fabrication(&drill_only).unwrap();
+    assert_eq!(drill_files.len(), 1);
+    assert!(drill_files[0].name.ends_with(".drl"));
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()), "refusal and drill-only export edit nothing");
+
+    assert_eq!(s.execute(REFILL_ZONES, &params).unwrap()["zone_fill"]["result"]["state"], "ready");
+    let outputs = view(&s).fabrication_outputs().unwrap();
+    let read = read_gerber(&outputs, TOP_COPPER);
+    assert_eq!(
+        read.arcs,
+        [ReadArc { start: at(19 * MM, -27 * MM), end: at(16 * MM, -30 * MM), center: at(16 * MM, -27 * MM), clockwise: true, width: 200_000 }]
+    );
+    assert!(!read.pours.is_empty(), "arc-aware zone pours are emitted on top copper");
+    let routed_nets: Vec<_> = read
+        .objects
+        .iter()
+        .zip(&read.drawn)
+        .filter(|(_, drawn)| matches!(drawn, Drawn::Stroke(..) | Drawn::Arc))
+        .map(|((_, object), _)| object.net.as_deref())
+        .collect();
+    assert!(!routed_nets.is_empty());
+    assert!(routed_nets.iter().all(Option::is_none), "routed .N stays omitted on arc boards: {routed_nets:?}");
+    let pour_nets: Vec<_> = read
+        .objects
+        .iter()
+        .zip(&read.drawn)
+        .filter(|(_, drawn)| matches!(drawn, Drawn::Pour(_)))
+        .map(|((_, object), _)| object.net.as_deref())
+        .collect();
+    assert!(!pour_nets.is_empty());
+    assert!(pour_nets.iter().all(|net| net.is_some_and(|name| !name.is_empty())), "pour regions keep authored net names: {pour_nets:?}");
+    assert!(read.objects.iter().filter(|(function, _)| *function == Some("SMDPad,CuDef")).all(|(_, object)| object.net.is_some()));
+
+    let archive = s.export_fabrication_archive(&params).unwrap();
+    let package = review::Package::read(archive.bytes()).expect("Manufacturing opens arc+pour package");
+    let top_layer = package.layers.iter().find(|layer| layer.role == review::LayerRole::TopCopper).unwrap();
+    assert!(top_layer.marks.iter().any(|mark| matches!(mark, review::Mark::Stroke { diameter_nm: 200_000, .. })));
+    assert!(top_layer.marks.iter().any(|mark| matches!(mark, review::Mark::Polygon(_))));
 }

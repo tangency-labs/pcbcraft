@@ -57,6 +57,8 @@ pub enum ToolIcon {
     Pad,
     Line,
     Rectangle,
+    /// Chamfered outline corner glyph (two straight edges joined by a bevel).
+    Chamfer,
     Circle,
     Subsheet,
     Power,
@@ -1468,6 +1470,22 @@ pub fn floating_card_width(
     floating_card_body(ui, id, title, area, collapsed, right, width, None, add)
 }
 
+/// Anchor a sized workspace card with a named collapse/expand action in either orientation.
+#[allow(clippy::too_many_arguments)]
+pub fn named_floating_card_width(
+    ui: &Ui,
+    id: egui::Id,
+    title: &str,
+    area: Rect,
+    collapsed: bool,
+    right: bool,
+    width: f32,
+    header: &str,
+    add: impl FnOnce(&mut Ui),
+) -> (Rect, bool) {
+    floating_card_body(ui, id, title, area, collapsed, right, width, Some(header), add)
+}
+
 /// Share the layout and collapse response between ordinary and named floating cards.
 #[allow(clippy::too_many_arguments)]
 fn floating_card_body(
@@ -1757,6 +1775,13 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
             for (x, y) in [(10.0, 16.0), (54.0, 16.0), (54.0, 48.0), (10.0, 48.0)] {
                 p.rect_filled(Rect::from_center_size(at(x, y), vec2(7.0, 7.0) * (size / 64.0)), 0, accent);
             }
+        }
+        ToolIcon::Chamfer => {
+            line(&[(12.0, 50.0), (12.0, 26.0)], stroke(4.0, ink));
+            line(&[(26.0, 12.0), (52.0, 12.0)], stroke(4.0, ink));
+            line(&[(12.0, 26.0), (26.0, 12.0)], stroke(4.2, accent));
+            p.circle_filled(at(12.0, 26.0), 3.6 * size / 64.0, accent);
+            p.circle_filled(at(26.0, 12.0), 3.6 * size / 64.0, accent);
         }
         ToolIcon::Select => {
             line(&[(18.0, 8.0), (18.0, 52.0), (30.0, 39.0), (40.0, 56.0), (47.0, 51.0), (36.0, 34.0), (54.0, 32.0), (18.0, 8.0)], stroke(3.5, ink));
