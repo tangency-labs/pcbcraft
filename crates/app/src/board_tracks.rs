@@ -653,6 +653,11 @@ impl State {
     pub(super) fn committing(&self) -> bool {
         self.preparation.committing() || self.planning.committing()
     }
+    /// New copper edits this view has handed to its preparation worker.
+    #[cfg(test)]
+    pub(crate) fn copper_requests(&self) -> usize {
+        self.preparation.requests
+    }
     /// Whether either route planning or copper preparation has an active job to advance.
     #[cfg(all(test, feature = "performance-harness"))]
     pub(crate) fn route_queue_busy(&self) -> bool {

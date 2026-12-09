@@ -193,69 +193,92 @@ impl NudgeBurst {
     }
 }
 
+/// Whether `params` ask [`MOVE_ITEMS`] for a contact-preserving move of tracks and vias only:
+/// `preserve_contacts` is true and every other selection kind is absent or empty. Only the JSON
+/// shape is inspected, so this stays cheap on the input thread; the move itself still parses and
+/// refuses the selection exactly as the synchronous command does. Such moves are prepared off
+/// the input path through the copper-edit job; selections with footprints, graphics, zones or
+/// arcs, and rigid moves, stay on the synchronous command.
+pub(crate) fn is_copper_contact_move(command: &str, params: &Value) -> bool {
+    command == MOVE_ITEMS
+        && params["preserve_contacts"].as_bool() == Some(true)
+        && params["items"].as_object().is_some_and(|items| {
+            items.iter().all(|(kind, ids)| matches!(kind.as_str(), "tracks" | "vias") || ids.as_array().is_some_and(Vec::is_empty))
+        })
+}
+
+/// The validated candidate of a [`MOVE_ITEMS`] edit against `source`, and the footprints it
+/// moves, or `None` when the move changes nothing. Shared by the synchronous command and the
+/// prepared copper-edit job so both publish the same document and refuse with the same errors:
+/// locked geometry, detached contacts (with `preserve_contacts`), shorts, out-of-range points
+/// and invalid references. Reads only `source`; the caller checks the revision and publishes.
+pub(crate) fn move_candidate(source: &Arc<Project>, params: &Value) -> Result<Option<(Project, BTreeSet<String>)>, CommandError> {
+    let target = source.resolve_board(params["board"].as_str())?;
+    let items = BoardSelection::parse(&params["items"]).ok_or_else(|| invalid("Invalid board selection."))?;
+    let delta = Point {
+        x_nm: params["dx_nm"].as_i64().ok_or_else(|| invalid("Invalid X displacement."))?,
+        y_nm: params["dy_nm"].as_i64().ok_or_else(|| invalid("Invalid Y displacement."))?,
+    };
+    let preserve_contacts = params["preserve_contacts"].as_bool() == Some(true);
+    if preserve_contacts {
+        // The nudge contact checker covers pads, straight tracks and vias, not arcs.
+        let view = source.board_view(target).ok_or_else(|| invalid("Board is unavailable."))?;
+        view.require_linear_copper().map_err(CommandError::Unavailable)?;
+    }
+    let plan = MovePlan::new(source.clone(), target, items)?;
+    let candidate = plan.at(delta)?;
+    if Arc::ptr_eq(&candidate, source) {
+        return Ok(None);
+    }
+    let mut next = candidate.as_ref().clone();
+    let reshaped = if preserve_contacts { plan.reshape_tracks(&mut next, delta)? } else { BTreeSet::new() };
+    if preserve_contacts && next.board == source.board {
+        return Ok(None);
+    }
+    let (mut tracks, mut vias) = (next.board.tracks.clone(), next.board.vias.clone());
+    super::track::validate(&next, &mut tracks, &mut vias).map_err(invalid)?;
+    super::arc::validate(&next, &next.board.arcs).map_err(invalid)?;
+    super::track::protect_locked(source, &next)?;
+    let affected: BTreeSet<_> = plan
+        .items
+        .tracks
+        .union(&plan.items.vias)
+        .copied()
+        .chain(plan.items.arcs.iter().copied())
+        .chain(plan.carried.keys().copied())
+        .chain(reshaped)
+        .collect();
+    if preserve_contacts && (!affected.is_empty() || !plan.items.footprints.is_empty()) {
+        let before = source.board_view(target).ok_or_else(|| invalid("Board is unavailable."))?;
+        let after = next.board_view(target).ok_or_else(|| invalid("Board is unavailable."))?;
+        if super::track::loses_contact(before, after, &affected, &plan.items.footprints) {
+            return Err(invalid("This move would detach existing copper. Move the anchor with the selection or choose a different direction."));
+        }
+    }
+    if (!affected.is_empty() || !plan.items.footprints.is_empty())
+        && let Some((a, b)) = super::track::short_for_copper_edit(&next, &affected, &plan.items.footprints).map_err(invalid)?
+    {
+        return Err(invalid(format!("This move would connect nets {a} and {b}.")));
+    }
+    {
+        let board = Arc::make_mut(&mut next.board);
+        board.tracks = tracks;
+        board.vias = vias;
+    }
+    let next = crate::clipboard::validate_candidate(next)?;
+    Ok(Some((next, plan.items.footprints)))
+}
+
 impl Session {
     /// Rebuild against the requested revision and validate the complete translated candidate,
     /// including locked geometry, references and shorts, before one shared history publication.
+    /// A contact-preserving copper-only move ([`is_copper_contact_move`]) is dispatched to the
+    /// prepared copper path instead, which builds its candidate through the same [`move_candidate`].
     pub(crate) fn move_board_items(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let source = self.snapshot().ok_or_else(|| invalid("No project is open."))?;
-        let target = source.resolve_board(params["board"].as_str())?;
-        let items = BoardSelection::parse(&params["items"]).ok_or_else(|| invalid("Invalid board selection."))?;
-        let delta = Point {
-            x_nm: params["dx_nm"].as_i64().ok_or_else(|| invalid("Invalid X displacement."))?,
-            y_nm: params["dy_nm"].as_i64().ok_or_else(|| invalid("Invalid Y displacement."))?,
-        };
-        let preserve_contacts = params["preserve_contacts"].as_bool() == Some(true);
-        if preserve_contacts {
-            // The nudge contact checker covers pads, straight tracks and vias, not arcs.
-            let view = source.board_view(target).ok_or_else(|| invalid("Board is unavailable."))?;
-            view.require_linear_copper().map_err(CommandError::Unavailable)?;
-        }
-        let plan = MovePlan::new(source.clone(), target, items)?;
-        let candidate = plan.at(delta)?;
-        if Arc::ptr_eq(&candidate, &source) {
-            return Ok(());
-        }
-        let mut next = candidate.as_ref().clone();
-        let reshaped = if preserve_contacts { plan.reshape_tracks(&mut next, delta)? } else { BTreeSet::new() };
-        if preserve_contacts && next.board == source.board {
-            return Ok(());
-        }
-        let (mut tracks, mut vias) = (next.board.tracks.clone(), next.board.vias.clone());
-        super::track::validate(&next, &mut tracks, &mut vias).map_err(invalid)?;
-        super::arc::validate(&next, &next.board.arcs).map_err(invalid)?;
-        super::track::protect_locked(&source, &next)?;
-        let affected: BTreeSet<_> = plan
-            .items
-            .tracks
-            .union(&plan.items.vias)
-            .copied()
-            .chain(plan.items.arcs.iter().copied())
-            .chain(plan.carried.keys().copied())
-            .chain(reshaped)
-            .collect();
-        if preserve_contacts && (!affected.is_empty() || !plan.items.footprints.is_empty()) {
-            let before = source.board_view(target).ok_or_else(|| invalid("Board is unavailable."))?;
-            let after = next.board_view(target).ok_or_else(|| invalid("Board is unavailable."))?;
-            if super::track::loses_contact(before, after, &affected, &plan.items.footprints) {
-                return Err(invalid("This move would detach existing copper. Move the anchor with the selection or choose a different direction."));
-            }
-        }
-        if (!affected.is_empty() || !plan.items.footprints.is_empty())
-            && let Some((a, b)) = super::track::short_for_copper_edit(&next, &affected, &plan.items.footprints).map_err(invalid)?
-        {
-            return Err(invalid(format!("This move would connect nets {a} and {b}.")));
-        }
-        {
-            let board = Arc::make_mut(&mut next.board);
-            board.tracks = tracks;
-            board.vias = vias;
-        }
-        let next = crate::clipboard::validate_candidate(next)?;
-        self.change_with_checked_arcs_and_poses(
-            next,
-            plan.items.footprints.iter().filter_map(|id| crate::schematic::wiring::parse_id(id, "footprint-")),
-        )
+        let Some((next, footprints)) = move_candidate(&source, params)? else { return Ok(()) };
+        self.change_with_checked_arcs_and_poses(next, footprints.iter().filter_map(|id| crate::schematic::wiring::parse_id(id, "footprint-")))
     }
 }
 

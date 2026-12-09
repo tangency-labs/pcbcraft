@@ -48,6 +48,10 @@ pub(super) struct Preparation {
     failed: bool,
     retryable_failure: bool,
     pub stale: u64,
+    /// New edits handed to the copper worker, so tests can tell a prepared commit from a
+    /// synchronous one even when the worker finishes within the same frame.
+    #[cfg(test)]
+    pub(super) requests: usize,
 }
 impl std::fmt::Debug for Preparation {
     /// Diagnostics expose lifecycle state, without formatting captured project contents.
@@ -103,6 +107,10 @@ impl Preparation {
             return Err("A copper edit is still preparing; wait for it to finish");
         }
         self.generation = self.generation.wrapping_add(1);
+        #[cfg(test)]
+        {
+            self.requests += 1;
+        }
         self.queue.cancel();
         self.ready = None;
         self.wanted = Some(Wanted { key, generation: self.generation, commit });

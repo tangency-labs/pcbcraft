@@ -1596,8 +1596,28 @@ fn via_track_board<'a>() -> (Harness<'a, PcbApp>, Uuid, Uuid, Point, Point) {
     (h, track, via, far, joint)
 }
 
+/// Run frames until the released copper edit publishes or is refused, and return whether the
+/// release handed a new edit to copper preparation. A small board's job can start and finish
+/// within one frame, so the view's request count is compared rather than its busy state.
+fn settle_copper_release(h: &mut Harness<'_, PcbApp>, revision: u64) -> bool {
+    let requests = h.state().views.active.board.tracks.copper_requests();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        h.step();
+        let state = h.state();
+        if state.session.revision() != revision || state.message.is_some() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the released copper edit did not settle");
+        std::thread::yield_now();
+    }
+    h.run_steps(2);
+    h.state().views.active.board.tracks.copper_requests() > requests
+}
+
 /// Dragging a via moves the track end that sits on it, as an arrow nudge does, in one undo step.
-/// The ghost already shows the attached end following the via before release (#1121).
+/// The ghost already shows the attached end following the via before release (#1121). The
+/// release is validated through copper preparation, off the input path, before publication.
 #[test]
 fn dragging_a_via_keeps_its_track_end_attached() {
     let (mut h, track, via, far, joint) = via_track_board();
@@ -1609,7 +1629,7 @@ fn dragging_a_via_keeps_its_track_end_attached() {
     assert!(stroke_between(&h, far, target), "the preview stretches the attached track to the via");
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "a preview is not an edit");
     h.drop_at(drop);
-    h.run_steps(5);
+    assert!(settle_copper_release(&mut h, revision), "the release is prepared, not run synchronously");
     assert_eq!(h.state().message, None);
     assert_eq!(h.state().session.revision(), revision + 1, "one edit per drag");
     assert_eq!(vias(&h).into_iter().find(|v| v.id == via).unwrap().at, target);
@@ -1666,7 +1686,7 @@ fn m_moving_a_via_keeps_its_track_end_attached() {
     let target = Point { x_nm: 8_890_000, y_nm: -3_810_000 };
     let point = at(&h, target);
     click_canvas_at(&mut h, point);
-    h.run_steps(5);
+    settle_copper_release(&mut h, revision);
     assert_eq!(h.state().message, None);
     assert_eq!(h.state().session.revision(), revision + 1, "one edit per move");
     assert_eq!(vias(&h).into_iter().find(|v| v.id == via).unwrap().at, target);
@@ -1700,7 +1720,7 @@ fn a_via_drag_that_would_join_nets_is_refused() {
     let revision = h.state().session.revision();
     let drop = hold_drag(&mut h, left, right);
     h.drop_at(drop);
-    h.run_steps(5);
+    assert!(settle_copper_release(&mut h, revision), "the refusal comes from copper preparation");
     let message = h.state().message.clone().unwrap_or_default();
     assert!(message.contains("connect nets"), "{message}");
     assert_eq!(h.state().session.revision(), revision, "a refused move makes no edit");

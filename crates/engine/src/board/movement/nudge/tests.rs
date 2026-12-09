@@ -354,6 +354,81 @@ fn refusing_to_detach_fixed_pad_or_via_is_atomic() {
     assert!(message.contains("detach"), "{message}");
 }
 
+/// A contact-preserving move of tracks and vias only is prepared like other copper edits, so the
+/// canvas can validate it off the input path. The synchronous command, a drained prepared job
+/// and `apply` publish byte-identical documents with one undo entry each, and refuse a short
+/// with the same message, no revision and no history. Footprint or rigid moves stay synchronous.
+#[test]
+fn prepared_contact_move_matches_the_synchronous_command() {
+    use super::super::{MOVE_ITEMS, is_copper_contact_move};
+    use crate::board::track::preparation::can_prepare_copper_edit;
+    use crate::persistence::encode_documents;
+    let (mut s, _) = fixture();
+    let (a, b, layer) = {
+        let footprint = view(&s)
+            .footprints()
+            .find(|f| f.pads.len() == 2 && f.pads.iter().all(|pad| pad.net.is_some()) && f.pads[0].net != f.pads[1].net)
+            .unwrap_or_else(|| panic!("fixture footprint with two nets missing"));
+        let Some(crate::board::view::CopperLayers::Resolved { layers, .. }) = &footprint.pads[0].copper_layers else {
+            panic!("fixture pad unresolved")
+        };
+        (footprint.pads[0].center, footprint.pads[1].center, layers[0])
+    };
+    let down = |c: Point| p(c.x_nm, c.y_nm + 10_000_000);
+    edit(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":100_000,"points":[a, down(a)]}));
+    edit(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":100_000,"points":[b, down(b)]}));
+    edit(&mut s, ADD_VIA, json!({"at":down(a),"via_diameter_nm":DEFAULT_VIA_DIAMETER_NM,"via_drill_nm":DEFAULT_VIA_DRILL_NM}));
+    let via = view(&s).vias()[0].id;
+    let footprint = view(&s).footprints().next().unwrap_or_else(|| panic!("fixture footprint missing")).id.clone();
+    let mv = params(&s, json!({"vias":[via]}), 0, 2_540_000);
+    assert!(is_copper_contact_move(MOVE_ITEMS, &mv) && can_prepare_copper_edit(MOVE_ITEMS, &mv));
+    let mut rigid = mv.clone();
+    rigid["preserve_contacts"] = json!(false);
+    let mixed = params(&s, json!({"vias":[via],"footprints":[footprint]}), 0, 2_540_000);
+    assert!(!can_prepare_copper_edit(MOVE_ITEMS, &rigid) && !can_prepare_copper_edit(MOVE_ITEMS, &mixed));
+
+    let base = s.snapshot().unwrap_or_else(|| panic!("missing project"));
+    let original = encode_documents(base.clone()).unwrap_or_else(|e| panic!("{e}"));
+    let gap = (down(b).x_nm - down(a).x_nm, down(b).y_nm - down(a).y_nm);
+    for (dx, dy) in [(0, 2_540_000), gap] {
+        let outcomes: Vec<_> = (0..3)
+            .map(|path| {
+                // Each path starts from the same snapshot and revision in its own session.
+                let mut s = Session::default();
+                s.open_snapshot(base.clone());
+                let (revision, undo) = (s.revision(), s.undo.len());
+                let mv = params(&s, json!({"vias":[via]}), dx, dy);
+                let result = match path {
+                    0 => s.move_board_items(&mv),
+                    1 => s.prepare_copper_edit(MOVE_ITEMS, &mv).and_then(|mut job| {
+                        while !job.step(64) {}
+                        let prepared = job.take_result()?.unwrap_or_else(|| panic!("no prepared move"));
+                        s.commit_copper_edit(prepared).map(|_| ())
+                    }),
+                    _ => s.apply(MOVE_ITEMS, &mv).map(|_| ()),
+                };
+                let documents = encode_documents(s.snapshot().unwrap_or_else(|| panic!("missing project"))).unwrap_or_else(|e| panic!("{e}"));
+                (result.map_err(|error| error.to_string()), s.revision() - revision, s.undo.len() - undo, documents)
+            })
+            .collect();
+        assert!(
+            outcomes.iter().all(|outcome| *outcome == outcomes[0]),
+            "paths disagree for ({dx}, {dy}): {:?}",
+            outcomes.iter().map(|o| (&o.0, o.1, o.2)).collect::<Vec<_>>()
+        );
+        let (result, revisions, undo, documents) = &outcomes[0];
+        if (dx, dy) == gap {
+            assert!(result.as_ref().is_err_and(|message| message.contains("connect nets")), "{result:?}");
+            assert_eq!((*revisions, *undo), (0, 0), "a refused move publishes nothing");
+            assert_eq!(*documents, original);
+        } else {
+            assert_eq!(*result, Ok(()));
+            assert_eq!((*revisions, *undo), (1, 1), "one move is one edit and one undo entry");
+            assert_ne!(*documents, original);
+        }
+    }
+}
+
 /// Each remaining refusal of the reshape leaves the project untouched. A junction asked to follow
 /// a pivoting leg and a moving via at once has no single answer; a selected leg's end held by
 /// the middle of an unselected rail cannot follow the via or pad that moves under it.

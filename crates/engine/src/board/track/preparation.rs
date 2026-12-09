@@ -70,9 +70,11 @@ fn relation_islands_needed(capturing_review: bool, stage: crate::board::relation
             .any(|relations| relations.names_a_footprint_on(&candidate.board))
 }
 
-/// Whether to capture an immutable copper-edit job for these command parameters.
+/// Whether to capture an immutable copper-edit job for these command parameters: the copper
+/// commands of [`is_copper_edit`], a pitch alignment, or a contact-preserving `pcb.move_items`
+/// of tracks and vias only (`board::movement::is_copper_contact_move`).
 pub fn can_prepare_copper_edit(command: &str, params: &Value) -> bool {
-    is_copper_edit(command) || is_pitch_edit(command, params)
+    is_copper_edit(command) || is_pitch_edit(command, params) || crate::board::movement::is_copper_contact_move(command, params)
 }
 
 #[derive(Default)]
@@ -823,6 +825,8 @@ impl CopperEditJob {
     }
     /// Shared native/browser phases use exactly the synchronous command's geometry and short policy.
     /// Added tracks and vias are refused first when they enter a footprint rule area forbidding them.
+    /// A contact-preserving `pcb.move_items` builds and checks its candidate in one phase-0 step
+    /// through the synchronous command's `move_candidate`, then needs only relation contacts.
     fn advance(&mut self, budget: usize) -> Result<bool, CommandError> {
         if self.command == unroute::UNROUTE_CONNECTION && self.phase == 0 {
             return self.advance_unroute(budget);
@@ -862,6 +866,25 @@ impl CopperEditJob {
                     self.moved_footprints = moved;
                     self.candidate = Some(Arc::new(candidate));
                 }
+            }
+            0 if self.command == crate::board::movement::MOVE_ITEMS => {
+                // The synchronous move's own candidate and checks (locks, detachment, shorts),
+                // computed here on the worker; only relation contacts remain for later phases.
+                let Some((candidate, footprints)) = crate::board::movement::move_candidate(&self.context.source.snapshot, &self.params)? else {
+                    self.finish_prepared()?;
+                    return Ok(true);
+                };
+                if !footprints.is_empty() {
+                    return Err(CommandError::Unavailable("footprint moves are not prepared as copper edits".into()));
+                }
+                let candidate = Arc::new(candidate);
+                let relations = self.needs_relation_islands(&candidate);
+                self.candidate = Some(candidate);
+                if !relations {
+                    self.finish_prepared()?;
+                    return Ok(true);
+                }
+                self.relation_only_contacts = true;
             }
             0 => {
                 if self.command == ADD_TRACKS {
