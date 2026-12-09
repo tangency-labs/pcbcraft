@@ -43,3 +43,11 @@ CLI 10.0.8 generated the reference files using
 `kicad-cli pcb export gerbers --layers F.SilkS,B.SilkS --output gerber/ board-text.kicad_pcb`.
 The verification uses those outputs to check the direction of the strokes
 relative to their anchors. PCBcraft uses its bundled stroke font.
+
+`board-text-two-problems.kicad_pcb` and `board-text-logos.kicad_pcb` were made for
+PCBcraft by editing `board-text.kicad_pcb` by hand; KiCad didn't save them. The
+first adds two unrelated problems that block an import, a board-only mounting
+hole whose drill is offset from its pad and a via ending on an inner layer the
+board doesn't have, and a text box an import leaves out. The second adds two
+footprints that hold only a silkscreen line: one whose reference no schematic
+part has, and one with an empty reference.

@@ -137,8 +137,14 @@ pub(crate) const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
 pub(crate) const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
 /// Format 68 vocabulary plus authored length-matching groups.
 pub(crate) const MATCHING_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/71";
-/// Format 71 vocabulary plus a zone's unconnected-island area limit. Written only when a zone
-/// sets the limit, so boards without one keep their earlier format.
+/// Format 71 vocabulary (with matching groups optional) plus `front_solder_mask` or
+/// `back_solder_mask` in `setup.stackup`. Written only when the stackup records either entry, so
+/// boards without one keep their earlier format. Formats 59 through 71 still read the entries
+/// written before this format.
+pub(crate) const SOLDER_MASK_BOARD_FORMAT: &str = "pcbcraft-board/72";
+/// Format 72 vocabulary (matching groups and solder mask entries optional) plus a zone's
+/// unconnected-island area limit. Written only when a zone sets the limit, so boards without one
+/// keep their earlier format.
 pub(crate) const UNCONNECTED_ISLAND_AREA_BOARD_FORMAT: &str = "pcbcraft-board/73";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
@@ -574,6 +580,9 @@ pub fn is_document_path(path: &str) -> bool {
 /// and assembly profile adoptions. Earlier headers refuse via intent.
 /// Board format 25 requires a thermal/insulation material report and accepts assigned vias,
 /// assembly profiles and extended stack fields optionally. Earlier headers refuse the reports.
+/// Board format 72 accepts every format 71 record, with matching groups optional, and requires
+/// a front or back solder mask entry; formats 59 through 68 and 71 also accept the entries, as
+/// saved before format 72 existed.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
@@ -1248,14 +1257,19 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
+    // Format 72 adds only solder mask entries, checked once the setup is decoded below; it
+    // accepts every format 71 record, including matching groups, without requiring one. Format
+    // 73 accepts the format 72 records and requires a zone's unconnected-island area limit.
     let island_area_format = board.format == UNCONNECTED_ISLAND_AREA_BOARD_FORMAT;
+    let solder_mask_format = board.format == SOLDER_MASK_BOARD_FORMAT;
     let matching_group_format = board.format == MATCHING_GROUP_BOARD_FORMAT;
-    let supports_matching_groups = island_area_format || matching_group_format;
-    if (matching_group_format && board.matching_groups.is_none()) || (!supports_matching_groups && board.matching_groups.is_some()) {
+    if (matching_group_format && board.matching_groups.is_none())
+        || (!matching_group_format && !solder_mask_format && !island_area_format && board.matching_groups.is_some())
+    {
         return Err("board.json: matching_groups require board format 71 or later, and format 71 requires matching_groups".into());
     }
     let via_protection_format = board.format == VIA_PROTECTION_BOARD_FORMAT;
-    let supports_via_protection = supports_matching_groups || via_protection_format;
+    let supports_via_protection = island_area_format || solder_mask_format || matching_group_format || via_protection_format;
     let has_via_protection =
         board.via_protection.is_some() || board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.protection.is_some()));
     if (via_protection_format && !has_via_protection) || (!supports_via_protection && has_via_protection) {
@@ -1616,6 +1630,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let setup = match (board.format.as_str(), board.setup) {
         (
             UNCONNECTED_ISLAND_AREA_BOARD_FORMAT
+            | SOLDER_MASK_BOARD_FORMAT
             | MATCHING_GROUP_BOARD_FORMAT
             | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
@@ -1634,6 +1649,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         ) => Some(decode_setup(&value, false)?),
         (
             UNCONNECTED_ISLAND_AREA_BOARD_FORMAT
+            | SOLDER_MASK_BOARD_FORMAT
             | MATCHING_GROUP_BOARD_FORMAT
             | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
@@ -1709,8 +1725,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (MATERIAL_BOARD_FORMAT, Some(value)) => Some(decode_setup(&value, false)?),
         _ => return Err(format!("board.json: unsupported board format or incompatible setup: {}", board.format)),
     };
-    if !has_island_policy && setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask) {
-        return Err(format!("board.json: solder mask stackup entries require board format {CURRENT_BOARD_FORMAT} or later"));
+    // Formats 59 through 68 and 71 keep reading the solder mask entries saved before format 72 existed;
+    // the next save moves such a board to format 72. Format 72 itself requires an entry.
+    let has_solder_mask = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
+    if (!has_island_policy && has_solder_mask) || (solder_mask_format && !has_solder_mask) {
+        return Err(format!(
+            "board.json: solder mask stackup entries require board format {CURRENT_BOARD_FORMAT} or later, and format 72 requires a front or back solder mask entry"
+        ));
     }
     let relations = board
         .relations
@@ -3968,12 +3989,17 @@ impl BoardPlacementFormat {
 }
 
 /// Select the native writer's generation, newest first, so a board without the records a
-/// header needs keeps its earlier format and bytes. Metered writers supply the placement
-/// facts from their existing footprint pass.
+/// header needs keeps its earlier format and bytes. A zone's unconnected-island area limit
+/// needs format 73, which also carries solder mask entries and matching groups; a solder mask
+/// entry needs format 72, which also carries matching groups; otherwise matching groups need format 71, via protection
+/// format 68 and a windowed pad override format 67, so placement facts are always read; metered
+/// writers supply them from their existing footprint pass.
 fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
     let placements = placement_format();
     if board.zones.iter().any(|zone| zone.options.min_unconnected_island_area_nm2 > 0) {
         UNCONNECTED_ISLAND_AREA_BOARD_FORMAT
+    } else if board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask) {
+        SOLDER_MASK_BOARD_FORMAT
     } else if !board.matching_groups.is_empty() {
         MATCHING_GROUP_BOARD_FORMAT
     } else if board.via_protection.is_some() || board.vias.iter().any(|via| via.protection.is_some()) {

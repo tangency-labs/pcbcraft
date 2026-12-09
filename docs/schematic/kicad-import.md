@@ -7,9 +7,11 @@ occurrences of a source sheet. The headless engine command accepts one
 self-contained sheet. The desktop importer and CLI also open standalone routed boards.
 
 The import is exact or refused: a project it produces connects the same pins
-the file describes. Anything that would change a connection refuses the whole
-file, listing up to 20 reasons and then how many more there are ("and N more");
-appearance the native model doesn't hold is left out and listed.
+the file describes. Anything that would change a connection, copper or
+fabrication output refuses the whole import; appearance the native model
+doesn't hold is left out and listed. Each attempt checks everything it can
+and names every problem it finds, so one attempt shows what to fix (see
+[What a refusal lists](#what-a-refusal-lists)).
 
 ## Running it
 
@@ -70,8 +72,11 @@ terminal identity before writing the destination. Footprints explicitly marked
 **Not in schematic** in KiCad, such as mounting holes and fiducials, stay on
 the PCB without creating schematic parts or being removed by Update PCB.
 Unsupported pad geometry, a board-only pad with an explicit net, or an
-unmatched footprint without that designation stops the import with a source
-reference.
+unmatched footprint without that designation refuses the import with a source
+reference. A footprint that holds only drawings and text, such as a logo, is
+the exception: when it has no schematic part and can't be converted, it is left
+out and named in the report instead (see
+[What a refusal lists](#what-a-refusal-lists)).
 
 A standalone board keeps its footprint placements, outline, copper layers, pad
 net assignments, tracks, arcs and supported vias. The project has an empty
@@ -280,6 +285,49 @@ file, sheet occurrence, and contact coordinates.
 | No-connect marks on pins or wire ends | No-connect intent on that terminal or wire end |
 | Sheet text and text boxes | [Text notes](../formats/native-project-storage.md#sheet-text-records), one per line, with the source position, quarter-turn rotation, letter height and horizontal alignment. Lines are 1.61 letter heights apart, KiCad's stroke-font pitch, and top, centre or bottom justification places the whole block. A text box's text is anchored inside its margins, or on its centre when centred, and wrapped at spaces to its width; its border is left out. A box written in the older corner form, `(start ...) (end ...)`, imports as KiCad upgrades it: anchored at its start corner and sized to its end corner, in either order. The margins stay on the box's own sides when the box is turned or its size is negative, and default to half the border width plus 0.75 letter heights. Lines longer than 128 characters wrap at spaces; a line that fits keeps its spaces as written. Hidden or slanted text, heights outside 0.1–10 mm (resized), lines outside the schematic area and lines past a sheet's 256 notes are reported |
 | The paper (`paper`), A4 to A1, landscape or portrait | The sheet's paper and orientation, its top-left corner at the origin the file measures from, so the drawing sits on the paper as in KiCad |
+
+## What a refusal lists
+
+A refusal starts with `This KiCad schematic can't be imported exactly:` or
+`This KiCad board can't be imported exactly:`, then names each blocking problem
+on a `- ` line, addressed by its sheet file and instance path, footprint and pad,
+or routing or Edge.Cuts record. Up to 20 are named, then how many more there are
+("and N more"). Checks that need the refused items, such as comparing the
+board's connections with the schematic's, are named on a `Checked once these
+are fixed:` line. When the import would also leave anything out or change it, a
+`These don't block the import; they would be left out or changed:` line follows,
+with each item on a `left out or changed: … (N×)` line, as the CLI prints the
+report of a finished import. The desktop shows the same text in the import
+dialog, and MCP commands return it as the `invalid_params` error message. A
+size limit (`cap_exceeded`), an unreadable file, a missing sheet file or a sheet
+cycle stops at once instead.
+
+Every sheet of a hierarchy is checked, and a source file used by several sheet
+symbols is named once for each distinct set of reasons. Every footprint, pad,
+routing record and Edge.Cuts record of a board is checked as well. Problems in
+the sheet structure itself, such as a sheet pin without its hierarchical label,
+still stop at the first, since the sheets can't be checked without it; that
+refusal also names any content the reader couldn't read in each file. With
+`--board` or a `.kicad_pro`, a refused schematic doesn't hide the board's own
+problems: the board is checked without the schematic's parts, and its refusal
+follows the schematic's, led by the board file. It names pad, drill and aperture
+problems, routing and Edge.Cuts records, the copper stack and repeated
+references. What needs the schematic's parts, such as which part owns each
+footprint and the board's connections and copper zones, waits, and its
+`Checked once these are fixed:` line names the connections between the board
+and the schematic. When nothing on the board blocks on its own, it says so.
+
+What blocks and what is left out:
+
+| Item | Effect |
+| --- | --- |
+| Anything that changes a connection: the reasons below, a pad or routing record that can't be converted, a board net that disagrees with the schematic | Blocks |
+| Copper, holes, slots, solder mask, paste, adhesive, board outline and stackup that can't be represented | Blocks |
+| A footprint holding only drawings and text (no pads, holes, outline, rule areas, or drawings on copper, mask, paste or adhesive, even ones the import can't draw) and no schematic part, that can't be converted, such as a logo with an empty or unmatched reference | Left out, named in the report |
+| Such a footprint whose reference a schematic part claims, or that repeats a claimed reference | Blocks |
+| Footprint drawings on a user layer the board can't add | Left out, counted per footprint |
+| Sheet drawings, board text boxes, unsupported text styles and other appearance listed below | Left out, reported |
+| A drawing past its corner limit or outside native limits: a board silkscreen polygon over 2048 corners, a footprint drawing over its limit (2048 for filled silkscreen, 64 for other polygons) | Left out, reported |
 
 ## What refuses a file
 
