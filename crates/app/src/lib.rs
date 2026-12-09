@@ -3493,16 +3493,35 @@ impl PcbApp {
     /// listener clears the enabled state and reports why.
     #[cfg(not(target_arch = "wasm32"))]
     fn poll_live_control(&mut self, ctx: &egui::Context) {
-        let request = match self.live_control.as_ref().map(live_control::LiveControl::poll) {
-            None | Some(Ok(None)) => return,
-            Some(Err(error)) => {
+        if let Some(request) = self.next_live_request() {
+            self.run_live_request(ctx, request);
+        }
+    }
+
+    /// Run at most one live request on a logic-only pass, when no window paints. A `ui.*`
+    /// command needs a painted layout and native focus, so it is answered at once as
+    /// `unavailable` with `blocker: window_not_visible` rather than left to expire in the slot.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_live_control_unpainted(&mut self, ctx: &egui::Context) {
+        let Some(request) = self.next_live_request() else { return };
+        match live_control::needs_painted_window(request.body()) {
+            Some(failure) => request.answer(Err(failure)),
+            None => self.run_live_request(ctx, request),
+        }
+    }
+
+    /// Take the waiting live request, if any. A stopped listener clears the enabled state and
+    /// reports why.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn next_live_request(&mut self) -> Option<live_control::Request> {
+        match self.live_control.as_ref().map(live_control::LiveControl::poll)? {
+            Ok(request) => request,
+            Err(error) => {
                 self.live_control = None;
                 self.message = Some(error);
-                return;
+                None
             }
-            Some(Ok(Some(request))) => request,
-        };
-        self.run_live_request(ctx, request);
+        }
     }
 
     /// Dispatch an authenticated live request, deferring expensive snapshot work before execution.
@@ -3611,15 +3630,19 @@ impl PcbApp {
         self.poll_startup_recovery(ctx);
     }
 
-    /// Native timers and already admitted read-only checks can complete without painting.
-    /// Admission stays on a painted pass: window input targets depend on a current layout,
-    /// and effectful requests retain their existing editor and settings lifecycle.
+    /// Native timers, admitted background jobs and live requests run without painting, so a
+    /// minimized, hidden or fully covered window still answers MCP. UI input and screenshots
+    /// need a painted layout and are refused there; see [`Self::poll_live_control_unpainted`].
     #[cfg(not(target_arch = "wasm32"))]
     fn native_project_tick(&mut self, ctx: &egui::Context, now: std::time::Duration) {
         self.project_file_tick(ctx);
         self.autosave_tick(ctx, now);
         self.poll_remote_check(ctx);
+        self.poll_remote_copper(ctx);
+        self.poll_remote_pair(ctx);
+        self.poll_remote_package_completion(ctx);
         self.poll_remote_screenshots(ctx);
+        self.poll_live_control_unpainted(ctx);
         self.assistant.poll_chat_events(ctx);
         self.update_tick(ctx);
     }
