@@ -277,7 +277,11 @@ undo step, checks shorts for the copper it changes, and is not an edit when noth
 changes. Deleting takes `tracks` and/or `vias`, unique UUIDs from `project.boards[].tracks`
 and `.vias`; at least one item is required, and deleting a via keeps its tracks. A route is refused whole when a point is out of range,
 neighbors repeat, the layer is not copper in the board setup, or its copper would
-join pads on two different nets (the error names both). A route is also refused when a
+join pads on two different nets (the error names both, and its `details` locate the
+join: the route segment or via vertex, the copper it touches and, where they can be
+found, the layer and a contact point; `details` stays empty when the join cannot be
+traced to one touch or lies in a very large copper island; see
+[the error codes](command-api.md#error-codes)). A route is also refused when a
 new track or via enters a footprint rule area that forbids it on that layer; the error
 names the area and its footprint, such as `(owner footprint-27)`. Only copper the new route
 touches is checked, so a short left by an earlier edit does not block unrelated routes.
@@ -530,7 +534,8 @@ and `expected_revision`; moving also takes `dx_nm` and `dy_nm`. Obtain IDs from
 inspection. Missing IDs, stale revisions and invalid geometry reject the complete
 operation. Selecting a group and the live rectangle remain window state.
 
-Library authoring actions now include atomic `replace_many`, `edit_pins` (symbol
+Library authoring actions now include atomic `replace_many`, `resize_rectangle`
+(resize one rectangle; attached symbol pins follow unless `shape_only`), `edit_pins` (symbol
 pins of any unit changed, added and deleted in one step, numbers unchanged), group `transform`,
 `duplicate`, typed-primitives `paste` and rectangular `array`, alongside the
 existing insert/replace/delete/history operations. They all require the current
@@ -550,3 +555,31 @@ stay fixed, and the entire group is one undo step. Duplicate/unknown, already
 placed, excluded or pending assignments refuse the whole command. The native
 Update PCB cursor handoff commits through this same command. Inspect and describe
 the command before supplying IDs or coordinates; spacing is not a DRC result.
+
+## Headless recovery
+
+`pcbcraft-cli recovery list [PROJECT_UUID]` prints JSON with entry IDs, project
+UUIDs when known and modification times. `pcbcraft-cli recovery accept ENTRY_ID`
+opens the selected entry as an unsaved session on stdio MCP; it never changes
+its original project. Closing this session keeps the entry. Use
+`pcbcraft-cli recovery discard ENTRY_ID` to remove it explicitly.
+
+To make these decisions through MCP, start `pcbcraft-cli mcp --recovery`. This
+opts an empty headless session into the local recovery store. Discover and run
+`project.recovery_list` (optional `project_id`), `project.recover` (`id`) and
+`project.recovery_discard` (`id`) through `list_commands` and `execute`.
+The session can edit, so discovery reports `scope: "edit"`; `--recovery` cannot be
+combined with `--read-only` or `--project`.
+`project.recover` refuses to replace any open project and reports whether it
+could only recover part of the journal. By default it includes the recovered
+session inspection. Pass `inspect: false` to get the revision and recovery
+metadata without inspecting the project. A claimed entry cannot be discarded
+while its recovered session is running. Both `pcbcraft-cli recovery accept` and
+`pcbcraft-cli mcp --recovery` support `file.save_as` to write a new project
+folder or `.pc` archive copy; saving a copy never alters or deletes the source
+recovery entry, and refuses existing destinations, relative paths, and
+destinations at, inside, or containing the recovery folder. Ordinary headless
+and connected MCP sessions do not expose the store. See the
+[storage and failure rules][recovery].
+
+[recovery]: ../formats/native-project-storage.md#opening-abandoned-work

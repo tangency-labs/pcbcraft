@@ -1,5 +1,5 @@
 {
-  "command_api_version": 1,
+  "command_api_version": 2,
   "commands": {
     "annotate.apply": {
       "params": {
@@ -22,6 +22,56 @@
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
+          },
+          "options": {
+            "additionalProperties": false,
+            "properties": {
+              "order": {
+                "default": "across_then_down",
+                "enum": [
+                  "across_then_down",
+                  "across_then_up",
+                  "up_then_across",
+                  "down_then_across"
+                ],
+                "type": "string"
+              },
+              "origin": {
+                "default": "part_center",
+                "enum": [
+                  "part_center",
+                  "designator"
+                ],
+                "type": "string"
+              },
+              "renumber_unlocked": {
+                "default": false,
+                "type": "boolean"
+              },
+              "sheets": {
+                "additionalProperties": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "start": {
+                      "maximum": 1000000,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "suffix": {
+                      "maxLength": 32,
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                },
+                "maxProperties": 64,
+                "propertyNames": {
+                  "format": "uuid"
+                },
+                "type": "object"
+              }
+            },
+            "type": "object"
           },
           "sheet": {
             "format": "uuid",
@@ -2308,34 +2358,6 @@
               },
               {
                 "additionalProperties": false,
-                "properties": {
-                  "clear": {
-                    "items": {
-                      "enum": [
-                        "color",
-                        "width_cp"
-                      ],
-                      "type": "string"
-                    },
-                    "minItems": 1,
-                    "type": "array"
-                  },
-                  "color": {
-                    "items": {
-                      "maximum": 255,
-                      "minimum": 0,
-                      "type": "integer"
-                    },
-                    "maxItems": 3,
-                    "minItems": 3,
-                    "type": "array"
-                  },
-                  "width_cp": {
-                    "maximum": 800,
-                    "minimum": 50,
-                    "type": "integer"
-                  }
-                },
                 "allOf": [
                   {
                     "not": {
@@ -2380,6 +2402,34 @@
                     }
                   }
                 ],
+                "properties": {
+                  "clear": {
+                    "items": {
+                      "enum": [
+                        "color",
+                        "width_cp"
+                      ],
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "color": {
+                    "items": {
+                      "maximum": 255,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "maxItems": 3,
+                    "minItems": 3,
+                    "type": "array"
+                  },
+                  "width_cp": {
+                    "maximum": 800,
+                    "minimum": 50,
+                    "type": "integer"
+                  }
+                },
                 "type": "object"
               }
             ]
@@ -5658,6 +5708,108 @@
           }
         },
         "required": [],
+        "type": "object"
+      }
+    },
+    "pcb.check_reference_copper": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "method": {
+            "default": "zone_fill",
+            "enum": [
+              "zone_fill"
+            ],
+            "type": "string"
+          },
+          "references": {
+            "additionalProperties": false,
+            "anyOf": [
+              {
+                "required": [
+                  "above"
+                ]
+              },
+              {
+                "required": [
+                  "below"
+                ]
+              }
+            ],
+            "properties": {
+              "above": {
+                "additionalProperties": false,
+                "properties": {
+                  "layer": {
+                    "format": "uuid",
+                    "not": {
+                      "const": "00000000-0000-0000-0000-000000000000"
+                    },
+                    "type": "string"
+                  },
+                  "net": {
+                    "format": "uuid",
+                    "not": {
+                      "const": "00000000-0000-0000-0000-000000000000"
+                    },
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "layer",
+                  "net"
+                ],
+                "type": "object"
+              },
+              "below": {
+                "additionalProperties": false,
+                "properties": {
+                  "layer": {
+                    "format": "uuid",
+                    "not": {
+                      "const": "00000000-0000-0000-0000-000000000000"
+                    },
+                    "type": "string"
+                  },
+                  "net": {
+                    "format": "uuid",
+                    "not": {
+                      "const": "00000000-0000-0000-0000-000000000000"
+                    },
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "layer",
+                  "net"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
+          "track": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          }
+        },
+        "required": [
+          "board",
+          "track",
+          "expected_revision",
+          "references"
+        ],
         "type": "object"
       }
     },
@@ -22005,6 +22157,7 @@
                   "insert",
                   "replace",
                   "replace_many",
+                  "resize_rectangle",
                   "edit_pins",
                   "delete",
                   "transform",
@@ -22896,6 +23049,35 @@
           "builtin_power": {
             "type": "boolean"
           },
+          "canvas_scheme": {
+            "maxLength": 192,
+            "minLength": 1,
+            "type": "string"
+          },
+          "canvas_scheme_colors": {
+            "additionalProperties": {
+              "pattern": "^#[0-9A-Fa-f]{6}$",
+              "type": "string"
+            },
+            "maxProperties": 128,
+            "minProperties": 1,
+            "type": "object"
+          },
+          "canvas_scheme_import": {
+            "maxLength": 65536,
+            "minLength": 1,
+            "type": "string"
+          },
+          "canvas_scheme_remove": {
+            "maxLength": 192,
+            "minLength": 1,
+            "type": "string"
+          },
+          "canvas_scheme_save": {
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          },
           "grid_opacity_percent": {
             "maximum": 100,
             "minimum": 0,
@@ -23048,6 +23230,23 @@
               "dark",
               "light"
             ],
+            "type": "string"
+          },
+          "theme_file": {
+            "oneOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "theme_import": {
+            "maxLength": 262144,
+            "minLength": 1,
             "type": "string"
           },
           "units": {

@@ -54,6 +54,19 @@ impl PcbApp {
         self.views.active.board.tracks.selected.iter().filter(move |id| tracks.binary_search_by_key(*id, |t| t.id).is_ok()).copied()
     }
 
+    /// Only one current straight track can authorize an analysis card or its paint-only range.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn reference_check_selection(
+        view: &crate::editor_view::EditorView,
+        board: pcbcraft_engine::board::view::BoardView<'_>,
+    ) -> Option<crate::board_reference_check::Selection> {
+        if !view.board.reference_check.open || crate::board_clipboard::busy(&view.board) {
+            return None;
+        }
+        let track = crate::board_clipboard::selected_visible_track(view, board)?;
+        Some(crate::board_reference_check::Selection::Track { id: track.id, layer: track.layer })
+    }
+
     /// Merge the focused view's selected track segments through the shared `pcb.merge_tracks`
     /// command. Like other canvas copper edits, it is validated by background copper preparation
     /// and published as one undo step; refusals appear in the status bar.
@@ -591,11 +604,27 @@ impl PcbApp {
                 active: self.views.active.board.voltage_drop.open,
                 menu_check: None,
             },
+            #[cfg(not(target_arch = "wasm32"))]
+            RibbonTool {
+                icon: ToolIcon::Drc,
+                label: "Reference copper",
+                description: "Check retained zone copper below or above one straight track",
+                shortcut: "",
+                enabled,
+                active: self.views.active.board.reference_check.open,
+                menu_check: None,
+            },
         ];
         match workspace::ribbon_group(ui, "Checks", &checks) {
             Some(0) => self.run_drc(),
             Some(1) => self.begin_rules(),
             Some(2) => self.begin_voltage_drop(view),
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(3) => {
+                self.views.active.board.drc.cancel();
+                self.views.active.board.drc.open = false;
+                self.views.active.board.reference_check.open = true;
+            }
             _ => {}
         }
         workspace::ribbon_separator(ui);
@@ -714,18 +743,29 @@ impl PcbApp {
     /// Run the design rules check for the focused board view with the default rules, opening its
     /// results card. The check reads the current board and never edits it.
     pub(super) fn run_drc(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.views.active.board.reference_check.close();
         if let Some(target) = self.views.active.board.target {
+            let had_deferred = self.views.active.board.drc.has_deferred_frame_hint();
             self.message = self.views.active.board.drc.run(&self.session, target).err();
+            if had_deferred && !self.views.active.board.drc.has_deferred_frame_hint() {
+                self.views.active.cancel_board_pending_frame();
+            }
         }
     }
 
     /// List another page of the focused board view's displayed DRC result, the one after the
     /// last cursor of `trail` (the first page when it is empty), by rerunning the same read-only
     /// check job for that page. An out-of-date result is refused with a status message and its
-    /// page stays as it is.
+    /// page stays as it is. A queued page clears the focused finding, so a deferred frame it
+    /// owned is canceled like on Run again.
     pub(super) fn page_drc(&mut self, trail: Vec<pcbcraft_engine::board::drc::Cursor>) {
         if let Some(target) = self.views.active.board.target {
+            let had_deferred = self.views.active.board.drc.has_deferred_frame_hint();
             self.message = self.views.active.board.drc.turn_page(&self.session, target, trail).err();
+            if had_deferred && !self.views.active.board.drc.has_deferred_frame_hint() {
+                self.views.active.cancel_board_pending_frame();
+            }
         }
     }
 
@@ -795,6 +835,7 @@ impl PcbApp {
         }
         let highlighted = self.views.board_paint_highlight(id, &self.session);
         let highlighted_net = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.board_membership);
+        let navigation = self.group_pan_navigation();
         let label = if self.views.is_split() { format!("PCB canvas {}", id.0 + 1) } else { "PCB canvas".to_owned() };
         if self.board_move_ready(ui.ctx(), id, enabled)
             && let Some(widget) = self.views.view(id).map(|v| v.widget_id())
@@ -819,6 +860,15 @@ impl PcbApp {
             return;
         };
         let markers = view.board.drc.markers(view.board.target);
+        let overlays = crate::board_canvas::Overlays {
+            drc: &markers,
+            #[cfg(not(target_arch = "wasm32"))]
+            reference: view
+                .board
+                .reference_check
+                .location(&self.session, project.target, Self::reference_check_selection(view, project))
+                .filter(|location| !view.board.hidden_layers.contains(&location.layer.to_string())),
+        };
         let pick = ui
             .push_id(view.widget_id(), |ui| {
                 shell::canvas(ui, |ui| {
@@ -837,12 +887,12 @@ impl PcbApp {
                         &self.board_appearance,
                         owner_enabled,
                         navigation_enabled,
-                        self.preferences.navigation,
+                        navigation,
                         self.preferences.grid_opacity(true),
                         self.preferences.board_grid_style,
                         &label,
                         &view.inspection,
-                        &markers,
+                        overlays,
                         self.preferences.units,
                     )
                 })
@@ -869,7 +919,12 @@ impl PcbApp {
             || pick.track_edit.is_some()
             || pick.placement.is_some())
             && (enabled
-                || owner_enabled && (pick.properties.is_some() || pick.clipboard.is_some() || pick.track_edit.is_some() || pick.vertex_menu_edit))
+                || owner_enabled
+                    && (pick.properties.is_some()
+                        || pick.clipboard.is_some()
+                        || pick.track_edit.is_some()
+                        || pick.error.is_some()
+                        || pick.vertex_menu_edit))
             && source.is_some_and(|source| self.views.active.accepts(source, &self.session))
         {
             if let Some((source, error)) = pick.error

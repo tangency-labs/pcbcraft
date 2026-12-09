@@ -424,6 +424,8 @@ fn every_rule_holds_in_the_listed_schema_positions() {
         ("uniqueItems false made true", json!({"uniqueItems": false}), json!({"uniqueItems": true}), true),
         ("additionalProperties loosened", closed(json!({})), open(json!({})), false),
         ("items loosened", json!({"items": {"maximum": 3}}), json!({"items": {"maximum": 4}}), false),
+        ("propertyNames loosened", json!({"propertyNames": {"minLength": 3}}), json!({"propertyNames": {"minLength": 2}}), false),
+        ("propertyNames tightened", json!({"propertyNames": {"minLength": 2}}), json!({"propertyNames": {"minLength": 3}}), true),
         ("anyOf alternative appended", json!({"anyOf": [{"type": "string"}]}), json!({"anyOf": [{"type": "string"}, {"type": "null"}]}), false),
         ("prefixItems child loosened", json!({"prefixItems": [{"maximum": 3}]}), json!({"prefixItems": [{"maximum": 4}]}), false),
         ("prefixItems child tightened", json!({"prefixItems": [{"maximum": 4}]}), json!({"prefixItems": [{"maximum": 3}]}), true),
@@ -768,6 +770,25 @@ fn empty_reference_targets_cannot_disappear_without_a_diagnostic() {
             }
         }
     }
+}
+
+/// A UUID key constraint is independent of the permitted values in a sheet-override map.
+#[test]
+fn property_names_comparison_tracks_sheet_key_constraints() {
+    let sheets = |key_schema: Option<Value>| {
+        let mut map = json!({"type": "object", "additionalProperties": {"type": "object"}});
+        if let Some(key_schema) = key_schema {
+            map["propertyNames"] = key_schema;
+        }
+        json!({"type": "object", "properties": {"sheets": map}, "additionalProperties": false})
+    };
+    let uuid = || Some(json!({"format": "uuid"}));
+    let path = "`schematic.synthetic` params.properties.sheets.propertyNames";
+    assert_eq!(differences(sheets(None), sheets(uuid())), [format!("breaking: {path}: changed from absent to {{\"format\":\"uuid\"}}")]);
+    assert_eq!(differences(sheets(uuid()), sheets(None)), [format!("compatible: {path}: changed from {{\"format\":\"uuid\"}} to absent")]);
+    let date = Some(json!({"format": "date"}));
+    assert_eq!(differences(sheets(uuid()), sheets(date)), [format!("breaking: {path}.format: changed from \"uuid\" to \"date\"")]);
+    assert!(differences(sheets(uuid()), sheets(uuid())).is_empty());
 }
 
 /// Every keyword the real catalog uses has its own rule in `compare`; any other keyword falls to
