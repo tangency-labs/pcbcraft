@@ -23,6 +23,11 @@ the production encoder. It does not hand-edit project documents or depend on an
 installed external library. Files live in temporary directories and are removed
 after the test.
 
+Hierarchy interface wires detour below the resistor when both endpoints are on
+the same row, so reconnecting pin 2 to the child label does not also cross and
+connect pin 1. The accepted terminal groups remain exact assertions of the
+intended cross-sheet connectivity.
+
 | Phase | Automated acceptance |
 | --- | --- |
 | Capture and reopen | A new project is schematic-only, with no board target or `board.json`; both sheet organizations survive folder and archive reopen. |

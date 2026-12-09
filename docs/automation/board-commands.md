@@ -170,7 +170,23 @@ names are not checked yet.
 `schematic.set_no_connect` uses `target: {"part":"component-N","terminal":"1"}`
 for a logical pin, or `target: {"junction":"junction-N"}` for a physical open
 wire end, plus `marked` and `expected_revision`. Both forms use the same edits
-as Q and the Capture tool. `schematic.check_no_connects` returns a read-only,
+as Q and the Capture tool. To mark or clear many at once, send `targets`, a
+list of 1 to 4096 such objects, instead of `target`; every listed target gets
+the same `marked` state. The published parameter schema requires exactly one
+of `target` and `targets` with a top-level `oneOf`, so a schema validator
+refuses a call with both or neither, as the command does. The list is checked
+as a whole before anything changes and is one revision and one Undo step. An unknown or malformed target
+refuses the whole call with an error that starts `targets[N]` and the target's
+value, and the revision stays the same. With `marked: true`, so does a wire end
+that is not dangling or a target past the marker limit. Removing marks
+(`marked: false`) has no dangling-end requirement, so a list can clear retained
+marks whose wire end has since been connected. A target
+already in the requested state, or listed twice, is left unchanged, and a list
+that changes nothing is a no-op. This includes a marked pin whose placed
+appearance was removed or whose electrical type changed after it was marked:
+marking it again keeps the stored mark and its captured type, and
+`schematic.check_no_connects` keeps reporting the conflict. To capture the new
+type, remove the mark and add it again. `schematic.check_no_connects` returns a read-only,
 revision-qualified report even with `inspect:false`; its `markers`/`findings`
 arrays describe pins and `wire_markers`/`wire_findings` describe wire ends.
 Totals and truncation cover both. These markers record intent without changing
@@ -268,6 +284,14 @@ explicitly addressed `board`. Both queries return their data with `inspect: fals
 See the [property, conflict and storage contract](../formats/net-classes.md) for examples
 and precedence. `nets.inspect_classes` discovers current typed targets without
 promotion; with a target it returns bindings, origins and conflicts.
+`nets.find_class_candidates` previews authored names matching a `*`/`?` pattern
+and returns typed targets and current classes in strictly bounded pages
+(`offset`, `name_offset`, `limit`, `max_bytes`, `expected_revision`) across
+`candidates` then `unregistered`, with a revision-pinned `next` continuation
+when more matches or split aliases remain. It returns data with `inspect: false`
+and does not edit the project. See
+[pattern candidates](../formats/net-class-assignments.md#pattern-candidates)
+for applying reviewed choices with `nets.set_properties`.
 `nets.set_classes` replaces the full class set with revision checking and promotes
 an eligible derived target in the same history step. The assignment query retains
 its payload with `inspect: false`. See the [assignment contract](../formats/net-class-assignments.md)
@@ -526,3 +550,25 @@ that layer. A footprint's `copper_bounds` is the union of its pads' boxes.
 Net names are the snapshot-local connectivity labels that project inspection
 reports. Like the other copper reads, the command refuses a board with active
 teardrops with `unavailable` before listing anything.
+
+## Outline corners
+
+`pcb.edit_outline_corners` modifies corners of a closed board outline drawing
+(outer contour, inner cut-out, or other closed non-text polyline drawing) using
+ordinary straight segments with no file-format change. It takes `drawing` (UUID),
+`style` (`"chamfer"`), `size_nm` (positive integer nanometres), and
+`expected_revision`, plus optional `board` (UUID), `corners` (array of 0-based
+vertex indices; omit to target every straight corner of the closed outline), and
+`dry_run` (`true` previews the edit without changing project data, revision, or
+undo history).
+
+Both `dry_run: true` and applied edits return `revision` and `outline_corners`
+(`drawing`, `style`, `size_nm`, `corners`, `dry_run`, `changed`, `before`,
+`after`), including when `inspect: false` is set. Applied edits commit as one
+undo step and are immediately visible to DRC closure, cut-outs, edge clearance,
+3D board substrate, and Gerber profile export. The command refuses atomically
+and identifies the offending corner when the outline is not a closed chain, a
+selected corner is not between two straight edges, the distance does not fit an
+adjoining edge, two chamfers on the same edge would overlap, the edit would
+self-intersect or collide with another outline contour, or `expected_revision` is
+stale.

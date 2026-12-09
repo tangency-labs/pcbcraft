@@ -9,16 +9,22 @@ In a headless session, a command its scope refuses also carries
 `"allowed": false`, and `allowed_only: true` leaves those commands out; see
 [read-only sessions](headless-mcp.md).
 The built-in Assistant requests the compact list to stay within its tool
-output limit and uses `describe_command` to get an individual command's full
-descriptor. Builds from before the `detail` option was added reject that
+output limit and uses `describe_commands` in small batches (around 8–10
+commands, or fewer for large schemas; the tool itself accepts up to 64 IDs in
+one round trip) when inspecting multiple commands, or `describe_command` for an
+individual command's full descriptor. Builds from before the `detail` option was added reject that
 argument, so omit it when requesting full descriptors from those builds. A
 second text part reads
-`{"command_api_version": 1, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`,
+`{"command_api_version": 2, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`,
 plus `scope` in a headless session. The result's `structuredContent` holds the
 same fields and the listed commands under `commands`, so a client that reads
 only `structuredContent` gets the same list as the first text part. Both lists
 honor `filter`, `detail`, and `allowed_only`. The `catalog_revision` covers the
-unfiltered catalog. A headless `describe_command`
+unfiltered catalog. `describe_commands` uses the same two-part text and
+`structuredContent` envelope: `commands` holds the requested descriptors in
+order, with the same `"allowed": false` marks when out of scope, and per-entry
+`{"id", "error"}` objects for unknown, headless-only or live-only IDs without
+failing unrelated valid entries. A headless `describe_command`
 likewise returns `{"command": <descriptor>, "scope": "edit"}` as
 `structuredContent`; its first text part is the descriptor and its second
 `{"scope": "edit"}`. A live editor's `describe_command` returns the descriptor
@@ -28,7 +34,10 @@ These are three separate things:
 - `command_api_version` is one number for the whole public command contract,
   `COMMAND_API_VERSION` in `crates/engine/src/command_api.rs`. It rises only
   when a published change breaks existing callers, by an explicit decision, and
-  never falls. There is no version per command.
+  never falls. Version 2 raised the version for the semantic changes to
+  `annotate.preview` (Browser page order, 1.27 mm grid-band sorting, lowest-unit-ID
+  multi-unit representative selection) and `annotate.apply` (preserving internal
+  reference numbers when writing display names). There is no version per command.
 - `catalog_revision` is the SHA-256 of every command this session describes,
   sorted by id, with object keys sorted and titles, summaries and descriptions
   included. It changes whenever a command is added or removed or a description
@@ -37,12 +46,28 @@ These are three separate things:
   of full descriptors regardless of `filter` or `detail`. A live editor
   (project, window and `ui.` commands) and a headless session (project commands)
   describe different catalogs, and
-  builds differ, so each reports its own revision; it is computed when asked,
-  not stored.
+  builds differ, so each reports its own revision.
+  Pass a revision you already hold as `if_none_match` to `list_commands`:
+  while it is still the current revision the reply is only
+  `{"unchanged": true, "catalog_revision": "..."}` (plus `scope` in a
+  headless session, so you can confirm your cached list, with its
+  `"allowed": false` marks, was read under the same scope), as its one text
+  part and `structuredContent`, whatever `filter`, `detail` or `allowed_only`
+  say. Any other value returns the same full or compact list as a call
+  without it.
+  The live MCP bridge keeps the editor's catalog for the connection, keyed by
+  this revision: `list_commands`, `describe_command` and `describe_commands`
+  ask the editor whether its revision is unchanged (raw live clients do the
+  same with `{"method":"engine.commands","params":{"if_none_match":"..."}}`,
+  answered by `{"result":{"unchanged":true,"catalog_revision":"..."}}`)
+  and reuse the cached descriptors while it is. A new revision replaces the
+  cache; a change of session scope, or a failed or lost request, drops it,
+  so the next call discovers the whole catalog again. An older editor ignores `if_none_match` and always
+  sends the whole catalog.
 - `capabilities` names the optional protocol features this build offers; a
   feature added later is appended and none is removed. Command schemas from
-  `list_commands` and `describe_command` say which commands and parameters the
-  running build supports.
+  `list_commands`, `describe_command` and `describe_commands` say which commands
+  and parameters the running build supports.
 
 None of them is the MCP `protocolVersion` negotiated by `initialize`,
 `serverInfo.version` (the build's version) or a native file-format version,
@@ -142,10 +167,10 @@ The MCP bridge and raw live clients that need a guarantee across editor versions
 use `engine.execute_versioned` with a required non-null `params.version` beside
 `params.command`. Use the `command_api_version` reported by the serving
 editor's command discovery (`list_commands` over MCP, `engine.commands` on the
-raw live endpoint). For example, if the editor reports version 1:
+raw live endpoint). For example, if the editor reports version 2:
 
 ```json
-{"method":"engine.execute_versioned","params":{"command":"edit.undo","version":1}}
+{"method":"engine.execute_versioned","params":{"command":"edit.undo","version":2}}
 ```
 
 A missing or null pin on that method is `invalid_request`; an older editor
@@ -206,7 +231,7 @@ a malformed reply from another editor may omit the facts it describes.
 | Code | Meaning |
 | --- | --- |
 | `unknown_command` | No command has the requested id. |
-| `invalid_params` | The parameters are a non-null scalar or array, name a parameter the command does not describe, leave out a required one, have the wrong type or range, or fail the command's own checks. |
+| `invalid_params` | The parameters are a non-null scalar or array, name a parameter the command does not describe, leave out a required one, have the wrong type or range, or fail the command's own checks. Some command checks name the rule in `details.reason`, such as the [matching-group refusals](../formats/matching-groups.md#refusals). When a board edit (adding, moving or pasting copper, moving footprints or changing a pad) is refused because it would connect two nets, `details` says where: `nets` (the two net names), `edited` (`id` and `kind` of the edited track, via, arc or pad, plus `segment` for a `pcb.add_tracks` track or `vertex` for its via), `obstacle` (`id` and `kind` of the copper it touches), `layer` (the copper layer ID, or `null` when the contact spans several layers) and `at` (a point on both objects' copper, or `null` when none was found). The nets in `details` and in the message are the two that this touch joins. A join that cannot be traced to one touch, or lies in a very large copper island, keeps empty `details`. A `pcb.reshape_tracks` drag in `highlight`, `shove` or `shove_vias` mode that also violates clearance reports its clearance `blockers` instead. Other refusals have empty details. |
 | `unavailable` | The command cannot run in the current state: no project is open, nothing to undo, a dialog or file operation is open in the editor, and similar; also a headless-only command sent to an open editor. When the refusal is because the open editor is held, `details.blocker` is `dialog`, `file_operation` or `project_action`, and a dialog adds `details.dialog` (`kind`, `title`, `window`, `dismiss`, as `inspect_editor` reports it). A refusal for an earlier reason, such as an inline text edit in progress, has no `details.blocker`. |
 | `stale_revision` | The request was prepared against an earlier revision. `details.current_revision` gives the current one. For annotation, `details.part_instances` names affected parts; preview again instead of retrying a stale token. |
 | `not_found` | An ID names nothing in the project, such as a deleted wire, symbol, net label, sheet or footprint. Some commands report an ID that is not of the expected form the same way, others as `invalid_params`. |
@@ -242,8 +267,9 @@ parameter values reaching that validation are `invalid_params`. At the outer
 MCP `execute` boundary, omit `arguments.params` to use the same empty-map
 behavior; a supplied `arguments.params: null` is a JSON-RPC `invalid params`
 error. Deferred work can be cancelled or refused by capacity or live host policy
-before engine validation. Once admitted, deferred copper checks stale revision,
-then catalog parameters, then board identity like headless execution.
+before engine validation. Once admitted, deferred copper and matching-group
+edits check stale revision, then catalog parameters, then board identity like
+headless execution.
 After live host policy permits a window request, its catalog reports
 `unknown_command` for an unknown id and `invalid_params` for unknown keys,
 missing required keys or invalid value types. A host-policy refusal remains

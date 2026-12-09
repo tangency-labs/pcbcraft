@@ -23,9 +23,13 @@ can still expose a covered face. Export requires a board setup, a
 resolvable placement origin, and at least one closed Board Outline loop. The Gerber
 profile includes the closed loops and omits open outline paths. Copper zones are
 written from the board's current fill as conductor regions in their layer's copper
-file ([zone output](../pcb/copper-zone-outlines.md#fabrication-output)). Export does
-not pour copper: while the fill is pending, after `pcb.unfill_zones`, or when it failed,
-the export is refused; run `pcb.refill_zones` and export again. Boards with non-plated
+file ([zone output](../pcb/copper-zone-outlines.md#fabrication-output)). In an edit
+session, export does not pour copper: while the fill is pending, after `pcb.unfill_zones`,
+or when it failed, the export is refused; run `pcb.refill_zones` and export again. A
+`--read-only` session cannot run `pcb.refill_zones`, so when no fill has been calculated
+for the current board the command pours it in memory first, the way `pcb.check_design`
+does. This changes no revision, Undo history or project file. After `pcb.unfill_zones`,
+or when the fill failed, a read-only export is refused with the failure's reason. Boards with non-plated
 holes whose diameters round to zero in the drill file are also refused before any
 output is returned.
 File names are deterministic and unique after portable-name sanitization,
@@ -95,7 +99,11 @@ To review a PCBcraft fabrication ZIP, use `app.set_workspace` with
 `workspace: "manufacturing"` and the desired pane placement, then call
 `app.open_fabrication_package` with that view ID and an absolute ZIP path.
 The `last_fabrication_export` field in `inspect_editor` reports the last
-successful desktop export path for the current project opening.
+successful desktop export path for the current project opening. A successful
+bare-board export may contain [native Gerber arcs](../pcb/circular-copper-records.md#gerber-export);
+Manufacturing flattens circular strokes into display chords against its shared
+1,000,000-mark review budget, so a bare-board ZIP without assembly layers can
+still be refused on open if its total review marks exceed that budget.
 Inspect `views[].manufacturing` for the pending read, verified layer and drill-tool
 details, preflight findings, or an error. A failed read preserves the previous
 package. Use `app.set_fabrication_layer` with the exact member filename to set
