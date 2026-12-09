@@ -372,9 +372,11 @@ height stands in for a missing model in a mechanical output.
    (implemented).
 3. Project pinning, link and embed, `pcbcraft-container/4` manifest assets and hash checks.
    Pinning and Link are implemented: Save writes each bound record that was loaded
-   when the part was placed, and a missing or unreadable pinned record opens as
-   `record_missing` and is left out by the next save. Embed, the mode and the
-   manifest assets follow.
+   when the part was placed. A pinned record that is missing or unreadable in the
+   decoded documents opens as `record_missing`, and the next save that changes the
+   project leaves it out. A `.pc` whose manifest names a missing or changed entry
+   is still refused by the manifest check; recovery from that comes with
+   `pcbcraft-container/4`, with embed, the mode and the manifest assets.
 4. Binding authoring end to end: the `pcbcraft-part/7` codec and the package
    model control, so a binding can be set, saved and reopened. Parts without a
    binding keep saving as format 6 (implemented).
