@@ -148,6 +148,41 @@ fn headless_timing_records_every_phase_and_preserves_exact_outputs() {
     assert_record_identity(&records);
 }
 
+/// Conditional catalog discovery answers the same timed and untimed: a current `if_none_match`
+/// answers only `unchanged`, a stale one the whole list, and the describe tools their descriptors.
+#[test]
+fn headless_conditional_catalog_requests_answer_the_same_timed_and_untimed() {
+    let project = sample_project();
+    let first = [json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_commands","arguments":{"detail":false}}})];
+    let listed: Value = serde_json::from_slice(&run_session(Arc::clone(&project), &first, None)).unwrap();
+    let revision = listed["result"]["structuredContent"]["catalog_revision"].as_str().unwrap().to_owned();
+    let call =
+        |id: u64, name: &str, arguments: Value| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+    let transcript = vec![
+        call(1, "list_commands", json!({"detail":false})),
+        call(2, "list_commands", json!({"if_none_match":revision})),
+        call(3, "list_commands", json!({"if_none_match":"stale","detail":false,"filter":"project"})),
+        call(4, "describe_command", json!({"command":"project.rename"})),
+        call(5, "describe_commands", json!({"commands":["project.rename","unknown.command"]})),
+    ];
+    let untimed = run_session(Arc::clone(&project), &transcript, None);
+    let (sink, captured) = TimingSink::memory();
+    let timed = run_session(project, &transcript, Some(sink));
+    assert_eq!(timed, untimed, "conditional catalog requests must answer byte-identically");
+
+    let replies: Vec<Value> = std::str::from_utf8(&untimed).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(replies[1]["result"]["structuredContent"], json!({"unchanged": true, "catalog_revision": revision, "scope": "edit"}));
+    assert_eq!(replies[2]["result"]["structuredContent"]["catalog_revision"], revision);
+    assert!(replies[2]["result"]["structuredContent"]["commands"].is_array(), "{}", replies[2]);
+    let records = captured.lock().unwrap().clone();
+    assert_eq!(records.len(), transcript.len());
+    for record in &records {
+        assert!(record.ok, "{record:?}");
+        assert!(record.phases.sum() <= record.total_ns, "{record:?}");
+        assert!(record.details.catalog_hash_ns > 0, "every headless discovery hashes its catalog: {record:?}");
+    }
+}
+
 /// Each call of a batch gets its own record with the same identity fields.
 #[test]
 fn batch_records_carry_version_run_id_and_start_times() {

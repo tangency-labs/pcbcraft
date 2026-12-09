@@ -4178,6 +4178,86 @@ mod timing_tests {
         );
     }
 
+    /// Cached catalog requests and deferred edits answer the same with timing on and off. The
+    /// bridge's repeated discovery revalidates its cached catalog with `if_none_match` and reuses
+    /// it (a timed reuse hashes nothing), a current `if_none_match` on `list_commands` answers
+    /// only `unchanged`, and copper edits run on the background worker with their queue wait and
+    /// run time recorded, both the compact `inspect: false` reply and the inspected one.
+    #[test]
+    fn live_mcp_cached_catalog_and_deferred_edits_answer_the_same_timed_and_untimed() {
+        use pcbcraft_engine::board::setup::{LayerPurpose, Side};
+        let mut seed = pcbcraft_engine::Session::default();
+        seed.apply("project.new", &json!({"name":"Live Cache Timing","create_board":true})).unwrap();
+        seed.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":seed.revision()})).unwrap();
+        let (board, layer) = {
+            let project = seed.project().unwrap();
+            let view = project.board_view(project.board_target().unwrap()).unwrap();
+            let layer = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+            (view.target.board, layer)
+        };
+        let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":1_000_000,"y_nm":0}]);
+        let added = json!({"board":board,"layer":layer,"width_nm":250_000,"points":points,"expected_revision":seed.revision()});
+        seed.apply(pcbcraft_engine::ADD_TRACKS, &added).unwrap();
+        let track = seed.project().unwrap().boards().next().unwrap().tracks()[0].id;
+        let project = seed.snapshot().unwrap();
+        let mut opened = pcbcraft_engine::Session::default();
+        opened.open_snapshot(Arc::clone(&project));
+        let revision = opened.revision();
+        let catalog_revision = live_catalog_revision();
+
+        let call = |id: u64, name: &str, arguments: Value| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        let width = |width_nm: u64, expected_revision: u64, inspect: bool| {
+            json!({"command":pcbcraft_engine::SET_TRACK_WIDTH,"inspect":inspect,
+                "params":{"board":board,"tracks":[track],"width_nm":width_nm,"expected_revision":expected_revision}})
+        };
+        let transcript = vec![
+            call(1, "list_commands", json!({"filter":pcbcraft_engine::SET_TRACK_WIDTH})),
+            call(2, "list_commands", json!({"detail":false,"filter":pcbcraft_engine::SET_TRACK_WIDTH})),
+            call(3, "describe_command", json!({"command":pcbcraft_engine::SET_TRACK_WIDTH})),
+            call(4, "list_commands", json!({"if_none_match":catalog_revision})),
+            call(5, "execute", width(300_000, revision, false)),
+            call(6, "execute", width(350_000, revision + 1, true)),
+            call(7, "describe_commands", json!({"commands":[pcbcraft_engine::SET_TRACK_WIDTH]})),
+        ];
+
+        let untimed_output = run_live_mcp(Arc::clone(&project), &transcript, None, None);
+        let (mcp_sink, mcp_captured) = TimingSink::memory();
+        let timed_output = run_live_mcp(project, &transcript, Some(mcp_sink), None);
+        assert_eq!(timed_output, untimed_output, "cached catalog requests and deferred edits must answer byte-identically");
+
+        let replies: Vec<Value> = std::str::from_utf8(&untimed_output).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(replies.len(), transcript.len());
+        for reply in &replies {
+            assert_ne!(reply["result"]["isError"], true, "{reply}");
+        }
+        assert_eq!(replies[0]["result"]["structuredContent"]["catalog_revision"], catalog_revision);
+        assert_eq!(replies[3]["result"]["structuredContent"]["unchanged"], true, "{}", replies[3]);
+        let executed = |reply: &Value| serde_json::from_str::<Value>(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let compact = executed(&replies[4]);
+        assert_eq!(compact["revision"], json!(revision + 1), "{compact}");
+        assert!(compact.get("project").is_none(), "inspect: false answers without the inspection: {compact}");
+        let inspected = executed(&replies[5]);
+        assert!(inspected["project"].is_object(), "{inspected}");
+
+        let records = mcp_captured.lock().unwrap().clone();
+        assert_eq!(records.len(), transcript.len());
+        for record in &records {
+            assert_eq!(record.session, SessionKind::Live);
+            assert!(record.ok, "{record:?}");
+            assert!(record.phases.sum() <= record.total_ns, "{record:?}");
+            assert_eq!(record.clamped_ns, 0, "{record:?}");
+        }
+        assert!(records[0].details.catalog_hash_ns > 0, "the first discovery hashes the catalog: {:?}", records[0]);
+        for cached in [&records[1], &records[2], &records[3], &records[6]] {
+            assert_eq!(cached.details.catalog_hash_ns, 0, "a revalidated cached catalog is reused, not hashed again: {cached:?}");
+        }
+        for edit in [&records[4], &records[5]] {
+            assert_eq!(edit.command.as_deref(), Some(pcbcraft_engine::SET_TRACK_WIDTH));
+            assert!(edit.details.deferred_run_ns > 0, "a deferred edit records its run time: {edit:?}");
+        }
+        assert_record_identity(&records);
+    }
+
     /// Direct loopback requests to `LiveControl` (without `_timing: true`) write one
     /// `SessionKind::LiveEditor` record when editor timing is enabled, and write nothing / omit
     /// `_timing` when timing is off.
