@@ -10,7 +10,8 @@
   files, output name and coordinate origin before generation. Save the settings as a board
   recipe or generate a ZIP from the current draft. Gerber X2 supports copper, mask, paste, silkscreen and
   outline layers with aperture functions, including [poured copper zones](../pcb/copper-zone-outlines.md#fabrication-output)
-  as conductor regions with exact arcs. The deterministic archive contains plated and, when
+  as conductor regions with exact arcs and [circular tracks](../pcb/circular-copper-records.md#gerber-export)
+  as native circular strokes. The deterministic archive contains plated and, when
   present, [non-plated Excellon drill files](../manufacturing/drill-files.md) under portable names.
   Boards with [via protection](../pcb/via-protection.md#fabrication-output) open the mask only
   over uncovered via faces and add a `-Via-Protection.csv` schedule of protected vias.

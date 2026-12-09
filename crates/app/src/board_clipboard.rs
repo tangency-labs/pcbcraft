@@ -84,6 +84,7 @@ pub(super) fn selection_with_vias(state: &BoardState, vias: impl IntoIterator<It
         zones: state.zones.selection(),
         tracks: state.tracks.selected.difference(&vias).copied().collect(),
         vias: state.tracks.selected.intersection(&vias).copied().collect(),
+        arcs: BTreeSet::new(),
     }
 }
 /// Whether any footprint, graphic, zone, track or via is selected for editing. Reads the view
@@ -91,8 +92,13 @@ pub(super) fn selection_with_vias(state: &BoardState, vias: impl IntoIterator<It
 pub(super) fn any_selected(state: &BoardState) -> bool {
     !state.selection.is_empty() || !state.tracks.selected.is_empty() || state.drawing.any_selected() || state.zones.any_selected()
 }
-/// A single actionable straight track, not a via, mixed editing selection, or pad inspection.
+/// A single actionable straight track for width editing. Its lock is not a read-only constraint.
 pub(super) fn selected_straight_track(view: &EditorView, board: BoardView<'_>) -> Option<Uuid> {
+    selected_visible_track(view, board).filter(|track| !track.locked).map(|track| track.id)
+}
+
+/// One visible, enabled straight track, not a via, mixed editing selection, or pad inspection.
+pub(super) fn selected_visible_track<'a>(view: &EditorView, board: BoardView<'a>) -> Option<&'a Track> {
     let state = &view.board;
     if view.workspace != Workspace::Board
         || state.target != Some(board.target)
@@ -106,7 +112,9 @@ pub(super) fn selected_straight_track(view: &EditorView, board: BoardView<'_>) -
         return None;
     }
     let id = *state.tracks.selected.first()?;
-    editable_straight_track(board, &state.hidden_layers, view.filters.tracks, id).ok().map(|_| id)
+    let index = board.tracks().binary_search_by_key(&id, |track| track.id).ok()?;
+    let track = &board.tracks()[index];
+    (view.filters.tracks && !state.hidden_layers.contains(&track.layer.to_string())).then_some(track)
 }
 
 /// Resolve one editable straight track from the immutable sorted records, without geometry work.
@@ -165,6 +173,21 @@ impl PcbApp {
         }
     }
 
+    /// Canvas edits cannot operate on geometry that the canvas cannot pick or edit.
+    fn require_canvas_clipboard_board(&self) -> Result<(), String> {
+        let board = self.views.active.board.target.and_then(|target| self.session.project()?.board_view(target)).ok_or("No board is open.")?;
+        board.require_linear_copper()
+    }
+
+    /// Reject canvas paste if the board or clipboard fragment contains unsupported copper geometry.
+    fn require_canvas_paste(&self, fragment: &BoardFragment) -> Result<(), String> {
+        self.require_canvas_clipboard_board()?;
+        if fragment.arc_count() != 0 {
+            return Err(pcbcraft_engine::board::arc::UNSUPPORTED.into());
+        }
+        Ok(())
+    }
+
     /// Export only a valid physical selection, publishing OS text after successful atomic Cut.
     pub(super) fn copy_board_clipboard(&mut self, ctx: &Context, cut: bool) {
         if self.views.active.workspace != Workspace::Board
@@ -180,6 +203,10 @@ impl PcbApp {
         let Some(source) = self.views.active.input(&self.session) else { return };
         let Some(project) = self.session.project() else { return };
         let Some(target) = self.views.active.board.target else { return };
+        if let Err(error) = self.require_canvas_clipboard_board() {
+            self.message = Some(error);
+            return;
+        }
         let items = selection(&self.views.active.board, project);
         if items.is_empty() {
             return;
@@ -211,6 +238,10 @@ impl PcbApp {
         {
             return;
         }
+        if let Err(error) = self.require_canvas_clipboard_board() {
+            self.message = Some(error);
+            return;
+        }
         let result = self.session.project().ok_or_else(|| "No board is open.".to_owned()).and_then(|p| {
             BoardFragment::capture(p, &selection(&self.views.active.board, p), false).and_then(|f| f.to_text()).map_err(|e| e.to_string())
         });
@@ -222,8 +253,7 @@ impl PcbApp {
     /// External coordinate conversion uses the same native placement path. Keeping coordinates
     /// commits only a successfully prepared preview; failures retain correction state.
     pub(super) fn receive_prepared_board_clipboard(&mut self, text: String, original: bool) {
-        self.receive_board_clipboard(text, false);
-        if original {
+        if self.accept_board_clipboard(text, false) && original {
             if let Some(placement) = self.views.active.board.clipboard.paste.clone() {
                 if let Err(error) = self.commit_board_clipboard(&placement, placement.fragment.anchor()) {
                     self.message = Some(error);
@@ -237,15 +267,24 @@ impl PcbApp {
     /// Decode once before addressing the destination. Duplication always exposes schematic
     /// ownership; a same-project Cut can default to component reuse without creating symbols.
     pub(super) fn receive_board_clipboard(&mut self, text: String, special: bool) {
-        let Some(source) = self.views.active.input(&self.session) else { return };
-        let Some(project) = self.session.snapshot() else { return };
+        self.accept_board_clipboard(text, special);
+    }
+
+    /// Report acceptance so original-position paste cannot reuse an earlier ghost on refusal.
+    fn accept_board_clipboard(&mut self, text: String, special: bool) -> bool {
+        let Some(source) = self.views.active.input(&self.session) else { return false };
+        let Some(project) = self.session.snapshot() else { return false };
         let fragment = match BoardFragment::from_text(&text) {
             Ok(fragment) => fragment,
             Err(error) => {
                 self.message = Some(error.to_string());
-                return;
+                return false;
             }
         };
+        if let Err(error) = self.require_canvas_paste(&fragment) {
+            self.message = Some(error);
+            return false;
+        }
         let reuse = !fragment.circuits().is_empty() && fragment.can_reuse_in(&project);
         let options = BoardPasteOptions { reuse_components: reuse, ..Default::default() };
         let show_options = special || !fragment.circuits().is_empty() && !reuse || fragment.layer_mapping(&project, &options.layers).is_err();
@@ -264,9 +303,13 @@ impl PcbApp {
                     draft.error = Some(error);
                     self.dialog = Dialog::BoardPasteOptions(Box::new(draft));
                 }
-                Err(error) => self.message = Some(error),
+                Err(error) => {
+                    self.message = Some(error);
+                    return false;
+                }
             }
         }
+        true
     }
 
     /// Cache schematic remapping and package acceptance once; mouse motion transforms only the
@@ -281,6 +324,7 @@ impl PcbApp {
         if !self.views.active.accepts(source, &self.session) {
             return Err("The destination changed. Paste again.".into());
         }
+        self.require_canvas_paste(&fragment)?;
         let project = self.session.project().ok_or("No board is open.")?;
         let preview = fragment.preview(project, self.session.revision().saturating_add(1), &options).map_err(|e| e.to_string())?;
         Ok(Placement { source, text, fragment, options, preview })
@@ -459,7 +503,7 @@ impl PcbApp {
             self.preferences.board_grid_style,
             label,
             &[],
-            &[],
+            Default::default(),
             self.preferences.units,
             None,
         );
@@ -478,6 +522,7 @@ impl PcbApp {
         if !self.views.active.accepts(placement.source, &self.session) {
             return Err("The destination changed. Paste again.".into());
         }
+        self.require_canvas_paste(&placement.fragment)?;
         let target = self.views.active.board.target.ok_or("Create a board before pasting.")?;
         let before = self.session.project().and_then(|p| p.board_view(target)).ok_or("Board unavailable.")?;
         let footprints: BTreeSet<_> = before.footprints().map(|f| f.id).collect();
@@ -570,6 +615,10 @@ impl PcbApp {
     pub(super) fn select_all_board(&mut self) {
         let Some(project) = self.session.project() else { return };
         let Some(board) = self.views.active.board.target.and_then(|t| project.board_view(t)) else { return };
+        if let Err(error) = board.require_linear_copper() {
+            self.message = Some(error);
+            return;
+        }
         let selected = crate::board_canvas::all_visible(board, &self.views.active.board, self.views.active.filters, &self.board_appearance);
         self.views.active.board.filter_hint = None;
         self.select_board_items(selected);
@@ -585,6 +634,10 @@ impl PcbApp {
             || self.files.busy()
             || busy(&self.views.active.board)
         {
+            return;
+        }
+        if let Err(error) = self.require_canvas_clipboard_board() {
+            self.message = Some(error);
             return;
         }
         if self.hide_selected_reference() {
