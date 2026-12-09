@@ -302,6 +302,18 @@ impl Edit {
         result
     }
 
+    /// The pass behind [`Self::contacts`]. Each symbol whose terminals moved from `before`
+    /// connects its pins to one unambiguous wire end, identity or interior at their exact points
+    /// (a newly placed power terminal first captures its named contacts), and a two-pin part
+    /// whose pins both lie on one straight run replaces that run between them. Then moved free
+    /// points attach to coincident pins through `connect_pins`. Errors: an ambiguous contact, a
+    /// two-pin insertion that crosses a branch or meets overlapping wires, and any refusal of
+    /// the capture, cut, merge or pin-connection steps.
+    ///
+    /// Cache assumptions: the endpoint cache set by `contacts` stays valid only because this
+    /// pass never moves a fixed endpoint, and the `WireQuery` box index describes the wire list
+    /// it was built from, so every wire mutation here calls `query.invalidate()` before the
+    /// next lookup.
     fn contacts_inner(&mut self, before: &Project) -> Result<(), CommandError> {
         // A symbol whose placement is unchanged keeps every terminal where it was.
         let moved: Vec<_> = self

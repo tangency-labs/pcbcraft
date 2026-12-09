@@ -47,10 +47,13 @@ impl PreviewCache {
 
     /// Return the cached candidate when `base`, `revision` and `key` all match the last build;
     /// otherwise build, remember and return a fresh one. A refused candidate (`None`) is cached
-    /// too, so an invalid position is not rebuilt on every repaint.
+    /// too, so an invalid position is not rebuilt on every repaint. The project name is compared
+    /// as well: a completed save may adopt a new name without changing the revision or the
+    /// compared collections, and the preview's title block must show it.
     pub(crate) fn get(&mut self, base: &Project, revision: u64, key: PreviewKey, build: impl FnOnce() -> Option<Project>) -> Option<Project> {
         let same_base = self.base.as_ref().is_some_and(|cached| {
             cached.same_document(base)
+                && cached.name == base.name
                 && cached.sheet_target() == base.sheet_target()
                 && std::ptr::eq(cached.wires(), base.wires())
                 && std::ptr::eq(cached.symbols(), base.symbols())

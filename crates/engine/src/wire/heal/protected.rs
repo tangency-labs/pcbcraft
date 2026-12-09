@@ -59,6 +59,10 @@ impl Protected {
         count
     }
 
+    /// Whether `end` was protected at the edit's start, ignoring later `insert` and `remove`:
+    /// a no-connect marked junction always is; any other end is when the start wires reach it
+    /// and it is not a junction with exactly two start wire ends. Degrees come from the start
+    /// wire list captured by `new`, never from the candidate's live wires.
     fn at_start(&self, end: WireEndpoint) -> bool {
         if let WireEndpoint::Junction(id) = end
             && self.marked.contains(&id)
@@ -69,10 +73,15 @@ impl Protected {
         degree > 0 && (degree != 2 || !matches!(end, WireEndpoint::Junction(_)))
     }
 
+    /// Whether `end` is protected now: an explicit `insert` wins, an explicit `remove` releases
+    /// it, and otherwise its start-snapshot membership (`at_start`) decides. Live wire degree is
+    /// never consulted, so an end that becomes a branch during the edit is protected only when
+    /// inserted.
     pub(super) fn contains(&self, end: &WireEndpoint) -> bool {
         self.added.contains(end) || (!self.removed.contains(end) && self.at_start(*end))
     }
 
+    /// Protect `end` explicitly, overriding both its start membership and any earlier release.
     pub(super) fn insert(&mut self, end: WireEndpoint) {
         self.removed.remove(&end);
         self.added.insert(end);

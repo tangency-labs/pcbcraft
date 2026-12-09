@@ -592,6 +592,14 @@ fn drag_preview_is_rebuilt_only_when_its_inputs_change() {
     assert!(cache.get(&project, revision, symbol_key(3, false), build).is_some());
     assert!(cache.get(&project, revision, symbol_key(3, false), build).is_some());
     assert_eq!(builds.get(), 7, "the new gesture settings replace the refused candidate once");
+
+    // A save that adopts the file's name keeps the revision and every compared collection.
+    let renamed = project.renamed("Adopted").unwrap();
+    assert!(std::ptr::eq(renamed.wires(), project.wires()));
+    cache.get(&renamed, revision, symbol_key(3, false), build);
+    assert_eq!(builds.get(), 8, "an adopted project name must rebuild the preview's title block");
+    cache.get(&renamed, revision, symbol_key(3, false), build);
+    assert_eq!(builds.get(), 8, "stationary repaints of the renamed snapshot still reuse the candidate");
 }
 
 /// Live `PcbApp` frames run `EditorView::sync` several times per repaint; drag previews must

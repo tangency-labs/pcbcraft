@@ -26,6 +26,10 @@ impl<'a> Incident<'a> {
         Self { wires, found: HashMap::new(), all: None }
     }
 
+    /// Indices of the wires ending at `end`, in wire-list order; a wire with both ends there
+    /// (a self-loop) appears twice. The first `SINGLE_LOOKUPS` distinct ends are each found by
+    /// one scan and remembered; the next new end builds the complete index once, which then
+    /// answers every later lookup. The wire list must not change while this is in use.
     fn at(&mut self, end: WireEndpoint) -> Vec<usize> {
         if let Some(all) = &self.all {
             return all.get(&end).cloned().unwrap_or_default();

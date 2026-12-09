@@ -488,6 +488,11 @@ pub(crate) fn junction_changes(before: &Arc<BTreeMap<u64, Point>>, after: &Arc<B
 }
 
 impl MovedEnds {
+    /// Compare two snapshots of the same sheet. A shared symbol table moves no terminal;
+    /// otherwise each ordinal in either snapshot whose placement differs (or exists in only one)
+    /// marks its terminals. Free points are compared by ID. Hierarchy endpoints (contact net
+    /// labels, hierarchical labels and sheet pins) are compared as one ordered list: any
+    /// difference conservatively marks every non-terminal, non-junction endpoint as movable.
     pub(crate) fn between(before: &Project, after: &Project) -> Self {
         let mut symbols = HashSet::new();
         if !Arc::ptr_eq(&before.symbols, &after.symbols) {

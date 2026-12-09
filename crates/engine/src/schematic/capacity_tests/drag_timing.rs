@@ -63,6 +63,12 @@ fn middle_leg(project: &Project) -> Result<(String, crate::schematic::Point), Bo
     Ok((wire.id(), crate::schematic::Point { x_nm: a.x_nm, y_nm: (a.y_nm + b.y_nm) / 2 }))
 }
 
+/// Drag three ways across the oversized sheet, one snapped grid step to four steps from home in
+/// turn: a mid-sheet symbol (`transformed_symbol`), a selected trunk leg (`Selection::transformed`)
+/// and a segment reshape of that leg (`reshaped` then `healed_with_connections`), all with
+/// auto-heal on. The first step of each drag warms up and is not sampled. Every build requires
+/// each step to yield a valid candidate within `MAX_ROUTES_PER_FRAME` routes; only release
+/// builds, which also take more steps, require 60 frames a second at the median and p95.
 #[test]
 fn drag_preview_frames_on_an_oversized_sheet() -> Result<(), Box<dyn Error>> {
     let (project, _) = fixture()?;
