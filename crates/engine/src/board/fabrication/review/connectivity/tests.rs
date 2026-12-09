@@ -1,6 +1,6 @@
 //! Package-level connectivity cases built directly from plotted marks, without a board: how pad
 //! names, polygon pads, profile marks and holes in a large plane decide contact.
-use super::extract::{Island, extract, touches};
+use super::extract::{Island, extract, loops_meet, touches};
 use super::{Expected, GapKind, Group, NetRef, PadRef, Verdict, compare};
 use crate::board::fabrication::review::{Layer, LayerRole, Mark, Package, PadMarks};
 use crate::schematic::Point;
@@ -191,4 +191,28 @@ fn a_profile_loop_without_area_is_unsupported_geometry() {
     let copper = layer(LayerRole::TopCopper, Some(1), vec![square(at(MM, 0), MM / 2)], vec![pad("R1", "1", 0..1)]);
     let gap = extract(&package(vec![outline, copper])).unwrap_err();
     assert_eq!(gap.kind, GapKind::UnsupportedGeometry, "{gap:?}");
+}
+
+/// A closed square loop at `(x, y)`, its first corner repeated at the end.
+fn closed_square(x: i64, y: i64, side: i64) -> Vec<Point> {
+    vec![at(x, y), at(x + side, y), at(x + side, y + side), at(x, y + side), at(x, y)]
+}
+
+/// Disjoint loops in a row are swept by their envelopes' left edges, so only neighbours are
+/// compared: 100 loops fit a budget of 1,000 that every pair (4,950) would exceed.
+#[test]
+fn a_row_of_disjoint_profile_loops_is_checked_without_comparing_every_pair() {
+    let row: Vec<_> = (0..100).map(|index| closed_square(index * MM, 0, MM / 2)).collect();
+    assert_eq!(loops_meet(&row, 1_000), Some(false));
+}
+
+/// Loops whose envelopes share one column must be compared pairwise; past the budget the check
+/// gives no answer, which the package check reports as unsupported geometry.
+#[test]
+fn a_column_of_profile_loops_past_the_budget_gives_no_answer() {
+    let column: Vec<_> = (0..100).map(|index| closed_square(0, index * MM, MM / 2)).collect();
+    assert_eq!(loops_meet(&column, 1_000), None);
+    assert_eq!(loops_meet(&column, 1_000_000), Some(false));
+    let crossing = [closed_square(0, 0, 10 * MM), closed_square(5 * MM, 5 * MM, 10 * MM)];
+    assert_eq!(loops_meet(&crossing, 1_000), Some(true));
 }

@@ -372,8 +372,10 @@ fn board_region(package: &Package) -> Result<Regions, Gap> {
         contour.push(at(start));
         loops.push(contour);
     }
-    if loops_meet(&loops) {
-        return Err(unsupported("The board profile loops cross or touch, so the board's extent is unknown."));
+    match loops_meet(&loops, PROFILE_BUDGET) {
+        Some(false) => {}
+        Some(true) => return Err(unsupported("The board profile loops cross or touch, so the board's extent is unknown.")),
+        None => return Err(unsupported("The board profile has too many overlapping loops to check.")),
     }
     // Larger loops first, so each loop's parent material is already in place.
     let area = |contour: &Vec<Point>| -> i128 {
@@ -410,9 +412,12 @@ fn board_region(package: &Package) -> Result<Regions, Gap> {
 }
 
 /// Whether an edge of one closed loop shares any point with an edge of another. Loops that
-/// cross along edge interiors share no vertex, so the vertex walk cannot see them. Only loops
-/// with overlapping envelopes are compared, and only their edges inside the other's envelope.
-fn loops_meet(loops: &[Vec<Point>]) -> bool {
+/// cross along edge interiors share no vertex, so the vertex walk cannot see them. Loops are
+/// swept in order of their envelopes' left edge, so only loops whose envelopes overlap are
+/// compared, and only their edges inside the other's envelope. Each envelope and edge pair
+/// tested is charged to `budget` ([`PROFILE_BUDGET`] for a package); `None` means the budget
+/// ran out before an answer. Each loop repeats its first point at its end.
+pub(super) fn loops_meet(loops: &[Vec<Point>], budget: usize) -> Option<bool> {
     let bounds = |points: &[Point]| {
         points.iter().fold([i64::MAX, i64::MAX, i64::MIN, i64::MIN], |b, p| [b[0].min(p.x_nm), b[1].min(p.y_nm), b[2].max(p.x_nm), b[3].max(p.y_nm)])
     };
@@ -421,18 +426,28 @@ fn loops_meet(loops: &[Vec<Point>]) -> bool {
     let near = |contour: &[Point], envelope: [i64; 4]| -> Vec<[Point; 2]> {
         contour.windows(2).filter(|edge| overlaps(bounds(edge), envelope)).map(|edge| [edge[0], edge[1]]).collect()
     };
-    for (index, first) in loops.iter().enumerate() {
-        for (other, second) in loops.iter().enumerate().skip(index + 1) {
+    let mut order: Vec<usize> = (0..loops.len()).collect();
+    order.sort_unstable_by_key(|&index| envelopes[index][0]);
+    let mut budget = budget;
+    let mut charge = |cost: usize| {
+        budget = budget.checked_sub(cost)?;
+        Some(())
+    };
+    for (position, &index) in order.iter().enumerate() {
+        // Later loops start at or right of this one; once one starts past its right edge, all do.
+        for &other in order[position + 1..].iter().take_while(|&&other| envelopes[other][0] <= envelopes[index][2]) {
+            charge(1)?;
             if !overlaps(envelopes[index], envelopes[other]) {
                 continue;
             }
-            let (edges, others) = (near(first.as_slice(), envelopes[other]), near(second.as_slice(), envelopes[index]));
+            let (edges, others) = (near(loops[index].as_slice(), envelopes[other]), near(loops[other].as_slice(), envelopes[index]));
+            charge(loops[index].len() + loops[other].len() + edges.len().saturating_mul(others.len()))?;
             if edges.iter().any(|edge| others.iter().any(|candidate| segments_meet(*edge, *candidate))) {
-                return true;
+                return Some(true);
             }
         }
     }
-    false
+    Some(false)
 }
 
 /// Whether the closed segments `[a, b]` and `[c, d]` share any point, including an end on the
