@@ -2258,7 +2258,7 @@ mod browser_row_tests {
         crate::theme::apply(&ctx, true);
     }
 
-    /// Keyboard focus on a Browser row or its disclosure is drawn as an outline inside the
+    /// Keyboard focus on a Browser row or its disclosure is drawn as an outline spanning the
     /// focused target, since the toolkit row paints no focus of its own.
     #[test]
     fn focused_browser_rows_and_disclosures_show_an_outline() {
@@ -2286,7 +2286,7 @@ mod browser_row_tests {
             let (mut output, target) = draw(&ctx);
             output.textures_delta.clear();
             let outlined = output.shapes.iter().any(|shape| {
-                matches!(&shape.shape, Shape::Rect(rect) if target.1.contains_rect(rect.rect) && rect.stroke.width > 0.0 && rect.stroke.color != Color32::TRANSPARENT)
+                matches!(&shape.shape, Shape::Rect(rect) if target.1.contains_rect(rect.rect) && rect.rect.width() >= target.1.width() - 4.0 && rect.stroke.width > 0.0 && rect.stroke.color != Color32::TRANSPARENT)
             });
             assert!(outlined, "disclosure={disclosure}: focus has no outline in {:?}", target.1);
         }
