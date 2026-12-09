@@ -1175,8 +1175,12 @@ The review uses the exported coordinates and checks that frame identifiers agree
 when present. The workspace is read-only. The manifest records
 the generator version and file hashes. It cannot identify the source board
 revision or tell whether it matches a board currently open in the editor. The
-viewer supports PCBcraft’s bare-board exports, including round drill hits, with
-a 64 MiB ZIP limit. Use PCB Layout’s DRC to check design rules.
+viewer supports PCBcraft’s bare-board exports, including round drill hits and
+[native circular tracks](pcb/circular-copper-records.md#gerber-export), within
+its 64 MiB ZIP limit and shared 1,000,000-mark display budget (each circular
+track is flattened into display chords, so a bare-board archive that succeeds
+at export can still exceed the review budget). Use PCB Layout’s DRC to check
+design rules.
 
 Gerber X2 `.AperFunction` distinguishes copper-defined surface-mount pad flashes,
 through-hole pad flashes, via pads and tracks, even when their apertures have the
@@ -1190,10 +1194,15 @@ carry `.C` (reference designator) and, on outer copper, `.P` (reference and phys
 number). A footprint land explicitly unmapped to a pin has an empty pin number.
 A short between intended nets or an unresolved via assignment leaves the affected
 tracks and vias without `.N`; individually assigned pads keep their intended net.
+On boards with [circular tracks](pcb/circular-copper-records.md#gerber-export),
+fabrication omits routed `.N` on every track, via and arc across the board (writing
+neither an intended net nor an empty `.N`), while pads keep `.N`, `.C` and outer-layer
+`.P`, and poured copper zones keep `.N`.
 Pads, tracks and vias use the same Gerber name for a given intended net. Distinct
 nets with the same display name get distinct Gerber names. Separate unwired
 terminals that each join several pads get distinct names even before the board
-has an accepted update baseline. Copper with no net has an empty `.N`.
+has an accepted update baseline. Except where `.N` is omitted above, copper with no net
+has an empty `.N`.
 To avoid the reserved `N/C` marker, net names
 that equal `N/C` or begin with `N/C:` gain one `N/C:` prefix in Gerber only.
 These attributes change neither the plotted geometry nor the saved board. They describe
