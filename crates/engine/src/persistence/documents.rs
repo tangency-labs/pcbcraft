@@ -139,8 +139,11 @@ pub(crate) const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
 /// only when such a zone exists, so boards whose zones each have one layer keep their earlier
 /// format and bytes.
 pub(crate) const MULTI_LAYER_ZONE_BOARD_FORMAT: &str = "pcbcraft-board/70";
-/// Format 70 vocabulary (format 68 plus multi-layer zones) plus authored length-matching groups.
+/// Format 68 vocabulary plus authored length-matching groups; every zone keeps one layer.
 pub(crate) const MATCHING_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/71";
+/// Format 71 vocabulary plus multi-layer zones: written only for a board with both matching
+/// groups and a zone on several copper layers, so either feature alone keeps format 70 or 71.
+pub(crate) const MATCHING_MULTI_LAYER_BOARD_FORMAT: &str = "pcbcraft-board/79";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
@@ -1249,16 +1252,16 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let matching_group_format = board.format == MATCHING_GROUP_BOARD_FORMAT;
+    let both_format = board.format == MATCHING_MULTI_LAYER_BOARD_FORMAT;
+    let matching_group_format = both_format || board.format == MATCHING_GROUP_BOARD_FORMAT;
     if matching_group_format != board.matching_groups.is_some() {
-        return Err("board.json: matching_groups require board format 71, and format 71 requires matching_groups".into());
+        return Err("board.json: matching_groups require board format 71 or 79, and formats 71 and 79 require matching_groups".into());
     }
-    // Format 70 requires a zone on several copper layers; format 71 accepts one as part of its
-    // vocabulary.
-    let multi_layer_zone_format = board.format == MULTI_LAYER_ZONE_BOARD_FORMAT;
-    let supports_multi_layer_zones = multi_layer_zone_format || matching_group_format;
+    // Formats 70 and 79 require a zone on several copper layers, and only they accept one.
+    let multi_layer_zone_format = both_format || board.format == MULTI_LAYER_ZONE_BOARD_FORMAT;
+    let supports_multi_layer_zones = multi_layer_zone_format;
     let via_protection_format = board.format == VIA_PROTECTION_BOARD_FORMAT;
-    let supports_via_protection = supports_multi_layer_zones || via_protection_format;
+    let supports_via_protection = supports_multi_layer_zones || matching_group_format || via_protection_format;
     let has_via_protection =
         board.via_protection.is_some() || board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.protection.is_some()));
     if (via_protection_format && !has_via_protection) || (!supports_via_protection && has_via_protection) {
@@ -1618,7 +1621,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            MATCHING_GROUP_BOARD_FORMAT
+            MATCHING_MULTI_LAYER_BOARD_FORMAT
+            | MATCHING_GROUP_BOARD_FORMAT
             | MULTI_LAYER_ZONE_BOARD_FORMAT
             | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
@@ -1636,7 +1640,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            MATCHING_GROUP_BOARD_FORMAT
+            MATCHING_MULTI_LAYER_BOARD_FORMAT
+            | MATCHING_GROUP_BOARD_FORMAT
             | MULTI_LAYER_ZONE_BOARD_FORMAT
             | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
@@ -2023,7 +2028,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         .map(|zone| decode_zone(zone, has_island_policy, supports_zone_holes, supports_multi_layer_zones))
         .collect::<Result<Vec<_>, _>>()?;
     if multi_layer_zone_format && zones.iter().all(|zone| zone.layers.len() < 2) {
-        return Err("board.json: board format 70 requires a zone on several copper layers".into());
+        return Err(format!("board.json: board format {} requires a zone on several copper layers", &board.format["pcbcraft-board/".len()..]));
     }
     if board.format == ZONE_HOLES_BOARD_FORMAT && zones.iter().all(|zone| zone.holes.is_empty()) {
         return Err("board.json: board format 63 requires an authored zone hole".into());
@@ -2188,7 +2193,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = MATCHING_GROUP_BOARD_FORMAT;
+    const NEWEST: &'static str = MATCHING_MULTI_LAYER_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3969,15 +3974,18 @@ impl BoardPlacementFormat {
 }
 
 /// Select the native writer's generation, newest first, so a board without the records a
-/// header needs keeps its earlier format and bytes. Matching groups need format 71, which also
-/// carries multi-layer zones; otherwise a zone on several copper layers needs format 70, via
-/// protection format 68 and a windowed pad override format 67. Metered writers supply the
+/// header needs keeps its earlier format and bytes. Matching groups with a zone on several
+/// copper layers need format 79, matching groups alone format 71, such a zone alone format 70,
+/// via protection format 68 and a windowed pad override format 67. Metered writers supply the
 /// placement facts from their existing footprint pass.
 fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
     let placements = placement_format();
-    if !board.matching_groups.is_empty() {
+    let multi_layer_zone = board.zones.iter().any(|zone| zone.layers.len() > 1);
+    if !board.matching_groups.is_empty() && multi_layer_zone {
+        MATCHING_MULTI_LAYER_BOARD_FORMAT
+    } else if !board.matching_groups.is_empty() {
         MATCHING_GROUP_BOARD_FORMAT
-    } else if board.zones.iter().any(|zone| zone.layers.len() > 1) {
+    } else if multi_layer_zone {
         MULTI_LAYER_ZONE_BOARD_FORMAT
     } else if board.via_protection.is_some() || board.vias.iter().any(|via| via.protection.is_some()) {
         VIA_PROTECTION_BOARD_FORMAT

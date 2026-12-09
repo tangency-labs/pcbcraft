@@ -254,9 +254,11 @@ fn matching_groups_and_via_protection_share_the_newest_header() {
     assert_eq!(save(&session), protected);
 }
 
-/// The matching-group header also carries zones on several copper layers (format 70). A board
-/// with both writes format 71 and round-trips; the reader refuses that board under format 70, and
-/// removing the last group returns the board to format 70 with its earlier bytes.
+/// Matching groups alone keep format 71 and multi-layer zones alone format 70; a board with
+/// both writes format 79 and round-trips. The reader refuses that board under 70 or 71, refuses
+/// format 79 missing either record, and refuses a multi-layer zone under format 71, which keeps
+/// main's single-layer zone records. Removing the last group returns the board to format 70
+/// with its earlier bytes.
 #[test]
 fn matching_groups_and_multi_layer_zones_share_the_newest_header() {
     let (mut session, nets, _) = board_with_nets(2);
@@ -271,16 +273,25 @@ fn matching_groups_and_multi_layer_zones_share_the_newest_header() {
     let created = session.execute(CREATE, &group(&session, &nets)).unwrap();
     let saved = save(&session);
     let board: Value = serde_json::from_str(&board_text(&saved)).unwrap();
-    assert_eq!(board["format"], "pcbcraft-board/71");
+    assert_eq!(board["format"], "pcbcraft-board/79");
     assert_eq!(board["zones"][0]["layers"], json!(layers));
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(reopened.board.zones[0].layers, layers);
     assert_eq!(reopened.board.matching_groups.len(), 1);
     assert_eq!(encode_documents(reopened).unwrap(), saved);
-    let mut older = saved.clone();
     let path = test_board_path(&saved);
-    older.insert(path.clone(), board_text(&saved).replacen("pcbcraft-board/71", "pcbcraft-board/70", 1).into_bytes());
+    let with_header = |documents: &Documents, old: &str, header: &str| {
+        let text = board_text(documents).replacen(old, header, 1);
+        let mut documents = documents.clone();
+        documents.insert(path.clone(), text.into_bytes());
+        documents
+    };
+    let older = with_header(&saved, "pcbcraft-board/79", "pcbcraft-board/70");
     assert!(decode_documents(&older).err().unwrap().contains("matching_groups require board format 71"));
+    let grouped_only = with_header(&saved, "pcbcraft-board/79", "pcbcraft-board/71");
+    assert!(decode_documents(&grouped_only).err().unwrap().contains("layers"), "format 71 zones keep one layer");
+    let without_groups = with_header(&layered, "pcbcraft-board/70", "pcbcraft-board/79");
+    assert!(decode_documents(&without_groups).err().unwrap().contains("require matching_groups"));
 
     let id = &created["matching_group"]["id"];
     apply(&mut session, REMOVE, json!({"group":id}));
@@ -301,7 +312,7 @@ fn reader_refuses_groups_under_older_headers_and_malformed_records() {
     };
     decode_documents(&with_header(&plain, "pcbcraft-board/59", "pcbcraft-board/43")).unwrap();
     let missing = with_header(&plain, "pcbcraft-board/59", "pcbcraft-board/71");
-    assert!(decode_documents(&missing).err().unwrap().contains("format 71 requires matching_groups"));
+    assert!(decode_documents(&missing).err().unwrap().contains("formats 71 and 79 require matching_groups"));
     session.execute(CREATE, &group(&session, &nets)).unwrap();
     let grouped = save(&session);
     for header in ["pcbcraft-board/43", "pcbcraft-board/59", "pcbcraft-board/68", "pcbcraft-board/70"] {
