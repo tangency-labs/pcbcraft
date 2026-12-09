@@ -10,9 +10,16 @@ pub(super) struct Results {
     search: Vec<String>,
     pub duplicates: BTreeSet<String>,
     pub library_counts: BTreeMap<String, usize>,
-    category_counts: BTreeMap<Option<String>, usize>,
+    /// Row counts per category name, or none for Uncategorized: index 0 counts every row, index 1
+    /// only the rows that "Has manufacturer parts" keeps.
+    category_counts: [BTreeMap<Option<String>, usize>; 2],
     /// Category names of every loaded category record, merged across libraries.
     pub categories: BTreeSet<String>,
+}
+/// The "Has manufacturer parts" rule shared by category counts and results: off, every row is
+/// eligible; on, only a row with at least one eligible orderable option.
+fn eligible(entry: &Entry, manufacturer_only: bool) -> bool {
+    !manufacturer_only || !entry.3.is_empty()
 }
 impl PartsBrowser {
     /// Changing criteria discards only disposable choice state, not an authored project.
@@ -64,11 +71,15 @@ impl PartsBrowser {
             .collect();
         let mut names = BTreeMap::<&str, usize>::new();
         let mut library_counts = BTreeMap::<String, usize>::new();
-        let mut category_counts = BTreeMap::<Option<String>, usize>::new();
+        let mut category_counts = [BTreeMap::<Option<String>, usize>::new(), BTreeMap::new()];
         for entry in &all {
             *names.entry(entry.name()).or_default() += 1;
             *library_counts.entry(entry.library().to_owned()).or_default() += 1;
-            *category_counts.entry(entry.category().map(str::to_owned)).or_default() += 1;
+            for manufacturer_only in [false, true] {
+                if eligible(entry, manufacturer_only) {
+                    *category_counts[usize::from(manufacturer_only)].entry(entry.category().map(str::to_owned)).or_default() += 1;
+                }
+            }
         }
         let duplicates = names.into_iter().filter(|(_, count)| *count > 1).map(|(name, _)| name.to_owned()).collect();
         let categories = catalog
@@ -83,20 +94,26 @@ impl PartsBrowser {
         rows
     }
     /// All categories, then every loaded category name with rows sorted by name, then
-    /// Uncategorized when it has rows. Counts cover all libraries; an empty category, Uncategorized included, stays listed only while it is the
-    /// current choice.
+    /// Uncategorized when it has rows. Counts cover all libraries and count only the rows that
+    /// "Has manufacturer parts" keeps, as the results do. An empty category, Uncategorized
+    /// included, stays listed with a zero count only while it is the current choice, also after
+    /// the last library that defines it is removed.
     pub(super) fn category_rows(&self, rows: &Results) -> Vec<(CategoryFilter, String, usize)> {
-        let mut tree = vec![(CategoryFilter::All, "All categories".to_owned(), rows.all.len())];
+        let counts = &rows.category_counts[usize::from(self.manufacturer_only)];
+        let mut tree = vec![(CategoryFilter::All, "All categories".to_owned(), counts.values().sum())];
         let mut names: BTreeSet<&String> = rows.categories.iter().collect();
-        names.extend(rows.category_counts.keys().flatten());
+        names.extend(counts.keys().flatten());
+        if let CategoryFilter::Named(name) = &self.category {
+            names.insert(name);
+        }
         for name in names {
-            let count = rows.category_counts.get(&Some(name.clone())).copied().unwrap_or(0);
+            let count = counts.get(&Some(name.clone())).copied().unwrap_or(0);
             let category = CategoryFilter::Named(name.clone());
             if count > 0 || self.category == category {
                 tree.push((category, name.clone(), count));
             }
         }
-        let uncategorized = rows.category_counts.get(&None).copied();
+        let uncategorized = counts.get(&None).copied();
         if uncategorized.is_some() || self.category == CategoryFilter::Uncategorized {
             tree.push((CategoryFilter::Uncategorized, "Uncategorized".to_owned(), uncategorized.unwrap_or(0)));
         }
@@ -118,7 +135,7 @@ impl PartsBrowser {
             .filter(|(e, text)| {
                 e.in_collection(&self.collection)
                     && self.category.contains(e.category())
-                    && (!self.manufacturer_only || !e.3.is_empty())
+                    && eligible(e, self.manufacturer_only)
                     && text.contains(query)
             })
             .map(|(e, _)| e.clone())

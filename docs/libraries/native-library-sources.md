@@ -908,7 +908,9 @@ long for one line wraps inside the panel, and the labels keep one column.
 **Filters…** opens a menu in both presentations. **Sort by library** (the
 default) groups the list by library and keeps each library's order; **Sort by
 part name** orders it by name. **Has manufacturer parts**
-narrows it to parts with at least one orderable option. Below them, **Use
+narrows it to parts with at least one orderable option; the category counts and
+the categories shown follow the same rule. **P** (Power) clears it, because power
+symbols have no orderable option, and keeps the saved placement filters. Below them, **Use
 placement filters**, **Require manufacturer and MPN** and **Require footprint
 and pin map** are the saved Preferences → Libraries placement filters above;
 changing one there saves it. **Library preferences…** opens that page for the
@@ -924,7 +926,9 @@ category, **Uncategorized**. The list, and the **Category** dropdown of compact
 and narrow catalogs, appear only when at least one loaded library has a category
 record; libraries with none, such as the bundled starter symbols, show no
 category choice. A category with no rows, Uncategorized included, is hidden
-unless it is the current choice, and the header counts the categories shown. Categories with the
+unless it is the current choice, and the header counts the categories shown. The
+current choice stays chosen with a zero count when its rows go, also when the last
+library that defines it is removed. Categories with the
 same name in different libraries merge into one row. Each category and library
 row stays on one line: a long name ends in an ellipsis and the count stays
 beside it. The category and library choices combine. Compact and narrow

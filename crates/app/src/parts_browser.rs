@@ -283,10 +283,12 @@ impl PartsBrowser {
         self.source = None;
     }
     /// P opens the same catalog with the power collection and all categories selected, without
-    /// a property form.
+    /// a property form. It clears "Has manufacturer parts", which no power symbol meets; the saved
+    /// placement requirements stay in effect.
     pub(crate) fn focus_power(&mut self) {
         self.collection = Collection::Library("power".into());
         self.category = CategoryFilter::All;
+        self.manufacturer_only = false;
         self.query.clear();
         self.selected = None;
         self.reveal_selection = true;

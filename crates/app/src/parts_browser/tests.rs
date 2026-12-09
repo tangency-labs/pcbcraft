@@ -1807,3 +1807,77 @@ fn long_detail_values_wrap_inside_the_panel() {
     assert!(value.height() > line * 1.5, "the value wraps onto more lines: {value:?}");
     assert_eq!(value.left(), h.get_by_label("SUP-25076").rect().left(), "wrapped values keep the value column");
 }
+
+/// P clears "Has manufacturer parts", so the power symbols, which have no orderable option, are
+/// listed; the saved placement requirements stay in effect.
+#[test]
+fn power_shortcut_clears_has_manufacturer_parts_and_keeps_saved_requirements() {
+    let mut h = editor(1400.);
+    click(&mut h, "Cancel");
+    for (source, documents) in mpn_documents() {
+        h.state_mut().session.execute(library::sources::LOAD, &json!({"source":source,"documents":documents})).unwrap();
+    }
+    h.key_press(Key::A);
+    h.run();
+    click(&mut h, "Filters…");
+    click(&mut h, "Has manufacturer parts");
+    click(&mut h, "Use placement filters");
+    click(&mut h, "Require manufacturer and MPN");
+    assert!(h.state().parts.manufacturer_only);
+    let ctx = h.ctx.clone();
+    h.state_mut().parts.close(&ctx);
+    h.run();
+    h.key_press(Key::P);
+    h.run();
+    assert!(!h.state().parts.manufacturer_only);
+    h.get_by_label("GND");
+    let filter = &h.state().library_preferences.filter;
+    assert!(filter.enabled && filter.manufacturer, "{filter:?}");
+    assert!(h.state().parts.filter.enabled && h.state().parts.filter.manufacturer);
+}
+
+/// Removing every library source of the chosen category keeps that category chosen with a zero
+/// count, instead of falling back to All categories and selecting an unrelated part.
+#[test]
+fn selected_category_stays_chosen_after_its_sources_are_removed() {
+    let mut h = editor(1400.);
+    click(&mut h, "Cancel");
+    for (source, documents) in mpn_documents() {
+        h.state_mut().session.execute(library::sources::LOAD, &json!({"source":source,"documents":documents})).unwrap();
+    }
+    h.key_press(Key::A);
+    h.run();
+    click(&mut h, "Category Resistor");
+    for (source, _) in mpn_documents() {
+        h.state_mut().session.execute(library::sources::REMOVE, &json!({"source":source})).unwrap();
+    }
+    h.run();
+    let resistor = CategoryFilter::Named("Resistor".into());
+    assert_eq!(h.state().parts.category, resistor);
+    assert_eq!(h.state().parts.selected, None);
+    let browser = &mut h.state_mut().parts;
+    let catalog = library::sources::Catalog::default();
+    let rows = browser.catalog_results(&catalog);
+    assert!(browser.category_rows(&rows).contains(&(resistor, "Resistor".to_owned(), 0)));
+}
+
+/// With "Has manufacturer parts" on, category counts and visibility use the same rule as the
+/// results: a category with no eligible part is hidden unless it is the current choice.
+#[test]
+fn has_manufacturer_parts_counts_and_hides_categories_like_the_results() {
+    let catalog = mpn_catalog();
+    let mut browser = PartsBrowser::default();
+    let rows = browser.catalog_results(&catalog);
+    browser.manufacturer_only = true;
+    assert_eq!(
+        browser.category_rows(&rows),
+        [(CategoryFilter::All, "All categories".to_owned(), 2), (CategoryFilter::Named("Resistor".into()), "Resistor".to_owned(), 2),]
+    );
+    for (category, _, count) in browser.category_rows(&rows) {
+        browser.category = category.clone();
+        assert_eq!(browser.query_results(&rows, "").len(), count, "{category:?}");
+    }
+    browser.category = CategoryFilter::Uncategorized;
+    assert!(browser.query_results(&rows, "").is_empty());
+    assert_eq!(browser.category_rows(&rows).last(), Some(&(CategoryFilter::Uncategorized, "Uncategorized".to_owned(), 0)));
+}
