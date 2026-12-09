@@ -544,3 +544,101 @@ fn prepared_group_edits_are_bounded_and_refused_when_stale() {
     assert_eq!(session.execute(INSPECT, &json!({})).unwrap()["matching_groups"][0]["id"], reply["matching_group"]["id"]);
     assert_eq!(session.prepare_matching_group_edit(CREATE, &args).err(), Some(CommandError::StaleRevision { current: revision }));
 }
+
+/// A board with authored matching groups and ordinary reference intent saves under format 72,
+/// whose vocabulary carries both feature kinds, and reopens byte-identically; clearing the
+/// intent restores the exact groups-only format-71 bytes. Format 71 itself stays as #978
+/// shipped it, so a groups-only board never references the new records.
+#[test]
+fn groups_plus_reference_intent_round_trip_on_one_header() {
+    let (mut session, nets, _) = board_with_nets(2);
+    session.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4, "expected_revision":session.revision()})).unwrap();
+    let params = group(&session, &nets);
+    apply(&mut session, "matching_groups.create", params);
+    let groups_only = save(&session);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&board_text(&groups_only)).unwrap()["format"], "pcbcraft-board/71");
+
+    // Reference intent rides the same header once authored.
+    let before = session.snapshot().unwrap();
+    let setup = json!(before.board_setup().expect("setup"));
+    session
+        .apply(
+            crate::SET_BOARD_SETUP,
+            &json!({"setup":setup,"reference_intent":{"plane_defaults":[{"layer":layer(&session),"net":nets[0]}]},
+                "expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let both = save(&session);
+    let shared: serde_json::Value = serde_json::from_str(&board_text(&both)).unwrap();
+    assert_eq!(shared["format"], "pcbcraft-board/72", "one header carries groups and intent");
+    assert!(shared["matching_groups"].is_array() && shared["reference_intent"].is_object());
+    assert_eq!(encode_documents(decode_documents(&both).unwrap()).unwrap(), both, "its own output reopens and resaves byte-identically");
+
+    // Clearing only the intent restores the exact groups-only bytes.
+    let before = session.snapshot().unwrap();
+    let setup = json!(before.board_setup().expect("setup"));
+    session.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"reference_intent":{},"expected_revision":session.revision()})).unwrap();
+    assert_eq!(save(&session), groups_only, "clearing intent restores the groups-only bytes");
+}
+
+/// A board whose reference intent carries an exact lineage review and authored matching groups
+/// saves under format 73 and reopens with both records intact; format 71 still refuses the
+/// reference fields outright.
+#[test]
+fn groups_plus_exact_lineage_round_trip_on_one_header() {
+    let (mut session, nets, _) = board_with_nets(2);
+    session.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4, "expected_revision":session.revision()})).unwrap();
+    let params = group(&session, &nets);
+    apply(&mut session, "matching_groups.create", params);
+    let copper = layer(&session);
+    let before = session.snapshot().unwrap();
+    let setup = json!(before.board_setup().expect("setup"));
+    session
+        .apply(
+            crate::SET_BOARD_SETUP,
+            &json!({"setup":setup,
+                "reference_intent":{"plane_defaults":[{"layer":copper,"net":nets[0]}]},
+                "expected_revision":session.revision()}),
+        )
+        .unwrap();
+    // An exact-lineage review is written by the Board Setup confirm flow, not authored as
+    // input; stage one at the storage level the way the review flow's saved board looks.
+    let intent_board = save(&session);
+    let path = test_board_path(&intent_board);
+    let mut board: serde_json::Value = serde_json::from_slice(&intent_board[&path]).unwrap();
+    board["format"] = json!("pcbcraft-board/73");
+    board["reference_intent"]["reviewed_lineage"] = json!([{"binding":{"kind":"plane_default","layer":copper},"branch_fingerprint":"42f4f1e5d2c34b6a8907d1e3f5a9c2b4d6e8f0a1c3b5d7e9f1a3c5b7d9e0f2a4"}]);
+    let mut both = intent_board.clone();
+    both.insert(path, serde_json::to_vec(&board).unwrap());
+    let shared: serde_json::Value = serde_json::from_str(&board_text(&both)).unwrap();
+    assert_eq!(shared["format"], "pcbcraft-board/73", "one header carries groups and exact lineage");
+    assert!(shared["matching_groups"].is_array() && shared["reference_intent"].is_object());
+    let once = encode_documents(decode_documents(&both).unwrap()).unwrap();
+    let twice = encode_documents(decode_documents(&once).unwrap()).unwrap();
+    assert_eq!(once, twice, "the decoded board resaves to stable canonical bytes");
+
+    // A hand-written 71 with the same records is refused by name, not silently reinterpreted.
+    let path = test_board_path(&both);
+    let mut refused = both.clone();
+    let mut board: serde_json::Value = serde_json::from_slice(&both[&path]).unwrap();
+    board["format"] = json!("pcbcraft-board/71");
+    refused.insert(path.clone(), serde_json::to_vec(&board).unwrap());
+    assert!(
+        decode_documents(&refused).unwrap_err().contains("reference_intent requires board format 72 or 73"),
+        "format 71 accepts no reference records"
+    );
+}
+
+/// The addressed board's first copper layer.
+fn layer(session: &Session) -> Uuid {
+    session
+        .project()
+        .unwrap()
+        .board_view(session.project().unwrap().board_target().unwrap())
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|l| l.purpose == crate::board::setup::LayerPurpose::Copper)
+        .unwrap()
+        .id
+}

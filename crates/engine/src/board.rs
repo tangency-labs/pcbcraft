@@ -63,6 +63,7 @@ pub mod query;
 pub mod ratsnest;
 pub mod reference;
 pub mod reference_check;
+pub mod reference_intent;
 pub mod region;
 pub(crate) mod relations;
 pub mod route;
@@ -515,6 +516,8 @@ fn placed_point(origin: Point, rotation: u16, bottom: bool, local: Point) -> Poi
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Board {
     pub(crate) relations: Option<Arc<relations::Relations>>,
+    /// Board-local defaults, profiles and their reviewed sources are outside the physical stackup.
+    pub(crate) reference_intent: Arc<reference_intent::StoredReferenceIntent>,
     pub(crate) local_nets: Arc<local_nets::LocalNets>,
     pub(crate) zones: Vec<zones::Zone>,
     pub(crate) pour_keepouts: Vec<zones::PourKeepout>,
@@ -553,6 +556,7 @@ impl Board {
     pub(crate) fn same_physical(&self, other: &Self) -> bool {
         let Self {
             relations: _,
+            reference_intent: _,
             local_nets,
             zones,
             pour_keepouts,

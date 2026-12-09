@@ -135,6 +135,13 @@ pub(crate) const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
 /// Format 67 vocabulary plus via protection on a via or as the board default. Written only
 /// when protection is present, so boards without it keep their earlier format.
 pub(crate) const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
+/// Format 71 vocabulary plus whole-layer defaults or named reference profiles, which require
+/// an intent-aware reader. Written only when intent is present, so boards without reference
+/// records keep the format their other features require. Format 71 stays exactly as #978
+/// shipped it and carries no reference records.
+pub(crate) const REFERENCE_INTENT_BOARD_FORMAT: &str = "pcbcraft-board/72";
+/// Branch-specific review authority must not be accepted by a count-only reader.
+pub(super) const EXACT_REFERENCE_REVIEW_BOARD_FORMAT: &str = "pcbcraft-board/73";
 /// Format 68 vocabulary plus authored length-matching groups.
 pub(crate) const MATCHING_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/71";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
@@ -466,6 +473,8 @@ struct BoardDocument {
     #[serde(default, deserialize_with = "present")]
     relations: Option<Box<serde_json::value::RawValue>>,
     #[serde(default, deserialize_with = "present")]
+    reference_intent: Option<crate::board::reference_intent::StoredReferenceIntent>,
+    #[serde(default, deserialize_with = "present")]
     local_nets: Option<Vec<crate::board::local_nets::Row>>,
     #[serde(default, deserialize_with = "present")]
     via_protection: Option<crate::board::via_protection::ViaProtection>,
@@ -571,6 +580,8 @@ pub fn is_document_path(path: &str) -> bool {
 /// and assembly profile adoptions. Earlier headers refuse via intent.
 /// Board format 25 requires a thermal/insulation material report and accepts assigned vias,
 /// assembly profiles and extended stack fields optionally. Earlier headers refuse the reports.
+/// Board formats 68 and 69 require nonempty reference intent and validate it against the board's
+/// copper stack and net registry. Only format 69 permits (and requires) an exact lineage review.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
@@ -1219,6 +1230,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     } else {
         BoardDocument {
             format: BOARD_FORMAT.into(),
+            reference_intent: None,
             relations: None,
             local_nets: None,
             via_protection: None,
@@ -1246,11 +1258,30 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
     let matching_group_format = board.format == MATCHING_GROUP_BOARD_FORMAT;
-    if matching_group_format != board.matching_groups.is_some() {
-        return Err("board.json: matching_groups require board format 71, and format 71 requires matching_groups".into());
+    // Format 71 exists for matching groups and requires them; the reference formats 72 and 73
+    // carry the group vocabulary with the groups themselves optional.
+    let reference_format = board.format == REFERENCE_INTENT_BOARD_FORMAT || board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
+    if board.matching_groups.is_some() && !(matching_group_format || reference_format) {
+        return Err("board.json: matching_groups require board format 71, 72 or 73".into());
+    }
+    if matching_group_format && board.matching_groups.is_none() {
+        return Err("board.json: board format 71 requires matching_groups".into());
+    }
+    let exact_reference_review = board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
+    let intent_format = board.format == REFERENCE_INTENT_BOARD_FORMAT;
+    // Formats 72 and 73 require a nonempty reference intent and carry the whole ladder below
+    // them, matching groups included, so a board with both feature kinds reopens on one
+    // header. Format 71 stays exactly as #978 shipped it: it accepts no reference records.
+    if (exact_reference_review || intent_format) != board.reference_intent.is_some()
+        || board.reference_intent.as_ref().is_some_and(|intent| intent.is_empty())
+    {
+        return Err("board.json: reference_intent requires board format 72 or 73 and must be nonempty; those formats require it, and they carry matching groups".into());
+    }
+    if exact_reference_review != board.reference_intent.as_ref().is_some_and(|intent| intent.has_exact_lineage()) {
+        return Err("board.json: exact reference review requires board format 73; format 73 requires at least one exact review".into());
     }
     let via_protection_format = board.format == VIA_PROTECTION_BOARD_FORMAT;
-    let supports_via_protection = matching_group_format || via_protection_format;
+    let supports_via_protection = exact_reference_review || intent_format || matching_group_format || via_protection_format;
     let has_via_protection =
         board.via_protection.is_some() || board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.protection.is_some()));
     if (via_protection_format && !has_via_protection) || (!supports_via_protection && has_via_protection) {
@@ -1610,7 +1641,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            MATCHING_GROUP_BOARD_FORMAT
+            EXACT_REFERENCE_REVIEW_BOARD_FORMAT
+            | REFERENCE_INTENT_BOARD_FORMAT
+            | MATCHING_GROUP_BOARD_FORMAT
             | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
@@ -1627,7 +1660,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            MATCHING_GROUP_BOARD_FORMAT
+            EXACT_REFERENCE_REVIEW_BOARD_FORMAT
+            | REFERENCE_INTENT_BOARD_FORMAT
+            | MATCHING_GROUP_BOARD_FORMAT
             | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
@@ -2027,6 +2062,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         Arc::make_mut(&mut project_data.board).matching_groups = Arc::new(groups);
         crate::board::matching_groups::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
     }
+    if let Some(intent) = board.reference_intent {
+        intent.validate(project_data.board.setup.as_ref(), &project_data.net_registry).map_err(|e| format!("board.json: {e}"))?;
+        Arc::make_mut(&mut project_data.board).reference_intent = Arc::new(intent);
+    }
     validate_watermark(&project)?;
     Ok(project)
 }
@@ -2163,7 +2202,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = MATCHING_GROUP_BOARD_FORMAT;
+    const NEWEST: &'static str = EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3944,11 +3983,17 @@ impl BoardPlacementFormat {
 }
 
 /// Select the native writer's generation, newest first, so a board without the records a
-/// header needs keeps its earlier format and bytes. Metered writers supply the placement
-/// facts from their existing footprint pass.
+/// header needs keeps its earlier format and bytes. Matching groups need the newest header,
+/// exact lineage the one below it, reference intent the one below that and via protection the
+/// one below that, so placement facts are always read; metered writers supply them from their
+/// existing footprint pass.
 fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
     let placements = placement_format();
-    if !board.matching_groups.is_empty() {
+    if board.reference_intent.has_exact_lineage() {
+        EXACT_REFERENCE_REVIEW_BOARD_FORMAT
+    } else if !board.reference_intent.is_empty() {
+        REFERENCE_INTENT_BOARD_FORMAT
+    } else if !board.matching_groups.is_empty() {
         MATCHING_GROUP_BOARD_FORMAT
     } else if board.via_protection.is_some() || board.vias.iter().any(|via| via.protection.is_some()) {
         VIA_PROTECTION_BOARD_FORMAT
@@ -4011,6 +4056,7 @@ impl BoardChecks {
                 if !self.keepouts.step(project)? {
                     return Ok(false);
                 }
+                board.reference_intent.validate(board.setup.as_ref(), &project.net_registry)?;
                 self.copper_order = board.setup.as_ref().map(crate::board::padstack::copper_order);
                 self.advance();
             }
@@ -4224,6 +4270,36 @@ impl BoardRows {
             10 => self.optional_rows(bytes, b"  \"pour_keepouts\": [\n", &board.pour_keepouts)?,
             11 => self.optional_rows(bytes, b"  \"local_nets\": [\n", board.local_nets.rows())?,
             12 => {
+                if board.reference_intent.is_empty() {
+                    // An absent intent writes no field, so it must not consume a step either.
+                    self.phase = 17;
+                    return self.step(bytes, board);
+                }
+                bytes.write_all(b"  \"reference_intent\": {\n").map_err(|error| error.to_string())?;
+                self.advance();
+            }
+            13 => self.optional_rows_with_end(
+                bytes,
+                b"    \"plane_defaults\": [\n",
+                if board.reference_intent.intent().profiles().is_empty() && board.reference_intent.reviewed_lineage().is_empty() {
+                    b"    ]\n"
+                } else {
+                    b"    ],\n"
+                },
+                board.reference_intent.intent().plane_defaults(),
+            )?,
+            14 => self.optional_rows_with_end(
+                bytes,
+                b"    \"profiles\": [\n",
+                if board.reference_intent.reviewed_lineage().is_empty() { b"    ]\n" } else { b"    ],\n" },
+                board.reference_intent.intent().profiles(),
+            )?,
+            15 => self.optional_rows_with_end(bytes, b"    \"reviewed_lineage\": [\n", b"    ]\n", board.reference_intent.reviewed_lineage())?,
+            16 => {
+                bytes.write_all(b"  },\n").map_err(|error| error.to_string())?;
+                self.advance();
+            }
+            17 => {
                 let open: &[u8] = if board.assignments.is_empty() { b"  \"footprints\": [\n" } else { b"  \"assignments\": [\n" };
                 bytes.write_all(open).map_err(|error| error.to_string())?;
                 return Ok(true);
@@ -4254,6 +4330,11 @@ impl BoardRows {
 
     /// An optional list adds its native opening delimiter before doing any item work.
     fn optional_rows<T: Serialize>(&mut self, bytes: &mut impl Write, prefix: &[u8], values: &[T]) -> Result<(), String> {
+        self.optional_rows_with_end(bytes, prefix, b"  ],\n", values)
+    }
+
+    /// Support both top-level and nested lists with the same per-row framing and metering.
+    fn optional_rows_with_end<T: Serialize>(&mut self, bytes: &mut impl Write, prefix: &[u8], end: &[u8], values: &[T]) -> Result<(), String> {
         if values.is_empty() {
             self.advance();
         } else if self.index == 0 {
@@ -4263,7 +4344,7 @@ impl BoardRows {
             record(bytes, &mut (self.index == 1), row)?;
             self.index += 1;
         } else {
-            bytes.write_all(b"  ],\n").map_err(|error| error.to_string())?;
+            bytes.write_all(end).map_err(|error| error.to_string())?;
             self.advance();
         }
         Ok(())

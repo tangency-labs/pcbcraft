@@ -1904,8 +1904,16 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::board::rules::SET_RULES => {
                 assert!(props.remove("hole_spacing").is_some());
             }
-            // Optional solder mask entries added to the shared stackup schema (#907).
-            board::identity::CREATE_BOARD | crate::INITIALIZE_BOARD_SETUP | crate::PREVIEW_BOARD_SETUP | crate::SET_BOARD_SETUP => {
+            // Optional solder mask entries added to the shared stackup schema (#907). Reference
+            // intent ships as optional ECO inputs on the two setup commands.
+            board::identity::CREATE_BOARD | crate::INITIALIZE_BOARD_SETUP => {
+                let stackup = props["setup"]["properties"]["stackup"]["properties"].as_object_mut().unwrap();
+                assert!(stackup.remove("front_solder_mask").is_some());
+                assert!(stackup.remove("back_solder_mask").is_some());
+            }
+            crate::PREVIEW_BOARD_SETUP | crate::SET_BOARD_SETUP => {
+                assert!(props.remove("reference_intent").is_some());
+                assert!(props.remove("review_reference_bindings").is_some());
                 let stackup = props["setup"]["properties"]["stackup"]["properties"].as_object_mut().unwrap();
                 assert!(stackup.remove("front_solder_mask").is_some());
                 assert!(stackup.remove("back_solder_mask").is_some());

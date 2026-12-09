@@ -164,7 +164,7 @@ fn collapsed_unselected_card_retires_manual_choice_when_redo_restores_a_branch()
 #[test]
 fn same_revision_fill_removal_revokes_pending_result_and_published_locator() {
     let (mut h, target, [a, b], submitted) = two_tracks();
-    let Choice::Manual { layer, net, .. } = submitted.choice;
+    let Choice::Manual { layer, net, .. } = submitted.choice else { panic!("the submitted choice is manual") };
     let app = h.state_mut();
     let card = &mut app.views.active.board.reference_check;
     let revision = app.session.revision();
