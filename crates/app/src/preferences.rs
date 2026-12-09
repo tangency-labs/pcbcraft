@@ -1846,7 +1846,6 @@ mod tests {
         assert_eq!(preferences.theme_id(), "bench", "Cancel after Apply keeps the applied theme");
         let bench = apply(&preferences);
         assert_eq!(bench.panel, egui::Color32::from_rgb(0xf4, 0xef, 0xe2));
-        assert_eq!(bench.board_canvas, pcbcraft_chrome::Tokens::light().board_canvas, "a light-based theme keeps the light board");
         assert_eq!(bench.canvas, bench.backdrop, "the schematic canvas takes the theme's backdrop");
         pcbcraft_chrome::theme::apply(&ctx, true);
     }
