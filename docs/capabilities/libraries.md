@@ -50,8 +50,8 @@
   resolution and canonical quantity normalization.
 - [3D model records](../design/3d-model-records.md) load from `models/` and appear in search
   and the library list. A part's package can bind one with an alignment, or be marked
-  as having no body, in `pcbcraft-part/7`. Projects do not pin model records yet and
-  no geometry is read. A STEP file can be
+  as having no body, in `pcbcraft-part/7`. A project pins each loaded record that its
+  parts bind, as the record only; no geometry is read or saved. A STEP file can be
   [prepared as a model record](../libraries/native-library-sources.md#importing-a-3d-model).
 - Native part placement and typed requirements.
 - External footprint assignment.
