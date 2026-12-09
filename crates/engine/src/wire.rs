@@ -347,6 +347,45 @@ impl Project {
 }
 
 impl Project {
+    /// Keep each followed wire on the fixed named-net anchors it passed through. A wire whose
+    /// end moved but whose authored bends did not change is redrawn from its new ends, so a
+    /// label or power pin that stayed in place partway along its old route could fall off the
+    /// new one and silently leave the net. Such a wire keeps its old route as bends, and each
+    /// moved end joins that route with one orthogonal leg. Anchors at the wire's own ends, and
+    /// wires whose ends stayed put or whose bends the edit set itself, are left unchanged.
+    pub(crate) fn kept_anchor_routes(&self, before: &Project) -> Result<Project, CommandError> {
+        let fixed = |end: WireEndpoint, at: Point| (self.endpoint_position(end) == Some(at)).then_some(at);
+        let anchors: Vec<Point> = before
+            .net_labels()
+            .iter()
+            .filter(|label| label.style.contact())
+            .filter_map(|label| fixed(WireEndpoint::NetLabel(label.id), label.at))
+            .chain(before.power_terminals().filter_map(|(end, _, at)| fixed(end, at)))
+            .collect();
+        let mut next = None;
+        for (index, wire) in self.wires.iter().enumerate() {
+            let Ok(old) = before.wires.binary_search_by_key(&wire.ordinal(), |wire| wire.ordinal()).map(|index| &before.wires[index]) else {
+                continue;
+            };
+            let [Some(from), Some(to)] = wire.endpoints().map(|end| self.endpoint_position(end)) else { continue };
+            let old_path = before.wire_path(old);
+            let (Some(&start), Some(&end)) = (old_path.first(), old_path.last()) else { continue };
+            if old.bends() != wire.bends() || old.endpoints() != wire.endpoints() || (start == from && end == to) {
+                continue;
+            }
+            if !anchors.iter().any(|&at| at != start && at != end && path_contains_point(&old_path, at)) {
+                continue;
+            }
+            let path = orthogonal_path(std::iter::once(from).chain(old_path).chain(std::iter::once(to)), true);
+            if path.len() < 2 || path.len() > MAX_BENDS + 2 {
+                return Err(CommandError::InvalidParams("moved wire route exceeds its bounds".to_owned()));
+            }
+            let next = next.get_or_insert_with(|| self.clone());
+            Arc::make_mut(&mut next.sheet_mut().wires)[index].bends = Some(path[1..path.len() - 1].to_vec());
+        }
+        Ok(next.unwrap_or_else(|| self.clone()))
+    }
+
     /// Refuse a candidate in which a wire that follows a moved pin now runs over a net label or
     /// power pin of another net. Such a wire keeps its bends, or derives them from its ends, so
     /// its end legs can sweep across a marker, and a marker on a wire joins the two nets. Wires

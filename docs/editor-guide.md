@@ -403,6 +403,10 @@ together; connections within the selection remain intact, and no-connect markers
 follow their selected owners. Unselected wires stay in place. **G** grabs the group
 while keeping external wires connected, as ordinary group dragging does. Click to
 place, or press **Esc** or right-click to cancel; placement is one undo step.
+A wire that stretches keeps any unselected label or power pin along its route: the
+old route stays and a short leg joins it to the moved pin. A selected label on an
+unselected wire cannot follow the group without leaving its net, so that grab does
+not place; select the wire too, or use **M** to disconnect it.
 
 ## Drawing and editing wires
 

@@ -198,3 +198,45 @@ fn named_anchors_move_delete_and_undo_with_shared_selection() {
         assert!(Selection::parse(&json!({"symbols":[],"wires":[],"net_labels":bad})).is_none());
     }
 }
+
+/// A connected grab keeps a fixed label that sits partway along a stretched wire on that wire:
+/// the old run stays and the moved pin joins it with a short leg. A selected label on a wire
+/// that does not move with it is refused instead of silently leaving its net. Moving the label
+/// with its wire, or cutting the contact with a disconnecting move, remains allowed.
+#[test]
+fn grab_keeps_labels_on_stretched_wires_and_refuses_to_pull_one_off() {
+    let mut s = fixture();
+    s.apply(crate::net_labels::ADD, &json!({"name":"MID","style":"local","x_nm":10*GRID_NM,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let before = s.snapshot().unwrap();
+    let netlist = before.inspect_schematic()["netlist"].clone();
+    let old_path = before.wire_path(&before.wires()[0]);
+    let label = before.net_labels()[0].clone();
+    assert!(crate::wire::path_contains_point(&old_path, label.at));
+    let symbol = Selection::one_symbol("symbol-2".to_owned());
+    let delta = Point { x_nm: 4 * GRID_NM, y_nm: 6 * GRID_NM };
+    let preview = symbol.transformed(&before, delta, false, s.revision(), true).unwrap();
+    s.apply(MOVE_ITEMS, &json!({"items":symbol,"dx_nm":delta.x_nm,"dy_nm":delta.y_nm,"expected_revision":s.revision()})).unwrap();
+    let moved = s.snapshot().unwrap();
+    assert_eq!(moved.wires(), preview.wires());
+    assert_eq!(moved.wires()[0].endpoints(), before.wires()[0].endpoints());
+    let path = moved.wire_path(&moved.wires()[0]);
+    assert!(crate::wire::path_contains_point(&path, label.at), "{path:?}");
+    assert!(path.windows(2).all(|p| p[0].x_nm == p[1].x_nm || p[0].y_nm == p[1].y_nm));
+    assert_eq!(moved.inspect_schematic()["netlist"], netlist);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+    // Far enough that the derived route of the left-behind wire cannot pass the moved label.
+    let delta = Point { x_nm: 10 * GRID_NM, y_nm: 6 * GRID_NM };
+    let pulled = Selection { net_labels: [label.object_id()].into(), ..symbol.clone() };
+    let refused = s.apply(MOVE_ITEMS, &json!({"items":pulled,"dx_nm":delta.x_nm,"dy_nm":delta.y_nm,"expected_revision":s.revision()}));
+    assert!(
+        matches!(&refused, Err(CommandError::InvalidParams(text)) if text.contains("MID") && text.contains("Select the wire too")),
+        "{refused:?}"
+    );
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    let carried = Selection { wires: before.wires().iter().map(|w| w.id()).collect(), ..pulled.clone() };
+    s.apply(MOVE_ITEMS, &json!({"items":carried,"dx_nm":delta.x_nm,"dy_nm":delta.y_nm,"expected_revision":s.revision()})).unwrap();
+    s.apply("edit.undo", &Value::Null).unwrap();
+    s.apply(MOVE_ITEMS, &json!({"items":pulled,"dx_nm":delta.x_nm,"dy_nm":delta.y_nm,"disconnect":true,"expected_revision":s.revision()})).unwrap();
+}

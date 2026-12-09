@@ -1191,7 +1191,8 @@ impl Project {
     /// turns (0..=3); mirroring reflects left-to-right before that rotation. None preserves
     /// either value. Disconnection leaves old routes in place. Invalid bounds, orientation or
     /// contacts fail atomically, as does a move whose attached wires would follow their pins over
-    /// another net's label; an unchanged pose is a no-op.
+    /// another net's label; an unchanged pose is a no-op. Attached wires keep the fixed labels and
+    /// power pins they passed through.
     #[allow(clippy::too_many_arguments)]
     pub fn transformed_symbol(
         &self,
@@ -1222,6 +1223,7 @@ impl Project {
         }
         let mut edit = Edit::new(self, revision);
         edit.pose_symbol(index, to, rotation, mirrored)?;
+        edit.project = edit.project.kept_anchor_routes(self)?;
         let moved = edit.finish(auto_heal)?.healed(self, revision, auto_heal)?;
         moved.check_followed_wires(self, &BTreeSet::new())?;
         Ok(moved)
