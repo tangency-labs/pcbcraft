@@ -257,8 +257,9 @@ fn matching_groups_and_via_protection_share_the_newest_header() {
 /// Matching groups alone keep format 71 and multi-layer zones alone format 70; a board with
 /// both writes format 79 and round-trips. The reader refuses that board under 70 or 71, refuses
 /// format 79 without a multi-layer zone partner (matching groups or a solder mask entry), and
-/// refuses a multi-layer zone under format 71, which keeps single-layer zone records. Removing
-/// the last group returns the board to format 70 with its earlier bytes.
+/// refuses a multi-layer zone under format 71, which keeps single-layer zone records. Returning
+/// the last multi-layer zone to one layer writes format 71 and back again restores the format 79
+/// bytes; removing the last group returns the board to format 70 with its earlier bytes.
 #[test]
 fn matching_groups_and_multi_layer_zones_share_the_newest_header() {
     let (mut session, nets, _) = board_with_nets(2);
@@ -292,6 +293,16 @@ fn matching_groups_and_multi_layer_zones_share_the_newest_header() {
     assert!(decode_documents(&grouped_only).err().unwrap().contains("layers"), "format 71 zones keep one layer");
     let without_groups = with_header(&layered, "pcbcraft-board/70", "pcbcraft-board/79");
     assert!(decode_documents(&without_groups).err().unwrap().contains("format 79 requires matching_groups or a front or back solder mask entry"));
+
+    // The last multi-layer zone returning to one layer downgrades to format 71, and back.
+    let zone = crate::board::track::tests::view(&session).zones()[0].id;
+    apply(&mut session, crate::board::zones::SET_ZONE, json!({"zone":zone,"layers":[layers[0]]}));
+    let single: Value = serde_json::from_str(&board_text(&save(&session))).unwrap();
+    assert_eq!(single["format"], "pcbcraft-board/71");
+    assert_eq!(single["zones"][0]["layer"], json!(layers[0]));
+    assert!(single["zones"][0].get("layers").is_none(), "format 71 keeps main's single-layer zone record");
+    apply(&mut session, crate::board::zones::SET_ZONE, json!({"zone":zone,"layers":layers}));
+    assert_eq!(save(&session), saved);
 
     let id = &created["matching_group"]["id"];
     apply(&mut session, REMOVE, json!({"group":id}));
