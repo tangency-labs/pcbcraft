@@ -67,7 +67,8 @@ symbols in their order along the axis (ties keep request order) and spaces them
 by:
 
 - `pitch_nm`, a positive multiple of the 1.27 mm grid between neighbouring
-  origins; or
+  origins (when the fixed anchor is off the grid, the gap next to it differs from
+  `pitch_nm` because the other targets are rounded to the grid); or
 - `span_nm`, the distance from the first to the last origin, with positions
   rounded to the grid; or neither, to spread them over their current extent.
 
