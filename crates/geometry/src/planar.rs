@@ -16,6 +16,7 @@ mod arrangement;
 mod bounds;
 mod bulge;
 mod clearance;
+mod display;
 mod kernel;
 mod land;
 mod material_offset;
@@ -106,8 +107,8 @@ impl PartialEq for Regions {
 }
 
 impl Regions {
-    /// Move out the analytic profiles when a native proof consumes the result.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Move out the analytic profiles for the solid kernel’s substrate cutter.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-kernel"))]
     pub(super) fn into_profiles(self) -> Vec<Region2> {
         self.regions
     }
@@ -188,13 +189,22 @@ impl Regions {
         })
     }
 
-    /// Tessellate material and holes with SolidCore's shared display mesher. Missing, lenient
-    /// or over-budget faces are errors rather than a silently partial copper picture.
+    /// Tessellate material and holes for display, keeping every chord within `chord_nm` of its
+    /// line or arc. Regions whose flattened loops do not cross are triangulated directly, loops
+    /// that touch at a point included; anything else uses SolidCore's shared display mesher.
+    /// Missing, lenient or over-budget faces are errors rather than a silently partial copper
+    /// picture, and an operand whose prepared body was interrupted is refused on either path.
     pub fn display_mesh(&self, chord_nm: i64) -> Result<DisplayMesh> {
         if !(1..=1_000_000).contains(&chord_nm) {
             return Err(invalid("display chord tolerance must be 1–1000000 nm"));
         }
-        guard("planar display mesh", || kernel::display_mesh(self, chord_nm))
+        guard("planar display mesh", || {
+            kernel::check_operand_health(self)?;
+            match display::mesh(&self.regions, chord_nm) {
+                Some(mesh) => Ok(mesh),
+                None => kernel::display_mesh(self, chord_nm),
+            }
+        })
     }
     /// Construct an implicitly closed polygon from bounded, distinct integer-nanometre vertices.
     /// Winding is normalized; fewer than three vertices, repeated/zero edges, indeterminate

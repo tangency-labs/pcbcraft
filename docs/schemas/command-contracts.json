@@ -22150,6 +22150,7 @@
                   "insert",
                   "replace",
                   "replace_many",
+                  "resize_rectangle",
                   "edit_pins",
                   "delete",
                   "transform",
@@ -23041,6 +23042,35 @@
           "builtin_power": {
             "type": "boolean"
           },
+          "canvas_scheme": {
+            "maxLength": 192,
+            "minLength": 1,
+            "type": "string"
+          },
+          "canvas_scheme_colors": {
+            "additionalProperties": {
+              "pattern": "^#[0-9A-Fa-f]{6}$",
+              "type": "string"
+            },
+            "maxProperties": 128,
+            "minProperties": 1,
+            "type": "object"
+          },
+          "canvas_scheme_import": {
+            "maxLength": 65536,
+            "minLength": 1,
+            "type": "string"
+          },
+          "canvas_scheme_remove": {
+            "maxLength": 192,
+            "minLength": 1,
+            "type": "string"
+          },
+          "canvas_scheme_save": {
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          },
           "grid_opacity_percent": {
             "maximum": 100,
             "minimum": 0,
@@ -23193,6 +23223,23 @@
               "dark",
               "light"
             ],
+            "type": "string"
+          },
+          "theme_file": {
+            "oneOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "theme_import": {
+            "maxLength": 262144,
+            "minLength": 1,
             "type": "string"
           },
           "units": {

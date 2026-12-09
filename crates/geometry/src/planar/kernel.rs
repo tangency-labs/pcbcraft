@@ -516,7 +516,7 @@ mod tests {
     fn profile_preparation_is_shared_when_both_bases_build_the_same_body() {
         let stock = Regions::polygon(&[[0, 0], [3_000_000, 0], [3_000_000, 3_000_000], [0, 3_000_000]]).unwrap();
         let hole = Regions::circle([1_500_000, 1_500_000], 500_000).unwrap();
-        let assembled = stock.subtract_enclosed(&[hole.clone()]).unwrap().unwrap();
+        let assembled = stock.subtract_enclosed(std::slice::from_ref(&hole)).unwrap().unwrap();
         let cold_assembled = Regions { regions: assembled.regions.clone(), assembled: true, ..Regions::default() };
         let canonical = |input: &Regions| {
             let Prepared::Profile(body) = input.prepared.get().unwrap().as_ref().unwrap().as_ref().unwrap() else {
@@ -554,6 +554,8 @@ mod tests {
             .is_err()
         );
         assert_eq!(result.boolean(&region, Operation::Intersection).unwrap_err().code(), crate::ErrorCode::KernelInternal);
+        // The direct display mesher needs no kernel body, but it must refuse the operand too.
+        assert_eq!(result.display_mesh(5_000).unwrap_err().code(), crate::ErrorCode::KernelInternal);
         let independent = Regions { regions: result.regions.clone(), assembled: result.assembled, ..Regions::default() };
         let expected = profile_boolean(&independent, &region, Operation::Intersection).unwrap();
         assert!(!expected.is_empty());
@@ -565,5 +567,6 @@ mod tests {
         assert_eq!(again, expected);
         assert_eq!(memo, std::ptr::from_ref(profile.get().unwrap().as_ref()));
         assert_eq!(result.boolean(&region, Operation::Intersection).unwrap_err().code(), crate::ErrorCode::KernelInternal);
+        assert!(!independent.display_mesh(5_000).unwrap().triangles.is_empty());
     }
 }
