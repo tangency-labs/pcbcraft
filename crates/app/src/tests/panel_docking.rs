@@ -80,8 +80,21 @@ fn browser_headers_have_one_action_tooltip_and_no_hover_fill() {
         });
         let before = document(&h);
         let disclosure = h.get_by_role_and_label(egui::Role::Button, "Collapse Browser").rect();
-        let title = egui::Rect::from_min_max(egui::pos2(disclosure.left() - 120.0, disclosure.top()), disclosure.left_bottom());
-        h.hover_at(title.center());
+        // The header band from its painted title (and the grip before it) to the disclosure.
+        let text = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(glyphs) if glyphs.galley.job.text == "Browser" && disclosure.y_range().contains(glyphs.pos.y) => {
+                    Some(glyphs.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .expect("the Browser header paints its title");
+        let title = egui::Rect::from_min_max(egui::pos2(text.left() - 18.0, disclosure.top()), disclosure.left_bottom());
+        assert!(title.contains_rect(text) && title.width() > text.width());
+        h.hover_at(text.center());
         h.run_steps(3);
         assert_eq!(painted(&h, "Browser"), 1, "the visible title must not be repeated as a tooltip");
         assert_eq!(painted(&h, "Collapse Browser"), 0, "the title is not an action");

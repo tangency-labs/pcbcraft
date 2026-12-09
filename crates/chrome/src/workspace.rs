@@ -1005,10 +1005,18 @@ pub fn browser_row(ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, handle: Option<
         paint_tree_icon(ui.painter(), icon, pos2(label - 13.0, rect.center().y), TREE_ICON, t);
     }
     response.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), row.selected, row.accessibility_label.unwrap_or(row.label)));
-    // An unpainted target over the toolkit's arrow, which keeps drawing it.
+    // The toolkit row paints no keyboard focus; outline it as panel header controls do.
+    if response.has_focus() {
+        ui.painter().add(solidcraft_ui_kit::native_button_focus(ui, &response, rect.shrink(1.0)));
+    }
+    // A target over the toolkit's arrow, which keeps drawing it; only focus is painted here.
     let disclosure = row.fold.zip(out.fold_at).map(|(open, at)| {
         let label = format!("{} {}", if open { "Collapse" } else { "Expand" }, row.label);
-        let disclosure = ui.interact(Rect::from_center_size(at, vec2(19.0, rect.height())), id.with("fold"), Sense::click());
+        let target = Rect::from_center_size(at, vec2(19.0, rect.height()));
+        let disclosure = ui.interact(target, id.with("fold"), Sense::click());
+        if disclosure.has_focus() {
+            ui.painter().add(solidcraft_ui_kit::native_button_focus(ui, &disclosure, target.shrink(1.0)));
+        }
         disclosure.widget_info(|| WidgetInfo::selected(Role::DisclosureTriangle, ui.is_enabled(), open, &label));
         ui.ctx().accesskit_node_builder(disclosure.id, |node| node.set_expanded(open));
         disclosure.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(label)
@@ -2248,5 +2256,39 @@ mod browser_row_tests {
             assert!(marks(rows[1]) > 0, "{theme:?} dark={dark}: the selected row is shown only by its label");
         }
         crate::theme::apply(&ctx, true);
+    }
+
+    /// Keyboard focus on a Browser row or its disclosure is drawn as an outline inside the
+    /// focused target, since the toolkit row paints no focus of its own.
+    #[test]
+    fn focused_browser_rows_and_disclosures_show_an_outline() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        for disclosure in [false, true] {
+            let draw = |ctx: &egui::Context| {
+                let mut target = (egui::Id::NULL, Rect::NOTHING);
+                let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let row = TreeRow { depth: 1, fold: Some(true), icon: None, label: "Main", accessibility_label: None, tip: "", selected: false };
+                    let id = ui.make_persistent_id("row");
+                    let response = browser_row(ui, id, &row, None).response;
+                    target = if disclosure {
+                        (id.with("fold"), ui.ctx().read_response(id.with("fold")).map_or(Rect::NOTHING, |fold| fold.rect))
+                    } else {
+                        (response.id, response.rect)
+                    };
+                });
+                (output, target)
+            };
+            let (mut output, target) = draw(&ctx);
+            output.textures_delta.clear();
+            ctx.memory_mut(|memory| memory.request_focus(target.0));
+            draw(&ctx).0.textures_delta.clear();
+            let (mut output, target) = draw(&ctx);
+            output.textures_delta.clear();
+            let outlined = output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, Shape::Rect(rect) if target.1.contains_rect(rect.rect) && rect.stroke.width > 0.0 && rect.stroke.color != Color32::TRANSPARENT)
+            });
+            assert!(outlined, "disclosure={disclosure}: focus has no outline in {:?}", target.1);
+        }
     }
 }
