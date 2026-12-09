@@ -2097,7 +2097,6 @@ mod live {
                         "hidden_layers": view.board.hidden_layers,
                         "net_names_visible": !view.board.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY),
                         "net_colors_visible": view.board.net_colors_visible(),
-                        "dim_inactive_layers": view.board.dim_inactive_layers(),
                         "net_colors": view.board.target.and_then(|target| app.board_appearance.net_palette(target, true))
                             .map(|palette| palette.iter().map(|(net, color)| json!({"net":net,"color":crate::board_appearance::hex(*color)})).collect::<Vec<_>>())
                             .unwrap_or_default(),
@@ -2116,6 +2115,7 @@ mod live {
                 });
                 // Added outside the literal above, which is at serde_json's macro recursion limit.
                 entry["grid_snap"] = json!(view.camera.snap_enabled());
+                entry["board"]["dim_inactive_layers"] = json!(view.board.dim_inactive_layers());
                 entry["selected_hierarchy"] = json!(view.schematic.selected_hierarchy.map(|(kind, id)| json!({"kind": kind.name(), "id": kind.object_id(id)})));
                 if view.workspace == Workspace::Board && !view.auxiliary() {
                     entry["board"]["target"] = json!(view.board.target);

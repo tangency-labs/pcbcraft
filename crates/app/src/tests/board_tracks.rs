@@ -4789,7 +4789,8 @@ fn active_layer_copper_paints_above_and_dims_inactive_copper() {
     h.state_mut().views.active.board.set_layer(&bottom, true, None);
     h.run();
     let id = tracks(&h).iter().find(|track| track.layer.to_string() == top).unwrap().id;
-    click_canvas_at(&mut h, at(&h, Point { x_nm: 3_810_000, y_nm: 2_540_000 }));
+    let pick = at(&h, Point { x_nm: 3_810_000, y_nm: 2_540_000 });
+    click_canvas_at(&mut h, pick);
     assert_eq!(h.state().views.active.board.tracks.selected, BTreeSet::from([id]), "dimmed copper stays selectable");
     assert_eq!(h.state().session.revision(), revision);
 

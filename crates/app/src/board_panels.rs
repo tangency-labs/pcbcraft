@@ -120,14 +120,17 @@ impl PcbApp {
                         pcbcraft_chrome::automation::publish(ui, &ratsnest, format!("board_layers:{}:ratsnest", view_id.0));
                     }
                 });
+            },
+            // The dimming mode heads the scrolling list: the compact toolbar holds two rows.
+            |ui| {
                 pcbcraft_chrome::controls::named_checkbox(
                     ui,
                     &mut dim_inactive,
                     "Dim inactive layers",
                     format!("board_layers:{}:dim_inactive", view_id.0),
                 );
+                layer_groups(ui, target, state, view_id, &self.board_appearance, &mut color_pick)
             },
-            |ui| layer_groups(ui, target, state, view_id, &self.board_appearance, &mut color_pick),
         );
         if collapse {
             state.layers_collapsed = !state.layers_collapsed;
