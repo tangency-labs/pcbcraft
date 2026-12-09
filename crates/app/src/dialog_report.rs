@@ -8,7 +8,7 @@ use std::borrow::Cow;
 
 use serde_json::{Map, Value, json};
 
-use crate::{Dialog, PcbApp, dialog_target, editor_layout::HostId, name_prompt};
+use crate::{Dialog, PcbApp, dialog_target, name_prompt};
 
 /// The Add library action menu's kind; it has no dismiss target, and Escape closes it.
 const ADD_LIBRARY: &str = "add_library";
@@ -190,6 +190,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::CopperPour(_) => ("copper_pour", Some("Pouring copper"), fixed(dialog_target!("copper_pour", "cancel"))),
         Dialog::ViaNet(_) => ("via_net", Some("Choose via net"), fixed("via_net_picker:cancel")),
         Dialog::RoutingSize(edit) => ("routing_size", None, owned(edit.dismiss_target())),
+        Dialog::OutlineCorners(edit) => ("outline_corners", Some("Chamfer Outline Corners"), owned(edit.dismiss_target())),
         Dialog::BoardSetup(_) => ("board_setup", Some("Board setup"), fixed(dialog_target!("board_setup", "cancel"))),
         Dialog::OutputSetup(draft) => ("output_setup", Some("Output Setup"), owned(draft.dismiss_target())),
         Dialog::BoardProperties(edit) => ("board_properties", None, owned(edit.dismiss_target())),
@@ -214,7 +215,11 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::LibraryPublish(_) => ("library_publish", None, fixed("library_publish:cancel")),
         Dialog::PartReference(_) => ("part_reference", None, fixed("part_reference_picker:cancel")),
         Dialog::NewLibrary(_) => ("new_library", Some("New library"), fixed("new_native_library:cancel")),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::ModelImport(_) => ("model_import", Some("Import 3D model"), fixed("model_import:cancel")),
         Dialog::SaveChanges(_) => ("save_changes", None, fixed("file:unsaved:cancel")),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::Recovery => ("recovery", Some("Recover unsaved work"), fixed("startup_recovery:keep")),
         Dialog::SaveEncoding => {
             ("save_as", Some(if crate::IN_BROWSER { "Download Project" } else { "Save Project As" }), fixed("file:save_as:cancel"))
         }
@@ -253,6 +258,10 @@ impl PcbApp {
             dismiss = fixed("part_publish:cancel");
         }
         #[cfg(not(target_arch = "wasm32"))]
+        if matches!(self.dialog, Dialog::Recovery) && self.recovery.confirming_discard() {
+            dismiss = fixed("startup_recovery:confirm_back");
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         let abandon =
             matches!(self.dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Loading)).then(|| self.files.abandonable_operation()).flatten();
         #[cfg(target_arch = "wasm32")]
@@ -281,25 +290,6 @@ impl PcbApp {
         } else {
             None
         }
-    }
-
-    /// The window that draws the open dialog: its owning view's or initiating window when the
-    /// dialog has one, as the editor frames route it, otherwise the main window.
-    fn dialog_host(&self) -> HostId {
-        let owned = self
-            .arrangement_dialog_host()
-            .or_else(|| self.rule_dialog_host())
-            .or_else(|| match &self.dialog {
-                Dialog::BoardProperties(edit) => self.views.owner(edit.source.view()),
-                _ => None,
-            })
-            .or_else(|| self.copper_pour_host())
-            .or_else(|| self.paste_options_host())
-            .or_else(|| self.board_paste_options_host())
-            .or_else(|| self.external_paste_options_host());
-        #[cfg(not(target_arch = "wasm32"))]
-        let owned = owned.or_else(|| self.render_browse_host());
-        owned.or_else(|| self.window_dialog_host()).unwrap_or(self.views.main)
     }
 }
 
@@ -346,7 +336,9 @@ mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::KiCadImport(crate::kicad_import_ui::Status::Loading) => Checked::FileJob,
             #[cfg(not(target_arch = "wasm32"))]
-            Dialog::KiCadImport(_) | Dialog::ArchiveFolder { .. } | Dialog::LocalMcp { .. } | Dialog::Updates => Checked::Constructed,
+            Dialog::KiCadImport(_) | Dialog::Recovery | Dialog::ArchiveFolder { .. } | Dialog::LocalMcp { .. } | Dialog::Updates => {
+                Checked::Constructed
+            }
             Dialog::Preferences(_)
             | Dialog::ComponentTable(_)
             | Dialog::Variants(_)
@@ -376,6 +368,7 @@ mod tests {
             | Dialog::CopperPour(_)
             | Dialog::ViaNet(_)
             | Dialog::RoutingSize(_)
+            | Dialog::OutlineCorners(_)
             | Dialog::OutputSetup(_)
             | Dialog::BoardProperties(_)
             | Dialog::EditFields(_)
@@ -388,7 +381,7 @@ mod tests {
             | Dialog::LibraryPublish(_)
             | Dialog::PartReference(_) => Checked::Source,
             #[cfg(not(target_arch = "wasm32"))]
-            Dialog::DeleteLibraryItem(_) | Dialog::BrowseRenderBoard(_) | Dialog::Agent { .. } => Checked::Source,
+            Dialog::DeleteLibraryItem(_) | Dialog::BrowseRenderBoard(_) | Dialog::Agent { .. } | Dialog::ModelImport(_) => Checked::Source,
         }
     }
 
@@ -413,6 +406,7 @@ mod tests {
         #[cfg(not(target_arch = "wasm32"))]
         dialogs.extend([
             Dialog::KiCadImport(crate::kicad_import_ui::Status::Failed("Unreadable file".into())),
+            Dialog::Recovery,
             Dialog::ArchiveFolder { trash_source: false },
             Dialog::LocalMcp { error: None, copied: false },
         ]);

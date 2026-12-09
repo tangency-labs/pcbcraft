@@ -14,6 +14,7 @@ pub(crate) struct ReviewedPreview {
     pub(super) token: Uuid,
     pub(super) revision: u64,
     pub(super) scope: Option<SheetTarget>,
+    pub(super) options: Options,
     pub(super) project: Arc<Project>,
 }
 
@@ -21,14 +22,15 @@ pub(crate) struct ReviewedPreview {
 /// placement of a shared part, not only its representative; outside-sheet references can also
 /// change the proposals. Values, wiring and board-only edits need a fresh preview but do not
 /// falsely identify a changed designator or placement.
-fn changed_parts(before: &Project, after: &Project) -> Vec<String> {
+fn changed_parts(before: &Project, after: &Project, options: &Options) -> Vec<String> {
     let units = |project: &Project| {
         let mut by_part: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for sheet in project.sheets.iter() {
             for unit in sheet.symbols.iter() {
                 #[cfg(test)]
                 super::tests::count_work(|work| work.stale_units += 1);
-                by_part.entry(unit.component).or_default().push((unit.ordinal, sheet.sheet_id, unit.position, unit.rotation, unit.mirrored));
+                let anchor = options.point(unit);
+                by_part.entry(unit.component).or_default().push((unit.ordinal, sheet.sheet_id, unit.position, unit.rotation, unit.mirrored, anchor));
             }
         }
         by_part
@@ -55,36 +57,22 @@ fn changed_parts(before: &Project, after: &Project) -> Vec<String> {
         .collect()
 }
 
-/// Parse the number from a planner-generated designator, not from arbitrary user-supplied text.
-fn proposed_number(part: &PartInstance, proposed: &str) -> Option<usize> {
-    let number = proposed.strip_prefix(part.definition.reference_prefix())?.parse::<usize>().ok()?;
-    (1..=MAX_REFERENCE_NUMBER).contains(&number).then_some(number)
-}
-
-/// Check final displayed uniqueness, not intermediate names; cycles and swaps are valid. Reserve
-/// unchanged storage numbers first. A manually renamed part may occupy the desired storage
-/// number without using its displayed string, so a rename uses another free number in that case.
+/// Check final displayed uniqueness, not intermediate names: cycles and swaps are valid.
+/// Only the displayed designator changes; placement numbers and part IDs stay fixed.
 fn with_designators(project: &Project, edits: &BTreeMap<u64, &str>) -> Result<Project, CommandError> {
     let mut shown = BTreeSet::new();
-    let mut numbers: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
-    let mut pending = Vec::new();
     for (&id, part) in project.components.iter() {
         #[cfg(test)]
         super::tests::count_work(|work| work.apply_parts += 1);
-        let prefix = part.definition.reference_prefix();
         let proposed = edits.get(&id).copied().unwrap_or(part.reference());
         if !shown.insert(proposed) {
             return Err(CommandError::InvalidParams(format!("annotation would leave duplicate reference `{proposed}`")));
         }
-        if proposed == part.reference() {
-            numbers.entry(prefix).or_default().insert(part.reference_number);
-        } else {
+        if proposed != part.reference() {
             if !part.can_annotate_designator() {
                 return Err(CommandError::InvalidParams(format!("the designator for {} is locked", part.id())));
             }
-            let number = proposed_number(part, proposed)
-                .ok_or_else(|| CommandError::InvalidParams(format!("invalid proposed designator `{proposed}` for {}", part.id())))?;
-            pending.push((id, part, proposed, number));
+            check_reference(proposed).map_err(CommandError::InvalidParams)?;
         }
     }
 
@@ -94,38 +82,13 @@ fn with_designators(project: &Project, edits: &BTreeMap<u64, &str>) -> Result<Pr
         super::tests::count_work(|work| work.copied_parts += next.components.len());
     }
     let parts = Arc::make_mut(&mut next.components);
-    let mut collisions = Vec::new();
-    for (id, part, reference, number) in pending {
-        if numbers.entry(part.definition.reference_prefix()).or_default().insert(number) {
-            set_reference(parts, id, reference, number)?;
-        } else {
-            collisions.push((id, part, reference));
-        }
-    }
-    for (id, part, reference) in collisions {
-        let used = numbers.entry(part.definition.reference_prefix()).or_default();
-        let number = if used.insert(part.reference_number) {
-            part.reference_number
-        } else {
-            let free = (1..=MAX_REFERENCE_NUMBER)
-                .find(|number| !used.contains(number))
-                .ok_or_else(|| CommandError::CapExceeded("no unused internal reference number for annotation".into()))?;
-            used.insert(free);
-            free
-        };
-        set_reference(parts, id, reference, number)?;
+    for (&id, &reference) in edits {
+        let part = parts.get_mut(&id).ok_or_else(|| CommandError::NotFound(format!("unknown part instance component-{id}")))?;
+        #[cfg(test)]
+        super::tests::count_work(|work| work.writes += 1);
+        part.reference = reference.into();
     }
     Ok(next)
-}
-
-/// Change only the existing part's reference fields; even a multi-unit part keeps its identity.
-fn set_reference(parts: &mut BTreeMap<u64, PartInstance>, id: u64, reference: &str, number: usize) -> Result<(), CommandError> {
-    let part = parts.get_mut(&id).ok_or_else(|| CommandError::NotFound(format!("unknown part instance component-{id}")))?;
-    #[cfg(test)]
-    super::tests::count_work(|work| work.writes += 1);
-    part.reference = reference.into();
-    part.reference_number = number;
-    Ok(())
 }
 
 impl Session {
@@ -144,9 +107,12 @@ impl Session {
             .filter(|reviewed| reviewed.token == token && reviewed.project.same_document(project))
             .ok_or_else(|| CommandError::Unavailable("unknown or replaced annotation preview; preview again".into()))?;
         if reviewed.revision != self.revision() {
-            return Err(CommandError::StaleAnnotation { current: self.revision(), part_instances: changed_parts(&reviewed.project, project) });
+            return Err(CommandError::StaleAnnotation {
+                current: self.revision(),
+                part_instances: changed_parts(&reviewed.project, project, &reviewed.options),
+            });
         }
-        let review = draft(project, reviewed.scope);
+        let review = draft(project, reviewed.scope, &reviewed.options);
         if !review.errors.is_empty() {
             return Err(CommandError::Unavailable("resolve the annotation preview errors before applying".into()));
         }

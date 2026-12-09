@@ -59,7 +59,7 @@ fn definition_ribbon_backdrop_matches_the_document_canvas() {
         h.run();
         let pane = h.state().views.hosts[&h.state().views.host].rects[0].1;
         let t = pcbcraft_chrome::Tokens::get();
-        let fill = if kind == Kind::Footprint { t.board_canvas } else { t.canvas };
+        let fill = if kind == Kind::Footprint { pcbcraft_chrome::canvas_scheme::active().background } else { t.canvas };
         assert!(
             h.output().shapes.iter().any(|shape| match &shape.shape {
                 egui::Shape::Vec(shapes) => shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(rect)
@@ -2688,6 +2688,40 @@ fn saved_symbol_document_blocks_symbol_deletion() {
     assert!(app.item_drafts_open(&key));
     assert!(app.begin_library_item_delete(&ctx, "deletable-symbol", &key).unwrap_err().contains("Symbol Editor"));
     assert!(!app.library_sources.mutating());
+}
+
+/// The footprint editor draws from the canvas colour scheme: choosing another scheme repaints
+/// its canvas and pads at once.
+#[test]
+fn footprint_editor_repaints_in_the_chosen_canvas_scheme() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Footprint);
+    let mut h = Harness::builder().with_size(egui::vec2(1200., 800.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let scheme = |id: &str| pcbcraft_chrome::canvas_scheme::find(id, &[]).unwrap().clone();
+    let (classic, realistic) = (scheme("classic"), scheme("realistic"));
+    let shows = |h: &Harness<'_, PcbApp>, s: &pcbcraft_chrome::canvas_scheme::CanvasScheme| {
+        let painted = crate::tests::painted_colors(h.output());
+        (painted.contains(&s.background), [s.copper_front, s.through_hole_pad].iter().any(|c| painted.contains(c)))
+    };
+    assert_eq!(shows(&h, &classic), (true, true), "the editor starts in the classic scheme");
+    assert_eq!(shows(&h, &realistic), (false, false));
+    h.state_mut().preferences.select_canvas_scheme("realistic").unwrap();
+    h.run();
+    assert_eq!(shows(&h, &realistic), (true, true), "canvas and pads repaint in the chosen scheme");
+    assert_eq!(shows(&h, &classic), (false, false));
+}
+
+/// Vertex and resize handles take the PCB scheme's selection colour only in the footprint
+/// editor; the symbol editor keeps the plain accent whatever the PCB scheme.
+#[test]
+fn symbol_handles_keep_the_plain_accent_under_any_pcb_scheme() {
+    let mut scheme = pcbcraft_chrome::canvas_scheme::classic().clone();
+    scheme.selection = egui::Color32::from_rgb(0x2e, 0x34, 0x40);
+    pcbcraft_chrome::canvas_scheme::apply(Some(&scheme));
+    assert_eq!(super::canvas::handle_color(Kind::Footprint), scheme.selection);
+    assert_eq!(super::canvas::handle_color(Kind::Symbol), pcbcraft_chrome::Tokens::plain().accent);
+    pcbcraft_chrome::canvas_scheme::apply(None);
 }
 
 /// The views of the main window, in layout order.
