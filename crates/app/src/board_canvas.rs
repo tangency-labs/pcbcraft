@@ -767,7 +767,8 @@ pub(super) fn show(
     let drag_ends = state.tracks.drag_active().then(|| drag_pad_contacts(project, &state.tracks, &state.hidden_layers));
     let copper_focused = focus.is_some() || drag_ends.is_some();
     let context = board::context_painter(&p, copper_focused);
-    // Copper off the active layer is painted first, so active fills, tracks and lands stay on top.
+    // Copper off the active layer is painted first: inactive fills, tracks and single-layer lands,
+    // then the active fill, active tracks and the remaining pads.
     let active_copper = state.active_layer.as_deref().and_then(|id| uuid::Uuid::try_parse(id).ok());
     let dim_inactive = state.dim_inactive_layers();
     let fill_pass = |on_active| crate::board_fills::Pass { active: active_copper, on_active, dim_inactive };
@@ -777,6 +778,36 @@ pub(super) fn show(
     // Tracks on its pads are painted where the move carries them.
     let shown = state.draft.clone().or_else(|| out.edit.clone());
     let shown = shown.as_ref();
+    let carried = match shown.map(|draft| project.carried_tracks(&draft.footprint, draft.position, draft.rotation, draft.bottom)).transpose() {
+        Ok(value) => value.unwrap_or_default(),
+        Err(error) => {
+            out.error = source.map(|source| (source, error));
+            return out;
+        }
+    };
+    let names = connectivity.as_ref().filter(|_| !state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY)).map(|data| &data.nets);
+    let paint_tracks = |pass: crate::board_tracks::Pass, labels: &mut board::TrackLabels| {
+        crate::board_tracks::paint(
+            ui,
+            rect,
+            camera,
+            project,
+            &state.tracks,
+            state.active_layer.as_deref(),
+            &state.hidden_layers,
+            appearance,
+            focus,
+            drag_ends.as_ref(),
+            &carried,
+            names,
+            net_colors,
+            dim_inactive,
+            pass,
+            labels,
+        );
+    };
+    let mut track_labels = board::TrackLabels::new(p.clone());
+    paint_tracks(crate::board_tracks::Pass::Inactive, &mut track_labels);
     let selected_reference = out.reference_pick.clone().or_else(|| out.selection.is_none().then(|| state.reference.selected.clone()).flatten());
     let inspected_pads = crate::inspection_selection::pad_numbers(project.target, inspection);
     let mut collision_pads = Vec::new();
@@ -808,6 +839,7 @@ pub(super) fn show(
             &inks,
             dim_inactive,
             &mut collision_pads,
+            &mut track_labels,
         );
         crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette, fill_pass(true));
     }
@@ -816,29 +848,7 @@ pub(super) fn show(
     if let Some(preview) = outline_preview {
         crate::board_outline_corners::paint_canvas_preview(&p, rect, camera, preview);
     }
-    let carried = match shown.map(|draft| project.carried_tracks(&draft.footprint, draft.position, draft.rotation, draft.bottom)).transpose() {
-        Ok(value) => value.unwrap_or_default(),
-        Err(error) => {
-            out.error = source.map(|source| (source, error));
-            return out;
-        }
-    };
-    let mut track_labels = crate::board_tracks::paint(
-        ui,
-        rect,
-        camera,
-        project,
-        &state.tracks,
-        state.active_layer.as_deref(),
-        &state.hidden_layers,
-        appearance,
-        focus,
-        drag_ends.as_ref(),
-        &carried,
-        connectivity.as_ref().filter(|_| !state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY)).map(|data| &data.nets),
-        net_colors,
-        dim_inactive,
-    );
+    paint_tracks(crate::board_tracks::Pass::Active, &mut track_labels);
     if (!state.hidden_layers.contains(crate::editor_view::RATSNEST_KEY) || selected_reference.is_some())
         && let Some(ratsnest) = ratsnest
     {
@@ -1866,8 +1876,9 @@ fn land_layer(pad: &PadView, colors: &FootprintColors) -> Option<uuid::Uuid> {
     colors.copper(pad.copper_layers.as_ref()?)?.0
 }
 
-/// Paint single-layer lands that are not on the `active` copper layer before the tracks, so
-/// they never cover active-layer copper. Each painted land is removed from its footprint's
+/// Paint single-layer lands that are not on the `active` copper layer between the inactive and
+/// active track passes, so they never cover active-layer copper. Like footprint pads, they hide
+/// earlier track names they overlap in `labels`. Each painted land is removed from its footprint's
 /// projection, whose last field is then set, and the footprint pass paints the remainder.
 /// Footprints off screen or `previewed` (moving, or with a reference drag) are left whole for
 /// the footprint pass. `emphasized` selects the footprint selection tint and `faded` applies
@@ -1885,6 +1896,7 @@ fn lower_inactive_lands(
     ink: &PadInk<'_>,
     faded: bool,
     collision_pads: &mut Vec<egui::Shape>,
+    labels: &mut board::TrackLabels,
 ) {
     // One buffer for the frame; it grows to the largest footprint's lowered lands.
     let mut lowered = Vec::new();
@@ -1903,6 +1915,9 @@ fn lower_inactive_lands(
         }
         *any = true;
         ink.apply(footprint, &mut lowered, faded, collision_pads);
+        for corners in lowered.iter().filter_map(|pad| pad.copper) {
+            labels.cover_rect(Rect::from_points(&corners));
+        }
         board::footprint_lands(p, &lowered, ink.copper, emphasized(footprint), ink.copper_focused);
         lowered.clear();
     }
