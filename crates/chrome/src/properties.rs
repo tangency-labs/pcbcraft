@@ -426,7 +426,7 @@ pub fn split(ui: &mut Ui, mut section: impl FnMut(&mut Ui, usize)) {
 pub fn preview(ui: &mut Ui, paint: impl FnOnce(&egui::Painter, egui::Rect)) {
     let t = Tokens::get();
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.file_preview_max_height), egui::Sense::hover());
-    ui.painter().rect_filled(rect, t.radius_md, t.board_canvas);
+    ui.painter().rect_filled(rect, t.radius_md, crate::canvas_scheme::active().background);
     paint(&ui.painter().with_clip_rect(rect), rect.shrink(t.space_16));
 }
 
@@ -437,7 +437,7 @@ pub fn footprint_preview(ui: &mut Ui, label: &str) -> (egui::Rect, egui::Respons
     let height = if ui.available_width() > 360. { 320. } else { 240. };
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::click_and_drag());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Pane, true, label));
-    ui.painter_at(rect).rect_filled(rect, t.radius_md, t.board_canvas);
+    ui.painter_at(rect).rect_filled(rect, t.radius_md, crate::canvas_scheme::active().background);
     (rect.shrink(t.space_12), response)
 }
 
@@ -681,7 +681,7 @@ pub fn geometry_preview_sized(ui: &mut Ui, label: &str, footprint: bool, height:
     let t = Tokens::get();
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height.max(40.)), egui::Sense::click_and_drag());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Pane, ui.is_enabled(), label));
-    ui.painter_at(rect).rect_filled(rect, t.radius_md, if footprint { t.board_canvas } else { t.canvas });
+    ui.painter_at(rect).rect_filled(rect, t.radius_md, if footprint { crate::canvas_scheme::active().background } else { t.canvas });
     (rect.shrink(t.space_12), response)
 }
 

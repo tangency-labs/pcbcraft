@@ -100,7 +100,7 @@ unmodified font data, preserving portable glyph coverage for project names and
 metadata in headless tests as well as desktop/browser hosts.
 
 PCBcraft's theme facade synchronizes the shared dark/light state while retaining
-its existing schematic, board and material tokens. It also installs the look's
+its existing schematic and material tokens. It also installs the look's
 built-in theme files (`solidcraft_look::themes::install`) before preferences are
 read, and Preferences › Appearance composes the kit's theme browser parts
 (`theme_toolbar`, `theme_import_button`, `theme_browser`, `theme_card`) in
@@ -110,9 +110,13 @@ read, and Preferences › Appearance composes the kit's theme browser parts
 interface colours (`Tokens::themed`), including the workspace backdrop behind
 the panels and around a schematic sheet, which takes the theme's viewport colour
 (`Tokens::backdrop`). Selected table rows draw their text in an ink that reads on
-the theme's selection (`theme::row_ink`). Schematic, board, stackup material and
-icon colours, and the drawing surfaces including the sheet itself, stay
-PCBcraft's own for the theme's dark or light base. Imported
+the theme's selection (`theme::row_ink`). The PCB canvas, footprint editor and
+board thumbnails draw with a PCBcraft canvas colour scheme
+(`crates/chrome/src/canvas_scheme.rs`), not `Tokens`: under **Follow interface
+theme** it is the scheme made for the theme in use (Nord's for Nord, for
+example, from `canvas_scheme_themes.rs`), else Classic or Light for the theme's
+dark or light base. Schematic, stackup material and icon colours, and the
+schematic sheet itself, stay PCBcraft's own for that base. Imported
 files go through `theme_files::parse` and `theme_files::add` and are saved in
 their `solidcraft-theme/1` form in preferences. Per-tab surfaces keyed by
 SolidCraft tab names are left out, as the toolkit allows. Not adopted yet: the

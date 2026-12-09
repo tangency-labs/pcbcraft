@@ -72,6 +72,38 @@ fn high_contrast(t: &SharedTokens) -> bool {
     solidcraft_theme::contrast_ratio(t.form_ink, t.dialog_footer) >= 20.0
 }
 
+/// Give a card browser the room it is drawn for, wherever it sits on a scrolled page.
+///
+/// The toolkit's grid browser takes at most two and a half rows of cards but never more than the
+/// height still available, and inside a scrolled settings page that is only what is left of the
+/// visible area below it. A browser lower on the page was squeezed to a slit; this lays it out
+/// in a child with that full height, so it is the same size as at the top of the page. Only the
+/// height the browser uses is allocated.
+pub(crate) fn with_browser_room<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let t = SharedTokens::get();
+    let width = ui.available_width();
+    let gap = t.space_8;
+    // The same card size as `theme_browser`'s grid, plus its frame and inner padding.
+    let card_width = ((width - t.space_10 * 2.0 - gap * 4.0) / 5.0).max(1.0);
+    let card_height = (card_width - t.space_8) * 76.0 / 124.0 + t.space_16 + t.space_14 + t.space_8 + t.space_6;
+    let height = (card_height + gap) * 2.5 + t.space_10 * 4.0;
+    // The shared browser's frame bevel uses the viewport clip. Restrict just this browser's
+    // paint to the settings well's clip, while leaving layout and separate popup layers alone.
+    let layer = ui.layer_id();
+    let clip = ui.clip_rect();
+    let start = ui.ctx().graphics_mut(|layers| layers.entry(layer).next_idx().0);
+    let result = ui.allocate_ui(egui::vec2(width, height), add).inner;
+    ui.ctx().graphics_mut(|layers| {
+        let paint = layers.entry(layer);
+        for index in start..paint.next_idx().0 {
+            paint.mutate_shape(egui::layers::ShapeIdx(index), |shape| {
+                shape.clip_rect = shape.clip_rect.intersect(clip);
+            });
+        }
+    });
+    result
+}
+
 /// Draw the import button and the theme cards, with `selected` marked. On a page too narrow for
 /// the button's full label it reads "Import…" or shows only its icon, keeping the full name for
 /// hover and accessibility, and goes under the note. Each card publishes
@@ -120,43 +152,83 @@ pub fn show(ui: &mut Ui, choices: &[Choice], selected: &str) -> Option<Action> {
     });
     let reveal = returning.then(|| choices.iter().position(|c| c.id == selected)).flatten();
     let arrows = kit::PageLabels { previous: "Previous themes", next: "Next themes" };
-    kit::theme_browser(ui, "pcbcraft_theme_picker", choices.len(), true, reveal, &arrows, |ui, index, width| {
-        let Some(choice) = choices.get(index) else { return };
-        let high = high_contrast(&choice.palette);
-        let source = match choice.source {
-            Source::Mode => "PCBCraft",
-            Source::BuiltIn => "Built in",
-            Source::Imported => "Imported file",
-        };
-        let note = if high { format!("{source} · High contrast") } else { source.to_owned() };
-        let response = kit::theme_card(
-            ui,
-            &kit::ThemeCard {
-                name: &choice.name,
-                note: &note,
-                options: None,
-                sample: kit::ThemeSample::from_tokens(&choice.palette),
-                selected: choice.id == selected,
-                dark: choice.dark,
-                high,
-                day: false,
-                night: false,
-            },
-            width,
-        );
-        let handle = format!("preferences:theme:{}", choice.id);
-        crate::automation::publish(ui, &response, handle.clone());
-        if response.clicked() {
-            action = Some(Action::Choose(choice.id.clone()));
-        }
-        if choice.source == Source::Imported {
-            crate::menu::context(&response, |ui| {
-                let remove = format!("{handle}:remove");
-                if crate::menu::MenuItem::new("Remove").named(&remove).show(ui) {
-                    action = Some(Action::Remove(choice.id.clone()));
-                }
-            });
-        }
+    with_browser_room(ui, |ui| {
+        kit::theme_browser(ui, "pcbcraft_theme_picker", choices.len(), true, reveal, &arrows, |ui, index, width| {
+            let Some(choice) = choices.get(index) else { return };
+            let high = high_contrast(&choice.palette);
+            let source = match choice.source {
+                Source::Mode => "PCBCraft",
+                Source::BuiltIn => "Built in",
+                Source::Imported => "Imported file",
+            };
+            let note = if high { format!("{source} · High contrast") } else { source.to_owned() };
+            let response = kit::theme_card(
+                ui,
+                &kit::ThemeCard {
+                    name: &choice.name,
+                    note: &note,
+                    options: None,
+                    sample: kit::ThemeSample::from_tokens(&choice.palette),
+                    selected: choice.id == selected,
+                    dark: choice.dark,
+                    high,
+                    day: false,
+                    night: false,
+                },
+                width,
+            );
+            let handle = format!("preferences:theme:{}", choice.id);
+            crate::automation::publish(ui, &response, handle.clone());
+            if response.clicked() {
+                action = Some(Action::Choose(choice.id.clone()));
+            }
+            if choice.source == Source::Imported {
+                crate::menu::context(&response, |ui| {
+                    let remove = format!("{handle}:remove");
+                    if crate::menu::MenuItem::new("Remove").named(&remove).show(ui) {
+                        action = Some(Action::Remove(choice.id.clone()));
+                    }
+                });
+            }
+        })
     });
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_bevel_stays_inside_the_scrolled_settings_well() {
+        crate::theme::install_themes();
+        let ctx = egui::Context::default();
+        let theme = theme_files::find("solidcraft-95", &[]).unwrap();
+        crate::theme::apply_theme(&ctx, theme.base.is_dark(), Some(theme));
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))), ..Default::default() };
+
+        let mut checked = false;
+        let mut output = ctx.run_ui(input, |ui| {
+            let content = ui.available_rect_before_wrap();
+            let clip = egui::Rect::from_min_max(content.min + egui::vec2(0.0, 60.0), content.min + egui::vec2(content.width(), 150.0));
+            ui.set_clip_rect(clip);
+            let layer = ui.layer_id();
+            let start = ctx.graphics_mut(|layers| layers.entry(layer).next_idx().0);
+            with_browser_room(ui, |ui| {
+                let labels = kit::PageLabels { previous: "Previous", next: "Next" };
+                kit::theme_browser(ui, "clipping-test", 30, true, None, &labels, |ui, _, width| {
+                    ui.allocate_space(egui::vec2(width, 90.0));
+                });
+            });
+            ctx.graphics(|layers| {
+                let shapes = layers.get(layer).unwrap().all_entries().skip(start);
+                for shape in shapes.filter(|shape| shape.clip_rect.is_positive() && !matches!(shape.shape, egui::Shape::Noop)) {
+                    checked = true;
+                    assert!(clip.contains_rect(shape.clip_rect), "card paint escaped {clip:?} into {:?}", shape.clip_rect);
+                }
+            });
+        });
+        output.textures_delta.clear();
+        assert!(checked, "the visible part of the browser must still paint");
+    }
 }

@@ -40,6 +40,7 @@ mod board_voltage_drop;
 mod board_workspace;
 mod board_zones;
 mod canvas_camera;
+mod canvas_scheme_files;
 mod clipboard;
 #[cfg(not(target_arch = "wasm32"))]
 mod command_search;
@@ -580,6 +581,15 @@ pub struct PcbApp {
     applied: Option<(bool, Option<pcbcraft_chrome::theme::ThemeFile>, f32)>,
     /// The theme file picker Preferences › Appearance opened, until it reports.
     theme_import: theme_import::ThemeImport,
+    /// The colour scheme file dialog Preferences › Appearance opened, until it reports.
+    canvas_scheme_files: canvas_scheme_files::SchemeFiles,
+    /// Smoothed frame-rate state and bounded frame-time history for the bottom-right HUD.
+    frame_rate: pcbcraft_chrome::frame_rate::FrameRate,
+    /// Previous frame's total CPU time (UI and rendering, excluding vsync) in milliseconds, read
+    /// from eframe's frame info.
+    frame_cpu_ms: f64,
+    /// Cached GPU backend and adapter name for the frame-rate details panel (`"CPU"` fallback).
+    renderer_label: String,
     /// Recovery snapshots of unsaved work and the opt-in timed save to the project.
     #[cfg(not(target_arch = "wasm32"))]
     autosave: autosave::Autosave,
@@ -705,6 +715,14 @@ impl PcbApp {
         let mut views = EditorViews::default();
         views.set_grid_defaults(preferences.schematic_grid_nm, preferences.board_grid_nm);
         views.set_snap_defaults(preferences.schematic_grid_snap, preferences.board_grid_snap);
+        let renderer_label = cc
+            .wgpu_render_state
+            .as_ref()
+            .map(|state| {
+                let info = state.adapter.get_info();
+                format!("{:?} · {}", info.backend, info.name)
+            })
+            .unwrap_or_else(|| "CPU".to_owned());
         Self {
             library_sources: native_sources::Sources::restore(cc.storage.and_then(|s| s.get_string(native_sources::STORAGE_KEY))),
             home: true,
@@ -717,6 +735,7 @@ impl PcbApp {
             ),
             routing_presets: board_presets::Presets::from_storage(cc.storage.and_then(|storage| storage.get_string(board_presets::STORAGE_KEY))),
             views,
+            renderer_label,
             #[cfg(not(target_arch = "wasm32"))]
             render_worker: render_workspace::Worker::new(cc.wgpu_render_state.clone()),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1889,6 +1908,10 @@ impl PcbApp {
         };
         let mut cancel_pour = false;
         let mut reset_filters = false;
+        let mut place_next_section = false;
+        let mut next_section_hovered = false;
+        let route_action_view = (!self.home && self.views.active.workspace == Workspace::Board && self.views.active.board.tracks.routing())
+            .then_some((self.views.active.id(), !self.views.active.board.tracks.committing()));
         let grid_view = (!self.home && self.session.project().is_some()).then(|| self.views.active.id());
         let mut spacing = self.views.active.camera.snap_nm();
         let mut snap = self.views.active.camera.snap_enabled();
@@ -1989,6 +2012,13 @@ impl PcbApp {
                     if self.views.active.board.measure.tool {
                         ui.label(dim("Measure · Click a start point, then an end point · Esc clears"));
                     }
+                    if self.views.active.board.tracks.tool {
+                        ui.label(dim(if self.views.active.board.tracks.routing() {
+                            "Route · Shift+Click next section · / flip · V via · Backspace undo · Enter finish · Esc cancel"
+                        } else {
+                            "Route · Click a start point · Esc cancel"
+                        }));
+                    }
                     if let Some(status) = self.views.active.board.tracks.preparation_status() {
                         ui.label(dim(status));
                     }
@@ -2088,8 +2118,9 @@ impl PcbApp {
                         ui.add(egui::Label::new(shell::error(notice)).truncate()).on_hover_text(notice);
                     });
                 }
-                // Right to left: units, then grid, then the pointer's coordinates. With no
-                // schematic showing there is nothing to measure, so none of them appear.
+                // Right to left: units, then grid, then stable routing actions, then the pointer's
+                // coordinates. Putting Place next section before the pointer readout keeps it from
+                // shifting sideways when the pointer leaves the canvas to click it.
                 if grid_view.is_some() {
                     units::toggle(ui, &mut unit, &units_shortcut);
                     grid_changed = grid::spacing_menu(
@@ -2102,6 +2133,17 @@ impl PcbApp {
                         unit,
                         grid_style,
                     );
+                }
+                if let Some((view_id, can_place)) = route_action_view {
+                    let response = ui
+                        .add_enabled_ui(can_place, |ui| {
+                            pcbcraft_chrome::controls::small_button(ui, "Place next section")
+                                .on_hover_text("Place only the first previewed section (Shift+Click)")
+                        })
+                        .inner;
+                    pcbcraft_chrome::automation::publish_enabled(ui, &response, format!("route:{}:place_next_section", view_id.0), can_place);
+                    place_next_section = response.clicked();
+                    next_section_hovered = can_place && response.hovered();
                 }
                 if let Some(point) = pointer {
                     let text = format!("X {}  Y {}", units::readout(point.x_nm, unit), units::readout(point.y_nm, unit));
@@ -2125,6 +2167,14 @@ impl PcbApp {
         }
         if let Some(target) = cancelable.filter(|_| cancel_pour) {
             self.cancel_copper_pour(ui.ctx(), target);
+        }
+        if self.views.active.board.tracks.next_section_hovered != next_section_hovered {
+            self.views.active.board.tracks.next_section_hovered = next_section_hovered;
+            self.repaint_editors(ui.ctx());
+        }
+        if place_next_section {
+            self.views.active.board.tracks.next_section_requested = true;
+            self.repaint_editors(ui.ctx());
         }
         if reset_filters {
             if let Err(error) = self.reset_selection_filters(self.views.active.id()) {
@@ -3188,6 +3238,9 @@ impl PcbApp {
                 if std::mem::take(&mut window.import_theme) {
                     self.start_theme_import(ctx, window.session());
                 }
+                if let Some(request) = window.scheme_file.take() {
+                    self.start_canvas_scheme_file(ctx, window.session(), request);
+                }
                 match outcome {
                     preferences::Outcome::Open => self.dialog = Dialog::Preferences(window),
                     preferences::Outcome::Closed => {
@@ -3249,10 +3302,11 @@ impl PcbApp {
         }
     }
 
-    /// Apply the panel style, palette and zoom when they change, and take a finished theme file
-    /// import into the preferences.
+    /// Apply the panel style, palette, canvas colour scheme and zoom when they change, and take a
+    /// finished theme or colour scheme file into the preferences.
     fn sync_style(&mut self, ctx: &egui::Context) {
         self.poll_theme_import();
+        self.poll_canvas_scheme_file();
         self.preferences.panel_style.publish(ctx);
         let dark = self.preferences.is_dark(ctx.system_theme());
         let file = self.preferences.active_theme_file();
@@ -3266,6 +3320,56 @@ impl PcbApp {
             theme::apply_theme(ctx, dark, file);
             ctx.set_zoom_factor(zoom);
             self.applied = Some((dark, file.cloned(), zoom));
+        }
+        // Following resolves to the interface theme's scheme or the base's; `apply` changes
+        // nothing when the same scheme is already in use.
+        pcbcraft_chrome::canvas_scheme::apply(Some(self.preferences.resolved_canvas_scheme(dark)));
+    }
+
+    /// Open the colour scheme import or export dialog the Preferences window `session` asked for;
+    /// one at a time. An export captures the scheme in use now.
+    fn start_canvas_scheme_file(&mut self, ctx: &egui::Context, session: u64, request: preferences::SchemeFile) {
+        let export = (request == preferences::SchemeFile::Export).then(|| {
+            let scheme = self.preferences.resolved_canvas_scheme(pcbcraft_chrome::theme::is_dark());
+            (canvas_scheme_files::file_name(&scheme.name), pcbcraft_chrome::canvas_scheme::export(scheme))
+        });
+        if let Err(e) = self.canvas_scheme_files.start(ctx, session, export) {
+            self.message = Some(format!("Color scheme: {e}"));
+        }
+    }
+
+    /// Take a finished colour scheme file dialog's result. A picked file is read and used while the
+    /// Preferences window that asked for it is open, including while it waits behind the Add Agent
+    /// dialog it opened, where Cancel can undo the choice; after that
+    /// window closed it is only kept with the saved schemes, and refused if it would replace the
+    /// scheme in use or the one an open Preferences window's Cancel puts back. A file accepted
+    /// while a Preferences window is open survives its Cancel. A file that does not read is
+    /// refused with the reason and changes nothing; a cancelled dialog changes nothing.
+    fn poll_canvas_scheme_file(&mut self) {
+        let Some((origin, done)) = self.canvas_scheme_files.poll() else { return };
+        match done {
+            Ok(canvas_scheme_files::Outcome::Imported(text)) => {
+                let imported = match self.dialog.preferences_window() {
+                    Some(window) => {
+                        let imported = if window.session() == origin {
+                            self.preferences.import_canvas_scheme(&text)
+                        } else {
+                            self.preferences.keep_canvas_scheme_file_besides(&text, window.kept_canvas_scheme())
+                        };
+                        // Cancel in the open window keeps the file and undoes only later edits.
+                        if let Ok(id) = &imported {
+                            window.keep_scheme_for_cancel(&self.preferences, id);
+                        }
+                        imported
+                    }
+                    None => self.preferences.keep_canvas_scheme_file(&text),
+                };
+                if let Err(e) = imported {
+                    self.message = Some(format!("Color scheme import: {e}"));
+                }
+            }
+            Ok(canvas_scheme_files::Outcome::Exported | canvas_scheme_files::Outcome::Cancelled) => {}
+            Err(e) => self.message = Some(format!("Color scheme: {e}")),
         }
     }
 
@@ -3610,7 +3714,8 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         let painted_dialog = std::mem::discriminant(&self.dialog);
         pcbcraft_chrome::automation::begin(ui.ctx(), observing);
-        self.editor_host_contents(ui, integrated_titlebar);
+        let workspace = self.editor_host_contents(ui, integrated_titlebar);
+        self.paint_frame_rate(ui, workspace);
         // Native host gestures remain outside every workspace's early return,
         // while automation publishes only after the complete host pass.
         if integrated_titlebar {
@@ -3621,8 +3726,48 @@ impl PcbApp {
         self.automation_painted(ui.ctx(), painted_dialog);
     }
 
-    /// Dispatch workspace content without bypassing the common native-host epilogue.
-    fn editor_host_contents(&mut self, ui: &mut Ui, integrated_titlebar: bool) {
+    /// Paint the optional bottom-right FPS readout on the main host over the active workspace.
+    /// Restricting sampling to the main host avoids double-counting `unstable_dt` when detached
+    /// editor windows render in the same frame.
+    fn paint_frame_rate(&mut self, ui: &mut Ui, workspace: egui::Rect) {
+        if self.views.host != self.views.main {
+            return;
+        }
+        let mut covered = Vec::new();
+        let mut nav_bars = Vec::new();
+        if !self.home {
+            if let Some(host) = self.views.hosts.get(&self.views.host) {
+                covered.extend_from_slice(&host.workspace_cards);
+                nav_bars.extend_from_slice(&host.navigation_bars);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let assistant = self.assistant.covered_rect(workspace);
+                if assistant.is_positive() {
+                    covered.push(assistant);
+                }
+            }
+        }
+        let renderer = if self.renderer_label.is_empty() { "CPU" } else { self.renderer_label.as_str() };
+        let meta = pcbcraft_chrome::frame_rate::FrameMeta { frame_cpu_ms: self.frame_cpu_ms, renderer };
+        let interactive = matches!(self.dialog, Dialog::None) && !self.parts.is_modal();
+        ui.add_enabled_ui(interactive, |ui| {
+            pcbcraft_chrome::frame_rate::paint(
+                ui,
+                workspace,
+                &covered,
+                &nav_bars,
+                self.preferences.show_frame_rate,
+                &mut self.preferences.frame_rate_details,
+                meta,
+                &mut self.frame_rate,
+            );
+        });
+    }
+
+    /// Dispatch workspace content without bypassing the common native-host epilogue, returning
+    /// the main workspace rectangle above the status bar for host-level overlays.
+    fn editor_host_contents(&mut self, ui: &mut Ui, integrated_titlebar: bool) -> egui::Rect {
         let ctx = ui.ctx().clone();
         self.observe_editor_drag(&ctx);
         self.editor_window_geometry(&ctx);
@@ -3647,20 +3792,16 @@ impl PcbApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.views.active.render.is_some() && !(main && self.home) {
-            self.render_frame(ui, integrated_titlebar);
-            return;
+            return self.render_frame(ui, integrated_titlebar);
         }
         if self.views.active.manufacturing.is_some() && !(main && self.home) {
-            self.manufacturing_frame(ui, integrated_titlebar);
-            return;
+            return self.manufacturing_frame(ui, integrated_titlebar);
         }
         if self.views.active.library.is_some() && !(main && self.home) {
-            self.library_workspace_frame(ui, integrated_titlebar);
-            return;
+            return self.library_workspace_frame(ui, integrated_titlebar);
         }
         if self.views.active.definition.is_some() && !(main && self.home) {
-            self.library_frame(ui, integrated_titlebar);
-            return;
+            return self.library_frame(ui, integrated_titlebar);
         }
         let before = self.frame_state();
         let had_dialog = !matches!(self.dialog, Dialog::None);
@@ -3680,34 +3821,38 @@ impl PcbApp {
             && self.arrangement_dialog_host().is_none()
             && self.rule_dialog_host().is_none();
         self.app_bar(ui, enabled);
-        ui.add_enabled_ui(enabled, |ui| {
-            let workspace = if self.home && main {
-                self.status(ui);
-                self.home_page(ui);
-                None
-            } else {
-                let ribbon = self.ribbon(ui);
-                self.views.sync(&self.session);
-                if !matches!(self.dialog, Dialog::None) {
-                    self.cancel_dialog_gestures();
+        let overlay_rect = ui
+            .add_enabled_ui(enabled, |ui| {
+                let (overlay_rect, workspace) = if self.home && main {
+                    self.status(ui);
+                    let area = ui.available_rect_before_wrap();
+                    self.home_page(ui);
+                    (area, None)
+                } else {
+                    let ribbon = self.ribbon(ui);
+                    self.views.sync(&self.session);
+                    if !matches!(self.dialog, Dialog::None) {
+                        self.cancel_dialog_gestures();
+                    }
+                    if egui::DragAndDrop::payload::<PartDrag>(&ctx).is_some_and(|drag| !self.views.active.accepts(drag.source, &self.session)) {
+                        egui::DragAndDrop::clear_payload(&ctx);
+                    }
+                    self.status(ui);
+                    let workspace = ui.available_rect_before_wrap();
+                    self.editor_workspace_with_click(ui, workspace, focus_after_drop);
+                    self.paint_ribbon_background(ribbon);
+                    (workspace, Some(workspace))
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                if main {
+                    let can_edit = workspace.is_some() && matches!(self.dialog, Dialog::None) && !self.files.busy() && !self.project_action_pending();
+                    self.host_assistant(&ctx, workspace, can_edit, self.session.project().is_some());
                 }
-                if egui::DragAndDrop::payload::<PartDrag>(&ctx).is_some_and(|drag| !self.views.active.accepts(drag.source, &self.session)) {
-                    egui::DragAndDrop::clear_payload(&ctx);
-                }
-                self.status(ui);
-                let workspace = ui.available_rect_before_wrap();
-                self.editor_workspace_with_click(ui, workspace, focus_after_drop);
-                self.paint_ribbon_background(ribbon);
-                Some(workspace)
-            };
-            #[cfg(not(target_arch = "wasm32"))]
-            if main {
-                let can_edit = workspace.is_some() && matches!(self.dialog, Dialog::None) && !self.files.busy() && !self.project_action_pending();
-                self.host_assistant(&ctx, workspace, can_edit, self.session.project().is_some());
-            }
-            #[cfg(target_arch = "wasm32")]
-            let _ = workspace;
-        });
+                #[cfg(target_arch = "wasm32")]
+                let _ = workspace;
+                overlay_rect
+            })
+            .inner;
         self.integrated_titlebar = integrated;
         let dialog_host = self
             .arrangement_dialog_host()
@@ -3736,6 +3881,7 @@ impl PcbApp {
             self.repaint_editors(&ctx);
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
+        overlay_rect
     }
 }
 
@@ -3809,6 +3955,7 @@ fn shortcut_list(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static s
     list.push(("PCB Layout", "Nudge selection ten grid steps", "Shift+Arrows or Ctrl+Shift+Arrows".to_owned()));
     list.push(("PCB Layout", "Nudge selection one tenth of a grid step", "Alt+Arrows".to_owned()));
     list.push(("PCB Layout", "Flip track posture", "/".to_owned()));
+    list.push(("PCB Layout", "Place next section", "Shift+Click".to_owned()));
     list.push(("PCB Layout", "Place via and switch layer while routing", "V".to_owned()));
     list.push(("PCB Layout", "Via to front or back copper while routing", "PgUp / PgDn".to_owned()));
     list.push(("PCB Layout", "Finish track", "Click a pad, double-click or Enter".to_owned()));
@@ -3868,6 +4015,7 @@ impl eframe::App for PcbApp {
     /// Draw visible hosts, then release a dismissed native root and
     /// flush changed presentation settings and desktop history without an electrical edit or save.
     fn ui(&mut self, ui: &mut Ui, frame: &mut Frame) {
+        self.frame_cpu_ms = frame.info().cpu_usage.map_or(0.0, |seconds| f64::from(seconds) * 1000.0);
         let before = self.preferences.clone();
         let previous_libraries = self.library_preferences.clone();
         self.frame_inner(ui, !IN_BROWSER);

@@ -586,11 +586,11 @@ pub(super) fn paint(
             layers
                 .iter()
                 .find(|layer| layer.id == drawing.layer)
-                .map_or(pcbcraft_chrome::Tokens::get().board_ink, |layer| appearance.color(view, layer))
+                .map_or(pcbcraft_chrome::canvas_scheme::active().text, |layer| appearance.color(view, layer))
         });
         if let Some(width) = drawing.stroke_nm.filter(|_| drawing.text.is_some()) {
             let width = width as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
-            let color = if selected { pcbcraft_chrome::Tokens::plain().accent } else { color };
+            let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
             for path in drawing.text_paths() {
                 let mut screen = path.into_iter().map(|point| camera.screen(point, rect));
                 if let Some(mut previous) = screen.next() {
@@ -681,7 +681,7 @@ pub(super) fn paint(
             view.layers()
                 .iter()
                 .find(|layer| layer.id.to_string() == draft.layer)
-                .map_or(pcbcraft_chrome::Tokens::get().board_ink, |layer| appearance.color(view, layer)),
+                .map_or(pcbcraft_chrome::canvas_scheme::active().text, |layer| appearance.color(view, layer)),
         );
         (Canvas { camera, rect }).paint_guides(painter, snap);
         pcbcraft_chrome::board::drawing_target(painter, camera.screen(at, rect));

@@ -21,7 +21,7 @@ fn walkaround_preview_does_not_disappear_inside_an_obstacle() {
     h.key_press(Key::X);
     h.run();
     click_route(&mut h, Point { x_nm: 1_270_000, y_nm: -5_080_000 });
-    let tint = pcbcraft_chrome::Tokens::get().board_front.lerp_to_gamma(egui::Color32::WHITE, 0.35);
+    let tint = pcbcraft_chrome::canvas_scheme::active().copper_front.lerp_to_gamma(egui::Color32::WHITE, 0.35);
     for x_nm in [2_540_000, 3_810_000, 4_000_000, 4_190_000, 7_620_000, 4_000_000, 2_540_000] {
         h.hover_at(at(&h, Point { x_nm, y_nm: -5_080_000 }));
         h.run_steps(200);
@@ -418,7 +418,7 @@ fn preview_ends_at(h: &Harness<'_, PcbApp>, color: egui::Color32, end: egui::Pos
 
 /// The collision color belongs to the stationary obstacle's actual screen geometry.
 fn collision_track_ends_at(h: &Harness<'_, PcbApp>, end: egui::Pos2) -> bool {
-    let color = pcbcraft_chrome::Tokens::get().route_collision;
+    let color = pcbcraft_chrome::canvas_scheme::active().collision;
     h.output().shapes.iter().any(|shape| {
         matches!(&shape.shape, egui::Shape::LineSegment { points, stroke }
         if stroke.color == color && points[1].distance(end) < 0.001)
@@ -449,10 +449,10 @@ fn highlight_collisions_distinguishes_blocked_route_preview() {
     click_route(&mut h, bend);
     h.hover_at(at(&h, blocked));
     h.run_steps(100);
-    let ink = pcbcraft_chrome::Tokens::get().board_front;
+    let ink = pcbcraft_chrome::canvas_scheme::active().copper_front;
     let via_collides = |h: &Harness<'_, PcbApp>| {
         let center = at(h, via);
-        let collision = pcbcraft_chrome::Tokens::get().route_collision;
+        let collision = pcbcraft_chrome::canvas_scheme::active().collision;
         h.output()
             .shapes
             .iter()
@@ -489,7 +489,7 @@ fn warm_walkaround_preview_follows_continuous_pointer_input() {
         let end = at(&h, Point { x_nm, y_nm: -5_080_000 });
         h.hover_at(end);
         h.step();
-        assert!(preview_ends_at(&h, pcbcraft_chrome::Tokens::get().board_front, end), "warm preview trails pointer at x={x_nm}");
+        assert!(preview_ends_at(&h, pcbcraft_chrome::canvas_scheme::active().copper_front, end), "warm preview trails pointer at x={x_nm}");
     }
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
@@ -510,7 +510,11 @@ fn route_preview_color_does_not_flash_while_preparation_catches_up() {
             click_route(&mut h, Point { x_nm: 2_540_000, y_nm: 2_540_000 });
             for x_nm in [3_810_000, 5_080_000, 6_350_000] {
                 let end = at(&h, Point { x_nm, y_nm: 2_540_000 });
-                let color = if layer == "Top" { pcbcraft_chrome::Tokens::get().board_front } else { pcbcraft_chrome::Tokens::get().board_back };
+                let color = if layer == "Top" {
+                    pcbcraft_chrome::canvas_scheme::active().copper_front
+                } else {
+                    pcbcraft_chrome::canvas_scheme::active().copper_back
+                };
                 h.hover_at(end);
                 h.step();
                 assert_ne!(h.state().views.active.board.tracks.preparation_status().as_deref(), Some("Route prepared"));
@@ -663,7 +667,7 @@ fn classified_route_uses_defaults_halo_and_shared_undo() {
         h.hover_at(end);
         h.run_steps(20);
         let radius = at(&h, Point { x_nm: 950000, y_nm: 0 }).distance(at(&h, Point { x_nm: 0, y_nm: 0 }));
-        let ink = pcbcraft_chrome::Tokens::get().board_ink.gamma_multiply(0.19);
+        let ink = pcbcraft_chrome::canvas_scheme::active().text.gamma_multiply(0.19);
         assert!(
             h.output().shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Path(path)
             if path.fill==ink && path.points.iter().any(|point|(point.distance(end)-radius).abs()<0.01))),
@@ -782,7 +786,7 @@ fn routing_crosshair_follows_the_mouse_between_grid_points() {
     h.run();
     let grid = Point { x_nm: 5_080_000, y_nm: 2_540_000 };
     let grid_screen = at(&h, grid);
-    let ink = pcbcraft_chrome::Tokens::get().accent;
+    let ink = pcbcraft_chrome::canvas_scheme::active().cursor;
     for started in [false, true] {
         if started {
             click_route(&mut h, Point { x_nm: 2_540_000, y_nm: grid.y_nm });
@@ -798,7 +802,7 @@ fn routing_crosshair_follows_the_mouse_between_grid_points() {
                 if stroke.color == ink && points[0].distance(right_arm) < 0.001)));
             assert!(shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(circle)
                 if circle.radius == WIRE_CURSOR_SNAP_RADIUS && circle.center.distance(grid_screen) < 0.001)));
-            assert_eq!(started, preview_ends_at(&h, pcbcraft_chrome::Tokens::get().board_front, grid_screen));
+            assert_eq!(started, preview_ends_at(&h, pcbcraft_chrome::canvas_scheme::active().copper_front, grid_screen));
         }
     }
     let step = h.state().views.active.camera.snap_step();
@@ -806,9 +810,9 @@ fn routing_crosshair_follows_the_mouse_between_grid_points() {
     assert!(off_grid.distance(grid_screen) > 8.0);
     h.hover_at(off_grid);
     h.run();
-    let front = pcbcraft_chrome::Tokens::get().board_front;
+    let front = pcbcraft_chrome::canvas_scheme::active().copper_front;
     assert!(preview_ends_at(&h, front, off_grid));
-    let halo_color = pcbcraft_chrome::Tokens::get().board_ink.gamma_multiply(0.19);
+    let halo_color = pcbcraft_chrome::canvas_scheme::active().text.gamma_multiply(0.19);
     let thickness = h.state().views.active.board.tracks.width_nm / 2 + pcbcraft_engine::board::drc::DEFAULT_CLEARANCE_NM;
     let radius = at(&h, Point { x_nm: thickness, y_nm: 0 }).distance(at(&h, Point { x_nm: 0, y_nm: 0 }));
     h.hover_at(grid_screen);
@@ -850,7 +854,7 @@ fn ctrl_bypasses_the_routing_grid_but_keeps_copper_contacts() {
         }
         h.run_steps(20);
     };
-    let copper = pcbcraft_chrome::Tokens::get().board_front;
+    let copper = pcbcraft_chrome::canvas_scheme::active().copper_front;
 
     h.key_press(Key::X);
     h.run();
@@ -906,7 +910,7 @@ fn snap_off_routes_free_vertices_and_vias_at_the_pointer() {
     assert_eq!(camera.snap(corner_screen, rect), corner);
     assert_ne!(corner.x_nm % spacing, 0);
     assert_ne!(via.x_nm % spacing, 0);
-    let copper = pcbcraft_chrome::Tokens::get().board_front;
+    let copper = pcbcraft_chrome::canvas_scheme::active().copper_front;
 
     h.key_press(Key::X);
     h.run();
@@ -1142,9 +1146,9 @@ fn pad_stack_renders_drill_without_copper_on_the_active_layer() {
     let center = at(&h, point);
     let radius = center.distance(at(&h, Point { x_nm: point.x_nm + properties.drill_nm.unwrap(), ..point })) / 2.;
     assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(circle)
-        if circle.center == center && (circle.radius - radius).abs() < 0.01 && circle.fill == pcbcraft_chrome::Tokens::get().board_canvas)));
+        if circle.center == center && (circle.radius - radius).abs() < 0.01 && circle.fill == pcbcraft_chrome::canvas_scheme::active().background)));
     assert!(!h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Path(path)
-        if path.fill == pcbcraft_chrome::Tokens::get().board_front && egui::Rect::from_points(&path.points).contains(center))));
+        if path.fill == pcbcraft_chrome::canvas_scheme::active().copper_front && egui::Rect::from_points(&path.points).contains(center))));
 }
 
 /// A visible via in the gap between actual copper pads can be selected and cycled with its owner footprint.
@@ -1282,7 +1286,7 @@ fn v_places_vias_and_switches_layers_mid_route() {
     let tail = at(&h, Point { x_nm: 5_080_000, y_nm: -2_540_000 });
     h.hover_at(tail);
     h.run();
-    assert!(preview_ends_at(&h, pcbcraft_chrome::Tokens::get().board_front, at(&h, via)));
+    assert!(preview_ends_at(&h, pcbcraft_chrome::canvas_scheme::active().copper_front, at(&h, via)));
     assert!(preview_ends_at(&h, egui::Color32::from_rgb(custom_rgb[0], custom_rgb[1], custom_rgb[2]), tail));
     click_route(&mut h, Point { x_nm: b.x_nm, y_nm: -2_540_000 });
     via_at(&mut h, Point { x_nm: b.x_nm, y_nm: -2_540_000 });
@@ -4652,7 +4656,7 @@ fn backtick_highlights_the_net_under_the_pointer() {
     h.run();
     assert_eq!(highlighted_net(&h), Some(net.as_str()));
     assert!(h.query_by_label_contains(&format!("Net {net} highlighted")).is_some());
-    let front = pcbcraft_chrome::Tokens::get().board_front;
+    let front = pcbcraft_chrome::canvas_scheme::active().copper_front;
     let bright = pcbcraft_chrome::board::copper_emphasis(front, Some(true));
     let dim = pcbcraft_chrome::board::copper_emphasis(front, Some(false));
     assert!(track_has_color(&h, [path[1], path[2]], bright));
@@ -4704,9 +4708,9 @@ fn net_highlight_respects_copper_layer_visibility() {
     let highlighted = highlighted_net(&h).map(str::to_owned);
     assert!(highlighted.is_some());
     let emphasized = |h: &Harness<'_, PcbApp>| {
-        let tokens = pcbcraft_chrome::Tokens::get();
-        let layer_colors = [tokens.board_front, tokens.board_back].map(|color| pcbcraft_chrome::board::copper_emphasis(color, Some(true)));
-        let via_color = pcbcraft_chrome::board::copper_emphasis(tokens.board_through, Some(true));
+        let layer_colors = [pcbcraft_chrome::canvas_scheme::active().copper_front, pcbcraft_chrome::canvas_scheme::active().copper_back]
+            .map(|color| pcbcraft_chrome::board::copper_emphasis(color, Some(true)));
+        let via_color = pcbcraft_chrome::board::copper_emphasis(pcbcraft_chrome::canvas_scheme::active().via, Some(true));
         let canvas = h.get_by_label("PCB canvas").rect();
         h.output().shapes.iter().filter(|shape| shape.clip_rect == canvas).fold((0, 0, 0), |(pads, tracks, vias), shape| match &shape.shape {
             egui::Shape::Path(path) if layer_colors.contains(&path.fill) => (pads + 1, tracks, vias),
@@ -4747,7 +4751,7 @@ fn routing_from_an_unassigned_track_emphasizes_its_island() {
     let before = h.state().session.snapshot().unwrap();
     let contact = Point { x_nm: 5_080_000, y_nm: start[0].y_nm };
     let pointer = at(&h, contact) + egui::vec2(0.0, 3.0);
-    let front = pcbcraft_chrome::Tokens::get().board_front;
+    let front = pcbcraft_chrome::canvas_scheme::active().copper_front;
     h.key_press(Key::X);
     h.run();
     click_canvas_at(&mut h, pointer);
@@ -5734,7 +5738,7 @@ fn review408_via_uses_latched_preview_target_until_release() {
         let expected = if offset <= 12. { endpoint } else { free };
         h.hover_at(pointer);
         h.run_steps(30);
-        assert!(preview_ends_at(&h, pcbcraft_chrome::Tokens::get().board_front, at(&h, expected)));
+        assert!(preview_ends_at(&h, pcbcraft_chrome::canvas_scheme::active().copper_front, at(&h, expected)));
         h.key_press_modifiers(Modifiers::CTRL, Key::PageDown);
         h.run_steps(30);
         assert_eq!(h.state().message, None);
@@ -5785,7 +5789,7 @@ fn review408_via_at_fixed_head_validates_adopted_geometry() {
         click_route(&mut h, head);
         h.hover_at(at(&h, old_target));
         h.run_steps(30);
-        assert!(preview_ends_at(&h, pcbcraft_chrome::Tokens::get().board_front, at(&h, old_target)));
+        assert!(preview_ends_at(&h, pcbcraft_chrome::canvas_scheme::active().copper_front, at(&h, old_target)));
         via_at(&mut h, head);
         h.run_steps(30);
         let state = &h.state().views.active.board;
@@ -5837,7 +5841,7 @@ fn shove_menu_preview_cancel_and_atomic_publication() {
         h.run_steps(200);
         assert_eq!(h.state().message, None);
         assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
-        let base = pcbcraft_chrome::Tokens::get().board_front;
+        let base = pcbcraft_chrome::canvas_scheme::active().copper_front;
         assert!(!track_has_color(&h, [a, b], base), "the displaced original was still painted");
         assert!(preview_ends_at(&h, base, at(&h, end)), "missing incoming shove preview");
         if cancel {
@@ -5908,14 +5912,14 @@ fn shove_via_menu_previews_and_publishes_the_displayed_center() {
             let center = at(h, point);
             h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.fill == color && c.center.distance(center) < 0.05))
         };
-        let tokens = pcbcraft_chrome::Tokens::get();
-        assert!(ring_at(&h, target, tokens.accent.gamma_multiply(0.6)));
-        assert!(!ring_at(&h, original, tokens.board_through));
+        let scheme = pcbcraft_chrome::canvas_scheme::active();
+        assert!(ring_at(&h, target, scheme.route_preview.gamma_multiply(0.6)));
+        assert!(!ring_at(&h, original, scheme.via));
         assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
         if cancel {
             h.key_press(Key::Escape);
             h.run();
-            assert!(ring_at(&h, original, tokens.board_through));
+            assert!(ring_at(&h, original, scheme.via));
             assert_eq!(h.state().session.revision(), revision);
         } else {
             click_route(&mut h, end);
@@ -7217,7 +7221,7 @@ fn shove_preview_stays_displaced_at_the_top_of_the_channel() {
     h.hover_at(at(&h, beyond));
     h.run_steps(300);
     assert_eq!(h.state().views.active.board.tracks.displacement_preview(), 2, "retain the last valid shove instead of walking around");
-    let ink = pcbcraft_chrome::Tokens::get().board_front;
+    let ink = pcbcraft_chrome::canvas_scheme::active().copper_front;
     let retained = if preview_ends_at(&h, ink, at(&h, beyond)) { beyond } else { stopped };
     let forbidden = p(8_128_000, -3_683_000);
     h.hover_at(at(&h, forbidden));
@@ -7267,7 +7271,7 @@ fn lateral_shove_preview_preserves_the_branch_return_corridor() {
     click(&mut h, "Shove tracks");
     h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
     click_route(&mut h, start);
-    let ink = pcbcraft_chrome::Tokens::get().board_front;
+    let ink = pcbcraft_chrome::canvas_scheme::active().copper_front;
     for x in [11_176_000, 12_192_000, 13_208_000, 13_970_000] {
         let target = p(x, -1_016_000);
         h.hover_at(at(&h, target));
@@ -7310,7 +7314,7 @@ fn shove_return_preview_does_not_form_a_long_hairpin() {
     click(&mut h, "Shove tracks");
     h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
     click_route(&mut h, start);
-    let ink = pcbcraft_chrome::Tokens::get().board_front;
+    let ink = pcbcraft_chrome::canvas_scheme::active().copper_front;
     for x in [12_954_000, 13_208_000, 13_462_000] {
         let target = p(x, 254_000);
         h.hover_at(at(&h, target));
@@ -7356,7 +7360,7 @@ fn walkaround_preview_and_placement_use_the_visible_boundary() {
     click(&mut h, "Walk around obstacles");
     h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
     click_route(&mut h, head);
-    let ink = pcbcraft_chrome::Tokens::get().board_front;
+    let ink = pcbcraft_chrome::canvas_scheme::active().copper_front;
     for y in [1_016_000, 2_032_000, 3_048_000, 4_064_000] {
         let target = p(-1_524_000, y);
         h.hover_at(at(&h, target));
@@ -7409,7 +7413,7 @@ fn walkaround_preview_follows_both_axes_in_the_pad_gap() {
     click(&mut h, "Walk around obstacles");
     click_route(&mut h, start);
     h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
-    let base = pcbcraft_chrome::Tokens::get().board_front;
+    let base = pcbcraft_chrome::canvas_scheme::active().copper_front;
     for y in [-508_000, -254_000, 254_000] {
         for x in [-127_000, 0, 127_000] {
             let target = p(x, y);
@@ -7501,7 +7505,7 @@ fn walkaround_pad_bend_and_inside_corner_remain_placeable() {
         click(&mut h, "Walk around obstacles");
         h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
         click_route(&mut h, origin);
-        let ink = pcbcraft_chrome::Tokens::get().board_front;
+        let ink = pcbcraft_chrome::canvas_scheme::active().copper_front;
         let above = p(-660_000, -900_000);
         h.hover_at(at(&h, above));
         h.run_steps(300);
@@ -7580,7 +7584,7 @@ fn shove_from_a_bent_prefix_advances_through_both_rails() {
         assert_eq!(h.state().message, None);
     }
     h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
-    let ink = pcbcraft_chrome::Tokens::get().board_front;
+    let ink = pcbcraft_chrome::canvas_scheme::active().copper_front;
     for y in [6_858_000, 6_604_000, 6_350_000, 6_096_000, 5_842_000, 5_588_000, 5_334_000, 5_080_000] {
         let target = p(7_874_000, y);
         h.hover_at(at(&h, target));
@@ -7728,7 +7732,7 @@ fn net_highlight_cross_probes_both_ways_and_matches_live_mcp() {
     assert_eq!(from_schematic["counterpart"], "matched");
     assert!(inspect(&h, board.0)["highlighted_net"]["board_membership"].is_number());
     let tokens = pcbcraft_chrome::Tokens::get();
-    let copper_color = pcbcraft_chrome::board::copper_emphasis(tokens.board_front, Some(true));
+    let copper_color = pcbcraft_chrome::board::copper_emphasis(pcbcraft_chrome::canvas_scheme::active().copper_front, Some(true));
     assert!(h.output().shapes.iter().any(
         |shape| shape.clip_rect == board_rect && matches!(&shape.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == copper_color)
     ));
@@ -7923,4 +7927,424 @@ fn filled_board_silkscreen_paints_and_obeys_layer_visibility() {
     h.state_mut().views.active.board.hidden_layers.insert(layer.id.to_string());
     h.run();
     assert!(!has_mesh(&h));
+}
+
+/// Stepping through a multi-section walkaround preview with Shift+Click or the status-bar button
+/// fixes only the first previewed section, keeps routing active from its end, recomputes the
+/// remaining preview, and undoes cleanly with Backspace and shared Undo.
+#[test]
+fn place_next_section_commits_one_section_and_continues_routing() {
+    let mut h = routable();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_VIA,
+        &json!({"at":{"x_nm":4_000_000,"y_nm":-5_080_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":revision}),
+    );
+    let via = h.state().session.project().unwrap().boards().next().unwrap().vias()[0].id;
+    let revision = h.state().session.revision();
+    let target = h.state().session.project().unwrap().board_target().unwrap().board;
+    h.state_mut()
+        .run(pcbcraft_engine::board::track::SET_COPPER_LOCKED, &json!({"board":target,"vias":[via],"locked":true,"expected_revision":revision}));
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    let start = Point { x_nm: 1_270_000, y_nm: -5_080_000 };
+    let goal = Point { x_nm: 7_620_000, y_nm: -5_080_000 };
+    h.key_press(Key::X);
+    h.run();
+    assert!(h.query_by_label("Place next section").is_none(), "button appears only while actively routing");
+    click_route(&mut h, start);
+    h.hover_at(at(&h, goal));
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.preparation_status().as_deref(), Some("Route prepared"));
+    assert!(h.query_by_label_contains("Shift+Click next section").is_some(), "routing hint line lists Shift+Click");
+    assert!(h.query_by_label_contains("Space next section").is_none(), "routing hint line does not list Space");
+    assert!(h.query_by_label("Place next section").is_some(), "status-bar action button appears while routing");
+    let preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert!(preview.len() >= 4, "expected at least 3 previewed sections around the via, got {preview:?}");
+    let first_end = preview[1];
+
+    // Space and Ctrl+Space are unbound while routing and do not place a section.
+    h.key_press(Key::Space);
+    h.key_press_modifiers(Modifiers::CTRL, Key::Space);
+    h.run_steps(60);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start].as_slice()));
+
+    // Shift+Left Click places only the first previewed section and keeps routing active.
+    click_route_with_modifiers(&mut h, goal, Modifiers::SHIFT);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.board.tracks.routing(), "routing stays active after placing one section");
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start, first_end].as_slice()));
+    assert_eq!(h.state().session.revision(), revision, "mid-route section stays in the active draft until finished");
+
+    // Recomputed preview starts at the end of the placed section and continues to the cursor.
+    h.hover_at(at(&h, goal));
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.preparation_status().as_deref(), Some("Route prepared"));
+    let next_preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert_eq!(&next_preview[..2], &[start, first_end]);
+    assert!(next_preview.len() >= 3, "remaining preview continues from first_end: {next_preview:?}");
+    let second_end = next_preview[2];
+
+    // Clicking the status-bar button uses the active preview even though the pointer left the canvas.
+    click(&mut h, "Place next section");
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.board.tracks.routing());
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start, first_end, second_end].as_slice()));
+
+    // Backspace undoes the single placed section in one step, consistent with active routing today.
+    h.key_press(Key::Backspace);
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start, first_end].as_slice()));
+
+    // Finishing commits only the one remaining section, and shared Undo restores the board.
+    h.key_press(Key::Enter);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let laid = tracks(&h);
+    assert_eq!(laid.len(), 1, "expected exactly one committed track section: {laid:?}");
+    assert_eq!((laid[0].start, laid[0].end, laid[0].width_nm), (start, first_end, 250_000));
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// With one previewed section, Shift+Click matches a click (mid-route or finishing on a pad); with
+/// no valid preview it refuses with a message; left click still places every previewed section.
+#[test]
+fn place_next_section_handles_single_section_refusals_and_keeps_left_click_unchanged() {
+    // 1) One previewed section in free space: fixes that section and keeps routing active.
+    let mut h = routable();
+    let start = Point { x_nm: 1_270_000, y_nm: -5_080_000 };
+    let mid = Point { x_nm: 3_810_000, y_nm: -5_080_000 };
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, start);
+    // Zero previewed sections (cursor at head): refuses cleanly without changing the draft.
+    h.hover_at(at(&h, start));
+    h.run_steps(60);
+    click_route_with_modifiers(&mut h, start, Modifiers::SHIFT);
+    h.run_steps(60);
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start].as_slice()));
+    assert!(h.state().message.is_some(), "0-section preview should report why nothing was placed");
+
+    h.hover_at(at(&h, mid));
+    h.run_steps(100);
+    let one = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert_eq!(one, vec![start, mid], "straight horizontal preview has exactly one section");
+    click_route_with_modifiers(&mut h, mid, Modifiers::SHIFT);
+    h.run_steps(100);
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.board.tracks.routing());
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start, mid].as_slice()));
+
+    // 2) Multi-section preview ending on a pad places only the first section and stays routing;
+    // the remaining single previewed section onto the pad finishes the route, matching a click.
+    h.key_press(Key::Escape);
+    h.run();
+    let line = airwires(&h)[0].clone();
+    let (a, b) = (line.from.position, line.to.position);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    click_route(&mut h, a);
+    click_route(&mut h, Point { x_nm: a.x_nm, y_nm: -2_540_000 });
+    click_route(&mut h, Point { x_nm: b.x_nm, y_nm: -2_540_000 });
+    h.hover_at(at(&h, b));
+    h.run_steps(100);
+    let mut fixed_len = h.state().views.active.board.tracks.fixed_route_points().unwrap().len();
+    let mut tail_preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    while tail_preview.len() > fixed_len + 1 {
+        let next_vertex = tail_preview[fixed_len];
+        click_route_with_modifiers(&mut h, b, Modifiers::SHIFT);
+        h.run_steps(100);
+        assert_eq!(h.state().message, None);
+        assert!(h.state().views.active.board.tracks.routing(), "multi-section preview to a pad stays active after placing one section");
+        assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap().last(), Some(&next_vertex));
+        assert_eq!(h.state().session.revision(), revision);
+        fixed_len += 1;
+        h.hover_at(at(&h, b));
+        h.run_steps(100);
+        tail_preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    }
+    assert_eq!(tail_preview.len(), fixed_len + 1, "last leg to pad b is one straight section: {tail_preview:?}");
+    click_route_with_modifiers(&mut h, b, Modifiers::SHIFT);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert!(!h.state().views.active.board.tracks.routing(), "finishing on the destination pad completes the draft");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert!(airwires(&h).is_empty());
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+    // 3) Blocked preview refuses with the same message as a refused click and adds no vertex.
+    let mut blocked = routable();
+    let layer = blocked.state().views.active.board.active_layer.clone().unwrap();
+    let revision = blocked.state().session.revision();
+    let bar = [Point { x_nm: 4_000_000, y_nm: -7_620_000 }, Point { x_nm: 4_000_000, y_nm: -2_540_000 }];
+    blocked.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":500_000,"points":bar,"expected_revision":revision}));
+    blocked.run();
+    blocked.key_press(Key::X);
+    blocked.run();
+    right_click_route(&mut blocked, start);
+    click(&mut blocked, "Highlight collisions");
+    click_route(&mut blocked, start);
+    let blocked_goal = Point { x_nm: 6_350_000, y_nm: -5_080_000 };
+    blocked.hover_at(at(&blocked, blocked_goal));
+    blocked.run_steps(100);
+    click_route_with_modifiers(&mut blocked, blocked_goal, Modifiers::SHIFT);
+    blocked.run_steps(100);
+    assert!(blocked.state().message.as_deref().is_some_and(|message| message.contains("blocked")));
+    assert_eq!(blocked.state().views.active.board.tracks.fixed_route_points(), Some([start].as_slice()));
+
+    // 4) Left click remains unchanged and still places all previewed sections at once.
+    let mut click_h = routable();
+    let revision = click_h.state().session.revision();
+    click_h.state_mut().run(
+        pcbcraft_engine::ADD_VIA,
+        &json!({"at":{"x_nm":4_000_000,"y_nm":-5_080_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":revision}),
+    );
+    click_h.run();
+    click_h.key_press(Key::X);
+    click_h.run();
+    click_route(&mut click_h, start);
+    let goal = Point { x_nm: 7_620_000, y_nm: -5_080_000 };
+    click_h.hover_at(at(&click_h, goal));
+    click_h.run_steps(200);
+    let full = click_h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert!(full.len() >= 4);
+    click_route(&mut click_h, goal);
+    assert_eq!(click_h.state().views.active.board.tracks.fixed_route_points(), Some(full.as_slice()));
+}
+
+/// The Place next section shortcut appears in Settings > Shortcuts, the routing hint line,
+/// and the routing context menu, and the context menu item places only the first section.
+#[test]
+fn place_next_section_shortcut_is_listed_and_context_menu_works() {
+    let ctx = egui::Context::default();
+    let listed = crate::shortcut_list(&ctx, crate::Navigation::default());
+    assert!(
+        listed.iter().any(|(section, action, keys)| *section == "PCB Layout" && *action == "Place next section" && keys == "Shift+Click"),
+        "expected Place next section (Shift+Click) in shortcut_list"
+    );
+
+    let mut h = routable();
+    let start = Point { x_nm: 1_270_000, y_nm: -5_080_000 };
+    let elbow_goal = Point { x_nm: 6_350_000, y_nm: -2_540_000 };
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, start);
+    h.hover_at(at(&h, elbow_goal));
+    h.run_steps(100);
+    let preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert_eq!(preview.len(), 3, "diagonal + straight elbow has 2 previewed sections: {preview:?}");
+    let first_end = preview[1];
+
+    right_click_route(&mut h, elbow_goal);
+    let canvas = h.get_by_label("PCB canvas").rect();
+    let menu_item = h
+        .query_all_by_label("Place next section")
+        .find(|node| canvas.contains(node.rect().center()))
+        .expect("route context menu should contain Place next section");
+    let menu_point = menu_item.rect().center();
+    click_canvas_at(&mut h, menu_point);
+    h.run_steps(100);
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.board.tracks.routing());
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start, first_end].as_slice()));
+
+    // Preferences > Shortcuts lists Place next section and its Shift+Click binding.
+    h.key_press(Key::Escape);
+    h.run();
+    h.key_press(Key::Escape);
+    h.run();
+    choose(&mut h, "Help", "Keyboard Shortcuts");
+    assert!(h.query_by_label("Place next section").is_some(), "Shortcuts page should list Place next section");
+    assert!(h.query_by_label("Shift+Click").is_some(), "Shortcuts page should list Shift+Click");
+}
+
+/// Find the painted copper color of a draft track segment matching screen endpoints `[a, b]`.
+fn painted_segment_color(h: &Harness<'_, PcbApp>, a: egui::Pos2, b: egui::Pos2) -> Option<egui::Color32> {
+    h.output().shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::LineSegment { points, stroke } if points[0].distance(a) < 0.05 && points[1].distance(b) < 0.05 => Some(stroke.color),
+        _ => None,
+    })
+}
+
+/// Find the painted clearance capsule fill color centered on the midpoint of `[a, b]`.
+fn painted_clearance_color(h: &Harness<'_, PcbApp>, a: egui::Pos2, b: egui::Pos2) -> Option<egui::Color32> {
+    let midpoint = a.lerp(b, 0.5);
+    h.output().shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Path(path) if path.closed && path.points.len() == 26 => {
+            let sum = path.points.iter().fold(egui::Vec2::ZERO, |acc, point| acc + point.to_vec2());
+            let centroid = (sum / path.points.len() as f32).to_pos2();
+            (centroid.distance(midpoint) < 0.1).then_some(path.fill)
+        }
+        _ => None,
+    })
+}
+
+/// Shift+Left Click steps through a multi-section preview one section at a time while dimming
+/// deferred tail sections and their clearance bands (~32% opacity), hovering the status-bar
+/// Place next section button shows the same dimmed-tail preview off-canvas, releasing Shift
+/// returns to normal all-sections click, and Ctrl+Shift+Click bypasses the routing grid.
+#[test]
+fn shift_click_places_one_section_dims_tail_and_ctrl_shift_bypasses_grid() {
+    let mut h = routable();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_VIA,
+        &json!({"at":{"x_nm":4_000_000,"y_nm":-5_080_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":revision}),
+    );
+    let via = h.state().session.project().unwrap().boards().next().unwrap().vias()[0].id;
+    let revision = h.state().session.revision();
+    let target = h.state().session.project().unwrap().board_target().unwrap().board;
+    h.state_mut()
+        .run(pcbcraft_engine::board::track::SET_COPPER_LOCKED, &json!({"board":target,"vias":[via],"locked":true,"expected_revision":revision}));
+    h.run();
+
+    let copper = pcbcraft_chrome::canvas_scheme::active().copper_front;
+    let full_track = pcbcraft_chrome::board::copper_emphasis(copper, Some(true));
+    let dim_track = full_track.gamma_multiply(pcbcraft_chrome::board::DEFERRED_PREVIEW_OPACITY);
+    let full_clearance = pcbcraft_chrome::canvas_scheme::active().text.gamma_multiply(0.19);
+    let dim_clearance = full_clearance.gamma_multiply(pcbcraft_chrome::board::DEFERRED_PREVIEW_OPACITY);
+    assert!((76..=90).contains(&dim_track.a()), "deferred tail opacity should sit in ~30-35% (got alpha {})", dim_track.a());
+
+    let start = Point { x_nm: 1_270_000, y_nm: -5_080_000 };
+    let goal = Point { x_nm: 7_620_000, y_nm: -5_080_000 };
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, start);
+    h.hover_at(at(&h, goal));
+    h.run_steps(200);
+    let preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert!(preview.len() >= 4, "expected at least 3 previewed sections around the via, got {preview:?}");
+    let first_end = preview[1];
+
+    // Without Shift, every previewed section and clearance band renders at full preview visibility.
+    for leg in preview.windows(2) {
+        let (a, b) = (at(&h, leg[0]), at(&h, leg[1]));
+        assert_eq!(painted_segment_color(&h, a, b), Some(full_track));
+        assert_eq!(painted_clearance_color(&h, a, b), Some(full_clearance));
+    }
+
+    // Hovering the off-canvas status-bar button keeps the draft visible and dims tail sections 2+.
+    let button_center = h.get_by_label("Place next section").rect().center();
+    h.hover_at(button_center);
+    h.run();
+    assert_eq!(painted_segment_color(&h, at(&h, preview[0]), at(&h, preview[1])), Some(full_track), "section 1 stays full while hovering button");
+    assert_eq!(painted_clearance_color(&h, at(&h, preview[0]), at(&h, preview[1])), Some(full_clearance));
+    for leg in preview[1..].windows(2) {
+        let (a, b) = (at(&h, leg[0]), at(&h, leg[1]));
+        assert_eq!(painted_segment_color(&h, a, b), Some(dim_track), "tail section dims while hovering button");
+        assert_eq!(painted_clearance_color(&h, a, b), Some(dim_clearance), "tail clearance dims while hovering button");
+    }
+
+    // Returning to the canvas without Shift restores full visibility.
+    h.hover_at(at(&h, goal));
+    h.run();
+    for leg in preview.windows(2) {
+        let (a, b) = (at(&h, leg[0]), at(&h, leg[1]));
+        assert_eq!(painted_segment_color(&h, a, b), Some(full_track));
+    }
+
+    // Holding Shift dims sections 2, 3, ... and their clearance bands while keeping section 1 full.
+    h.event(egui::Event::ModifiersChanged(Modifiers::SHIFT));
+    h.run();
+    assert_eq!(painted_segment_color(&h, at(&h, preview[0]), at(&h, preview[1])), Some(full_track));
+    assert_eq!(painted_clearance_color(&h, at(&h, preview[0]), at(&h, preview[1])), Some(full_clearance));
+    for leg in preview[1..].windows(2) {
+        let (a, b) = (at(&h, leg[0]), at(&h, leg[1]));
+        assert_eq!(painted_segment_color(&h, a, b), Some(dim_track));
+        assert_eq!(painted_clearance_color(&h, a, b), Some(dim_clearance));
+    }
+
+    // Shift + Left Click places ONLY section 1 and keeps routing active; keeping Shift held
+    // immediately highlights the new section 1 while dimming the remaining tail.
+    click_route_with_modifiers(&mut h, goal, Modifiers::SHIFT);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.board.tracks.routing());
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start, first_end].as_slice()));
+    let next_preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert_eq!(&next_preview[..2], &[start, first_end]);
+    assert!(next_preview.len() >= 4, "expected remaining multi-section preview after first click, got {next_preview:?}");
+    let second_end = next_preview[2];
+    // Fixed segment + new section 1 are full visibility; remaining tail sections are dimmed.
+    assert_eq!(painted_segment_color(&h, at(&h, next_preview[0]), at(&h, next_preview[1])), Some(full_track), "fixed segment stays full");
+    assert_eq!(painted_segment_color(&h, at(&h, next_preview[1]), at(&h, next_preview[2])), Some(full_track), "promoted section 1 stays full");
+    assert_eq!(painted_clearance_color(&h, at(&h, next_preview[1]), at(&h, next_preview[2])), Some(full_clearance));
+    for leg in next_preview[2..].windows(2) {
+        let (a, b) = (at(&h, leg[0]), at(&h, leg[1]));
+        assert_eq!(painted_segment_color(&h, a, b), Some(dim_track), "remaining tail stays dimmed while Shift held");
+        assert_eq!(painted_clearance_color(&h, a, b), Some(dim_clearance));
+    }
+
+    // A second consecutive Shift + Left Click places ONLY the promoted section 1 (no double-click finish).
+    click_route_with_modifiers(&mut h, goal, Modifiers::SHIFT);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.board.tracks.routing(), "consecutive Shift+Click keeps routing active");
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start, first_end, second_end].as_slice()));
+
+    // Releasing Shift returns to normal all-sections preview and normal all-sections click.
+    let final_goal = Point { x_nm: 8_890_000, y_nm: -2_540_000 };
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    h.hover_at(at(&h, final_goal));
+    h.run_steps(200);
+    let remaining = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert!(remaining.len() >= 5, "expected remaining multi-section preview to final goal, got {remaining:?}");
+    for leg in remaining.windows(2) {
+        let (a, b) = (at(&h, leg[0]), at(&h, leg[1]));
+        assert_eq!(painted_segment_color(&h, a, b), Some(full_track));
+    }
+    click_route(&mut h, final_goal);
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some(remaining.as_slice()));
+    assert!(h.state().views.active.board.tracks.routing());
+
+    // Ctrl + Shift + Click disables grid snap while placing only the first previewed section.
+    h.key_press(Key::Escape);
+    h.run();
+    let rect = h.get_by_label("PCB canvas").rect();
+    let grid_goal = Point { x_nm: 6_350_000, y_nm: -2_540_000 };
+    let off_grid_screen = at(&h, grid_goal) + egui::vec2(5.0, 4.0);
+    let camera = &h.state().views.active.camera;
+    let spacing = camera.snap_nm();
+    let unsnapped = camera.unsnapped(off_grid_screen, rect);
+    assert_eq!(camera.snap(off_grid_screen, rect), grid_goal, "pointer sits inside grid snap radius");
+    assert_ne!(unsnapped.x_nm % spacing, 0);
+    assert_ne!(unsnapped.y_nm % spacing, 0);
+
+    click_route(&mut h, start);
+    let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+    h.event(egui::Event::ModifiersChanged(ctrl_shift));
+    h.hover_at(off_grid_screen);
+    h.run_steps(200);
+    let unsnapped_preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert_eq!(unsnapped_preview.len(), 3, "off-grid diagonal + straight elbow has 2 previewed sections: {unsnapped_preview:?}");
+    assert_eq!(unsnapped_preview[2], unsnapped, "Ctrl+Shift preview bypasses the routing grid");
+    let off_grid_first = unsnapped_preview[1];
+    assert!(
+        off_grid_first.x_nm % spacing != 0 || off_grid_first.y_nm % spacing != 0,
+        "first section end reflects off-grid target: {off_grid_first:?}"
+    );
+    assert_eq!(painted_segment_color(&h, at(&h, unsnapped_preview[0]), at(&h, unsnapped_preview[1])), Some(full_track));
+    assert_eq!(painted_segment_color(&h, at(&h, unsnapped_preview[1]), at(&h, unsnapped_preview[2])), Some(dim_track));
+
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: off_grid_screen, button: egui::PointerButton::Primary, pressed, modifiers: ctrl_shift });
+        h.step();
+    }
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.board.tracks.routing(), "Ctrl+Shift+Click keeps routing active");
+    assert_eq!(
+        h.state().views.active.board.tracks.fixed_route_points(),
+        Some([start, off_grid_first].as_slice()),
+        "Ctrl+Shift+Click places only section 1 at the unsnapped preview vertex"
+    );
 }

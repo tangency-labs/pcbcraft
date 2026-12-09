@@ -44,6 +44,8 @@ mod editor_views;
 #[cfg(not(target_arch = "wasm32"))]
 mod example_projects;
 mod footprint_assignment;
+#[cfg(not(target_arch = "wasm32"))]
+mod frame_rate;
 mod grab;
 mod grid_snap;
 mod grid_spacing;
@@ -108,6 +110,33 @@ pub(super) fn harness<'a>() -> Harness<'a, PcbApp> {
         Harness::builder().with_max_steps(64).with_size(egui::vec2(1000.0, 700.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     harness.run();
     harness
+}
+
+/// Every fill and stroke colour of the shapes a frame painted, including nested shapes, mesh
+/// vertices and text, for checking which palette really reached the screen.
+pub(crate) fn painted_colors(output: &egui::FullOutput) -> Vec<egui::Color32> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<egui::Color32>) {
+        let solid = |color: &egui::epaint::ColorMode| match color {
+            egui::epaint::ColorMode::Solid(color) => Some(*color),
+            egui::epaint::ColorMode::UV(_) => None,
+        };
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, out)),
+            egui::Shape::Rect(rect) => out.extend([rect.fill, rect.stroke.color]),
+            egui::Shape::Circle(circle) => out.extend([circle.fill, circle.stroke.color]),
+            egui::Shape::Ellipse(ellipse) => out.extend([ellipse.fill, ellipse.stroke.color]),
+            egui::Shape::LineSegment { stroke, .. } => out.push(stroke.color),
+            egui::Shape::Path(path) => out.extend([Some(path.fill), solid(&path.stroke.color)].into_iter().flatten()),
+            egui::Shape::Mesh(mesh) => out.extend(mesh.vertices.iter().map(|vertex| vertex.color)),
+            egui::Shape::Text(text) => out.extend([Some(text.fallback_color), text.override_text_color].into_iter().flatten()),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &output.shapes {
+        walk(&clipped.shape, &mut out);
+    }
+    out
 }
 
 /// Exercise the same constructor used by both launchers, with no saved application settings.
@@ -1128,6 +1157,42 @@ fn theme_import_reaches_preferences_waiting_behind_add_agent() {
     assert_eq!(h.state().preferences().theme_id(), "dark");
 }
 
+/// A colour scheme file picked while Preferences waits behind the Add Agent dialog it opened is
+/// used in that window, and that window's Cancel keeps the file's colours while it puts back the
+/// scheme choice.
+#[test]
+fn canvas_scheme_file_reaches_preferences_waiting_behind_add_agent() {
+    let mine = |background: &str| {
+        format!(r##"{{"format":"pcbcraft-canvas-scheme/1","name":"Mine","base":"light","colors":{{"background":"{background}"}}}}"##)
+    };
+    let background = |h: &Harness<'_, PcbApp>| h.state().preferences().custom_canvas_schemes.iter().find(|s| s.id == "mine").unwrap().background;
+    let mut h = harness();
+    h.state_mut().preferences.import_canvas_scheme(&mine("#fafaf0")).unwrap();
+    h.state_mut().preferences.canvas_scheme = None;
+    let saved = background(&h);
+    click(&mut h, "Preferences");
+    let session = match &h.state().dialog {
+        Dialog::Preferences(window) => window.session(),
+        _ => panic!("Preferences is open"),
+    };
+    click(&mut h, "AI");
+    h.get_by_label("Show AI features");
+    click(&mut h, "Add agent…");
+    assert!(matches!(h.state().dialog, Dialog::Agent { return_to: Some(_), .. }));
+
+    h.state_mut().canvas_scheme_files.stand_in(session).send(Ok(canvas_scheme_files::Outcome::Imported(mine("#102030")))).unwrap();
+    h.run();
+    assert_eq!(h.state().preferences().canvas_scheme_id(), "mine");
+    let imported = background(&h);
+    assert_ne!(imported, saved);
+
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::Preferences(_)));
+    click(&mut h, "Cancel");
+    assert_ne!(h.state().preferences().canvas_scheme_id(), "mine");
+    assert_eq!(background(&h), imported, "the picked file survives Cancel");
+}
+
 /// A theme set through `app.set_preferences`, as live MCP does after the frame's style sync,
 /// repaints at once rather than on the next frame.
 #[test]
@@ -1215,9 +1280,9 @@ fn schematic_cleanup_preferences_share_the_menu_setting() {
     assert!(h.state().preferences.auto_heal_wires);
 
     click(&mut h, "Preferences");
-    h.get_by_role(egui::accesskit::Role::TextInput).click();
+    h.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().click();
     h.run();
-    h.get_by_role(egui::accesskit::Role::TextInput).type_text("smart routing");
+    h.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().type_text("smart routing");
     h.run();
     h.run();
     assert_eq!(h.get_by_role(egui::accesskit::Role::CheckBox).accesskit_node().label().as_deref(), Some("Auto-heal wires"));
@@ -1277,10 +1342,10 @@ fn preferences_search_filters_rows_across_pages() {
     let mut harness = harness();
     click(&mut harness, "Preferences");
     let search = |harness: &mut Harness<'_, PcbApp>, text: &str| {
-        harness.get_by_role(egui::accesskit::Role::TextInput).click();
+        harness.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().click();
         harness.run();
         harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
-        harness.get_by_role(egui::accesskit::Role::TextInput).type_text(text);
+        harness.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().type_text(text);
         harness.run();
         harness.run();
     };
@@ -1339,9 +1404,9 @@ fn grid_opacity_preference_steps_resets_and_cancels() {
     assert_eq!(harness.state().preferences().grid_opacity_percent, 40);
 
     click(&mut harness, "Preferences");
-    harness.get_by_role(egui::accesskit::Role::TextInput).click();
+    harness.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().click();
     harness.run();
-    harness.get_by_role(egui::accesskit::Role::TextInput).type_text("grid");
+    harness.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().type_text("grid");
     harness.run();
     harness.run();
     harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Grid opacity");
