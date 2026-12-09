@@ -3,8 +3,9 @@
 //! puts back what was there when the window opened or at the last Apply.
 
 use egui::Ui;
+use pcbcraft_chrome::canvas_scheme::{self, CanvasScheme};
 use pcbcraft_chrome::{
-    grid,
+    canvas_scheme_picker, grid,
     i18n::{self, LanguageChoice},
     menu::MenuIcon,
     settings::{self, Footer, Page, WindowState},
@@ -128,6 +129,15 @@ pub struct Preferences {
     /// reads is left out instead of discarding every setting.
     #[serde(with = "theme_list")]
     pub custom_themes: Vec<pcbcraft_chrome::theme::ThemeFile>,
+    /// The PCB canvas and footprint editor colour scheme by ID: a built-in or one of
+    /// [`Self::custom_canvas_schemes`]. `None` follows the interface theme's dark or light base.
+    /// An ID that is no longer known falls back to following.
+    pub canvas_scheme: Option<String>,
+    /// Canvas schemes the person saved or imported, in their `pcbcraft-canvas-scheme/1` form with
+    /// the ID each was given. One that no longer reads is left out instead of discarding every
+    /// setting.
+    #[serde(with = "scheme_list")]
+    pub custom_canvas_schemes: Vec<CanvasScheme>,
     /// Interface language preference (`system`, `en`, or `he`).
     pub language: LanguageChoice,
     pub scale_percent: u16,
@@ -197,6 +207,10 @@ pub struct Preferences {
     /// Check for stable releases at startup and periodically in official desktop packages.
     #[cfg(not(target_arch = "wasm32"))]
     pub check_updates_automatically: bool,
+    /// Show the smoothed frame-rate overlay in the bottom-right corner of the main workspace.
+    pub show_frame_rate: bool,
+    /// Expand the frame-time graph, histogram and renderer info above the frame-rate readout.
+    pub frame_rate_details: bool,
 }
 
 impl Default for Preferences {
@@ -205,6 +219,8 @@ impl Default for Preferences {
             theme: ThemeChoice::default(),
             theme_file: None,
             custom_themes: Vec::new(),
+            canvas_scheme: None,
+            custom_canvas_schemes: Vec::new(),
             language: LanguageChoice::default(),
             scale_percent: 100,
             navigation: Navigation::default(),
@@ -231,6 +247,8 @@ impl Default for Preferences {
             save_to_project_minutes: 0,
             #[cfg(not(target_arch = "wasm32"))]
             check_updates_automatically: true,
+            show_frame_rate: false,
+            frame_rate_details: false,
         }
     }
 }
@@ -242,10 +260,13 @@ mod theme_list {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use serde_json::Value;
 
+    /// Write the saved schemes as a list of scheme file values, each with its `id`.
     pub(super) fn serialize<S: Serializer>(themes: &[ThemeFile], serializer: S) -> Result<S::Ok, S::Error> {
         themes.iter().map(theme_files::export_file).collect::<Vec<_>>().serialize(serializer)
     }
 
+    /// Read the saved schemes, leaving out (and logging) any entry that no longer reads, so one
+    /// bad entry never costs the other preferences.
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<ThemeFile>, D::Error> {
         let saved = Value::deserialize(deserializer)?;
         let mut themes = Vec::new();
@@ -256,6 +277,29 @@ mod theme_list {
             }
         }
         Ok(themes)
+    }
+}
+
+/// Saved canvas schemes: each a scheme file value with its `id`. Reading leaves out any that no
+/// longer read and keeps the others.
+mod scheme_list {
+    use pcbcraft_chrome::canvas_scheme::{self, CanvasScheme};
+    use serde::{Deserialize, Deserializer, Serializer};
+    use serde_json::Value;
+
+    /// Write the saved schemes as a list of scheme file values, each with its `id`.
+    pub(super) fn serialize<S: Serializer>(schemes: &[CanvasScheme], serializer: S) -> Result<S::Ok, S::Error> {
+        serde::Serialize::serialize(&canvas_scheme::save_list(schemes), serializer)
+    }
+
+    /// Read the saved schemes, leaving out (and logging) any entry that no longer reads, so one
+    /// bad entry never costs the other preferences.
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<CanvasScheme>, D::Error> {
+        let (schemes, errors) = canvas_scheme::read_list(&Value::deserialize(deserializer)?);
+        for e in errors {
+            log::warn!("preferences: leaving out a canvas scheme: {e}");
+        }
+        Ok(schemes)
     }
 }
 
@@ -378,6 +422,10 @@ impl Preferences {
             log::warn!("preferences: theme {:?} is not available; using its base", preferences.theme_file);
             preferences.theme_file = None;
         }
+        if preferences.canvas_scheme.is_some() && preferences.active_canvas_scheme().is_none() {
+            log::warn!("preferences: canvas scheme {:?} is not available; following the theme", preferences.canvas_scheme);
+            preferences.canvas_scheme = None;
+        }
         preferences
     }
 
@@ -476,6 +524,119 @@ impl Preferences {
         Ok(())
     }
 
+    /// The canvas scheme chosen by ID, or `None` when the canvas follows the interface theme
+    /// (including when the saved ID is no longer known).
+    pub fn active_canvas_scheme(&self) -> Option<&CanvasScheme> {
+        canvas_scheme::find(self.canvas_scheme.as_deref()?, &self.custom_canvas_schemes)
+    }
+
+    /// The canvas scheme choice as the picker names it: [`canvas_scheme::FOLLOW`] or a scheme ID.
+    pub fn canvas_scheme_id(&self) -> &str {
+        self.active_canvas_scheme().map_or(canvas_scheme::FOLLOW, |scheme| &scheme.id)
+    }
+
+    /// The scheme the canvases draw with for an interface that is `dark`: the chosen one, or the
+    /// built-in one that follows the interface: the scheme matching the interface theme in use,
+    /// else Classic for a dark interface and Light for a light one.
+    pub fn resolved_canvas_scheme(&self, dark: bool) -> &CanvasScheme {
+        self.active_canvas_scheme().unwrap_or_else(|| self.followed_canvas_scheme(dark))
+    }
+
+    /// The scheme "Follow interface theme" gives for an interface that is `dark`: the one
+    /// matching the interface theme in use, else Classic for dark and Light for light.
+    pub fn followed_canvas_scheme(&self, dark: bool) -> &'static CanvasScheme {
+        canvas_scheme::follow_theme(self.active_theme_file().map(|file| file.id.as_str()), dark)
+    }
+
+    /// Whether the scheme in use is one the person saved or imported, whose colours can change.
+    pub fn canvas_scheme_editable(&self) -> bool {
+        self.canvas_scheme.as_deref().is_some_and(|id| self.custom_canvas_schemes.iter().any(|s| s.id == id))
+    }
+
+    /// Use the canvas scheme `id` names: [`canvas_scheme::FOLLOW`], a built-in or a saved scheme.
+    /// An unknown ID changes nothing and is refused.
+    pub fn select_canvas_scheme(&mut self, id: &str) -> Result<(), String> {
+        self.canvas_scheme = match id {
+            canvas_scheme::FOLLOW => None,
+            _ => Some(canvas_scheme::find(id, &self.custom_canvas_schemes).ok_or_else(|| format!("no canvas scheme `{id}`"))?.id.clone()),
+        };
+        Ok(())
+    }
+
+    /// Read a canvas scheme file's text, keep it with the saved schemes (replacing one with the
+    /// same ID) and use it. Returns the ID it is kept under; a file that does not read, or one more
+    /// than the saved schemes may hold, changes nothing.
+    pub fn import_canvas_scheme(&mut self, text: &str) -> Result<String, String> {
+        let scheme = canvas_scheme::parse(text)?;
+        self.keep_canvas_scheme(scheme)
+    }
+
+    /// Read a canvas scheme file's text as [`Self::import_canvas_scheme`] does and keep it with the
+    /// saved schemes without using it. Returns the ID it is kept under. A file that does not read,
+    /// or one that would replace the scheme in use, is refused and nothing changes, since replacing
+    /// it would recolour the canvas without the person choosing it.
+    pub fn keep_canvas_scheme_file(&mut self, text: &str) -> Result<String, String> {
+        self.keep_canvas_scheme_file_besides(text, None)
+    }
+
+    /// [`Self::keep_canvas_scheme_file`] while another Preferences window is open: a file that
+    /// would replace `confirmed`, the scheme that window's Cancel puts back, is refused too.
+    pub(crate) fn keep_canvas_scheme_file_besides(&mut self, text: &str, confirmed: Option<&str>) -> Result<String, String> {
+        let scheme = canvas_scheme::parse(text)?;
+        let mut schemes = self.custom_canvas_schemes.clone();
+        let id = canvas_scheme::add(&mut schemes, scheme)?;
+        if self.canvas_scheme.as_deref() == Some(id.as_str()) || confirmed == Some(id.as_str()) {
+            return Err(format!("`{id}` is in use; import it from Preferences to replace it."));
+        }
+        self.custom_canvas_schemes = schemes;
+        Ok(id)
+    }
+
+    /// Save the scheme in use for an interface that is `dark` under `name` and use the copy, so its
+    /// colours can be changed. A saved scheme with the same ID is replaced. Returns the new ID.
+    pub fn save_canvas_scheme(&mut self, name: &str, dark: bool) -> Result<String, String> {
+        let scheme = self.resolved_canvas_scheme(dark).renamed(name)?;
+        self.keep_canvas_scheme(scheme)
+    }
+
+    /// Keep `scheme` with the saved schemes and use it; nothing changes when it is refused.
+    fn keep_canvas_scheme(&mut self, scheme: CanvasScheme) -> Result<String, String> {
+        let mut schemes = self.custom_canvas_schemes.clone();
+        let id = canvas_scheme::add(&mut schemes, scheme)?;
+        self.custom_canvas_schemes = schemes;
+        self.canvas_scheme = Some(id.clone());
+        Ok(id)
+    }
+
+    /// Remove a saved canvas scheme. When it is in use the canvas goes back to following the
+    /// interface theme. Built-in schemes cannot be removed.
+    pub fn remove_canvas_scheme(&mut self, id: &str) -> Result<(), String> {
+        let index = self.custom_canvas_schemes.iter().position(|s| s.id == id).ok_or_else(|| format!("no saved canvas scheme `{id}`"))?;
+        self.custom_canvas_schemes.remove(index);
+        if self.canvas_scheme.as_deref() == Some(id) {
+            self.canvas_scheme = None;
+        }
+        Ok(())
+    }
+
+    /// Set item colours of the scheme in use, by file key (such as `copper.front` or
+    /// `copper.inner.2`). Only a saved or imported scheme can change; with a built-in scheme or an
+    /// unknown key the whole change is refused and nothing changes.
+    pub fn set_canvas_scheme_colors(&mut self, colors: &[(String, egui::Color32)]) -> Result<(), String> {
+        let id = self.canvas_scheme.as_deref();
+        let Some(kept) = self.custom_canvas_schemes.iter_mut().find(|s| Some(s.id.as_str()) == id) else {
+            return Err("built-in canvas schemes cannot be changed; save a copy under a new name first".into());
+        };
+        let mut scheme = kept.clone();
+        for (key, color) in colors {
+            if !scheme.set(key, *color) {
+                return Err(format!("no canvas scheme item `{key}`"));
+            }
+        }
+        *kept = scheme;
+        Ok(())
+    }
+
     /// Whether to use the dark palette: the theme file's base when one is in use. With no answer
     /// from the system, dark, like SolidCraft.
     pub fn is_dark(&self, system: Option<egui::Theme>) -> bool {
@@ -509,9 +670,23 @@ pub(crate) struct PreferencesWindow {
     pub(crate) return_to_catalog: bool,
     /// The theme picker asked to import a theme file; the app opens its picker and clears this.
     pub(crate) import_theme: bool,
+    /// Appearance asked to import or export a colour scheme file; the app opens its
+    /// picker and clears this.
+    pub(crate) scheme_file: Option<SchemeFile>,
+    /// The name typed for saving the scheme in use, and why the last save was refused.
+    scheme_name: String,
+    scheme_error: Option<String>,
     /// Identifies this opening of the window, so a theme file picked for it is used only while
     /// it stays open, never by a later Preferences window.
     session: u64,
+}
+
+/// A colour scheme file Appearance asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SchemeFile {
+    Import,
+    /// Export the scheme in use.
+    Export,
 }
 
 /// What the window asks the app to do after a frame.
@@ -545,6 +720,12 @@ pub(crate) struct PageData<'a> {
     pub preferences: &'a mut Preferences,
     /// Set when the theme picker's Import button asks the app to open its file picker.
     import_theme: bool,
+    /// Set when Appearance asks the app to import or export a colour scheme file.
+    scheme_file: Option<SchemeFile>,
+    scheme_name: &'a mut String,
+    scheme_error: &'a mut Option<String>,
+    /// The ID of a scheme Save as kept, whose colours Cancel then restores to the saved ones.
+    saved_scheme: Option<String>,
     libraries: &'a mut crate::placement_filters::Editor,
     pub shortcuts: &'a [(&'static str, &'static str, String)],
     pending_scale: &'a mut Option<u16>,
@@ -569,6 +750,9 @@ impl PreferencesWindow {
             libraries: None,
             return_to_catalog: false,
             import_theme: false,
+            scheme_file: None,
+            scheme_name: String::new(),
+            scheme_error: None,
             session: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -585,6 +769,18 @@ impl PreferencesWindow {
     /// replace it.
     pub(crate) fn kept_theme(&self) -> Option<&str> {
         self.kept.theme_file.as_deref()
+    }
+
+    /// The canvas scheme Cancel puts back, if one is chosen: a late file from another window must
+    /// not replace it.
+    pub(crate) fn kept_canvas_scheme(&self) -> Option<&str> {
+        self.kept.canvas_scheme.as_deref()
+    }
+
+    /// Make the saved scheme `id`, as `preferences` holds it now, what Cancel restores its
+    /// colours to; for a scheme imported or kept from a file while this window is open.
+    pub(crate) fn keep_scheme_for_cancel(&mut self, preferences: &Preferences, id: &str) {
+        rebase_scheme(&mut self.kept, preferences, id);
     }
 
     /// Open placement discovery settings while retaining the originating catalog's browsing state.
@@ -654,6 +850,10 @@ impl PreferencesWindow {
         let mut data = PageData {
             preferences,
             import_theme: false,
+            scheme_file: None,
+            scheme_name: &mut self.scheme_name,
+            scheme_error: &mut self.scheme_error,
+            saved_scheme: None,
             libraries,
             shortcuts,
             pending_scale: &mut self.pending_scale,
@@ -666,6 +866,10 @@ impl PreferencesWindow {
         };
         let action = settings::paged_window(ctx, "preferences_window", "Preferences", &mut self.state, &pages, &mut data, footer);
         self.import_theme |= data.import_theme;
+        self.scheme_file = data.scheme_file.or(self.scheme_file);
+        if let Some(id) = data.saved_scheme.take() {
+            rebase_scheme(&mut self.kept, data.preferences, &id);
+        }
         // Discard an interrupted drag even when search or a page switch hid the slider.
         if action != settings::Action::None || !ctx.input(|input| input.focused && input.pointer.primary_down()) {
             *data.pending_scale = None;
@@ -727,13 +931,25 @@ impl PreferencesWindow {
 /// whose file was removed meanwhile is cleared, leaving its base, so a later file with that ID
 /// is only kept, never used. When the restored file was replaced meanwhile, the saved dark or
 /// light base follows the file that stays in use.
+///
+/// Canvas schemes saved, imported or removed meanwhile stay that way, but colour changes go back
+/// to the colours `kept` holds for the scheme (see [`rebase_scheme`]), and so does the scheme
+/// choice. A restored scheme ID that was removed meanwhile goes back to following the interface.
 fn cancel(kept: &Preferences, preferences: &mut Preferences) {
+    let schemes = std::mem::take(&mut preferences.custom_canvas_schemes)
+        .into_iter()
+        .map(|scheme| kept.custom_canvas_schemes.iter().find(|old| old.id == scheme.id).cloned().unwrap_or(scheme))
+        .collect();
     *preferences = Preferences {
         autosave_minutes: preferences.autosave_minutes,
         save_to_project_minutes: preferences.save_to_project_minutes,
         custom_themes: std::mem::take(&mut preferences.custom_themes),
+        custom_canvas_schemes: schemes,
         ..kept.clone()
     };
+    if preferences.canvas_scheme.is_some() && preferences.active_canvas_scheme().is_none() {
+        preferences.canvas_scheme = None;
+    }
     let Some(id) = preferences.theme_file.as_deref() else { return };
     match pcbcraft_chrome::theme::theme_files::find(id, &preferences.custom_themes).map(|file| file.base.is_dark()) {
         None => preferences.theme_file = None,
@@ -741,6 +957,17 @@ fn cancel(kept: &Preferences, preferences: &mut Preferences) {
             preferences.theme = if dark { ThemeChoice::Dark } else { ThemeChoice::Light };
         }
         Some(_) => {}
+    }
+}
+
+/// Record the saved scheme `id` from `preferences` in `kept`, replacing an older copy, so Cancel
+/// keeps a scheme saved or imported while the window is open, and a late file kept meanwhile,
+/// but still undoes later colour edits to it. An ID `preferences` does not hold changes nothing.
+fn rebase_scheme(kept: &mut Preferences, preferences: &Preferences, id: &str) {
+    let Some(scheme) = preferences.custom_canvas_schemes.iter().find(|s| s.id == id) else { return };
+    match kept.custom_canvas_schemes.iter_mut().find(|s| s.id == id) {
+        Some(old) => *old = scheme.clone(),
+        None => kept.custom_canvas_schemes.push(scheme.clone()),
     }
 }
 
@@ -766,6 +993,10 @@ fn restore_page_defaults(preferences: &mut Preferences, page: usize) {
             preferences.units = defaults.units;
             preferences.panel_style = defaults.panel_style;
             preferences.panel_placement = defaults.panel_placement;
+            // Saved canvas schemes stay; only the choice goes back to following the interface.
+            preferences.canvas_scheme = defaults.canvas_scheme;
+            preferences.show_frame_rate = defaults.show_frame_rate;
+            preferences.frame_rate_details = defaults.frame_rate_details;
         }
         NAVIGATION => preferences.navigation = defaults.navigation,
         VIEWS => preferences.selection_follow = defaults.selection_follow,
@@ -852,7 +1083,7 @@ fn paper_color(ui: &mut Ui, name: &str, saved: &mut Option<[u8; 3]>, theme_color
 /// Theme, scale, panel style, grid display, schematic paper/canvas colours and units.
 /// The PCB style reflects effective visibility; choosing dots or lines restores a hidden grid.
 fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
-    settings::heading(ui, "Appearance", "How PCBCraft looks. Cancel restores your previous settings.");
+    settings::heading(ui, "Appearance", "How PCBCraft looks.");
     let preferences = &mut *data.preferences;
     settings::section(ui, "Theme", |ui| {
         let picked = settings::wide_row(ui, "Theme", &["palette", "color", "colour", "import", "contrast", "system"], |ui| {
@@ -875,9 +1106,10 @@ fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
         }
         settings::hint(
             ui,
-            "Themes change the interface. The schematic, board and material colours keep PCBCraft's own, following the theme's light or dark base.",
+            "Themes change the interface. The schematic and material colours keep PCBCraft's own, following the theme's light or dark base.",
         );
     });
+    let preferences = &mut *data.preferences;
     settings::section(ui, "Schematic canvas", |ui| {
         settings::row_with_keywords(ui, "Paper background", &["sheet", "shade", "uniform", "color", "colour"], |ui| {
             settings::segmented(
@@ -932,6 +1164,8 @@ fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
         });
     });
     settings::section(ui, "Canvas", |ui| {
+        canvas_scheme_row(ui, data);
+        let preferences = &mut *data.preferences;
         settings::row_with_keywords(ui, "PCB grid", &["board", "layout", "grid", "dots", "lines", "hide"], |ui| {
             let mut style = if preferences.grid_visible(true) { preferences.board_grid_style } else { grid::Style::Off };
             if settings::segmented(ui, &mut style, &[(grid::Style::Off, "Off"), (grid::Style::Dots, "Dots"), (grid::Style::Lines, "Lines")]) {
@@ -949,7 +1183,9 @@ fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
             settings::segmented(ui, &mut preferences.units, &[(Unit::Mil, "mil"), (Unit::Mm, "mm")]);
         });
         settings::hint(ui, "Coordinates and the grid show in this unit, and numbers typed without one use it. Stored geometry never changes.");
+        canvas_scheme_colors(ui, data);
     });
+    let preferences = &mut *data.preferences;
     settings::section(ui, "Language", |ui| {
         let options = i18n::language_options(preferences.language);
         let refs: Vec<(LanguageChoice, &str)> = options.iter().map(|(choice, label)| (*choice, label.as_str())).collect();
@@ -958,6 +1194,125 @@ fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
         });
         settings::hint(ui, "System follows your desktop or browser language.");
     });
+    settings::section(ui, "Performance", |ui| {
+        settings::row_with_keywords(ui, "Show frame rate", &["fps", "frame rate", "performance", "counter"], |ui| {
+            let response = settings::checkbox(ui, "Enabled", "Show frame rate", &mut preferences.show_frame_rate);
+            pcbcraft_chrome::automation::publish(ui, &response, "prefs:show_frame_rate");
+        });
+        settings::hint(ui, "Shows frames per second in the bottom-right corner.");
+        settings::row_with_keywords(ui, "Frame rate details", &["fps", "frame rate", "performance", "counter"], |ui| {
+            ui.add_enabled_ui(preferences.show_frame_rate, |ui| {
+                let response = settings::checkbox(ui, "Enabled", "Frame rate details", &mut preferences.frame_rate_details);
+                pcbcraft_chrome::automation::publish(ui, &response, "prefs:frame_rate_details");
+            });
+        });
+        settings::hint(ui, "Adds a frame-time graph, histogram and renderer info. Click the frame rate readout to show or hide it.");
+    });
+}
+
+/// Appearance › Canvas's "Color scheme" row: the PCB canvas colour scheme cards and the import
+/// button. Choosing or removing a card changes the preferences at once; Import asks the app for
+/// its file picker.
+fn canvas_scheme_row(ui: &mut Ui, data: &mut PageData<'_>) {
+    let dark = pcbcraft_chrome::theme::is_dark();
+    let preferences = &mut *data.preferences;
+    let keywords = ["pcb colors", "pcb colours", "scheme", "color", "colour", "canvas", "layer", "copper", "palette", "import", "board"];
+    let picked = settings::wide_row(ui, "Color scheme", &keywords, |ui| {
+        let choices = canvas_scheme_picker::choices(&preferences.custom_canvas_schemes, preferences.followed_canvas_scheme(dark));
+        canvas_scheme_picker::show(ui, &choices, preferences.canvas_scheme_id())
+    });
+    let result = match picked.flatten() {
+        Some(canvas_scheme_picker::Action::Choose(id)) => preferences.select_canvas_scheme(&id),
+        Some(canvas_scheme_picker::Action::Remove(id)) => preferences.remove_canvas_scheme(&id),
+        Some(canvas_scheme_picker::Action::Import) => {
+            data.scheme_file = Some(SchemeFile::Import);
+            Ok(())
+        }
+        None => Ok(()),
+    };
+    if let Err(e) = result {
+        log::warn!("preferences: {e}");
+    }
+    settings::hint(
+        ui,
+        "Colors for the PCB canvas, the footprint editor and board thumbnails. A color set on one board's layer wins over the scheme.",
+    );
+}
+
+/// Appearance › Canvas's "PCB colors" group: saving the scheme in use under a name, export, and
+/// the colours of a saved scheme. Built-in schemes are read-only; saving one makes an editable
+/// copy. A save error is shown under the field until the next save.
+fn canvas_scheme_colors(ui: &mut Ui, data: &mut PageData<'_>) {
+    let dark = pcbcraft_chrome::theme::is_dark();
+    let preferences = &mut *data.preferences;
+    settings::subheading(ui, "PCB colors");
+    let keywords = ["pcb colors", "pcb colours", "scheme", "save", "copy", "name", "export", "color", "colour"];
+    settings::row_with_keywords(ui, "Save as", &keywords, |ui| {
+        ui.horizontal(|ui| {
+            let field = pcbcraft_chrome::controls::text(ui, data.scheme_name);
+            pcbcraft_chrome::automation::publish(ui, &field, "preferences:canvas_scheme_name");
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let named = !data.scheme_name.trim().is_empty();
+            if pcbcraft_chrome::controls::form_button(ui, named, "Save", "preferences:canvas_scheme_save").clicked() || enter && named {
+                match preferences.save_canvas_scheme(data.scheme_name, dark) {
+                    Ok(id) => {
+                        data.saved_scheme = Some(id);
+                        data.scheme_name.clear();
+                        *data.scheme_error = None;
+                    }
+                    Err(e) => *data.scheme_error = Some(e),
+                }
+            }
+            if pcbcraft_chrome::controls::form_button(ui, true, "Export…", "preferences:canvas_scheme_export").clicked() {
+                data.scheme_file = Some(SchemeFile::Export);
+            }
+        });
+    });
+    if let Some(error) = data.scheme_error.as_deref() {
+        ui.colored_label(pcbcraft_chrome::Tokens::get().error, error);
+    }
+    if !preferences.canvas_scheme_editable() {
+        settings::hint(ui, "Save keeps a copy of the scheme in use under a new name, whose colors can then be changed. Export writes it to a file.");
+        return;
+    }
+    let scheme = preferences.resolved_canvas_scheme(dark).clone();
+    let mut changes = Vec::new();
+    let mut edit = |ui: &mut Ui, key: String, label: &str, color: egui::Color32| {
+        settings::row_with_keywords(ui, label, &["pcb colors", "scheme", "color", "colour", "layer"], |ui| {
+            let [r, g, b, _] = color.to_array();
+            let mut rgb = [r, g, b];
+            if settings::named_color(ui, label, &mut rgb, &format!("preferences:canvas_color:{key}")).changed() {
+                changes.push((key, egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2])));
+            }
+        });
+    };
+    for item in canvas_scheme::ITEMS.iter().filter(|item| item.group == "Canvas") {
+        edit(ui, item.key.to_owned(), item.label, (item.get)(&scheme));
+    }
+    for item in canvas_scheme::ITEMS.iter().filter(|item| item.group == "Copper") {
+        edit(ui, item.key.to_owned(), item.label, (item.get)(&scheme));
+    }
+    for (index, color) in scheme.copper_inner.iter().enumerate() {
+        edit(ui, format!("{}.{}", canvas_scheme::INNER_KEY, index + 1), &format!("Inner {} copper", index + 1), *color);
+    }
+    let inner = scheme.copper_inner.len();
+    let more = inner < canvas_scheme::MAX_INNER;
+    let add_inner = settings::row_with_keywords(ui, "More inner layers", &["pcb colors", "inner", "copper", "layer", "add"], |ui| {
+        pcbcraft_chrome::controls::form_button(ui, more, "Add inner color", "preferences:canvas_scheme_add_inner").clicked() && more
+    }) == Some(true);
+    for item in canvas_scheme::ITEMS.iter().filter(|item| item.group != "Canvas" && item.group != "Copper") {
+        edit(ui, item.key.to_owned(), item.label, (item.get)(&scheme));
+    }
+    settings::hint(ui, "Inner layers past the last inner color repeat the list from Inner 1.");
+    if add_inner {
+        // The new row starts as the colour that layer already shows, so nothing repaints.
+        changes.push((format!("{}.{}", canvas_scheme::INNER_KEY, inner + 1), scheme.inner(inner)));
+    }
+    if !changes.is_empty()
+        && let Err(e) = preferences.set_canvas_scheme_colors(&changes)
+    {
+        log::warn!("preferences: {e}");
+    }
 }
 
 /// Preview the percentage in the slider during a pointer drag and apply it on release.
@@ -1111,6 +1466,8 @@ mod tests {
             theme: ThemeChoice::Light,
             theme_file: None,
             custom_themes: Vec::new(),
+            canvas_scheme: Some("bench".into()),
+            custom_canvas_schemes: vec![canvas_scheme::find("realistic", &[]).unwrap().renamed("Bench").unwrap()],
             language: LanguageChoice::Hebrew,
             scale_percent: 110,
             navigation: Navigation {
@@ -1144,6 +1501,8 @@ mod tests {
             save_to_project_minutes: 1,
             #[cfg(not(target_arch = "wasm32"))]
             check_updates_automatically: false,
+            show_frame_rate: true,
+            frame_rate_details: true,
         };
         for style in [grid::Style::Off, grid::Style::Dots, grid::Style::Lines] {
             let preferences = Preferences { board_grid_style: style, ..preferences.clone() };
@@ -1473,8 +1832,10 @@ mod tests {
         preferences.select_theme("nord").unwrap();
         let nord = apply(&preferences);
         assert_ne!(nord.panel, plain.panel, "the chrome follows the theme");
-        assert_eq!((nord.board_canvas, nord.board_front), (plain.board_canvas, plain.board_front), "board colours stay");
         assert_ne!(nord.canvas, plain.canvas, "the schematic canvas follows the theme");
+        // As the frame does: Follow takes the scheme matching the theme.
+        pcbcraft_chrome::canvas_scheme::apply(Some(preferences.resolved_canvas_scheme(true)));
+        assert_eq!(pcbcraft_chrome::canvas_scheme::active().id, "nord", "Nord gets its own board canvas");
         preferences.import_theme(BENCH).unwrap();
         cancel(&window.kept, &mut preferences);
         assert_eq!((preferences.theme_id(), preferences.custom_themes.len()), ("dark", 1));
@@ -1506,6 +1867,8 @@ mod tests {
             theme: ThemeChoice::Light,
             theme_file: None,
             custom_themes: Vec::new(),
+            canvas_scheme: None,
+            custom_canvas_schemes: Vec::new(),
             language: LanguageChoice::Hebrew,
             scale_percent: 150,
             navigation: Navigation { reverse_zoom: true, ..Navigation::default() },
@@ -1532,6 +1895,8 @@ mod tests {
             save_to_project_minutes: 10,
             #[cfg(not(target_arch = "wasm32"))]
             check_updates_automatically: false,
+            show_frame_rate: true,
+            frame_rate_details: true,
         };
         #[cfg(not(target_arch = "wasm32"))]
         let (expected_autosave, expected_save_to_project) = {
@@ -1594,5 +1959,223 @@ mod tests {
         assert_eq!(Preferences::parse(r#"{"language":"x-he"}"#).language, LanguageChoice::System);
         assert_eq!(Preferences::parse(r#"{"language":"unknown-lang"}"#).language, LanguageChoice::System);
         assert_eq!(Preferences::parse(r#"{"theme":"Light","language":123}"#), Preferences::default());
+    }
+
+    const MINE: &str = r##"{"format":"pcbcraft-canvas-scheme/1","name":"Mine","base":"light","colors":{"background":"#fafaf0"}}"##;
+
+    /// Choosing, importing, saving, editing and removing canvas schemes by ID; refusals change
+    /// nothing.
+    #[test]
+    fn canvas_schemes_are_chosen_saved_edited_and_removed_by_id() {
+        let mut preferences = Preferences::default();
+        assert_eq!(preferences.canvas_scheme_id(), canvas_scheme::FOLLOW);
+        assert_eq!(*preferences.resolved_canvas_scheme(true), *canvas_scheme::classic());
+        assert_eq!(*preferences.resolved_canvas_scheme(false), *canvas_scheme::light());
+        preferences.select_canvas_scheme("realistic").unwrap();
+        assert_eq!(preferences.resolved_canvas_scheme(false).id, "realistic", "a chosen scheme ignores the interface");
+        let before = preferences.clone();
+        assert!(preferences.select_canvas_scheme("no-such-scheme").is_err());
+        assert!(preferences.set_canvas_scheme_colors(&[("background".into(), egui::Color32::WHITE)]).is_err(), "built-ins are read-only");
+        assert!(preferences.remove_canvas_scheme("realistic").is_err());
+        assert!(preferences.import_canvas_scheme(r#"{"format":"pcbcraft-canvas-scheme/1"}"#).is_err());
+        assert!(preferences.save_canvas_scheme("   ", true).is_err());
+        assert_eq!(preferences, before);
+
+        // Saving copies the scheme in use under a new ID and uses it; its colours can change.
+        assert_eq!(preferences.save_canvas_scheme("Bench green", true), Ok("bench-green".into()));
+        assert!(preferences.canvas_scheme_editable());
+        assert_eq!(preferences.resolved_canvas_scheme(true).background, canvas_scheme::find("realistic", &[]).unwrap().background);
+        preferences.set_canvas_scheme_colors(&[("copper.inner.2".into(), egui::Color32::RED), ("mask.back".into(), egui::Color32::BLUE)]).unwrap();
+        let scheme = preferences.resolved_canvas_scheme(true);
+        assert_eq!(
+            (scheme.inner(1), scheme.mask.back, scheme.mask.front),
+            (egui::Color32::RED, egui::Color32::BLUE, canvas_scheme::find("realistic", &[]).unwrap().mask.front)
+        );
+        let edited = preferences.clone();
+        assert!(
+            preferences
+                .set_canvas_scheme_colors(&[("background".into(), egui::Color32::WHITE), ("copper.inner.31".into(), egui::Color32::WHITE)])
+                .is_err()
+        );
+        assert_eq!(preferences, edited, "an unknown key refuses the whole change");
+
+        // Saved schemes, edits and the choice survive a settings round trip.
+        assert_eq!(Preferences::parse(&preferences.to_text()), preferences);
+
+        // An import is kept and used; removing the scheme in use goes back to following.
+        assert_eq!(preferences.import_canvas_scheme(MINE), Ok("mine".into()));
+        assert_eq!(preferences.resolved_canvas_scheme(true).background, egui::Color32::from_rgb(0xfa, 0xfa, 0xf0));
+        preferences.remove_canvas_scheme("mine").unwrap();
+        assert_eq!(preferences.canvas_scheme_id(), canvas_scheme::FOLLOW);
+        assert_eq!(preferences.custom_canvas_schemes.len(), 1);
+    }
+
+    /// A saved choice whose scheme is gone reads back as following the interface, and a saved
+    /// scheme that no longer reads is left out without losing the other settings.
+    #[test]
+    fn unknown_or_broken_saved_canvas_schemes_fall_back() {
+        let preferences = Preferences::parse(r#"{"scale_percent":125,"canvas_scheme":"gone"}"#);
+        assert_eq!((preferences.canvas_scheme.as_deref(), preferences.scale_percent), (None, 125));
+        let mine = canvas_scheme::parse(MINE).unwrap();
+        let mut saved = canvas_scheme::save_list(&[mine]);
+        saved
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"format":"pcbcraft-canvas-scheme/1","name":"Broken","base":"dark","colors":{"background":"blue"}}));
+        let text = serde_json::json!({"scale_percent":125,"canvas_scheme":"mine","custom_canvas_schemes":saved}).to_string();
+        let preferences = Preferences::parse(&text);
+        assert_eq!((preferences.canvas_scheme_id(), preferences.custom_canvas_schemes.len(), preferences.scale_percent), ("mine", 1, 125));
+    }
+
+    /// Saving or importing a name whose ID is taken by another name keeps both; the same name
+    /// replaces.
+    #[test]
+    fn schemes_with_colliding_ids_are_kept_side_by_side() {
+        let mut preferences = Preferences::default();
+        assert_eq!(preferences.import_canvas_scheme(MINE).as_deref(), Ok("mine"));
+        assert_eq!(preferences.import_canvas_scheme(&MINE.replace("\"Mine\"", "\"Mine!\"")).as_deref(), Ok("mine-2"));
+        assert_eq!(preferences.save_canvas_scheme("mine?", true).as_deref(), Ok("mine-3"));
+        assert_eq!(preferences.import_canvas_scheme(MINE).as_deref(), Ok("mine"));
+        let names: Vec<_> = preferences.custom_canvas_schemes.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["Mine", "Mine!", "mine?"]);
+    }
+
+    /// Follow interface theme takes the canvas scheme of the theme in use, light or dark, and a
+    /// chosen scheme stays put. A theme without one falls back to the base's scheme.
+    #[test]
+    fn following_takes_the_interface_themes_canvas_scheme() {
+        pcbcraft_chrome::theme::install_themes();
+        let mut preferences = Preferences::default();
+        preferences.select_theme("solidcraft-95").unwrap();
+        assert_eq!(preferences.resolved_canvas_scheme(false).name, "SolidCraft 95");
+        preferences.select_theme("solarized-light").unwrap();
+        assert_eq!(preferences.resolved_canvas_scheme(false).id, "solarized-light");
+        preferences.select_canvas_scheme("realistic").unwrap();
+        assert_eq!(preferences.resolved_canvas_scheme(false).id, "realistic");
+        preferences.select_canvas_scheme(canvas_scheme::FOLLOW).unwrap();
+        // Every built-in theme has a scheme; an imported one falls back to its base's.
+        preferences.import_theme(BENCH).unwrap();
+        assert_eq!(preferences.resolved_canvas_scheme(false), canvas_scheme::light());
+    }
+
+    /// A file kept after its Preferences window closed is not used, and one that would replace
+    /// the scheme in use is refused.
+    #[test]
+    fn a_late_scheme_file_is_kept_but_never_recolours_the_canvas() {
+        let mut preferences = Preferences::default();
+        assert_eq!(preferences.keep_canvas_scheme_file(MINE).as_deref(), Ok("mine"));
+        assert_eq!((preferences.canvas_scheme_id(), preferences.custom_canvas_schemes.len()), (canvas_scheme::FOLLOW, 1));
+        preferences.select_canvas_scheme("mine").unwrap();
+        let replaced = MINE.replace("#fafaf0", "#000000");
+        assert!(preferences.keep_canvas_scheme_file(&replaced).is_err());
+        assert_eq!(preferences.resolved_canvas_scheme(true).background, egui::Color32::from_rgb(0xfa, 0xfa, 0xf0));
+        assert!(preferences.keep_canvas_scheme_file("{}").is_err());
+    }
+
+    /// Cancel puts back the scheme choice and colour edits to schemes that were already kept;
+    /// schemes saved or imported meanwhile stay, and a restored choice that was removed follows.
+    /// Restore page defaults goes back to following and keeps the saved schemes.
+    #[test]
+    fn cancel_and_page_defaults_restore_the_canvas_scheme() {
+        let mut preferences = Preferences::default();
+        preferences.save_canvas_scheme("Bench", true).unwrap();
+        let window = PreferencesWindow::new(preferences.clone());
+        preferences.set_canvas_scheme_colors(&[("background".into(), egui::Color32::WHITE)]).unwrap();
+        preferences.import_canvas_scheme(MINE).unwrap();
+        cancel(&window.kept, &mut preferences);
+        assert_eq!(preferences.canvas_scheme_id(), "bench");
+        assert_eq!(preferences.resolved_canvas_scheme(true).background, canvas_scheme::classic().background, "the edit went back");
+        assert!(preferences.custom_canvas_schemes.iter().any(|s| s.id == "mine"), "the import stays");
+
+        let window = PreferencesWindow::new(preferences.clone());
+        preferences.remove_canvas_scheme("bench").unwrap();
+        cancel(&window.kept, &mut preferences);
+        assert_eq!(preferences.canvas_scheme_id(), canvas_scheme::FOLLOW);
+
+        preferences.select_canvas_scheme("mine").unwrap();
+        restore_page_defaults(&mut preferences, APPEARANCE);
+        assert_eq!((preferences.canvas_scheme_id(), preferences.custom_canvas_schemes.len()), (canvas_scheme::FOLLOW, 1));
+    }
+
+    /// A scheme saved during the session stays after Cancel, but its colour edits go back to the
+    /// saved colours; a late file another window kept meanwhile survives this window's Cancel.
+    #[test]
+    fn cancel_keeps_new_and_late_schemes_but_undoes_their_edits() {
+        let mut preferences = Preferences::default();
+        let mut window = PreferencesWindow::new(preferences.clone());
+        let id = preferences.save_canvas_scheme("Bench", true).unwrap();
+        window.keep_scheme_for_cancel(&preferences, &id);
+        preferences.set_canvas_scheme_colors(&[("background".into(), egui::Color32::WHITE)]).unwrap();
+        cancel(&window.kept, &mut preferences);
+        assert!(preferences.custom_canvas_schemes.iter().any(|s| s.id == "bench"), "the new scheme stays");
+        preferences.select_canvas_scheme("bench").unwrap();
+        assert_eq!(preferences.resolved_canvas_scheme(true).background, canvas_scheme::classic().background, "its edit went back");
+
+        preferences.keep_canvas_scheme_file(MINE).unwrap();
+        let mut window = PreferencesWindow::new(preferences.clone());
+        let replaced = MINE.replace("#fafaf0", "#000000");
+        assert!(preferences.keep_canvas_scheme_file_besides(&replaced, Some("mine")).is_err(), "the confirmed scheme is protected");
+        let id = preferences.keep_canvas_scheme_file_besides(&replaced, window.kept_canvas_scheme()).unwrap();
+        window.keep_scheme_for_cancel(&preferences, &id);
+        cancel(&window.kept, &mut preferences);
+        preferences.select_canvas_scheme("mine").unwrap();
+        assert_eq!(preferences.resolved_canvas_scheme(true).background, egui::Color32::BLACK, "the late file stays");
+    }
+
+    /// Cancel the open Preferences window in `app` as its Cancel button does.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cancel_open_window(app: &mut crate::PcbApp) {
+        let crate::Dialog::Preferences(window) = &app.dialog else { panic!("Preferences is open") };
+        cancel(&window.kept, &mut app.preferences);
+    }
+
+    /// A scheme `app.set_preferences` saves while Preferences is open stays after Cancel with the
+    /// colours that call gave it; a later colour edit goes back.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cancel_keeps_a_scheme_the_command_saves_but_undoes_later_edits() {
+        let ctx = egui::Context::default();
+        let mut app = crate::PcbApp::default();
+        app.dialog = crate::Dialog::Preferences(PreferencesWindow::new(app.preferences.clone()));
+        let save = serde_json::json!({"canvas_scheme_save": "Bench", "canvas_scheme_colors": {"background": "#112233"}});
+        app.run_window_command(&ctx, "app.set_preferences", &save).unwrap();
+        let edit = serde_json::json!({"canvas_scheme_colors": {"background": "#ffffff"}});
+        app.run_window_command(&ctx, "app.set_preferences", &edit).unwrap();
+        cancel_open_window(&mut app);
+        app.preferences.select_canvas_scheme("bench").unwrap();
+        assert_eq!(app.preferences.resolved_canvas_scheme(true).background, egui::Color32::from_rgb(0x11, 0x22, 0x33));
+    }
+
+    /// A saved scheme `app.set_preferences` replaces while Preferences is open keeps the
+    /// replacement's colours after Cancel instead of the ones the window opened with.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cancel_keeps_a_scheme_the_command_replaces() {
+        let ctx = egui::Context::default();
+        let mut app = crate::PcbApp::default();
+        app.preferences.import_canvas_scheme(MINE).unwrap();
+        app.dialog = crate::Dialog::Preferences(PreferencesWindow::new(app.preferences.clone()));
+        let replace = serde_json::json!({"canvas_scheme_import": MINE.replace("#fafaf0", "#000000")});
+        app.run_window_command(&ctx, "app.set_preferences", &replace).unwrap();
+        cancel_open_window(&mut app);
+        assert_eq!(app.preferences.canvas_scheme_id(), "mine");
+        assert_eq!(app.preferences.resolved_canvas_scheme(true).background, egui::Color32::BLACK);
+    }
+
+    /// Older settings default both frame-rate toggles off, round trips preserve enabled flags,
+    /// and Appearance Defaults resets both without touching other pages.
+    #[test]
+    fn frame_rate_preferences_default_off_round_trip_and_reset_with_appearance() {
+        let legacy = Preferences::parse(r#"{"theme":"Light"}"#);
+        assert!(!legacy.show_frame_rate && !legacy.frame_rate_details);
+
+        let enabled = Preferences { show_frame_rate: true, frame_rate_details: true, ..Preferences::default() };
+        let restored = Preferences::parse(&enabled.to_text());
+        assert!(restored.show_frame_rate && restored.frame_rate_details);
+
+        let mut reset = Preferences { auto_heal_wires: false, ..enabled };
+        restore_page_defaults(&mut reset, APPEARANCE);
+        assert!(!reset.show_frame_rate && !reset.frame_rate_details);
+        assert!(!reset.auto_heal_wires);
     }
 }

@@ -13,10 +13,11 @@ pub fn wire(painter: &Painter, pointer: Pos2, target: Pos2, connected: bool) {
     drawing(painter, pointer, target, connected, t.schematic_wire, t.canvas);
 }
 
-/// Draw the live routing crosshair and distinguish a copper contact from a free click target.
+/// Draw the live routing crosshair and distinguish a copper contact from a free click target, in
+/// the canvas scheme's cursor colour.
 pub fn track(painter: &Painter, pointer: Pos2, target: Pos2, connected: bool) {
-    let t = Tokens::plain();
-    drawing(painter, pointer, target, connected, t.accent, t.board_canvas);
+    let s = crate::canvas_scheme::active();
+    drawing(painter, pointer, target, connected, s.cursor, s.background);
 }
 
 /// Draw the no-connect cursor with the cross centered on the active placement point.
