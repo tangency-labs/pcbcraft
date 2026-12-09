@@ -236,8 +236,9 @@ use the open board geometry, including edits before Save.
 | Placed-footprint lock metadata | [board/59](formats/native-project-storage.md#placed-footprint-lock-metadata) | Optional placement lock flags |
 | Named layer groups | [board/59](formats/native-project-storage.md#named-layer-groups) | Authored named groups |
 
-Current saves use board/59 even when no zone uses connection-based island
-removal. Board/43 and earlier supported boards load with the option off and
+Board/59 is the baseline for these records: it is used even when no zone uses
+connection-based island removal, and a zone with a nonzero
+`min_unconnected_island_area_nm2` needs board/73. Board/43 and earlier supported boards load with the option off and
 adopt board/59 on Save. Subsequent no-op saves preserve current bytes. See the
 [native board format](formats/native-project-storage.md#current-board-records).
 
