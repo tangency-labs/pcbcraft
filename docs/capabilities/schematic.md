@@ -89,6 +89,8 @@
   before/after drawings and bend and crossing counts, and read-only `schematic.preview_wire_cleanup`
   with `schematic.clean_up_wires` in the engine and live/headless MCP: selected wires are redrawn
   between their unchanged endpoints around symbols, labels and other wires in one undo step.
+  Cleanup never makes the selection's weighted cost worse, except to leave a drawn shape or
+  pin, and both replies list the selected wires still through a symbol body or over a pin.
 - [Wire locks](../schematic/wire-cleanup.md#locked-wires) through `schematic.set_wires_locked` in
   the engine and live/headless MCP: one undo step, saved on the wire, and skipped and reported by
   wire cleanup.

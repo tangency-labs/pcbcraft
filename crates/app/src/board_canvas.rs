@@ -209,7 +209,7 @@ fn paint_reference_location(
             crate::board_reference_check::Marker::Finding => tokens.error,
             crate::board_reference_check::Marker::MaterialWitness => tokens.accent,
         };
-        painter.rect_stroke(bounds, 0., egui::Stroke::new(3.5, tokens.board_canvas), egui::StrokeKind::Middle);
+        painter.rect_stroke(bounds, 0., egui::Stroke::new(3.5, pcbcraft_chrome::canvas_scheme::active().background), egui::StrokeKind::Middle);
         painter.rect_stroke(bounds, 0., egui::Stroke::new(1.5, color), egui::StrokeKind::Middle);
     }
 }
@@ -900,7 +900,7 @@ pub(super) fn show(
         if let Some(collisions) = state.tracks.routing_collisions() {
             for pad in &mut pads {
                 if pad.copper.is_some() && collisions.contains(&format!("{}:{}", footprint.id, pad.number)) {
-                    let color = pcbcraft_chrome::Tokens::get().route_collision;
+                    let color = pcbcraft_chrome::canvas_scheme::active().collision;
                     pad.color = Some(color);
                     collision_pads.push(board::pad_outline(pad, egui::Stroke::new(1.5, color)));
                 }
@@ -915,10 +915,10 @@ pub(super) fn show(
         let selected = selected_reference.as_ref() == Some(&footprint.id);
         let selected_footprint = state.selection.contains(&footprint.id) || pose.is_some() || selected;
         let emphasized = highlighted.contains(&footprint.id);
-        let reference_color = graphics
-            .iter()
-            .find(|graphic| graphic.reference)
-            .map_or_else(|| pcbcraft_chrome::Tokens::get().board_ink, |graphic| graphic.color.unwrap_or_else(|| board::graphic_color(graphic.style)));
+        let reference_color = graphics.iter().find(|graphic| graphic.reference).map_or_else(
+            || pcbcraft_chrome::canvas_scheme::active().text,
+            |graphic| graphic.color.unwrap_or_else(|| board::graphic_color(graphic.style)),
+        );
         if selected {
             board::reference_owner_link(&p, reference_bounds, center, reference_color);
         }
@@ -2381,7 +2381,6 @@ mod tests {
     fn earlier_footprint_opening_paints_over_later_copper() {
         use crate::editor_view::{EditorView, ViewId};
         use egui::{Color32, Shape};
-        use pcbcraft_chrome::Tokens;
 
         let s = offset_hole_fixture(true);
         let view = s.project().unwrap().boards().next().unwrap();
@@ -2442,8 +2441,8 @@ mod tests {
             // This headless pass inspects shapes without a renderer to consume the font atlas updates.
             output.textures_delta.clear();
             let (center, radius) = projected;
-            let t = Tokens::get();
-            let ink = if preview { t.icon_active_2 } else { t.board_ink };
+            let s = pcbcraft_chrome::canvas_scheme::active();
+            let ink = if preview { s.selection } else { s.text };
             let copper = output.shapes.iter().rposition(|shape| shape.clip_rect.contains(center) && matches!(&shape.shape,
                 Shape::Path(path) if path.closed && path.fill != Color32::TRANSPARENT && Rect::from_points(&path.points).center().distance(center) < 0.1
             )).expect("later pad is painted centered on the opening");
@@ -2454,7 +2453,7 @@ mod tests {
                     shape.clip_rect.contains(center)
                         && matches!(&shape.shape,
                             Shape::Circle(circle) if circle.center.distance(center) < 0.1 && (circle.radius - radius).abs() < 0.1
-                                && circle.fill == t.board_canvas && circle.stroke.color == ink
+                                && circle.fill == s.non_plated_hole && circle.stroke.color == ink
                         )
                 })
                 .expect("earlier opening is painted with the correct selection outline");
@@ -2468,7 +2467,6 @@ mod tests {
     fn earlier_footprint_slot_opening_paints_over_later_copper() {
         use crate::editor_view::{EditorView, ViewId};
         use egui::{Color32, Shape};
-        use pcbcraft_chrome::Tokens;
 
         let s = slot_overlap_fixture();
         let view = s.project().unwrap().boards().next().unwrap();
@@ -2527,7 +2525,7 @@ mod tests {
             });
             // This headless pass inspects shapes without a renderer to consume the font atlas updates.
             output.textures_delta.clear();
-            let t = Tokens::get();
+            let s = pcbcraft_chrome::canvas_scheme::active();
             let centred = |path: &egui::epaint::PathShape| path.closed && Rect::from_points(&path.points).center().distance(center) < 0.1;
             let copper = output
                 .shapes
@@ -2535,14 +2533,14 @@ mod tests {
                 .rposition(|shape| {
                     shape.clip_rect.contains(center)
                         && matches!(&shape.shape,
-                            Shape::Path(path) if centred(path) && path.fill != Color32::TRANSPARENT && path.fill != t.board_canvas
+                            Shape::Path(path) if centred(path) && path.fill != Color32::TRANSPARENT && path.fill != s.background
                         )
                 })
                 .expect("later pad is painted centered on the slot");
             let fill = output
                 .shapes
                 .iter()
-                .position(|shape| matches!(&shape.shape, Shape::Path(path) if centred(path) && path.fill == t.board_canvas))
+                .position(|shape| matches!(&shape.shape, Shape::Path(path) if centred(path) && path.fill == s.background))
                 .expect("earlier slot opening is painted");
             let outline = output
                 .shapes
