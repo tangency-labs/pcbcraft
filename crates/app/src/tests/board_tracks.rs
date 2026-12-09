@@ -21,7 +21,7 @@ fn walkaround_preview_does_not_disappear_inside_an_obstacle() {
     h.key_press(Key::X);
     h.run();
     click_route(&mut h, Point { x_nm: 1_270_000, y_nm: -5_080_000 });
-    let tint = pcbcraft_chrome::Tokens::get().board_front.lerp_to_gamma(egui::Color32::WHITE, 0.35);
+    let tint = pcbcraft_chrome::canvas_scheme::active().copper_front.lerp_to_gamma(egui::Color32::WHITE, 0.35);
     for x_nm in [2_540_000, 3_810_000, 4_000_000, 4_190_000, 7_620_000, 4_000_000, 2_540_000] {
         h.hover_at(at(&h, Point { x_nm, y_nm: -5_080_000 }));
         h.run_steps(200);
@@ -418,7 +418,7 @@ fn preview_ends_at(h: &Harness<'_, PcbApp>, color: egui::Color32, end: egui::Pos
 
 /// The collision color belongs to the stationary obstacle's actual screen geometry.
 fn collision_track_ends_at(h: &Harness<'_, PcbApp>, end: egui::Pos2) -> bool {
-    let color = pcbcraft_chrome::Tokens::get().route_collision;
+    let color = pcbcraft_chrome::canvas_scheme::active().collision;
     h.output().shapes.iter().any(|shape| {
         matches!(&shape.shape, egui::Shape::LineSegment { points, stroke }
         if stroke.color == color && points[1].distance(end) < 0.001)
@@ -449,10 +449,10 @@ fn highlight_collisions_distinguishes_blocked_route_preview() {
     click_route(&mut h, bend);
     h.hover_at(at(&h, blocked));
     h.run_steps(100);
-    let ink = pcbcraft_chrome::Tokens::get().board_front;
+    let ink = pcbcraft_chrome::canvas_scheme::active().copper_front;
     let via_collides = |h: &Harness<'_, PcbApp>| {
         let center = at(h, via);
-        let collision = pcbcraft_chrome::Tokens::get().route_collision;
+        let collision = pcbcraft_chrome::canvas_scheme::active().collision;
         h.output()
             .shapes
             .iter()
@@ -489,7 +489,7 @@ fn warm_walkaround_preview_follows_continuous_pointer_input() {
         let end = at(&h, Point { x_nm, y_nm: -5_080_000 });
         h.hover_at(end);
         h.step();
-        assert!(preview_ends_at(&h, pcbcraft_chrome::Tokens::get().board_front, end), "warm preview trails pointer at x={x_nm}");
+        assert!(preview_ends_at(&h, pcbcraft_chrome::canvas_scheme::active().copper_front, end), "warm preview trails pointer at x={x_nm}");
     }
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
@@ -510,7 +510,11 @@ fn route_preview_color_does_not_flash_while_preparation_catches_up() {
             click_route(&mut h, Point { x_nm: 2_540_000, y_nm: 2_540_000 });
             for x_nm in [3_810_000, 5_080_000, 6_350_000] {
                 let end = at(&h, Point { x_nm, y_nm: 2_540_000 });
-                let color = if layer == "Top" { pcbcraft_chrome::Tokens::get().board_front } else { pcbcraft_chrome::Tokens::get().board_back };
+                let color = if layer == "Top" {
+                    pcbcraft_chrome::canvas_scheme::active().copper_front
+                } else {
+                    pcbcraft_chrome::canvas_scheme::active().copper_back
+                };
                 h.hover_at(end);
                 h.step();
                 assert_ne!(h.state().views.active.board.tracks.preparation_status().as_deref(), Some("Route prepared"));
@@ -663,7 +667,7 @@ fn classified_route_uses_defaults_halo_and_shared_undo() {
         h.hover_at(end);
         h.run_steps(20);
         let radius = at(&h, Point { x_nm: 950000, y_nm: 0 }).distance(at(&h, Point { x_nm: 0, y_nm: 0 }));
-        let ink = pcbcraft_chrome::Tokens::get().board_ink.gamma_multiply(0.19);
+        let ink = pcbcraft_chrome::canvas_scheme::active().text.gamma_multiply(0.19);
         assert!(
             h.output().shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Path(path)
             if path.fill==ink && path.points.iter().any(|point|(point.distance(end)-radius).abs()<0.01))),
@@ -782,7 +786,7 @@ fn routing_crosshair_follows_the_mouse_between_grid_points() {
     h.run();
     let grid = Point { x_nm: 5_080_000, y_nm: 2_540_000 };
     let grid_screen = at(&h, grid);
-    let ink = pcbcraft_chrome::Tokens::get().accent;
+    let ink = pcbcraft_chrome::canvas_scheme::active().cursor;
     for started in [false, true] {
         if started {
             click_route(&mut h, Point { x_nm: 2_540_000, y_nm: grid.y_nm });
@@ -798,7 +802,7 @@ fn routing_crosshair_follows_the_mouse_between_grid_points() {
                 if stroke.color == ink && points[0].distance(right_arm) < 0.001)));
             assert!(shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(circle)
                 if circle.radius == WIRE_CURSOR_SNAP_RADIUS && circle.center.distance(grid_screen) < 0.001)));
-            assert_eq!(started, preview_ends_at(&h, pcbcraft_chrome::Tokens::get().board_front, grid_screen));
+            assert_eq!(started, preview_ends_at(&h, pcbcraft_chrome::canvas_scheme::active().copper_front, grid_screen));
         }
     }
     let step = h.state().views.active.camera.snap_step();
@@ -806,9 +810,9 @@ fn routing_crosshair_follows_the_mouse_between_grid_points() {
     assert!(off_grid.distance(grid_screen) > 8.0);
     h.hover_at(off_grid);
     h.run();
-    let front = pcbcraft_chrome::Tokens::get().board_front;
+    let front = pcbcraft_chrome::canvas_scheme::active().copper_front;
     assert!(preview_ends_at(&h, front, off_grid));
-    let halo_color = pcbcraft_chrome::Tokens::get().board_ink.gamma_multiply(0.19);
+    let halo_color = pcbcraft_chrome::canvas_scheme::active().text.gamma_multiply(0.19);
     let thickness = h.state().views.active.board.tracks.width_nm / 2 + pcbcraft_engine::board::drc::DEFAULT_CLEARANCE_NM;
     let radius = at(&h, Point { x_nm: thickness, y_nm: 0 }).distance(at(&h, Point { x_nm: 0, y_nm: 0 }));
     h.hover_at(grid_screen);
@@ -850,7 +854,7 @@ fn ctrl_bypasses_the_routing_grid_but_keeps_copper_contacts() {
         }
         h.run_steps(20);
     };
-    let copper = pcbcraft_chrome::Tokens::get().board_front;
+    let copper = pcbcraft_chrome::canvas_scheme::active().copper_front;
 
     h.key_press(Key::X);
     h.run();
@@ -906,7 +910,7 @@ fn snap_off_routes_free_vertices_and_vias_at_the_pointer() {
     assert_eq!(camera.snap(corner_screen, rect), corner);
     assert_ne!(corner.x_nm % spacing, 0);
     assert_ne!(via.x_nm % spacing, 0);
-    let copper = pcbcraft_chrome::Tokens::get().board_front;
+    let copper = pcbcraft_chrome::canvas_scheme::active().copper_front;
 
     h.key_press(Key::X);
     h.run();
@@ -1142,9 +1146,9 @@ fn pad_stack_renders_drill_without_copper_on_the_active_layer() {
     let center = at(&h, point);
     let radius = center.distance(at(&h, Point { x_nm: point.x_nm + properties.drill_nm.unwrap(), ..point })) / 2.;
     assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(circle)
-        if circle.center == center && (circle.radius - radius).abs() < 0.01 && circle.fill == pcbcraft_chrome::Tokens::get().board_canvas)));
+        if circle.center == center && (circle.radius - radius).abs() < 0.01 && circle.fill == pcbcraft_chrome::canvas_scheme::active().background)));
     assert!(!h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Path(path)
-        if path.fill == pcbcraft_chrome::Tokens::get().board_front && egui::Rect::from_points(&path.points).contains(center))));
+        if path.fill == pcbcraft_chrome::canvas_scheme::active().copper_front && egui::Rect::from_points(&path.points).contains(center))));
 }
 
 /// A visible via in the gap between actual copper pads can be selected and cycled with its owner footprint.
@@ -1282,7 +1286,7 @@ fn v_places_vias_and_switches_layers_mid_route() {
     let tail = at(&h, Point { x_nm: 5_080_000, y_nm: -2_540_000 });
     h.hover_at(tail);
     h.run();
-    assert!(preview_ends_at(&h, pcbcraft_chrome::Tokens::get().board_front, at(&h, via)));
+    assert!(preview_ends_at(&h, pcbcraft_chrome::canvas_scheme::active().copper_front, at(&h, via)));
     assert!(preview_ends_at(&h, egui::Color32::from_rgb(custom_rgb[0], custom_rgb[1], custom_rgb[2]), tail));
     click_route(&mut h, Point { x_nm: b.x_nm, y_nm: -2_540_000 });
     via_at(&mut h, Point { x_nm: b.x_nm, y_nm: -2_540_000 });
@@ -1850,6 +1854,926 @@ fn secondary_press_cancels_group_drag_before_primary_release() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// A source secondary press cancels only if it comes before the held drag's drop.
+#[test]
+fn group_drag_honors_source_secondary_press_and_primary_release_order() {
+    for secondary_first in [false, true] {
+        let (mut h, end) = pending_group_drag();
+        h.run();
+        let revision = h.state().session.revision();
+        let before = footprint_poses(&h);
+        let secondary = egui::Event::PointerButton { pos: end, button: egui::PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE };
+        let primary = egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+        h.input_mut().events.extend(if secondary_first { [secondary, primary] } else { [primary, secondary] });
+        h.run();
+        assert_eq!(h.state().message, None);
+        assert!(!h.state().views.active.board.movement.active());
+        assert_eq!(h.state().session.revision(), revision + u64::from(!secondary_first), "secondary first: {secondary_first}");
+        let after = footprint_poses(&h);
+        for (id, at) in before {
+            let expected = if secondary_first { at } else { shifted(at, GROUP_DRAG_DELTA) };
+            assert!(after.contains(&(id, expected)), "secondary first: {secondary_first}");
+        }
+    }
+}
+
+/// A right press on the board canvas cancels a keyboard Move or a held drag of the group without
+/// an edit. A right press that lands off the canvas, here on the workspace chooser, belongs to
+/// whatever is there, so the group move keeps going and still places.
+#[test]
+fn right_press_off_the_board_canvas_keeps_the_group_move() {
+    for held in [false, true] {
+        for on_board in [true, false] {
+            let case = format!("held drag {held}, right press on the board {on_board}");
+            let (mut h, track, _, _) = group_drag_board();
+            let [(a, a_at), (b, _)] = footprint_pair(&h);
+            h.state_mut().select_board_items(pcbcraft_engine::board::clipboard::BoardSelection {
+                footprints: BTreeSet::from([a, b]),
+                tracks: BTreeSet::from([track]),
+                ..Default::default()
+            });
+            h.run();
+            let poses = footprint_poses(&h);
+            let revision = h.state().session.revision();
+            let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+            let end = if held {
+                hold_drag(&mut h, a_at, shifted(a_at, GROUP_DRAG_DELTA))
+            } else {
+                h.hover_at(at(&h, a_at));
+                h.run();
+                h.key_press(Key::M);
+                h.run();
+                let end = at(&h, shifted(a_at, GROUP_DRAG_DELTA));
+                h.hover_at(end);
+                h.run();
+                end
+            };
+            assert!(h.state().views.active.board.movement.active(), "{case}");
+            let canvas = h.get_by_label("PCB canvas").rect();
+            let press = if on_board { end } else { h.get_by_label("Choose workspace").rect().center() };
+            assert_eq!(canvas.contains(press), on_board, "{case}");
+            h.hover_at(press);
+            h.run();
+            h.event(egui::Event::PointerButton { pos: press, button: egui::PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE });
+            h.run();
+            if held {
+                assert_eq!(h.state().views.active.board.movement.held_source().is_some(), !on_board, "{case}");
+            } else {
+                assert_eq!(h.state().views.active.board.movement.active(), !on_board, "{case}");
+            }
+            h.event(egui::Event::PointerButton { pos: press, button: egui::PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE });
+            h.run();
+            assert!(!egui::Popup::is_any_open(&h.ctx), "{case}");
+            h.hover_at(end);
+            h.run();
+            if held {
+                h.drop_at(end);
+                h.run();
+            } else {
+                click_canvas_at(&mut h, end);
+            }
+            assert_eq!(h.state().message, None, "{case}");
+            assert!(!h.state().views.active.board.movement.active(), "{case}");
+            if on_board {
+                assert_eq!(h.state().session.revision(), revision, "a right press on the board cancels the group move ({case})");
+                assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "{case}");
+            } else {
+                assert_eq!(h.state().session.revision(), revision + 1, "a right press off the board keeps the group move ({case})");
+                let after = footprint_poses(&h);
+                for (id, position) in &poses {
+                    assert!(after.contains(&(id.clone(), shifted(*position, GROUP_DRAG_DELTA))), "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// A right-button pan in the other pane moves only that camera and leaves the held group drag
+/// with its original pane until Primary releases there.
+#[test]
+fn secondary_pan_in_the_other_pane_keeps_a_held_board_group_drag() {
+    for case in ["peer pan", "coalesced peer pan", "peer click", "coalesced peer click", "chooser hold"] {
+        split_group_secondary_case(case);
+    }
+}
+
+/// With both gestures in one frame, the peer click only cancels a drag that has not dropped yet.
+#[test]
+fn split_group_drag_honors_peer_click_and_primary_release_order() {
+    for case in ["drop before peer click", "peer click before drop", "peer click drop peer click", "chooser click drop peer click"] {
+        split_group_secondary_case(case);
+    }
+}
+
+/// A Secondary tap on a peer header neither ends a held move nor discards the drop it follows,
+/// whether right-drag pans (a click) or not (the press itself would focus). While the move is
+/// held, a tap on the peer's tab label opens no tab menu, whose popup would end the move.
+#[test]
+fn split_group_drag_peer_header_tap_waits_for_the_drop() {
+    for mixed in [false, true] {
+        for case in [
+            "peer header tap while held",
+            "drop peer header tap",
+            "peer header press while held",
+            "drop peer header press",
+            "peer tab tap while held",
+            "peer tab press while held",
+        ] {
+            split_group_secondary_case_in(case, mixed);
+        }
+    }
+}
+
+/// When right-drag pans, a Secondary press alone on an auxiliary peer's header is navigation-only,
+/// yet that pane could take focus from it. While a group move is held the press keeps the move and
+/// its focus; after the move's Primary release in the same frame, the peer takes focus only once
+/// the owner has committed its drop.
+#[test]
+fn split_group_drag_auxiliary_peer_header_press_waits_for_the_drop() {
+    use egui::{Event, PointerButton};
+    let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+    for dropped in [false, true] {
+        let (mut h, track, _, _) = group_drag_board();
+        h.set_size(egui::vec2(1600., 1000.));
+        h.state_mut().preferences.navigation.right_drag_pan = true;
+        let ctx = h.ctx.clone();
+        let owner = h.state().views.active.id();
+        h.state_mut().place_manufacturing(&ctx, pcbcraft_chrome::workspace::Placement::Beside).unwrap();
+        let peer = h.state().views.active.id();
+        assert_ne!(peer, owner);
+        assert!(h.state().views.view(peer).unwrap().auxiliary(), "the peer is an auxiliary pane");
+        h.state_mut().activate_editor(&ctx, owner);
+        let [(a, a_at), (b, _)] = footprint_pair(&h);
+        h.state_mut().select_board_items(pcbcraft_engine::board::clipboard::BoardSelection {
+            footprints: BTreeSet::from([a, b]),
+            tracks: BTreeSet::from([track]),
+            ..Default::default()
+        });
+        h.run();
+        h.state_mut().fit_view(owner);
+        h.run();
+        assert_eq!(h.state().views.active.id(), owner);
+        let owner_rect = h.get_by_label(&format!("PCB canvas {}", owner.0 + 1)).rect();
+        let screen = |h: &Harness<'_, PcbApp>, point| h.state().views.view(owner).unwrap().camera.screen(point, owner_rect);
+        let start = screen(&h, a_at);
+        let end = screen(&h, shifted(a_at, GROUP_DRAG_DELTA));
+        assert!(owner_rect.contains(start) && owner_rect.contains(end));
+        let pane = h.state().views.hosts[&h.state().views.host].rects.iter().find(|(id, _)| *id == peer).unwrap().1;
+        let header = egui::pos2(pane.right() - pane.width() / 4., pane.top() + pcbcraft_chrome::editor::header_height() / 2.);
+        assert!(pane.contains(header) && !owner_rect.contains(header), "the press lands in the peer header");
+        assert_eq!(h.state().split_pan_peer(&h.ctx, owner, header), None, "the header is not a peer canvas");
+        let before = footprint_poses(&h);
+        let revision = h.state().session.revision();
+        h.hover_at(start);
+        h.run();
+        h.drag_at(start);
+        h.run();
+        h.hover_at(end);
+        h.run();
+        assert!(h.state().views.active.board.movement.active());
+
+        let press = [Event::PointerMoved(header), button(header, PointerButton::Secondary, true)];
+        if dropped {
+            h.input_mut().events.extend([Event::PointerMoved(end), button(end, PointerButton::Primary, false)].into_iter().chain(press));
+            h.run();
+            assert_eq!(h.state().views.active.id(), peer, "the auxiliary header takes focus after the drop");
+            h.event(button(header, PointerButton::Secondary, false));
+            h.run();
+            assert_eq!(h.state().views.active.id(), peer, "the later release keeps the peer focused");
+        } else {
+            h.input_mut().events.extend(press);
+            h.run();
+            assert_eq!(h.state().views.active.id(), owner, "a header press keeps focus while held");
+            assert!(h.state().views.view(owner).unwrap().board.movement.held_source().is_some(), "a header press keeps the drag held");
+            h.event(button(header, PointerButton::Secondary, false));
+            h.run();
+            assert_eq!(h.state().views.active.id(), owner, "the header release keeps focus while held");
+            assert!(h.state().views.view(owner).unwrap().board.movement.held_source().is_some(), "the header release keeps the drag held");
+            h.hover_at(end);
+            h.run();
+            h.drop_at(end);
+            h.run();
+            assert_eq!(h.state().views.active.id(), owner, "final focus");
+        }
+        assert!(!egui::Popup::is_any_open(&h.ctx), "a header press opens no menu (dropped: {dropped})");
+        assert!(!h.state().views.view(owner).unwrap().board.movement.active(), "owner drag cleared (dropped: {dropped})");
+        assert_eq!(h.state().session.revision(), revision + 1, "Primary release commits once (dropped: {dropped})");
+        let after = footprint_poses(&h);
+        for (id, position) in before {
+            assert!(after.contains(&(id, shifted(position, GROUP_DRAG_DELTA))), "dropped: {dropped}");
+        }
+    }
+}
+
+/// Raw input order is part of the gesture contract. Repeat the peer cases for both workspace types.
+#[test]
+fn board_group_pointer_batch_matrix() {
+    group_drag_honors_source_secondary_press_and_primary_release_order();
+    for mixed in [false, true] {
+        for case in [
+            "peer pan",
+            "coalesced peer pan",
+            "peer click",
+            "coalesced peer click",
+            "chooser hold",
+            "drop before peer click",
+            "peer click before drop",
+            "peer click drop peer click",
+            "chooser click drop peer click",
+            "pan drop tap",
+            "primary releases over peer",
+            "open popup blocks batch",
+            "primary press takes peer focus",
+        ] {
+            split_group_secondary_case_in(case, mixed);
+        }
+    }
+}
+
+fn split_group_secondary_case(case: &str) {
+    split_group_secondary_case_in(case, false);
+}
+
+fn split_group_secondary_case_in(case: &str, mixed: bool) {
+    use egui::{Event, PointerButton};
+    let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+    let (mut h, track, _, _) = group_drag_board();
+    h.set_size(egui::vec2(1600., 1000.));
+    // The "press" header cases keep the default preference, where a right press focuses at once.
+    h.state_mut().preferences.navigation.right_drag_pan =
+        !matches!(case, "peer header press while held" | "drop peer header press" | "peer tab press while held");
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        h.state_mut().automation.observing = true;
+    }
+    let ctx = h.ctx.clone();
+    h.state_mut().split_editors(&ctx, true);
+    let owner = h.state().views.active.id();
+    let other = h.state().views.hosts[&h.state().views.host].layout.visible_views().into_iter().find(|id| *id != owner).unwrap();
+    {
+        let app = h.state_mut();
+        app.views.switch_workspace(other, if mixed { crate::Workspace::Schematic } else { crate::Workspace::Board }, &app.session);
+    }
+    let [(a, a_at), (b, _)] = footprint_pair(&h);
+    h.state_mut().select_board_items(pcbcraft_engine::board::clipboard::BoardSelection {
+        footprints: BTreeSet::from([a, b]),
+        tracks: BTreeSet::from([track]),
+        ..Default::default()
+    });
+    h.run();
+    h.state_mut().fit_view(owner);
+    if !mixed {
+        h.state_mut().fit_view(other);
+    }
+    h.run();
+    let owner_rect = h.get_by_label(&format!("PCB canvas {}", owner.0 + 1)).rect();
+    let other_label = if mixed { "Schematic canvas" } else { "PCB canvas" };
+    let other_rect = h.get_by_label(&format!("{other_label} {}", other.0 + 1)).rect();
+    let screen = |h: &Harness<'_, PcbApp>, id, point, rect| h.state().views.view(id).unwrap().camera.screen(point, rect);
+    let start = screen(&h, owner, a_at, owner_rect);
+    let end = screen(&h, owner, shifted(a_at, GROUP_DRAG_DELTA), owner_rect);
+    assert!(owner_rect.contains(start) && owner_rect.contains(end));
+    assert!(
+        !h.state().views.view(owner).unwrap().canvas_cards.iter().any(|card| card.contains(start) || card.contains(end)),
+        "board drag endpoints must be clear of floating cards"
+    );
+    let before = footprint_poses(&h);
+    let old_track = tracks(&h).into_iter().find(|t| t.id == track).unwrap();
+    let revision = h.state().session.revision();
+    if case == "primary press takes peer focus" {
+        let peer = other_rect.center();
+        h.hover_at(peer);
+        h.run();
+        h.input_mut().events.extend([
+            button(start, PointerButton::Secondary, true),
+            button(start, PointerButton::Secondary, false),
+            Event::PointerMoved(peer),
+            button(peer, PointerButton::Primary, true),
+            button(peer, PointerButton::Primary, false),
+        ]);
+        h.run();
+        assert_eq!(h.state().views.active.id(), other, "Primary press outranks source navigation");
+        assert_eq!(h.state().session.revision(), revision);
+        return;
+    }
+    h.hover_at(start);
+    h.run();
+    h.drag_at(start);
+    h.run();
+    h.hover_at(end);
+    h.run();
+    assert!(h.state().views.active.board.movement.active());
+
+    if matches!(case, "primary releases over peer" | "open popup blocks batch") {
+        let blocked = case == "open popup blocks batch";
+        let peer = other_rect.center();
+        if blocked {
+            egui::Popup::open_id(&h.ctx, egui::Id::unique("group_batch_modal_fixture"));
+            assert!(egui::Popup::is_any_open(&h.ctx));
+        }
+        let drop = if blocked { end } else { peer };
+        h.input_mut().events.extend([Event::PointerMoved(drop), button(drop, PointerButton::Primary, false)]);
+        if blocked {
+            h.input_mut().events.extend([
+                Event::PointerMoved(peer),
+                button(peer, PointerButton::Secondary, true),
+                button(peer, PointerButton::Secondary, false),
+            ]);
+        }
+        h.step();
+        assert_eq!(h.state().views.active.id(), owner, "no focus transfer ({case})");
+        assert!(h.state().views.view(owner).unwrap().board.movement.held_source().is_none(), "owner drag released ({case})");
+        assert_eq!(h.state().session.revision(), revision, "no edit ({case})");
+        assert_eq!(footprint_poses(&h), before);
+        return;
+    }
+
+    if matches!(
+        case,
+        "peer header tap while held"
+            | "drop peer header tap"
+            | "peer header press while held"
+            | "drop peer header press"
+            | "peer tab tap while held"
+            | "peer tab press while held"
+    ) {
+        let pane = h.state().views.hosts[&h.state().views.host].rects.iter().find(|(id, _)| *id == other).unwrap().1;
+        let strip = egui::Rect::from_min_max(pane.min, egui::pos2(pane.right(), pane.top() + pcbcraft_chrome::editor::header_height()));
+        let header = if matches!(case, "peer tab tap while held" | "peer tab press while held") {
+            // The tab label has its own context menu, unlike the blank part of the header.
+            let title = h.state().view_title(other);
+            let tab = h.get_all_by_label(&title).map(|node| node.rect()).find(|rect| strip.contains(rect.center())).expect("the peer tab");
+            tab.center()
+        } else {
+            egui::pos2(pane.right() - pane.width() / 4., strip.center().y)
+        };
+        assert!(pane.contains(header) && !other_rect.contains(header), "tap lands in the peer header ({case})");
+        assert_eq!(h.state().split_pan_peer(&h.ctx, owner, header), None, "the header is not a peer canvas ({case})");
+        let tap = [Event::PointerMoved(header), button(header, PointerButton::Secondary, true), button(header, PointerButton::Secondary, false)];
+        if matches!(case, "drop peer header tap" | "drop peer header press") {
+            h.input_mut().events.extend([Event::PointerMoved(end), button(end, PointerButton::Primary, false)].into_iter().chain(tap));
+            h.run();
+            assert_eq!(h.state().views.active.id(), other, "the header takes focus after the drop ({case})");
+        } else {
+            h.input_mut().events.extend(tap);
+            h.run();
+            assert_eq!(h.state().views.active.id(), owner, "a header tap keeps focus while held ({case})");
+            assert!(h.state().views.view(owner).unwrap().board.movement.held_source().is_some(), "a header tap keeps the drag held ({case})");
+            h.hover_at(end);
+            h.run();
+            h.drop_at(end);
+            h.run();
+            assert_eq!(h.state().views.active.id(), owner, "final focus ({case})");
+        }
+        assert!(!egui::Popup::is_any_open(&h.ctx), "a header tap opens no menu ({case})");
+        assert!(!h.state().views.view(owner).unwrap().board.movement.active(), "owner drag cleared ({case})");
+        assert_eq!(h.state().session.revision(), revision + 1, "Primary release commits once ({case})");
+        let after = footprint_poses(&h);
+        for (id, position) in before {
+            assert!(after.contains(&(id, shifted(position, GROUP_DRAG_DELTA))), "{case}");
+        }
+        return;
+    }
+
+    let other_before = screen(&h, other, a_at, other_rect);
+    let chooser = case == "chooser hold";
+    let pan_drop_tap = case == "pan drop tap";
+    let click_drop_click = case == "peer click drop peer click";
+    let chooser_drop_click = case == "chooser click drop peer click";
+    let drop_first = matches!(case, "drop before peer click" | "pan drop tap" | "chooser click drop peer click");
+    let batched_click = drop_first || matches!(case, "peer click before drop" | "peer click drop peer click");
+    let clicked = matches!(case, "peer click" | "coalesced peer click") || batched_click;
+    let coalesced = case == "coalesced peer pan";
+    // The route crosses the first symbol's body. Use the second symbol so this
+    // exercises menu routing without relying on symbol-vs-wire hit precedence.
+    let symbol = Point { x_nm: 10_000_000, y_nm: 0 };
+    let target = if clicked {
+        if mixed {
+            screen(&h, other, symbol, other_rect)
+        } else {
+            screen(&h, other, if drop_first { shifted(a_at, GROUP_DRAG_DELTA) } else { a_at }, other_rect)
+        }
+    } else {
+        other_rect.center()
+    };
+    let pan_start = if chooser { h.get_by_label("Choose workspace").rect().center() } else { target };
+    assert!(!owner_rect.contains(pan_start));
+    let pan_end = if chooser { end } else { pan_start + if clicked { egui::vec2(1., 0.) } else { egui::vec2(45., 32.) } };
+    h.hover_at(pan_start);
+    h.run();
+    let extra_pan = if pan_drop_tap { egui::vec2(45., 32.) } else { egui::Vec2::ZERO };
+    if batched_click {
+        let tap = target + extra_pan;
+        if pan_drop_tap {
+            h.event(button(pan_start, PointerButton::Secondary, true));
+            h.step();
+            h.hover_at(pan_start + egui::vec2(20., 12.));
+            h.run();
+            h.input_mut().events.extend([Event::PointerMoved(tap), button(tap, PointerButton::Secondary, false)]);
+        }
+        let click = [Event::PointerMoved(tap), button(tap, PointerButton::Secondary, true), button(tap, PointerButton::Secondary, false)];
+        let drop = [Event::PointerMoved(end), button(end, PointerButton::Primary, false)];
+        if click_drop_click || chooser_drop_click {
+            let first_tap = if chooser_drop_click {
+                h.get_by_label("Choose workspace").rect().center()
+            } else {
+                let peer_tap = tap + egui::vec2(80., 80.);
+                assert!(other_rect.contains(peer_tap));
+                assert!(!h.state().views.view(other).unwrap().canvas_cards.iter().any(|card| card.contains(peer_tap)));
+                peer_tap
+            };
+            let first_click = [
+                Event::PointerMoved(first_tap),
+                button(first_tap, PointerButton::Secondary, true),
+                button(first_tap, PointerButton::Secondary, false),
+            ];
+            h.input_mut().events.extend(first_click.into_iter().chain(drop).chain(click));
+        } else if drop_first {
+            h.input_mut().events.extend(drop.into_iter().chain(click));
+        } else {
+            h.input_mut().events.extend(click.into_iter().chain(drop));
+        }
+        h.run();
+    } else if case == "coalesced peer click" {
+        h.input_mut().events.extend([
+            button(pan_start, PointerButton::Secondary, true),
+            Event::PointerMoved(pan_end),
+            button(pan_end, PointerButton::Secondary, false),
+        ]);
+        h.run();
+    } else {
+        h.event(button(pan_start, PointerButton::Secondary, true));
+        h.step();
+        assert_eq!(h.state().views.active.id(), owner, "Secondary press alone keeps focus ({case})");
+        assert!(h.state().views.view(owner).unwrap().board.movement.held_source().is_some(), "Secondary press alone keeps the drag held ({case})");
+    }
+    if coalesced {
+        h.hover_at(pan_start + egui::vec2(20., 12.));
+        h.run();
+        h.input_mut().events.extend([
+            Event::PointerMoved(pan_end),
+            button(pan_end, PointerButton::Secondary, false),
+            Event::PointerMoved(end),
+            button(end, PointerButton::Primary, false),
+        ]);
+        h.run();
+    } else if !batched_click {
+        if case != "coalesced peer click" {
+            h.hover_at(pan_end);
+            h.step();
+            h.event(button(pan_end, PointerButton::Secondary, false));
+            h.run();
+        }
+        assert_eq!(h.state().session.revision(), revision, "Secondary never edits ({case})");
+        assert_eq!(h.state().views.active.id(), if clicked { other } else { owner }, "only a click transfers focus ({case})");
+        if !clicked {
+            assert!(h.state().views.active.board.movement.active(), "the group is still held ({case})");
+        }
+        h.hover_at(end);
+        h.run();
+        h.drop_at(end);
+        h.run();
+    }
+    assert_eq!(screen(&h, owner, a_at, owner_rect), start, "the source camera did not pan ({case})");
+    let expected_peer = other_before + if clicked || chooser { extra_pan } else { pan_end - pan_start };
+    if batched_click {
+        #[cfg(not(target_arch = "wasm32"))]
+        let targets = pcbcraft_chrome::automation::targets(&h.ctx);
+        if mixed {
+            assert!(h.query_by_label("Disconnect and Move").is_some(), "schematic symbol menu ({case})");
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let prefix = format!("canvas_menu:{}:schematic:symbol:", other.0);
+                assert!(
+                    targets.iter().any(|target| target.name.starts_with(&prefix) && target.name.ends_with(":Disconnect and Move")),
+                    "routed schematic symbol menu automation target ({case})"
+                );
+            }
+        } else {
+            assert!(
+                h.query_by_label("Footprint Properties…").is_some() || h.query_by_label("Pad Properties…").is_some(),
+                "board properties menu ({case})"
+            );
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let prefix = format!("canvas_menu:{}:board:", other.0);
+                assert!(
+                    targets
+                        .iter()
+                        .any(|target| target.name == format!("{prefix}Footprint Properties…") || target.name == format!("{prefix}Pad Properties…")),
+                    "routed board properties menu automation target ({case})"
+                );
+            }
+        }
+    }
+    assert!(screen(&h, other, a_at, other_rect).distance(expected_peer) < 0.01, "unexpected peer camera offset ({case})");
+    assert_eq!(h.state().message, None);
+    assert!(!h.state().views.view(owner).unwrap().board.movement.active(), "owner drag cleared ({case})");
+    assert_eq!(h.state().views.active.id(), if clicked { other } else { owner }, "final focus ({case})");
+    if clicked && !drop_first {
+        assert_eq!(h.state().session.revision(), revision, "ordinary focus transfer cancels the suspended edit ({case})");
+        assert_eq!(footprint_poses(&h), before);
+        let retained = tracks(&h).into_iter().find(|t| t.id == track).unwrap();
+        assert_eq!((retained.start, retained.end), (old_track.start, old_track.end));
+        return;
+    }
+    assert_eq!(h.state().session.revision(), revision + 1, "Primary release commits once ({case})");
+    let after = footprint_poses(&h);
+    for (id, position) in before {
+        assert!(after.contains(&(id, shifted(position, GROUP_DRAG_DELTA))));
+    }
+    let new_track = tracks(&h).into_iter().find(|t| t.id == track).unwrap();
+    assert_eq!((new_track.start, new_track.end), (shifted(old_track.start, GROUP_DRAG_DELTA), shifted(old_track.end, GROUP_DRAG_DELTA)));
+}
+
+struct SplitSchematicFixture<'a> {
+    h: Harness<'a, PcbApp>,
+    owner: crate::ViewId,
+    other: crate::ViewId,
+    other_rect: egui::Rect,
+    start: egui::Pos2,
+    end: egui::Pos2,
+    items: [(egui::Pos2, String, &'static str); 3],
+}
+
+/// Set up a split Board + Schematic harness with one net label, one sheet text note and one
+/// sheet symbol on the schematic pane so routed peer context menus can target each handler.
+fn split_board_and_schematic_items<'a>() -> SplitSchematicFixture<'a> {
+    let (mut h, track, _, _) = group_drag_board();
+    h.set_size(egui::vec2(1600., 1000.));
+    h.state_mut().preferences.navigation.right_drag_pan = true;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        h.state_mut().automation.observing = true;
+    }
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let rev = h.state().session.revision();
+    h.state_mut().run("schematic.place_net_label", &json!({"name":"SENSE","style":"local","x_nm":0,"y_nm":-6*grid,"expected_revision":rev}));
+    assert_eq!(h.state().message, None);
+    let rev = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::sheet_text::ADD, &json!({"text":"NOTE","x_nm":6*grid,"y_nm":-6*grid,"expected_revision":rev}));
+    assert_eq!(h.state().message, None);
+    let rev = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::hierarchy::CREATE_CHILD, &json!({"name":"Power","x_nm":-8*grid,"y_nm":4*grid,"expected_revision":rev}));
+    assert_eq!(h.state().message, None);
+    let ctx = h.ctx.clone();
+    h.state_mut().split_editors(&ctx, true);
+    let owner = h.state().views.active.id();
+    let other = h.state().views.hosts[&h.state().views.host].layout.visible_views().into_iter().find(|id| *id != owner).unwrap();
+    {
+        let app = h.state_mut();
+        app.views.switch_workspace(other, crate::Workspace::Schematic, &app.session);
+    }
+    let [(a, a_at), (b, _)] = footprint_pair(&h);
+    h.state_mut().select_board_items(pcbcraft_engine::board::clipboard::BoardSelection {
+        footprints: BTreeSet::from([a, b]),
+        tracks: BTreeSet::from([track]),
+        ..Default::default()
+    });
+    h.run();
+    h.state_mut().fit_view(owner);
+    h.run();
+    let owner_rect = h.get_by_label(&format!("PCB canvas {}", owner.0 + 1)).rect();
+    let other_rect = h.get_by_label(&format!("Schematic canvas {}", other.0 + 1)).rect();
+    let owner_cam = h.state().views.view(owner).unwrap().camera.clone();
+    let other_cam = h.state().views.view(other).unwrap().camera.clone();
+    let start = owner_cam.screen(a_at, owner_rect);
+    let end = owner_cam.screen(shifted(a_at, GROUP_DRAG_DELTA), owner_rect);
+    assert!(
+        !h.state().views.view(owner).unwrap().canvas_cards.iter().any(|card| card.contains(start) || card.contains(end)),
+        "board drag endpoints must be clear of floating cards"
+    );
+    let (label_pos, label_id, text_pos, text_id, block_pos, block_id) = {
+        let project = h.state().session.project().unwrap();
+        let label = project.net_labels().last().unwrap();
+        let label_pos = pcbcraft_chrome::net_label::bounds(
+            &h.ctx.debug_painter(),
+            other_cam.screen(label.at, other_rect),
+            &label.name,
+            pcbcraft_chrome::net_label::Style::Local,
+            label.rotation,
+            other_cam.unit_step(),
+        )
+        .center();
+        let text = project.texts().last().unwrap();
+        let text_pos = crate::sheet_text::bounds(&h.ctx, &other_cam, other_rect, text).center();
+        let block = project.sheet_symbols().last().unwrap();
+        let block_size = project.sheet_symbol_size(block);
+        let block_pos = other_cam.screen(Point { x_nm: block.at.x_nm + block_size.x_nm / 2, y_nm: block.at.y_nm + block_size.y_nm / 2 }, other_rect);
+        (label_pos, label.id, text_pos, text.id, block_pos, block.id)
+    };
+    assert!(other_rect.contains(label_pos) && other_rect.contains(text_pos) && other_rect.contains(block_pos));
+    let items = [
+        (label_pos, format!("canvas_menu:{}:schematic:net_label:{label_id}:Delete Net Label", other.0), "Delete Net Label"),
+        (text_pos, format!("canvas_menu:{}:schematic:text:{text_id}:Delete Text", other.0), "Delete Text"),
+        (block_pos, format!("canvas_menu:{}:schematic:hierarchy:sheet-symbol-{block_id}:Remove Sheet Symbol", other.0), "Remove Sheet Symbol"),
+    ];
+    SplitSchematicFixture { h, owner, other, other_rect, start, end, items }
+}
+
+/// Prior normal right-clicks on net labels, sheet text or hierarchy items must not leave stale
+/// temp menu targets that hijack a later routed split-peer symbol menu on subsequent frames.
+#[test]
+fn split_group_drag_routed_schematic_context_menus_do_not_hijack_stale_items() {
+    use egui::{Event, PointerButton};
+    let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+    for index in 0..3 {
+        let SplitSchematicFixture { mut h, owner, other, other_rect, start, end, items } = split_board_and_schematic_items();
+        let (item_pos, item_target, item_label) = &items[index];
+        let _ = item_target;
+        let symbol_pos = h.state().views.view(other).unwrap().camera.screen(Point { x_nm: 10_000_000, y_nm: 0 }, other_rect);
+        assert!(other_rect.contains(symbol_pos));
+        let ctx = h.ctx.clone();
+        h.state_mut().activate_editor(&ctx, other);
+        h.run();
+        h.hover_at(*item_pos);
+        h.run();
+        h.input_mut().events.extend([
+            Event::PointerMoved(*item_pos),
+            button(*item_pos, PointerButton::Secondary, true),
+            button(*item_pos, PointerButton::Secondary, false),
+        ]);
+        h.run();
+        assert!(h.query_by_label(item_label).is_some(), "normal right-click opens {item_label}");
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(pcbcraft_chrome::automation::targets(&h.ctx).iter().any(|t| t.name == *item_target), "missing {item_target}");
+        h.key_press(Key::Escape);
+        h.run();
+        assert!(!egui::Popup::is_any_open(&h.ctx), "Escape closes {item_label}");
+
+        let ctx = h.ctx.clone();
+        h.state_mut().activate_editor(&ctx, owner);
+        h.run();
+        h.hover_at(start);
+        h.run();
+        h.drag_at(start);
+        h.run();
+        h.hover_at(end);
+        h.run();
+        assert!(h.state().views.active.board.movement.active());
+        h.input_mut().events.extend([
+            Event::PointerMoved(end),
+            button(end, PointerButton::Primary, false),
+            Event::PointerMoved(symbol_pos),
+            button(symbol_pos, PointerButton::Secondary, true),
+            button(symbol_pos, PointerButton::Secondary, false),
+        ]);
+        // Step the delivery frame itself: focus transfers and the routed click opens the popup
+        // (egui runs its sizing pass on the opening frame, before widgets become visible).
+        h.step();
+        assert_eq!(h.state().views.active.id(), other, "routed click activates peer on delivery frame after {item_label}");
+        assert!(egui::Popup::is_any_open(&h.ctx), "routed click opens popup on delivery frame after {item_label}");
+        assert!(h.query_by_label(item_label).is_none(), "stale {item_label} appeared on delivery frame");
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(
+            pcbcraft_chrome::automation::targets(&h.ctx).iter().all(|t| t.name != *item_target),
+            "stale target {item_target} appeared on delivery frame"
+        );
+        for frame in 1..=2 {
+            h.step();
+            assert!(h.query_by_label("Disconnect and Move").is_some(), "symbol menu persists on visible frame {frame} after {item_label}");
+            assert!(h.query_by_label(item_label).is_none(), "stale {item_label} hijacked symbol menu on visible frame {frame}");
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let prefix = format!("canvas_menu:{}:schematic:symbol:", other.0);
+                let targets = pcbcraft_chrome::automation::targets(&h.ctx);
+                assert!(
+                    targets.iter().any(|t| t.name.starts_with(&prefix) && t.name.ends_with(":Disconnect and Move")),
+                    "symbol target missing on visible frame {frame} after {item_label}"
+                );
+                assert!(targets.iter().all(|t| t.name != *item_target), "stale target {item_target} reappeared on visible frame {frame}");
+            }
+        }
+    }
+}
+
+/// A routed split-peer secondary click landing directly on a net label, sheet text or sheet
+/// symbol opens that handler's named context menu and keeps it open across subsequent frames.
+#[test]
+fn split_group_drag_routed_secondary_click_opens_schematic_item_menus() {
+    use egui::{Event, PointerButton};
+    let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+    for index in 0..3 {
+        let SplitSchematicFixture { mut h, owner, other, start, end, items, .. } = split_board_and_schematic_items();
+        let (item_pos, item_target, item_label) = &items[index];
+        let _ = item_target;
+        let ctx = h.ctx.clone();
+        h.state_mut().activate_editor(&ctx, owner);
+        h.run();
+        h.hover_at(start);
+        h.run();
+        h.drag_at(start);
+        h.run();
+        h.hover_at(end);
+        h.run();
+        assert!(h.state().views.active.board.movement.active());
+        h.input_mut().events.extend([
+            Event::PointerMoved(end),
+            button(end, PointerButton::Primary, false),
+            Event::PointerMoved(*item_pos),
+            button(*item_pos, PointerButton::Secondary, true),
+            button(*item_pos, PointerButton::Secondary, false),
+        ]);
+        // Step the delivery frame itself: focus transfers and the routed click opens the popup
+        // (egui runs its sizing pass on the opening frame, before widgets become visible).
+        h.step();
+        assert_eq!(h.state().views.active.id(), other, "routed click activates peer on delivery frame for {item_label}");
+        assert!(egui::Popup::is_any_open(&h.ctx), "routed click opens popup on delivery frame for {item_label}");
+        for frame in 1..=2 {
+            h.step();
+            assert!(h.query_by_label(item_label).is_some(), "routed click opens {item_label} on visible frame {frame}");
+            #[cfg(not(target_arch = "wasm32"))]
+            assert!(
+                pcbcraft_chrome::automation::targets(&h.ctx).iter().any(|t| t.name == *item_target),
+                "routed target {item_target} missing on visible frame {frame}"
+            );
+        }
+    }
+}
+
+/// A routed net-label menu closes when undo or delete removes its label, without falling
+/// through to the generic schematic menu; a later right-click opens a new menu normally.
+#[test]
+fn split_group_drag_routed_net_label_menu_closes_when_its_label_disappears() {
+    use egui::{Event, PointerButton};
+    let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+    let SplitSchematicFixture { mut h, owner, other, start, end, items, .. } = split_board_and_schematic_items();
+    let (label_pos, _, label_item) = &items[0];
+    let (text_pos, _, text_item) = &items[1];
+    let label = h.state().session.project().unwrap().net_labels().last().unwrap().object_id();
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, owner);
+    h.run();
+    h.hover_at(start);
+    h.run();
+    h.drag_at(start);
+    h.run();
+    h.hover_at(end);
+    h.run();
+    assert!(h.state().views.active.board.movement.active());
+    h.input_mut().events.extend([
+        Event::PointerMoved(end),
+        button(end, PointerButton::Primary, false),
+        Event::PointerMoved(*label_pos),
+        button(*label_pos, PointerButton::Secondary, true),
+        button(*label_pos, PointerButton::Secondary, false),
+    ]);
+    h.step();
+    h.step();
+    assert_eq!(h.state().views.active.id(), other);
+    assert!(h.query_by_label(label_item).is_some(), "routed click opens the net-label menu");
+    let rev = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::net_labels::DELETE, &json!({"id":label,"expected_revision":rev}));
+    assert_eq!(h.state().message, None);
+    assert!(h.state().session.project().unwrap().net_labels().iter().all(|l| l.object_id() != label), "the label is gone");
+    for frame in 1..=2 {
+        h.step();
+        assert!(!egui::Popup::is_any_open(&h.ctx), "the orphaned menu closes on frame {frame}");
+        assert!(h.query_by_label(label_item).is_none(), "no stale net-label rows on frame {frame}");
+    }
+    h.hover_at(*text_pos);
+    h.run();
+    h.input_mut().events.extend([
+        Event::PointerMoved(*text_pos),
+        button(*text_pos, PointerButton::Secondary, true),
+        button(*text_pos, PointerButton::Secondary, false),
+    ]);
+    h.run();
+    assert!(h.query_by_label(text_item).is_some(), "a later right-click opens its menu normally");
+}
+
+/// An explicit routed peer pan clears any pending Fit request on that peer so the pan survives
+/// the peer's subsequent `navigate_board` pass.
+#[test]
+fn split_peer_pan_clears_pending_fit() {
+    use egui::{Event, PointerButton};
+    let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+    let (mut h, track, _, _) = group_drag_board();
+    h.set_size(egui::vec2(1600., 1000.));
+    h.state_mut().preferences.navigation.right_drag_pan = true;
+    let ctx = h.ctx.clone();
+    h.state_mut().split_editors(&ctx, true);
+    let owner = h.state().views.active.id();
+    let other = h.state().views.hosts[&h.state().views.host].layout.visible_views().into_iter().find(|id| *id != owner).unwrap();
+    {
+        let app = h.state_mut();
+        app.views.switch_workspace(other, crate::Workspace::Board, &app.session);
+    }
+    let [(a, a_at), (b, _)] = footprint_pair(&h);
+    h.state_mut().select_board_items(pcbcraft_engine::board::clipboard::BoardSelection {
+        footprints: BTreeSet::from([a, b]),
+        tracks: BTreeSet::from([track]),
+        ..Default::default()
+    });
+    h.run();
+    h.state_mut().fit_view(owner);
+    h.state_mut().fit_view(other);
+    h.run();
+    let owner_rect = h.get_by_label(&format!("PCB canvas {}", owner.0 + 1)).rect();
+    let other_rect = h.get_by_label(&format!("PCB canvas {}", other.0 + 1)).rect();
+    let screen = |h: &Harness<'_, PcbApp>, id, point, rect| h.state().views.view(id).unwrap().camera.screen(point, rect);
+    let start = screen(&h, owner, a_at, owner_rect);
+    let end = screen(&h, owner, shifted(a_at, GROUP_DRAG_DELTA), owner_rect);
+    h.hover_at(start);
+    h.run();
+    h.drag_at(start);
+    h.run();
+    h.hover_at(end);
+    h.run();
+    assert!(h.state().views.active.board.movement.active());
+
+    let other_before = screen(&h, other, a_at, other_rect);
+    let delta = egui::vec2(45., 32.);
+    let pan_start = other_rect.center();
+    let pan_end = pan_start + delta;
+    h.hover_at(pan_start);
+    h.run();
+    h.state_mut().fit_view(other);
+    h.input_mut().events.extend([
+        button(pan_start, PointerButton::Secondary, true),
+        Event::PointerMoved(pan_end),
+        button(pan_end, PointerButton::Secondary, false),
+    ]);
+    h.run();
+    assert!(screen(&h, other, a_at, other_rect).distance(other_before + delta) < 0.01, "pending Fit must not discard the routed peer pan");
+    assert!(h.state().views.view(owner).unwrap().board.movement.held_source().is_some());
+}
+
+/// If Undo removes a sheet symbol while its hierarchy context menu is open, the popup closes
+/// instead of falling through to the schematic canvas context menu handler.
+#[test]
+fn hierarchy_context_menu_closes_when_target_is_removed_by_undo() {
+    use egui::{Event, PointerButton};
+    let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+    let SplitSchematicFixture { mut h, other, items, .. } = split_board_and_schematic_items();
+    let (block_pos, _, block_label) = &items[2];
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, other);
+    h.run();
+    h.hover_at(*block_pos);
+    h.run();
+    h.input_mut().events.extend([
+        Event::PointerMoved(*block_pos),
+        button(*block_pos, PointerButton::Secondary, true),
+        button(*block_pos, PointerButton::Secondary, false),
+    ]);
+    h.run();
+    assert!(h.query_by_label(block_label).is_some(), "hierarchy menu opened");
+    assert!(egui::Popup::is_any_open(&h.ctx));
+
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    assert!(!egui::Popup::is_any_open(&h.ctx), "removing the target closes the hierarchy menu popup");
+    assert!(h.query_by_label(block_label).is_none());
+    assert!(h.query_by_label("Paste").is_none(), "must not fall through to the schematic canvas menu");
+    assert!(h.query_by_label("Disconnect and Move").is_none());
+}
+
+/// A routed secondary click cancels active `Tool::Text` placement in `sheet_text::input`,
+/// matching a local secondary click even when `response.secondary_clicked()` is false.
+#[test]
+fn routed_secondary_click_cancels_text_placement() {
+    let mut h = harness();
+    new_project(&mut h);
+    let project = h.state().session.snapshot().unwrap();
+    let view = h.state().views.active.id();
+    let camera = h.state().views.active.camera.clone();
+    let filters = h.state().views.active.filters;
+    let selection = pcbcraft_engine::selection::Selection::default();
+    let tool = crate::schematic_canvas::Tool::Text {
+        text: pcbcraft_engine::sheet_text::Text {
+            id: 0,
+            text: "Peer placement note".into(),
+            at: Point { x_nm: 0, y_nm: 0 },
+            rotation: 0,
+            height_nm: pcbcraft_engine::sheet_text::DEFAULT_HEIGHT_NM,
+            align: pcbcraft_engine::schematic::TextAlign::Start,
+        },
+        revision: 0,
+    };
+    let ctx = egui::Context::default();
+    let rect = egui::Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(400., 300.));
+    let mut without_routed = None;
+    let mut output = ctx.run_ui(Default::default(), |ui| {
+        let response = ui.allocate_rect(rect, egui::Sense::click());
+        without_routed = crate::sheet_text::input(ui, &response, view, rect, &camera, &project, Some(&tool), true, &selection, None, filters);
+    });
+    output.textures_delta.clear();
+    assert!(matches!(without_routed, Some(None)), "idle frame keeps text placement active");
+
+    let mut with_routed = None;
+    let mut output = ctx.run_ui(Default::default(), |ui| {
+        let response = ui.allocate_rect(rect, egui::Sense::click());
+        assert!(!response.secondary_clicked());
+        let key = crate::editor_workspace::routed_click_key(ui.ctx());
+        ui.data_mut(|data| data.insert_temp(key, rect.center()));
+        with_routed = crate::sheet_text::input(ui, &response, view, rect, &camera, &project, Some(&tool), true, &selection, None, filters);
+    });
+    output.textures_delta.clear();
+    assert!(matches!(with_routed, Some(Some(crate::schematic_canvas::Click::TextCancel))), "routed secondary click cancels Tool::Text placement");
+}
+
 /// Properties shows a selected track's width in the display units (millimeters here); typing a
 /// new width and pressing Enter sets it through the shared command in one edit.
 #[test]
@@ -2146,6 +3070,1068 @@ fn drc_shows_and_focuses_an_existing_short() {
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
+
+/// A pad clearance finding on a large multi-pad footprint selects the owning footprint and track
+/// for editing (preserving #832), frames tightly around only the involved pad and track rather
+/// than the whole 40 mm footprint, keeps distant pads outside the view, and edits nothing.
+#[test]
+fn drc_pad_finding_frames_only_pad_and_track_tighter_than_whole_footprint() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let mut footprint: Value = serde_json::from_str(include_str!("../../../../examples/native-parts/footprints/resistor-0603.json")).unwrap();
+    footprint["id"] = json!("wide-40mm");
+    footprint["name"] = json!("Wide 40mm Test");
+    footprint["pads"][0]["center"] = json!({"x_nm": -20_000_000, "y_nm": 0});
+    footprint["pads"][1]["center"] = json!({"x_nm": 20_000_000, "y_nm": 0});
+    footprint["graphics"][0]["width_nm"] = json!(41_000_000);
+    footprint["graphics"][1]["width_nm"] = json!(42_000_000);
+    let documents = pcbcraft_engine::library::sources::Documents::from([
+        ("library.json".into(), include_str!("../../../../examples/native-parts/library.json").into()),
+        ("footprints/wide-40mm.json".into(), footprint.to_string()),
+    ]);
+    h.state_mut().session.execute("library.load_source", &json!({"source":"wide-40mm","documents":documents})).unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":revision}));
+    let component = h.state().session.project().unwrap().components().next().unwrap().id();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ASSIGN_FOOTPRINT,
+        &json!({
+            "component":component,"library":"parts-demo","definition":"wide-40mm","definition_revision":1,
+            "mapping":{"1":"1","2":"2"},"expected_revision":revision
+        }),
+    );
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":revision}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    let top = layer_named(&h, "Top");
+    let track_ends = [Point { x_nm: -19_450_000, y_nm: 0 }, Point { x_nm: -18_000_000, y_nm: 0 }];
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":250_000,"points":track_ends,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.run();
+
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    let (fp_id, track_id, pad1_center, pad2_center) = {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        let fp = board.footprints().next().unwrap();
+        let pad1 = fp.pads.iter().find(|pad| pad.number == "1").unwrap().center;
+        let pad2 = fp.pads.iter().find(|pad| pad.number == "2").unwrap().center;
+        (fp.id, board.tracks()[0].id, pad1, pad2)
+    };
+    let far = Point { x_nm: 150_000_000, y_nm: 150_000_000 };
+    h.state_mut().views.active.camera.center_on(far);
+    h.run();
+    let whole_footprint_zoom = {
+        let app = h.state();
+        let board = app.session.project().unwrap().boards().next().unwrap();
+        let mut probe = app.views.active.camera.clone();
+        let whole = pcbcraft_engine::board::clipboard::BoardSelection {
+            footprints: BTreeSet::from([fp_id.clone()]),
+            tracks: BTreeSet::from([track_id]),
+            ..Default::default()
+        };
+        assert!(probe.zoom_to_board_selection(board, &whole));
+        probe.zoom()
+    };
+    let state = |h: &Harness<'_, PcbApp>| {
+        let app = h.state();
+        (
+            app.session.revision(),
+            app.files.dirty(&app.session),
+            app.session.available("edit.undo"),
+            encode_documents(app.session.snapshot().unwrap()).unwrap(),
+        )
+    };
+    let before = state(&h);
+
+    h.get_all_by_label_contains("Clearance ·").next().unwrap().click();
+    h.run();
+    let app = h.state();
+    assert_eq!(app.views.active.board.selection, BTreeSet::from([fp_id]), "owning footprint stays selected for editing");
+    assert_eq!(app.views.active.board.tracks.selected, BTreeSet::from([track_id]), "adjacent track stays selected for editing");
+    let camera = &app.views.active.camera;
+    assert!(camera_shows(camera, pad1_center), "involved pad 1 is framed");
+    assert!(track_ends.iter().all(|&end| camera_shows(camera, end)), "adjacent track is framed");
+    assert!(!camera_shows(camera, pad2_center), "distant pad 2 stays outside tight pad framing");
+    assert!(camera.zoom() > whole_footprint_zoom, "pad framing zoom {} must exceed whole-footprint zoom {whole_footprint_zoom}", camera.zoom());
+    assert!(camera.zoom() <= 8.0, "framing keeps Zoom to selection's limit: {}", camera.zoom());
+    assert_eq!(state(&h), before, "focusing a pad finding edits nothing");
+}
+
+/// A DRC finding referencing an arc track UUID frames the arc's full geometric extent rather
+/// than centering on its marker point alone, without adding the arc to editable selection.
+#[test]
+fn drc_arc_track_finding_frames_arc_extent_without_selecting_arc() {
+    use pcbcraft_engine::board::arc::{ArcTrack, Direction, SET_ARCS, geometry::ArcGeometry};
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let (board_id, top_id) = {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        let top = board.layers().into_iter().find(|layer| layer.name == "Top").unwrap().id;
+        (board.target.board, top)
+    };
+    // Narrower than the default minimum track width, spanning a 15 mm radius quarter-circle.
+    let arc = ArcTrack {
+        id: Uuid::from_u128(0xdead_beef),
+        layer: top_id,
+        width_nm: 50_000,
+        center: Point { x_nm: 40_000_000, y_nm: 30_000_000 },
+        start: Point { x_nm: 55_000_000, y_nm: 30_000_000 },
+        end: Point { x_nm: 40_000_000, y_nm: 45_000_000 },
+        direction: Direction::Clockwise,
+    };
+    let midpoint = ArcGeometry::from_track(&arc).unwrap().midpoint();
+    let revision = h.state().session.revision();
+    h.state_mut().run(SET_ARCS, &json!({"board":board_id,"arcs":[arc.clone()],"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.run();
+
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    h.state_mut().views.active.camera.set_zoom(8.0);
+    h.state_mut().views.active.camera.center_on(Point { x_nm: -100_000_000, y_nm: -100_000_000 });
+    h.run();
+    let before = (
+        h.state().session.revision(),
+        h.state().files.dirty(&h.state().session),
+        h.state().session.available("edit.undo"),
+        encode_documents(h.state().session.snapshot().unwrap()).unwrap(),
+    );
+
+    h.get_all_by_label_contains("Track width ·").next().unwrap().click();
+    h.run();
+    let app = h.state();
+    assert!(!crate::board_clipboard::any_selected(&app.views.active.board), "arc track is never added to editable selection");
+    let camera = &app.views.active.camera;
+    for point in [arc.start, midpoint, arc.end] {
+        assert!(camera_shows(camera, point), "arc point {point:?} must be framed");
+    }
+    assert!(camera.zoom() < 8.0, "framing a 15 mm arc zooms out to fit its extent, got {}", camera.zoom());
+    let after = (
+        app.session.revision(),
+        app.files.dirty(&app.session),
+        app.session.available("edit.undo"),
+        encode_documents(app.session.snapshot().unwrap()).unwrap(),
+    );
+    assert_eq!(after, before, "focusing an arc finding edits nothing");
+}
+
+/// Focusing a finding on a hidden Bottom track or Bottom SMD pad frames the location, keeps
+/// `hidden_layers` and project state unchanged, does not clobber `board.filter_hint`, surfaces a
+/// read-only cue naming "Bottom" (even when collapsed), and clears on visible focus or rerun.
+#[test]
+fn drc_hidden_layer_cue_for_bottom_track_and_bottom_smd_pad() {
+    let mut h = routable();
+    let top = layer_named(&h, "Top");
+    let bottom = layer_named(&h, "Bottom");
+    let footprints: Vec<_> = {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        board.footprints().map(|fp| (fp.id, fp.position)).collect()
+    };
+    for (id, pos) in &footprints {
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+            &json!({"footprint":id,"x_nm":pos.x_nm,"y_nm":pos.y_nm,"rotation":0,"side":"back","expected_revision":revision}),
+        );
+        assert_eq!(h.state().message, None);
+    }
+    let bottom_ends = [Point { x_nm: 30_000_000, y_nm: 20_000_000 }, Point { x_nm: 35_000_000, y_nm: 20_000_000 }];
+    let top_ends = [Point { x_nm: 30_000_000, y_nm: -20_000_000 }, Point { x_nm: 35_000_000, y_nm: -20_000_000 }];
+    for (layer, ends, width) in [(&bottom, bottom_ends, 50_000), (&top, top_ends, 60_000)] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":width,"points":ends,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    h.state_mut().views.active.board.hidden_layers.insert(bottom.clone());
+    h.state_mut().views.active.filters.tracks = false;
+    h.state_mut().views.active.camera.center_on(Point { x_nm: -150_000_000, y_nm: -150_000_000 });
+    h.run();
+    let hidden_before = h.state().views.active.board.hidden_layers.clone();
+    let state = |h: &Harness<'_, PcbApp>| {
+        let app = h.state();
+        (
+            app.session.revision(),
+            app.files.dirty(&app.session),
+            app.session.available("edit.undo"),
+            encode_documents(app.session.snapshot().unwrap()).unwrap(),
+        )
+    };
+    let before = state(&h);
+
+    let board = h.state().views.active.board.target.unwrap();
+    let report = h.state().session.check_design(&json!({"board":board.board})).unwrap();
+    let violations = report["violations"].as_array().unwrap();
+    let (bottom_track, top_track) = {
+        let view = h.state().session.project().unwrap().board_view(board).unwrap();
+        let bottom_track = view.tracks().iter().find(|t| t.layer.to_string() == bottom).unwrap().id.to_string();
+        let top_track = view.tracks().iter().find(|t| t.layer.to_string() == top).unwrap().id.to_string();
+        (bottom_track, top_track)
+    };
+    let msg_for = |id: &str| {
+        violations.iter().find(|v| v["kind"] == "track_width" && v["items"] == json!([id])).unwrap()["message"].as_str().unwrap().to_owned()
+    };
+    let (bottom_track_msg, top_track_msg) = (msg_for(&bottom_track), msg_for(&top_track));
+
+    // 1. Focus the hidden Bottom track with the Tracks selection filter disabled.
+    h.get_by_label(&format!("Track width · {bottom_track_msg}")).click();
+    h.run();
+    assert!(bottom_ends.iter().all(|&end| camera_shows(&h.state().views.active.camera, end)), "hidden Bottom track is still framed");
+    assert_eq!(h.state().views.active.board.hidden_layers, hidden_before, "focus never auto-unhides layers");
+    assert_eq!(state(&h), before, "focus edits nothing");
+    assert!(h.state().views.active.board.filter_hint.is_some(), "selection filter hint is not clobbered");
+    assert!(h.query_by_label_contains("Finding includes objects on hidden layer(s): Bottom.").is_some(), "hidden Bottom cue is shown");
+
+    // 2. Focus a visible Top track: hidden-layer cue clears.
+    h.get_by_label(&format!("Track width · {top_track_msg}")).click();
+    h.run();
+    assert!(top_ends.iter().all(|&end| camera_shows(&h.state().views.active.camera, end)), "visible Top track is framed");
+    assert!(h.query_by_label_contains("hidden layer(s)").is_none(), "cue clears when focused finding has no hidden objects");
+
+    // 3. Focus the Unconnected finding between the two Bottom SMD pads.
+    h.state_mut().views.active.camera.center_on(Point { x_nm: -150_000_000, y_nm: -150_000_000 });
+    h.run();
+    h.get_all_by_label_contains("Unconnected · Unrouted connection").next().unwrap().click();
+    h.run();
+    assert!(footprints.iter().all(|(_, pos)| camera_shows(&h.state().views.active.camera, *pos)), "hidden Bottom SMD pads are framed");
+    assert_eq!(h.state().views.active.board.hidden_layers, hidden_before, "pad focus never auto-unhides layers");
+    assert_eq!(state(&h), before);
+    assert!(h.query_by_label_contains("Finding includes objects on hidden layer(s): Bottom.").is_some(), "hidden Bottom SMD pad cue is shown");
+
+    // 4. Collapsing the DRC card keeps the cue visible in the status bar; rerunning clears it.
+    click(&mut h, "Collapse DRC");
+    assert!(h.query_by_label_contains("Finding includes objects on hidden layer(s): Bottom.").is_some(), "cue stays visible when collapsed");
+    click(&mut h, "Expand DRC");
+    click(&mut h, "Run again");
+    finish_drc(&mut h);
+    assert!(h.query_by_label_contains("hidden layer(s)").is_none(), "rerunning DRC clears the cue");
+}
+
+/// Toggling layer visibility in the Layers panel refreshes the focused finding's hidden-layer cue
+/// in both the expanded DRC card and the collapsed status bar without changing the project revision.
+#[test]
+fn drc_hidden_layer_cue_refreshes_on_layer_visibility_toggle() {
+    let mut h = routable();
+    let bottom = layer_named(&h, "Bottom");
+    let bottom_ends = [Point { x_nm: 30_000_000, y_nm: 20_000_000 }, Point { x_nm: 35_000_000, y_nm: 20_000_000 }];
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":bottom,"width_nm":50_000,"points":bottom_ends,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    click(&mut h, "Show layer Bottom");
+    assert!(h.state().views.active.board.hidden_layers.contains(&bottom));
+    let state = |h: &Harness<'_, PcbApp>| {
+        let app = h.state();
+        (
+            app.session.revision(),
+            app.files.dirty(&app.session),
+            app.session.available("edit.undo"),
+            encode_documents(app.session.snapshot().unwrap()).unwrap(),
+        )
+    };
+    let before = state(&h);
+
+    h.get_all_by_label_contains("Track width ·").next().unwrap().click();
+    h.run();
+    assert!(h.query_by_label_contains("Finding includes objects on hidden layer(s): Bottom.").is_some());
+
+    // Expanded DRC card: showing Bottom clears the cue, hiding it again restores it.
+    click(&mut h, "Show layer Bottom");
+    assert!(!h.state().views.active.board.hidden_layers.contains(&bottom));
+    assert!(h.query_by_label_contains("hidden layer(s)").is_none(), "showing Bottom clears expanded DRC cue");
+    assert_eq!(state(&h), before);
+
+    click(&mut h, "Show layer Bottom");
+    assert!(h.state().views.active.board.hidden_layers.contains(&bottom));
+    assert!(
+        h.query_by_label_contains("Finding includes objects on hidden layer(s): Bottom.").is_some(),
+        "hiding Bottom again restores expanded DRC cue"
+    );
+    assert_eq!(state(&h), before);
+
+    // Collapsed status bar: showing Bottom clears the cue, hiding it again restores it.
+    click(&mut h, "Collapse DRC");
+    assert!(
+        h.query_by_label_contains("Finding includes objects on hidden layer(s): Bottom.").is_some(),
+        "collapsed status bar shows hidden-layer cue"
+    );
+    click(&mut h, "Show layer Bottom");
+    assert!(!h.state().views.active.board.hidden_layers.contains(&bottom));
+    assert!(h.query_by_label_contains("hidden layer(s)").is_none(), "showing Bottom clears collapsed status cue");
+    assert_eq!(state(&h), before);
+
+    click(&mut h, "Show layer Bottom");
+    assert!(h.state().views.active.board.hidden_layers.contains(&bottom));
+    assert!(
+        h.query_by_label_contains("Finding includes objects on hidden layer(s): Bottom.").is_some(),
+        "hiding Bottom again restores collapsed status cue"
+    );
+    assert_eq!(state(&h), before);
+}
+
+/// Clicking a finding while floating panels leave no uncovered canvas queues a deferred frame
+/// request with a narrow-view hint instead of dropping to point-only centering, then frames
+/// cleanly as soon as the DRC card is collapsed or the pane widens.
+#[test]
+fn drc_narrow_pane_defers_framing_until_space_clears() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let top = layer_named(&h, "Top");
+    let base = [Point { x_nm: 40_000_000, y_nm: 30_000_000 }, Point { x_nm: 45_000_000, y_nm: 30_000_000 }];
+    // Add enough narrow tracks with distinct widths so the expanded DRC card fills the column
+    // height below Properties and every finding row has a unique label.
+    for row in 0..24_i64 {
+        let y = base[0].y_nm + row * 2_000_000;
+        let width_nm = 50_000 + row * 1_000;
+        let points = [Point { x_nm: base[0].x_nm, y_nm: y }, Point { x_nm: base[1].x_nm, y_nm: y }];
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    {
+        use pcbcraft_chrome::editor::DockSide;
+        let app = h.state_mut();
+        let origin = app.views.active.id();
+        let peer = app.views.open_at(origin, Some(DockSide::Right)).unwrap();
+        let pcb = app.views.open_at(peer, Some(DockSide::Right)).unwrap();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+        app.views.bind(pcb);
+    }
+    h.run();
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    click(&mut h, "Collapse Properties");
+    let board = h.state().views.active.board.target.unwrap();
+    let report = h.state().session.check_design(&json!({"board":board.board})).unwrap();
+    let target = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "track_width").unwrap();
+    let track_id = target["items"][0].as_str().unwrap().to_owned();
+    let ends = {
+        let view = h.state().session.project().unwrap().board_view(board).unwrap();
+        let track = view.tracks().iter().find(|track| track.id.to_string() == track_id).unwrap();
+        [track.start, track.end]
+    };
+    let msg = target["message"].as_str().unwrap().to_owned();
+    let label = format!("Track width · {msg}");
+
+    // Narrow the window so the right-hand Properties + DRC column completely covers the rightmost
+    // PCB column while keeping the 300 pt DRC card tall enough for its top finding rows to be clicked.
+    h.set_size(egui::vec2(960., 460.));
+    h.run();
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    h.state_mut().views.active.camera.set_zoom(1.0);
+    h.state_mut().views.active.camera.center_on(origin);
+    h.run();
+    let active = h.state().views.active.id();
+    let pcb_rect = h.state().views.hosts[&h.state().views.host].rects.iter().find_map(|&(id, rect)| (id == active).then_some(rect)).unwrap();
+    let mut canvas = pcb_rect;
+    canvas.min.y += pcbcraft_chrome::editor::header_height();
+    assert!(
+        !pcbcraft_chrome::workspace::catalog::uncovered(canvas, &h.state().views.active.canvas_cards).is_positive(),
+        "narrow pane must leave no uncovered canvas (canvas={canvas:?}, drc={:?}, cards={:?})",
+        h.state().views.active.board.drc.rect,
+        h.state().views.active.canvas_cards,
+    );
+    assert!(!ends.iter().any(|&end| camera_shows(&h.state().views.active.camera, end)), "no uncovered canvas while narrow");
+
+    // 1. Clicking the finding defers framing instead of dropping to point-only centering.
+    h.get_by_label(&label).click();
+    h.run();
+    assert!(
+        h.state().views.active.camera.has_pending_frame(),
+        "narrow pane queues request_frame (canvas={canvas:?}, drc={:?}, cards={:?}, selected={:?})",
+        h.state().views.active.board.drc.rect,
+        h.state().views.active.canvas_cards,
+        h.state().views.active.board.tracks.selected,
+    );
+    assert_eq!(h.state().views.active.camera.center(), origin, "narrow pane does not fall back to point-only centering");
+    assert!(h.query_by_label_contains("Narrow view: collapse or move panels to frame the finding.").is_some());
+
+    // 2. Collapsing the DRC card uncovers canvas space and automatically frames the finding.
+    click(&mut h, "Collapse DRC");
+    assert!(!h.state().views.active.camera.has_pending_frame(), "collapsing DRC settles the deferred frame");
+    assert!(ends.iter().all(|&end| camera_shows(&h.state().views.active.camera, end)), "collapsing DRC frames the track");
+    assert!(h.query_by_label_contains("Narrow view:").is_none(), "narrow-view hint clears after framing");
+
+    // 3. Re-expanding while narrow keeps the cleared hint until clicking again defers, then widening frames cleanly.
+    click(&mut h, "Expand DRC");
+    assert!(h.query_by_label_contains("Narrow view:").is_none(), "cleared narrow-view hint stays cleared when DRC re-expands");
+    h.state_mut().views.active.camera.set_zoom(1.0);
+    h.state_mut().views.active.camera.center_on(origin);
+    h.run();
+    h.get_by_label(&label).click();
+    h.run();
+    assert!(h.state().views.active.camera.has_pending_frame());
+    assert!(h.query_by_label_contains("Narrow view: collapse or move panels to frame the finding.").is_some());
+    h.set_size(egui::vec2(1400., 900.));
+    h.run();
+    assert!(!h.state().views.active.camera.has_pending_frame(), "widening the pane settles the deferred frame");
+    assert!(ends.iter().all(|&end| camera_shows(&h.state().views.active.camera, end)), "widening the pane frames the track");
+    assert!(h.query_by_label_contains("Narrow view:").is_none(), "narrow-view hint clears after widening");
+}
+
+/// Closing the DRC card while a narrow-pane finding frame is deferred cancels the pending frame
+/// so freeing the canvas does not jump the camera to the closed finding.
+#[test]
+fn drc_closing_card_cancels_deferred_narrow_pane_frame() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let top = layer_named(&h, "Top");
+    let base = [Point { x_nm: 40_000_000, y_nm: 30_000_000 }, Point { x_nm: 45_000_000, y_nm: 30_000_000 }];
+    for row in 0..24_i64 {
+        let y = base[0].y_nm + row * 2_000_000;
+        let width_nm = 50_000 + row * 1_000;
+        let points = [Point { x_nm: base[0].x_nm, y_nm: y }, Point { x_nm: base[1].x_nm, y_nm: y }];
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    {
+        use pcbcraft_chrome::editor::DockSide;
+        let app = h.state_mut();
+        let origin = app.views.active.id();
+        let peer = app.views.open_at(origin, Some(DockSide::Right)).unwrap();
+        let pcb = app.views.open_at(peer, Some(DockSide::Right)).unwrap();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+        app.views.bind(pcb);
+    }
+    h.run();
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    click(&mut h, "Collapse Properties");
+    let board = h.state().views.active.board.target.unwrap();
+    let report = h.state().session.check_design(&json!({"board":board.board})).unwrap();
+    let target = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "track_width").unwrap();
+    let track_id = target["items"][0].as_str().unwrap().to_owned();
+    let ends = {
+        let view = h.state().session.project().unwrap().board_view(board).unwrap();
+        let track = view.tracks().iter().find(|track| track.id.to_string() == track_id).unwrap();
+        [track.start, track.end]
+    };
+    let msg = target["message"].as_str().unwrap().to_owned();
+    let label = format!("Track width · {msg}");
+
+    h.set_size(egui::vec2(960., 460.));
+    h.run();
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    h.state_mut().views.active.camera.set_zoom(1.0);
+    h.state_mut().views.active.camera.center_on(origin);
+    h.run();
+    let camera_before = h.state().views.active.camera.saved_state();
+
+    h.get_by_label(&label).click();
+    h.run();
+    assert!(h.state().views.active.camera.has_pending_frame());
+    assert_eq!(h.state().views.active.camera.saved_state(), camera_before);
+    assert!(h.query_by_label_contains("Narrow view: collapse or move panels to frame the finding.").is_some());
+
+    // Closing the card frees canvas space, but cancels the deferred frame so the camera stays put.
+    click(&mut h, "Close");
+    assert!(!h.state().views.active.board.drc.open);
+    assert!(!h.state().views.active.camera.has_pending_frame(), "closing DRC cancels its deferred frame");
+    assert_eq!(h.state().views.active.camera.saved_state(), camera_before, "closing DRC must not move or zoom the camera");
+    assert!(!ends.iter().any(|&end| camera_shows(&h.state().views.active.camera, end)), "closing DRC must not frame the closed finding");
+    assert!(h.query_by_label_contains("Narrow view:").is_none());
+
+    // Widening the pane afterwards also leaves the camera untouched.
+    h.set_size(egui::vec2(1400., 900.));
+    h.run();
+    assert_eq!(h.state().views.active.camera.saved_state(), camera_before);
+    assert!(!ends.iter().any(|&end| camera_shows(&h.state().views.active.camera, end)));
+}
+
+/// Turning to another DRC page while a narrow-pane finding frame is deferred clears the focused
+/// finding and cancels the pending frame, so freeing the canvas does not frame a finding that is
+/// no longer focused.
+#[test]
+fn drc_page_turn_cancels_deferred_narrow_pane_frame() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let top = layer_named(&h, "Top");
+    let base = [Point { x_nm: 40_000_000, y_nm: 30_000_000 }, Point { x_nm: 45_000_000, y_nm: 30_000_000 }];
+    for row in 0..24_i64 {
+        let y = base[0].y_nm + row * 2_000_000;
+        let width_nm = 50_000 + row * 1_000;
+        let points = [Point { x_nm: base[0].x_nm, y_nm: y }, Point { x_nm: base[1].x_nm, y_nm: y }];
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    {
+        use pcbcraft_chrome::editor::DockSide;
+        let app = h.state_mut();
+        let origin = app.views.active.id();
+        let peer = app.views.open_at(origin, Some(DockSide::Right)).unwrap();
+        let pcb = app.views.open_at(peer, Some(DockSide::Right)).unwrap();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+        app.views.bind(pcb);
+    }
+    h.run();
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    click(&mut h, "Collapse Properties");
+    let board = h.state().views.active.board.target.unwrap();
+    let report = h.state().session.check_design(&json!({"board":board.board})).unwrap();
+    let target = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "track_width").unwrap();
+    let track_id = target["items"][0].as_str().unwrap().to_owned();
+    let ends = {
+        let view = h.state().session.project().unwrap().board_view(board).unwrap();
+        let track = view.tracks().iter().find(|track| track.id.to_string() == track_id).unwrap();
+        [track.start, track.end]
+    };
+    let msg = target["message"].as_str().unwrap().to_owned();
+    let label = format!("Track width · {msg}");
+
+    h.set_size(egui::vec2(960., 460.));
+    h.run();
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    h.state_mut().views.active.camera.set_zoom(1.0);
+    h.state_mut().views.active.camera.center_on(origin);
+    h.run();
+    let camera_before = h.state().views.active.camera.saved_state();
+
+    h.get_by_label(&label).click();
+    h.run();
+    assert!(h.state().views.active.camera.has_pending_frame());
+    assert!(h.state().views.active.board.drc.has_deferred_frame_hint());
+
+    // Listing the first page again queues a read-only page check and drops the deferred frame.
+    let revision = h.state().session.revision();
+    h.state_mut().page_drc(Vec::new());
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.board.drc.pending());
+    assert!(!h.state().views.active.board.drc.has_deferred_frame_hint());
+    assert!(!h.state().views.active.camera.has_pending_frame(), "a page turn cancels the deferred frame");
+    finish_drc(&mut h);
+    assert_eq!(h.state().session.revision(), revision);
+
+    // Widening the pane afterwards leaves the camera where it was.
+    h.set_size(egui::vec2(1400., 900.));
+    h.run();
+    assert_eq!(h.state().views.active.camera.saved_state(), camera_before);
+    assert!(!ends.iter().any(|&end| camera_shows(&h.state().views.active.camera, end)));
+}
+
+/// A zoomed Browser footprint pick replaces DRC's pending deferred frame and drops DRC ownership
+/// so closing the DRC card does not cancel the Browser frame.
+#[test]
+fn drc_browser_zoom_pick_survives_closing_drc_card() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    let fp_pos = Point { x_nm: -60_000_000, y_nm: -40_000_000 };
+    let (x_nm, y_nm) = (fp_pos.x_nm, fp_pos.y_nm);
+    let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        PLACE_FOOTPRINT,
+        &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x_nm,"y_nm":y_nm,"expected_revision":revision}),
+    );
+    assert_eq!(h.state().message, None);
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    let top = layer_named(&h, "Top");
+    let base = [Point { x_nm: 40_000_000, y_nm: 30_000_000 }, Point { x_nm: 45_000_000, y_nm: 30_000_000 }];
+    for row in 0..24_i64 {
+        let y = base[0].y_nm + row * 2_000_000;
+        let width_nm = 50_000 + row * 1_000;
+        let points = [Point { x_nm: base[0].x_nm, y_nm: y }, Point { x_nm: base[1].x_nm, y_nm: y }];
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    {
+        use pcbcraft_chrome::editor::DockSide;
+        let app = h.state_mut();
+        let origin = app.views.active.id();
+        let peer = app.views.open_at(origin, Some(DockSide::Right)).unwrap();
+        let pcb = app.views.open_at(peer, Some(DockSide::Right)).unwrap();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+        app.views.bind(pcb);
+    }
+    h.run();
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    click(&mut h, "Collapse Properties");
+    let board = h.state().views.active.board.target.unwrap();
+    let fp = h.state().session.project().unwrap().board_view(board).unwrap().footprint_ids().next().unwrap();
+    let report = h.state().session.check_design(&json!({"board":board.board})).unwrap();
+    let target = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "track_width").unwrap();
+    let msg = target["message"].as_str().unwrap().to_owned();
+    let label = format!("Track width · {msg}");
+
+    h.set_size(egui::vec2(960., 460.));
+    h.run();
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    h.state_mut().views.active.camera.set_zoom(1.0);
+    h.state_mut().views.active.camera.center_on(origin);
+    h.run();
+
+    h.get_by_label(&label).click();
+    h.run();
+    assert!(h.state().views.active.camera.has_pending_frame());
+    assert!(h.state().views.active.board.drc.has_deferred_frame_hint());
+
+    // A zoomed Browser footprint pick in the same covered pane replaces the pending frame and
+    // drops DRC's ownership of it.
+    let ctx = h.ctx.clone();
+    let source = h.state().views.active.id();
+    let pick = crate::project_browser::Action::Footprint { board, id: fp.clone(), at: fp_pos, zoom: true };
+    h.state_mut().queue_view_action(&ctx, source, crate::editor_windows::ViewAction::Browse(pick));
+    h.state_mut().finish_view_actions(&ctx);
+    assert!(h.state().views.active.camera.has_pending_frame(), "Browser pick keeps its own deferred frame");
+    assert!(!h.state().views.active.board.drc.has_deferred_frame_hint(), "Browser pick clears DRC deferred-frame ownership");
+    assert!(h.state().views.active.board.selection.contains(&fp));
+
+    // Closing the DRC card frees canvas space without cancelling the Browser's queued frame.
+    click(&mut h, "Close");
+    assert!(!h.state().views.active.board.drc.open);
+    assert!(!h.state().views.active.camera.has_pending_frame(), "closing DRC lets the uncovered pane apply the Browser frame");
+    assert!(camera_shows(&h.state().views.active.camera, fp_pos), "closing DRC preserves and applies the Browser footprint frame");
+    assert!(h.state().views.active.board.selection.contains(&fp));
+}
+
+/// If the board revision changes while a covered pane holds a deferred DRC frame, the stale frame
+/// is invalidated before layout exposes canvas space so `set_uncovered` cannot apply old bounds.
+#[test]
+fn drc_stale_deferred_frame_cancelled_before_uncovering_layout() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let top = layer_named(&h, "Top");
+    let base = [Point { x_nm: 40_000_000, y_nm: 30_000_000 }, Point { x_nm: 45_000_000, y_nm: 30_000_000 }];
+    for row in 0..24_i64 {
+        let y = base[0].y_nm + row * 2_000_000;
+        let width_nm = 50_000 + row * 1_000;
+        let points = [Point { x_nm: base[0].x_nm, y_nm: y }, Point { x_nm: base[1].x_nm, y_nm: y }];
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    {
+        use pcbcraft_chrome::editor::DockSide;
+        let app = h.state_mut();
+        let origin = app.views.active.id();
+        let peer = app.views.open_at(origin, Some(DockSide::Right)).unwrap();
+        let pcb = app.views.open_at(peer, Some(DockSide::Right)).unwrap();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+        app.views.bind(pcb);
+    }
+    h.run();
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    click(&mut h, "Collapse Properties");
+    let board = h.state().views.active.board.target.unwrap();
+    let report = h.state().session.check_design(&json!({"board":board.board})).unwrap();
+    let target = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "track_width").unwrap();
+    let track_id = target["items"][0].as_str().unwrap().to_owned();
+    let ends = {
+        let view = h.state().session.project().unwrap().board_view(board).unwrap();
+        let track = view.tracks().iter().find(|track| track.id.to_string() == track_id).unwrap();
+        [track.start, track.end]
+    };
+    let msg = target["message"].as_str().unwrap().to_owned();
+    let label = format!("Track width · {msg}");
+
+    h.set_size(egui::vec2(960., 460.));
+    h.run();
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    h.state_mut().views.active.camera.set_zoom(1.0);
+    h.state_mut().views.active.camera.center_on(origin);
+    h.run();
+    let camera_before = h.state().views.active.camera.saved_state();
+
+    h.get_by_label(&label).click();
+    h.run();
+    assert!(h.state().views.active.camera.has_pending_frame());
+    assert_eq!(h.state().views.active.camera.saved_state(), camera_before);
+
+    // Mutate the board revision and expose canvas space before `drc.poll` runs at frame end.
+    let revision = h.state().session.revision();
+    let extra = [Point { x_nm: 0, y_nm: -10_000_000 }, Point { x_nm: 5_000_000, y_nm: -10_000_000 }];
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":250_000,"points":extra,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.set_size(egui::vec2(1400., 900.));
+    h.run();
+
+    assert!(!h.state().views.active.camera.has_pending_frame(), "stale DRC frame must be cancelled before layout");
+    assert!(!h.state().views.active.board.drc.has_deferred_frame_hint());
+    assert_eq!(h.state().views.active.camera.saved_state(), camera_before, "widening after a board edit must not apply stale track bounds");
+    assert!(!ends.iter().any(|&end| camera_shows(&h.state().views.active.camera, end)));
+}
+
+/// When a view with a pending DRC deferred frame switches to Schematic and a board edit bumps the
+/// revision, stale invalidation cancels the parked board camera's frame without disturbing any
+/// pending Schematic camera frame, so switching back to Board and uncovering never applies old bounds.
+#[test]
+fn drc_stale_deferred_frame_cancelled_across_schematic_workspace_switch() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let top = layer_named(&h, "Top");
+    let base = [Point { x_nm: 40_000_000, y_nm: 30_000_000 }, Point { x_nm: 45_000_000, y_nm: 30_000_000 }];
+    for row in 0..24_i64 {
+        let y = base[0].y_nm + row * 2_000_000;
+        let width_nm = 50_000 + row * 1_000;
+        let points = [Point { x_nm: base[0].x_nm, y_nm: y }, Point { x_nm: base[1].x_nm, y_nm: y }];
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    let pcb = {
+        use pcbcraft_chrome::editor::DockSide;
+        let app = h.state_mut();
+        let origin = app.views.active.id();
+        let peer = app.views.open_at(origin, Some(DockSide::Right)).unwrap();
+        let pcb = app.views.open_at(peer, Some(DockSide::Right)).unwrap();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+        app.views.bind(pcb);
+        pcb
+    };
+    h.run();
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    click(&mut h, "Collapse Properties");
+    let board = h.state().views.active.board.target.unwrap();
+    let report = h.state().session.check_design(&json!({"board":board.board})).unwrap();
+    let target = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "track_width").unwrap();
+    let track_id = target["items"][0].as_str().unwrap().to_owned();
+    let ends = {
+        let view = h.state().session.project().unwrap().board_view(board).unwrap();
+        let track = view.tracks().iter().find(|track| track.id.to_string() == track_id).unwrap();
+        [track.start, track.end]
+    };
+    let msg = target["message"].as_str().unwrap().to_owned();
+    let label = format!("Track width · {msg}");
+
+    h.set_size(egui::vec2(960., 460.));
+    h.run();
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    h.state_mut().views.active.camera.set_zoom(1.0);
+    h.state_mut().views.active.camera.center_on(origin);
+    h.run();
+    let camera_before = h.state().views.active.camera.saved_state();
+
+    h.get_by_label(&label).click();
+    h.run();
+    assert!(h.state().views.active.camera.has_pending_frame());
+    assert!(h.state().views.active.board.drc.has_deferred_frame_hint());
+
+    // Switch the same view to Schematic, parking the board camera with DRC's deferred frame, and
+    // queue an unrelated deferred frame on the active Schematic camera.
+    {
+        let app = h.state_mut();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Schematic, &app.session);
+    }
+    assert!(h.state_mut().views.active.camera.request_frame(egui::Rect::from_center_size(egui::pos2(0., 0.), egui::vec2(20., 20.))));
+    assert!(h.state().views.active.camera.has_pending_frame());
+    assert!(h.state().views.active.board.drc.has_deferred_frame_hint());
+
+    // Mutate the board revision while the view is showing Schematic: stale invalidation must
+    // cancel the parked board camera's frame and leave the Schematic camera's frame intact.
+    let revision = h.state().session.revision();
+    let extra = [Point { x_nm: 0, y_nm: -10_000_000 }, Point { x_nm: 5_000_000, y_nm: -10_000_000 }];
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":250_000,"points":extra,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    assert!(!h.state().views.active.board.drc.has_deferred_frame_hint());
+    assert!(h.state().views.active.camera.has_pending_frame(), "board DRC invalidation must not cancel the Schematic camera's pending frame");
+
+    // Switching back to Board and uncovering must not apply the cancelled stale track bounds.
+    {
+        let app = h.state_mut();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+    }
+    assert!(!h.state().views.active.camera.has_pending_frame(), "parked board DRC frame must already be cancelled");
+    h.set_size(egui::vec2(1400., 900.));
+    h.run();
+    assert_eq!(h.state().views.active.camera.saved_state(), camera_before, "returning to Board after edit must not apply stale DRC bounds");
+    assert!(!ends.iter().any(|&end| camera_shows(&h.state().views.active.camera, end)));
+}
+
+/// A zoomed Browser Schematic pick in a view whose board camera is parked with a DRC deferred
+/// frame must not clear DRC's deferred-frame ownership, so closing DRC after returning to Board
+/// still cancels the parked board DRC frame.
+#[test]
+fn drc_schematic_browser_zoom_pick_preserves_parked_board_drc_ownership() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    let top = layer_named(&h, "Top");
+    let base = [Point { x_nm: 40_000_000, y_nm: 30_000_000 }, Point { x_nm: 45_000_000, y_nm: 30_000_000 }];
+    for row in 0..24_i64 {
+        let y = base[0].y_nm + row * 2_000_000;
+        let width_nm = 50_000 + row * 1_000;
+        let points = [Point { x_nm: base[0].x_nm, y_nm: y }, Point { x_nm: base[1].x_nm, y_nm: y }];
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    let pcb = {
+        use pcbcraft_chrome::editor::DockSide;
+        let app = h.state_mut();
+        let origin = app.views.active.id();
+        let peer = app.views.open_at(origin, Some(DockSide::Right)).unwrap();
+        let pcb = app.views.open_at(peer, Some(DockSide::Right)).unwrap();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+        app.views.bind(pcb);
+        pcb
+    };
+    h.run();
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    click(&mut h, "Collapse Properties");
+    let board = h.state().views.active.board.target.unwrap();
+    let report = h.state().session.check_design(&json!({"board":board.board})).unwrap();
+    let target = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "track_width").unwrap();
+    let track_id = target["items"][0].as_str().unwrap().to_owned();
+    let ends = {
+        let view = h.state().session.project().unwrap().board_view(board).unwrap();
+        let track = view.tracks().iter().find(|track| track.id.to_string() == track_id).unwrap();
+        [track.start, track.end]
+    };
+    let msg = target["message"].as_str().unwrap().to_owned();
+    let label = format!("Track width · {msg}");
+
+    h.set_size(egui::vec2(960., 460.));
+    h.run();
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    h.state_mut().views.active.camera.set_zoom(1.0);
+    h.state_mut().views.active.camera.center_on(origin);
+    h.run();
+    let camera_before = h.state().views.active.camera.saved_state();
+
+    h.get_by_label(&label).click();
+    h.run();
+    assert!(h.state().views.active.camera.has_pending_frame());
+    assert!(h.state().views.active.board.drc.has_deferred_frame_hint());
+
+    // Switch this view to Schematic and execute a zoomed Browser Schematic pick on the same view.
+    let (sheet, pick) = {
+        let project = h.state().session.project().unwrap();
+        let sheet = project.sheets().next().unwrap().target;
+        let symbol = project.for_sheet(sheet).unwrap().symbols()[0].clone();
+        (sheet, crate::project_browser::Pick { id: symbol.id(), wire: false, at: symbol.position })
+    };
+    {
+        let app = h.state_mut();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Schematic, &app.session);
+    }
+    let ctx = h.ctx.clone();
+    let browse = crate::project_browser::Action::Schematic { sheet, pick, zoom: true };
+    h.state_mut().queue_view_action(&ctx, pcb, crate::editor_windows::ViewAction::Browse(browse));
+    h.state_mut().finish_view_actions(&ctx);
+    assert_eq!(h.state().views.active.id(), pcb);
+    assert_eq!(h.state().views.active.workspace, crate::editor_view::Workspace::Schematic);
+    assert!(h.state().views.active.camera.has_pending_frame(), "Browser pick queues its frame on the Schematic camera");
+    assert!(
+        h.state().views.active.board.drc.has_deferred_frame_hint(),
+        "Schematic Browser pick must not clear DRC ownership of the parked board camera's deferred frame"
+    );
+
+    // Return to Board while still covered and close DRC: DRC still owns the parked board frame
+    // and cancels it cleanly so uncovering does not jump to the closed finding.
+    {
+        let app = h.state_mut();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+    }
+    h.run();
+    assert!(h.state().views.active.camera.has_pending_frame());
+    assert!(h.state().views.active.board.drc.has_deferred_frame_hint());
+    click(&mut h, "Close");
+    assert!(!h.state().views.active.board.drc.open);
+    assert!(!h.state().views.active.camera.has_pending_frame(), "closing DRC cancels the still-owned parked board DRC frame");
+    h.set_size(egui::vec2(1400., 900.));
+    h.run();
+    assert_eq!(h.state().views.active.camera.saved_state(), camera_before);
+    assert!(!ends.iter().any(|&end| camera_shows(&h.state().views.active.camera, end)));
+}
+
+/// Canceling a pending DRC rerun via Escape clears the retained report's focused row, cancels
+/// its queued deferred camera frame, and prevents later sync or widening from recreating the
+/// hidden-layer cue or jumping the camera.
+#[test]
+fn drc_escape_cancel_clears_focus_cue_and_cancels_deferred_frame() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let bottom = layer_named(&h, "Bottom");
+    let base = [Point { x_nm: 40_000_000, y_nm: 30_000_000 }, Point { x_nm: 45_000_000, y_nm: 30_000_000 }];
+    for row in 0..24_i64 {
+        let y = base[0].y_nm + row * 2_000_000;
+        let width_nm = 50_000 + row * 1_000;
+        let points = [Point { x_nm: base[0].x_nm, y_nm: y }, Point { x_nm: base[1].x_nm, y_nm: y }];
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":bottom,"width_nm":width_nm,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    {
+        use pcbcraft_chrome::editor::DockSide;
+        let app = h.state_mut();
+        let origin = app.views.active.id();
+        let peer = app.views.open_at(origin, Some(DockSide::Right)).unwrap();
+        let pcb = app.views.open_at(peer, Some(DockSide::Right)).unwrap();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+        app.views.bind(pcb);
+    }
+    h.run();
+    h.state_mut().views.active.board.hidden_layers.insert(bottom);
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    click(&mut h, "Collapse Properties");
+    let board = h.state().views.active.board.target.unwrap();
+    let report = h.state().session.check_design(&json!({"board":board.board})).unwrap();
+    let (index, target) = report["violations"].as_array().unwrap().iter().enumerate().find(|(_, v)| v["kind"] == "track_width").unwrap();
+    let at_point = Point { x_nm: target["at"]["x_nm"].as_i64().unwrap(), y_nm: target["at"]["y_nm"].as_i64().unwrap() };
+
+    h.set_size(egui::vec2(960., 460.));
+    h.run();
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    h.state_mut().views.active.camera.set_zoom(1.0);
+    h.state_mut().views.active.camera.center_on(origin);
+    h.run();
+    let camera_before = h.state().views.active.camera.saved_state();
+
+    // Start a same-revision rerun, focus a retained Bottom row while covered, then cancel via Escape.
+    h.state_mut().run_drc();
+    h.state_mut().focus_drc_finding(at_point, board, index);
+    assert!(h.state().views.active.board.drc.pending());
+    assert!(h.state().views.active.camera.has_pending_frame());
+    assert!(h.state().views.active.board.drc.has_deferred_frame_hint());
+    assert!(h.state().views.active.board.drc.markers(Some(board)).iter().any(|(_, focused)| *focused));
+
+    h.key_press(Key::Escape);
+    h.step();
+    assert!(!h.state().views.active.board.drc.pending());
+    assert!(!h.state().views.active.camera.has_pending_frame(), "Escape cancel drops the DRC-owned deferred frame");
+    assert!(!h.state().views.active.board.drc.has_deferred_frame_hint());
+    assert!(h.state().views.active.board.drc.markers(Some(board)).iter().all(|(_, focused)| !focused));
+
+    // Widening and syncing afterwards must neither move the camera nor recreate the Bottom cue.
+    h.set_size(egui::vec2(1400., 900.));
+    h.run();
+    assert_eq!(h.state().views.active.camera.saved_state(), camera_before);
+    assert!(h.query_by_label_contains("hidden layer(s)").is_none(), "sync must not recreate the Bottom cue after cancel");
+}
+
+/// Focusing a bare-footprint courtyard overlap finding with hidden Bottom copper and default-hidden
+/// Back courtyard / Back fabrication graphics frames the footprints, shows the read-only
+/// hidden-layer cue in stackup/group order, and leaves layer visibility and project state untouched.
+#[test]
+fn drc_bare_footprint_courtyard_overlap_shows_read_only_hidden_layer_cue() {
+    let mut h = routable();
+    let footprints: Vec<_> = {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        board.footprints().map(|fp| fp.id).collect()
+    };
+    assert_eq!(footprints.len(), 2);
+    for (index, id) in footprints.iter().enumerate() {
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+            &json!({"footprint":id,"x_nm":(index as i64) * 1_950_000,"y_nm":0,"rotation":0,"side":"back","expected_revision":revision}),
+        );
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    let bottom = layer_named(&h, "Bottom");
+    let back_courtyard = layer_named(&h, "Back courtyard");
+    let back_fabrication = layer_named(&h, "Back fabrication");
+    assert!(h.state().views.active.board.hidden_layers.contains(&back_courtyard), "courtyard starts hidden by default");
+    assert!(h.state().views.active.board.hidden_layers.contains(&back_fabrication), "fabrication starts hidden by default");
+    h.state_mut().views.active.board.hidden_layers.insert(bottom);
+    h.state_mut().views.active.camera.center_on(Point { x_nm: -150_000_000, y_nm: -150_000_000 });
+    h.run();
+    let hidden_before = h.state().views.active.board.hidden_layers.clone();
+    let state = |h: &Harness<'_, PcbApp>| {
+        let app = h.state();
+        (
+            app.session.revision(),
+            app.files.dirty(&app.session),
+            app.session.available("edit.undo"),
+            encode_documents(app.session.snapshot().unwrap()).unwrap(),
+        )
+    };
+    let before = state(&h);
+
+    h.get_all_by_label_contains("Courtyard overlap ·").next().unwrap().click();
+    h.run();
+    assert!(camera_shows(&h.state().views.active.camera, Point { x_nm: 0, y_nm: 0 }), "bare footprint finding is framed");
+    assert_eq!(h.state().views.active.board.hidden_layers, hidden_before, "focus never auto-unhides layers");
+    assert_eq!(state(&h), before, "focus edits nothing");
+    assert!(
+        h.query_by_label_contains("Finding includes objects on hidden layer(s): Bottom, Back courtyard, Back fabrication.").is_some(),
+        "bare footprint cue lists hidden copper, courtyard, and fabrication layers in stackup/group order"
+    );
+}
+
 /// Vias of different sizes show their sizes as "Mixed" and offer no field that would overwrite
 /// the other dimension; vias of one size stay editable.
 #[test]
@@ -2781,7 +4767,7 @@ fn backtick_highlights_the_net_under_the_pointer() {
     h.run();
     assert_eq!(highlighted_net(&h), Some(net.as_str()));
     assert!(h.query_by_label_contains(&format!("Net {net} highlighted")).is_some());
-    let front = pcbcraft_chrome::Tokens::get().board_front;
+    let front = pcbcraft_chrome::canvas_scheme::active().copper_front;
     let bright = pcbcraft_chrome::board::copper_emphasis(front, Some(true));
     let dim = pcbcraft_chrome::board::copper_emphasis(front, Some(false));
     assert!(track_has_color(&h, [path[1], path[2]], bright));
@@ -2833,9 +4819,9 @@ fn net_highlight_respects_copper_layer_visibility() {
     let highlighted = highlighted_net(&h).map(str::to_owned);
     assert!(highlighted.is_some());
     let emphasized = |h: &Harness<'_, PcbApp>| {
-        let tokens = pcbcraft_chrome::Tokens::get();
-        let layer_colors = [tokens.board_front, tokens.board_back].map(|color| pcbcraft_chrome::board::copper_emphasis(color, Some(true)));
-        let via_color = pcbcraft_chrome::board::copper_emphasis(tokens.board_through, Some(true));
+        let layer_colors = [pcbcraft_chrome::canvas_scheme::active().copper_front, pcbcraft_chrome::canvas_scheme::active().copper_back]
+            .map(|color| pcbcraft_chrome::board::copper_emphasis(color, Some(true)));
+        let via_color = pcbcraft_chrome::board::copper_emphasis(pcbcraft_chrome::canvas_scheme::active().via, Some(true));
         let canvas = h.get_by_label("PCB canvas").rect();
         h.output().shapes.iter().filter(|shape| shape.clip_rect == canvas).fold((0, 0, 0), |(pads, tracks, vias), shape| match &shape.shape {
             egui::Shape::Path(path) if layer_colors.contains(&path.fill) => (pads + 1, tracks, vias),
@@ -2876,7 +4862,7 @@ fn routing_from_an_unassigned_track_emphasizes_its_island() {
     let before = h.state().session.snapshot().unwrap();
     let contact = Point { x_nm: 5_080_000, y_nm: start[0].y_nm };
     let pointer = at(&h, contact) + egui::vec2(0.0, 3.0);
-    let front = pcbcraft_chrome::Tokens::get().board_front;
+    let front = pcbcraft_chrome::canvas_scheme::active().copper_front;
     h.key_press(Key::X);
     h.run();
     click_canvas_at(&mut h, pointer);
@@ -3863,7 +5849,7 @@ fn review408_via_uses_latched_preview_target_until_release() {
         let expected = if offset <= 12. { endpoint } else { free };
         h.hover_at(pointer);
         h.run_steps(30);
-        assert!(preview_ends_at(&h, pcbcraft_chrome::Tokens::get().board_front, at(&h, expected)));
+        assert!(preview_ends_at(&h, pcbcraft_chrome::canvas_scheme::active().copper_front, at(&h, expected)));
         h.key_press_modifiers(Modifiers::CTRL, Key::PageDown);
         h.run_steps(30);
         assert_eq!(h.state().message, None);
@@ -3914,7 +5900,7 @@ fn review408_via_at_fixed_head_validates_adopted_geometry() {
         click_route(&mut h, head);
         h.hover_at(at(&h, old_target));
         h.run_steps(30);
-        assert!(preview_ends_at(&h, pcbcraft_chrome::Tokens::get().board_front, at(&h, old_target)));
+        assert!(preview_ends_at(&h, pcbcraft_chrome::canvas_scheme::active().copper_front, at(&h, old_target)));
         via_at(&mut h, head);
         h.run_steps(30);
         let state = &h.state().views.active.board;
@@ -3966,7 +5952,7 @@ fn shove_menu_preview_cancel_and_atomic_publication() {
         h.run_steps(200);
         assert_eq!(h.state().message, None);
         assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
-        let base = pcbcraft_chrome::Tokens::get().board_front;
+        let base = pcbcraft_chrome::canvas_scheme::active().copper_front;
         assert!(!track_has_color(&h, [a, b], base), "the displaced original was still painted");
         assert!(preview_ends_at(&h, base, at(&h, end)), "missing incoming shove preview");
         if cancel {
@@ -4037,14 +6023,14 @@ fn shove_via_menu_previews_and_publishes_the_displayed_center() {
             let center = at(h, point);
             h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.fill == color && c.center.distance(center) < 0.05))
         };
-        let tokens = pcbcraft_chrome::Tokens::get();
-        assert!(ring_at(&h, target, tokens.accent.gamma_multiply(0.6)));
-        assert!(!ring_at(&h, original, tokens.board_through));
+        let scheme = pcbcraft_chrome::canvas_scheme::active();
+        assert!(ring_at(&h, target, scheme.route_preview.gamma_multiply(0.6)));
+        assert!(!ring_at(&h, original, scheme.via));
         assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
         if cancel {
             h.key_press(Key::Escape);
             h.run();
-            assert!(ring_at(&h, original, tokens.board_through));
+            assert!(ring_at(&h, original, scheme.via));
             assert_eq!(h.state().session.revision(), revision);
         } else {
             click_route(&mut h, end);
@@ -5346,7 +7332,7 @@ fn shove_preview_stays_displaced_at_the_top_of_the_channel() {
     h.hover_at(at(&h, beyond));
     h.run_steps(300);
     assert_eq!(h.state().views.active.board.tracks.displacement_preview(), 2, "retain the last valid shove instead of walking around");
-    let ink = pcbcraft_chrome::Tokens::get().board_front;
+    let ink = pcbcraft_chrome::canvas_scheme::active().copper_front;
     let retained = if preview_ends_at(&h, ink, at(&h, beyond)) { beyond } else { stopped };
     let forbidden = p(8_128_000, -3_683_000);
     h.hover_at(at(&h, forbidden));
@@ -5396,7 +7382,7 @@ fn lateral_shove_preview_preserves_the_branch_return_corridor() {
     click(&mut h, "Shove tracks");
     h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
     click_route(&mut h, start);
-    let ink = pcbcraft_chrome::Tokens::get().board_front;
+    let ink = pcbcraft_chrome::canvas_scheme::active().copper_front;
     for x in [11_176_000, 12_192_000, 13_208_000, 13_970_000] {
         let target = p(x, -1_016_000);
         h.hover_at(at(&h, target));
@@ -5439,7 +7425,7 @@ fn shove_return_preview_does_not_form_a_long_hairpin() {
     click(&mut h, "Shove tracks");
     h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
     click_route(&mut h, start);
-    let ink = pcbcraft_chrome::Tokens::get().board_front;
+    let ink = pcbcraft_chrome::canvas_scheme::active().copper_front;
     for x in [12_954_000, 13_208_000, 13_462_000] {
         let target = p(x, 254_000);
         h.hover_at(at(&h, target));
@@ -5485,7 +7471,7 @@ fn walkaround_preview_and_placement_use_the_visible_boundary() {
     click(&mut h, "Walk around obstacles");
     h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
     click_route(&mut h, head);
-    let ink = pcbcraft_chrome::Tokens::get().board_front;
+    let ink = pcbcraft_chrome::canvas_scheme::active().copper_front;
     for y in [1_016_000, 2_032_000, 3_048_000, 4_064_000] {
         let target = p(-1_524_000, y);
         h.hover_at(at(&h, target));
@@ -5538,7 +7524,7 @@ fn walkaround_preview_follows_both_axes_in_the_pad_gap() {
     click(&mut h, "Walk around obstacles");
     click_route(&mut h, start);
     h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
-    let base = pcbcraft_chrome::Tokens::get().board_front;
+    let base = pcbcraft_chrome::canvas_scheme::active().copper_front;
     for y in [-508_000, -254_000, 254_000] {
         for x in [-127_000, 0, 127_000] {
             let target = p(x, y);
@@ -5630,7 +7616,7 @@ fn walkaround_pad_bend_and_inside_corner_remain_placeable() {
         click(&mut h, "Walk around obstacles");
         h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
         click_route(&mut h, origin);
-        let ink = pcbcraft_chrome::Tokens::get().board_front;
+        let ink = pcbcraft_chrome::canvas_scheme::active().copper_front;
         let above = p(-660_000, -900_000);
         h.hover_at(at(&h, above));
         h.run_steps(300);
@@ -5709,7 +7695,7 @@ fn shove_from_a_bent_prefix_advances_through_both_rails() {
         assert_eq!(h.state().message, None);
     }
     h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
-    let ink = pcbcraft_chrome::Tokens::get().board_front;
+    let ink = pcbcraft_chrome::canvas_scheme::active().copper_front;
     for y in [6_858_000, 6_604_000, 6_350_000, 6_096_000, 5_842_000, 5_588_000, 5_334_000, 5_080_000] {
         let target = p(7_874_000, y);
         h.hover_at(at(&h, target));
@@ -5857,7 +7843,7 @@ fn net_highlight_cross_probes_both_ways_and_matches_live_mcp() {
     assert_eq!(from_schematic["counterpart"], "matched");
     assert!(inspect(&h, board.0)["highlighted_net"]["board_membership"].is_number());
     let tokens = pcbcraft_chrome::Tokens::get();
-    let copper_color = pcbcraft_chrome::board::copper_emphasis(tokens.board_front, Some(true));
+    let copper_color = pcbcraft_chrome::board::copper_emphasis(pcbcraft_chrome::canvas_scheme::active().copper_front, Some(true));
     assert!(h.output().shapes.iter().any(
         |shape| shape.clip_rect == board_rect && matches!(&shape.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == copper_color)
     ));
@@ -6052,4 +8038,422 @@ fn filled_board_silkscreen_paints_and_obeys_layer_visibility() {
     h.state_mut().views.active.board.hidden_layers.insert(layer.id.to_string());
     h.run();
     assert!(!has_mesh(&h));
+}
+
+/// Stepping through a multi-section walkaround preview with Shift+Click or the status-bar button
+/// fixes only the first previewed section, keeps routing active from its end, recomputes the
+/// remaining preview, and undoes cleanly with Backspace and shared Undo.
+#[test]
+fn place_next_section_commits_one_section_and_continues_routing() {
+    let mut h = routable();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_VIA,
+        &json!({"at":{"x_nm":4_000_000,"y_nm":-5_080_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":revision}),
+    );
+    let via = h.state().session.project().unwrap().boards().next().unwrap().vias()[0].id;
+    let revision = h.state().session.revision();
+    let target = h.state().session.project().unwrap().board_target().unwrap().board;
+    h.state_mut()
+        .run(pcbcraft_engine::board::track::SET_COPPER_LOCKED, &json!({"board":target,"vias":[via],"locked":true,"expected_revision":revision}));
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    let start = Point { x_nm: 1_270_000, y_nm: -5_080_000 };
+    let goal = Point { x_nm: 7_620_000, y_nm: -5_080_000 };
+    h.key_press(Key::X);
+    h.run();
+    assert!(h.query_by_label("Place next section").is_none(), "button appears only while actively routing");
+    click_route(&mut h, start);
+    h.hover_at(at(&h, goal));
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.preparation_status().as_deref(), Some("Route prepared"));
+    assert!(h.query_by_label_contains("Shift+Click next section").is_some(), "routing hint line lists Shift+Click");
+    assert!(h.query_by_label_contains("Space next section").is_none(), "routing hint line does not list Space");
+    assert!(h.query_by_label("Place next section").is_some(), "status-bar action button appears while routing");
+    let preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert!(preview.len() >= 4, "expected at least 3 previewed sections around the via, got {preview:?}");
+    let first_end = preview[1];
+
+    // Space and Ctrl+Space are unbound while routing and do not place a section.
+    h.key_press(Key::Space);
+    h.key_press_modifiers(Modifiers::CTRL, Key::Space);
+    h.run_steps(60);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start].as_slice()));
+
+    // Shift+Left Click places only the first previewed section and keeps routing active.
+    click_route_with_modifiers(&mut h, goal, Modifiers::SHIFT);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.board.tracks.routing(), "routing stays active after placing one section");
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start, first_end].as_slice()));
+    assert_eq!(h.state().session.revision(), revision, "mid-route section stays in the active draft until finished");
+
+    // Recomputed preview starts at the end of the placed section and continues to the cursor.
+    h.hover_at(at(&h, goal));
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.preparation_status().as_deref(), Some("Route prepared"));
+    let next_preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert_eq!(&next_preview[..2], &[start, first_end]);
+    assert!(next_preview.len() >= 3, "remaining preview continues from first_end: {next_preview:?}");
+    let second_end = next_preview[2];
+
+    // Clicking the status-bar button uses the active preview even though the pointer left the canvas.
+    click(&mut h, "Place next section");
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.board.tracks.routing());
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start, first_end, second_end].as_slice()));
+
+    // Backspace undoes the single placed section in one step, consistent with active routing today.
+    h.key_press(Key::Backspace);
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start, first_end].as_slice()));
+
+    // Finishing commits only the one remaining section, and shared Undo restores the board.
+    h.key_press(Key::Enter);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let laid = tracks(&h);
+    assert_eq!(laid.len(), 1, "expected exactly one committed track section: {laid:?}");
+    assert_eq!((laid[0].start, laid[0].end, laid[0].width_nm), (start, first_end, 250_000));
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// With one previewed section, Shift+Click matches a click (mid-route or finishing on a pad); with
+/// no valid preview it refuses with a message; left click still places every previewed section.
+#[test]
+fn place_next_section_handles_single_section_refusals_and_keeps_left_click_unchanged() {
+    // 1) One previewed section in free space: fixes that section and keeps routing active.
+    let mut h = routable();
+    let start = Point { x_nm: 1_270_000, y_nm: -5_080_000 };
+    let mid = Point { x_nm: 3_810_000, y_nm: -5_080_000 };
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, start);
+    // Zero previewed sections (cursor at head): refuses cleanly without changing the draft.
+    h.hover_at(at(&h, start));
+    h.run_steps(60);
+    click_route_with_modifiers(&mut h, start, Modifiers::SHIFT);
+    h.run_steps(60);
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start].as_slice()));
+    assert!(h.state().message.is_some(), "0-section preview should report why nothing was placed");
+
+    h.hover_at(at(&h, mid));
+    h.run_steps(100);
+    let one = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert_eq!(one, vec![start, mid], "straight horizontal preview has exactly one section");
+    click_route_with_modifiers(&mut h, mid, Modifiers::SHIFT);
+    h.run_steps(100);
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.board.tracks.routing());
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start, mid].as_slice()));
+
+    // 2) Multi-section preview ending on a pad places only the first section and stays routing;
+    // the remaining single previewed section onto the pad finishes the route, matching a click.
+    h.key_press(Key::Escape);
+    h.run();
+    let line = airwires(&h)[0].clone();
+    let (a, b) = (line.from.position, line.to.position);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    click_route(&mut h, a);
+    click_route(&mut h, Point { x_nm: a.x_nm, y_nm: -2_540_000 });
+    click_route(&mut h, Point { x_nm: b.x_nm, y_nm: -2_540_000 });
+    h.hover_at(at(&h, b));
+    h.run_steps(100);
+    let mut fixed_len = h.state().views.active.board.tracks.fixed_route_points().unwrap().len();
+    let mut tail_preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    while tail_preview.len() > fixed_len + 1 {
+        let next_vertex = tail_preview[fixed_len];
+        click_route_with_modifiers(&mut h, b, Modifiers::SHIFT);
+        h.run_steps(100);
+        assert_eq!(h.state().message, None);
+        assert!(h.state().views.active.board.tracks.routing(), "multi-section preview to a pad stays active after placing one section");
+        assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap().last(), Some(&next_vertex));
+        assert_eq!(h.state().session.revision(), revision);
+        fixed_len += 1;
+        h.hover_at(at(&h, b));
+        h.run_steps(100);
+        tail_preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    }
+    assert_eq!(tail_preview.len(), fixed_len + 1, "last leg to pad b is one straight section: {tail_preview:?}");
+    click_route_with_modifiers(&mut h, b, Modifiers::SHIFT);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert!(!h.state().views.active.board.tracks.routing(), "finishing on the destination pad completes the draft");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert!(airwires(&h).is_empty());
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+    // 3) Blocked preview refuses with the same message as a refused click and adds no vertex.
+    let mut blocked = routable();
+    let layer = blocked.state().views.active.board.active_layer.clone().unwrap();
+    let revision = blocked.state().session.revision();
+    let bar = [Point { x_nm: 4_000_000, y_nm: -7_620_000 }, Point { x_nm: 4_000_000, y_nm: -2_540_000 }];
+    blocked.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":500_000,"points":bar,"expected_revision":revision}));
+    blocked.run();
+    blocked.key_press(Key::X);
+    blocked.run();
+    right_click_route(&mut blocked, start);
+    click(&mut blocked, "Highlight collisions");
+    click_route(&mut blocked, start);
+    let blocked_goal = Point { x_nm: 6_350_000, y_nm: -5_080_000 };
+    blocked.hover_at(at(&blocked, blocked_goal));
+    blocked.run_steps(100);
+    click_route_with_modifiers(&mut blocked, blocked_goal, Modifiers::SHIFT);
+    blocked.run_steps(100);
+    assert!(blocked.state().message.as_deref().is_some_and(|message| message.contains("blocked")));
+    assert_eq!(blocked.state().views.active.board.tracks.fixed_route_points(), Some([start].as_slice()));
+
+    // 4) Left click remains unchanged and still places all previewed sections at once.
+    let mut click_h = routable();
+    let revision = click_h.state().session.revision();
+    click_h.state_mut().run(
+        pcbcraft_engine::ADD_VIA,
+        &json!({"at":{"x_nm":4_000_000,"y_nm":-5_080_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":revision}),
+    );
+    click_h.run();
+    click_h.key_press(Key::X);
+    click_h.run();
+    click_route(&mut click_h, start);
+    let goal = Point { x_nm: 7_620_000, y_nm: -5_080_000 };
+    click_h.hover_at(at(&click_h, goal));
+    click_h.run_steps(200);
+    let full = click_h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert!(full.len() >= 4);
+    click_route(&mut click_h, goal);
+    assert_eq!(click_h.state().views.active.board.tracks.fixed_route_points(), Some(full.as_slice()));
+}
+
+/// The Place next section shortcut appears in Settings > Shortcuts, the routing hint line,
+/// and the routing context menu, and the context menu item places only the first section.
+#[test]
+fn place_next_section_shortcut_is_listed_and_context_menu_works() {
+    let mut h = routable();
+    let listed = crate::shortcut_list(&h.ctx, crate::Navigation::default());
+    assert!(
+        listed.iter().any(|(section, action, keys)| *section == "PCB Layout" && *action == "Place next section" && keys == "Shift+Click"),
+        "expected Place next section (Shift+Click) in shortcut_list"
+    );
+    let start = Point { x_nm: 1_270_000, y_nm: -5_080_000 };
+    let elbow_goal = Point { x_nm: 6_350_000, y_nm: -2_540_000 };
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, start);
+    h.hover_at(at(&h, elbow_goal));
+    h.run_steps(100);
+    let preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert_eq!(preview.len(), 3, "diagonal + straight elbow has 2 previewed sections: {preview:?}");
+    let first_end = preview[1];
+
+    right_click_route(&mut h, elbow_goal);
+    let canvas = h.get_by_label("PCB canvas").rect();
+    let menu_item = h
+        .query_all_by_label("Place next section")
+        .find(|node| canvas.contains(node.rect().center()))
+        .expect("route context menu should contain Place next section");
+    let menu_point = menu_item.rect().center();
+    click_canvas_at(&mut h, menu_point);
+    h.run_steps(100);
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.board.tracks.routing());
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start, first_end].as_slice()));
+
+    // Preferences > Shortcuts lists Place next section and its Shift+Click binding.
+    h.key_press(Key::Escape);
+    h.run();
+    h.key_press(Key::Escape);
+    h.run();
+    choose(&mut h, "Help", "Keyboard Shortcuts");
+    assert!(h.query_by_label("Place next section").is_some(), "Shortcuts page should list Place next section");
+    assert!(h.query_by_label("Shift+Click").is_some(), "Shortcuts page should list Shift+Click");
+}
+
+/// Find the painted copper color of a draft track segment matching screen endpoints `[a, b]`.
+fn painted_segment_color(h: &Harness<'_, PcbApp>, a: egui::Pos2, b: egui::Pos2) -> Option<egui::Color32> {
+    h.output().shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::LineSegment { points, stroke } if points[0].distance(a) < 0.05 && points[1].distance(b) < 0.05 => Some(stroke.color),
+        _ => None,
+    })
+}
+
+/// Find the painted clearance capsule fill color centered on the midpoint of `[a, b]`.
+fn painted_clearance_color(h: &Harness<'_, PcbApp>, a: egui::Pos2, b: egui::Pos2) -> Option<egui::Color32> {
+    let midpoint = a.lerp(b, 0.5);
+    h.output().shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Path(path) if path.closed && path.points.len() == 26 => {
+            let sum = path.points.iter().fold(egui::Vec2::ZERO, |acc, point| acc + point.to_vec2());
+            let centroid = (sum / path.points.len() as f32).to_pos2();
+            (centroid.distance(midpoint) < 0.1).then_some(path.fill)
+        }
+        _ => None,
+    })
+}
+
+/// Shift+Left Click steps through a multi-section preview one section at a time while dimming
+/// deferred tail sections and their clearance bands (~32% opacity), hovering the status-bar
+/// Place next section button shows the same dimmed-tail preview off-canvas, releasing Shift
+/// returns to normal all-sections click, and Ctrl+Shift+Click bypasses the routing grid.
+#[test]
+fn shift_click_places_one_section_dims_tail_and_ctrl_shift_bypasses_grid() {
+    let mut h = routable();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_VIA,
+        &json!({"at":{"x_nm":4_000_000,"y_nm":-5_080_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":revision}),
+    );
+    let via = h.state().session.project().unwrap().boards().next().unwrap().vias()[0].id;
+    let revision = h.state().session.revision();
+    let target = h.state().session.project().unwrap().board_target().unwrap().board;
+    h.state_mut()
+        .run(pcbcraft_engine::board::track::SET_COPPER_LOCKED, &json!({"board":target,"vias":[via],"locked":true,"expected_revision":revision}));
+    h.run();
+
+    let copper = pcbcraft_chrome::canvas_scheme::active().copper_front;
+    let full_track = pcbcraft_chrome::board::copper_emphasis(copper, Some(true));
+    let dim_track = full_track.gamma_multiply(pcbcraft_chrome::board::DEFERRED_PREVIEW_OPACITY);
+    let full_clearance = pcbcraft_chrome::canvas_scheme::active().text.gamma_multiply(0.19);
+    let dim_clearance = full_clearance.gamma_multiply(pcbcraft_chrome::board::DEFERRED_PREVIEW_OPACITY);
+    assert!((76..=90).contains(&dim_track.a()), "deferred tail opacity should sit in ~30-35% (got alpha {})", dim_track.a());
+
+    let start = Point { x_nm: 1_270_000, y_nm: -5_080_000 };
+    let goal = Point { x_nm: 7_620_000, y_nm: -5_080_000 };
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, start);
+    h.hover_at(at(&h, goal));
+    h.run_steps(200);
+    let preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert!(preview.len() >= 4, "expected at least 3 previewed sections around the via, got {preview:?}");
+    let first_end = preview[1];
+
+    // Without Shift, every previewed section and clearance band renders at full preview visibility.
+    for leg in preview.windows(2) {
+        let (a, b) = (at(&h, leg[0]), at(&h, leg[1]));
+        assert_eq!(painted_segment_color(&h, a, b), Some(full_track));
+        assert_eq!(painted_clearance_color(&h, a, b), Some(full_clearance));
+    }
+
+    // Hovering the off-canvas status-bar button keeps the draft visible and dims tail sections 2+.
+    let button_center = h.get_by_label("Place next section").rect().center();
+    h.hover_at(button_center);
+    h.run();
+    assert_eq!(painted_segment_color(&h, at(&h, preview[0]), at(&h, preview[1])), Some(full_track), "section 1 stays full while hovering button");
+    assert_eq!(painted_clearance_color(&h, at(&h, preview[0]), at(&h, preview[1])), Some(full_clearance));
+    for leg in preview[1..].windows(2) {
+        let (a, b) = (at(&h, leg[0]), at(&h, leg[1]));
+        assert_eq!(painted_segment_color(&h, a, b), Some(dim_track), "tail section dims while hovering button");
+        assert_eq!(painted_clearance_color(&h, a, b), Some(dim_clearance), "tail clearance dims while hovering button");
+    }
+
+    // Returning to the canvas without Shift restores full visibility.
+    h.hover_at(at(&h, goal));
+    h.run();
+    for leg in preview.windows(2) {
+        let (a, b) = (at(&h, leg[0]), at(&h, leg[1]));
+        assert_eq!(painted_segment_color(&h, a, b), Some(full_track));
+    }
+
+    // Holding Shift dims sections 2, 3, ... and their clearance bands while keeping section 1 full.
+    h.event(egui::Event::ModifiersChanged(Modifiers::SHIFT));
+    h.run();
+    assert_eq!(painted_segment_color(&h, at(&h, preview[0]), at(&h, preview[1])), Some(full_track));
+    assert_eq!(painted_clearance_color(&h, at(&h, preview[0]), at(&h, preview[1])), Some(full_clearance));
+    for leg in preview[1..].windows(2) {
+        let (a, b) = (at(&h, leg[0]), at(&h, leg[1]));
+        assert_eq!(painted_segment_color(&h, a, b), Some(dim_track));
+        assert_eq!(painted_clearance_color(&h, a, b), Some(dim_clearance));
+    }
+
+    // Shift + Left Click places ONLY section 1 and keeps routing active; keeping Shift held
+    // immediately highlights the new section 1 while dimming the remaining tail.
+    click_route_with_modifiers(&mut h, goal, Modifiers::SHIFT);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.board.tracks.routing());
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start, first_end].as_slice()));
+    let next_preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert_eq!(&next_preview[..2], &[start, first_end]);
+    assert!(next_preview.len() >= 4, "expected remaining multi-section preview after first click, got {next_preview:?}");
+    let second_end = next_preview[2];
+    // Fixed segment + new section 1 are full visibility; remaining tail sections are dimmed.
+    assert_eq!(painted_segment_color(&h, at(&h, next_preview[0]), at(&h, next_preview[1])), Some(full_track), "fixed segment stays full");
+    assert_eq!(painted_segment_color(&h, at(&h, next_preview[1]), at(&h, next_preview[2])), Some(full_track), "promoted section 1 stays full");
+    assert_eq!(painted_clearance_color(&h, at(&h, next_preview[1]), at(&h, next_preview[2])), Some(full_clearance));
+    for leg in next_preview[2..].windows(2) {
+        let (a, b) = (at(&h, leg[0]), at(&h, leg[1]));
+        assert_eq!(painted_segment_color(&h, a, b), Some(dim_track), "remaining tail stays dimmed while Shift held");
+        assert_eq!(painted_clearance_color(&h, a, b), Some(dim_clearance));
+    }
+
+    // A second consecutive Shift + Left Click places ONLY the promoted section 1 (no double-click finish).
+    click_route_with_modifiers(&mut h, goal, Modifiers::SHIFT);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.board.tracks.routing(), "consecutive Shift+Click keeps routing active");
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start, first_end, second_end].as_slice()));
+
+    // Releasing Shift returns to normal all-sections preview and normal all-sections click.
+    let final_goal = Point { x_nm: 8_890_000, y_nm: -2_540_000 };
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    h.hover_at(at(&h, final_goal));
+    h.run_steps(200);
+    let remaining = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert!(remaining.len() >= 5, "expected remaining multi-section preview to final goal, got {remaining:?}");
+    for leg in remaining.windows(2) {
+        let (a, b) = (at(&h, leg[0]), at(&h, leg[1]));
+        assert_eq!(painted_segment_color(&h, a, b), Some(full_track));
+    }
+    click_route(&mut h, final_goal);
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some(remaining.as_slice()));
+    assert!(h.state().views.active.board.tracks.routing());
+
+    // Ctrl + Shift + Click disables grid snap while placing only the first previewed section.
+    h.key_press(Key::Escape);
+    h.run();
+    let rect = h.get_by_label("PCB canvas").rect();
+    let grid_goal = Point { x_nm: 6_350_000, y_nm: -2_540_000 };
+    let off_grid_screen = at(&h, grid_goal) + egui::vec2(5.0, 4.0);
+    let camera = &h.state().views.active.camera;
+    let spacing = camera.snap_nm();
+    let unsnapped = camera.unsnapped(off_grid_screen, rect);
+    assert_eq!(camera.snap(off_grid_screen, rect), grid_goal, "pointer sits inside grid snap radius");
+    assert_ne!(unsnapped.x_nm % spacing, 0);
+    assert_ne!(unsnapped.y_nm % spacing, 0);
+
+    click_route(&mut h, start);
+    let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+    h.event(egui::Event::ModifiersChanged(ctrl_shift));
+    h.hover_at(off_grid_screen);
+    h.run_steps(200);
+    let unsnapped_preview = h.state().views.active.board.tracks.preview_route_points().unwrap();
+    assert_eq!(unsnapped_preview.len(), 3, "off-grid diagonal + straight elbow has 2 previewed sections: {unsnapped_preview:?}");
+    assert_eq!(unsnapped_preview[2], unsnapped, "Ctrl+Shift preview bypasses the routing grid");
+    let off_grid_first = unsnapped_preview[1];
+    assert!(
+        off_grid_first.x_nm % spacing != 0 || off_grid_first.y_nm % spacing != 0,
+        "first section end reflects off-grid target: {off_grid_first:?}"
+    );
+    assert_eq!(painted_segment_color(&h, at(&h, unsnapped_preview[0]), at(&h, unsnapped_preview[1])), Some(full_track));
+    assert_eq!(painted_segment_color(&h, at(&h, unsnapped_preview[1]), at(&h, unsnapped_preview[2])), Some(dim_track));
+
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: off_grid_screen, button: egui::PointerButton::Primary, pressed, modifiers: ctrl_shift });
+        h.step();
+    }
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.board.tracks.routing(), "Ctrl+Shift+Click keeps routing active");
+    assert_eq!(
+        h.state().views.active.board.tracks.fixed_route_points(),
+        Some([start, off_grid_first].as_slice()),
+        "Ctrl+Shift+Click places only section 1 at the unsnapped preview vertex"
+    );
 }

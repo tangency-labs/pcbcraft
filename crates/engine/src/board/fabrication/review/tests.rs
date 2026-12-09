@@ -130,6 +130,20 @@ fn fabrication_review_reads_assembly_layers_and_circle_outlines() {
     }
 }
 
+/// Each copper plot keeps its X2 layer number, so both inner layers of a four-layer board keep
+/// their stackup position; other plots have none.
+#[test]
+fn fabrication_review_keeps_copper_layer_numbers() {
+    let zip = package(&[
+        ("kit-In1_Cu.gbr", &gerber("Copper,L2,Inr", "")),
+        ("kit-In2_Cu.gbr", &gerber("Copper,L3,Inr", "")),
+        ("kit-Assembly_Top.gbr", &gerber("Component,L1,Top", "")),
+    ]);
+    let review = Package::read(zip.bytes()).unwrap();
+    let numbers: Vec<_> = review.layers.iter().map(|layer| (layer.role, layer.copper)).collect();
+    assert_eq!(numbers, [(LayerRole::InnerCopper, Some(2)), (LayerRole::InnerCopper, Some(3)), (LayerRole::TopAssembly, None)]);
+}
+
 /// Arcs outside a pour need the writer's multi-quadrant mode, one circle and a return to
 /// linear plotting; an unknown component function is still refused.
 #[test]

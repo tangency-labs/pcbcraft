@@ -3144,6 +3144,7 @@ dependencies = [
  "egui_extras",
  "pcbcraft-units",
  "serde",
+ "serde_json",
  "solidcraft-look",
  "solidcraft-theme",
  "solidcraft-ui-kit",
@@ -3210,6 +3211,7 @@ version = "0.2.0"
 name = "pcbcraft-mcp"
 version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
  "craft-control",
  "pcbcraft-engine",
  "serde",
