@@ -123,6 +123,9 @@ impl PropertiesTarget {
 #[derive(Default)]
 pub(super) struct Interaction {
     pub(super) error: Option<(ViewInput, String)>,
+    /// The view whose context-menu ratsnest filter change was applied, so the host clears a
+    /// stale status message (such as the retained-net cap) as the Net Inspector path does.
+    pub(super) ratsnest_applied: Option<ViewInput>,
     pub(super) clipboard: Option<crate::board_clipboard::Action>,
     pub(super) properties: Option<PropertiesTarget>,
     pub(super) drawing_edit: Option<crate::board_drawing::Command>,
@@ -1105,10 +1108,11 @@ pub(super) fn show(
             .find_map(|(label, key, action, available)| MenuItem::new(label).shortcut(key).enabled(available).show(ui).then_some(action));
         });
         // The same view-local handler as the Net Inspector and `view.set_ratsnest_net`.
-        if let Some(change) = ratsnest_change
-            && let Err(error) = state.ratsnest_nets.apply(change)
-        {
-            out.error = Some((source, error));
+        if let Some(change) = ratsnest_change {
+            match state.ratsnest_nets.apply(change) {
+                Ok(_) => out.ratsnest_applied = Some(source),
+                Err(error) => out.error = Some((source, error)),
+            }
         }
     }
     if state.draft.is_some() || state.placement.is_some() || state.reference_drag.is_some() {

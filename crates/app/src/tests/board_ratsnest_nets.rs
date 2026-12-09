@@ -355,6 +355,28 @@ fn show_all_clears_the_ratsnest_filter_cap_error() {
     assert!(h.state().message.is_none(), "{:?}", h.state().message);
 }
 
+/// The board context menu's Show all ratsnest clears the cap error the same way, since it goes
+/// through the same filter change as the Net Inspector.
+#[test]
+fn canvas_show_all_clears_the_ratsnest_filter_cap_error() {
+    let (mut h, _) = two_nets();
+    let nets = ratsnest_nets(&mut h);
+    for index in 0..crate::editor_view::MAX_RATSNEST_NETS as u128 {
+        h.state_mut().views.active.board.ratsnest_nets.apply(crate::editor_view::RatsnestChange::Hide(Uuid::from_u128(index + 10))).unwrap();
+    }
+    let (_, name, at) = nets[0].clone();
+    let pad = |h: &Harness<'_, PcbApp>| h.state().views.active.camera.screen(at, h.get_by_label("PCB canvas").rect());
+    let screen = pad(&h);
+    super::tool_modes::right_click(&mut h, screen);
+    click(&mut h, &format!("Hide ratsnest for {name}"));
+    assert!(h.state().message.as_deref().is_some_and(|message| message.contains("Show all ratsnest")), "{:?}", h.state().message);
+    let screen = pad(&h);
+    super::tool_modes::right_click(&mut h, screen);
+    click(&mut h, "Show all ratsnest");
+    assert!(h.state().views.active.board.ratsnest_nets.is_default());
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+}
+
 /// In PCB Layout, Nets lists a board's nets, so it is disabled until the project has a board;
 /// the schematic keeps it available.
 #[test]
