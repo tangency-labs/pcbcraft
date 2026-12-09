@@ -6584,11 +6584,14 @@ impl Session {
                 self.erc = None;
             }
             "project.rename" => {
+                // The name is metadata: publish it without preparing connectivity, so the
+                // candidate keeps every shared board, sheet and net collection and a completed
+                // copper pour stays current.
                 let name = name_param(params)?;
                 let mut project = self.open_project()?.clone();
                 if project.name != name {
                     project.name = name;
-                    self.change(project)?;
+                    self.publish_prepared_change(project, 0);
                 }
             }
             board::identity::CREATE_BOARD => self.create_board(params)?,
