@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use pcbcraft_engine::{SessionScope, command_api, error_codes::ErrorCode};
-use pcbcraft_mcp::{Backend, Failure, Headless};
+use pcbcraft_mcp::{Backend, Failure, Headless, timing::PhaseDetails};
 use pcbcraft_storage::recovery::{
     self, Stop,
     offer::{self, Claim},
@@ -133,6 +133,16 @@ impl Backend for Workspace {
     /// Distinguish explicit local recovery access from normal headless or live MCP.
     fn describe(&self) -> String {
         "a headless recovery session with access to the local recovery folder, not a live editor; file.save_as writes a new project copy".into()
+    }
+
+    /// Time the wrapped headless session's phases, as an ordinary headless session does.
+    fn set_timing_enabled(&mut self, enabled: bool) {
+        self.headless.set_timing_enabled(enabled);
+    }
+
+    /// The wrapped headless session's phase timings for its most recent call.
+    fn take_timing(&mut self) -> Option<PhaseDetails> {
+        self.headless.take_timing()
     }
 }
 
