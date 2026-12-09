@@ -87,7 +87,21 @@ pub(crate) fn with_browser_room<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) 
     let card_width = ((width - t.space_10 * 2.0 - gap * 4.0) / 5.0).max(1.0);
     let card_height = (card_width - t.space_8) * 76.0 / 124.0 + t.space_16 + t.space_14 + t.space_8 + t.space_6;
     let height = (card_height + gap) * 2.5 + t.space_10 * 4.0;
-    ui.allocate_ui(egui::vec2(width, height), add).inner
+    // The shared browser's frame bevel uses the viewport clip. Restrict just this browser's
+    // paint to the settings well's clip, while leaving layout and separate popup layers alone.
+    let layer = ui.layer_id();
+    let clip = ui.clip_rect();
+    let start = ui.ctx().graphics_mut(|layers| layers.entry(layer).next_idx().0);
+    let result = ui.allocate_ui(egui::vec2(width, height), add).inner;
+    ui.ctx().graphics_mut(|layers| {
+        let paint = layers.entry(layer);
+        for index in start..paint.next_idx().0 {
+            paint.mutate_shape(egui::layers::ShapeIdx(index), |shape| {
+                shape.clip_rect = shape.clip_rect.intersect(clip);
+            });
+        }
+    });
+    result
 }
 
 /// Draw the import button and the theme cards, with `selected` marked. On a page too narrow for
@@ -179,4 +193,42 @@ pub fn show(ui: &mut Ui, choices: &[Choice], selected: &str) -> Option<Action> {
         })
     });
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_bevel_stays_inside_the_scrolled_settings_well() {
+        crate::theme::install_themes();
+        let ctx = egui::Context::default();
+        let theme = theme_files::find("solidcraft-95", &[]).unwrap();
+        crate::theme::apply_theme(&ctx, theme.base.is_dark(), Some(theme));
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))), ..Default::default() };
+
+        let mut checked = false;
+        let mut output = ctx.run_ui(input, |ui| {
+            let content = ui.available_rect_before_wrap();
+            let clip = egui::Rect::from_min_max(content.min + egui::vec2(0.0, 60.0), content.min + egui::vec2(content.width(), 150.0));
+            ui.set_clip_rect(clip);
+            let layer = ui.layer_id();
+            let start = ctx.graphics_mut(|layers| layers.entry(layer).next_idx().0);
+            with_browser_room(ui, |ui| {
+                let labels = kit::PageLabels { previous: "Previous", next: "Next" };
+                kit::theme_browser(ui, "clipping-test", 30, true, None, &labels, |ui, _, width| {
+                    ui.allocate_space(egui::vec2(width, 90.0));
+                });
+            });
+            ctx.graphics(|layers| {
+                let shapes = layers.get(layer).unwrap().all_entries().skip(start);
+                for shape in shapes.filter(|shape| shape.clip_rect.is_positive() && !matches!(shape.shape, egui::Shape::Noop)) {
+                    checked = true;
+                    assert!(clip.contains_rect(shape.clip_rect), "card paint escaped {clip:?} into {:?}", shape.clip_rect);
+                }
+            });
+        });
+        output.textures_delta.clear();
+        assert!(checked, "the visible part of the browser must still paint");
+    }
 }
