@@ -8,7 +8,7 @@ Select one straight track and open **Layout → Analyze → Reference copper**. 
 
 ## Through MCP
 
-Use `pcb.check_reference_copper` in native live or headless MCP with the board ID, a straight track ID, the expected revision, and exactly one of a saved `profile` or explicit `references` with `above`, `below`, or both. A saved profile refuses while any of its bindings needs review in Board Setup. A side is an object with `layer` and `net` IDs. The only supported method is `zone_fill`, also the default.
+Use `pcb.check_reference_copper` in native live or headless MCP with the board ID, a straight track ID, the expected revision, and exactly one of a saved `profile` or explicit `references` with `above`, `below`, or both. A saved profile checks each side independently: a side whose saved binding needs review reports that review state instead of coverage evidence, while other sides still check. A side is an object with `layer` and `net` IDs. The only supported method is `zone_fill`, also the default.
 
 ## Reading the report
 

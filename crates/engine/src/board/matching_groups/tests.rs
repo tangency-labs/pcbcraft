@@ -609,11 +609,18 @@ fn groups_plus_exact_lineage_round_trip_on_one_header() {
     board["format"] = json!("pcbcraft-board/73");
     board["reference_intent"]["reviewed_lineage"] = json!([{"binding":{"kind":"plane_default","layer":copper},"branch_fingerprint":"42f4f1e5d2c34b6a8907d1e3f5a9c2b4d6e8f0a1c3b5d7e9f1a3c5b7d9e0f2a4"}]);
     let mut both = intent_board.clone();
-    both.insert(path, serde_json::to_vec(&board).unwrap());
+    both.insert(path.clone(), serde_json::to_vec(&board).unwrap());
     let shared: serde_json::Value = serde_json::from_str(&board_text(&both)).unwrap();
     assert_eq!(shared["format"], "pcbcraft-board/73", "one header carries groups and exact lineage");
     assert!(shared["matching_groups"].is_array() && shared["reference_intent"].is_object());
     let once = encode_documents(decode_documents(&both).unwrap()).unwrap();
+    // Canonical stability alone cannot show the first decode preserved both feature kinds:
+    // a decoder that dropped either record would also produce stable resaves. Compare the
+    // first resave against the staged document, then check stability separately.
+    let once_board: serde_json::Value = serde_json::from_slice(&once[&path]).unwrap();
+    assert_eq!(once_board["format"], shared["format"]);
+    assert_eq!(once_board["matching_groups"], shared["matching_groups"], "the first decode keeps the groups");
+    assert_eq!(once_board["reference_intent"], shared["reference_intent"], "the first decode keeps the intent");
     let twice = encode_documents(decode_documents(&once).unwrap()).unwrap();
     assert_eq!(once, twice, "the decoded board resaves to stable canonical bytes");
 

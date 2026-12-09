@@ -504,6 +504,106 @@ fn version_gate_preserves_local_nets_and_refuses_invalid_native_fields() {
     assert_eq!(board, local);
 }
 
+/// The sticky pad-override compatibility marker survives behind the reference headers: the
+/// /72 write carries it explicitly, the reopen restores it, and clearing the intent returns
+/// the exact /60 bytes instead of falling to /59.
+#[test]
+fn pad_override_marker_survives_the_reference_headers() {
+    let (mut s, layers, nets) = fixture();
+    let edit = |s: &mut Session, id, mut params: Value| {
+        params["expected_revision"] = json!(s.revision());
+        s.apply(id, &params).unwrap();
+    };
+    // Place a footprint, then apply and reset one override: the sticky format marker stays
+    // set with no overrides left.
+    let symbol = s.project().unwrap().symbols().first().unwrap().id();
+    edit(&mut s, crate::PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
+    let view = s.project().unwrap().board_view(s.project().unwrap().board_target().unwrap()).unwrap();
+    let footprint = view.footprints().next().unwrap().id;
+    let pad = view.footprints().next().unwrap().pads.first().unwrap().number.clone();
+    let target = s.project().unwrap().board_target().unwrap();
+    let view = s.project().unwrap().board_view(target).unwrap();
+    let mut widened = view.pad_properties(&footprint, &pad).unwrap().default.clone();
+    widened.width_nm += 100_000;
+    edit(
+        &mut s,
+        crate::board::padstack::SET_PAD_PROPERTIES,
+        json!({"footprint":footprint,"pad":pad,"properties":serde_json::to_value(&widened).unwrap()}),
+    );
+    edit(&mut s, crate::board::padstack::SET_PAD_PROPERTIES, json!({"footprint":footprint,"pad":pad,"properties":null}));
+    let flagged = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = s.snapshot().unwrap().board_document_path().unwrap();
+    let flagged_board: Value = serde_json::from_slice(&flagged[&path]).unwrap();
+    assert_eq!(flagged_board["format"], "pcbcraft-board/60", "the sticky marker picks format 60");
+
+    // Adding reference intent outranks the marker; the explicit record keeps it recoverable.
+    let setup = json!(s.project().unwrap().board_setup().unwrap());
+    let board_id = s.project().unwrap().board_target().unwrap().board;
+    edit(
+        &mut s,
+        SET_BOARD_SETUP,
+        json!({"board":board_id,"setup":setup,
+        "reference_intent":{"plane_defaults":[{"layer":layers[1],"net":nets[0]}]}}),
+    );
+    let intent = encode_documents(s.snapshot().unwrap()).unwrap();
+    let intent_board: Value = serde_json::from_slice(&intent[&path]).unwrap();
+    assert_eq!(intent_board["format"], "pcbcraft-board/72");
+    assert_eq!(intent_board["pad_override_format"], true, "the marker ships as an explicit record");
+
+    let reopened = decode_documents(&intent).unwrap();
+    assert!(reopened.board.pad_override_format, "the reopen restores the sticky marker");
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), intent, "the resave is byte-identical");
+
+    // Clearing the intent restores the exact flagged /60 bytes, not /59.
+    let setup = json!(reopened.board_setup().unwrap());
+    let mut s2 = Session::default();
+    s2.open_snapshot(reopened);
+    let board_id = s2.project().unwrap().board_target().unwrap().board;
+    edit(&mut s2, SET_BOARD_SETUP, json!({"board":board_id,"setup":setup,"reference_intent":{}}));
+    assert_eq!(encode_documents(s2.snapshot().unwrap()).unwrap(), flagged, "clearing intent restores the /60 bytes");
+}
+
+/// A reference-only setup edit changes no pour input, so the completed fill stays served
+/// instead of blanking until a refill; a physical stackup edit still invalidates it.
+#[test]
+fn reference_only_setup_keeps_the_completed_fill_served() {
+    let (mut s, layers, nets) = fixture();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let setup = json!(s.project().unwrap().board_setup().unwrap());
+    let outline = {
+        let view = s.project().unwrap().board_view(s.project().unwrap().board_target().unwrap()).unwrap();
+        view.layers().iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id
+    };
+    let corners = [(0, 0), (20_000_000, 0), (20_000_000, 12_000_000), (0, 12_000_000)].map(|(x_nm, y_nm)| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    edit(&mut s, crate::ADD_DRAWING, json!({"board":board,"layer":outline,"points":corners,"closed":true}));
+    edit(
+        &mut s,
+        crate::board::zones::ADD_ZONE,
+        json!({"board":board,"layer":layers[1],"net":nets[0],
+        "points":corners,"options":{"connection":"solid","priority":0,"thermal_gap_nm":300_000,"spoke_width_nm":300_000,"min_island_area_nm2":0,"remove_unconnected_islands":false}}),
+    );
+    s.execute(crate::REFILL_ZONES, &json!({"board":board})).unwrap();
+    let ready = s.project().unwrap().board_view(s.project().unwrap().board_target().unwrap()).unwrap().observe_zone_fill().1;
+    assert!(matches!(ready, crate::board::fill::FillObservation::Ready { .. }), "the pour completes first");
+
+    edit(
+        &mut s,
+        SET_BOARD_SETUP,
+        json!({"board":board,"setup":setup,
+        "reference_intent":{"plane_defaults":[{"layer":layers[1],"net":nets[0]}]}}),
+    );
+    let kept = s.project().unwrap().board_view(s.project().unwrap().board_target().unwrap()).unwrap().observe_zone_fill().1;
+    assert!(matches!(kept, crate::board::fill::FillObservation::Ready { .. }), "a reference-only edit keeps the completed pour served");
+
+    // A physical stackup change still drops the completed result, as before.
+    let mut physical = json!(s.project().unwrap().board_setup().unwrap());
+    let layer = physical["layers"].as_array_mut().unwrap().iter_mut().find(|layer| layer["purpose"] == "outline").unwrap();
+    layer["name"] = json!("Renamed outline");
+    edit(&mut s, SET_BOARD_SETUP, json!({"board":board,"setup":physical,"reference_intent":{}}));
+    let dropped = s.project().unwrap().board_view(s.project().unwrap().board_target().unwrap()).unwrap().observe_zone_fill().1;
+    assert!(!matches!(dropped, crate::board::fill::FillObservation::Ready { .. }), "a physical edit still invalidates the pour");
+}
+
 /// A split with four terminals preserves one active UUID, but every old choice loses its
 /// attestation independently. Only the reviewed binding becomes ready; Undo and reopen keep
 /// that difference, and a newly selected child is reviewed without redirecting any other use.

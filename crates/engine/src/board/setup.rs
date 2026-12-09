@@ -939,6 +939,7 @@ impl Session {
         };
         let silk_changed = silkscreen.is_some_and(|settings| project.board.silkscreen.unwrap_or_default() != settings);
         if before != setup || silk_changed || revised_intent.is_some() {
+            let old_board = project.board.clone();
             let mut project = project.clone();
             let board = Arc::make_mut(&mut project.board);
             board.setup = Some(setup.clone());
@@ -947,6 +948,11 @@ impl Session {
             }
             if let Some(intent) = revised_intent {
                 board.reference_intent = Arc::new(intent);
+                // A reference-only edit changed no pour input; keep a completed pour served
+                // by re-pointing the shared fill slot at the new board allocation.
+                if before == setup && !silk_changed {
+                    project.board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner).rekey_reference_only(&old_board, &project.board);
+                }
             }
             if let Some(mut data) = project.board.drawings.clone() {
                 data.validate(&project).map_err(CommandError::InvalidParams)?;

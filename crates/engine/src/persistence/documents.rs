@@ -474,6 +474,11 @@ struct BoardDocument {
     relations: Option<Box<serde_json::value::RawValue>>,
     #[serde(default, deserialize_with = "present")]
     reference_intent: Option<crate::board::reference_intent::StoredReferenceIntent>,
+    /// The sticky pad-override compatibility marker, hidden by higher headers that choose
+    /// their own format number. Only the reference formats 72 and 73 write it explicitly;
+    /// every older header keeps restoring it from the format number or the override records.
+    #[serde(default)]
+    pad_override_format: bool,
     #[serde(default, deserialize_with = "present")]
     local_nets: Option<Vec<crate::board::local_nets::Row>>,
     #[serde(default, deserialize_with = "present")]
@@ -1231,6 +1236,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         BoardDocument {
             format: BOARD_FORMAT.into(),
             reference_intent: None,
+            pad_override_format: false,
             relations: None,
             local_nets: None,
             via_protection: None,
@@ -1276,6 +1282,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || board.reference_intent.as_ref().is_some_and(|intent| intent.is_empty())
     {
         return Err("board.json: reference_intent requires board format 72 or 73 and must be nonempty; those formats require it, and they carry matching groups".into());
+    }
+    if board.pad_override_format && !reference_format {
+        return Err("board.json: pad_override_format is a board format 72 or 73 record".into());
     }
     if exact_reference_review != board.reference_intent.as_ref().is_some_and(|intent| intent.has_exact_lineage()) {
         return Err("board.json: exact reference review requires board format 73; format 73 requires at least one exact review".into());
@@ -1978,7 +1987,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     Arc::make_mut(&mut project_data.board).assembly_profiles = board.assembly_profiles.unwrap_or_default();
     Arc::make_mut(&mut project_data.board).outline = board.outline;
     Arc::make_mut(&mut project_data.board).via_protection = board.via_protection;
-    Arc::make_mut(&mut project_data.board).pad_override_format = board.format == PAD_OVERRIDE_BOARD_FORMAT
+    Arc::make_mut(&mut project_data.board).pad_override_format = board.pad_override_format
+        || board.format == PAD_OVERRIDE_BOARD_FORMAT
         || (supports_board_only && project_data.board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty()));
     for assignment in board.assignments.into_iter().flatten() {
         if assignment.check(project_data).is_err() || project_data.board.assignments.contains_key(&assignment.component) {
@@ -3877,6 +3887,16 @@ impl BoardHeaderSteps {
 /// streamed arrays.
 fn board_metadata_tail(bytes: &mut impl Write, project: &Project) -> Result<(), String> {
     let board = &project.board;
+    // The sticky pad-override compatibility marker picks format 60 on its own, but the
+    // reference headers 72 and 73 outrank it. With no override records left to restore the
+    // flag from, the marker would be lost on reopen; record it explicitly in that case only,
+    // so boards with active overrides keep their exact earlier bytes.
+    if board.pad_override_format
+        && !board.reference_intent.is_empty()
+        && !board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty())
+    {
+        bytes.write_all(b"  \"pad_override_format\": true,\n").map_err(|e| e.to_string())?;
+    }
     if let Some(rules) = &board.rules {
         rules.validate()?;
         writeln!(bytes, "  \"rules\": {},", serde_json::to_string(rules).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;

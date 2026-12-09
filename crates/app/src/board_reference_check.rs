@@ -98,8 +98,10 @@ impl Submission {
         Some(self.selection) == selection
             && match self.choice {
                 Choice::Profile(profile) => state.profile == Some(profile),
+                // Selecting a profile retires the manual choice, so a stale manual report or
+                // locator cannot survive the switch.
                 Choice::Manual { layer, net, .. } => {
-                    state.manual_layer == Some(layer) && state.manual_net.as_ref().map(ManualReferenceNet::id) == Some(net)
+                    state.profile.is_none() && state.manual_layer == Some(layer) && state.manual_net.as_ref().map(ManualReferenceNet::id) == Some(net)
                 }
             }
     }
