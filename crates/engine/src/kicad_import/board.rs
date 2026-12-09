@@ -651,6 +651,19 @@ fn convert(
                 ));
                 return Ok(());
             }
+            // A visible source Reference is the footprint's default print, so a library fork keeps
+            // "Generate silkscreen reference" and its offset. Each placement gets its own
+            // definition here, so the default and the instance agree; a hidden one stays per placement.
+            let mut placed_reference_offset = None;
+            if let Some((text, offset)) = &printed_reference {
+                let offset = (*offset != board::DEFAULT_REFERENCE_OFFSET).then_some(*offset);
+                if text.visible == Some(true) {
+                    definition.reference = Some("pcbcraft-technical-1".into());
+                    definition.reference_offset = offset;
+                } else {
+                    placed_reference_offset = offset;
+                }
+            }
             definition.validate().map_err(error)?;
             let mapping = mapping.into_iter().map(|(pin, pads)| (pin, PadIds::from(pads))).collect();
             if let Some((_, part)) = owner {
@@ -664,9 +677,9 @@ fn convert(
             placed.unconnected_pads = unconnected;
             placed.rotation = rotation;
             placed.bottom = bottom;
-            if let Some((text, offset)) = printed_reference {
+            if let Some((text, _)) = printed_reference {
                 placed.reference_text = Some(text);
-                placed.reference_offset = (offset != board::DEFAULT_REFERENCE_OFFSET).then_some(offset);
+                placed.reference_offset = placed_reference_offset;
             }
             let key = definition.key();
             board.definitions.insert(key.clone(), Arc::new(definition));
@@ -3052,6 +3065,49 @@ mod tests {
         let moved = session.project().unwrap().boards().next().unwrap().footprints().find(|footprint| footprint.id == first_id).unwrap();
         let after = moved.graphics.iter().find(|graphic| graphic.reference).unwrap().points[0];
         assert_eq!((after.x_nm - before.x_nm, after.y_nm - before.y_nm), (2_000_000, 3_000_000));
+    }
+
+    /// A visible silkscreen Reference becomes the definition's default printed reference, so a
+    /// library fork keeps "Generate silkscreen reference" on with the same offset, and the
+    /// placed ink stays where it was. A hidden Reference leaves the definition without one.
+    #[test]
+    fn visible_printed_reference_becomes_the_definition_default() {
+        // Original fixture shaped like a three-lead SMD package, written for this test.
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts"))
+          (footprint "Original:Three_Lead" (layer "F.Cu") (at 10 10)
+            (property "Reference" "Q1" (at 0 -2.5 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+            (pad "1" smd rect (at -1 1 0) (size 0.9 0.8) (layers "F.Cu"))
+            (pad "2" smd rect (at 1 1 0) (size 0.9 0.8) (layers "F.Cu"))
+            (pad "3" smd rect (at 0 -1 0) (size 0.9 0.8) (layers "F.Cu")))
+          (footprint "Original:Hidden_Ref" (layer "F.Cu") (at 20 20)
+            (property "Reference" "Q2" (at 0 -2.5 0) (layer "F.SilkS") (hide yes) (effects (font (size 1 1) (thickness 0.15))))
+            (pad "1" smd rect (at 0 0 0) (size 0.9 0.8) (layers "F.Cu"))))"#;
+        let imported = import_standalone("Definition references", source, &mut |_| None).unwrap();
+        let project = imported.project;
+        let definition = |reference: &str| {
+            let placed = project.board.footprints().iter().find(|f| f.board_reference.as_deref() == Some(reference)).unwrap();
+            (placed, project.board.definition_for(placed).unwrap())
+        };
+        let (placed, visible) = definition("Q1");
+        assert_eq!(visible.reference.as_deref(), Some("pcbcraft-technical-1"));
+        let offset = visible.reference_offset.expect("the source anchor is not the automatic one");
+        assert_eq!(placed.reference_offset, None, "the definition default carries the offset");
+        visible.validate().unwrap();
+        let item = crate::authoring::Item::from_footprint(visible).unwrap();
+        assert_eq!((item.reference_font.as_deref(), item.reference_offset), (Some("pcbcraft-technical-1"), Some(offset)));
+        let (_, hidden) = definition("Q2");
+        assert_eq!((hidden.reference.as_deref(), hidden.reference_offset), (None, None));
+
+        let mut session = crate::Session::default();
+        session.open_snapshot(project.clone());
+        let view = session.project().unwrap().boards().next().unwrap();
+        let footprint = view.footprints().find(|footprint| footprint.reference == "Q1").unwrap();
+        let ink: Vec<_> = footprint.graphics.iter().filter(|graphic| graphic.reference).flat_map(|graphic| &graphic.points).collect();
+        assert!(!ink.is_empty());
+        let top = ink.iter().map(|point| point.y_nm).min().unwrap();
+        let bottom = ink.iter().map(|point| point.y_nm).max().unwrap();
+        assert!((top + bottom) / 2 - 7_500_000 < 300_000 && 7_500_000 - (top + bottom) / 2 < 300_000, "ink centred near the source anchor");
     }
 
     #[test]
