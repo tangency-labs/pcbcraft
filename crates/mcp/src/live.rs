@@ -764,14 +764,25 @@ fn call_editor_with_commit_limit_timed(
     match method {
         "engine.commands" => {
             timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+            // The same conditional discovery as untimed: an unchanged revision answers only that.
             let exec_start = Instant::now();
-            let mut commands = describe_engine_commands(DEPRECATIONS);
-            commands.retain(|command| !command["id"].as_str().is_some_and(pcbcraft_engine::headless_only));
-            commands.extend(editor.window_commands().into_iter().map(|mut command| {
-                command_api::mark_deprecations(&mut command, DEPRECATIONS);
-                command
-            }));
+            let known = params[IF_NONE_MATCH].as_str();
+            if let Some(known) = known
+                && editor.catalog_revision().is_some_and(|current| current == known)
+            {
+                timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
+                return Ok(unchanged_catalog(known));
+            }
+            let commands = live_catalog(editor.window_commands());
             timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
+            if let Some(known) = known {
+                let hash_start = Instant::now();
+                let current = catalog_revision(&commands) == known;
+                timing.serialize_ns = timing.serialize_ns.saturating_add(elapsed_ns(hash_start));
+                if current {
+                    return Ok(unchanged_catalog(known));
+                }
+            }
             Ok(Value::Array(commands))
         }
         "project.inspect" | "project.cross_probe" | "project.resolve_counterparts" => {
