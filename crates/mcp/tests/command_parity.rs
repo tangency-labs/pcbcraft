@@ -770,6 +770,19 @@ fn arc_cases(coverage: &mut Coverage) {
     let board = &state["project"]["boards"][0]["id"];
     let layers = state["project"]["boards"][0]["layers"].as_array().unwrap();
     let copper = &layers.iter().find(|l| l["purpose"] == "copper").unwrap()["id"];
+    let corner = [[20_000_000, 20_000_000], [30_000_000, 20_000_000], [30_000_000, 30_000_000]].map(|[x, y]| json!({"x_nm":x,"y_nm":y}));
+    let routed = seed(&mut s, "pcb.add_tracks", json!({"layer":copper,"width_nm":250_000,"points":corner}));
+    let tracks: Vec<Value> = routed["project"]["boards"][0]["tracks"].as_array().unwrap().iter().map(|track| track["id"].clone()).collect();
+    assert_eq!(tracks.len(), 2);
+    // Rounding allocates a fresh arc ID that both replies would expose, so compare the dry runs.
+    coverage.run(
+        &s,
+        &[(
+            "pcb.round_track_corners",
+            Payload("round_track_corners"),
+            json!({"board":board,"tracks":tracks,"radius_nm":2_000_000,"dry_run":true,"expected_revision":null}),
+        )],
+    );
     let arc_id = "00000000-0000-0000-0000-000000000001";
     let arc = json!({
         "id":arc_id,

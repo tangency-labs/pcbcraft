@@ -88,6 +88,8 @@ pub(super) enum CopperAction {
 /// Committed numeric fields take priority over a simultaneous net-chooser request.
 /// Mixed track widths show the first width and set all of them; vias
 /// of different sizes show "Mixed" and stay read-only, since each via field sends both sizes.
+/// With two or more unlocked tracks selected, a committed "Corner radius" sends
+/// `pcb.round_track_corners` for the selected tracks at that radius.
 pub(super) fn copper_properties(
     ui: &mut Ui,
     target: pcbcraft_engine::board::view::BoardView<'_>,
@@ -167,6 +169,31 @@ pub(super) fn copper_properties(
             ));
         }
         ui.end_row();
+        // Rounding needs two segments meeting at a corner. The field shows 0 (sharp) and commits
+        // any radius typed into it; the engine refuses, unchanged, a radius that does not fit.
+        if tracks.len() >= 2 {
+            ui.label("Corner radius");
+            if let Some(radius) = ui
+                .add_enabled_ui(!any_locked, |ui| {
+                    committed_length(
+                        ui,
+                        ("Round selected track corners", salt, Some(&format!("{handle}:corner_radius"))),
+                        0,
+                        1..=pcbcraft_engine::board::round_corners::MAX_RADIUS_NM,
+                        unit,
+                        revision,
+                        false,
+                    )
+                })
+                .inner
+            {
+                edit = Some((
+                    pcbcraft_engine::board::round_corners::ROUND_CORNERS,
+                    serde_json::json!({"tracks":tracks.iter().map(|t| t.id).collect::<Vec<_>>(),"radius_nm":radius}),
+                ));
+            }
+            ui.end_row();
+        }
     }
     if let Some(first) = vias.first() {
         let choices = net_choices;
