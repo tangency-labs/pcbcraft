@@ -123,7 +123,7 @@ fn view<'a>(h: &'a Harness<'_, PcbApp>, id: u64) -> &'a EditorView {
 
 /// The canvas rectangle for a pane, used to match that pane's painted shapes.
 fn canvas(h: &Harness<'_, PcbApp>, id: u64) -> egui::Rect {
-    h.get_by_label(&format!("Schematic canvas {}", id + 1)).rect()
+    h.query_by_label(&format!("Schematic canvas {}", id + 1)).unwrap_or_else(|| h.get_by_label("Schematic canvas")).rect()
 }
 
 /// Focus a pane through its real tab without changing either camera.
@@ -144,20 +144,24 @@ fn wire_stroke(h: &Harness<'_, PcbApp>, id: u64, wire: &str) -> Option<(f32, egu
     // A selected or previewed wire also paints a wider contrasting underlay; the wire's own ink
     // is the stroke that carries its appearance color.
     let outline = pcbcraft_chrome::Tokens::get().text;
-    h.output().shapes.iter().find_map(|clipped| {
-        let (points, width, color) = match &clipped.shape {
-            egui::Shape::LineSegment { points, stroke } if stroke.color != outline => {
-                (points.as_slice(), stroke.width, egui::epaint::ColorMode::Solid(stroke.color))
-            }
-            egui::Shape::Path(path) if path.stroke.color != egui::epaint::ColorMode::Solid(outline) => {
-                (path.points.as_slice(), path.stroke.width, path.stroke.color.clone())
-            }
-            _ => return None,
-        };
-        let touches =
-            |a, b| points.first().is_some_and(|point| point.distance(a) < 1.0) && points.last().is_some_and(|point| point.distance(b) < 1.0);
-        (touches(from, to) || touches(to, from)).then_some((width, color))
-    })
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|clipped| {
+            let (points, width, color) = match &clipped.shape {
+                egui::Shape::LineSegment { points, stroke } if stroke.color != outline => {
+                    (points.as_slice(), stroke.width, egui::epaint::ColorMode::Solid(stroke.color))
+                }
+                egui::Shape::Path(path) if path.stroke.color != egui::epaint::ColorMode::Solid(outline) => {
+                    (path.points.as_slice(), path.stroke.width, path.stroke.color.clone())
+                }
+                _ => return None,
+            };
+            let touches =
+                |a, b| points.first().is_some_and(|point| point.distance(a) < 1.0) && points.last().is_some_and(|point| point.distance(b) < 1.0);
+            (touches(from, to) || touches(to, from)).then_some((width, color))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
 }
 
 /// Type a value into an enabled DragValue through its accessible spin-button handle.
@@ -182,7 +186,11 @@ fn net_appearance_edit_in_one_pane_repaints_the_other_pane() {
     let wire = h.state().session.project().unwrap().wires()[0].id();
     let revision = h.state().session.revision();
     for id in [0, 1] {
-        assert_eq!(wire_stroke(&h, id, &wire).map(|stroke| stroke.0), Some(theme::SCHEMATIC_SYMBOL_STROKE), "pane {id} before");
+        assert_eq!(
+            wire_stroke(&h, id, &wire).map(|stroke| stroke.0),
+            Some((f32::from(nets::DEFAULT_WIDTH_CP) / 100.0 * view(&h, id).camera.zoom()).max(0.75)),
+            "pane {id} before"
+        );
     }
 
     assert!(matches!(h.state().dialog, Dialog::None));
@@ -196,14 +204,13 @@ fn net_appearance_edit_in_one_pane_repaints_the_other_pane() {
     h.key_press(Key::Escape);
     h.run();
     click(&mut h, "Set wire width");
-    set_spin(&mut h, "Wire stroke width", "50");
-    click(&mut h, "Apply changes");
+    set_spin(&mut h, "Wire stroke width", "75");
     h.run();
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(h.state().session.revision(), revision + 1, "one form apply is one shared command");
     let chosen = [200, 50, 100];
     let appearances = h.state().session.project().unwrap().wire_appearances().unwrap();
-    assert_eq!(appearances.get(&wire), Some(&nets::Appearance { color: Some(chosen), width_cp: Some(80) }));
+    assert_eq!(appearances.get(&wire), Some(&nets::Appearance { color: Some(chosen), width_cp: Some(72) }));
     // Clear the local selection so both panes paint the net color rather than the selection ink.
     for view in h.state_mut().views.all_mut() {
         view.schematic.selection = Default::default();
@@ -211,7 +218,7 @@ fn net_appearance_edit_in_one_pane_repaints_the_other_pane() {
     h.run();
     let ink = egui::epaint::ColorMode::Solid(egui::Color32::from_rgb(chosen[0], chosen[1], chosen[2]));
     for id in [0, 1] {
-        assert_eq!(wire_stroke(&h, id, &wire), Some((0.8, ink.clone())), "pane {id} repainted");
+        assert_eq!(wire_stroke(&h, id, &wire), Some(((0.72 * view(&h, id).camera.zoom()).max(0.75), ink.clone())), "pane {id} repainted");
     }
 
     focus_tab(&mut h, 1);
@@ -220,7 +227,11 @@ fn net_appearance_edit_in_one_pane_repaints_the_other_pane() {
     assert_eq!(h.state().session.project().unwrap().wire_appearances().unwrap().get(&wire), None);
     let theme_ink = egui::epaint::ColorMode::Solid(theme::Tokens::get().schematic_wire);
     for id in [0, 1] {
-        assert_eq!(wire_stroke(&h, id, &wire), Some((theme::SCHEMATIC_SYMBOL_STROKE, theme_ink.clone())), "pane {id} undone");
+        assert_eq!(
+            wire_stroke(&h, id, &wire),
+            Some(((f32::from(nets::DEFAULT_WIDTH_CP) / 100.0 * view(&h, id).camera.zoom()).max(0.75), theme_ink.clone())),
+            "pane {id} undone"
+        );
     }
 }
 
@@ -378,9 +389,8 @@ fn bulk_wire_properties_apply_only_changed_fields_in_one_undo_step() {
     h.get_by_label("2 nets selected");
     click(&mut h, "Mixed");
     click(&mut h, "Set for all");
-    set_spin(&mut h, "Wire stroke width", "200");
     click(&mut h, "Assign class");
-    click(&mut h, "Apply changes");
+    set_spin(&mut h, "Wire stroke width", "200");
     h.run();
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(h.state().session.revision(), revision + 1);
@@ -395,7 +405,7 @@ fn bulk_wire_properties_apply_only_changed_fields_in_one_undo_step() {
     let class = project.net_classes().definitions[0].id;
     assert_eq!(values.len(), 2);
     for value in &values {
-        assert_eq!(value.appearance, Some(nets::Appearance { color: None, width_cp: Some(320) }));
+        assert_eq!(value.appearance, Some(nets::Appearance { color: None, width_cp: Some(192) }));
         assert_eq!(value.classes, [class].into());
     }
     h.state_mut().run("edit.undo", &Value::Null);
@@ -405,4 +415,64 @@ fn bulk_wire_properties_apply_only_changed_fields_in_one_undo_step() {
     let widths = project.wire_appearances().unwrap();
     assert_eq!(widths.len(), 1);
     assert_eq!(widths[&wire].width_cp, Some(300));
+}
+
+/// Enter submits only the selected net's width and leaves a separate net's stored and painted
+/// appearance unchanged; Undo restores the single edit without affecting either net's geometry.
+#[test]
+fn width_enter_is_scoped_to_selected_net_and_undoes_once() {
+    let mut h = harness();
+    let selected = h.state().session.project().unwrap().wires()[0].id();
+    let sheet = h.state().session.project().unwrap().sheet_target();
+    let other = labelled_wire(&mut h, sheet, 50_800_000, "OTHER", "local");
+    h.run();
+    let revision = h.state().session.revision();
+    let other_before = wire_stroke(&h, 0, &other);
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(h.state().session.revision(), revision, "Enter outside the width editor must not submit");
+    click(&mut h, "Set wire width");
+    set_spin(&mut h, "Wire stroke width", "300");
+    assert_eq!(h.state().session.revision(), revision + 1, "Enter submits once");
+    let appearances = h.state().session.project().unwrap().wire_appearances().unwrap();
+    assert_eq!(appearances.len(), 1, "unrelated nets must not inherit the override");
+    assert_eq!(appearances[&selected].width_cp, Some(288));
+    assert!(!appearances.contains_key(&other));
+    assert_eq!(wire_stroke(&h, 0, &other), other_before);
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert!(h.state().session.project().unwrap().wire_appearances().unwrap().is_empty());
+    assert_eq!(wire_stroke(&h, 0, &other), other_before);
+}
+
+/// Changing the selection must create a new field identity, so a text editor's pending input
+/// cannot follow the inspector to another net. Each net retains its own width after switching.
+#[test]
+fn width_editor_identity_and_values_follow_the_selected_net() {
+    let mut h = harness();
+    let first = h.state().session.project().unwrap().wires()[0].id();
+    let sheet = h.state().session.project().unwrap().sheet_target();
+    let second = labelled_wire(&mut h, sheet, 50_800_000, "OTHER", "local");
+    h.run();
+    click(&mut h, "Set wire width");
+    let first_id = h.get_by_role_and_label(egui::Role::SpinButton, "Wire stroke width").accesskit_node().id();
+    set_spin(&mut h, "Wire stroke width", "300");
+    h.state_mut().select(Selection::one_wire(second.clone()));
+    h.run();
+    let second_id = h.get_by_role_and_label(egui::Role::SpinButton, "Wire stroke width").accesskit_node().id();
+    assert_ne!(first_id, second_id, "text editing state belongs to the selected net");
+    click(&mut h, "Set wire width");
+    set_spin(&mut h, "Wire stroke width", "200");
+    let appearances = h.state().session.project().unwrap().wire_appearances().unwrap();
+    assert_eq!(appearances[&first].width_cp, Some(288));
+    assert_eq!(appearances[&second].width_cp, Some(192));
+    h.state_mut().select(Selection::one_wire(first.clone()));
+    h.run();
+    let restored_id = h.get_by_role_and_label(egui::Role::SpinButton, "Wire stroke width").accesskit_node().id();
+    // Promoting a derived net changes its identity once; returning to a persistent net is stable.
+    h.state_mut().select(Selection::one_wire(second));
+    h.run();
+    h.state_mut().select(Selection::one_wire(first));
+    h.run();
+    assert_eq!(h.get_by_role_and_label(egui::Role::SpinButton, "Wire stroke width").accesskit_node().id(), restored_id);
 }
