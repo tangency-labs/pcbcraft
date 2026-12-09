@@ -268,3 +268,23 @@ fn a_moved_pin_preview_does_not_reuse_the_old_connectivity() {
     assert_ne!(committed, joined, "moving the pin off the label changes the nets");
     assert_eq!(preview.electrical_connectivity().nets, committed);
 }
+
+/// A child sheet with a moved pin and a drawing keeps the explicit `parent_pin` in sheet/13,
+/// reopens unchanged, and returns to its sheet/11 bytes once the drawing is deleted.
+#[test]
+fn a_drawing_on_a_sheet_with_a_moved_pin_saves_in_the_drawing_format() {
+    let mut f = fixture();
+    let child_path = format!("sheets/{}.json", f.child.id());
+    f.move_pin(f.input, 5 * G, 0).unwrap();
+    let pinned = persistence::encode_documents(f.s.snapshot().unwrap()).unwrap();
+    let shape = json!({"kind":"line","points":[at(40 * G, 40 * G), at(60 * G, 40 * G)]});
+    f.s.apply(crate::sheet_graphics::ADD, &json!({"sheet":f.child.id(),"shape":shape,"expected_revision":f.s.revision()})).unwrap();
+    let docs = persistence::encode_documents(f.s.snapshot().unwrap()).unwrap();
+    let child: Value = serde_json::from_slice(&docs[&child_path]).unwrap();
+    assert_eq!(child["format"], "pcbcraft-sheet/13");
+    assert_eq!(child["labels"][0]["parent_pin"], json!({"edge":"top","offset_nm":5*G}));
+    assert_eq!(persistence::encode_documents(persistence::decode_documents(&docs).unwrap()).unwrap(), docs);
+    let id = f.s.project().unwrap().for_sheet(f.child).unwrap().inspect_schematic()["graphics"][0]["id"].clone();
+    f.s.apply(crate::sheet_graphics::DELETE, &json!({"sheet":f.child.id(),"id":id,"expected_revision":f.s.revision()})).unwrap();
+    assert_eq!(persistence::encode_documents(f.s.snapshot().unwrap()).unwrap()[&child_path], pinned[&child_path]);
+}
