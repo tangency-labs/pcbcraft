@@ -1,0 +1,105 @@
+name: WASI cache pilot
+
+on:
+  push:
+    branches: [travle1/wasi-cache-pilot]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_DENY_VERSION: '0.20.2'
+  CARGO_BUILD_JOBS: ${{ vars.CI_BUILD_JOBS || '4' }}
+  CARGO_TARGET_WASM32_WASIP1_RUNNER: node --no-warnings ${{ github.workspace }}/scripts/wasi-test-runner.cjs
+
+jobs:
+  baseline:
+    name: Current dependency cache
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 40
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          prefix-key: ci-profile-v2
+          shared-key: wasi
+          cache-workspace-crates: false
+          save-if: false
+      - &tests
+        name: Run the WASI checks
+        shell: bash
+        run: |
+          rustc --version
+          node --version
+          started=$SECONDS
+          node --test scripts/test-wasi-test-runner.cjs
+          cargo test --locked --profile ci -p pcbcraft-engine --target wasm32-wasip1 --lib board:: -- --test-threads=1
+          cargo test --locked --profile ci -p pcbcraft-engine --target wasm32-wasip1 --lib net_classes:: -- --test-threads=1
+          cargo test --locked --profile ci -p pcbcraft-engine --target wasm32-wasip1 --lib nets:: -- --test-threads=1
+          cargo test --locked --profile ci -p pcbcraft-units --target wasm32-wasip1 --lib -- --test-threads=1
+          cargo test --locked --profile ci -p pcbcraft-geometry --target wasm32-wasip1 --lib -- --test-threads=1
+          printf 'WASI checks: %s seconds\n' "$((SECONDS - started))" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  cold:
+    name: Cold compiler cache
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 40
+    env: &compiler_cache
+      RUSTC_WRAPPER: sccache
+      SCCACHE_DIR: ${{ github.workspace }}/.wasi-sccache
+      SCCACHE_CACHE_SIZE: 1G
+    steps:
+      - *checkout
+      - *toolchain
+      - &install_sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.20.1
+      - *tests
+      - &statistics
+        name: Report compiler cache statistics
+        if: always()
+        run: sccache --show-stats | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Package the compiler cache
+        run: |
+          sccache --stop-server
+          tar -C "$SCCACHE_DIR" -cf "$RUNNER_TEMP/wasi-sccache.tar" .
+          printf 'Cache archive: %s bytes\n' "$(stat -c %s "$RUNNER_TEMP/wasi-sccache.tar")" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wasi-sccache
+          path: ${{ runner.temp }}/wasi-sccache.tar
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  warm:
+    name: Restored compiler cache
+    needs: cold
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 40
+    env: *compiler_cache
+    steps:
+      - *checkout
+      - *toolchain
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wasi-sccache
+          path: ${{ runner.temp }}
+      - name: Restore the compiler cache
+        run: |
+          mkdir -p "$SCCACHE_DIR"
+          tar -C "$SCCACHE_DIR" -xf "$RUNNER_TEMP/wasi-sccache.tar"
+      - *install_sccache
+      - *tests
+      - *statistics
