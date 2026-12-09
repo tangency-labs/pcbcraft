@@ -394,7 +394,6 @@ fn check_args_slot(details: &mut PhaseDetails) -> &mut u64 {
     &mut details.check_args_ns
 }
 
-
 /// Run `step`, adding its duration to the field `slot` picks when the call is timed. An untimed
 /// call reads no clock.
 #[cfg(not(target_arch = "wasm32"))]
