@@ -112,8 +112,8 @@ fn text<'a>(documents: &'a Documents, used: &mut BTreeSet<String>, kind: &str, r
     used.insert(path);
     Ok(text)
 }
-/// Read a pinned model record. A missing, unreadable or foreign record is `record_missing`: it
-/// never blocks the open, the binding stays, and the next save leaves the file out.
+/// Read a pinned model record. A missing, unreadable or foreign record is not pinned: it never
+/// blocks the open, the binding stays, and the next save that re-encodes leaves the file out.
 fn pinned_model(documents: &Documents, used: &mut BTreeSet<String>, reference: &Reference) -> Option<Arc<ModelRecord>> {
     let path = path("models", reference).ok()?;
     let bytes = documents.get(&path)?;
