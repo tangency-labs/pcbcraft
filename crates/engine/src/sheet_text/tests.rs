@@ -293,7 +293,8 @@ fn paste_preview_shows_notes_where_the_paste_commits_them() {
 
 /// Notes are an optional `texts` record in the current sheet format: a sheet with notes reopens
 /// to the same bytes, sheets without notes keep their exact bytes, and deleting the last note
-/// keeps the format and restores the sheet's earlier bytes.
+/// keeps the format and restores the sheet's earlier bytes. A line break writes sheet format 14
+/// until the note is a single line again.
 #[test]
 fn storage_round_trip_keeps_sheets_without_text_unchanged() {
     let mut s = session();
@@ -317,6 +318,8 @@ fn storage_round_trip_keeps_sheets_without_text_unchanged() {
     let multi = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
     let multi_sheet = String::from_utf8(multi[&main_path].clone()).unwrap();
     assert!(multi_sheet.contains(r#""text":"Saved note\nsecond line""#), "{multi_sheet}");
+    assert!(multi_sheet.contains("\"format\": \"pcbcraft-sheet/14\""), "a multi-line note needs format 14: {multi_sheet}");
+    assert_eq!(multi[&second_path], docs[&second_path], "other sheets keep their format");
     assert_eq!(multi_sheet.lines().count(), lines);
     assert_eq!(persistence::encode_documents(persistence::decode_documents(&multi).unwrap()).unwrap(), multi);
     s.apply("edit.undo", &Value::Null).unwrap();
@@ -334,7 +337,8 @@ fn storage_round_trip_keeps_sheets_without_text_unchanged() {
 }
 
 /// The reader accepts notes only in the current sheet formats, as a non-empty optional record,
-/// and checks every record with the same rules as the commands before adopting anything.
+/// line breaks only in format 14, which needs one, and checks every record with the same rules
+/// as the commands before adopting anything.
 #[test]
 fn reader_refuses_misplaced_or_invalid_text_records() {
     let mut s = session();
@@ -352,6 +356,22 @@ fn reader_refuses_misplaced_or_invalid_text_records() {
     assert!(edit(&|_| {}).is_ok());
     assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/9")).unwrap_err().contains("text notes"), "older formats cannot carry notes");
     assert!(edit(&|v| v["texts"] = json!([])).unwrap_err().contains("text notes"), "an empty record is never written");
+    let multi_line = |v: &mut Value| v["texts"][0]["text"] = json!("Note\nsecond line");
+    for format in ["pcbcraft-sheet/10", "pcbcraft-sheet/11"] {
+        let refused = edit(&|v| {
+            multi_line(v);
+            v["format"] = json!(format);
+        });
+        assert!(refused.unwrap_err().contains("require sheet format 14"), "{format} cannot carry a line break");
+    }
+    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/14")).unwrap_err().contains("format 14 requires one"));
+    assert!(
+        edit(&|v| {
+            multi_line(v);
+            v["format"] = json!("pcbcraft-sheet/14");
+        })
+        .is_ok()
+    );
     assert!(
         edit(&|v| {
             v.as_object_mut().unwrap().remove("texts");
@@ -381,7 +401,7 @@ fn reader_refuses_misplaced_or_invalid_text_records() {
         .is_err(),
         "duplicate IDs are refused"
     );
-    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/12")).unwrap_err().contains("saved by a newer PCBCraft"));
+    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/15")).unwrap_err().contains("saved by a newer PCBCraft"));
 }
 
 /// A sheet holds at most 256 notes; the next placement is refused without changing anything.
