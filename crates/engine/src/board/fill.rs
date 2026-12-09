@@ -176,6 +176,17 @@ fn island_contacts_copper(island: &Regions, object: &Object) -> Result<bool, Str
     intersects_copper(island, contour, 0).map_err(|err| format!("contact with {}: {err}", object.name))
 }
 
+/// Whether `object`'s copper touches a retained island of zone `zone` in `fill`. A zone absent
+/// from the fill, or one whose islands miss the object, does not; geometry errors propagate.
+pub(super) fn zone_contacts(fill: &Fill, zone: Uuid, object: &Object) -> Result<bool, String> {
+    for island in fill.zones.iter().filter(|filled| filled.id == zone).flat_map(|filled| &filled.islands) {
+        if island_contacts_copper(&island.region, object)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Clip without translating a kernel refusal into empty material.
 fn clip(a: &Regions, b: &Regions, operation: Operation) -> Result<Regions, String> {
     a.boolean(b, operation).map_err(|e| e.to_string())

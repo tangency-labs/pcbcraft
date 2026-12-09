@@ -261,6 +261,8 @@ struct Planner<'q> {
     /// rather than refused.
     transitions: BTreeMap<usize, Vec<usize>>,
     values: super::super::rules::Values,
+    /// The zone fill of the snapshot, resolved on first use by [`Planner::reaches_plane`].
+    fill: Option<Arc<super::super::fill::Fill>>,
 }
 
 impl<'q> Planner<'q> {
@@ -297,23 +299,48 @@ impl<'q> Planner<'q> {
             pads,
             transitions,
             values: view.effective_rules().values,
+            fill: None,
         })
     }
 
-    /// Whether `island` already holds a via or multi-layer pad whose centre lies inside one of
-    /// the `planes` zones (by index into the board's zones) and that reaches the zone's layer.
-    /// This is the same outline test a fan-out via must pass, so a transition elsewhere on the
-    /// net, such as a via outside a narrow plane, is not evidence of a plane connection.
-    fn reaches_plane(&self, view: BoardView<'_>, island: usize, planes: &[usize]) -> bool {
-        self.transitions.get(&island).is_some_and(|objects| {
-            objects.iter().any(|&object| {
-                let object = &self.query.objects()[object];
-                planes.iter().any(|&zone| {
-                    let zone = &view.zones()[zone];
-                    object.layers.contains(&zone.layer) && zone.contains(object.at)
-                })
+    /// Whether `island` already holds a via or multi-layer pad that reaches the layer of one of
+    /// the `planes` zones (by index into the board's zones), lies inside its outline and touches
+    /// its poured copper. A transition elsewhere on the net, or one in a gap of the fill such as a
+    /// keepout cutout, is not evidence of a plane connection. The fill is the current cached
+    /// result when it matches the snapshot and is otherwise computed once; a fill that cannot be
+    /// computed fails the request as unavailable.
+    fn reaches_plane(&mut self, view: BoardView<'_>, island: usize, planes: &[usize]) -> Result<bool, CommandError> {
+        let candidates: Vec<(usize, Uuid)> = self
+            .transitions
+            .get(&island)
+            .into_iter()
+            .flatten()
+            .flat_map(|&object| planes.iter().map(move |&zone| (object, zone)))
+            .filter_map(|(object, zone)| {
+                let (at, layers) = (&self.query.objects()[object].at, &self.query.objects()[object].layers);
+                let zone = &view.zones()[zone];
+                (layers.contains(&zone.layer) && zone.contains(*at)).then_some((object, zone.id))
             })
-        })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+        let fill = match &self.fill {
+            Some(fill) => fill.clone(),
+            None => {
+                let fill = match view.filled_zones() {
+                    Some(Ok(fill)) => fill,
+                    _ => super::super::fill::compute(view).map_err(CommandError::Unavailable)?,
+                };
+                self.fill.insert(fill).clone()
+            }
+        };
+        for (object, zone) in candidates {
+            if super::super::fill::zone_contacts(&fill, zone, &self.query.objects()[object]).map_err(CommandError::Unavailable)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The persistent net of a pad object with exactly one intended net.
@@ -345,7 +372,8 @@ impl<'q> Planner<'q> {
     /// Plan one pad: refuse it with a reason, or stage its stub and via for later pads to see.
     /// Yields one work unit per candidate spot, so a cancelled job stops between candidates.
     /// A pad is `already_connected` only when its island already holds a via or through-hole pad
-    /// inside one of its net's inner-layer zones; other existing transitions keep it eligible.
+    /// touching the poured copper of one of its net's inner-layer zones; other existing
+    /// transitions keep it eligible.
     /// When candidates were tried but no candidate centre lies inside any inner-layer zone of the
     /// pad's net, the refusal is `plane_out_of_reach`; otherwise a fully blocked pad is
     /// `no_free_spot` with the first candidate's blocker.
@@ -368,7 +396,7 @@ impl<'q> Planner<'q> {
         if planes.is_empty() {
             return refuse("no_plane", format!("{name} is on a net with no zone on an inner copper layer"));
         }
-        if self.reaches_plane(view, pad.island, &planes) {
+        if self.reaches_plane(view, pad.island, &planes)? {
             return refuse("already_connected", format!("{name} already reaches its plane through a via or a through-hole pad"));
         }
         let (center, bounds, pad_contour, pad_layers) = (pad.at, pad.contour.bounds(), pad.contour.clone(), pad.layers.clone());

@@ -300,6 +300,35 @@ fn an_existing_via_off_the_plane_keeps_the_pad_eligible() {
     assert_eq!(again["fanout"]["refused"][0]["reason"], "already_connected", "{again}");
 }
 
+/// An existing GND via inside the plane's outline but in a gap of its fill, cut by a pour
+/// keepout on the plane's layer, cannot reach the plane: the pad joined to it stays eligible
+/// instead of being refused as `already_connected`.
+#[test]
+fn an_existing_via_in_a_gap_of_the_plane_fill_keeps_the_pad_eligible() {
+    let (mut s, footprints) = decoupling_board();
+    let b = board(&s);
+    let inner = copper(&s)[1];
+    let gnd = net_target(&s, "GND");
+    let pad = pad_center(&s, &footprints[0], "2");
+    let above = Point { x_nm: pad.x_nm, y_nm: pad.y_nm - 3_000_000 };
+    run(&mut s, crate::ADD_VIA, json!({"at":above,"target":gnd}));
+    let top = copper(&s)[0];
+    run(&mut s, crate::ADD_TRACKS, json!({"layer":top,"width_nm":250_000,"points":[pad, above]}));
+    let (x, y) = (above.x_nm, above.y_nm);
+    let gap = [(-1, -1), (1, -1), (1, 1), (-1, 1)].map(|(dx, dy)| Point { x_nm: x + dx * 1_000_000, y_nm: y + dy * 1_000_000 });
+    let mut project = s.snapshot().unwrap();
+    let keepout = crate::board::zones::PourKeepout { name: "Gap".into(), layers: vec![inner], points: gap.to_vec(), holes: Vec::new() };
+    Arc::make_mut(&mut Arc::make_mut(&mut project).board).pour_keepouts.push(keepout);
+    s.open_snapshot(project);
+    let plane = view(&s).zones().iter().find(|zone| zone.layer == inner && zone.options.priority == 0).unwrap().clone();
+    assert!(plane.contains(above));
+
+    let pads = json!([{"footprint":footprints[0],"pad":"2"}]);
+    let preview = run(&mut s, FANOUT_PADS, json!({"board":b,"pads":pads,"direction":"right","dry_run":true}));
+    assert_eq!(preview["fanout"]["refused"], json!([]), "{preview}");
+    assert_eq!(preview["fanout"]["fanned"].as_array().unwrap().len(), 1, "{preview}");
+}
+
 /// A board cut-out between the pad and every via spot that clears it blocks the stub, not just
 /// the via: the pad is refused instead of getting a stub across the slot.
 #[test]
