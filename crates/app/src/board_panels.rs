@@ -80,6 +80,7 @@ impl PcbApp {
         let mut ratsnest_visible = !state.hidden_layers.contains(crate::editor_view::RATSNEST_KEY);
         let mut net_colors_visible = state.net_colors_visible();
         let mut net_names_visible = !state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY);
+        let mut dim_inactive = state.dim_inactive_layers();
         let (layers, collapse) = self.views.active.panels[crate::workspace_panels::LAYERS].show_with_toolbar(
             ui,
             host.with("layers"),
@@ -119,6 +120,12 @@ impl PcbApp {
                         pcbcraft_chrome::automation::publish(ui, &ratsnest, format!("board_layers:{}:ratsnest", view_id.0));
                     }
                 });
+                pcbcraft_chrome::controls::named_checkbox(
+                    ui,
+                    &mut dim_inactive,
+                    "Dim inactive layers",
+                    format!("board_layers:{}:dim_inactive", view_id.0),
+                );
             },
             |ui| layer_groups(ui, target, state, view_id, &self.board_appearance, &mut color_pick),
         );
@@ -128,6 +135,7 @@ impl PcbApp {
         state.set_ratsnest_visibility(ratsnest_visible);
         state.set_net_names_visibility(net_names_visible);
         state.set_net_colors_visible(net_colors_visible);
+        state.set_dim_inactive_layers(dim_inactive);
         if show_all || isolate {
             state.set_layer_visibility(target.layers().iter().map(|layer| layer.id.to_string()), isolate);
         }

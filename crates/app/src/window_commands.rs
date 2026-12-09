@@ -1343,6 +1343,12 @@ mod live {
             params: &[VIEW, Param { name: "visible", summary: "Use personal net colors", required: true, kind: Kind::Bool }],
         },
         WindowCommand {
+            id: "view.set_dim_inactive_layers",
+            title: "Dim Inactive Layers",
+            summary: "Dim copper that is not on the active layer in one PCB view, as the Layers card does. Dimmed copper stays visible and selectable; project data and undo are unchanged.",
+            params: &[VIEW, Param { name: "dim", summary: "Dim copper off the active layer", required: true, kind: Kind::Bool }],
+        },
+        WindowCommand {
             id: "view.set_net_color",
             title: "Net Color",
             summary: "Set or reset a personal color for an active persistent net's zones and connected copper on a board.",
@@ -2091,6 +2097,7 @@ mod live {
                         "hidden_layers": view.board.hidden_layers,
                         "net_names_visible": !view.board.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY),
                         "net_colors_visible": view.board.net_colors_visible(),
+                        "dim_inactive_layers": view.board.dim_inactive_layers(),
                         "net_colors": view.board.target.and_then(|target| app.board_appearance.net_palette(target, true))
                             .map(|palette| palette.iter().map(|(net, color)| json!({"net":net,"color":crate::board_appearance::hex(*color)})).collect::<Vec<_>>())
                             .unwrap_or_default(),
@@ -2477,6 +2484,11 @@ mod live {
                     let state =
                         self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
                     state.board.set_net_colors_visible(params["visible"].as_bool() == Some(true));
+                }
+                ("view.set_dim_inactive_layers", Some((view, _)), _) => {
+                    let state =
+                        self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
+                    state.board.set_dim_inactive_layers(params["dim"].as_bool() == Some(true));
                 }
                 ("view.set_net_color", Some((view, _)), _) => {
                     let net = uuid::Uuid::parse_str(params["net"].as_str().unwrap_or_default()).map_err(|_| "Expected a persistent net UUID")?;

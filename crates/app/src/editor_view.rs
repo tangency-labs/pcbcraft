@@ -16,6 +16,15 @@ pub(super) const RATSNEST_KEY: &str = "ratsnest";
 pub(super) const NET_NAMES_KEY: &str = "net_names";
 /// A view-local switch back to the physical layer palette.
 pub(super) const NET_COLORS_KEY: &str = "net_colors";
+/// Present when this view dims copper off the active layer. Unlike the other keys it records an
+/// enabled setting, so views saved before the option existed keep full-strength copper.
+pub(super) const DIM_INACTIVE_KEY: &str = "dim_inactive";
+
+/// Whether a saved presentation key is a view overlay setting rather than a physical layer ID.
+/// Layer actions and layer-list refreshes keep these keys while replacing layer visibility.
+fn view_overlay(id: &str) -> bool {
+    matches!(id, RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY | DIM_INACTIVE_KEY)
+}
 
 /// Runtime view identity, independent of its document or native window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -354,6 +363,21 @@ impl BoardState {
         }
     }
 
+    /// Whether copper off the active layer is drawn dimmed in this view. Off by default.
+    pub(super) fn dim_inactive_layers(&self) -> bool {
+        self.hidden_layers.contains(DIM_INACTIVE_KEY)
+    }
+
+    /// Turn inactive-layer dimming on or off for this view only. Dimmed copper stays visible and
+    /// selectable; layer visibility, the document revision and undo history are unchanged.
+    pub(super) fn set_dim_inactive_layers(&mut self, dim: bool) {
+        if dim {
+            self.hidden_layers.insert(DIM_INACTIVE_KEY.into());
+        } else {
+            self.hidden_layers.remove(DIM_INACTIVE_KEY);
+        }
+    }
+
     /// Replace the view's layer visibility in one action; isolation always reveals the active layer.
     /// Ratsnest visibility is independent of physical layer actions. Neither document revision
     /// nor saved files change, and unfinished drawing gestures expire.
@@ -361,8 +385,7 @@ impl BoardState {
         self.drawing.cancel();
         self.zones.cancel();
         self.tracks.cancel();
-        let overlays: Vec<_> =
-            self.hidden_layers.iter().filter(|id| matches!(id.as_str(), RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY)).cloned().collect();
+        let overlays: Vec<_> = self.hidden_layers.iter().filter(|id| view_overlay(id)).cloned().collect();
         self.hidden_layers = layers.into_iter().filter(|id| active_only && self.active_layer.as_ref() != Some(id)).collect();
         self.hidden_layers.extend(overlays);
     }
@@ -1096,7 +1119,7 @@ impl EditorView {
                 );
                 self.board.layer_defaults_applied = true;
             }
-            self.board.hidden_layers.retain(|id| matches!(id.as_str(), RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY) || layers.contains(id));
+            self.board.hidden_layers.retain(|id| view_overlay(id) || layers.contains(id));
             // Setup now preserves the outline ID. Release the temporary default when copper
             // becomes available, while retaining an outline the user explicitly activated.
             if (self.board.default_outline_active && setup.is_some()) || self.board.active_layer.as_ref().is_none_or(|id| !layers.contains(id)) {

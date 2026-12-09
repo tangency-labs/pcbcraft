@@ -1918,6 +1918,8 @@ fn paint_arc(
 /// matching pads and avoiding a second brightening of selected copper. Optional names come
 /// from the view's immutable connectivity cache; paint never traverses schematic connectivity.
 /// Returned annotations let later footprint copper suppress obscured names as whole words.
+/// With `dim_inactive`, tracks and arcs off the active layer are dimmed; vias reach every
+/// copper layer and keep full strength.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     ui: &Ui,
@@ -1933,6 +1935,7 @@ pub(super) fn paint(
     carried: &[Track],
     names: Option<&std::collections::BTreeMap<Uuid, String>>,
     net_colors: Option<crate::board_appearance::NetColors<'_>>,
+    dim_inactive: bool,
 ) -> pcbcraft_chrome::board::TrackLabels {
     let painter = ui.painter().with_clip_rect(rect);
     let mut labels = pcbcraft_chrome::board::TrackLabels::new(painter.clone());
@@ -1980,7 +1983,11 @@ pub(super) fn paint(
             Ok(track) => &track.id,
             Err(arc) => &arc.id,
         };
-        let color = net_colors.and_then(|palette| palette.track(id)).unwrap_or_else(|| layer_color(view, appearance, &layer.to_string()));
+        let ink = net_colors.and_then(|palette| palette.track(id)).unwrap_or_else(|| layer_color(view, appearance, &layer.to_string()));
+        // Dim inactive layers fades copper off the active layer before any net emphasis, so a
+        // highlight dim multiplies with it; names keep the base ink and use the faded painter.
+        let faded = dim_inactive && active_layer.is_some_and(|active| active != layer);
+        let color = if faded { pcbcraft_chrome::board::copper_emphasis(ink, Some(false)) } else { ink };
         let attached = dragged.get(id);
         let dimmed = drag_active && !working(id, selected);
         let emphasized = if drag_active { dimmed.then_some(false) } else { focus.map(|focus| focus.contains_copper(id)) };
@@ -2009,7 +2016,7 @@ pub(super) fn paint(
             labels.cover_track(ends, width);
             segment(color, leg[0], leg[1], track.width_nm, selected, emphasized);
             if let Some(name) = names.and_then(|names| names.get(&track.id)) {
-                labels.track(ends, width, name, color, dimmed);
+                labels.track(ends, width, name, ink, dimmed || faded);
             }
         }
     }

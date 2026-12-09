@@ -191,6 +191,43 @@ fn isolate_and_show_all_remain_view_local_and_reject_invalid_targets() {
     assert_eq!(h.state().session.inspect(), before);
 }
 
+/// Dim inactive layers is one view-local choice shared by the Layers card, its live target, the
+/// window command and editor inspection. Layer actions and restore keep it; the design is unchanged.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dim_inactive_layers_is_view_local_and_exposed_to_live_control() {
+    let mut h = board();
+    h.state_mut().automation.observing = true;
+    h.run();
+    let before = h.state().session.inspect();
+    let bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    assert!(!h.state().views.active.board.dim_inactive_layers(), "copper is not dimmed by default");
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    let handle = format!("board_layers:{view}:dim_inactive");
+    let targets = h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window":0,"prefix":handle})).unwrap();
+    assert!(targets["handles"].as_array().unwrap().iter().any(|target| target["name"] == handle.as_str() && target["enabled"] == true), "{targets}");
+    click(&mut h, "Dim inactive layers");
+    assert!(h.state().views.active.board.dim_inactive_layers());
+    for action in ["Isolate active", "Show all"] {
+        click(&mut h, action);
+        assert!(h.state().views.active.board.dim_inactive_layers(), "{action} keeps the dimming choice");
+    }
+    let saved = h.state().views.active.saved_state(&h.state().session).unwrap();
+    let mut restored = crate::editor_view::EditorView::from_state(ViewId(99), &saved, &h.state().session);
+    restored.sync(&h.state().session);
+    assert!(restored.board.dim_inactive_layers());
+    let inspect = crate::window_commands::inspect_editor(h.state());
+    let board = inspect["views"].as_array().unwrap().iter().find(|view| view["workspace"] == "board").unwrap();
+    assert_eq!(board["board"]["dim_inactive_layers"], true);
+    h.state_mut().run_window_command(&ctx, "view.set_dim_inactive_layers", &json!({"view":view,"dim":false})).unwrap();
+    h.run();
+    assert!(!h.state().views.active.board.dim_inactive_layers());
+    assert!(h.state_mut().run_window_command(&ctx, "view.set_dim_inactive_layers", &json!({"view":999,"dim":true})).is_err());
+    assert_eq!(h.state().session.inspect(), before);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
+}
+
 /// Compact resizing reveals the active row without requiring a hunt through the scrolling card.
 #[test]
 fn compact_layers_reveal_the_active_row_after_resize() {
