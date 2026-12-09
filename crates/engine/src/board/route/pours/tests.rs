@@ -82,10 +82,13 @@ fn count(report: &Report, kind: Kind) -> usize {
 /// A via without a net sits in a pour of the first net; the incoming route passes 0.3 mm from it.
 const VIA: (i64, i64) = (50, 160);
 
+/// The via and its followers are placed before the zone: `pcb.add_via` gives a via placed
+/// inside a zone that zone's net, which would make the pour its own plane and pin it.
 fn foreign_pour_board() -> (Session, Uuid) {
     let mut s = board();
-    add_zone(&mut s, [p(0, 110), p(200, 110), p(200, 220), p(0, 220)], Options::default());
     let via = add_via(&mut s, p(VIA.0, VIA.1), None, true);
+    add_zone(&mut s, [p(0, 110), p(200, 110), p(200, 220), p(0, 220)], Options::default());
+    assert_eq!(view(&s).vias().iter().find(|v| v.id == via).unwrap().net_assignment, None, "the via stays foreign to the pour");
     refill(&mut s);
     (s, via)
 }
