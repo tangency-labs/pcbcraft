@@ -346,7 +346,9 @@ impl PcbApp {
         };
         edit.source = source;
         #[cfg(not(target_arch = "wasm32"))]
-        edit.reference.context_changed();
+        if let Some(target) = project.board_target().and_then(|target| project.board_view(target)) {
+            edit.reference.context_changed(target);
+        }
         if let Some(rules) = &mut edit.rules
             && rules.source() == previous
         {

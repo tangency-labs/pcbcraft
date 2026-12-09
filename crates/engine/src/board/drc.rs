@@ -587,12 +587,16 @@ impl BoardView<'_> {
             }
             owned.push(drawing);
         }
-        if outline.len() + owned.len() > MAX_CONTOURS {
-            return Err(limit());
-        }
         let outline = self.outline_edges();
         if let Some((_, _, error)) = &outline.cutout_error {
             return Err(format!("Invalid Board Outline: {error}"));
+        }
+        // Footprint-owned exteriors import as pairs of open paths that resolution joins, so
+        // count resolved contours rather than input drawings: a board of many disjoint
+        // exteriors stays admissible while the resolved contour budget still bounds the
+        // contour-pair and material work below.
+        if outline.polygons.len() > MAX_CONTOURS {
+            return Err(limit());
         }
         if outline.edges.iter().any(|edge| !edge.closed) {
             return Err("The Board Outline has open paths. Close or remove them before generating a full-board zone.".into());

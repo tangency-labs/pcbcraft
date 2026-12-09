@@ -477,8 +477,9 @@ struct BoardDocument {
     /// The sticky pad-override compatibility marker, hidden by higher headers that choose
     /// their own format number. Only the reference formats 72 and 73 write it explicitly;
     /// every older header keeps restoring it from the format number or the override records.
-    #[serde(default)]
-    pad_override_format: bool,
+    /// Presence-aware: the field itself is out of vocabulary for older headers even when false.
+    #[serde(default, deserialize_with = "present")]
+    pad_override_format: Option<bool>,
     #[serde(default, deserialize_with = "present")]
     local_nets: Option<Vec<crate::board::local_nets::Row>>,
     #[serde(default, deserialize_with = "present")]
@@ -1236,7 +1237,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         BoardDocument {
             format: BOARD_FORMAT.into(),
             reference_intent: None,
-            pad_override_format: false,
+            pad_override_format: None,
             relations: None,
             local_nets: None,
             via_protection: None,
@@ -1283,8 +1284,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     {
         return Err("board.json: reference_intent requires board format 72 or 73 and must be nonempty; those formats require it, and they carry matching groups".into());
     }
-    if board.pad_override_format && !reference_format {
-        return Err("board.json: pad_override_format is a board format 72 or 73 record".into());
+    if let Some(marker) = board.pad_override_format {
+        if !reference_format {
+            return Err("board.json: pad_override_format is a board format 72 or 73 record".into());
+        }
+        if !marker {
+            return Err("board.json: pad_override_format must be true when present".into());
+        }
     }
     if exact_reference_review != board.reference_intent.as_ref().is_some_and(|intent| intent.has_exact_lineage()) {
         return Err("board.json: exact reference review requires board format 73; format 73 requires at least one exact review".into());
@@ -1987,7 +1993,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     Arc::make_mut(&mut project_data.board).assembly_profiles = board.assembly_profiles.unwrap_or_default();
     Arc::make_mut(&mut project_data.board).outline = board.outline;
     Arc::make_mut(&mut project_data.board).via_protection = board.via_protection;
-    Arc::make_mut(&mut project_data.board).pad_override_format = board.pad_override_format
+    Arc::make_mut(&mut project_data.board).pad_override_format = board.pad_override_format == Some(true)
         || board.format == PAD_OVERRIDE_BOARD_FORMAT
         || (supports_board_only && project_data.board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty()));
     for assignment in board.assignments.into_iter().flatten() {

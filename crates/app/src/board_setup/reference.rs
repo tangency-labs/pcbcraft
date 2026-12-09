@@ -221,10 +221,13 @@ impl Draft {
         }
     }
 
-    /// Even a same-form edit clears the prior review; revision authority is never extended.
-    pub(super) fn context_changed(&mut self) {
+    /// Even a same-form edit clears the prior generation review; revision authority for its
+    /// acceptance is never extended. A staged reaffirmation survives an unrelated edit while
+    /// its binding still needs review — the engine revalidates it against the current branch
+    /// resolution on Apply — and is dropped once the binding no longer needs one.
+    pub(super) fn context_changed(&mut self, board: BoardView<'_>) {
         self.choices = None;
-        self.reaffirmed.clear();
+        self.reaffirmed.retain(|binding| board.reference_binding_state(*binding).is_some_and(|state| state != ReferenceBindingState::Ready));
         self.generation.option_input_pending = false;
         self.generation.reset_option_input = true;
         self.invalidate_review();

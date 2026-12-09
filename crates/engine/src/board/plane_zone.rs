@@ -153,8 +153,12 @@ impl Session {
     fn plane_zone_review(&self, params: &Value) -> Result<PlaneZoneReview, CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
-        let board = params["board"].as_str().ok_or_else(|| CommandError::InvalidParams("Name the physical board to address.".into()))?;
-        let target = project.resolve_board(Some(board))?;
+        // Resolve by UUID value, not spelling: an equivalent uppercase form names the same board.
+        let board = params["board"]
+            .as_str()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .ok_or_else(|| CommandError::InvalidParams("Name the physical board to address by UUID.".into()))?;
+        let target = project.resolve_board(Some(&board.to_string()))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::InvalidParams("Unknown board.".into()))?;
         let layer =
             serde_json::from_value(params["layer"].clone()).map_err(|error| CommandError::InvalidParams(format!("Invalid layer: {error}")))?;
