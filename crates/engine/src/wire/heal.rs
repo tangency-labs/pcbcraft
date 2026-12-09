@@ -30,7 +30,7 @@ pub fn normalized_path(path: &[Point]) -> Result<Vec<Point>, CommandError> {
     }
     let mut path = path.to_vec();
     simplify(&mut path);
-    loops::erase_path_loops(&mut path, &mut 200_000)?;
+    loops::erase_path_loops(&mut path, &[], &mut 200_000)?;
     Ok(path)
 }
 
@@ -1034,6 +1034,15 @@ impl Edit {
     /// [`Lineage`]). Errors discard the candidate, as in `heal`.
     fn heal_with_lineage(mut self) -> Result<(Project, Lineage), CommandError> {
         let ids: Vec<_> = self.touched.iter().copied().collect();
+        // Labels and power pins on a route are its contacts; loop removal must keep them on it.
+        let keep: Vec<Point> = self
+            .project
+            .net_labels()
+            .iter()
+            .filter(|label| label.style.contact())
+            .map(|label| label.at)
+            .chain(self.project.power_terminals().map(|(_, _, at)| at))
+            .collect();
         for id in ids {
             let Some(index) = self.project.wires.iter().position(|w| w.ordinal == id) else {
                 continue;
@@ -1041,7 +1050,7 @@ impl Edit {
             let original = self.project.wire_path(&self.project.wires[index]);
             let mut path = original.clone();
             simplify(&mut path);
-            loops::erase_path_loops(&mut path, &mut self.budget)?;
+            loops::erase_path_loops(&mut path, &keep, &mut self.budget)?;
             let [a, b] = self.project.wires[index].endpoints;
             let fixed = |end: WireEndpoint| !matches!(end, WireEndpoint::Junction(_));
             if path.len() < 2 && fixed(a) && fixed(b) && a != b {

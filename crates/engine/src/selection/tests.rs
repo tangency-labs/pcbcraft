@@ -240,3 +240,44 @@ fn grab_keeps_labels_on_stretched_wires_and_refuses_to_pull_one_off() {
     s.apply("edit.undo", &Value::Null).unwrap();
     s.apply(MOVE_ITEMS, &json!({"items":pulled,"dx_nm":delta.x_nm,"dy_nm":delta.y_nm,"disconnect":true,"expected_revision":s.revision()})).unwrap();
 }
+
+/// A kept route whose new end leg crosses the route itself must still pass the fixed label:
+/// healing erases the loop, and it must not erase the stretch that carries the label.
+#[test]
+fn grab_keeps_a_label_when_the_kept_route_loops_back_over_itself() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true,"name":"Looped grab"})).unwrap();
+    for y in [0, 20 * GRID_NM] {
+        s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":y,"expected_revision":s.revision()})).unwrap();
+    }
+    let ends = json!({"from":{"symbol":"symbol-2","terminal":"2"},"to":{"symbol":"symbol-3","terminal":"1"}});
+    let placed = s.snapshot().unwrap();
+    let (start, end) = (placed.symbols()[0].pins()[1], placed.symbols()[1].pins()[0]);
+    // Route out to the right, back left at mid height past the start, then down to the far pin.
+    let right = start.x_nm + 10 * GRID_NM;
+    let bends =
+        json!([{"x_nm":right,"y_nm":start.y_nm},{"x_nm":right,"y_nm":start.y_nm + 10 * GRID_NM},{"x_nm":end.x_nm,"y_nm":start.y_nm + 10 * GRID_NM}]);
+    s.apply(DRAW_WIRE, &json!({"from":ends["from"],"to":ends["to"],"bends":bends,"expected_revision":s.revision()})).unwrap();
+    let label = Point { x_nm: start.x_nm + 5 * GRID_NM, y_nm: start.y_nm + 10 * GRID_NM };
+    s.apply(crate::net_labels::ADD, &json!({"name":"MID","style":"local","x_nm":label.x_nm,"y_nm":label.y_nm,"expected_revision":s.revision()}))
+        .unwrap();
+    let before = s.snapshot().unwrap();
+    let netlist = before.inspect_schematic()["netlist"].clone();
+    assert!(crate::wire::path_contains_point(&before.wire_path(&before.wires()[0]), label));
+    // The moved start's vertical leg crosses the mid-height run between the label and the far pin.
+    let delta = Point { x_nm: 3 * GRID_NM, y_nm: 15 * GRID_NM };
+    let at = before.symbols()[0].position;
+    let moves = [
+        (MOVE_ITEMS, json!({"items":Selection::one_symbol("symbol-2".to_owned()),"dx_nm":delta.x_nm,"dy_nm":delta.y_nm})),
+        (crate::MOVE_SYMBOL, json!({"symbol":"symbol-2","x_nm":at.x_nm + delta.x_nm,"y_nm":at.y_nm + delta.y_nm})),
+    ];
+    for (command, mut params) in moves {
+        params["expected_revision"] = json!(s.revision());
+        s.apply(command, &params).unwrap();
+        let moved = s.snapshot().unwrap();
+        let path = moved.wire_path(&moved.wires()[0]);
+        assert!(crate::wire::path_contains_point(&path, label), "{command}: {path:?}");
+        assert_eq!(moved.inspect_schematic()["netlist"], netlist, "{command}");
+        s.apply("edit.undo", &Value::Null).unwrap();
+    }
+}
