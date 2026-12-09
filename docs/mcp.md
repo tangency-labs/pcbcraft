@@ -503,8 +503,10 @@ with `inspect: false`; see [Route length](pcb/route-length.md).
 two pads, the target (the longest member, or the reference), each member's
 deviation and whether it is within tolerance, and the group's `pass`, `fail` or
 `incomplete` status. Members that cannot be measured keep a status and reasons.
-The read-only report is identical headless and live and kept with
-`inspect: false`.
+The read-only report is identical headless and live for the same board and
+zone fill state, and kept with `inspect: false`. Zone contacts come from the
+current fill, so check that `pcb.inspect_zone_fill` reports `ready` first; see
+[Evaluating groups](formats/matching-groups.md#evaluating-groups).
 
 ## Board regions
 
