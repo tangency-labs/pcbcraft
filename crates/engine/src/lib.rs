@@ -508,7 +508,9 @@ impl ParamKind {
             Self::UnitSpacing => json!({"type":"integer","minimum":0,"maximum":part_instances::units::MAX_UNIT_SPACING_NM}),
             Self::ModelMetadata => library::model_import::metadata_schema(),
             Self::StepBase64 => json!({"type":"string","minLength":1,"maxLength":library::model_import::MAX_TRANSPORT_BASE64}),
-            Self::FabricationPackage => json!({"type":"string","minLength":1,"maxLength":board::fabrication::review::connectivity::MAX_TRANSPORT_BASE64}),
+            Self::FabricationPackage => {
+                json!({"type":"string","minLength":1,"maxLength":board::fabrication::review::connectivity::MAX_TRANSPORT_BASE64})
+            }
             Self::FabricationFiles => json!({"type":"array","minItems":1,"maxItems":board::fabrication::review::connectivity::MAX_FILES,"items":{
                 "type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":255},"contents":{"type":"string"}},
                 "required":["name","contents"],"additionalProperties":false}}),
@@ -966,7 +968,9 @@ impl ParamKind {
                 "must be base64 of a STEP file of at most 8 MiB; import a larger file from a path with app.library_import_model in the desktop app",
             ),
             Self::FabricationPackage
-                if value.as_str().is_some_and(|text| !text.is_empty() && text.len() <= board::fabrication::review::connectivity::MAX_TRANSPORT_BASE64) =>
+                if value
+                    .as_str()
+                    .is_some_and(|text| !text.is_empty() && text.len() <= board::fabrication::review::connectivity::MAX_TRANSPORT_BASE64) =>
             {
                 Ok(())
             }
@@ -6935,9 +6939,7 @@ impl Session {
                     self.export_board_netlist(params)?;
                 }
             }
-            board::fabrication::review::connectivity::CHECK_CONNECTIVITY => {
-                self.fabrication_connectivity_report(params)?;
-            }
+            board::fabrication::review::connectivity::CHECK_CONNECTIVITY => self.validate_fabrication_connectivity(params)?,
             SET_COPPER_LOCKED => self.set_copper_locked(params)?,
             SET_TEST_POINT => self.set_test_point(params)?,
             SET_VIA_PROTECTION => self.set_via_protection(params)?,

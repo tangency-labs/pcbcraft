@@ -200,10 +200,8 @@ fn a_removed_plated_via_hit_is_reported_as_an_open() {
 fn an_added_copper_stroke_is_reported_as_a_short() {
     let s = four_layer_board();
     let (accepted, other) = nets(&s);
-    let (a, b) = accepted
-        .iter()
-        .find_map(|a| other.iter().find(|b| b.footprint == a.footprint).map(|b| (a, b)))
-        .expect("one resistor has a pad on each net");
+    let (a, b) =
+        accepted.iter().find_map(|a| other.iter().find(|b| b.footprint == a.footprint).map(|b| (a, b))).expect("one resistor has a pad on each net");
     let frame = origin(&s).frame();
     let (from, to) = (frame.to_output(a.center), frame.to_output(b.center));
     let mut files = export(&s);
@@ -313,4 +311,43 @@ fn check_command_accepts_a_zip_or_files_and_edits_nothing() {
     assert_eq!(unreadable["connectivity"]["verdict"], "incomplete");
     assert_eq!(unreadable["connectivity"]["incomplete"][0]["kind"], "unreadable_package");
     assert_eq!((s.revision(), s.inspect()), before);
+}
+
+/// Two footprints carrying one reference cannot be told apart in the plots, so the check reports
+/// the design out of sync instead of letting one footprint's pads stand in for the other's.
+#[test]
+fn a_reference_on_two_footprints_is_out_of_sync() {
+    let mut s = four_layer_board();
+    let files = export(&s);
+    let mut project = (*s.snapshot().unwrap()).clone();
+    let components = std::sync::Arc::make_mut(&mut project.components);
+    let ids: Vec<u64> = components.keys().copied().collect();
+    let reference = components[&ids[0]].reference.clone();
+    components.get_mut(&ids[1]).unwrap().reference = reference.clone();
+    s.open_snapshot(std::sync::Arc::new(project));
+
+    let report = check(&s, &files);
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:#?}");
+    let duplicate = format!("{reference} names more than one footprint");
+    assert!(report.incomplete.iter().any(|gap| gap.kind == GapKind::OutOfSync && gap.message.starts_with(&duplicate)), "{report:#?}");
+}
+
+/// A part that joins a net without a footprint on the board has no copper to check, so the
+/// expected nets are reported out of sync rather than silently dropping its terminal.
+#[test]
+fn a_part_on_a_net_without_a_footprint_is_out_of_sync() {
+    // Board setup refuses parts without footprints, so the part is added after the baseline.
+    let mut s = crate::board::ratsnest::tests::fixture();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s.revision()})).unwrap();
+    s.apply(INITIALIZE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":30_000_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
+    s.apply(
+        crate::CONNECT_PINS,
+        &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[3],"terminal":"1"},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+
+    let gaps = view(&s).expected_connectivity().gaps;
+    assert!(gaps.iter().any(|gap| gap.kind == GapKind::OutOfSync), "a part without a board footprint cannot pass: {gaps:#?}");
 }

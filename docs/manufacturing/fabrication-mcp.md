@@ -133,21 +133,27 @@ The pads of an unconnected terminal must touch no other net.
 The found connections come from the package alone:
 
 - Each copper plot is the union of its flashes, strokes and regions, including
-  poured zones. Material that only touches other material at an edge does not
-  connect.
+  poured zones, so marks on one layer that overlap or share an edge are one piece
+  of copper.
 - Non-plated holes and slots remove copper on every layer, and copper outside the
-  board profile is removed. The profile's closed loops are read with the even-odd
-  rule, so a loop inside the board is a cut-out.
-- A plated hole or slot joins every piece of copper its barrel meets, on every layer.
+  board profile is removed. The profile must be drawn with strokes; its closed
+  loops are read with the even-odd rule, so a loop inside the board is a cut-out.
+- A plated hole or slot joins every piece of copper its barrel shares area with,
+  on every layer. A barrel that only touches a piece at its edge, within 1 nm,
+  does not join it.
 - A Gerber X2 `.P` attribute on outer copper says which marks are which pad. It
-  does not establish contact: a pad belongs to the copper its own marks lie in.
-  The `.N` net attributes are not used.
+  does not establish contact: a pad lies on each piece of copper its own marks
+  share area with, and a mark that only touches a piece at its edge does not lie
+  on it. Every mark with a pad's name must reach the pad's net, so a split pad
+  with one part off the net, or two footprints plotted with one reference, are
+  not joined by their shared name. The `.N` net attributes are not used.
 
 `execute` returns `connectivity` with:
 
 - `verdict`: `match`, `mismatch`, or `incomplete`.
 - `opens`: each expected net whose pads lie on separate pieces of copper, with
   `net`, `net_id` and `fragments`, the pads (`reference`, `pad`) of each piece.
+  A pad whose marks lie on several pieces is listed in each of their fragments.
 - `shorts`: each piece of copper that holds pads of more than one expected net,
   with each net's `net`, `net_id` and `pads` on it, in expected net order.
 - `missing_pads`: expected pads that no copper plot names.
@@ -163,13 +169,19 @@ is `incomplete` when any reason is listed:
 | --- | --- |
 | `unreadable_package` | The Manufacturing reader refused the ZIP; the message gives its reason. |
 | `missing_file` | A copper layer of the board setup, the board profile, or a plated or non-plated drill file the board's holes need is absent. |
-| `out_of_sync` | The schematic has changes the board has not accepted, a component has no placed footprint, the board has no accepted baseline, or the package plots copper layers or names references the board does not have. |
-| `unsupported_geometry` | The profile is open or is not a set of separate closed loops, or the geometry kernel could not evaluate a shape. |
+| `out_of_sync` | The schematic has changes the board has not accepted, a component on a net has no placed footprint, a terminal on a net maps to no pad, a reference names more than one footprint, a pad is expected on two nets, the board has no accepted baseline, or the package plots copper layers or names references the board does not have. |
+| `unsupported_geometry` | The profile is open, is not a set of separate closed loops, or contains marks other than strokes, or the geometry kernel could not evaluate a shape. |
 
 A missing or unreadable file, or unsupported geometry, stops the check before
 copper is compared, because the opens it would report come from the missing
 evidence. When only the design is out of sync, opens and shorts are still listed
 against the accepted nets.
+
+The package carries no source board revision, so the check cannot prove that
+the files came from the board's current revision. The reply's `revision` is the
+session's, not the package's. A package exported from an older revision is
+compared with the current accepted nets and its differences are reported as
+opens, shorts or missing pads, not as `out_of_sync`.
 
 The check covers the file set PCBcraft writes. It does not verify the board model
 ([#937](https://github.com/tangency-labs/pcbcraft/issues/937) tracks profile-clipped

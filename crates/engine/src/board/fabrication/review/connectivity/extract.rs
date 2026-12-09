@@ -4,11 +4,12 @@
 //! Each copper layer is the union of its plotted marks, less the non-plated openings drilled or
 //! routed through it, clipped to the board the profile encloses. Its separate islands are the
 //! nodes; a plated hole joins every island its barrel meets, on every layer. A pad named by a
-//! `.P` attribute belongs to the islands its marks lie in. Material that only touches another
-//! piece at a boundary does not connect it.
+//! `.P` attribute lies on every island its marks meet; it does not join them, so two pieces of
+//! one pad, or two pads with one name, are connected only through copper or holes. A pad or hole
+//! that only touches an island at its boundary does not meet it.
 
 use super::super::{LayerRole, Mark, Package, gerber::trapezoids};
-use super::{Gap, GapKind, PadKey};
+use super::{Gap, GapKind, PadKey, contact::Outline};
 use crate::schematic::Point;
 use pcbcraft_geometry::planar::{Operation, Regions};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,9 +20,11 @@ const PROFILE_BUDGET: usize = 1_000_000;
 /// The connectivity the package's files describe.
 #[derive(Debug)]
 pub(crate) struct Extracted {
-    /// Each pad the copper plots name and the connected group of copper it lies in. Equal
-    /// values mean electrical contact through the plotted copper and plated holes.
-    pub pads: BTreeMap<PadKey, usize>,
+    /// Each pad name the copper plots use and the connected groups of copper its marks meet,
+    /// sorted and distinct. Equal values mean electrical contact through the plotted copper
+    /// and plated holes; more than one value means the marks with that name are not all
+    /// connected.
+    pub pads: BTreeMap<PadKey, Vec<usize>>,
     /// The X2 copper layer numbers the package plots, top first.
     pub copper_layers: Vec<u8>,
     pub plated_holes: usize,
@@ -55,11 +58,33 @@ impl Groups {
     }
 }
 
-/// One island of a copper layer with its envelope, for quick rejection.
-struct Island {
+/// One island of a copper layer with its envelope, for quick rejection, and its indexed
+/// boundary, for exact contact without a Boolean against the whole island.
+pub(super) struct Island {
     node: usize,
     material: Regions,
     bounds: [f64; 4],
+    pub(super) outline: Outline,
+}
+
+impl Island {
+    /// The island of `material` as group node `node`, or `None` for empty material. Fails when
+    /// the kernel cannot report its boundary as lines and arcs.
+    pub(super) fn new(node: usize, material: Regions) -> pcbcraft_geometry::Result<Option<Self>> {
+        let Some(bounds) = material.bounds_nm() else { return Ok(None) };
+        let outline = Outline::new(&material, bounds)?;
+        Ok(Some(Self { node, material, bounds, outline }))
+    }
+
+    /// Whether `point` lies in the island's material: the indexed ray test, or the kernel's
+    /// classification when the point is near the boundary or the ray is ambiguous. `None` on
+    /// the boundary.
+    fn inside(&self, point: [i64; 2]) -> pcbcraft_geometry::Result<Option<bool>> {
+        match self.outline.inside(point.map(|value| value as f64)) {
+            Some(inside) => Ok(Some(inside)),
+            None => self.material.contains(point),
+        }
+    }
 }
 
 /// Extract the connected copper groups of every named pad. The caller has already checked that
@@ -89,7 +114,7 @@ pub(crate) fn extract(package: &Package) -> Result<Extracted, Gap> {
 
     let mut groups = Groups(Vec::new());
     let mut layers = Vec::with_capacity(copper.len());
-    let mut pads = BTreeMap::<PadKey, usize>::new();
+    let mut pads = BTreeMap::<PadKey, Vec<usize>>::new();
     for layer in &copper {
         let shapes = layer.marks.iter().map(region).collect::<Result<Vec<_>, _>>().map_err(geometry)?;
         let pieces: Vec<Regions> = shapes.iter().flatten().cloned().collect();
@@ -102,34 +127,30 @@ pub(crate) fn extract(package: &Package) -> Result<Extracted, Gap> {
         if !material.is_empty() {
             material = material.boolean(&board, Operation::Intersection).map_err(geometry)?;
         }
-        let islands: Vec<Island> = material
-            .islands()
-            .filter_map(|material| {
-                let bounds = material.bounds_nm()?;
-                Some(Island { node: groups.node(), material, bounds })
-            })
-            .collect();
+        let mut islands = Vec::new();
+        for material in material.islands() {
+            let node = groups.node();
+            islands.extend(Island::new(node, material).map_err(geometry)?);
+        }
+        // A pad lies on each island its marks meet, without joining them; one whose marks meet
+        // none stands alone, so it cannot complete a net.
         for pad in &layer.pads {
             if pad.pin.is_empty() {
                 continue;
             }
-            let key = (pad.reference.clone(), pad.pin.clone());
-            let node = match pads.get(&key) {
-                Some(&node) => node,
-                None => {
-                    let node = groups.node();
-                    pads.insert(key, node);
-                    node
-                }
-            };
+            let mut met = Vec::new();
             for index in pad.marks.clone() {
                 let (Some(mark), Some(Some(shape))) = (layer.marks.get(index), shapes.get(index)) else { continue };
                 for island in &islands {
                     if touches(island, mark, shape).map_err(geometry)? {
-                        groups.join(node, island.node);
+                        met.push(island.node);
                     }
                 }
             }
+            if met.is_empty() {
+                met.push(groups.node());
+            }
+            pads.entry((pad.reference.clone(), pad.pin.clone())).or_default().extend(met);
         }
         layers.push(islands);
     }
@@ -147,20 +168,50 @@ pub(crate) fn extract(package: &Package) -> Result<Extracted, Gap> {
             }
         }
     }
-    let pads = pads.into_iter().map(|(key, node)| (key, groups.find(node))).collect();
+    let pads = pads
+        .into_iter()
+        .map(|(key, nodes)| {
+            let mut roots: Vec<usize> = nodes.into_iter().map(|node| groups.find(node)).collect();
+            roots.sort_unstable();
+            roots.dedup();
+            (key, roots)
+        })
+        .collect();
     Ok(Extracted { pads, copper_layers, plated_holes, non_plated_holes })
 }
 
-/// Whether `shape`, the material of `mark`, shares area with `island`. A point of the mark
-/// inside the island proves contact quickly; otherwise disjoint envelopes disprove it, and the
-/// exact intersection decides. A shared boundary alone is not contact.
-fn touches(island: &Island, mark: &Mark, shape: &Regions) -> pcbcraft_geometry::Result<bool> {
+/// Whether `shape`, the material of `mark`, shares area with `island`. A shared boundary alone
+/// is not contact.
+///
+/// Disjoint envelopes disprove contact. A stroke (a hole, a round pad or a track) is decided
+/// from the island's indexed boundary: a boundary piece nearer than its radius proves contact,
+/// and with none the stroke's core is wholly inside or outside. For other marks, an envelope
+/// that no boundary piece meets is wholly inside or outside; a probe point of the mark inside
+/// the island proves contact; otherwise the exact intersection decides.
+pub(super) fn touches(island: &Island, mark: &Mark, shape: &Regions) -> pcbcraft_geometry::Result<bool> {
     let [low, high] = mark.bounds();
     let envelope = [low.x_nm as f64, low.y_nm as f64, high.x_nm as f64, high.y_nm as f64];
     if envelope[0] > island.bounds[2] || envelope[2] < island.bounds[0] || envelope[1] > island.bounds[3] || envelope[3] < island.bounds[1] {
         return Ok(false);
     }
-    if island.material.contains(probe(mark))? == Some(true) {
+    if let Mark::Stroke { ends: [a, b], diameter_nm } = mark
+        && let Some(near) = island.outline.stroke_near([a, b].map(|p| [p.x_nm as f64, p.y_nm as f64]), *diameter_nm as f64 / 2.)
+    {
+        if near {
+            return Ok(true);
+        }
+        if let Some(inside) = island.inside([a.x_nm, a.y_nm])? {
+            return Ok(inside);
+        }
+    }
+    if !island.outline.meets_box(envelope)
+        && let Some(inside) = island.inside([(low.x_nm + high.x_nm) / 2, (low.y_nm + high.y_nm) / 2])?
+    {
+        return Ok(inside);
+    }
+    if let Some(point) = probe(mark)
+        && island.inside(point)? == Some(true)
+    {
         return Ok(true);
     }
     if !island.material.may_intersect_box(envelope)? {
@@ -170,18 +221,60 @@ fn touches(island: &Island, mark: &Mark, shape: &Regions) -> pcbcraft_geometry::
 }
 
 /// A point inside a mark's material: a stroke's start, a strip's middle, a rectangle's centre or
-/// the vertex mean of a convex polygon. Only used to prove contact quickly.
-fn probe(mark: &Mark) -> [i64; 2] {
+/// the vertex mean of a convex polygon. `None` for any other polygon, whose vertex mean may lie
+/// outside it. Only used to prove contact quickly.
+fn probe(mark: &Mark) -> Option<[i64; 2]> {
     match mark {
-        Mark::Stroke { ends: [a, _], .. } => [a.x_nm, a.y_nm],
-        Mark::Strip { ends: [a, b], .. } => [(a.x_nm + b.x_nm) / 2, (a.y_nm + b.y_nm) / 2],
-        Mark::Rectangle { center, .. } => [center.x_nm, center.y_nm],
+        Mark::Stroke { ends: [a, _], .. } => Some([a.x_nm, a.y_nm]),
+        Mark::Strip { ends: [a, b], .. } => Some([(a.x_nm + b.x_nm) / 2, (a.y_nm + b.y_nm) / 2]),
+        Mark::Rectangle { center, .. } => Some([center.x_nm, center.y_nm]),
         Mark::Polygon(points) => {
-            let count = points.len().max(1) as i64;
-            let (x, y) = points.iter().fold((0_i64, 0_i64), |(x, y), p| (x + p.x_nm, y + p.y_nm));
-            [x / count, y / count]
+            let points = distinct(&points.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>());
+            if !convex(&points) {
+                return None;
+            }
+            let count = points.len() as i64;
+            let (x, y) = points.iter().fold((0_i64, 0_i64), |(x, y), p| (x + p[0], y + p[1]));
+            Some([x / count, y / count])
         }
     }
+}
+
+/// The vertices without consecutive repeats or a closing copy of the first.
+fn distinct(points: &[[i64; 2]]) -> Vec<[i64; 2]> {
+    let mut points = points.to_vec();
+    points.dedup();
+    if points.len() > 1 && points.first() == points.last() {
+        points.pop();
+    }
+    points
+}
+
+/// Whether distinct vertices bound a convex polygon with area: every turn has the same sense,
+/// straight runs aside, and the outline turns once, so its x and its y directions each reverse
+/// exactly twice. The second condition refuses self-crossing stars, whose turns agree.
+fn convex(points: &[[i64; 2]]) -> bool {
+    let count = points.len();
+    if count < 3 {
+        return false;
+    }
+    let mut sense = 0;
+    for index in 0..count {
+        let [a, b, c] = [points[index], points[(index + 1) % count], points[(index + 2) % count]];
+        let turn = i128::from(b[0] - a[0]) * i128::from(c[1] - b[1]) - i128::from(b[1] - a[1]) * i128::from(c[0] - b[0]);
+        match (sense, turn.signum()) {
+            (_, 0) => {}
+            (0, turn) => sense = turn,
+            (sense, turn) if sense != turn => return false,
+            _ => {}
+        }
+    }
+    let reversals = |axis: usize| {
+        let signs: Vec<i64> =
+            points.iter().zip(points.iter().cycle().skip(1)).map(|(a, b)| (b[axis] - a[axis]).signum()).filter(|sign| *sign != 0).collect();
+        signs.iter().zip(signs.iter().cycle().skip(1)).filter(|(a, b)| a != b).count()
+    };
+    sense != 0 && reversals(0) == 2 && reversals(1) == 2
 }
 
 /// The material of one plotted mark, or `None` for a mark with no area, such as a collapsed
@@ -198,21 +291,16 @@ fn region(mark: &Mark) -> pcbcraft_geometry::Result<Option<Regions>> {
             let (nx, ny) = ((-dy * scale).round() as i64, (dx * scale).round() as i64);
             polygon(&[[a.x_nm + nx, a.y_nm + ny], [b.x_nm + nx, b.y_nm + ny], [b.x_nm - nx, b.y_nm - ny], [a.x_nm - nx, a.y_nm - ny]])
         }
-        Mark::Rectangle { center, size_nm } => Regions::centered_rectangle(*size_nm)?
-            .place_profile(xy(center))
-            .map(Some)
-            .ok_or_else(|| pcbcraft_geometry::GeometryError::new(pcbcraft_geometry::ErrorCode::InvalidParams, "rectangle lies outside the supported range")),
+        Mark::Rectangle { center, size_nm } => Regions::centered_rectangle(*size_nm)?.place_profile(xy(center)).map(Some).ok_or_else(|| {
+            pcbcraft_geometry::GeometryError::new(pcbcraft_geometry::ErrorCode::InvalidParams, "rectangle lies outside the supported range")
+        }),
         Mark::Polygon(points) => polygon(&points.iter().map(xy).collect::<Vec<_>>()),
     }
 }
 
 /// A polygon from distinct vertices, or `None` when repeated or collinear vertices leave no area.
 fn polygon(points: &[[i64; 2]]) -> pcbcraft_geometry::Result<Option<Regions>> {
-    let mut points = points.to_vec();
-    points.dedup();
-    if points.len() > 1 && points.first() == points.last() {
-        points.pop();
-    }
+    let points = distinct(points);
     let doubled_area: i128 = points
         .iter()
         .zip(points.iter().cycle().skip(1))
@@ -226,7 +314,9 @@ fn polygon(points: &[[i64; 2]]) -> pcbcraft_geometry::Result<Option<Regions>> {
 
 /// The board the profile encloses: its closed loops under the even-odd rule, so a loop inside
 /// the board is a cut-out and a loop inside a cut-out is board again. Every distinct profile
-/// edge must meet exactly two others at its ends.
+/// edge must meet exactly two others at its ends. Profile edges are straight strokes; a stroke
+/// with equal ends adds no edge, and a flash of any other shape, a strip or a region is
+/// unsupported, because the check cannot tell which of its edges is the outline.
 fn board_region(package: &Package) -> Result<Regions, Gap> {
     let unsupported = |message: &str| Gap { kind: GapKind::UnsupportedGeometry, message: message.into() };
     let geometry = |error: pcbcraft_geometry::GeometryError| Gap {
@@ -235,12 +325,18 @@ fn board_region(package: &Package) -> Result<Regions, Gap> {
     };
     let mut edges = BTreeSet::new();
     for mark in package.layers.iter().filter(|layer| layer.role == LayerRole::Profile).flat_map(|layer| &layer.marks) {
-        if let Mark::Stroke { ends: [a, b], .. } = mark
-            && a != b
-        {
-            let mut edge = [(a.x_nm, a.y_nm), (b.x_nm, b.y_nm)];
-            edge.sort_unstable();
-            edges.insert(edge);
+        match mark {
+            Mark::Stroke { ends: [a, b], .. } if a != b => {
+                let mut edge = [(a.x_nm, a.y_nm), (b.x_nm, b.y_nm)];
+                edge.sort_unstable();
+                edges.insert(edge);
+            }
+            Mark::Stroke { .. } => {}
+            Mark::Strip { .. } | Mark::Rectangle { .. } | Mark::Polygon(_) => {
+                return Err(unsupported(
+                    "The board profile contains a flash, strip or region rather than outline strokes, so the board's extent is unknown.",
+                ));
+            }
         }
     }
     let mut neighbours = BTreeMap::<(i64, i64), Vec<(i64, i64)>>::new();
@@ -277,7 +373,11 @@ fn board_region(package: &Package) -> Result<Regions, Gap> {
     }
     // Larger loops first, so each loop's parent material is already in place.
     let area = |contour: &Vec<Point>| -> i128 {
-        contour.windows(2).map(|pair| i128::from(pair[0].x_nm) * i128::from(pair[1].y_nm) - i128::from(pair[1].x_nm) * i128::from(pair[0].y_nm)).sum::<i128>().abs()
+        contour
+            .windows(2)
+            .map(|pair| i128::from(pair[0].x_nm) * i128::from(pair[1].y_nm) - i128::from(pair[1].x_nm) * i128::from(pair[0].y_nm))
+            .sum::<i128>()
+            .abs()
     };
     loops.sort_by_key(|contour| std::cmp::Reverse(area(contour)));
     let mut board = Regions::default();

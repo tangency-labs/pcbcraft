@@ -13,7 +13,10 @@
 //! check does not support. Missing or unreadable files stop the comparison; with only a design
 //! that is out of sync, opens and shorts are still listed but the verdict stays incomplete.
 
+mod contact;
 mod extract;
+#[cfg(test)]
+mod tests;
 
 use super::{LayerRole, Package};
 use crate::{
@@ -207,11 +210,29 @@ impl BoardView<'_> {
     }
 
     /// The pads each accepted net must join, through the accepted terminal-to-pad mapping, keyed
-    /// by the footprint reference and pad number the copper plots write. Pending schematic
-    /// changes, removals or an unknown accepted state become gaps.
+    /// by the footprint reference and pad number the copper plots write.
+    ///
+    /// Each of these becomes an `out_of_sync` gap, so the verdict cannot pass: a reference that
+    /// names more than one placed footprint, whose pads the plots cannot tell apart; a pending
+    /// schematic change, removal or unknown accepted state; a part on a net without a placed
+    /// footprint; a net terminal mapped to no pad; and a pad claimed by two expected groups.
+    /// The first group to claim a pad keeps it.
     pub(crate) fn expected_connectivity(self) -> Expected {
         let mut expected = Expected::default();
         let out_of_sync = |message: String| Gap { kind: GapKind::OutOfSync, message };
+        let mut references = BTreeMap::new();
+        let mut placed = BTreeMap::<String, usize>::new();
+        for footprint in self.footprints() {
+            *placed.entry(footprint.reference.to_string()).or_default() += 1;
+            if let Some(component) = self.placement(&footprint.id).and_then(crate::board::Footprint::schematic_owner) {
+                references.insert(format!("component-{component}"), footprint.reference.clone().into_owned());
+            }
+        }
+        for (reference, _) in placed.iter().filter(|(_, count)| **count > 1) {
+            expected.gaps.push(out_of_sync(format!(
+                "{reference} names more than one footprint on the board, so the copper plots cannot tell their pads apart."
+            )));
+        }
         let export = match self.netlist() {
             Ok(export) => export,
             Err(message) => {
@@ -224,44 +245,65 @@ impl BoardView<'_> {
                 expected.gaps.push(out_of_sync(finding["message"].as_str().unwrap_or("The schematic and board differ.").to_owned()));
             }
         }
-        let mut references = BTreeMap::new();
-        for footprint in self.footprints() {
-            if let Some(component) = self.placement(&footprint.id).and_then(crate::board::Footprint::schematic_owner) {
-                references.insert(format!("component-{component}"), footprint.reference.clone().into_owned());
-            }
-        }
         expected.references = references.values().cloned().collect();
         let netlist = &export.netlist;
-        let mut unplaced = BTreeSet::new();
-        // The pads of one terminal, keyed as the plots name them; a component without a placed
-        // footprint has no pads to check and is reported once.
-        let mut pads_of = |part: &str, terminal: &str| -> Vec<PadKey> {
+        let mut reported = BTreeSet::new();
+        // The pads of one terminal, keyed as the plots name them. A part on a net with no
+        // footprint, or without a placed one, and a net terminal mapped to no pad, have no
+        // copper to check: each is reported once. Power symbols have no copper of their own.
+        let mut pads_of = |part: &str, terminal: &str, on_net: bool| -> Vec<PadKey> {
             let Some(component) = netlist.components.iter().find(|component| component.id == part) else { return Vec::new() };
+            if component.kind == crate::netlist::ComponentKind::Power {
+                return Vec::new();
+            }
             let Some(reference) = references.get(part) else {
-                if component.package.is_some() && unplaced.insert(part.to_owned()) {
-                    expected.gaps.push(out_of_sync(format!("{} has no placed footprint, so its pads cannot be checked.", component.reference)));
+                if (component.package.is_some() || on_net) && reported.insert(part.to_owned()) {
+                    let missing = if component.package.is_some() { "no placed footprint" } else { "no footprint on the board" };
+                    expected.gaps.push(out_of_sync(format!("{} has {missing}, so its pads cannot be checked.", component.reference)));
                 }
                 return Vec::new();
             };
-            let pads = component.terminals.iter().find(|info| info.terminal == terminal).and_then(|info| info.pads.as_ref());
-            pads.into_iter().flatten().map(|pad| (reference.clone(), pad.clone())).collect()
+            let pads: Vec<PadKey> = component
+                .terminals
+                .iter()
+                .find(|info| info.terminal == terminal)
+                .and_then(|info| info.pads.as_ref())
+                .into_iter()
+                .flatten()
+                .map(|pad| (reference.clone(), pad.clone()))
+                .collect();
+            if pads.is_empty() && on_net && reported.insert(format!("{part}:{terminal}")) {
+                expected.gaps.push(out_of_sync(format!(
+                    "Terminal {terminal} of {} is on a net but maps to no pad, so its connection cannot be checked.",
+                    component.reference
+                )));
+            }
+            pads
         };
         let mut groups = Vec::new();
-        let mut assigned = BTreeMap::new();
+        let mut members = Vec::new();
         for net in &netlist.nets {
-            let group = groups.len();
             groups.push(Group { net: NetRef { net: Some(net.name.clone()), net_id: net.id }, is_net: true });
             for terminal in &net.terminals {
-                for key in pads_of(&terminal.part, &terminal.terminal) {
-                    assigned.entry(key).or_insert(group);
-                }
+                members.extend(pads_of(&terminal.part, &terminal.terminal, true).into_iter().map(|key| (key, groups.len() - 1)));
             }
         }
         for terminal in &netlist.unconnected {
-            let group = groups.len();
             groups.push(Group { net: NetRef { net: None, net_id: None }, is_net: false });
-            for key in pads_of(&terminal.part, &terminal.terminal) {
-                assigned.entry(key).or_insert(group);
+            members.extend(pads_of(&terminal.part, &terminal.terminal, false).into_iter().map(|key| (key, groups.len() - 1)));
+        }
+        let mut assigned = BTreeMap::new();
+        let mut conflicts = BTreeSet::new();
+        for (key, group) in members {
+            match assigned.get(&key) {
+                None => {
+                    assigned.insert(key, group);
+                }
+                Some(&first) if first != group && conflicts.insert(key.clone()) => {
+                    let (reference, pad) = &key;
+                    expected.gaps.push(out_of_sync(format!("Pad {pad} of {reference} is expected on two different nets.")));
+                }
+                Some(_) => {}
             }
         }
         expected.groups = groups;
@@ -311,7 +353,10 @@ fn missing_files(package: &Package, required: Required) -> Vec<Gap> {
     }
     for finding in &package.findings {
         if matches!(finding, super::Finding::OpenOutline { .. } | super::Finding::EmptyOutline) {
-            gaps.push(Gap { kind: GapKind::UnsupportedGeometry, message: "The board profile is not closed, so the board's extent is unknown.".into() });
+            gaps.push(Gap {
+                kind: GapKind::UnsupportedGeometry,
+                message: "The board profile is not closed, so the board's extent is unknown.".into(),
+            });
         }
     }
     gaps
@@ -332,6 +377,9 @@ impl Report {
 ///
 /// An expected net whose found pads lie in more than one group is an open; a found group holding
 /// pads of more than one expected group is a short; an expected pad no plot names is missing.
+/// Every mark the plots give one pad name must reach its net: a name whose marks lie in several
+/// groups, such as a split pad or two footprints plotted with one reference, lists the pad in
+/// each of the open's fragments.
 /// Pads the plots name with a reference the board does not place mean the package and board
 /// differ, which is a gap. Pads of a placed reference that no terminal uses, and pads plotted
 /// without a pin number, are not compared. The verdict is `incomplete` whenever the expected side
@@ -352,11 +400,13 @@ fn compare(expected: &Expected, found: &Extracted) -> Report {
     let mut missing_pads = Vec::new();
     for (key, &group) in &expected.pads {
         match found.pads.get(key) {
-            Some(&copper) => {
-                by_expected.entry(group).or_default().entry(copper).or_default().push(pad_ref(key));
-                by_found.entry(copper).or_default().entry(group).or_default().push(pad_ref(key));
+            Some(roots) if !roots.is_empty() => {
+                for &copper in roots {
+                    by_expected.entry(group).or_default().entry(copper).or_default().push(pad_ref(key));
+                    by_found.entry(copper).or_default().entry(group).or_default().push(pad_ref(key));
+                }
             }
-            None => missing_pads.push(MissingPad { net: expected.groups[group].net.clone(), pad: pad_ref(key) }),
+            _ => missing_pads.push(MissingPad { net: expected.groups[group].net.clone(), pad: pad_ref(key) }),
         }
     }
     missing_pads.sort_by(|a, b| a.pad.cmp(&b.pad));
@@ -414,6 +464,16 @@ impl Session {
         let zip = package_bytes(params)?;
         serde_json::to_value(view.check_fabrication_connectivity(&zip)).map_err(|error| CommandError::Unavailable(error.to_string()))
     }
+
+    /// Refuse the errors [`Self::fabrication_connectivity_report`] would, a missing project or
+    /// board and a `package` or `files` that cannot be decoded or packed, without reading the
+    /// package or checking copper, so the shared command path validates cheaply.
+    pub(crate) fn validate_fabrication_connectivity(&self, params: &Value) -> Result<(), CommandError> {
+        let project = self.open_project()?;
+        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        package_bytes(params).map(drop)
+    }
 }
 
 /// Decode `package` or pack `files` into ZIP bytes. Exactly one must be present.
@@ -431,7 +491,8 @@ fn package_bytes(params: &Value) -> Result<Vec<u8>, CommandError> {
             Ok(bytes)
         }
         (None, Some(files)) => {
-            let files: Vec<Output> = serde_json::from_value(files.clone()).map_err(|_| invalid("`files` must list objects with `name` and `contents`"))?;
+            let files: Vec<Output> =
+                serde_json::from_value(files.clone()).map_err(|_| invalid("`files` must list objects with `name` and `contents`"))?;
             if files.is_empty() || files.len() > MAX_FILES {
                 return Err(invalid("`files` must list 1 to 80 files"));
             }
