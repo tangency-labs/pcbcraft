@@ -515,9 +515,13 @@ impl Session {
     }
 
     /// Commit an effectful candidate and return ordinary document inspection without repeating
-    /// its routed contact search. A missing projection (including a no-op edit) fails with
-    /// `Unavailable` before any publication.
+    /// its routed contact search. A missing projection (including a no-op edit) or a preview that
+    /// publishes nothing (such as a `REPLACE_TRACK_PATH` dry run, whose captured inspection would
+    /// name provisional copper) fails with `Unavailable` before any publication.
     pub fn commit_copper_edit_with_via_inspection(&mut self, mut prepared: PreparedCopperEdit) -> Result<Value, CommandError> {
+        if !prepared.is_effectful() {
+            return Err(CommandError::Unavailable("via inspection was not prepared: the edit publishes nothing".into()));
+        }
         let routed = prepared.via_inspection.take().ok_or_else(|| CommandError::Unavailable("via inspection was not prepared".into()))?;
         let target = prepared.source.target();
         self.commit_copper_edit(prepared)?;
