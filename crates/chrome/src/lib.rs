@@ -23,6 +23,7 @@ pub mod cursor;
 pub mod editor;
 pub mod empty_state;
 pub mod fonts;
+pub mod frame_rate;
 pub mod grid;
 pub mod home;
 pub mod i18n;

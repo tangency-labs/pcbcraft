@@ -3,6 +3,8 @@ use crate::{Tokens, canvas_scheme};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, Vec2, vec2};
 
 const CONTEXT_OPACITY: f32 = 0.42;
+/// Reduced opacity for deferred route-preview tail sections that will not be committed on click.
+pub const DEFERRED_PREVIEW_OPACITY: f32 = 0.32;
 
 /// Traditional solder-mask green for the 3D view, which keeps its own fixed palette. The canvases
 /// take solder-mask colours from the canvas scheme.
@@ -23,6 +25,13 @@ pub fn context_painter(painter: &Painter, dimmed: bool) -> Painter {
     if dimmed {
         painter.multiply_opacity(CONTEXT_OPACITY);
     }
+    painter
+}
+
+/// Return a painter for deferred route-preview geometry (tail sections, clearance bands and vias).
+pub fn deferred_preview_painter(painter: &Painter) -> Painter {
+    let mut painter = painter.clone();
+    painter.multiply_opacity(DEFERRED_PREVIEW_OPACITY);
     painter
 }
 

@@ -596,8 +596,8 @@ pub fn add(custom: &mut Vec<CanvasScheme>, mut scheme: CanvasScheme) -> Result<S
                 custom[index] = scheme;
                 return Ok(id);
             }
-            Some(_) => scheme.id = format!("{base}-{n}"),
-            None => break,
+            None if builtin().iter().all(|built_in| built_in.id != scheme.id) => break,
+            _ => scheme.id = format!("{base}-{n}"),
         }
     }
     if custom.len() >= MAX_CUSTOM {
@@ -880,6 +880,19 @@ mod tests {
         assert_eq!(kept[1].background, Color32::WHITE);
         // Names without letters or digits share the fallback ID and still don't replace each other.
         assert_ne!(add(&mut kept, named("☃")), add(&mut kept, named("✈")));
+    }
+
+    #[test]
+    fn numbered_custom_ids_skip_built_in_schemes() {
+        let mut kept = Vec::new();
+        for name in ["Platinum", "platinum", "PLatinum", "PLAtinum", "PLATinum", "PLATInum", "PLATINum", "PLATINUm"] {
+            add(&mut kept, classic().renamed(name).unwrap()).unwrap();
+        }
+        let name = "PLATINUM";
+        let id = add(&mut kept, classic().renamed(name).unwrap()).unwrap();
+        assert_eq!(id, "platinum-10");
+        assert_eq!(find(&id, &kept).unwrap().name, name);
+        assert_eq!(read_list(&save_list(&kept)), (kept, Vec::new()));
     }
 
     #[test]

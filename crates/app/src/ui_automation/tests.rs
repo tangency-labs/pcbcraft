@@ -1850,6 +1850,10 @@ fn named_canvas_menus_reach_symbol_and_router_actions() {
         h.run();
         let finish_track = format!("canvas_menu:{view}:route:Finish track");
         assert!(command(&mut h, "ui.at", json!({"window":0,"handle":finish_track})).unwrap_err().contains("disabled"));
+        let next_section_menu = format!("canvas_menu:{view}:route:Place next section");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":next_section_menu})).unwrap_err().contains("disabled"));
+        let next_section_button = format!("route:{view}:place_next_section");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":next_section_button})).is_err());
         click_handle(&mut h, &format!("canvas_menu:{view}:route:Cancel"));
         assert!(!h.state().views.active.board.tracks.tool);
         assert_eq!(h.state().session.revision(), revision);
