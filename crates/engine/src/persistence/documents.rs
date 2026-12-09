@@ -94,6 +94,11 @@ const PAGE_SHEET_FORMAT: &str = "pcbcraft-sheet/9";
 /// Current sheet write format. Raw snapshots may omit paper until opened for editing.
 pub const CURRENT_SHEET_FORMAT: &str = "pcbcraft-sheet/10";
 pub(super) const SHEET_PIN_FORMAT: &str = "pcbcraft-sheet/11";
+/// Sheet format 15: format 11 plus buses and bus entries. Written only when a sheet has a bus
+/// or an entry, so sheets without them keep their format 10 or 11 bytes and stay readable by
+/// builds that know only those; older builds refuse bus records by version. (Formats 12–14 are
+/// reserved for wire locks, #1055, drawings, #1104, and multi-line notes, #1105.)
+pub(super) const BUS_SHEET_FORMAT: &str = "pcbcraft-sheet/15";
 const MIRROR_SHEET_FORMAT: &str = "pcbcraft-sheet/6";
 const TEXT_LAYOUT_FORMAT: &str = "pcbcraft-sheet/5";
 const FIELDS_SHEET_FORMAT: &str = "pcbcraft-sheet/4";
@@ -192,7 +197,7 @@ pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> b
         })
         && snapshot.instances_document_path().is_none_or(|path| has_format(&path, CURRENT_INSTANCES_FORMAT))
         && snapshot.sheets.iter().all(|sheet| {
-            let format = sheet_write_format(sheet.labels.iter().any(|label| label.parent_pin.is_some()));
+            let format = sheet_write_format(sheet.labels.iter().any(|label| label.parent_pin.is_some()), has_bus_records(sheet));
             has_format(&format!("sheets/{}.json", sheet.sheet_id), format)
         })
 }
@@ -207,9 +212,21 @@ fn variant_path(id: Uuid) -> String {
     format!("variants/{id}.json")
 }
 
-/// Select the sheet writer generation from the presence of an authored parent-pin position.
-fn sheet_write_format(has_parent_pin: bool) -> &'static str {
-    if has_parent_pin { SHEET_PIN_FORMAT } else { CURRENT_SHEET_FORMAT }
+/// Select the sheet writer generation: format 15 when the sheet has a bus or bus entry (it also
+/// carries parent-pin positions), else format 11 when a parent-pin position is authored, else 10.
+fn sheet_write_format(has_parent_pin: bool, has_bus_records: bool) -> &'static str {
+    if has_bus_records {
+        BUS_SHEET_FORMAT
+    } else if has_parent_pin {
+        SHEET_PIN_FORMAT
+    } else {
+        CURRENT_SHEET_FORMAT
+    }
+}
+
+/// Whether a sheet holds a bus or a bus entry, which only sheet format 15 may carry.
+fn has_bus_records(sheet: &crate::sheets::SchematicSheet) -> bool {
+    !sheet.buses.is_empty() || !sheet.bus_entries.is_empty()
 }
 
 #[derive(Deserialize, Serialize)]
@@ -996,20 +1013,30 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     for reference in &project.sheets {
         let mut sheet: SheetDocument = parse_versioned(documents, &reference.file)?;
         let explicit_pins = sheet.format == SHEET_PIN_FORMAT;
-        let current = explicit_pins || sheet.format == CURRENT_SHEET_FORMAT;
+        let bus_format = sheet.format == BUS_SHEET_FORMAT;
+        let current = explicit_pins || bus_format || sheet.format == CURRENT_SHEET_FORMAT;
         let has_pin_positions = sheet.labels.as_ref().is_some_and(|labels| labels.iter().any(|label| label.parent_pin.is_some()));
-        if explicit_pins != has_pin_positions {
-            return Err(format!("{}: explicit parent pin positions require sheet format 11, and format 11 requires a position", reference.file));
+        // Buses and bus entries have their own format so older builds refuse them by version, not
+        // by an unknown field. Format 15 requires at least one of them; neither list is written
+        // empty. Checked before the pin rule so a bus sheet labelled with an older format reports
+        // the bus requirement.
+        let has_buses = sheet.buses.as_ref().is_some_and(|buses| !buses.is_empty());
+        let has_entries = sheet.bus_entries.as_ref().is_some_and(|entries| !entries.is_empty());
+        if bus_format != (has_buses || has_entries)
+            || sheet.buses.as_ref().is_some_and(Vec::is_empty)
+            || sheet.bus_entries.as_ref().is_some_and(Vec::is_empty)
+        {
+            return Err(format!("{}: buses and bus entries require sheet format 15, and format 15 requires a bus or bus entry", reference.file));
+        }
+        if !bus_format && explicit_pins != has_pin_positions {
+            return Err(format!(
+                "{}: explicit parent pin positions require sheet format 11 or 15, and format 11 requires a position",
+                reference.file
+            ));
         }
         // Notes are an optional record of the current formats; the writer omits an empty one.
         if sheet.texts.as_ref().is_some_and(|texts| !current || texts.is_empty()) {
-            return Err(format!("{}: text notes require sheet format 10 or 11 and at least one note", reference.file));
-        }
-        // Buses and bus entries are optional records of the current formats too, never empty.
-        if sheet.buses.as_ref().is_some_and(|buses| !current || buses.is_empty())
-            || sheet.bus_entries.as_ref().is_some_and(|entries| !current || entries.is_empty())
-        {
-            return Err(format!("{}: buses and bus entries require sheet format 10 or 11 and at least one record", reference.file));
+            return Err(format!("{}: text notes require sheet format 10, 11 or 15 and at least one note", reference.file));
         }
         match (sheet.format.as_str(), sheet.labels.is_some(), sheet.subsheets.is_some(), sheet.net_labels.is_some()) {
             (SHEET_FORMAT, false, false, false)
@@ -1020,7 +1047,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             | (MIRROR_SHEET_FORMAT, true, true, true)
             | (GENERATED_SHEET_FORMAT, true, true, true)
             | (WIRE_END_SHEET_FORMAT, true, true, true)
-            | (PAGE_SHEET_FORMAT | CURRENT_SHEET_FORMAT | SHEET_PIN_FORMAT, true, true, true) => {}
+            | (PAGE_SHEET_FORMAT | CURRENT_SHEET_FORMAT | SHEET_PIN_FORMAT | BUS_SHEET_FORMAT, true, true, true) => {}
             _ => return Err(format!("{}: incompatible sheet format and hierarchy fields", reference.file)),
         }
         if !current
@@ -2178,7 +2205,7 @@ impl Versioned for InstancesDocument {
 }
 
 impl Versioned for SheetDocument {
-    const NEWEST: &'static str = SHEET_PIN_FORMAT;
+    const NEWEST: &'static str = BUS_SHEET_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3368,7 +3395,7 @@ impl DocumentsEncoder {
     /// Write the current sheet header and continue with its net labels.
     fn write_sheet_header(&mut self) -> Result<(), String> {
         self.cursor = 0;
-        let format = sheet_write_format(self.sheet_has_parent_pin);
+        let format = sheet_write_format(self.sheet_has_parent_pin, has_bus_records(&self.project.sheets[self.sheet_cursor]));
         sheet_header(&mut self.bytes, &self.project.sheets[self.sheet_cursor], format)?;
         self.phase = 12;
         Ok(())

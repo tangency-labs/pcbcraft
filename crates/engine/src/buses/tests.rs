@@ -416,9 +416,10 @@ fn inspection_is_a_read_and_legacy_encoding_refuses_buses() {
     assert!(error.contains("bus"), "{error}");
 }
 
-/// Buses and entries are optional records of the current sheet format: a no-change save keeps
-/// every byte, moving one entry changes only its line, older formats refuse them, and removing
-/// the last one restores the sheet's earlier bytes.
+/// Buses and entries are saved in sheet format 15, written only while the sheet holds one: a
+/// no-change save keeps every byte, moving one entry changes only its line, other formats refuse
+/// them, a bus-only or entry-only sheet still needs format 15 and format 15 needs one of them,
+/// and removing the last one restores the sheet's earlier format and bytes.
 #[test]
 fn storage_round_trip() {
     let mut s = session();
@@ -432,6 +433,8 @@ fn storage_round_trip() {
     let docs = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
     let saved = String::from_utf8(docs[&path].clone()).unwrap();
     assert!(saved.contains("\"buses\": [\n") && saved.contains("\"bus_entries\": [\n"), "{saved}");
+    assert!(saved.contains("\"format\": \"pcbcraft-sheet/15\""), "{saved}");
+    assert!(String::from_utf8(empty[&path].clone()).unwrap().contains(persistence::CURRENT_SHEET_FORMAT));
     let reopened = persistence::decode_documents(&docs).unwrap();
     assert_eq!(persistence::encode_documents(reopened.clone()).unwrap(), docs, "a no-op save keeps every byte");
     assert_eq!(reopened.for_sheet(sheet).unwrap().buses(), s.project().unwrap().buses());
@@ -454,6 +457,22 @@ fn storage_round_trip() {
     };
     assert!(edit(&|_| {}).is_ok());
     assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/9")).unwrap_err().contains("bus"), "older formats cannot carry buses");
+    for format in ["pcbcraft-sheet/10", "pcbcraft-sheet/11"] {
+        let refused = edit(&|v| v["format"] = json!(format)).unwrap_err();
+        assert!(refused.contains("require sheet format 15"), "{format}: {refused}");
+    }
+    let only = |key: &'static str| {
+        move |v: &mut Value| {
+            v.as_object_mut().unwrap().remove(key);
+        }
+    };
+    assert!(edit(&only("bus_entries")).is_ok(), "a bus-only sheet");
+    assert!(edit(&only("buses")).is_ok(), "an entry-only sheet");
+    let neither = edit(&|v| {
+        only("buses")(v);
+        only("bus_entries")(v);
+    });
+    assert!(neither.unwrap_err().contains("format 15 requires a bus or bus entry"));
     assert!(edit(&|v| v["buses"] = json!([])).is_err(), "an empty record is never written");
     assert!(edit(&|v| v["buses"][0]["points"][1] = point(G, G)).is_err(), "diagonal legs are refused");
     assert!(edit(&|v| v["bus_entries"][0]["direction"] = json!("up")).is_err());
