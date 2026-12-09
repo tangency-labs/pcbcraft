@@ -21,7 +21,7 @@ const MAX_FIELDS: usize = 64;
 pub(crate) const COMMAND: Command = Command {
     id: SET_FIELDS,
     title: "Edit Component Fields",
-    summary: "Set reference, value, component fields and footprint assignments on several physical components in one undo step. The whole edit is validated first; unnamed fields keep their content. Returns every changed field; dry_run returns the same list without editing.",
+    summary: "Set reference, value, component fields and footprint assignments on several components in one undo step. The whole edit is validated first; unnamed fields keep their content. Returns every changed field; dry_run returns the same list without editing.",
     params: &[
         Param {
             name: "edits",

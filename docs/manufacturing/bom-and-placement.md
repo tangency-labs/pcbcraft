@@ -10,12 +10,13 @@ the project has a board.
 | **Rows** | **Per part** (one row per physical part) or **Grouped** (equal fitted parts share a row with their quantity) |
 | Column headers | Sort the rows, as in the component fields table; sorting never changes the files |
 | **Format** and **Export file** | Save the table as CSV, TSV, Excel (XLSX) or HTML |
+| **Profile** | **None (generic rows)**, or an [assembly profile](#assembly-profiles) the board adopts, for the placement file; shown when the project has a board |
 | **Export assembly ZIP** | Save the BOM and placement ZIP of the chosen build; needs a board |
 
 Every column keeps room for its heading, so the table fits the dialog by shortening
 long cells (hover shows the full text). Closed and opened again in the same session,
-the table keeps its build, rows, format and sort; a build whose variant was deleted
-goes back to Base.
+the table keeps its build, rows, format, profile and sort; a build whose variant was
+deleted goes back to Base, and a profile the board no longer adopts goes back to None.
 
 **Export file** suggests `<project>-BOM.<format>` (`<project>-BOM_Grouped.<format>`
 when grouped, with `-<variant>` after the project name for a variant). In file names
@@ -85,7 +86,23 @@ the footprint origin measured from the board's
 [placement origin](../automation/board-commands.md#placement-origin), X right and
 Y up, in millimeters with four decimals. Bottom-side rows are read from the top
 (`viewed_from_top`): X is not mirrored and the rotation is the board rotation,
-counterclockwise. Assembly profiles are not applied.
+counterclockwise. These are the generic rows; an [assembly profile](#assembly-profiles)
+changes them only when the export names it.
+
+## Assembly profiles
+
+An [assembly output profile](../automation/board-commands.md#assembly-output-profiles)
+corrects the rotation and centroid of chosen packages for an assembler, and can read
+bottom-side rows from below. The board must adopt it first. Choose it as the BOM
+table's **Profile**, or name it as `assembly_profile` in `pcb.export_assembly`, and
+the placement file uses the revision the board adopts: each row has the values
+`pcb.preview_assembly_profile` showed as `after` for that footprint, written in
+millimeters with four decimals like the generic rows. Packages the profile does not
+correct keep the generic values, apart from bottom-side rows when the profile reads
+them from below. The BOM files, file names and manifest format are the same with or
+without a profile. Adopting a profile alone changes no export: without a chosen
+profile the placement file has the generic rows. A profile the board has not adopted
+is refused.
 
 ## File format
 
@@ -213,7 +230,11 @@ commands, so read-only sessions may run them and `inspect: false` keeps the resu
 `pcb.export_assembly` takes an optional `board` and an optional `variant`, the
 variant ID; absent or `null` exports Base. An unknown variant is refused as
 `invalid_params`, and a variant with choices for deleted parts as unavailable,
-naming them. `execute` returns
+naming them. The optional `assembly_profile` is the UUID of a profile the board adopts;
+the placement file then applies [that profile](#assembly-profiles), and a profile the
+board has not adopted is refused as `invalid_params`. The BOM table's **Profile**
+publishes `dialog:bom:profile` and one `dialog:bom:profile:<UUID>` choice per adopted
+profile for live UI automation. `execute` returns
 `assembly.files` (each with `name` and `contents`), `assembly.origin` (the
 placement origin used, as in
 [fabrication through MCP](fabrication-mcp.md#generate-fabrication-files)) and

@@ -432,11 +432,16 @@ impl Fragment {
         let mut labels = BTreeMap::new();
         let mut used_references: BTreeSet<_> = destination.components.values().map(|c| c.reference.clone()).collect();
         let mut next_references = BTreeMap::<String, usize>::new();
+        let mut used_numbers = BTreeMap::<String, BTreeSet<usize>>::new();
         let mut pinned = BTreeMap::new();
         for component in destination.components.values() {
             let prefix = component.definition.reference_prefix.clone();
-            let maximum = next_references.entry(prefix).or_default();
-            *maximum = (*maximum).max(component.reference_number);
+            if options.preserve_references {
+                used_numbers.entry(prefix).or_default().insert(component.reference_number);
+            } else {
+                let maximum = next_references.entry(prefix).or_default();
+                *maximum = (*maximum).max(component.reference_number);
+            }
             let d = &component.definition;
             pinned.insert((d.library.clone(), d.id.clone(), d.revision()), d);
         }
@@ -460,12 +465,25 @@ impl Fragment {
             shared_parts.insert(component.ordinal, id);
             let mut copy = component.clone();
             copy.ordinal = id;
+            let prefix = &copy.definition.reference_prefix;
             if options.preserve_references {
                 if !used_references.insert(copy.reference.clone()) {
                     return Err(invalid(format!("reference {} already exists", copy.reference)));
                 }
+                // Display-only annotation decouples shown references from internal numbers;
+                // allocate a free destination-local number without changing the copied reference.
+                let used = used_numbers.entry(prefix.clone()).or_default();
+                let number = next_references.entry(prefix.clone()).or_default();
+                *number += 1;
+                while used.contains(number) {
+                    *number += 1;
+                }
+                if *number > crate::MAX_REFERENCE_NUMBER {
+                    return Err(invalid("no unused references remain"));
+                }
+                used.insert(*number);
+                copy.reference_number = *number;
             } else {
-                let prefix = &copy.definition.reference_prefix;
                 let number = next_references.entry(prefix.clone()).or_default();
                 *number += 1;
                 while used_references.contains(&format!("{prefix}{number}")) {
@@ -690,6 +708,7 @@ impl Session {
 /// The previous net registry can still name removed anchors; publication reconciles its successor.
 /// Validate zone geometry/references before omitting them with the temporary registry; the real
 /// candidate retains both, and publication rechecks zones against the reconciled identities.
+/// Matching groups also name registry nets, so the geometry check omits them too.
 pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, CommandError> {
     project.prepare_no_connect_metadata().map_err(invalid)?;
     crate::board::zones::validate(&project).map_err(invalid)?;
@@ -698,6 +717,7 @@ pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, Comman
     let board = Arc::make_mut(&mut geometry.board);
     board.zones.clear();
     board.pour_keepouts.clear();
+    board.matching_groups = Arc::default();
     // The outer transaction validates the retained relations after reconciliation.
     board.relations = None;
     let documents = crate::persistence::encode_work_documents(Arc::new(geometry)).map_err(invalid)?;
