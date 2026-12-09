@@ -441,7 +441,8 @@ pub(super) fn loops_meet(loops: &[Vec<Point>], budget: usize) -> Option<bool> {
                 continue;
             }
             let (edges, others) = (near(loops[index].as_slice(), envelopes[other]), near(loops[other].as_slice(), envelopes[index]));
-            charge(loops[index].len() + loops[other].len() + edges.len().saturating_mul(others.len()))?;
+            // Saturating, so a cost past `usize` on 32-bit targets still exceeds the budget.
+            charge(loops[index].len().saturating_add(loops[other].len()).saturating_add(edges.len().saturating_mul(others.len())))?;
             if edges.iter().any(|edge| others.iter().any(|candidate| segments_meet(*edge, *candidate))) {
                 return Some(true);
             }
