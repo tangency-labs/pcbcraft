@@ -861,7 +861,7 @@ encoder retries with compact records.
 
 The native writer retains the sheet UUID and registered path. It writes sheet/10
 for ordinary sheets, sheet/11 for sheets with explicit parent pin positions and
-sheet/12 for sheets with a [locked wire](#current-sheet-records); each may hold optional [text notes](#sheet-text-records). Every sheet has `net_labels`, `labels`, `subsheets`,
+sheet/12 for sheets with a [locked wire](../schematic/wire-cleanup.md#locked-wires); each may hold optional [text notes](#sheet-text-records). Every sheet has `net_labels`, `labels`, `subsheets`,
 `symbols`, `junctions` and `wires` arrays, including empty arrays when
 appropriate. Optional fields include symbol field layout and mirroring,
 net-name appearance, generated contact legs, no-connect wire ends, paper and
@@ -890,8 +890,8 @@ for unlocked wires, so a sheet without locks keeps its exact bytes and locking o
 unlocking one wire changes only that wire's line, apart from the format. A sheet with at
 least one locked wire is written as sheet/12, which is sheet/11 plus wire locks and may
 also hold explicit parent pin positions; unlocking its last wire writes sheet/10 or
-sheet/11 again. The reader accepts the field only in sheet/12 and refuses sheet/12
-without a locked wire, so builds that predate wire locks refuse such a sheet by its
+sheet/11 again. The reader accepts the field only in sheet/12, refuses an explicit
+`"locked": false` in any format and refuses sheet/12 without a locked wire, so builds that predate wire locks refuse such a sheet by its
 format instead of an unknown field. The diagnostic legacy single-file encoding refuses
 a locked wire.
 

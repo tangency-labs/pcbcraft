@@ -380,6 +380,12 @@ pub(crate) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(des
     T::deserialize(deserializer).map(Some)
 }
 
+/// Accept a flag that is written only when set: `true` reads as set, and an explicit `false`
+/// is malformed, so an older format cannot carry the member by spelling it as unset.
+fn only_true<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    if bool::deserialize(deserializer)? { Ok(true) } else { Err(serde::de::Error::custom("an unset flag is omitted, not written as false")) }
+}
+
 /// Explicitly bring a format 2 or 3 document up to format 4: each component's named starter
 /// library definition must exist at its saved revision, and the document gains one saved copy
 /// per definition used, tagged with the starter library's ID. Format 2 may not carry format 3's
@@ -448,8 +454,9 @@ struct Connection<'a> {
     bends: Option<Vec<Point>>,
     /// Written only when true, so unlocked wires keep their earlier bytes. Valid only in
     /// sheet/12, which the writer selects while a sheet has a locked wire; other sheet formats
-    /// and the legacy single document refuse it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// and the legacy single document refuse it. An explicit `false` is refused in every format,
+    /// so the member's presence alone marks a lock.
+    #[serde(default, deserialize_with = "only_true", skip_serializing_if = "std::ops::Not::not")]
     locked: bool,
 }
 

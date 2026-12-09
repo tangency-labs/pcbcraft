@@ -113,7 +113,7 @@ fn lock_round_trips_and_unlocked_saves_keep_their_bytes() {
     assert_eq!(persistence::encode_documents(s.snapshot().unwrap()).unwrap(), unlocked, "unlocking restores the earlier bytes");
 }
 
-/// The reader accepts a lock only in sheet/12, which requires one, so older builds refuse a
+/// The reader accepts a lock only in sheet/12, which requires one, and never an explicit false, so older builds refuse a
 /// locked sheet by its format; the legacy single document cannot save one.
 #[test]
 fn older_formats_refuse_wire_locks() {
@@ -138,6 +138,16 @@ fn older_formats_refuse_wire_locks() {
     assert!(edit(&|v| v["wires"][0].as_object_mut().unwrap().remove("locked").map(|_| ()).unwrap()).unwrap_err().contains("wire locks"));
     assert!(edit(&|v| v["wires"][0]["locked"] = json!("yes")).is_err());
     assert!(edit(&|v| v["wires"][0]["locked"] = json!(null)).is_err());
+    // An explicit false is refused, in sheet/12 and in a format that predates locks.
+    assert!(edit(&|v| v["wires"][0]["locked"] = json!(false)).unwrap_err().contains("omitted"));
+    assert!(
+        edit(&|v| {
+            v["format"] = json!("pcbcraft-sheet/10");
+            v["wires"][0]["locked"] = json!(false);
+        })
+        .unwrap_err()
+        .contains("omitted")
+    );
     assert!(persistence::encode_file(s.snapshot().unwrap(), persistence::Encoding::Json).unwrap_err().contains("wire locks"));
 }
 
