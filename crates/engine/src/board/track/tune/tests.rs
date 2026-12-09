@@ -278,3 +278,40 @@ fn the_schema_requires_both_pads_or_neither() {
     let command = crate::catalog().iter().find(|command| command.id == TUNE_TRACK_LENGTH).unwrap();
     assert_eq!(command.to_json()["params"]["dependentRequired"], serde_json::json!({"from": ["to"], "to": ["from"]}));
 }
+
+/// Planning runs inside the copper job against its captured snapshot, as the live editor's
+/// worker runs it: preparing and stepping the job leaves the session untouched, a concurrent
+/// edit before publication makes the prepared tuning stale with the board unchanged, and a
+/// current one publishes the same plan as the direct command, in one undo step.
+#[test]
+fn the_tuning_job_plans_off_the_session_and_refuses_a_stale_publication() {
+    let (mut s, _, _, _, middle, away) = tunable();
+    let params =
+        |s: &Session| json!({"track":middle,"add_length_nm":3_000_000,"amplitude_max_nm":3_000_000,"side":away,"expected_revision":s.revision()});
+    let snapshot = s.snapshot().unwrap();
+    let mut job = s.prepare_copper_edit(TUNE_TRACK_LENGTH, &params(&s)).unwrap();
+    assert!(!job.step(usize::MAX), "planning yields before the replacement");
+    while !job.step(usize::MAX) {}
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()), "preparation is read-only");
+    let prepared = job.take_result().unwrap().unwrap();
+    s.apply("project.rename", &json!({"name":"Concurrent edit"})).unwrap();
+    let renamed = s.snapshot().unwrap();
+    let stale = s.commit_copper_edit_with_report(prepared).unwrap_err().to_string();
+    assert!(stale.contains("stale"), "{stale}");
+    assert!(std::sync::Arc::ptr_eq(&renamed, &s.snapshot().unwrap()), "a stale tuning publishes nothing");
+
+    let mut job = s.prepare_copper_edit(TUNE_TRACK_LENGTH, &params(&s)).unwrap();
+    while !job.step(usize::MAX) {}
+    let (revision, report) = s.commit_copper_edit_with_report(job.take_result().unwrap().unwrap()).unwrap();
+    let mut report = report.unwrap();
+    assert_eq!(report["revision"], revision);
+    assert_eq!(report["tune_track_length"]["replace_track_path"]["removed"], json!([middle]));
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&renamed, &s.snapshot().unwrap()), "one Undo restores the segment");
+    let direct_params = params(&s);
+    let mut direct = tune(&mut s, direct_params).unwrap();
+    for reply in [&mut report, &mut direct] {
+        reply["tune_track_length"].as_object_mut().unwrap().remove("replace_track_path");
+    }
+    assert_eq!(report["tune_track_length"], direct["tune_track_length"]);
+}

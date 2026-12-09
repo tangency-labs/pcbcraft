@@ -6,7 +6,10 @@ meander: rectangular bumps with 45° corners. It is the first single-ended tunin
 are not part of it. The edit goes through
 [`pcb.replace_track_path`](../automation/headless-mcp.md), so it is one undo step, with the
 same short, lock, contact and rule-area checks. It works headless and in the live editor and
-keeps its report with `inspect: false`. There is no PCB Layout tool for it yet.
+keeps its report with `inspect: false`. In the live editor it is a prepared copper edit:
+planning, the clearance checks and the replacement run on the background worker, so the
+window keeps responding, and a request that expires or is cancelled before its result is
+published changes nothing. There is no PCB Layout tool for it yet.
 
 ## Request
 

@@ -6030,9 +6030,8 @@ impl Session {
         }
         let before = self.revision;
         let revision = self.apply_command(id, params)?;
-        // Copper edits, and a tuning through its nested track path replacement, report from
-        // their prepared publication path.
-        if revision != before && !board::track::preparation::can_prepare_copper_edit(id, params) && id != TUNE_TRACK_LENGTH {
+        // Copper edits, a length tuning included, report from their prepared publication path.
+        if revision != before && !board::track::preparation::can_prepare_copper_edit(id, params) {
             self.report_committed(id, params);
         }
         Ok(revision)

@@ -25,6 +25,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | MOVE_TRACKS
             | RESHAPE_TRACKS
             | REPLACE_TRACK_PATH
+            | super::tune::TUNE_TRACK_LENGTH
             | SET_TRACK_WIDTH
             | SET_VIA_SIZE
             | DELETE_TRACKS
@@ -253,6 +254,9 @@ pub struct CopperEditJob {
     replacement_geometry: Option<Arc<crate::board::clearance::BoardGeometry>>,
     replacement_validation: Option<replacements::Validation>,
     class_rules: Option<crate::board::class_rules::Context>,
+    /// A length tuning's report, set once [`super::tune::plan`] has turned the job into its
+    /// path replacement; the replacement's report is wrapped in it when the job finishes.
+    tune: Option<Value>,
 }
 
 /// A cooperative browser job runs on the editor thread. Refuse active intents before
@@ -432,6 +436,7 @@ impl Session {
             replacement_geometry: None,
             replacement_validation: None,
             class_rules: None,
+            tune: None,
         }
     }
     /// Prepare one existing copper command without adopting any authored state. Headless callers
@@ -505,6 +510,16 @@ impl CopperEditJob {
     /// before the result so committing it changes no board, revision or history.
     fn is_replacement_dry_run(&self) -> bool {
         self.command == REPLACE_TRACK_PATH && self.params["dry_run"].as_bool() == Some(true)
+    }
+
+    /// Take the finished report, wrapped in the tune's envelope when this job is a planned
+    /// length tuning (see [`super::tune::wrap_report`]).
+    fn take_report(&mut self) -> Option<Value> {
+        let report = self.report.take();
+        match self.tune.take() {
+            Some(tune) => Some(super::tune::wrap_report(tune, report)),
+            None => report,
+        }
     }
 
     /// The session settings this job was made with, for a follow-up job of the same edit.
@@ -789,7 +804,7 @@ impl CopperEditJob {
             command: self.command,
             params: self.params.clone(),
             class_rules: self.class_rules.take(),
-            report: self.report.take(),
+            report: self.take_report(),
             created: self.created.take(),
         }));
         self.phase = PHASE_DONE;
@@ -824,6 +839,15 @@ impl CopperEditJob {
     /// Shared native/browser phases use exactly the synchronous command's geometry and short policy.
     /// Added tracks and vias are refused first when they enter a footprint rule area forbidding them.
     fn advance(&mut self, budget: usize) -> Result<bool, CommandError> {
+        // A length tuning plans on this worker against the captured snapshot, then continues as
+        // the path replacement it plans, yielding in between.
+        if self.command == super::tune::TUNE_TRACK_LENGTH {
+            let plan = super::tune::plan(&self.context.source, &self.params)?;
+            self.command = REPLACE_TRACK_PATH;
+            self.params = Arc::new(plan.replace);
+            self.tune = Some(plan.report);
+            return Ok(false);
+        }
         if self.command == unroute::UNROUTE_CONNECTION && self.phase == 0 {
             return self.advance_unroute(budget);
         }
@@ -1331,7 +1355,7 @@ impl CopperEditJob {
                     command: self.command,
                     params: self.params.clone(),
                     class_rules: finalize.class_rules,
-                    report: self.report.take(),
+                    report: self.take_report(),
                     created: self.created.take(),
                 }));
                 self.phase = PHASE_DONE;

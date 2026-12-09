@@ -295,6 +295,19 @@ impl Session {
 }
 
 impl ClearanceQuery {
+    /// Capture a complete clearance query over the snapshot and saved rules a background job
+    /// already holds, as [`Session::clearance_query_with_rules`] does with no overrides, so the
+    /// job's worker can query copper without the session. Boards with teardrops, unsupported pad
+    /// groups or post-machining are refused as there; the geometry is built here, not cached.
+    pub(crate) fn for_source(source: &super::work::Source) -> Result<Self, CommandError> {
+        let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::NotFound("unknown board target".into()))?;
+        view.require_no_teardrops().map_err(CommandError::Unavailable)?;
+        view.require_pad_group_drc_support().map_err(CommandError::Unavailable)?;
+        view.require_post_machining_support().map_err(CommandError::Unavailable)?;
+        let geometry = Arc::new(BoardGeometry::try_with_arcs(view).map_err(CommandError::Unavailable)?);
+        Self::from_geometry(source, geometry, Coverage::Complete)
+    }
+
     /// Resolve policy over prepared contacts, preserving source authority and geometry coverage.
     fn from_geometry(source: &super::work::Source, geometry: Arc<BoardGeometry>, coverage: Coverage) -> Result<Self, CommandError> {
         let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable".into()))?;
