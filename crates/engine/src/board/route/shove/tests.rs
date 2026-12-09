@@ -132,6 +132,12 @@ fn direct_and_indirect_locks_stay_fixed() {
         } else {
             assert!(plan.replacements.is_empty());
         }
+        if !indirect {
+            // The target lies in the locked rail's clearance: the route meets it directly
+            // and, since it never moves, the refusal names it.
+            assert!(matches!(plan.outcome, Outcome::Blocked { .. }), "{plan:?}");
+            assert_eq!(plan.blocker, Some(locked.to_string()), "{plan:?}");
+        }
         assert_eq!(view(&s).tracks().iter().find(|t| t.id == locked), Some(&original));
     }
 }

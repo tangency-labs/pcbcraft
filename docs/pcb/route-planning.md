@@ -352,7 +352,12 @@ vertex; it does not rewrite a saved board preference.
 
 `pcb.plan_route` accepts `mode: "shove"`, optional `merge_same_net` and bounded
 `fixed` segment/via geometry for an existing gesture prefix. The result includes
-source-addressed `replacements` and `shove` work counters. Submit the returned
+source-addressed `replacements` and `shove` work counters. A refused shove's
+`blocker` names the copper the user must move: an obstacle that never moves
+when the route meets one directly, or the pad, via, arc or locked track met
+while trying to displace a pushed track. When no such obstacle was met, for
+example when only the board edge or a keepout stopped the displacement, it
+names the pushed track. Submit the returned
 paths with the incoming route through `pcb.add_tracks`, retaining the same
 `merge_same_net` choice and captured revision. The fixed prefix and continuation
 share the 256-point placement limit. Each replacement retains its
