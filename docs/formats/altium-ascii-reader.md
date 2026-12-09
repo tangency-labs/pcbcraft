@@ -172,7 +172,8 @@ Coincident wire ends connect. If wires share a listed vertex that is not an end
 of every touching wire, the reader requires a junction there. Crossing segments
 with no listed vertex do not connect. A power marker on a wire vertex names the
 connected group. Otherwise the name uses the lexicographically first component
-and its pin number (`NetC7_1`, for example).
+and its pin number (`NetC7_1`, for example). If that component has more
+than one pin in an unnamed group, the reader rejects the sheet.
 
 This is not a general importer: net labels, ports, buses, hierarchical sheets,
 unsplit segment attachments, unconnected pins and single-pin groups, and
