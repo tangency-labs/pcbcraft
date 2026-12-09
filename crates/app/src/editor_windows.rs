@@ -570,6 +570,9 @@ impl PcbApp {
             Dialog::WireCleanup(edit) => {
                 self.views.bind(edit.source.view());
             }
+            Dialog::OutlineCorners(edit) => {
+                self.views.bind(edit.source.view());
+            }
             _ => {}
         }
         self.dialogs(ctx);

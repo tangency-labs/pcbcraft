@@ -1,4 +1,5 @@
 //! Library definitions are document workspaces, separate from project instances and history.
+mod browse;
 mod canvas;
 pub(crate) use canvas::grid_ink;
 pub(super) mod courtyard;
@@ -839,7 +840,7 @@ impl PcbApp {
     }
     /// Draw authoring chrome for the focused definition and share the host's mixed pane layout.
     /// Show a modal here when this window owns it.
-    pub(super) fn library_frame(&mut self, ui: &mut Ui, integrated: bool) {
+    pub(super) fn library_frame(&mut self, ui: &mut Ui, integrated: bool) -> egui::Rect {
         let ctx = ui.ctx().clone();
         self.sync_library_focus();
         let main = self.views.host == self.views.main;
@@ -1050,43 +1051,46 @@ impl PcbApp {
         let spacing = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
         let ribbon = ui.add_enabled_ui(enabled, |ui| self.library_ribbon(ui, can_save)).inner;
         ui.spacing_mut().item_spacing.y = spacing;
-        ui.add_enabled_ui(enabled, |ui| {
-            // Messages live in the painted status bar, as in the schematic and board; the band
-            // under the ribbon has no surface of its own.
-            let publication = active.and_then(|id| self.library_publication_status(id));
-            let (message, notice) = (self.message.as_deref(), self.library_editors.notice.as_deref());
-            if publication.is_some() || message.is_some() || notice.is_some() {
-                shell::status_bar(
-                    ui,
-                    |ui| {
-                        if let Some((library, _)) = &publication {
-                            ui.label(library.as_str());
-                        }
-                        shell::status_message(ui, message, notice);
-                    },
-                    |ui| {
-                        if let Some((_, state)) = publication {
-                            ui.label(state);
-                        }
-                    },
-                );
-            }
-            let area = ui.available_rect_before_wrap();
-            self.editor_workspace(ui, area);
-        });
+        let area = ui
+            .add_enabled_ui(enabled, |ui| {
+                // Messages live in the painted status bar, as in the schematic and board; the band
+                // under the ribbon has no surface of its own.
+                let publication = active.and_then(|id| self.library_publication_status(id));
+                let (message, notice) = (self.message.as_deref(), self.library_editors.notice.as_deref());
+                if publication.is_some() || message.is_some() || notice.is_some() {
+                    shell::status_bar(
+                        ui,
+                        |ui| {
+                            if let Some((library, _)) = &publication {
+                                ui.label(library.as_str());
+                            }
+                            shell::status_message(ui, message, notice);
+                        },
+                        |ui| {
+                            if let Some((_, state)) = publication {
+                                ui.label(state);
+                            }
+                        },
+                    );
+                }
+                let area = ui.available_rect_before_wrap();
+                self.editor_workspace(ui, area);
+                area
+            })
+            .inner;
         self.paint_ribbon_background(ribbon);
         #[cfg(not(target_arch = "wasm32"))]
         if main {
             let area = self.library_editors.active.and_then(|id| self.library_editors.documents.get(&id)).and_then(|doc| doc.camera.schematic_rect());
             self.host_assistant(&ctx, area, enabled && !self.library_editors.busy(), self.library_editors.active.is_some());
         }
-        let dialog_host =
-            self.arrangement_dialog_host().or_else(|| self.rule_dialog_host()).or_else(|| self.window_dialog_host()).unwrap_or(self.views.main);
+        let dialog_host = self.dialog_host();
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);
         } else if !matches!(self.dialog, Dialog::None) {
             ctx.send_viewport_cmd_to(crate::editor_windows::viewport(dialog_host), egui::ViewportCommand::Focus);
         }
+        area
     }
     /// Authoring uses the shared workspace picker and ribbon while keeping drawing state,
     /// file operations and contextual panels owned by the active definition document. A changed
@@ -1124,6 +1128,7 @@ impl PcbApp {
         let title = if kind == Kind::Symbol { "Symbol Editor" } else { "Footprint Editor" };
         let mut tab = doc.ribbon_tab;
         let mut file_action = None;
+        let mut browse = false;
         // Other windows may show this document; they repaint when a display toggle changes.
         let display_before = (doc.show_pin_types, doc.show_courtyard);
         let response = workspace::ribbon(
@@ -1155,6 +1160,17 @@ impl PcbApp {
                         menu_check: None,
                     });
                     file_action = workspace::ribbon_group(ui, "Definition", &tools);
+                    workspace::ribbon_separator(ui);
+                    let browse_tool = [RibbonTool {
+                        icon: ToolIcon::Shared("library"),
+                        label: "Browse",
+                        description: "Show this item in Parts Library beside the document",
+                        shortcut: "",
+                        enabled: true,
+                        active: false,
+                        menu_check: None,
+                    }];
+                    browse = workspace::ribbon_group(ui, "Parts Library", &browse_tool).is_some();
                 }
                 _ => {
                     doc.view_tools(ui);
@@ -1181,6 +1197,9 @@ impl PcbApp {
         }
         if let Some(pick) = response.workspace {
             self.pick_workspace(ui.ctx(), pick);
+        } else if browse {
+            self.message = None;
+            self.library_editors.notice = self.browse_library_beside(ui.ctx(), self.views.active.id()).err();
         } else if let Some(action) = file_action {
             // A new action replaces an older shell message as well as the library notice.
             self.message = None;
@@ -1277,6 +1296,16 @@ impl PcbApp {
         let kind = || if params["kind"] == "symbol" { Kind::Symbol } else { Kind::Footprint };
         let document = || params["document"].as_u64().ok_or("A library document ID is required.");
         match id {
+            "app.library_document_browse" => {
+                // Bind the pane's own window, as the other live Library commands do, so a
+                // document in a detached window gets its Parts Library pane activated there.
+                let view = crate::ViewId(params["view"].as_u64().ok_or("A view ID is required.")?);
+                let host = self.views.owner(view).ok_or("Unknown view ID")?;
+                self.bind_editor_host(host);
+                let result = self.browse_library_beside(ctx, view);
+                self.bind_editor_host(self.views.main);
+                result?;
+            }
             "app.library_new" => {
                 let preferred = self.preferred_library_source();
                 let item = Item::new(kind())?;
@@ -1403,6 +1432,8 @@ impl PcbApp {
                 )?;
             }
             "app.library_copy" => self.copy_library_document(ctx, document()?)?,
+            "app.library_import_model" => self.import_library_model(ctx, params)?,
+            "app.library_verify_model_import" => self.verify_model_import(ctx)?,
             _ => return Err("Unknown library command.".into()),
         }
         self.sync_library_bindings();

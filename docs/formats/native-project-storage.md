@@ -377,7 +377,7 @@ same historical records.
 ### Current board records
 
 Boards with [via protection](../pcb/via-protection.md#storage) use
-`pcbcraft-board/68`. A via record may carry `protection`, and the board may
+`pcbcraft-board/68` unless another feature needs a newer header. A via record may carry `protection`, and the board may
 carry a top-level `via_protection` default; each is one of `open`,
 `tented_top`, `tented_bottom`, `tented`, `plugged`, `filled` or
 `filled_capped`. Absence means the board default for a via and an unspecified
@@ -413,6 +413,12 @@ single-line content, nominal height and width in nanometers, counterclockwise
 rotation in millidegrees, horizontal and vertical justification, and a
 mirror flag. Format 65 also accepts keepouts, zone holes, and earlier
 board records.
+
+Formats 59 through 68 accept optional `front_solder_mask` and `back_solder_mask`
+entries in `setup.stackup`, with no board format change: a stackup without them writes
+no field and keeps its bytes, and headers before 59 refuse them. Builds that predate the
+entries refuse a board that has one as an unknown field rather than dropping it. See
+[solder mask entries](../pcb/board-materials.md#solder-mask-entries).
 
 Normal board saves and packed exports use `pcbcraft-board/59`, even when
 no zones are present. Board-local Pad Properties use `pcbcraft-board/60`
@@ -705,6 +711,22 @@ refuses marked objects; Move retains their marks. The diagnostic single-file
 encoder refuses test-point marks rather than dropping them. See
 [Test-point marks](../automation/board-commands.md#test-point-marks).
 
+### Matching groups
+
+Boards with authored [length-matching groups](matching-groups.md) store them
+in an optional `matching_groups` array, one group per line in UUID order. Each
+group has an `id`, a `name`, canonical `members` of the form
+`{"kind":"net","net":"<persistent net UUID>"}`, an optional `reference` member
+and a `tolerance` of kind `absolute` or `relative_to_reference` with a positive
+`length_nm`. Members must be nets of the board's net registry; a retired or
+ambiguous member keeps its UUID. The array is never stored empty, and removing
+the last group omits it, so a board without groups keeps its exact bytes.
+
+A board with groups uses `pcbcraft-board/71`, which also accepts the format 68
+records, including via protection. Earlier headers refuse `matching_groups`,
+and format 71 requires at least one group. Builds that predate format 71
+identify a grouped board as a newer board format.
+
 ## Document ownership
 
 Plated slots and assembly label settings change the pinned footprint document,
@@ -719,7 +741,7 @@ so saving a project does not advance the format of an existing pinned footprint.
 | `variants/<variant-uuid>.json` | `pcbcraft-variant/1` | One named assembly variant of the project and its fitted choices. See [assembly variants](#assembly-variants). |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/12` | Board UUID, one circuit use and one occurrence per sheet, optional net registry and either membership representation. See [board instance records](#board-instance-records). |
 | `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` (`/11` with explicit parent pin positions) | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
-| `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59` (also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy |
+| `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59` (also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy; version 71 adds length-matching groups |
 | `library/symbols/<library>/<symbol>.r<revision>.json` | `pcbcraft-symbol/1` | One full pinned symbol copy, including its library ID |
 | `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance, and any authored assembly orientation statement or assembly label settings |
 | `library/lifecycle.json` | No own `format` field; optional, and accepted only with `project.json` format `pcbcraft-project/68` | Adopted publisher lifecycle assertions (full content) and project lifecycle policies; see the [lifecycle schema](../schemas/lifecycle-v1.schema.json) |
@@ -1163,10 +1185,12 @@ or null arrays, unknown fields/types and invalid text or geometry before adoptio
 ### Net wire appearance
 
 An optional `appearance` object on a logical net registry record overrides the
-screen-space color and stroke width of that net's schematic wires. `color` is an
+drawing color and nominal stroke width of that net's schematic wires. `color` is an
 RGB triple of integers from 0 to 255. `width_cp` is an integer from 50 to 800
-hundredths of a point. The object must specify at least one channel. Missing
-channels use the theme default.
+hundredths of a point at 100% drawing zoom. The renderer scales the width with
+zoom, with a minimum visible stroke when zoomed out. The object must specify at least one channel. Missing
+channels use the theme default. The default width is 96 hundredths of a point
+(0.96 pt), matching a standard 120 µm pin lead at the nominal drawing scale.
 
 Schematic-only projects store the registry in `project.json`. Registered boards
 store it in `instances.json`. The current project/68 and instances/12 envelopes
@@ -1352,14 +1376,14 @@ copper IDs are rejected with exact integer predicates. Formats 26 and 35 require
 nonempty `arcs`. Formats 41, 42, 43 and 59 support arcs as an optional array.
 Native documents and archives round-trip the exact records; the diagnostic
 single-file writer refuses them. Copper connectivity, ratsnest, via inspection,
-engine short detection, shared clearance queries and DRC evaluate exact circular
-geometry. Explicit engine and MCP arc transforms, group moves, and board
-clipboard operations also preserve exact records. The board clipboard uses
-`pcbcraft-clipboard/14` for fragments containing arcs. PCB Layout renders arc
-boards view-only (unless teardrops are also present), while canvas picking and
-editing, copper preparation, route planning, straight-only PCB edits, and
-default fabrication exports or recipes selecting copper layers still refuse
-rather than flatten these records.
+engine short detection, shared clearance queries, DRC and zone refill evaluate
+exact circular geometry. Explicit engine and MCP arc transforms, group moves, and
+board clipboard operations also preserve exact records. The board clipboard uses
+`pcbcraft-clipboard/14` for fragments containing arcs. Fabrication emits native
+Gerber strokes. PCB Layout renders arc boards view-only (unless teardrops are
+also present), while canvas picking and editing, copper preparation, route
+planning and straight-only PCB edits still refuse rather than flatten these
+records.
 
 Board format 12 adds a `tracks` array and may carry every earlier field, so routing
 a board never drops its baseline, pending intent, graphics or setup. Each record is
@@ -1697,8 +1721,9 @@ as its default. Callers can choose another directory; the API does not check
 whether it is outside a project. Hosts should keep recovery separate from
 project files, the `.pcbcraft-save` transaction and the save lock. The desktop
 attaches a recorder to its open project when Recovery snapshots is on (it is Off
-by default); the CLI and headless MCP do not yet
-attach one. Offering recovery entries on start is not implemented.
+by default); the CLI and headless MCP do not yet attach one. Desktop startup
+looks for abandoned entries in the background; this is separate from recovery of
+interrupted saves.
 The API's default store is `PCBCRAFT_RECOVERY_DIR` when set, else `recovery` under
 `%LOCALAPPDATA%\PCBcraft`, `~/Library/Application Support/PCBcraft` or
 `$XDG_DATA_HOME/pcbcraft` (`~/.local/share/pcbcraft`). The browser has no store.
@@ -1805,16 +1830,41 @@ entries are never touched, at most 16,384 folder entries are examined, and
 folder-gate contention skips the prune without waiting. The desktop keeps 16
 such entries for up to 14 days and attempts to delete its own entry on a clean
 exit (below); cleanup failures are logged. `JournalRecorder::start` records
-every edit and prunes nothing.
+every edit and prunes nothing. An entry left by a crash stays in the store
+until explicitly discarded, pruned by retention, or removed on desktop after its
+recovered session successfully saves.
+
+### Opening abandoned work
+
+On desktop, **Recover unsaved work** appears on startup when the scan finds
+entries, and is available from Home before opening a project. The offer lists
+entry IDs and the latest snapshot or journal modification time, not the
+revision of a saved project. It does not decode projects or list entries whose
+locks are held or missing. **Keep for later** leaves the store alone. **Recover**
+tries to replay only the selected entry, without opening its original file.
+If replay stops early, the editor reports that only the last readable state
+was recovered. An unreadable or newer entry still offers **Discard**; a failed
+replay does not delete it or prevent opening another project.
+
+The recovered project starts unsaved, with no save destination. A successful
+Save As of the current recovered state starts removal of the source entry in
+the background. Cancelling, failing to save, or replacing the recovered session
+leaves its source available for later. **Discard** requires confirmation and
+removes only the selected recovery entry. If cleanup fails, files may remain
+and can be retried. See [headless recovery](../automation/headless-mcp.md#headless-recovery) for CLI and
+MCP access. Desktop startup and the recovery dialog use the same command IDs
+locally (`project.recovery_list`, `project.recover`, and
+`project.recovery_discard`). Connected MCP cannot call them on the desktop.
+The browser does not open recovery entries.
 
 ### Recovery snapshots and timed saves
 
 **Preferences → Saving → Recovery snapshots** (`autosave_minutes`) is Off (0)
-by default until the recovery offer on start exists. Off attaches no recorder
-and writes nothing; turning it Off retires the running recorder and attempts to
-delete its entry. Set to 1, 5 or 10 minutes, the desktop app records its open
-project when a recovery folder is available, journaling committed edits and
-taking a snapshot every interval after the first change since the last one.
+by default. Off attaches no recorder and writes nothing; turning it Off
+retires the running recorder and attempts to delete its entry. Set to 1, 5 or
+10 minutes, the desktop app records its open project when a recovery folder is
+available, journaling committed edits and taking a snapshot every interval
+after the first change since the last one.
 Encoding and I/O failures have the limits described above; the timer does not
 guarantee persistence. A successful recovery snapshot replaces `<id>.pc` with
 the current state and starts an empty journal. A snapshot waits until editing
@@ -1843,7 +1893,6 @@ begins, filesystem calls cannot be cancelled; failures may leave partial files
 and are logged. The folder gate protects lock-path creation and close/unlink on
 Windows. Cleanup never removes an unowned entry and does not wait on gate
 contention. The empty `.entries.lock` gate file contains no project data.
-A crash can leave an entry for a future recovery offer; that offer is not built.
 
 **Save to project** (`save_to_project_minutes`) is Off (0) by default. Set to
 1, 5 or 10 minutes, it runs the ordinary Save on the same timer, once the

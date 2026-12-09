@@ -186,7 +186,7 @@ pub fn silkscreen_preview(ui: &mut Ui, paths: &[Vec<[f32; 2]>], pads: &[[f32; 4]
     let t = Tokens::get();
     crate::properties::section(ui, "Preview");
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.control_height * 6.), Sense::hover());
-    ui.painter().rect_filled(rect, t.radius_md, t.board_canvas);
+    ui.painter().rect_filled(rect, t.radius_md, crate::canvas_scheme::active().background);
     let painter = ui.painter().with_clip_rect(rect.shrink(t.space_12));
     let scale = ((rect.width() - t.space_24) / 8.).min((rect.height() - t.space_24) / 5.);
     let origin = rect.center() + vec2(0., scale * 0.5);
@@ -197,7 +197,10 @@ pub fn silkscreen_preview(ui: &mut Ui, paths: &[Vec<[f32; 2]>], pads: &[[f32; 4]
         painter.rect_stroke(pad.expand(clearance_mm * scale), t.radius_sm, Stroke::new(0.8, t.text_dim), egui::StrokeKind::Inside);
     }
     for path in paths {
-        painter.add(egui::Shape::line(path.iter().copied().map(at).collect(), Stroke::new((stroke_mm * scale).max(0.5), t.board_silkscreen)));
+        painter.add(egui::Shape::line(
+            path.iter().copied().map(at).collect(),
+            Stroke::new((stroke_mm * scale).max(0.5), crate::canvas_scheme::active().silkscreen.front),
+        ));
     }
 }
 
@@ -221,6 +224,36 @@ pub fn text(ui: &mut Ui, label: &str, value: &mut String) -> egui::Response {
 /// Name a text field with its physical or draft owner in the Board Setup form.
 pub fn named_text(ui: &mut Ui, label: &str, value: &mut String, handle: impl Into<String>) -> egui::Response {
     let response = text(ui, label, value);
+    crate::automation::publish(ui, &response, handle);
+    response
+}
+
+/// Name a Board Setup value whose card heading already gives its owner, so `label` can stay
+/// short while `name` remains the complete accessible name. `example` is shown dimmed only
+/// while the field is empty and never becomes its text, so a blank field stays blank. A `unit`
+/// is drawn beside the input at its natural width, reserved before the input is sized, so a
+/// narrow label column or field cannot elide it.
+pub fn named_value(
+    ui: &mut Ui,
+    label: &str,
+    name: &str,
+    value: &mut String,
+    unit: Option<&str>,
+    example: &str,
+    handle: impl Into<String>,
+) -> egui::Response {
+    let t = Tokens::get();
+    let response = field(ui, label, |ui| {
+        let unit = unit.map(|unit| ui.painter().layout_no_wrap(unit.to_owned(), egui::TextStyle::Body.resolve(ui.style()), t.text_dim));
+        let reserved = unit.as_ref().map_or(0., |unit| unit.size().x + ui.spacing().item_spacing.x);
+        let input = crate::properties::input(value).hint_text(example.to_owned());
+        let response = ui.add_sized(vec2((ui.available_width() - reserved).max(0.), t.control_height), input);
+        if let Some(unit) = unit {
+            ui.add(egui::Label::new(unit).extend());
+        }
+        response
+    });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, name));
     crate::automation::publish(ui, &response, handle);
     response
 }
