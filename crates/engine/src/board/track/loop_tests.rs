@@ -526,7 +526,9 @@ fn shorting_reroute_is_refused_without_removing_old_copper() {
         "expected_revision": revision,
     });
     let error = s.execute(ADD_TRACKS, &params).unwrap_err();
-    assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("would connect")), "{error:?}");
+    let CommandError::JoinsNets { details, .. } = error else { panic!("{error:?}") };
+    assert_eq!(details["layer"], json!(front));
+    assert_eq!(details["obstacle"]["kind"], "pad");
     assert_eq!(s.revision(), revision);
     assert_eq!(all_tracks(&s), before_tracks);
 }
