@@ -39,7 +39,7 @@ both PCB Layout and the 3D viewer for that layer.
 | Set up | Copper count, stackup and materials, silkscreen settings | Layout › Board › Setup |
 | Place | Assign packages, place, move (M or drag), rotate (R), flip to the bottom side (F), exact X/Y/rotation/side in Properties, align and distribute | Layout › Place / Modify, Properties |
 | Draw | Active-layer lines and rectangle outlines: conductive copper segments or non-copper graphics with physical strokes; Board Outline vertex, segment and whole-shape edits | Draw |
-| Route | Tracks with an explicit width and clearance-aware 45° walkaround. Stable snapping to pads, track ends and vias. Through vias with V or PgUp/PgDn mid-route, plus standalone vias | Layout › Route |
+| Route | Tracks with an explicit width and clearance-aware 45° walkaround, **Shift+Left Click** or **Place next section** (with dimmed-tail preview while holding **Shift** or hovering the button, and **Ctrl+Shift+Click** for off-grid placement) to commit only the first previewed leg. Stable snapping to pads, track ends and vias. Through vias with V or PgUp/PgDn mid-route, plus standalone vias | Layout › Route |
 | Modify | Click, box and U (connected) selection. Selection filters for tracks and vias. M and selection moves, held track drags and D with the [active router policy](pcb/route-planning.md#track-shove), width and via size in Properties, per-track/via locks, Delete | Layout › Modify, Properties |
 | Inspect | Net highlight (`), ruler (Ctrl+Shift+M), DRC with canvas markers, [DC voltage drop](pcb/voltage-drop.md#check-a-routed-net-in-pcb-layout) for a selected track's network, board summary when nothing is selected | Analyze, Properties |
 | Output | Gerber X2 copper with net and pin attributes, mask, paste, silkscreen and outline layers, plus separate [Excellon drill files](manufacturing/drill-files.md#fabrication-drill-files) in one archive | Manufacture › Fabrication › Output Setup |
@@ -208,9 +208,11 @@ use the open board geometry, including edits before Save.
 - <a name="unroute-one-connection"></a>[Unroute one connection](pcb/unroute.md)
 - <a name="set-pitch-distribution"></a>[Set-pitch distribution](pcb/set-pitch-distribution.md)
 - <a name="align-to-a-reference-footprint"></a>[Align to a reference footprint](pcb/align-to-reference-footprint.md)
+- <a name="tidy-reference-text"></a>[Tidy reference text](pcb/tidy-reference-text.md)
 - <a name="placed-footprint-locks"></a>[Placed-footprint locks](pcb/locks.md#placed-footprint-locks) and
   <a name="fixed-tracks-and-vias"></a>[fixed tracks and vias](pcb/locks.md#fixed-tracks-and-vias)
 - <a name="fabrication-drill-files"></a>[Fabrication drill files](manufacturing/drill-files.md)
+- [Circular copper records, transforms and clipboard](pcb/circular-copper-records.md)
 
 ## Format changes at a glance
 

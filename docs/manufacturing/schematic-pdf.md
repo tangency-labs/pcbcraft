@@ -47,5 +47,14 @@ reader needs no installed font for this text. Pages with the same glyph-code
 assignment reuse a subset. Characters the face cannot draw appear as `?` while
 retaining their original search text.
 
-Output uses fixed black ink. Part-property links, net bookmarks, additional
-font faces, PDF/A, styles and variants are not implemented here.
+## Print styles
+
+`export` and `export_project` default to monochrome. Use `export_with_style`
+or `export_project_with_style` for an explicit `PrintStyle`. Monochrome is
+black on white; colour keeps frames black and uses fixed dark green for wires,
+dark blue for symbols and their fields, and plum for labels and sheet interfaces.
+Paper knockouts remain white in both modes. Ink selection does not change the
+layout, stroke widths, text or links, and does not read the editor theme.
+
+Styled faces, archival profiles, part-property links, net bookmarks and
+variants are not available.

@@ -438,6 +438,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ),
             ("net_classes.inspect", Read, json!({})),
             ("net_classes.resolve", Read, json!({"classes":[]})),
+            ("nets.find_class_candidates", Payload("candidates"), json!({"pattern":"SIG*"})),
             ("parameter.list", Read, json!({"scope":"project"})),
             ("parameter.resolve", Read, json!({"sheet":sheet,"text":"@project.TITLE"})),
             ("parameter.set", ParameterEdit, json!({"scope":"project","name":"TITLE","value":"Parity","expected_revision":null})),
@@ -560,6 +561,7 @@ fn hierarchy_cases(coverage: &mut Coverage) {
         ("schematic.delete_hierarchical_label", CaptureEdit, json!({"sheet":child,"id":label,"expected_revision":null})),
         ("schematic.edit_hierarchical_label", Edit, json!({"sheet":child,"id":label,"name":"SENSE","direction":"input","x_nm":1_270_000,"y_nm":0,"expected_revision":null})),
         ("schematic.move_sheet", Edit, json!({"sheet":parent,"id":block,"x_nm":1_270_000,"y_nm":2_540_000,"expected_revision":null})),
+        ("schematic.move_sheet_pin", Edit, json!({"sheet":parent,"id":block,"pin":label,"x_nm":5_080_000,"y_nm":0,"expected_revision":null})),
         ("schematic.remove_sheet", CaptureEdit, json!({"sheet":parent,"id":block,"expected_revision":null})),
         ("schematic.resize_sheet", Edit, json!({"sheet":parent,"id":block,"x_nm":-1_270_000,"y_nm":-2_540_000,"width_nm":30_480_000,"height_nm":20_320_000,"expected_revision":null})),
         ("sheet.delete", CaptureEdit, json!({"sheet":child,"expected_revision":null})),
@@ -627,6 +629,16 @@ fn board_cases(coverage: &mut Coverage) {
                 PreparedClipboard { board: true },
                 json!({"text":"0,0\n10,0\n10,5","units":"mm","closed":true,"expected_revision":null}),
             ),
+            // An applied path edit allocates fresh track IDs that both replies and the UUID-sorted
+            // track list expose, so compare the dry runs: same validation and report, no edit.
+            (
+                "pcb.replace_track_path",
+                Payload("replace_track_path"),
+                json!({"tracks":[track],"points":[
+                    {"x_nm":4_000_000,"y_nm":3_000_000},{"x_nm":5_000_000,"y_nm":4_000_000},
+                    {"x_nm":8_000_000,"y_nm":4_000_000},{"x_nm":9_000_000,"y_nm":3_000_000}
+                ],"dry_run":true,"expected_revision":null}),
+            ),
             ("pcb.set_board_setup", Edit, json!({"setup":setup,"expected_revision":null})),
             ("pcb.route_rules", Payload("route_rules"), json!({"layer":copper,"at":a})),
             ("pcb.set_copper_locked", Edit, json!({"board":board,"tracks":[track],"locked":true,"expected_revision":null})),
@@ -691,6 +703,24 @@ fn placement_cases(coverage: &mut Coverage) {
     let footprints: Vec<_> = state["project"]["board"]["footprints"].as_array().unwrap().iter().map(|footprint| &footprint["id"]).collect();
     let align = json!({"footprints":footprints,"mode":"top","expected_revision":null});
     coverage.run(&s, &[("pcb.align_footprints", EditWith(&["dragged_tracks", "courtyard_overlaps"]), align)]);
+
+    // Two footprints stacked at one point put each reference over the other's pads and
+    // reference, so tidying them moves at least one reference.
+    let mut stacked = Session::default();
+    stacked.execute("project.new", &json!({"create_board":true})).unwrap();
+    let a = seed(&mut stacked, "schematic.place_resistor", json!({"x_nm":0,"y_nm":0}));
+    let state = seed(&mut stacked, "schematic.place_resistor", json!({"x_nm":10_160_000,"y_nm":0}));
+    let components = [a["project"]["components"][0]["id"].clone(), state["project"]["components"][1]["id"].clone()];
+    let package = state["footprint_catalog"].as_array().unwrap().iter().find(|package| package["id"] == "resistor-0402").unwrap();
+    for component in &components {
+        let assignment = json!({"component":component,"library":package["library"],"definition":package["id"],"definition_revision":package["revision"],"mapping":{"1":"1","2":"2"}});
+        seed(&mut stacked, "pcb.assign_footprint", assignment);
+    }
+    seed(&mut stacked, "pcb.place_assigned_footprint", json!({"component":components[0],"x_nm":0,"y_nm":0}));
+    let state = seed(&mut stacked, "pcb.place_assigned_footprint", json!({"component":components[1],"x_nm":0,"y_nm":0}));
+    let footprints: Vec<_> = state["project"]["board"]["footprints"].as_array().unwrap().iter().map(|footprint| footprint["id"].clone()).collect();
+    let tidy = json!({"footprints":footprints,"include_moved":true,"expected_revision":null});
+    coverage.run(&stacked, &[("pcb.tidy_footprint_references", Edit, tidy)]);
 }
 
 /// Compare variant edits and BOM payloads from a schematic without a board. Seed the first
@@ -720,6 +750,62 @@ fn assembly_cases(coverage: &mut Coverage) {
     );
 }
 
+/// Compare circular arc transforms on a seeded arc board without affecting straight-copper cases.
+fn arc_cases(coverage: &mut Coverage) {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({"create_board":true})).unwrap();
+    let state = seed(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2}));
+    let board = &state["project"]["boards"][0]["id"];
+    let layers = state["project"]["boards"][0]["layers"].as_array().unwrap();
+    let copper = &layers.iter().find(|l| l["purpose"] == "copper").unwrap()["id"];
+    let arc_id = "00000000-0000-0000-0000-000000000001";
+    let arc = json!({
+        "id":arc_id,
+        "layer":copper,
+        "width_nm":250_000,
+        "center":{"x_nm":0,"y_nm":0},
+        "start":{"x_nm":5_000_000,"y_nm":0},
+        "end":{"x_nm":0,"y_nm":5_000_000},
+        "direction":"clockwise"
+    });
+    seed(&mut s, "pcb.set_arc_tracks", json!({"board":board,"arcs":[arc]}));
+    let mut pair = Pair::open(&s);
+    let before = pair.inspect();
+    let revision = before["revision"].as_u64().unwrap();
+    let mut params = json!({
+        "board":board,
+        "expected_revision":revision,
+        "arcs":[arc_id],
+        "anchor":{"x_nm":1_000_000,"y_nm":-500_000},
+        "rotation":90,
+        "mirror":"horizontal",
+        "dx_nm":250_000,
+        "dy_nm":-250_000,
+        "dry_run":true
+    });
+    let dry = pair.same_reply("engine.execute", json!({"command":"pcb.transform_arc_tracks","params":params}));
+    assert_eq!(dry["revision"], revision);
+    assert_eq!(dry["arc_tracks"]["changed"], true);
+    assert_eq!(dry["arc_tracks"]["dry_run"], true);
+    assert_eq!(pair.inspect(), before);
+    params["dry_run"] = json!(false);
+    let reply = pair.same_reply("engine.execute", json!({"command":"pcb.transform_arc_tracks","params":params}));
+    let after = pair.inspect();
+    assert_eq!(reply["revision"], after["revision"]);
+    assert_eq!(after["revision"], revision + 1);
+    assert_eq!(after["can_undo"], true);
+    assert_eq!(reply["arc_tracks"]["changed"], true);
+    assert_eq!(reply["arc_tracks"]["dry_run"], false);
+    assert_eq!(reply["arc_tracks"]["after"][0]["direction"], "counterclockwise");
+    assert_ne!(before["project"], after["project"]);
+    let undone = pair.same_reply("engine.execute", json!({"command":"edit.undo","params":{}}));
+    assert_eq!(undone, pair.inspect());
+    assert_eq!(undone["revision"], revision + 2);
+    assert_eq!(undone["project"], before["project"]);
+    assert_eq!(undone["can_undo"], false);
+    assert!(coverage.0.insert("pcb.transform_arc_tracks"));
+}
+
 // These commands remain outside the paired cases of this partial slice, not necessarily
 // unavailable. Keep the reasons attached to the IDs so gaps cannot go unreported.
 const EXCLUSIONS: &[(&str, &[&str])] = &[
@@ -729,6 +815,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.add_tracks",
             "pcb.add_via",
             "pcb.check_design",
+            "pcb.check_reference_copper",
             "pcb.delete_tracks",
             "pcb.move_tracks",
             "pcb.reshape_tracks",
@@ -778,6 +865,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
         "no synthetic native library documents, pinned part or publication candidate supplied to these adapters",
         &[
             "library.load_source",
+            "library.prepare_model_import",
             "library.prepare_part_publication",
             "library.prepare_publication",
             "library.preview_pin_remap",
@@ -788,6 +876,11 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
     ),
     ("no synthetic ambiguous net lineage prepared", &["nets.resolve_ambiguity"]),
     ("no authored zone in the board fixture", &["pcb.delete_zones", "pcb.set_zone"]),
+    (
+        "desktop defers matching-group edits to its own edit worker; this harness does not compare that path",
+        &["matching_groups.create", "matching_groups.remove", "matching_groups.update"],
+    ),
+    ("no authored matching group in the board fixture", &["matching_groups.inspect"]),
     ("no authored assembly profile in the board fixture", &["pcb.set_assembly_profile"]),
     (
         "no editable dangling junction, routed segment, corner or explicit healing scenario in the wire fixture",
@@ -866,7 +959,6 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "schematic.erc_report",
             "schematic.inspect_bus_members",
             "schematic.join_wires",
-            "schematic.move_sheet_pin",
             "schematic.place_text",
             "schematic.preview_split_sheet",
             "schematic.preview_wire_cleanup",
@@ -897,6 +989,7 @@ fn command_parity_catalog_and_successful_cases() {
     classification_cases(&mut coverage);
     hierarchy_cases(&mut coverage);
     board_cases(&mut coverage);
+    arc_cases(&mut coverage);
     placement_cases(&mut coverage);
     assembly_cases(&mut coverage);
     for id in coverage.0 {

@@ -27,6 +27,25 @@ whole-document overview. Requests to keep the camera fixed take precedence,
 and unrelated panes should be left alone. This is guidance for the agent;
 the editor does not automatically move the camera when an agent edits.
 
+When discovering commands, browse the catalog with `list_commands`
+(`{"detail": false}`) and use `describe_commands` (`{"commands": [...]}`) when
+inspecting multiple commands so their full descriptors are fetched in one round
+trip (up to 64 IDs per call; keep batches small — around 8–10 commands, or fewer
+for large schemas — in clients that cap tool output, such as the built-in API
+Assistant's 20,000-character limit); keep `describe_command` for single-ID
+lookups.
+A client that already holds the catalog passes its `catalog_revision` to
+`list_commands` as `if_none_match`; while the catalog is unchanged the reply
+is only `{"unchanged": true, "catalog_revision": "..."}` (with `scope` in a
+headless session) instead of every command again. With a live editor the MCP
+bridge also caches the catalog by revision, so repeated discovery calls reuse
+it until the editor's revision, the session scope or the connection changes; see
+[the command API](automation/command-api.md).
+`describe_commands` reads the catalog once, preserves the requested order, keeps
+the same `"allowed": false` annotations and API/scope metadata, and reports
+unknown, headless-only or live-only IDs per entry (`{"id", "error"}`) without
+failing unrelated valid IDs.
+
 Projects from the previous split layout can be copied into the current format
 with `pcbcraft-cli convert SOURCE DESTINATION` before starting MCP. A `.pc`
 destination creates a ZIP; other destinations create a new working folder. See
@@ -180,6 +199,14 @@ landings and connectivity changes; a move that joins, splits or renames a net ne
 `allow_connectivity_change: true`. See
 [align and distribute symbols](schematic/align-distribute.md).
 
+`schematic.preview_wire_cleanup` and `schematic.clean_up_wires` redraw selected wires
+between their endpoints; see [wire cleanup](schematic/wire-cleanup.md). Cleanup never
+leaves the selection's weighted cost of crossings, bends and length higher than drawn,
+except to move a wire out of a symbol, sheet symbol, label glyph or off a pin. Both replies
+carry `wire_cleanup.obstructed`, the selected wires that still pass through or along a
+symbol body or over a pin, each with the wire `id`, the `symbol` and its `reference`, and the
+`pin` number for a pin. Apply reports the same list as the preview at that revision.
+
 `schematic.set_symbol_fields` applies `reference`, `value`, `rotation`, `x_nm`
 and `y_nm` together as one revision-checked undo step, matching the schematic
 Properties inspector. Each is optional and an omitted one retains its value, so
@@ -324,6 +351,16 @@ definition pinned in the open project. It keeps its reply with `inspect:false`
 and changes nothing; see
 [reading a symbol definition](libraries/native-library-sources.md#reading-a-symbol-definition).
 
+`library.prepare_model_import` prepares a 3D model record and its asset
+identity from STEP bytes sent as `step_base64` (at most 8 MiB decoded). It
+keeps its reply with `inspect:false`, never echoes the bytes and writes nothing.
+It is headless only; an open editor refuses it as `unavailable` and names the
+window command `app.library_import_model`, which imports a file of up to 64 MiB
+by path, publishes it to a writable library on a worker thread and reports the
+result in `library_editors.notice`. Headless MCP answers that command with
+`needs_live_editor`; see
+[importing a 3D model](libraries/native-library-sources.md#importing-a-3d-model).
+
 It also lists presentation commands, marked `"scope": "window"`, which run through
 the same handlers as the editor's own controls without editing the project, its
 revision or undo history. `file.save` and `file.save_as` change the unsaved
@@ -355,6 +392,7 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | `pcb.place_near_pad` | Move a footprint next to a pad of another footprint: its courtyard sits `gap_nm` beyond the anchor footprint's courtyard `left`, `right`, `above` or `below`, or the nearest free side with `auto`, with its pad in the anchor pad's net membership (or its origin when no pad shares it) level with the anchor pad. Refused with each direction's reason when the spot overlaps another same-side courtyard, a footprint rule area or the board edge. One undo step; the result adds `placement` and, like other moves, `dragged_tracks` and `courtyard_overlaps`. See [placing next to a pad](automation/board-commands.md#placing-a-footprint-next-to-a-pad) |
 | `pcb.set_footprint_transform` | Set a footprint center, whole-degree orientation and optional `side` (`front` or `back`) through the same atomic command used by the PCB canvas; inspection reports each footprint's `side`. Track ends follow the pads that move on their layer, and the result lists those tracks in `dragged_tracks` and courtyard overlaps with neighbours in `courtyard_overlaps`, also with `inspect: false` ([footprint moves](automation/board-commands.md#footprint-moves-and-dragged-tracks)). `dry_run: true` returns those reports without changing anything. A live reply over the 16 MiB limit is refused with `cap_exceeded` before the move; retry with `inspect: false`. Edits that join two nets are refused |
 | `pcb.set_footprint_reference_offset` | Move the reference of a placed footprint. `offset` is a local `{x_nm, y_nm}` displacement from the library default. A zero offset restores that default |
+| `pcb.tidy_footprint_references` | Move each addressed footprint's default reference that covers a pad, another reference or the board edge to the first clear side of the footprint (above, below, left, right as seen on the board), in one undo step. Clear, hidden and, unless `include_moved` is true, already-offset references stay put. See [Tidy reference text](pcb/tidy-reference-text.md) |
 | `pcb.set_footprint_reference_text` | Set sparse placement-local `appearance` fields for printed text, font, paired size/stroke, local rotation, alignment and visibility, with an optional `offset`. Null appearance resets inheritance. The component's reference and schematic use the separate shared reference edit |
 | `pcb.delete_footprints` | Delete the addressed board placements atomically; retain schematic components and pinned physical assignments for re-placement |
 | `view.set_grid`, `view.select`, `view.select_footprints` | Status-bar grid spacing (`spacing_nm`) and snapping (`snap`; `false` places at the exact pointer position, while pins, pads, track ends and vias still attract), remembered separately for schematic and PCB views and reported per view as `grid_spacing_nm` and `grid_snap`; click and box selection in a schematic; footprint and Browser selection in a PCB view; optional `element: "reference"` selects one placement's text and Properties |
@@ -362,7 +400,7 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | `view.set_panel_position` | `panel`: `layers`, `properties` or `selection_filters`; `position`: `left`, `right` or `floating`, with optional logical `x`/`y` offsets when floating. `inspect_editor` reports each view's `panel_positions`. Properties also supports definition panes. |
 | `arrangement.select`, `arrangement.create`, `arrangement.rename`, `arrangement.delete` | **File → Layouts**: **Activate**, **New arrangement**, **Duplicate…**, **Rename…** and **Delete…** |
 | `window.set_panel`, `window.set_ribbon_tab`, `window.close` | Browser/Parts/Nets toggles, ribbon tabs (Capture, Sheets, Analyze, Libraries and View for schematics; Layout, Draw, Analyze, Manufacture, Libraries and View for PCB; `manage` remains an alias for `sheets`, and PCB `route` remains an alias for `layout`), closing a non-last window |
-| `app.set_preferences`, `app.set_home` | **Preferences** (theme, scale, units, panel style, grid opacity, PCB grid style, schematic grid outside paper, paper background mode, per-theme sheet/canvas colours, selection following, navigation, recovery snapshot and save-to-project intervals) and **Home**. Explicit grid visibility takes precedence over an accompanying Off style or zero opacity |
+| `app.set_preferences`, `app.set_home` | **Preferences** (theme, scale, units, panel style, grid opacity, PCB grid style, schematic grid outside paper, paper background mode, per-theme sheet/canvas colours, PCB canvas colour schemes, selection following, navigation, recovery snapshot and save-to-project intervals) and **Home**. Explicit grid visibility takes precedence over an accompanying Off style or zero opacity |
 | `file.save` | **File → Save** for a project that already has a location |
 | `file.close` | **Close Project** returns to Home. If the project is dirty, the editor asks the user whether to save, discard, or cancel. Use `inspect_editor` to check the result. |
 | `file.save_as`, `file.open` | **File → Save As** and **File → Open** with an absolute `path` instead of the picker. Save As takes `format` `folder` or `archive` (`.pc` is added when missing) and refuses an existing file or project folder, while an empty folder becomes the project folder; an Untitled project takes the destination's name. Open accepts a project folder, its entry point or a `.pc` archive and is refused while the project has unsaved changes. Both run in the background through the editor's file workers: keep the `file.operation.id` the reply reports and follow `inspect_editor` until `file.last.id` is at least that ID. Read `file.last.status` only when the IDs are equal; a greater `file.last.id` means a later job replaced the result, so report it as unavailable rather than taking that job's outcome as yours. A failed or abandoned job keeps the current design, unsaved state and history. An unavailable result says nothing about the outcome: the earlier job may have saved or opened, and that is not undone, so inspect the project and `file.location` before going on |
@@ -409,7 +447,10 @@ another command.
 `nets.inspect_appearance` reports a logical net’s effective schematic wire
 override and identity status. It is a query, so a `--read-only` session can run it. `nets.set_appearance` takes `expected_revision`,
 a net `target` and an `appearance` patch. Send an RGB `color` array or a
-`width_cp` integer from 50 to 800 hundredths of a point to set those channels.
+`width_cp` integer from 50 to 800 hundredths of a point at 100% drawing zoom to
+set those channels. Wire widths scale with zoom and retain a minimum visible
+stroke in an overview. Clearing the width uses the 0.96-point default, matching
+a standard 120 µm pin lead at the nominal drawing scale.
 Use a nonempty `clear` array naming `color` or `width_cp` to remove individual
 overrides, or use `{}` or `null` to reset both.
 
