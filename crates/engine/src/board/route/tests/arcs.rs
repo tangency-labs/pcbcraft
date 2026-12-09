@@ -234,6 +234,38 @@ fn arc_route_preview_and_commit_agree() {
     assert!(s.commit_copper_edit(late).is_err());
 }
 
+/// A captured arc board prepares its copper across bounded polls instead of one whole-board
+/// step: with a budget of one it needs at least two walk units per routed node, then publishes
+/// the same objects, and the same route round the arc, as the synchronous arc-aware query.
+#[test]
+fn arc_board_preparation_resumes_in_bounded_steps_and_matches_the_synchronous_query() {
+    let mut s = board();
+    add(&mut s, ADD_VIA, json!({"at":p(4 * MM, 25 * MM),"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let arc = add_arc(&mut s);
+    let context = s.copper_preparation(view(&s).target).unwrap();
+    let mut preparation = crate::board::clearance::preparation::Preparation::new(context.source().clone());
+    let mut steps = 1;
+    let prepared = loop {
+        if let Some(query) = preparation.step(1).unwrap() {
+            break query;
+        }
+        steps += 1;
+        assert!(steps < 100_000, "preparation must finish");
+    };
+    let routed = view(&s).tracks().len() + view(&s).vias().len() + view(&s).arc_tracks().len();
+    assert!(steps > 2 * routed, "{steps} polls for {routed} routed nodes");
+    let cached = preparation.cached().unwrap().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&cached, &prepared));
+
+    let synchronous = query(&s);
+    assert!(prepared.objects().iter().any(|object| object.name == arc.id.to_string()));
+    assert_eq!(format!("{:?}", prepared.objects()), format!("{:?}", synchronous.objects()));
+    let request = request(&s, p(2 * MM, 15 * MM), p(20 * MM, 15 * MM));
+    let expected = plan(&s, &request);
+    assert!(expected.points.len() > 2, "the route detours round the arc: {:?}", expected.points);
+    assert_eq!(s.plan_route(&prepared, &request, DEFAULT_BUDGET, &|| false).unwrap(), expected);
+}
+
 /// Straight-only copper edits still refuse a board with arcs, including through a captured
 /// preparation context, so a route job is the only copper edit that accepts the stored arcs.
 #[test]
