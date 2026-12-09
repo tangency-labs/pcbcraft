@@ -100,9 +100,10 @@ up only when DRC runs.
   physically separate. DRC reports those violations, and the router still
   refuses shorts.
 
-[Exact circular copper records](../pcb/circular-copper-records.md) are a storage-only
-extension. Boards containing arcs refuse these geometry operations rather than
-substituting straight chords; curved routing and consumers remain separate work.
+[Exact circular copper records](../pcb/circular-copper-records.md) support
+connectivity, clearance queries, DRC, zone refill and native Gerber export;
+interactive curved routing, canvas picking and straight-only edits remain
+separate work.
 
 **Model and commands.** The clearance-query slice itself makes no format change.
 The engine exposes one clearance query
@@ -203,11 +204,13 @@ ribbon's planned entries and the editor guide have a stated destination.
   are still planned. [Authored pair records](../pcb/net-class-editor.md#differential-pairs)
   identify members by persistent net IDs and do not enforce routing or length rules.
 - **Circular tracks and teardrops:** native [circular track records](../pcb/circular-copper-records.md)
-  and [straight via teardrop intents](../pcb/teardrop-records.md) are available through
-  shared commands. Native track and via edits regenerate straight-via teardrops
-  in the same transaction. Browser copper edits refuse active teardrops.
-  Rendering, manufacturing output and board DRC for
-  these records remain separate work.
+  support storage, connectivity, clearance queries, DRC, zone refill, view-only
+  rendering and native Gerber export; curved routing and canvas editing remain
+  separate work. [Straight via teardrop intents](../pcb/teardrop-records.md)
+  are available through shared commands; native track and via edits regenerate
+  straight-via teardrops in the same transaction, and browser copper edits refuse
+  active teardrops. Teardrop rendering, manufacturing output and board DRC remain
+  separate work.
 - **Blind, buried and micro vias** need layer spans checked against the stackup
   and drill pairs in the Excellon output.
 - **Board text** on copper and silkscreen needs independently
