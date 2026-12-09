@@ -320,11 +320,12 @@ pinned generic part closure. Historical ratings use `pcbcraft-part/4` or
 `library/models/<library>/<model>.r<revision>.json` when it was loaded at
 placement, as the record only (Link): no geometry bytes are saved. A missing,
 unreadable or mismatched pinned record does not block the open; the binding is
-kept and the next save that writes the documents again leaves that file out. An
-unchanged save of a project already in current formats writes nothing, so the
-file stays until then. A `.pc` manifest
-still refuses a listed entry that is missing or whose digest changed. Folders and
-packed projects carry the same bytes.
+kept. A save leaves that file out only when it encodes the documents again,
+after an edit or a document format or layout upgrade. A save without edits of
+documents already in current formats reuses the stored documents and keeps the
+file, also when it adds a missing `.pc` manifest. A `.pc` manifest still refuses
+a listed entry that is missing or whose digest changed. Folders and packed
+projects carry the same bytes.
 
 Board format `pcbcraft-board/17` extends the physical vocabulary through board/16
 with multi-pad terminal maps and explicitly `unconnected_pads`. Accepted input
