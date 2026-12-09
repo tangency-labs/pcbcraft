@@ -1435,7 +1435,7 @@ impl LiveEditor<'_> {
     /// controls. `file.abandon` is how a client releases a stalled file job, so nothing holds it;
     /// the library item deletion and pin remap reviews let their own command act on their dialog.
     fn modal_blocker(&self, command: &str) -> Option<crate::dialog_report::Blocker> {
-        if command == "file.abandon" {
+        if matches!(command, "file.abandon" | crate::kicad_import_ui::CLOSE_REPORT) {
             return None;
         }
         let app = &*self.app;

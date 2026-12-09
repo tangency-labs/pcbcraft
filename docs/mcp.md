@@ -269,7 +269,8 @@ that Escape (`ui.key`) or a click outside closes, and `kicad_import` while it lo
 UI input waits for the file job, so that report gives `abandon_operation`, the
 `file.operation.id` to pass to `file.abandon` instead. The target exists only while
 the dialog is drawn; the completed and failed import reports name
-`file:import:kicad:close`. Simple app-owned dialogs, such as Rename Project, About, the paste
+`file:import:kicad:close` and also give `close_command`, `file.close_import_report`, which
+closes them without UI input when the editor window lacks the focus `ui.click` needs. Simple app-owned dialogs, such as Rename Project, About, the paste
 options, Rules, Board Rules and Board setup, name their buttons
 `dialog:<kind>:<action>` (for example `dialog:rename_project:cancel` and
 `dialog:rename_project:ok`) beside the generic `button:<label>` names. Dialogs bound
@@ -291,7 +292,8 @@ inline text edit in progress, has its own message and no `details.blocker`, even
 while a dialog is open. To recover from a dialog, `ui.click` its `dismiss` target, or
 find the dialog's controls with `ui.handles` for `window`, then retry the command. The
 refusal for the Add library menu says to press Escape in its window, and the refusal
-for a loading import names `file.abandon` with its operation ID.
+for a loading import names `file.abandon` with its operation ID; the refusal for a finished
+import report also names `file.close_import_report`.
 Its `file` object gives
 the open project's saved `location` (`path` and `format`), the
 running `operation` (`id`, `kind` and known `destination`) and the `last`
@@ -400,6 +402,7 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | `file.open_example` | **Home → Example projects**: open a fresh copy of the bundled example named by its stable `example` ID, `sensor-node` or `dual-led`. The copy is unsaved and has no location, like an Untitled project: `file.save` is refused until `file.save_as` gives it one, and the bundled example never changes. Opening the same example again starts from the original. Refuses to replace a project with unsaved changes. Track the background result by `file.operation.id` as with `file.open`; `file.last.operation` is `open_example` and its `path` is `example:<id>`. The Home cards are also the live targets `home:example:sensor-node` and `home:example:dual-led` |
 | `file.import_kicad` | Import an absolute `path` to a `.kicad_pro` with its companions, or to a root `.kicad_sch` and its child sheets, as a new unsaved project. An optional absolute `board` path selects the matching `.kicad_pcb`. Refuses to replace a project with unsaved changes. Track the background result by `file.operation.id` as with `file.open`. The desktop shows the conversion report when the import succeeds |
 | `file.abandon` | **Stop waiting** in the Close Project wait: releases the editor from a running open or KiCad import, such as one stalled on an unresponsive disk. Pass the observed `file.operation.id` as `operation`; a different running job is left alone. Other commands wait while a file job runs, but this one does not. The late result is discarded, the current project is unchanged and `file.last` reports `abandoned`. Saves are refused because they may still be writing; the editor's Close Project wait always offers **Close without waiting**, which warns that unsaved edits are lost and that a first save may leave nothing on disk. At most four abandoned opens or imports may still be running before abandoning is refused |
+| `file.close_import_report` | The KiCad import report's **Close**, without UI input or window focus: closes the completed or failed report so other commands can run. The imported project, revision and history are unchanged. Refused when no import report is open; a loading import is stopped with `file.abandon` instead |
 
 Use `view.highlight_net` with a view ID, its `history_root_revision`, the
 current `expected_revision`, and a `target` from the addressed document.

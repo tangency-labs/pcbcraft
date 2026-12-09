@@ -23537,6 +23537,15 @@
       },
       "scope": "window"
     },
+    "file.close_import_report": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "file.import_kicad": {
       "params": {
         "additionalProperties": false,
