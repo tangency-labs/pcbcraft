@@ -2259,12 +2259,12 @@ mod browser_row_tests {
     }
 
     /// Keyboard focus on a Browser row or its disclosure is drawn as an outline spanning the
-    /// focused target, since the toolkit row paints no focus of its own.
+    /// focused target, since the toolkit row paints no focus of its own; unfocused, it has none.
     #[test]
     fn focused_browser_rows_and_disclosures_show_an_outline() {
-        let ctx = egui::Context::default();
-        crate::install(&ctx);
         for disclosure in [false, true] {
+            let ctx = egui::Context::default();
+            crate::install(&ctx);
             let draw = |ctx: &egui::Context| {
                 let mut target = (egui::Id::NULL, Rect::NOTHING);
                 let output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -2279,16 +2279,21 @@ mod browser_row_tests {
                 });
                 (output, target)
             };
+            let outlined = |output: &egui::FullOutput, target: Rect| {
+                output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, Shape::Rect(rect) if target.contains_rect(rect.rect) && rect.rect.width() >= target.width() - 4.0 && rect.stroke.width > 0.0 && rect.stroke.color != Color32::TRANSPARENT)
+                })
+            };
+            // The second pass has the disclosure's rectangle from the first.
+            draw(&ctx).0.textures_delta.clear();
             let (mut output, target) = draw(&ctx);
             output.textures_delta.clear();
+            assert!(!outlined(&output, target.1), "disclosure={disclosure}: an unfocused target is outlined");
             ctx.memory_mut(|memory| memory.request_focus(target.0));
             draw(&ctx).0.textures_delta.clear();
             let (mut output, target) = draw(&ctx);
             output.textures_delta.clear();
-            let outlined = output.shapes.iter().any(|shape| {
-                matches!(&shape.shape, Shape::Rect(rect) if target.1.contains_rect(rect.rect) && rect.rect.width() >= target.1.width() - 4.0 && rect.stroke.width > 0.0 && rect.stroke.color != Color32::TRANSPARENT)
-            });
-            assert!(outlined, "disclosure={disclosure}: focus has no outline in {:?}", target.1);
+            assert!(outlined(&output, target.1), "disclosure={disclosure}: focus has no outline in {:?}", target.1);
         }
     }
 }
