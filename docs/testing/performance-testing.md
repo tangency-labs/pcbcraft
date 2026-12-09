@@ -723,6 +723,16 @@ once and retain the resulting native project bytes for later comparisons.
 The [#248 evidence](../../tools/performance/baselines/issue248/README.md) includes
 both saved inputs, raw reports, build hashes and the geometry and history checks.
 
+For routing over filled copper (#612), `board_perf shove_pour_fixture JOINT_FIXTURE GENERATOR_REV OUTPUT`
+derives a `shove-pour-v1` board from the joint fixture. It closes a Board Outline
+around all copper, gives the via the second registered net and adds two front-layer
+zones: one of the first net over the via route and one of the via's own net beside it.
+`board_perf shove` pours each via session before planning, outside the timings, and
+expects the same via move as the joint case. Its first iteration also runs the design
+check at the moved via. Builds before #612 do not recognize the recipe, so compare the
+saved #248 fixtures across revisions and this fixture with the joint fixture
+within one build.
+
 `board_perf held_drag_fixture JOINT_FIXTURE OUTPUT` reuses the #248 joint board
 with the versioned `held-track-drag-preview-cancel-commit-v1` trace. Run it with
 `board_perf_window` or the browser's rendered replay. The trace holds a segment,

@@ -181,7 +181,8 @@ pub(super) fn intersects_copper(island: &Regions, contour: &Contour, margin: i64
 }
 
 /// Use an anchor or compact contour where available. Resolved profiles require a material intersection and propagate geometry errors.
-fn island_contacts_copper(island: &Regions, object: &Object) -> Result<bool, String> {
+/// Routing uses the same predicate to find copper whose plane connection it must keep.
+pub(super) fn island_contacts_copper(island: &Regions, object: &Object) -> Result<bool, String> {
     let contour = &object.contour;
     // A compact conductor's anchor is in copper. A resolved profile may have
     // its anchor in a void, so test the actual intersection for those profiles.

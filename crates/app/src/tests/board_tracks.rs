@@ -6526,6 +6526,111 @@ fn connected_track_drags_work_after_removing_pours() {
     }
 }
 
+/// Outline the routable board, add a connected segment and its attached leg inside a zone of
+/// the first net, and pour it. Returns the dragged segment and the attached leg.
+fn poured_drag_board(h: &mut Harness<'_, PcbApp>) -> (Uuid, Uuid) {
+    use pcbcraft_engine::{ADD_DRAWING, REFILL_ZONES, board::setup::LayerPurpose};
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let joint = p(2_540_000, -5_080_000);
+    let segment = add_track(h, joint, p(7_620_000, -5_080_000));
+    let attached = add_track(h, p(2_540_000, -2_540_000), joint);
+    let layer = layer_named(h, "Top");
+    let session = &mut h.state_mut().session;
+    let target = session.project().unwrap().board_target().unwrap();
+    let outline =
+        session.project().unwrap().board_view(target).unwrap().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let corners = [p(-5_000_000, -15_000_000), p(20_000_000, -15_000_000), p(20_000_000, 10_000_000), p(-5_000_000, 10_000_000)];
+    session
+        .apply(ADD_DRAWING, &json!({"board":target.board,"layer":outline,"points":corners,"closed":true,"expected_revision":session.revision()}))
+        .unwrap();
+    let anchor = session.snapshot().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    session
+        .apply(
+            pcbcraft_engine::board::zones::ADD_ZONE,
+            &json!({"layer":layer,"target":{"kind":"derived","anchor":anchor},"expected_revision":session.revision(),
+                "points":[p(-2_000_000,-12_000_000),p(12_000_000,-12_000_000),p(12_000_000,-3_500_000),p(-2_000_000,-3_500_000)]}),
+        )
+        .unwrap();
+    assert_eq!(session.execute(REFILL_ZONES, &json!({"board":target.board})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    h.run();
+    (segment, attached)
+}
+
+/// Walkaround D-drag runs with pours enabled and poured: it places one edit through the pour of
+/// another net, keeps the attached leg, and the design check refills around the moved copper.
+#[test]
+fn walkaround_drag_moves_a_segment_through_a_poured_zone() {
+    let mut h = routable();
+    h.state_mut().views.active.board.tracks.drag_policy = crate::board_tracks::DragPolicy::Route(pcbcraft_engine::board::route::Mode::Walkaround);
+    let (segment, attached) = poured_drag_board(&mut h);
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let snapshot = h.state().session.snapshot().unwrap();
+    let zones = snapshot.boards().next().unwrap().zones().to_vec();
+    let before = encode_documents(snapshot).unwrap();
+    let revision = h.state().session.revision();
+    let target = p(5_080_000, -7_620_000);
+    h.hover_at(at(&h, p(5_080_000, -5_080_000)));
+    h.run();
+    h.key_press(Key::D);
+    h.run();
+    h.hover_at(at(&h, target));
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.preparation_status().as_deref(), Some("Route prepared"));
+    click_route(&mut h, target);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let snapshot = h.state().session.snapshot().unwrap();
+    let board = snapshot.boards().next().unwrap();
+    let moved = board.tracks().iter().find(|t| t.id == segment).unwrap();
+    let follower = board.tracks().iter().find(|t| t.id == attached).unwrap();
+    assert_eq!(moved.start, p(2_540_000, target.y_nm));
+    assert_eq!(follower.end, moved.start);
+    assert_eq!(board.zones(), zones.as_slice());
+    assert!(board.zone_fill_enabled());
+    let report = board.check_design(board.effective_rules().values);
+    use pcbcraft_engine::board::drc::Kind;
+    assert!(!report.counts.contains_key(&Kind::ZoneFillUnavailable), "{:?}", report.violations);
+    for id in [segment, attached] {
+        assert!(
+            report.violations.iter().all(|v| !matches!(v.kind, Kind::Clearance | Kind::Short) || !v.items.contains(&id.to_string())),
+            "{:?}",
+            report.violations
+        );
+    }
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// A repour while a drag preview is shown supersedes the preview's captured copper. It edits
+/// nothing, and cancelling the drag leaves copper, revision and history unchanged.
+#[test]
+fn repouring_during_a_drag_preview_changes_nothing() {
+    let mut h = routable();
+    h.state_mut().views.active.board.tracks.drag_policy = crate::board_tracks::DragPolicy::Route(pcbcraft_engine::board::route::Mode::Walkaround);
+    poured_drag_board(&mut h);
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    h.hover_at(at(&h, p(5_080_000, -5_080_000)));
+    h.run();
+    h.key_press(Key::D);
+    h.run();
+    h.hover_at(at(&h, p(5_080_000, -7_620_000)));
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.preparation_status().as_deref(), Some("Route prepared"));
+    let state = h.state_mut().session.execute(pcbcraft_engine::REFILL_ZONES, &json!({})).unwrap();
+    assert_eq!(state["zone_fill"]["result"]["state"], "ready");
+    h.run_steps(200);
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    h.key_press(Key::Escape);
+    h.run_steps(20);
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// A placement press can move far enough to be classified as a drag and the mouse can
 /// move again in its release frame. Free must publish the actual release position once.
 #[test]
