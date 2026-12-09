@@ -51,7 +51,7 @@ pub use board::assembly::EXPORT_ASSEMBLY;
 pub use board::assembly::bom::{BOM, EXPORT_BOM};
 pub use board::assembly::variants::{CREATE_VARIANT, DELETE_VARIANT, INSPECT_VARIANTS, RENAME_VARIANT, SET_VARIANT_POPULATION};
 pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFILE, SET_ASSEMBLY_PROFILE};
-pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, SET_DRAWING};
+pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, EDIT_OUTLINE_CORNERS, SET_DRAWING};
 pub use board::drc::CHECK_DESIGN;
 pub use board::fabrication::EXPORT_FABRICATION;
 pub use board::fill::{REFILL_ZONES, UNFILL_ZONES};
@@ -267,6 +267,12 @@ enum ParamKind {
     DrawingPoints,
     BoardDrawingText,
     DrawingId,
+    /// Corner treatment style for closed outline editing (`chamfer`; extensible to future styles).
+    OutlineCornerStyle,
+    /// Positive corner distance/size in integer nanometres.
+    OutlineCornerSize,
+    /// Optional non-empty list of unique 0-based corner vertex indices on a closed outline.
+    OutlineCorners,
     TrackPath,
     PreviousRoute,
     TrackWidth,
@@ -396,6 +402,12 @@ enum ParamKind {
     PinTableDelimiter,
     /// Optional column-index mapping for pin-table preview.
     PinTableMapping,
+    /// `"all"` or distinct unit IDs of a new part, placed together.
+    PartUnits,
+    /// Units per row when several units are placed together.
+    UnitColumns,
+    /// Clear gap between neighbouring units placed together, in nanometers.
+    UnitSpacing,
     /// Model record metadata for an import.
     ModelMetadata,
     /// A STEP file as base64, bounded by the MCP frame.
@@ -489,6 +501,11 @@ impl ParamKind {
             Self::PinTableText => json!({"type":"string","maxLength":authoring::pin_table::MAX_BYTES}),
             Self::PinTableDelimiter => authoring::pin_table::delimiter_schema(),
             Self::PinTableMapping => authoring::pin_table::mapping_schema(),
+            Self::PartUnits => {
+                json!({"oneOf":[{"type":"string","enum":["all"]},{"type":"array","minItems":1,"maxItems":part_instances::units::MAX_PLACED_UNITS,"uniqueItems":true,"items":Self::LibrarySource.schema()}]})
+            }
+            Self::UnitColumns => json!({"type":"integer","minimum":1,"maximum":part_instances::units::MAX_PLACED_UNITS}),
+            Self::UnitSpacing => json!({"type":"integer","minimum":0,"maximum":part_instances::units::MAX_UNIT_SPACING_NM}),
             Self::ModelMetadata => library::model_import::metadata_schema(),
             Self::StepBase64 => json!({"type":"string","minLength":1,"maxLength":library::model_import::MAX_TRANSPORT_BASE64}),
             Self::LibraryQuery => json!({"type":"string","maxLength":128}),
@@ -540,6 +557,15 @@ impl ParamKind {
                 }})
             }
             Self::DrawingId => json!({"type":"string","format":"uuid"}),
+            Self::OutlineCornerStyle => json!({"type":"string","enum":["chamfer"]}),
+            Self::OutlineCornerSize => json!({"type":"integer","minimum":1,"maximum":crate::schematic::MAX_CENTER_NM}),
+            Self::OutlineCorners => json!({
+                "type":"array",
+                "minItems":1,
+                "maxItems":board::drawing::MAX_FILLED_POINTS,
+                "uniqueItems":true,
+                "items":{"type":"integer","minimum":0,"maximum":board::drawing::MAX_FILLED_POINTS - 1}
+            }),
             Self::TrackId => non_nil_uuid_schema(),
             Self::TrackPath => board::track::path_schema(),
             Self::ArcTracks => board::arc::schema(),
@@ -921,6 +947,12 @@ impl ParamKind {
             Self::PinTableDelimiter if value.as_str().and_then(authoring::pin_table::Delimiter::parse).is_some() => Ok(()),
             Self::PinTableDelimiter => Err("must be auto, comma, tab or semicolon"),
             Self::PinTableMapping => authoring::pin_table::validate_mapping_value(value).map(|_| ()),
+            Self::PartUnits if part_instances::units::valid_units(value) => Ok(()),
+            Self::PartUnits => Err("must be \"all\" or 1 to 32 distinct unit IDs"),
+            Self::UnitColumns if value.as_u64().is_some_and(|n| (1..=part_instances::units::MAX_PLACED_UNITS).contains(&n)) => Ok(()),
+            Self::UnitColumns => Err("must be a whole number of columns from 1 through 32"),
+            Self::UnitSpacing if value.as_i64().is_some_and(|n| (0..=part_instances::units::MAX_UNIT_SPACING_NM).contains(&n)) => Ok(()),
+            Self::UnitSpacing => Err("must be a whole number of nanometers from 0 through 254000000"),
             Self::ModelMetadata if library::model_import::Metadata::parse(value).is_ok() => Ok(()),
             Self::ModelMetadata => Err("must contain name, license, redistribution and source, and optional id, up_axis and origin_offset"),
             Self::StepBase64 if value.as_str().is_some_and(|text| !text.is_empty() && text.len() <= library::model_import::MAX_TRANSPORT_BASE64) => {
@@ -1232,6 +1264,20 @@ impl ParamKind {
                 serde_json::from_value::<board::drawing::Text>(value.clone()).map(|_| ()).map_err(|_| "must contain board text metrics")
             }
             Self::DrawingId => Err("must identify a drawing or layer by non-nil UUID"),
+            Self::OutlineCornerStyle if value.as_str().and_then(board::drawing::CornerStyle::parse).is_some() => Ok(()),
+            Self::OutlineCornerStyle => Err("must be a supported corner style (chamfer)"),
+            Self::OutlineCornerSize if value.as_i64().is_some_and(|n| (1..=crate::schematic::MAX_CENTER_NM).contains(&n)) => Ok(()),
+            Self::OutlineCornerSize => Err("must be a positive integer in nanometers within board coordinate bounds"),
+            Self::OutlineCorners => value
+                .as_array()
+                .filter(|indices| {
+                    !indices.is_empty()
+                        && indices.len() <= board::drawing::MAX_FILLED_POINTS
+                        && indices.iter().all(|item| item.as_u64().is_some_and(|index| index < board::drawing::MAX_FILLED_POINTS as u64))
+                        && indices.iter().filter_map(Value::as_u64).collect::<std::collections::BTreeSet<_>>().len() == indices.len()
+                })
+                .map(|_| ())
+                .ok_or("must contain 1–2048 unique non-negative corner vertex indices"),
             Self::TrackId => Err("must identify a straight track by non-nil UUID"),
             Self::Closed | Self::Locked => Err("must be a boolean"),
             Self::RoutePosture => Err("must be diagonal or orthogonal"),
@@ -2168,7 +2214,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: netlist::EXPORT_NETLIST,
         title: "Export Netlist",
-        summary: "Export the netlist as JSON: every component, logical terminal and net across all sheets, with persistent net IDs and terminals. Edits nothing; execute returns the file's name and text and any findings.",
+        summary: "Export the schematic netlist as JSON. Includes every component, logical terminal, and net across all sheets, with persistent net IDs and terminals. Edits nothing; execute returns the file's name and text and any findings.",
         params: &[Param {
             name: "dry_run",
             required: false,
@@ -2391,13 +2437,13 @@ const CATALOG: &[Command] = &[
     Command {
         id: wire::cleanup::PREVIEW,
         title: "Preview Wire Cleanup",
-        summary: "Preview rerouting selected wires without editing. Includes each changed route and the before-and-after totals for bends, crossings and length. Endpoints, junctions and unselected wires stay fixed.",
+        summary: "Preview rerouting selected wires without editing. Includes each changed route, the before-and-after totals for bends, crossings and length, and the selected wires still through a symbol body or over a pin. Endpoints, junctions and unselected wires stay fixed.",
         params: &[ITEMS, Param { required: false, ..EXPECTED_REVISION }],
     },
     Command {
         id: wire::cleanup::CLEAN_UP,
         title: "Clean Up Selected Wires",
-        summary: "Reroute selected wires between their existing endpoints. Uses the previewed routes, clear of symbols, labels and other wires' contacts, with the lowest weighted cost of crossings, bends and length. The netlist and unselected wires are unchanged. Undoable.",
+        summary: "Reroute selected wires between their existing endpoints. Uses the previewed routes, clear of symbols, labels and other wires' contacts, with the lowest weighted cost of crossings, bends and length, and lists the selected wires still through a symbol body or over a pin. The netlist and unselected wires are unchanged. Undoable.",
         params: &[ITEMS, EXPECTED_REVISION],
     },
     Command {
@@ -2509,7 +2555,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: SET_SYMBOL_FIELDS,
         title: "Edit Symbol Fields",
-        summary: "Set reference, value, designator lock, metadata, field appearance and placement together; omitted ones stay unchanged, at least one required. Attached wires follow center changes. References remain unique. Undoable.",
+        summary: "Edit symbol fields and their appearance or placement. Accepts reference, value, designator lock, metadata, appearance, and placement together. Supply at least one field; omitted fields stay unchanged. Attached wires follow center changes. References remain unique. Undoable.",
         params: &[
             SYMBOL,
             Param {
@@ -3077,9 +3123,38 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: EDIT_OUTLINE_CORNERS,
+        title: "Edit Outline Corners",
+        summary: "Edit corners of one closed outline drawing. Applies a corner treatment (currently chamfer) to selected or all straight corners, producing ordinary straight segments in one undo step; dry_run previews vertices without changing history.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "drawing", required: true, summary: "Drawing UUID of a closed outline chain from inspection", kind: ParamKind::DrawingId },
+            Param { name: "style", required: true, summary: "Corner treatment style (chamfer)", kind: ParamKind::OutlineCornerStyle },
+            Param {
+                name: "size_nm",
+                required: true,
+                summary: "Positive cut distance in integer nanometers along each adjoining edge",
+                kind: ParamKind::OutlineCornerSize,
+            },
+            Param {
+                name: "corners",
+                required: false,
+                summary: "0-based corner vertex indices to edit; omit for every corner between two straight edges",
+                kind: ParamKind::OutlineCorners,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Validate and return the preview without changing the project or undo history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
         id: board::arc::SET_ARCS,
         title: "Store Circular Tracks",
-        summary: "Replace circular copper records. Stores exact records without conductive validation. Connectivity, ratsnest, via inspection, clearance queries, DRC, arc transforms, item moves and board clipboard account for arcs. Copper preparation, route planning and other geometry-dependent PCB edits still refuse arc boards. Fabrication refuses arc boards for default exports and recipes that select copper layers. One undo step; dry_run returns the full before/after lists without changes.",
+        summary: "Replace circular copper records. Stores exact records without conductive validation. Connectivity, ratsnest, via inspection, clearance queries, DRC, zone refill, fabrication, arc transforms, item moves and board clipboard account for arcs. Copper preparation, route planning and other geometry-dependent PCB edits still refuse arc boards. One undo step; dry_run returns the full before/after lists without changes.",
         params: &[
             Param { required: true, summary: "Board UUID from inspection; required even for a single board", ..BOARD },
             EXPECTED_REVISION,
@@ -3386,7 +3461,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: ALIGN_FOOTPRINTS,
         title: "Align Footprints",
-        summary: "Align footprints by bounds, optionally to a fixed reference; distribute by equal gaps within the outer bounds or by exact origin pitch. Track ends follow moving pads. Edits that join two nets are refused; courtyard overlaps with neighbours are reported as warnings, not refused, except by a committed exact-pitch distribution, which answers like other copper edits. One undo step.",
+        summary: "Align or distribute footprints. Align by bounds, optionally to a fixed reference. Distribute by equal gaps within the outer bounds or by exact origin pitch. Track ends follow moving pads. Edits that join two nets are refused; courtyard overlaps with neighbours are reported as warnings, not refused, except by a committed exact-pitch distribution, which answers like other copper edits. One undo step.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -3795,7 +3870,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: CHECK_DESIGN,
         title: "Check Design Rules",
-        summary: "Check the board for clearance, track width, annular ring, optional hole spacing, unrouted connections, outline and courtyard problems. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
+        summary: "Check PCB design rules. Checks include clearance, track width, annular ring, optional hole spacing, unrouted connections, outline, and courtyards. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
         params: &[
             BOARD,
             Param {
@@ -4351,7 +4426,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::matching_groups::CREATE,
         title: "Create Matching Group",
-        summary: "Create a board-scoped length-matching group of persistent nets with an optional reference member and a tolerance, in one undo step, or validate it without changing the board.",
+        summary: "Create a board length-matching group. Uses persistent nets, an optional reference member, and a tolerance. Apply is one undo step, and dry run validates without editing.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -4365,7 +4440,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::matching_groups::UPDATE,
         title: "Update Matching Group",
-        summary: "Replace a matching group's name, members, reference and tolerance, keeping its UUID, in one undo step, or validate it without changing the board.",
+        summary: "Update a length-matching group. Replaces its name, members, reference, and tolerance while keeping its UUID. Apply is one undo step, and dry run validates without editing.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -4436,6 +4511,12 @@ pub enum CommandError {
     CopperCollision {
         blockers: std::collections::BTreeSet<String>,
     },
+    /// A copper edit would join two nets. `details` locate the join: the nets, the edited
+    /// object (with its route segment or vertex index when known), the obstacle, layer and point.
+    JoinsNets {
+        message: String,
+        details: Value,
+    },
     /// The command is real, but can't run in this state, like undo with nothing to undo.
     Unavailable(String),
     /// The edit was prepared against a revision different from `current`.
@@ -4482,7 +4563,7 @@ impl CommandError {
         use error_codes::ErrorCode;
         match self {
             Self::Unknown(_) => ErrorCode::UnknownCommand,
-            Self::InvalidParams(_) | Self::CopperCollision { .. } | Self::InvalidValue { .. } => ErrorCode::InvalidParams,
+            Self::InvalidParams(_) | Self::CopperCollision { .. } | Self::InvalidValue { .. } | Self::JoinsNets { .. } => ErrorCode::InvalidParams,
             Self::Unavailable(_) | Self::RelationRefused { .. } => ErrorCode::Unavailable,
             Self::StaleRevision { .. } | Self::StaleAnnotation { .. } => ErrorCode::StaleRevision,
             Self::NotFound(_) => ErrorCode::NotFound,
@@ -4503,6 +4584,7 @@ impl CommandError {
             Self::StaleAnnotation { current, part_instances } => json!({"current_revision":current,"part_instances":part_instances}),
             Self::CopperCollision { blockers } => json!({"blockers": blockers}),
             Self::InvalidValue { reason, .. } => json!({"reason": reason}),
+            Self::JoinsNets { details, .. } => details.clone(),
             _ => json!({}),
         }
     }
@@ -4513,9 +4595,12 @@ impl std::fmt::Display for CommandError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unknown(id) => write!(f, "unknown command `{id}`"),
-            Self::InvalidParams(m) | Self::Unavailable(m) | Self::NotFound(m) | Self::CapExceeded(m) | Self::InvalidValue { message: m, .. } => {
-                f.write_str(m)
-            }
+            Self::InvalidParams(m)
+            | Self::Unavailable(m)
+            | Self::NotFound(m)
+            | Self::CapExceeded(m)
+            | Self::InvalidValue { message: m, .. }
+            | Self::JoinsNets { message: m, .. } => f.write_str(m),
             Self::CopperCollision { .. } => f.write_str("The compound route violates copper clearance or intended net membership."),
             Self::StaleRevision { current } => write!(f, "project changed, inspect the current revision ({current}) and retry"),
             Self::RelationRefused { message, .. } => f.write_str(message),
@@ -5341,6 +5426,7 @@ impl Session {
             | ADD_DRAWING
             | SET_DRAWING
             | DELETE_DRAWING
+            | EDIT_OUTLINE_CORNERS
             | ALIGN_FOOTPRINTS
             | CHECK_DESIGN
             | CHECK_ASSEMBLY
@@ -5531,7 +5617,9 @@ impl Session {
     /// Fabrication queries generate their file data once, after shared command validation.
     /// Board copy and cut return clipboard text bounded by the shared clipboard limit.
     /// Board creation adds a `next` field naming `pcb.initialize_board_setup` while the new
-    /// board has no setup.
+    /// board has no setup. Wire cleanup adds `wire_cleanup.obstructed`, the selected wires
+    /// still through or along a symbol body or over a pin after the cleanup. `schematic.place_part` adds
+    /// `placed_part`, naming the new part and each placed unit's symbol ID.
     /// Authorized symbol-field dry runs, annotation previews and split previews return proposals without
     /// publishing edits. Failed commands leave the project intact. Scope refusals precede
     /// validation; otherwise a stale `expected_revision` is reported first unless the command
@@ -5782,6 +5870,15 @@ impl Session {
             }
             return Ok(json!({"revision":self.revision,"pin_function_change":report}));
         }
+        if id == EDIT_OUTLINE_CORNERS {
+            self.validate_project_command(id, params)?;
+            let before = self.revision;
+            let report = self.edit_outline_corners(params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(report);
+        }
         if id == MERGE_TRACKS {
             return self.merge_tracks(params);
         }
@@ -5796,6 +5893,15 @@ impl Session {
         }
         if reports_dragged_tracks(id, params) {
             return self.move_footprints_with_inspection(id, params, |_| Ok::<(), CommandError>(()));
+        }
+        if id == part_instances::PLACE_PART {
+            let before = self.newest_part();
+            self.apply(id, params)?;
+            let mut result = self.inspect();
+            if let Some(placed) = self.placed_part(before) {
+                result["placed_part"] = placed;
+            }
+            return Ok(result);
         }
         if id == DRAW_WIRE {
             return self.draw_wire_with_changes(params, true);
@@ -5814,6 +5920,11 @@ impl Session {
             return self.check_reference_copper(params);
         }
         self.apply(id, params)?;
+        if id == wire::cleanup::CLEAN_UP {
+            let mut result = self.inspect();
+            result["wire_cleanup"] = self.wire_cleanup_reply(params)?;
+            return Ok(result);
+        }
         if id == board::identity::CREATE_BOARD {
             let mut result = self.inspect();
             if let Some(next) = self.create_board_next() {
@@ -5844,9 +5955,10 @@ impl Session {
     /// `pair`. Footprint moves (see [`reports_dragged_tracks`]) return `dragged_tracks` and
     /// `courtyard_overlaps`, `pcb.place_near_pad` also returns `placement`, and a footprint-move
     /// dry run adds `"dry_run": true`. `schematic.draw_wire` adds `wire_changes`. Creating board
-    /// commands include the identities they created (see [`Self::create_with_ids`]). Every other
-    /// command returns the revision from [`Self::apply`]. Scope and stale-revision refusals come
-    /// first, as in `execute`.
+    /// commands include the identities they created (see [`Self::create_with_ids`]). Wire cleanup
+    /// also returns `wire_cleanup.obstructed`. `schematic.place_part` adds `placed_part` (see
+    /// [`Self::placed_part`]). Every other command returns the revision from [`Self::apply`].
+    /// Scope and stale-revision refusals come first, as in `execute`.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
         if id == DRAW_WIRE {
             return self.draw_wire_with_changes(params, false);
@@ -5855,10 +5967,23 @@ impl Session {
             let revision = self.apply(id, params)?;
             return Ok(json!({"revision":revision,"pair":self.created_pair_reply(params)?}));
         }
+        if id == part_instances::PLACE_PART {
+            let before = self.newest_part();
+            let revision = self.apply(id, params)?;
+            let mut result = json!({"revision":revision});
+            if let Some(placed) = self.placed_part(before) {
+                result["placed_part"] = placed;
+            }
+            return Ok(result);
+        }
         if returns_created_ids(id) {
             let mut result = self.create_with_ids(id, params)?;
             result.insert("revision".into(), json!(self.revision));
             return Ok(Value::Object(result));
+        }
+        if id == wire::cleanup::CLEAN_UP {
+            let revision = self.apply(id, params)?;
+            return Ok(json!({"revision":revision,"wire_cleanup":self.wire_cleanup_reply(params)?}));
         }
         if !reports_dragged_tracks(id, params) {
             return self.apply(id, params).map(|revision| json!({"revision":revision}));
@@ -6043,6 +6168,33 @@ impl Session {
         Ok(fields)
     }
 
+    /// The highest part instance ID in the open project, if any. A new part always takes a
+    /// higher one, so comparing before and after a placement finds the part it created.
+    fn newest_part(&self) -> Option<u64> {
+        self.project.as_ref()?.components.keys().next_back().copied()
+    }
+
+    /// Describe the part `schematic.place_part` created, given [`Self::newest_part`] from before
+    /// it ran: its `component` ID, shared `reference`, and each placed unit's `unit`, `symbol` ID,
+    /// `display_reference` and position, in placement order. `None` when no newer part exists.
+    fn placed_part(&self, before: Option<u64>) -> Option<Value> {
+        let project = self.project.as_ref()?;
+        let (&id, part) = project.components.iter().next_back()?;
+        if before.is_some_and(|before| id <= before) {
+            return None;
+        }
+        let mut units: Vec<_> = project.all_symbols().filter(|symbol| symbol.component == id).collect();
+        units.sort_by_key(|symbol| symbol.ordinal);
+        let units: Vec<_> = units
+            .iter()
+            .map(|symbol| {
+                json!({"unit":symbol.unit,"symbol":symbol.id(),"display_reference":symbol.display_reference(part.reference()),
+                    "x_nm":symbol.position.x_nm,"y_nm":symbol.position.y_nm})
+            })
+            .collect();
+        Some(json!({"component":part.id(),"reference":part.reference(),"units":units}))
+    }
+
     /// Replace the open project with one imported from the KiCad schematic text in `params`, as
     /// one undoable change. A refused or unreadable file leaves the session unchanged.
     fn import_kicad(&mut self, params: &Value) -> Result<kicad_import::Report, CommandError> {
@@ -6209,6 +6361,7 @@ impl Session {
                 | ADD_DRAWING
                 | SET_DRAWING
                 | DELETE_DRAWING
+                | EDIT_OUTLINE_CORNERS
                 | ALIGN_FOOTPRINTS
                 | CHECK_DESIGN
                 | CHECK_ASSEMBLY
@@ -6650,6 +6803,9 @@ impl Session {
             }
             ADD_DRAWING | SET_DRAWING | DELETE_DRAWING => {
                 self.edit_board_drawing(id, params)?;
+            }
+            EDIT_OUTLINE_CORNERS => {
+                self.edit_outline_corners(params)?;
             }
             ALIGN_FOOTPRINTS if board::track::preparation::can_prepare_copper_edit(id, params) => {
                 self.edit_tracks(id, params)?;
