@@ -220,6 +220,11 @@ fn dim_inactive_layers_is_view_local_and_exposed_to_live_control() {
     let inspect = crate::window_commands::inspect_editor(h.state());
     let board = inspect["views"].as_array().unwrap().iter().find(|view| view["workspace"] == "board").unwrap();
     assert_eq!(board["board"]["dim_inactive_layers"], true);
+    h.state_mut().views.active.workspace = crate::editor_view::Workspace::Schematic;
+    let inspect = crate::window_commands::inspect_editor(h.state());
+    let schematic = inspect["views"].as_array().unwrap().iter().find(|view| view["workspace"] == "schematic").unwrap();
+    assert!(schematic["board"].is_null(), "schematic views report no board: {schematic}");
+    h.state_mut().views.active.workspace = crate::editor_view::Workspace::Board;
     h.state_mut().run_window_command(&ctx, "view.set_dim_inactive_layers", &json!({"view":view,"dim":false})).unwrap();
     h.run();
     assert!(!h.state().views.active.board.dim_inactive_layers());

@@ -349,6 +349,13 @@ impl BoardState {
         }
     }
 
+    /// Hidden physical layer IDs, without the view overlay settings stored beside them. Overlay
+    /// toggles such as dimming or net colors change presentation only, so callers that react to
+    /// layer visibility (for example a pending Move) compare this set instead of `hidden_layers`.
+    pub(super) fn physical_hidden_layers(&self) -> std::collections::BTreeSet<String> {
+        self.hidden_layers.iter().filter(|id| !view_overlay(id)).cloned().collect()
+    }
+
     /// Custom net colors are enabled by default, with per-view access to the layer palette.
     pub(super) fn net_colors_visible(&self) -> bool {
         !self.hidden_layers.contains(NET_COLORS_KEY)
