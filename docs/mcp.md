@@ -140,6 +140,11 @@ checks, and Apply is one Undo step. Older editors refuse this transfer; use an
 updated editor or a headless session. The CLI never retries an edit after a lost
 reply.
 
+Every other live request, token included, must fit that 64 KiB (65,536-byte) first
+frame. A larger request is refused before it reaches the editor with
+`connection_failed`, and the message gives the request's size and the limit in bytes.
+Split the work into smaller requests, for example one `schematic.paste` per part.
+
 ### Start a local connection from the command line
 
 For a script that needs the desktop editor, reserve a new connection file path
