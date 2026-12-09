@@ -655,13 +655,14 @@ replaces the board's complete list of exact circular records in the open project
 Save the project separately to write those changes to disk. Boards containing
 arcs support viewing and navigation in PCB Layout when they have no saved
 teardrop intents; a board containing both displays an unsupported-geometry
-notice. The shared clearance query and DRC check arcs on their copper layers.
+notice. The shared clearance query, DRC and zone refill handle arcs on their
+copper layers, and fabrication writes
+[native Gerber arcs](pcb/circular-copper-records.md#gerber-export).
 Board clipboard commands and `pcb.transform_arc_tracks` support arcs; a
 clipboard selection may include footprints, but a fragment cannot combine arcs
 with pinned non-plated holes, plated slots or device supply ranges.
 `pcb.move_items` supports arcs only when no footprint is selected. Canvas
-editing, default fabrication exports and recipes that select copper layers
-remain unavailable on arc boards.
+editing remains unavailable on arc boards.
 See [circular copper records](pcb/circular-copper-records.md) for these
 commands and their limits. Undo or remove the records to resume ordinary PCB
 editing.
@@ -907,6 +908,13 @@ to the light theme:
 ```json
 {"command": "app.set_preferences", "params": {"theme": "light"}}
 ```
+
+A built-in theme from `inspect_editor` `preferences.themes` works the same way,
+for example `{"theme_file": "nord"}`. Its own colours change only the interface,
+but its light or dark base also picks the canvas colours: Nord is dark-based, so
+after the Light example above it switches the schematic back to the dark canvas.
+See [Preferences and grid](editor-guide.md#preferences-and-grid) for choosing and
+importing themes.
 
 The window splits and changes palette, but the project's revision, unsaved state
 and undo history stay as they were. A headless session refuses these commands

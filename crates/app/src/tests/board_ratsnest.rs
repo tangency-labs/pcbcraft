@@ -44,7 +44,9 @@ pub(super) fn airwires(h: &Harness<'_, PcbApp>) -> Vec<[egui::Pos2; 2]> {
         .iter()
         .filter_map(|shape| match &shape.shape {
             egui::Shape::LineSegment { points, stroke }
-                if shape.clip_rect == canvas && stroke.width == 1. && stroke.color == Tokens::get().board_ink.gamma_multiply(0.55) =>
+                if shape.clip_rect == canvas
+                    && stroke.width == 1.
+                    && stroke.color == pcbcraft_chrome::canvas_scheme::active().ratsnest.gamma_multiply(0.55) =>
             {
                 Some(*points)
             }
@@ -89,7 +91,7 @@ fn reference_selection_highlights_its_owner_and_protects_footprint_geometry() {
         h.output()
             .shapes
             .iter()
-            .any(|shape| matches!(&shape.shape,egui::Shape::LineSegment {stroke,..} if stroke.width == 1.5 && stroke.color == Tokens::get().accent))
+            .any(|shape| matches!(&shape.shape,egui::Shape::LineSegment {stroke,..} if stroke.width == 1.5 && stroke.color == pcbcraft_chrome::canvas_scheme::active().selection))
     );
     assert!(h.state().views.active.board.hidden_layers.contains(crate::editor_view::RATSNEST_KEY));
     let schematic = h.state().session.inspect()["project"]["schematic"].clone();
@@ -290,9 +292,13 @@ fn ratsnest_projects_accepted_pad_centers_and_recomputes_after_move_and_undo() {
     let mut h = board(true);
     assert_eq!(airwires(&h).len(), 1);
     h.get_by_label("Board Outline · 1 airwire");
-    let wire_index = h.output().shapes.iter().position(|shape| matches!(&shape.shape, egui::Shape::LineSegment { stroke, .. } if stroke.width == 1. && stroke.color == Tokens::get().board_ink.gamma_multiply(0.55))).unwrap();
-    let pad_index =
-        h.output().shapes.iter().position(|shape| matches!(&shape.shape, egui::Shape::Path(path) if path.fill == Tokens::get().board_front)).unwrap();
+    let wire_index = h.output().shapes.iter().position(|shape| matches!(&shape.shape, egui::Shape::LineSegment { stroke, .. } if stroke.width == 1. && stroke.color == pcbcraft_chrome::canvas_scheme::active().ratsnest.gamma_multiply(0.55))).unwrap();
+    let pad_index = h
+        .output()
+        .shapes
+        .iter()
+        .position(|shape| matches!(&shape.shape, egui::Shape::Path(path) if path.fill == pcbcraft_chrome::canvas_scheme::active().copper_front))
+        .unwrap();
     assert!(wire_index < pad_index);
 
     let canvas = h.get_by_label("PCB canvas").rect();

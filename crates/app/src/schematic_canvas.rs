@@ -243,7 +243,7 @@ pub(crate) fn paint_preview_transformed(
         0,
         false,
         Stroke::new(theme::SCHEMATIC_PREVIEW_STROKE, color),
-        Tokens::get().canvas,
+        Tokens::plain().canvas,
     );
 }
 
@@ -486,7 +486,7 @@ pub(crate) fn show(
         .or(group_preview.as_ref())
         .unwrap_or(project);
     let painter = ui.painter_at(rect);
-    let tokens = Tokens::get();
+    let tokens = Tokens::plain();
     let overlap_index = overlap_cache.get(project, revision, &painter, camera.unit_step());
     let screen = |point| camera.screen(point, rect);
     let unit_step = camera.unit_step();
@@ -1601,7 +1601,7 @@ fn text_anchor(align: TextAlign, turns: u8, mirrored: bool) -> Align2 {
 /// Use the same zoom cutoff and clamped font for native drawing text and its overlap bounds.
 fn drawing_text_font(step: f32) -> Option<FontId> {
     (step >= theme::SCHEMATIC_MIN_GRID_SPACING)
-        .then(|| FontId::proportional((step * 1.1).clamp(Tokens::get().font_small * 0.8, Tokens::get().font_button)))
+        .then(|| FontId::proportional((step * 1.1).clamp(Tokens::plain().font_small * 0.8, Tokens::plain().font_button)))
 }
 
 /// The grabbable area of a symbol in grid steps around its center, after its turns: a 5 by 4
@@ -1639,7 +1639,7 @@ fn paint_symbol(
     let is_background =
         |shape: &&Shape| matches!(shape, Shape::Graphic(graphic) if graphic.fill == pcbcraft_engine::library_graphics::Fill::Background);
     // Body fills sit behind the symbol's ink even when the source lists them later.
-    let fill = Tokens::get().symbol_body;
+    let fill = Tokens::plain().symbol_body;
     let ordered = || graphics.iter().filter(is_background).chain(graphics.iter().filter(|shape| !is_background(shape)));
     let fills = pcbcraft_engine::library_graphics::LetteringFills::new(ordered().filter_map(|shape| match shape {
         Shape::Graphic(graphic) => Some(graphic),
@@ -1850,10 +1850,10 @@ pub(crate) fn paint_part_preview(
     let extent = bounds.size().max(theme::SCHEMATIC_PREVIEW_EXTENT);
     let step = (rect.width() / extent.x).min(rect.height() / extent.y).min(theme::SCHEMATIC_PREVIEW_MAX_STEP) * zoom;
     let center = rect.center() + pan - bounds.center().to_vec2() * step;
-    let t = pcbcraft_chrome::Tokens::get();
+    let t = pcbcraft_chrome::Tokens::plain();
     paint_symbol(painter, unit.graphics(), center, step, 0, false, Stroke::new(theme::SCHEMATIC_PREVIEW_STROKE, t.canvas_ink), t.canvas);
     if let Some(pin) = terminal.and_then(|terminal| unit.pins().iter().find(|pin| pin.number == terminal)) {
         let at = center + egui::vec2(pin.offset.x_nm as f32, pin.offset.y_nm as f32) * (step / pcbcraft_engine::schematic::GRID_NM as f32);
-        painter.circle_stroke(at, 6., Stroke::new(2., pcbcraft_chrome::Tokens::get().accent));
+        painter.circle_stroke(at, 6., Stroke::new(2., pcbcraft_chrome::Tokens::plain().accent));
     }
 }

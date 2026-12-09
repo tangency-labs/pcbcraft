@@ -1029,9 +1029,20 @@ impl EditorView {
         self.input(session) == Some(input)
     }
 
+    /// Cancel a pending deferred frame on this view's board camera, whether the board is active
+    /// or parked behind the schematic workspace.
+    pub(super) fn cancel_board_pending_frame(&mut self) {
+        match self.workspace {
+            Workspace::Board => self.camera.cancel_pending_frame(),
+            Workspace::Schematic => self.parked_camera.cancel_pending_frame(),
+        }
+    }
+
     /// Drop unfinished gestures without altering selection or the document.
     pub(super) fn cancel_gesture(&mut self) {
-        self.board.drc.cancel();
+        if self.board.drc.cancel() {
+            self.cancel_board_pending_frame();
+        }
         #[cfg(not(target_arch = "wasm32"))]
         self.board.reference_check.cancel();
         self.schematic.clipboard = crate::clipboard::State::default();
@@ -1257,6 +1268,10 @@ impl EditorView {
                 self.board.default_outline_active = setup.is_none() && self.board.active_layer.is_some();
             }
         }
+        if self.board.drc.invalidate_stale_deferred_frame(session, self.board.target) {
+            self.cancel_board_pending_frame();
+        }
+        self.board.drc.refresh_hidden_layers_hint(session, self.board.target, &self.board.hidden_layers);
         changed
     }
 }

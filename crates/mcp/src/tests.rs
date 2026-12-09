@@ -2530,7 +2530,7 @@ fn mcp_can_disable_automatic_healing_and_heal_later() {
 }
 
 /// MCP previews a wire cleanup without editing, applies the same routes and undoes them in
-/// one step.
+/// one step. Both replies list no obstructed wires.
 #[test]
 fn mcp_previews_and_applies_wire_cleanup() {
     let mut server = server();
@@ -2547,9 +2547,11 @@ fn mcp_previews_and_applies_wire_cleanup() {
     assert_eq!(report["wire_cleanup"]["before"]["bends"], 4);
     assert_eq!(report["wire_cleanup"]["after"], json!({"bends":0,"crossings":0,"length_nm":12_700_000}));
     assert_eq!(report["wire_cleanup"]["wires"][0]["after"], json!([p(0, 0), p(10, 0)]));
+    assert_eq!(report["wire_cleanup"]["obstructed"], json!([]));
     assert_eq!(body(&call(&mut server, "inspect_project", json!({})))["project"], drawn["project"]);
     let cleaned = body(&call(&mut server, "execute", json!({"command":clean,"params":{"items":items,"expected_revision":drawn["revision"]}})));
     assert_eq!(cleaned["project"]["schematic"]["wires"][0]["bends"], json!([]));
+    assert_eq!(cleaned["wire_cleanup"], json!({"obstructed":[]}));
     let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
     assert_eq!(undone["project"], drawn["project"]);
 }
@@ -4268,6 +4270,114 @@ fn connected_shove_drag_over_mcp_matches_the_editor_command() {
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), dragged);
     let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
     assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
+}
+
+/// MCP `pcb.edit_outline_corners` supports contract discovery, dry-run preview and commit with
+/// `inspect:false`, single-step undo, and atomic stale/geometry refusals.
+#[test]
+fn edit_outline_corners_mcp_supports_dry_run_commit_inspect_false_and_refusals() {
+    let mut s = server();
+    let described = body(&call(&mut s, "describe_command", json!({"command": pcbcraft_engine::EDIT_OUTLINE_CORNERS})));
+    assert_eq!(described["id"], pcbcraft_engine::EDIT_OUTLINE_CORNERS);
+
+    let created = body(&call(&mut s, "execute", json!({"command": "project.new", "params": {"create_board": true}})));
+    let outline_layer =
+        created["project"]["boards"][0]["layers"].as_array().unwrap().iter().find(|layer| layer["purpose"] == "outline").unwrap()["id"].clone();
+    let added = body(&call(
+        &mut s,
+        "execute",
+        json!({
+            "command": pcbcraft_engine::ADD_DRAWING,
+            "params": {
+                "expected_revision": created["revision"],
+                "layer": outline_layer,
+                "points": [
+                    {"x_nm": 0, "y_nm": 0},
+                    {"x_nm": 20_000_000, "y_nm": 0},
+                    {"x_nm": 20_000_000, "y_nm": 10_000_000},
+                    {"x_nm": 0, "y_nm": 10_000_000}
+                ],
+                "closed": true
+            }
+        }),
+    ));
+    let rev = added["revision"].as_u64().unwrap();
+    let drawing = added["project"]["boards"][0]["drawings"][0]["id"].clone();
+
+    // Dry-run with inspect:false retains outline_corners and leaves revision unchanged.
+    let preview = call(
+        &mut s,
+        "execute",
+        json!({
+            "command": pcbcraft_engine::EDIT_OUTLINE_CORNERS,
+            "inspect": false,
+            "params": {
+                "expected_revision": rev,
+                "drawing": drawing,
+                "style": "chamfer",
+                "size_nm": 2_000_000,
+                "corners": [0],
+                "dry_run": true
+            }
+        }),
+    );
+    assert_ne!(preview["isError"], true, "{preview}");
+    let preview_body = body(&preview);
+    assert_eq!(preview_body["revision"], rev);
+    assert!(preview_body.get("project").is_none());
+    assert_eq!(preview_body["outline_corners"]["dry_run"], true);
+    assert_eq!(preview_body["outline_corners"]["corners"], json!([0]));
+    assert_eq!(preview_body["outline_corners"]["after"].as_array().unwrap().len(), 5);
+
+    // Refusals: stale revision and distance too long.
+    let stale = call(
+        &mut s,
+        "execute",
+        json!({
+            "command": pcbcraft_engine::EDIT_OUTLINE_CORNERS,
+            "params": {"expected_revision": rev + 5, "drawing": drawing, "style": "chamfer", "size_nm": 2_000_000}
+        }),
+    );
+    assert_eq!(stale["isError"], true);
+    assert_eq!(stale["structuredContent"]["error"]["code"], "stale_revision");
+
+    let too_long = call(
+        &mut s,
+        "execute",
+        json!({
+            "command": pcbcraft_engine::EDIT_OUTLINE_CORNERS,
+            "params": {"expected_revision": rev, "drawing": drawing, "style": "chamfer", "size_nm": 6_000_000}
+        }),
+    );
+    assert_eq!(too_long["isError"], true);
+    assert_eq!(too_long["structuredContent"]["error"]["code"], "invalid_params");
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({})))["revision"], rev);
+
+    // Commit with inspect:false advances revision and returns outline_corners.
+    let committed = call(
+        &mut s,
+        "execute",
+        json!({
+            "command": pcbcraft_engine::EDIT_OUTLINE_CORNERS,
+            "inspect": false,
+            "params": {
+                "expected_revision": rev,
+                "drawing": drawing,
+                "style": "chamfer",
+                "size_nm": 2_000_000,
+                "corners": [0]
+            }
+        }),
+    );
+    assert_ne!(committed["isError"], true, "{committed}");
+    let committed_body = body(&committed);
+    assert_eq!(committed_body["revision"], rev + 1);
+    assert_eq!(committed_body["outline_corners"]["dry_run"], false);
+    assert_eq!(committed_body["outline_corners"]["after"].as_array().unwrap().len(), 5);
+
+    // Undo restores the 4-vertex rectangle in one step.
+    let undone = body(&call(&mut s, "execute", json!({"command": "edit.undo", "params": {}})));
+    assert_eq!(undone["project"]["boards"][0]["drawings"][0]["points"].as_array().unwrap().len(), 4);
 }
 
 /// `describe_commands` returns descriptors in the requested order with the same metadata as
