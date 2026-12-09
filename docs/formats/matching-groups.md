@@ -183,7 +183,10 @@ zones are unfilled, a member whose copper touches a same-net pour can report
 pours, check that `pcb.inspect_zone_fill` reports `ready`. If it does not, run
 `pcb.refill_zones` from an edit session (read-only sessions refuse it); in the
 live editor the refill can return `pending`, so wait until
-`pcb.inspect_zone_fill` reports `ready` before running the report.
+`pcb.inspect_zone_fill` reports `ready` before running the report. Removing or
+refilling pours does not change the revision, so make no fill change between
+that check and the report; reporting the fill state the report used is tracked
+in #1167.
 
 An unmeasured member has `reasons` and `null` lengths, deviation and verdict.
 
