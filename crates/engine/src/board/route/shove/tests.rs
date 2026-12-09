@@ -6,6 +6,8 @@ use crate::{
     persistence::{decode_documents, encode_documents},
 };
 
+mod arcs;
+
 fn p(x: i64, y: i64) -> Point {
     Point { x_nm: x * 100_000, y_nm: y * 100_000 }
 }

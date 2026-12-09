@@ -61,6 +61,10 @@ impl Preparation {
                     self.failed = Some(message.clone());
                     return Err(CommandError::Unavailable(message));
                 }
+                if self.next == 0 && !view.arc_tracks().is_empty() {
+                    let query = Self::arc_query(&self.source, view);
+                    return self.adopt(query);
+                }
                 self.lands.extend(lands_from_footprints(view.footprints_range(self.next, budget.min(32))));
                 self.next = self.next.saturating_add(budget.min(32));
                 if self.next < self.source.snapshot.board.footprints.len() {
@@ -110,5 +114,28 @@ impl Preparation {
         }
         self.phase += 1;
         Ok(None)
+    }
+
+    /// Build a board with circular copper in one input-sized unit through the same
+    /// arc-aware projection as synchronous clearance queries; the incremental island builder
+    /// covers only pads, straight tracks and vias. An invalid arc is an error, never omitted.
+    fn arc_query(source: &Source, view: BoardView<'_>) -> Result<ClearanceQuery, CommandError> {
+        let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::Unavailable)?;
+        ClearanceQuery::from_geometry(source, Arc::new(geometry), Coverage::Complete)
+    }
+
+    /// Retain a completed query, or the failure that every later request on this captured
+    /// source reports.
+    fn adopt(&mut self, query: Result<ClearanceQuery, CommandError>) -> Result<Option<Arc<ClearanceQuery>>, CommandError> {
+        match query {
+            Ok(query) => {
+                self.ready = Some(Arc::new(query));
+                Ok(self.ready.clone())
+            }
+            Err(error) => {
+                self.failed = Some(error.to_string());
+                Err(error)
+            }
+        }
     }
 }

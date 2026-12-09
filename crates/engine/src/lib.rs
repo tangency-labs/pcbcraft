@@ -6276,7 +6276,9 @@ impl Session {
     /// of copper geometry. Track capacity reads the arc-aware copper presentation, which accounts
     /// for circular arcs, so it also runs on arc boards; design checking, zone refill, removal
     /// and status, arc transforms, explicit item moves and board clipboard support circular tracks
-    /// the same way. All still refuse active teardrops. Track merge and unroute refuse active
+    /// the same way. Route planning, route-rule contacts and `pcb.add_tracks` treat circular arcs
+    /// as fixed copper; the copper job validates the route against the exact arc geometry. All
+    /// still refuse active teardrops. Track merge and unroute refuse active
     /// teardrops at admission for both preview and apply. Fabrication checks its copper support in
     /// the writer because a configured run can leave copper out. State-specific setup diagnostics
     /// remain with handlers.
@@ -6308,6 +6310,9 @@ impl Session {
                     | board::placement_report::PLACEMENT_REPORT
                     | board::region::INSPECT_REGION
                     | board::route_length::MEASURE_ROUTES
+                    | board::route::PLAN_ROUTE
+                    | board::class_rules::ROUTE_RULES
+                    | ADD_TRACKS
             )
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
         {
@@ -7406,11 +7411,13 @@ impl Session {
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
         refuse: impl FnOnce(&board::relations::Disclosure) -> Result<(), CommandError>,
     ) -> Result<(Project, u64), CommandError> {
-        Self::prepare_change_from_snapshot_with_contacts(source, revision, defer_net_reconciliation, relation_stage, project, reconcile, refuse, None)
+        Self::prepare_change_from_snapshot_with_contacts(source, revision, defer_net_reconciliation, relation_stage, project, reconcile, refuse, None, false)
     }
 
     /// Variant of [`Self::prepare_change_from_snapshot`] that passes precomputed final copper
     /// contacts from a budgeted `CopperEditJob` into relation island checking.
+    /// `allow_unchanged_arcs` accepts other edits beside an unchanged set of circular arcs; only
+    /// a copper job whose candidate passed its arc-aware checks may set it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_change_from_snapshot_with_contacts(
         source: Option<&Arc<Project>>,
@@ -7421,9 +7428,17 @@ impl Session {
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
         refuse: impl FnOnce(&board::relations::Disclosure) -> Result<(), CommandError>,
         contacts: Option<board::relations::islands::Contacts<'_>>,
+        allow_unchanged_arcs: bool,
     ) -> Result<(Project, u64), CommandError> {
         use board::relations::{RelationInput, RelationStage};
-        let (mut project, highest) = Self::prepare_core_from_snapshot(source, defer_net_reconciliation, relation_stage, project, reconcile)?;
+        let (mut project, highest) = Self::prepare_core_from_snapshot_with_arc_policy(
+            source,
+            defer_net_reconciliation,
+            relation_stage,
+            project,
+            allow_unchanged_arcs,
+            reconcile,
+        )?;
         let outer = relation_stage == RelationStage::Outer;
         if outer {
             let previous = source.map(Arc::as_ref).filter(|p| p.same_document(&project));
@@ -7433,7 +7448,7 @@ impl Session {
                 (revision + 1).max(highest),
                 &RelationInput::default(),
                 contacts,
-                false,
+                allow_unchanged_arcs,
                 false,
             )?)?;
         }
@@ -7526,20 +7541,9 @@ impl Session {
         Ok(disclosure)
     }
 
-    /// Shared pre-relation preparation and reconciliation against an immutable previous snapshot.
-    /// The candidate may not regenerate teardrops.
-    fn prepare_core_from_snapshot(
-        previous: Option<&Arc<Project>>,
-        defer_net_reconciliation: bool,
-        relation_stage: board::relations::RelationStage,
-        project: Project,
-        reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
-    ) -> Result<(Project, u64), CommandError> {
-        Self::prepare_core_from_snapshot_with_arc_policy(previous, defer_net_reconciliation, relation_stage, project, false, reconcile)
-    }
-
-    /// Prepare a candidate up through net reconciliation with an explicit unchanged-arc policy.
-    /// Only the already-validated arc-aware move and clipboard path may allow other edits
+    /// Shared pre-relation preparation and reconciliation against an immutable previous snapshot,
+    /// with an explicit unchanged-arc policy. The candidate may not regenerate teardrops. Only
+    /// the already-validated arc-aware move, clipboard and route paths may allow other edits
     /// alongside an unchanged set of arcs.
     fn prepare_core_from_snapshot_with_arc_policy(
         previous: Option<&Arc<Project>>,

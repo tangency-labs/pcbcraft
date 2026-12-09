@@ -123,6 +123,9 @@ pub struct PreparedCopperEdit {
     report: Option<Value>,
     /// Identities of tracks and vias a creating command adds when this edit is published.
     created: Option<CreatedCopper>,
+    /// The candidate kept stored circular arcs and passed the arc-aware route checks, so
+    /// publication may accept the other copper changes alongside those unchanged arcs.
+    checked_arcs: bool,
 }
 impl PreparedCopperEdit {
     /// Reply fields naming the tracks and vias `pcb.add_tracks` or `pcb.add_via` adds once this
@@ -257,6 +260,8 @@ pub struct CopperEditJob {
     replacement_geometry: Option<Arc<crate::board::clearance::BoardGeometry>>,
     replacement_validation: Option<replacements::Validation>,
     class_rules: Option<crate::board::class_rules::Context>,
+    /// The candidate's circular arcs were validated by [`CopperEditJob::advance_arc_route`].
+    arc_checked: bool,
 }
 
 /// A cooperative browser job runs on the editor thread. Refuse active intents before
@@ -269,12 +274,13 @@ fn check_teardrop_preparation(has_teardrops: bool, cooperative: bool) -> Result<
 }
 
 impl Session {
-    /// Capture a straight board's preparation context without projecting pads. Native jobs
-    /// can check teardrops before publication; browser jobs refuse active intents up front.
+    /// Capture a board's preparation context without projecting pads. Native jobs can check
+    /// teardrops before publication; browser jobs refuse active intents up front. A board with
+    /// circular arcs is captured too: its jobs accept only `pcb.add_tracks`, validated against
+    /// the exact arc geometry, and refuse every other command before contact building.
     pub fn copper_preparation(&self, target: BoardTarget) -> Result<CopperPreparation, CommandError> {
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let view = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("unknown board target".into()))?;
-        view.require_no_arcs().map_err(CommandError::Unavailable)?;
         // The browser cooperatively polls on the frame thread. The WASI runner
         // uses the headless engine and can prepare active intents like native builds.
         check_teardrop_preparation(!view.teardrops().is_empty(), cfg!(all(target_arch = "wasm32", target_os = "unknown")))?;
@@ -438,6 +444,7 @@ impl Session {
             replacement_geometry: None,
             replacement_validation: None,
             class_rules: None,
+            arc_checked: false,
         }
     }
     /// Prepare one existing copper command without adopting any authored state. Headless callers
@@ -495,7 +502,11 @@ impl Session {
                 } else {
                     Vec::new()
                 };
-                self.change_with_native_poses((*candidate).clone(), poses)?;
+                if prepared.checked_arcs {
+                    self.change_with_checked_arcs_and_poses((*candidate).clone(), poses)?;
+                } else {
+                    self.change_with_native_poses((*candidate).clone(), poses)?;
+                }
             }
             self.report_committed(prepared.command, &prepared.params);
         }
@@ -774,6 +785,7 @@ impl CopperEditJob {
                     if is_merge { disclosure.refuse_decisions(merge::WOULD_LOSE, merge::REMAP_REQUIRED) } else { disclosure.require_no_decisions() }
                 },
                 contacts,
+                self.arc_checked,
             )?;
             candidate = Some(Arc::new(prepared));
             prepared_highest = Some(highest);
@@ -797,6 +809,7 @@ impl CopperEditJob {
             class_rules: self.class_rules.take(),
             report: self.report.take(),
             created: self.created.take(),
+            checked_arcs: self.arc_checked,
         }));
         self.phase = PHASE_DONE;
         self.work = 0;
@@ -827,6 +840,51 @@ impl CopperEditJob {
         self.displacements = Some(replacements::Changes { tracks: plan.replacements, vias: plan.via_moves });
         Ok(false)
     }
+    /// Validate a route candidate on a board with circular copper arcs in one input-sized
+    /// unit, in place of the straight-only incremental contact phases. Only `pcb.add_tracks`
+    /// (including shove `replacements` and `via_moves`) is supported; any other command on an
+    /// arc board fails with the shared arc refusal before contact building. The candidate's
+    /// physical islands, shorts, net-tie contacts, class dimensions and via-hole spacing use
+    /// the same arc-aware geometry as DRC. Replacements continue to the shared compound
+    /// validation in phase 4, which treats the arcs as stationary copper. The job publishes
+    /// nothing on failure, and the unchanged arcs are accepted only after these checks pass.
+    fn advance_arc_route(&mut self, defer_short: bool) -> Result<bool, CommandError> {
+        if self.command != ADD_TRACKS {
+            return Err(CommandError::Unavailable(crate::board::arc::UNSUPPORTED.into()));
+        }
+        let candidate = self.candidate.clone().ok_or_else(|| CommandError::Unavailable("missing route candidate".into()))?;
+        let source = &self.context.source;
+        let view = candidate.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+        let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::Unavailable)?;
+        if let Some(join) = short_for_copper_edit(&candidate, &self.added, &BTreeSet::new()).map_err(CommandError::Unavailable)? {
+            let error = join.refuse(|a, b| format!("This copper would connect nets {a} and {b}."), &self.route);
+            reject_short(defer_short, &mut self.deferred_short, error)?;
+        }
+        if let Err(error) = validate_tie_contacts(&source.snapshot, view.target, &geometry, &self.added, &self.moved_footprints) {
+            reject_short(defer_short, &mut self.deferred_short, error)?;
+        }
+        let rules = NetRules::new(view, source.effective.clone())?;
+        let (class_rules, deferred) = self.candidate_class_rules(view, &geometry, rules.as_ref(), defer_short)?;
+        if let Some(error) = deferred {
+            self.deferred_short.get_or_insert(error);
+        }
+        self.check_route_via_holes(geometry.lands.len(), view, &geometry, class_rules.as_ref())?;
+        self.class_rules = class_rules;
+        self.arc_checked = true;
+        self.builder = None;
+        if self.replacement_origins.is_some() {
+            self.replacement_geometry = Some(Arc::new(geometry));
+            self.phase = 4;
+            self.work = 0;
+            return Ok(false);
+        }
+        if let Some(error) = self.deferred_short.take() {
+            return Err(error);
+        }
+        self.finish_prepared()?;
+        Ok(true)
+    }
+
     /// Shared native/browser phases use exactly the synchronous command's geometry and short policy.
     /// Added tracks and vias are refused first when they enter a footprint rule area forbidding them.
     fn advance(&mut self, budget: usize) -> Result<bool, CommandError> {
@@ -843,6 +901,9 @@ impl CopperEditJob {
         // Keep the original refusal for shorts that have no attributable pair.
         let allow_overlap = self.allows_copper_collisions();
         let defer_short = self.collect_collisions && self.replacement_origins.is_some();
+        if (1..=3).contains(&self.phase) && self.candidate.as_ref().is_some_and(|candidate| !candidate.board.arcs.is_empty()) {
+            return self.advance_arc_route(defer_short);
+        }
         match self.phase {
             0 if is_pitch_edit(self.command, &self.params) => {
                 if self.carry.is_none() {
@@ -1343,6 +1404,7 @@ impl CopperEditJob {
                     class_rules: finalize.class_rules,
                     report: self.report.take(),
                     created: self.created.take(),
+                    checked_arcs: false,
                 }));
                 self.phase = PHASE_DONE;
                 self.work = 0;

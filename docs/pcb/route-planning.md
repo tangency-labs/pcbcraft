@@ -206,9 +206,23 @@ the pre-edit board's pour and does not use the plane as a pickup target. Combine
 routing and fill obstacle integration remains tracked in
 [#248](https://github.com/tangency-labs/pcbcraft/issues/248). Differential pairs
 and length tuning are outside this solver.
-A board containing [circular copper records](circular-copper-records.md) refuses
-query capture and `pcb.plan_route` rather than planning against incomplete
-straight-only copper.
+On a board with [circular copper records](circular-copper-records.md), walkaround
+and shove treat each arc as fixed copper on its own layer
+([#780](https://github.com/tangency-labs/pcbcraft/issues/780)). The arc's hull is
+grown from its endpoints and the circle's extreme points inside the sweep in the
+eight routing directions, so it encloses the whole curve. Kept legs are confirmed
+against the exact sweep with the shared arc clearance predicates, where a gap
+within the documented contact tolerance of the rule counts as equal. Shove never
+moves an arc; it can displace unlocked straight tracks round one, and a push
+that only fits by moving copper into an arc's clearance is blocked with the arc
+as `blocker`. Route contacts (`pcb.route_rules`) and the `pcb.add_tracks`
+transaction, including shove `replacements` and `via_moves`, check the stored
+arcs too. Preparing a board with arcs builds its obstacle query in one
+input-sized step rather than in bounded batches. The PCB canvas does not yet
+route on arc boards, because picking circular copper is follow-up work in
+[#779](https://github.com/tangency-labs/pcbcraft/issues/779). Routes are still
+made of straight legs; numeric-radius route creation is tracked in
+[#261](https://github.com/tangency-labs/pcbcraft/issues/261).
 
 ## Track shove
 
