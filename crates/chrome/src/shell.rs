@@ -138,6 +138,8 @@ pub fn app_bar(
 /// menu buttons, dropdown buttons, plain labels and the separators between groups. Only the
 /// bar's style changes; egui draws the menus, lists and tooltips they open with the global style.
 fn app_bar_visuals(visuals: &mut egui::Visuals, ink: crate::theme::AppBarInk) {
+    // Plain labels drawn by the bar's callbacks follow the bar too, not the body text override.
+    visuals.override_text_color = Some(ink.text);
     let widgets = &mut visuals.widgets;
     widgets.noninteractive.bg_stroke.color = ink.separator;
     for widget in [&mut widgets.noninteractive, &mut widgets.inactive, &mut widgets.hovered, &mut widgets.active, &mut widgets.open] {

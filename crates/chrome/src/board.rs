@@ -14,10 +14,13 @@ pub const SOLDER_MASK_GREEN: Color32 = Color32::from_rgb(20, 103, 55);
 const MIN_SELECTION_CHANGE: f64 = 1.25;
 
 /// Selected copper: `color` lightened, or `selection` when lightening cannot be seen, as with
-/// copper that is already pure yellow or near white.
+/// copper that is already pure yellow or near white. The selection colour is used only when it
+/// differs from `color` more than the lightened colour does, so a layer drawn in the selection
+/// colour itself keeps the lightened stroke.
 pub fn selected_copper(color: Color32, selection: Color32) -> Color32 {
+    let change = |candidate| solidcraft_theme::contrast_ratio(candidate, color);
     let lighter = copper_emphasis(color, Some(true));
-    if solidcraft_theme::contrast_ratio(lighter, color) < MIN_SELECTION_CHANGE { selection } else { lighter }
+    if change(lighter) < MIN_SELECTION_CHANGE && change(selection) > change(lighter) { selection } else { lighter }
 }
 
 /// Preserve layer hues when lightening selections or dimming copper during a net highlight.
@@ -1161,5 +1164,13 @@ mod selection_tests {
         }
         let scheme = canvas_scheme::follow_theme(Some("solidcraft-95"), false);
         assert_eq!(selected_copper(scheme.copper_front, scheme.selection), Color32::WHITE);
+    }
+
+    /// A layer drawn in the scheme's own selection colour, such as Green Phosphor's inner
+    /// copper, keeps the lightened stroke instead of taking a selection colour identical to it.
+    #[test]
+    fn selected_copper_keeps_lightening_when_the_layer_is_the_selection_colour() {
+        let phosphor = Color32::from_rgb(0x4d, 0xff, 0x79);
+        assert_eq!(selected_copper(phosphor, phosphor), copper_emphasis(phosphor, Some(true)));
     }
 }
