@@ -258,8 +258,11 @@ impl PcbApp {
                             });
                             return;
                         }
-                        let layer_name =
-                            target.layers().into_iter().find(|layer| layer.id == drawing.layer).map_or_else(|| "Drawing".to_owned(), |layer| layer.name);
+                        let layer_name = target
+                            .layers()
+                            .into_iter()
+                            .find(|layer| layer.id == drawing.layer)
+                            .map_or_else(|| "Drawing".to_owned(), |layer| layer.name);
                         egui::Grid::new("board_drawing_properties").num_columns(2).show(ui, |ui| {
                             property(ui, "Layer", &layer_name);
                             property(ui, "Chain", if drawing.closed { "Closed" } else { "Open" });
