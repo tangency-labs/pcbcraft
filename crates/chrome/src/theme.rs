@@ -863,7 +863,7 @@ mod tests {
             apply_theme(&ctx, dark, Some(theme));
             let d = Tokens::drawing();
             for (surface, text_ratio) in [(d.canvas, 3.0), (d.schematic_paper, 4.5)] {
-                for (ink, ratio, name) in [(d.accent, 3.0, "accent"), (d.text, text_ratio, "text"), (d.error, 3.0, "error")] {
+                for (ink, ratio, name) in [(d.accent, 3.0, "accent"), (d.text, text_ratio, "text"), (d.text_dim, 3.0, "dim text"), (d.error, 3.0, "error")] {
                     assert!(contrast(ink, surface) >= ratio, "{}: {name} {ink:?} on {surface:?}", theme.id);
                 }
             }
