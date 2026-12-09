@@ -294,6 +294,7 @@ fn preferences_shortcuts_page_retains_non_keymap_rows() {
         "Nudge selection ten grid steps",
         "Nudge selection one tenth of a grid step",
         "Flip track posture",
+        "Place next section",
         "Place via and switch layer while routing",
         "Via to front or back copper while routing",
         "Finish track",

@@ -379,6 +379,8 @@ impl PcbApp {
                             draft.replacements = replacements;
                             draft.via_moves = via_moves;
                             draft.shove_prefix_dirty = false;
+                            tracks.last_preview = None;
+                            self.message = None;
                             match action {
                                 planning::Action::Vertex { finish: true } => {
                                     if let Some(mut edit) = add(tracks, draft) {
@@ -390,7 +392,7 @@ impl PcbApp {
                                         }
                                     }
                                 }
-                                planning::Action::Vertex { finish: false } => tracks.draft = Some(draft),
+                                planning::Action::Vertex { finish: false } | planning::Action::NextSection { .. } => tracks.draft = Some(draft),
                                 planning::Action::Via(next) => {
                                     let index = draft.points.len() - 1;
                                     if index > 0 && !view.board.hidden_layers.contains(&next) && !draft.changes.iter().any(|(at, _)| *at == index) {
@@ -442,6 +444,7 @@ impl PcbApp {
             }
             if tracks.preparation.busy()
                 || tracks.planning.busy()
+                || tracks.planning.committing()
                 || awaiting_preview && (tracks.preparation.ready() || tracks.preparation.refusal().is_some())
             {
                 ctx.request_repaint();

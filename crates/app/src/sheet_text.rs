@@ -180,7 +180,7 @@ fn stroke_paths(painter: &egui::Painter, paths: &[Vec<Point>], to_screen: impl F
 /// Paint committed notes and the placement preview with the stroke font used everywhere else.
 pub(super) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, tool: Option<&Tool>, pointer: Option<Point>, selected: &Selection) {
     let painter = ui.painter_at(rect);
-    let tokens = Tokens::get();
+    let tokens = Tokens::plain();
     let scale = camera.unit_step() / GRID_NM as f32;
     let draw = |text: &Text, ink| {
         let lettering = lettering(ui.ctx(), text);
@@ -213,8 +213,13 @@ pub(super) fn input(
     filters: crate::selection_filters::Filters,
     keymap: &crate::keymap::Keymap,
 ) -> Option<Option<Click>> {
+    let routed = enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
     if let Some(Tool::Text { text, .. }) = tool {
-        if !enabled || response.secondary_clicked() || ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))) {
+        if !enabled
+            || routed.is_some()
+            || response.secondary_clicked()
+            || ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))))
+        {
             return Some(Some(Click::TextCancel));
         }
         if keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_ROTATE) {
@@ -250,36 +255,45 @@ pub(super) fn input(
     if !enabled && !response.context_menu_opened() {
         return None;
     }
+    let menu_id = response.id.with("sheet_text_context");
+    let secondary_click = routed.is_some() || response.secondary_clicked();
     if selection.len() > 1 {
+        if secondary_click || !response.context_menu_opened() {
+            ui.data_mut(|data| data.remove::<u64>(menu_id));
+        }
         return None;
     }
-    let hit = response.hover_pos().or_else(|| response.interact_pointer_pos()).and_then(|p| at(ui.ctx(), project, camera, rect, p, filters)).cloned();
-    let menu_id = response.id.with("sheet_text_context");
-    if response.secondary_clicked() {
-        ui.data_mut(|data| match &hit {
+    let hit_at = |p| at(ui.ctx(), project, camera, rect, p, filters).cloned();
+    let hit = response.hover_pos().or_else(|| response.interact_pointer_pos()).and_then(&hit_at);
+    if secondary_click {
+        let context_hit = if let Some(p) = routed { hit_at(p) } else { hit.clone() };
+        ui.data_mut(|data| match &context_hit {
             Some(text) => {
                 data.insert_temp(menu_id, text.id);
             }
             None => data.remove::<u64>(menu_id),
         });
+    } else if !response.context_menu_opened() {
+        ui.data_mut(|data| data.remove::<u64>(menu_id));
     }
     if let Some(id) = ui.data(|data| data.get_temp::<u64>(menu_id))
         && let Some(text) = project.texts().iter().find(|text| text.id == id && filters.text)
-        && let Some(menu) = pcbcraft_chrome::menu::named_context(response, format!("canvas_menu:{}:schematic:text:{id}", view.0), |ui| {
-            for (name, key, action) in [
-                ("Properties…", keymap.display_or_empty(crate::keymap::SCHEMATIC_EDIT), Action::Properties),
-                ("Move", keymap.display_or_empty(crate::keymap::SCHEMATIC_MOVE), Action::Move),
-                ("Rotate", keymap.display_or_empty(crate::keymap::SCHEMATIC_ROTATE), Action::Rotate),
-                ("Mirror X", keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_X), Action::Mirror(MirrorAxis::Horizontal)),
-                ("Mirror Y", keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_Y), Action::Mirror(MirrorAxis::Vertical)),
-                ("Delete Text", "Del".to_owned(), Action::Delete),
-            ] {
-                if MenuItem::new(name).shortcut(&key).show(ui) {
-                    return Some(Click::TextAction(text.clone(), action));
+        && let Some(menu) =
+            pcbcraft_chrome::menu::named_context_with_click(response, format!("canvas_menu:{}:schematic:text:{id}", view.0), routed, |ui| {
+                for (name, key, action) in [
+                    ("Properties…", keymap.display_or_empty(crate::keymap::SCHEMATIC_EDIT), Action::Properties),
+                    ("Move", keymap.display_or_empty(crate::keymap::SCHEMATIC_MOVE), Action::Move),
+                    ("Rotate", keymap.display_or_empty(crate::keymap::SCHEMATIC_ROTATE), Action::Rotate),
+                    ("Mirror X", keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_X), Action::Mirror(MirrorAxis::Horizontal)),
+                    ("Mirror Y", keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_Y), Action::Mirror(MirrorAxis::Vertical)),
+                    ("Delete Text", "Del".to_owned(), Action::Delete),
+                ] {
+                    if MenuItem::new(name).shortcut(&key).show(ui) {
+                        return Some(Click::TextAction(text.clone(), action));
+                    }
                 }
-            }
-            None
-        })
+                None
+            })
     {
         return Some(menu.inner);
     }

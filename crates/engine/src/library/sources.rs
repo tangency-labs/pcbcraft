@@ -22,14 +22,15 @@ use std::{
 pub(crate) use updates::adoption::COMMAND as FOOTPRINT_REVISION_COMMAND;
 pub use updates::adoption::{APPLY_FOOTPRINT_REVISION, FootprintRevisionJob, PreparedFootprintRevision};
 
-/// Maximum loaded source registrations in one session, including bundled native libraries.
-pub const MAX_SOURCES: usize = 32;
 /// Maximum files in a source, including its manifest.
 pub const MAX_FILES: usize = 8192;
 /// Maximum UTF-8 bytes in one native file.
 pub const MAX_FILE_BYTES: usize = 1 << 20;
 /// Maximum UTF-8 bytes in one source snapshot.
 pub const MAX_SOURCE_BYTES: usize = 32 << 20;
+/// Maximum UTF-8 bytes of native documents the catalog retains across all its sources,
+/// measured as [`MAX_SOURCE_BYTES`] is: 32 full sources, the most the former 32-source limit allowed.
+pub const MAX_CATALOG_BYTES: usize = 32 * MAX_SOURCE_BYTES;
 /// Native relative paths and UTF-8 file contents; filesystem adapters never enter the engine.
 pub type Documents = BTreeMap<String, String>;
 /// Install a bounded native snapshot without editing any pinned project definitions.
@@ -65,6 +66,8 @@ pub const PARSE_QUANTITY: &str = "library.parse_quantity";
 pub const PREPARE_PART_PUBLICATION: &str = "library.prepare_part_publication";
 /// Prepare drawing documents through the same durable host boundary.
 pub const PREPARE_PUBLICATION: &str = "library.prepare_publication";
+/// Validate inline STEP bytes and metadata into a model record and its asset; only a host writes them.
+pub const PREPARE_MODEL_IMPORT: &str = "library.prepare_model_import";
 /// Validate an explicit draft pin remap and inspect current placed nets without changing a project.
 pub const PREVIEW_PIN_REMAP: &str = "library.preview_pin_remap";
 /// Parse and validate a CSV/TSV pin table without creating pins or changing any document.
@@ -101,7 +104,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 17] = [
+pub(crate) const COMMANDS: [Command; 18] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -297,6 +300,33 @@ pub(crate) const COMMANDS: [Command; 17] = [
             },
             Param { name: "allow_older", summary: "Confirm publication without merging a newer revision", required: false, kind: ParamKind::Flag },
             Param { name: "copy", summary: "Publish a derivative under a fresh item identity", required: false, kind: ParamKind::Flag },
+        ],
+    },
+    Command {
+        id: PREPARE_MODEL_IMPORT,
+        title: "Prepare 3D model import",
+        summary: "Read inline STEP bytes and return a validated model record and its asset identity for a native library. Headless only; the bytes are not echoed, and no files are written or paths accepted.",
+        params: &[
+            Param {
+                name: "documents",
+                summary: "Destination native documents including library.json",
+                required: true,
+                kind: ParamKind::LibraryDocuments,
+            },
+            Param { name: "metadata", summary: "Model record metadata", required: true, kind: ParamKind::ModelMetadata },
+            Param {
+                name: "step_base64",
+                summary: "The STEP file as standard padded base64, at most 8 MiB decoded; use app.library_import_model for larger files",
+                required: true,
+                kind: ParamKind::StepBase64,
+            },
+            Param {
+                name: "base_revision",
+                summary: "Published revision of this model ID on which this import is based",
+                required: false,
+                kind: ParamKind::DefinitionRevision,
+            },
+            Param { name: "allow_older", summary: "Confirm importing without basing on the latest revision", required: false, kind: ParamKind::Flag },
         ],
     },
     Command {
@@ -521,9 +551,17 @@ impl NativeSource {
     pub fn library(&self) -> &str {
         &self.library
     }
+    /// Manifest display name, as `library.list_sources` reports it once installed.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
     /// Validated native items, retaining exact revisions and source-relative diagnostic paths.
     pub fn items(&self) -> &[Item] {
         &self.items
+    }
+    /// Retained native document bytes, the figure [`check_documents`] bounds per source.
+    pub fn bytes(&self) -> usize {
+        self.documents.values().map(String::len).sum()
     }
     /// Per-file schema and adapter diagnostics; catalog conflicts are added during inspection.
     pub fn problems(&self) -> &[String] {
@@ -800,6 +838,9 @@ pub struct Catalog {
     manufacturer_index: BTreeMap<Reference, Vec<Reference>>,
     inspection: OnceLock<Value>,
     cache_identity: Arc<()>,
+    /// Test-only override of [`MAX_CATALOG_BYTES`], so budget tests need not load a GiB.
+    #[cfg(any(test, feature = "test-budget"))]
+    budget: Option<usize>,
 }
 
 /// One validated library snapshot of a part and all definitions it requires; no project mutation.
@@ -1018,7 +1059,8 @@ impl Catalog {
     fn check_writable(&self, id: &str) -> Result<(), String> {
         if self.builtin.contains(id) { Err("Built-in library sources are read-only".into()) } else { Ok(()) }
     }
-    /// Atomically replace a source snapshot. Reusing an immutable revision with changed content
+    /// Atomically replace a source snapshot, refused when all sources would retain more than
+    /// [`MAX_CATALOG_BYTES`] of native documents. Reusing an immutable revision with changed content
     /// quarantines it even after an intervening snapshot omitted it. Exceeding the per-registration
     /// history limit leaves the current snapshot intact. Bundled registrations are read-only.
     pub fn install(&mut self, id: &str, source: Arc<NativeSource>) -> Result<(), CommandError> {
@@ -1026,10 +1068,7 @@ impl Catalog {
         if !crate::board::definition::valid_id(id) {
             return Err(CommandError::InvalidParams("Invalid or reserved source ID".into()));
         }
-        if !self.sources.contains_key(id) && self.sources.len() - usize::from(self.sources.contains_key(super::compatibility::SOURCE)) >= MAX_SOURCES
-        {
-            return Err(CommandError::InvalidParams("At most 32 native sources may be loaded".into()));
-        }
+        self.check_budget(id, source.bytes())?;
         let mut observed = self.observed.get(id).map(|history| (**history).clone()).unwrap_or_default();
         for item in &source.items {
             observed
@@ -1073,6 +1112,28 @@ impl Catalog {
         self.rebuild_conflicts();
         self.generation = self.generation.wrapping_add(1);
         Ok(())
+    }
+    /// Whether installing `bytes` of native documents as source `id` stays within
+    /// [`MAX_CATALOG_BYTES`], the check `install` makes. A refresh counts in place of the snapshot
+    /// it replaces, so a host can refuse before writing a new source to disk.
+    pub fn check_budget(&self, id: &str, bytes: usize) -> Result<(), CommandError> {
+        let retained: usize = self.sources.iter().filter(|(other, _)| other.as_str() != id).map(|(_, kept)| kept.bytes()).sum();
+        if retained + bytes > self.budget() {
+            return Err(CommandError::CapExceeded(format!(
+                "Source refused. Loaded library sources may retain at most {} MiB of total library data. Remove a source and try again.",
+                self.budget() >> 20
+            )));
+        }
+        Ok(())
+    }
+    /// The total retained-data budget: [`MAX_CATALOG_BYTES`], overridable in tests only.
+    fn budget(&self) -> usize {
+        #[cfg(any(test, feature = "test-budget"))]
+        {
+            self.budget.unwrap_or(MAX_CATALOG_BYTES)
+        }
+        #[cfg(not(any(test, feature = "test-budget")))]
+        MAX_CATALOG_BYTES
     }
     /// Remove external disposable source state, refusing unknown and read-only bundled IDs.
     pub fn remove(&mut self, id: &str) -> Result<(), String> {
@@ -1329,6 +1390,12 @@ impl Session {
         Arc::make_mut(&mut self.libraries).install(id, source)
     }
 
+    /// Override the catalog's total-data budget, so host tests can reach it without loading a GiB.
+    #[cfg(feature = "test-budget")]
+    pub fn set_library_budget_for_tests(&mut self, bytes: usize) {
+        Arc::make_mut(&mut self.libraries).budget = Some(bytes);
+    }
+
     /// Apply an application preference to the disposable catalog, leaving authored history intact.
     pub fn set_builtin_library_enabled(&mut self, library: &str, enabled: bool) -> Result<(), CommandError> {
         Arc::make_mut(&mut self.libraries).set_builtin_enabled(library, enabled).map_err(CommandError::InvalidParams)
@@ -1391,6 +1458,7 @@ impl Session {
                 .and_then(|prepared| prepared.in_library(&destination).map(|prepared| prepared.inspect()))
                 .map_err(fail)
             }
+            PREPARE_MODEL_IMPORT => super::model_import::execute(params, &self.libraries).map_err(CommandError::InvalidParams),
             PREPARE_PUBLICATION => {
                 let fail = CommandError::InvalidParams;
                 let item = crate::authoring::Item::decode(&serde_json::to_vec(&params["item"]).map_err(|e| fail(e.to_string()))?).map_err(fail)?;
