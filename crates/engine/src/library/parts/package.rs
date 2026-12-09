@@ -207,12 +207,10 @@ impl Package {
             all_pads.insert(pad.as_str());
             *unconnected_counts.entry(pad.as_str()).or_default() += 1;
         }
-        let mut multi_terminal_pads: BTreeSet<&str> = BTreeSet::new();
         for (pad, mut claiming) in pad_claims.iter().map(|(pad, terms)| (*pad, terms.clone())) {
             claiming.sort_by(|a, b| natural_cmp(a, b));
             claiming.dedup();
             if claiming.len() > 1 {
-                multi_terminal_pads.insert(pad);
                 let message = if claiming.len() == 2 {
                     format!("Pad {pad} is mapped to two terminals ({}).", claiming.join(", "))
                 } else {
@@ -227,16 +225,16 @@ impl Package {
                 });
             }
         }
+        // A repeat inside one terminal is its own error, reported even when other terminals also
+        // claim the pad: removing those claims would still leave the repeat.
         for (terminal, pad) in repeated_in_terminal {
-            if !multi_terminal_pads.contains(pad) {
-                findings.push(PackageMapFinding {
-                    kind: PackageMapFindingKind::PadMappedTwice,
-                    pad: Some(pad.to_owned()),
-                    terminal: Some(terminal.to_owned()),
-                    terminals: vec![terminal.to_owned()],
-                    message: format!("Pad {pad} is mapped more than once on terminal {terminal}."),
-                });
-            }
+            findings.push(PackageMapFinding {
+                kind: PackageMapFindingKind::PadMappedTwice,
+                pad: Some(pad.to_owned()),
+                terminal: Some(terminal.to_owned()),
+                terminals: vec![terminal.to_owned()],
+                message: format!("Pad {pad} is mapped more than once on terminal {terminal}."),
+            });
         }
         for (pad, count) in unconnected_counts {
             if let Some(claiming) = pad_claims.get(pad) {
@@ -310,6 +308,16 @@ impl Package {
             });
         }
         let symbol_terminals: BTreeSet<&str> = symbol.pins.iter().map(|pin| pin.number.as_str()).collect();
+        if symbol_terminals.is_empty() && self.mapping.is_empty() {
+            // No per-terminal finding can name this; publication still requires a non-empty map.
+            findings.push(PackageMapFinding {
+                kind: PackageMapFindingKind::InvalidPackage,
+                pad: None,
+                terminal: None,
+                terminals: Vec::new(),
+                message: "A package with a symbol requires a terminal mapping.".into(),
+            });
+        }
         for terminal in &symbol_terminals {
             if !self.mapping.contains_key(*terminal) {
                 findings.push(PackageMapFinding {

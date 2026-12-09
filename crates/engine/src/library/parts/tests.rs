@@ -997,6 +997,109 @@ fn review_package_map_command_refuses_malformed_requests() {
     assert_eq!(pads[1]["status"], "duplicate");
 }
 
+/// A pad repeated inside one terminal is reported as a repeat even when another terminal also
+/// claims it; a pad claimed once by each of two terminals gives only the cross-terminal finding.
+#[test]
+fn package_map_review_reports_in_terminal_repeats_beside_cross_terminal_claims() {
+    let docs = documents();
+    let symbol = crate::library::parse_symbol(&docs["symbols/resistor.json"]).unwrap();
+    let footprint = (*crate::board::definition::read_saved(docs["footprints/resistor-0603.json"].as_bytes()).unwrap()).clone();
+    let base = PartDefinition::read(&docs["parts/resistor.json"]).unwrap().packages["0603"].clone();
+    let twice = |review: &PackageMapReview| -> Vec<(Option<String>, Vec<String>, String)> {
+        review
+            .findings
+            .iter()
+            .filter(|f| f.kind == PackageMapFindingKind::PadMappedTwice)
+            .map(|f| (f.terminal.clone(), f.terminals.clone(), f.message.clone()))
+            .collect()
+    };
+
+    // Terminal 1 lists pad 1 twice and terminal 2 also claims it: both findings.
+    let mut both = base.clone();
+    both.mapping.insert("1".into(), vec!["1".into(), "1".into()]);
+    both.mapping.insert("2".into(), vec!["1".into(), "2".into()]);
+    let mut found = twice(&both.review_definitions(&symbol, &footprint));
+    found.sort();
+    assert_eq!(
+        found,
+        vec![
+            (None, vec!["1".into(), "2".into()], "Pad 1 is mapped to two terminals (1, 2).".into()),
+            (Some("1".into()), vec!["1".into()], "Pad 1 is mapped more than once on terminal 1.".into()),
+        ]
+    );
+
+    // Pad 1 claimed once by each terminal: only the cross-terminal finding.
+    let mut once_each = base.clone();
+    once_each.mapping.insert("2".into(), vec!["1".into(), "2".into()]);
+    assert_eq!(
+        twice(&once_each.review_definitions(&symbol, &footprint)),
+        vec![(None, vec!["1".into(), "2".into()], "Pad 1 is mapped to two terminals (1, 2).".into())]
+    );
+}
+
+/// A selected symbol without terminals and an empty map gives the package-level publication
+/// failure; a symbol with terminals keeps its per-terminal findings, and a symbol-less package
+/// with an empty map stays clean.
+#[test]
+fn package_map_review_reports_empty_map_for_terminal_less_symbol() {
+    let docs = documents();
+    let symbol = crate::library::parse_symbol(&docs["symbols/resistor.json"]).unwrap();
+    let footprint = (*crate::board::definition::read_saved(docs["footprints/resistor-0603.json"].as_bytes()).unwrap()).clone();
+    let mut package = PartDefinition::read(&docs["parts/resistor.json"]).unwrap().packages["0603"].clone();
+    package.mapping.clear();
+    package.unconnected_pads = footprint.pads.iter().map(|pad| pad.number.clone()).collect();
+
+    let mut terminal_less = crate::library::parse_symbol(&docs["symbols/resistor.json"]).unwrap();
+    terminal_less.pins.clear();
+    let review = package.review_definitions(&terminal_less, &footprint);
+    assert_eq!(review.total_findings, 1, "{review:?}");
+    assert_eq!(review.findings[0].kind, PackageMapFindingKind::InvalidPackage);
+    assert_eq!(review.findings[0].message, "A package with a symbol requires a terminal mapping.");
+
+    let with_terminals = package.review_definitions(&symbol, &footprint);
+    assert!(with_terminals.findings.iter().all(|f| f.kind == PackageMapFindingKind::TerminalWithoutPad), "{with_terminals:?}");
+    assert_eq!(with_terminals.total_findings, symbol.pins.len());
+
+    package.unconnected_pads.clear();
+    assert!(package.review_without_symbol().is_clean());
+}
+
+/// `library.review_package_map` publishes its two input forms as a top-level `oneOf`, live and in
+/// the committed contract: `record` alone, or `library` + `definition` + `definition_revision`
+/// alone, with `package` optional in both.
+#[test]
+fn review_package_map_schema_publishes_two_input_forms() {
+    /// Keys-only evaluation of `required`, `not`, `anyOf` and `oneOf` (the keywords the forms use).
+    fn matches(schema: &serde_json::Value, keys: &[&str]) -> bool {
+        let required = schema["required"].as_array().is_none_or(|names| names.iter().all(|name| keys.contains(&name.as_str().unwrap())));
+        let not = schema.get("not").is_none_or(|neg| !matches(neg, keys));
+        let any = schema["anyOf"].as_array().is_none_or(|subs| subs.iter().any(|sub| matches(sub, keys)));
+        let one = schema["oneOf"].as_array().is_none_or(|subs| subs.iter().filter(|sub| matches(sub, keys)).count() == 1);
+        required && not && any && one
+    }
+    /// The parameter names `keys` plus the optional `package`.
+    fn with<'a>(keys: &[&'a str], package: Option<&'a str>) -> Vec<&'a str> {
+        keys.iter().copied().chain(package).collect()
+    }
+    let live = crate::command(crate::library::sources::REVIEW_PACKAGE_MAP).unwrap().to_json()["params"].clone();
+    let snapshot: serde_json::Value = serde_json::from_str(include_str!("../../../../../docs/schemas/command-contracts.json")).unwrap();
+    let committed = snapshot["commands"][crate::library::sources::REVIEW_PACKAGE_MAP]["params"].clone();
+    let reference = ["library", "definition", "definition_revision"];
+    for schema in [&live, &committed] {
+        assert_eq!(schema["oneOf"].as_array().map(Vec::len), Some(2), "{schema}");
+        for package in [None, Some("package")] {
+            assert!(matches(schema, &with(&["record"], package)));
+            assert!(matches(schema, &with(&reference, package)));
+            assert!(!matches(schema, &with(&[], package)));
+            assert!(!matches(schema, &with(&["library"], package)));
+            assert!(!matches(schema, &with(&["library", "definition"], package)));
+            assert!(!matches(schema, &with(&["record", "library"], package)));
+            assert!(!matches(schema, &with(&["record", "definition_revision"], package)));
+            assert!(!matches(schema, &with(&["record", "library", "definition", "definition_revision"], package)));
+        }
+    }
+}
+
 /// A fixed quantity written `"1.0"` is refused with the parameter, the rule and the canonical
 /// spelling, and that reason reaches the load problems, `library.check` and
 /// `library.resolve_part` instead of a bare "Unavailable" (#877). `"1"` and `"2.5"` resolve.

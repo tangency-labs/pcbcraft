@@ -1093,6 +1093,44 @@
     "library.review_package_map": {
       "params": {
         "additionalProperties": false,
+        "oneOf": [
+          {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "library"
+                  ]
+                },
+                {
+                  "required": [
+                    "definition"
+                  ]
+                },
+                {
+                  "required": [
+                    "definition_revision"
+                  ]
+                }
+              ]
+            },
+            "required": [
+              "record"
+            ]
+          },
+          {
+            "not": {
+              "required": [
+                "record"
+              ]
+            },
+            "required": [
+              "library",
+              "definition",
+              "definition_revision"
+            ]
+          }
+        ],
         "properties": {
           "definition": {
             "maxLength": 64,

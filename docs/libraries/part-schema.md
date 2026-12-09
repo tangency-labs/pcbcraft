@@ -211,7 +211,12 @@ unmapped pad, duplicate pad assignment, unmapped terminal, unknown pad or
 terminal, and footprint mismatch in natural identifier order (`A2` before
 `A10`, `Y32` before `AA1`), capped at 200 findings with an explicit
 `truncated_count` and `truncated_notice` (`"and N more"`) rather than stopping at the first
-error. Save-time validation continues to enforce the complete mapping contract
+error. A pad listed twice on one terminal is reported as a repeat even when
+another terminal also claims it, and an empty map under a symbol without
+terminals is reported as a package-level finding. The command takes either a
+draft `record` or the exact `library`, `definition` and `definition_revision`
+of a loaded part, never both, with an optional `package`; its published
+schema states the two forms as a `oneOf`. Save-time validation continues to enforce the complete mapping contract
 without changing its existing error messages.
 
 Physical assignments preserve a single-pad string or a multi-pad array per
