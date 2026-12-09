@@ -167,7 +167,8 @@ card to use it; the window changes at once, **Cancel** goes back to the theme yo
 had and **Apply** or **OK** keeps it. A theme colours the interface, the
 workspace behind the panels, and the schematic and symbol editor drawings:
 their background, wires, symbols and highlights take the theme's colours,
-adjusted so they stay readable. PCB layer colours stay PCBcraft's own. **System** follows your desktop or browser
+adjusted so they stay readable. The PCB canvas and footprint editor use the
+canvas colour schemes described below. **System** follows your desktop or browser
 with Dark and Light. **Import theme file…** reads a `solidcraft-theme/1` JSON file
 (at most 256 KiB) and uses it; a file that does not read is refused with the
 reason and changes nothing. Imported themes are kept with your
