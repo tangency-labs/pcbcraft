@@ -6,8 +6,9 @@ bundles load them from `models/*.json` as their own item kind (`model` in
 `library.search`). Part packages bind them in `pcbcraft-part/7`, set in the
 part form with an alignment or as no body. Model import reads a STEP file, checks
 every solid, and publishes the record with its asset `models/assets/<sha256>.step`
-(`library.prepare_model_import`, `app.library_import_model`). No project pin,
-panel or saved project uses a model record yet. This page settles the
+(`library.prepare_model_import`, `app.library_import_model`). A project pins
+each loaded record that its parts' packages bind, in Link mode only; no panel,
+embed or project asset uses a model record yet. This page settles the
 shared contract for [#86](https://github.com/tangency-labs/pcbcraft/issues/86)
 so that later slices can build on it: the standalone 3D view, STEP export, the
 board solid and `board/1` for the Craft bridge
@@ -370,6 +371,10 @@ height stands in for a missing model in a mechanical output.
 2. Engine codec for `pcbcraft-model/1` and native library loading of `models/`
    (implemented).
 3. Project pinning, link and embed, `pcbcraft-container/4` manifest assets and hash checks.
+   Pinning and Link are implemented: Save writes each bound record that was loaded
+   when the part was placed, and a missing or unreadable pinned record opens as
+   `record_missing` and is left out by the next save. Embed, the mode and the
+   manifest assets follow.
 4. Binding authoring end to end: the `pcbcraft-part/7` codec and the package
    model control, so a binding can be set, saved and reopened. Parts without a
    binding keep saving as format 6 (implemented).

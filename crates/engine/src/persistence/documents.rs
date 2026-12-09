@@ -525,7 +525,7 @@ pub fn is_document_path(path: &str) -> bool {
     let pieces: Vec<_> = path.split('/').collect();
     match pieces.as_slice() {
         ["sheets", name] => name.strip_suffix(".json").and_then(|name| Uuid::parse_str(name).ok()).is_some(),
-        ["library", "symbols" | "footprints" | "parts" | "categories" | "manufacturer-parts", library, name] => {
+        ["library", "symbols" | "footprints" | "parts" | "categories" | "manufacturer-parts" | "models", library, name] => {
             let id = |text: &str| {
                 (1..=64).contains(&text.len())
                     && text.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
