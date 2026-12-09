@@ -246,13 +246,15 @@ fn measure(bytes: &[u8], iterations: usize, revision: &str) -> Result<Value, Box
             // Re-run both commits outside the timers with the exhaustive oracle.
             let mut check = Session::default();
             check.open_snapshot(project.clone());
-            commit(&mut check, json!({"layer":front,"width_nm":ROUTE_WIDTH,"points":front_plans[0].points,"expected_revision":check.revision()}))?;
+            let revision = check.revision();
+            commit(&mut check, json!({"layer":front,"width_nm":ROUTE_WIDTH,"points":front_plans[0].points,"expected_revision":revision}))?;
             let mut check = Session::default();
             check.open_snapshot(project.clone());
+            let revision = check.revision();
             commit(
                 &mut check,
                 json!({"layer":front,"width_nm":ROUTE_WIDTH,"points":shoved.points,
-                "replacements":shoved.replacements,"via_moves":shoved.via_moves,"expected_revision":check.revision()}),
+                "replacements":shoved.replacements,"via_moves":shoved.via_moves,"expected_revision":revision}),
             )?;
         }
     }
