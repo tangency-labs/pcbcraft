@@ -114,15 +114,33 @@ pub(crate) fn screen_outline(camera: &Camera, rect: Rect, graphic: &SheetGraphic
     graphic.shape.outline().into_iter().map(|p| camera.screen(p, rect)).collect()
 }
 
+/// Smallest on-screen dash or dot period, in points, drawn as a pattern; a finer pattern
+/// would not show and is drawn solid.
+const MIN_PERIOD_PX: f32 = 2.;
+
+/// The pieces the canvas strokes for a drawing at `px_per_nm` screen points per nanometre,
+/// limited to the model rectangle `window`. A pattern finer than [`MIN_PERIOD_PX`] is the
+/// whole outline; otherwise only the engine's pieces near the window are computed, so work
+/// follows the visible pattern rather than the drawing's length.
+fn canvas_pieces(graphic: &SheetGraphic, px_per_nm: f32, window: [Point; 2]) -> Vec<Vec<Point>> {
+    match graphic.pattern_period_nm() {
+        Some(period) if period as f32 * px_per_nm >= MIN_PERIOD_PX => graphic.strokes_within(window),
+        _ => vec![graphic.shape.outline()],
+    }
+}
+
 /// Stroke a drawing's pieces with round ends at its physical width, never thinner than the
-/// shared minimum drawing stroke.
+/// shared minimum drawing stroke. Only pieces near the visible canvas are computed.
 fn stroke(painter: &egui::Painter, camera: &Camera, rect: Rect, graphic: &SheetGraphic, ink: egui::Color32) {
     let [min, max] = graphic.extent();
     if !Rect::from_two_pos(camera.screen(min, rect), camera.screen(max, rect)).intersects(rect) {
         return;
     }
-    let width = (graphic.stroke_width_nm as f32 * camera.unit_step() / GRID_NM as f32).max(pcbcraft_chrome::authoring::MIN_DRAWING_STROKE);
-    for piece in graphic.strokes() {
+    let px_per_nm = camera.unit_step() / GRID_NM as f32;
+    let (a, b) = (camera.unsnapped(rect.min, rect), camera.unsnapped(rect.max, rect));
+    let window = [Point { x_nm: a.x_nm.min(b.x_nm), y_nm: a.y_nm.min(b.y_nm) }, Point { x_nm: a.x_nm.max(b.x_nm), y_nm: a.y_nm.max(b.y_nm) }];
+    let width = (graphic.stroke_width_nm as f32 * px_per_nm).max(pcbcraft_chrome::authoring::MIN_DRAWING_STROKE);
+    for piece in canvas_pieces(graphic, px_per_nm, window) {
         let points: Vec<Pos2> = piece.into_iter().map(|p| camera.screen(p, rect)).collect();
         pcbcraft_chrome::board::physical_stroke(painter, &points, false, width, ink);
     }
@@ -588,6 +606,47 @@ mod tests {
         assert_eq!(reshaped(&rectangle, 2, p(15, 25)), Shape::Rectangle { start: p(0, 0), end: p(15, 25) });
         let line = Shape::Line { points: vec![p(0, 0), p(10, 0), p(10, 10)] };
         assert_eq!(reshaped(&line, 1, p(5, 5)), Shape::Line { points: vec![p(0, 0), p(5, 5), p(10, 10)] });
+    }
+
+    /// A sheet of the most dense dotted drawings stays bounded on the canvas: zoomed out each
+    /// is one solid stroke, zoomed in only the dots near the view are computed, and those match
+    /// the engine pieces the PDF draws.
+    #[test]
+    fn dense_patterns_are_bounded_by_the_view_and_keep_the_pdf_pieces() {
+        let sheet: Vec<SheetGraphic> = (0..engine::MAX_GRAPHICS as i64)
+            .map(|i| SheetGraphic {
+                id: i as u64 + 1,
+                shape: Shape::Rectangle { start: p(0, i * 100_000), end: p(400_000_000, i * 100_000 + 200_000_000) },
+                stroke_width_nm: 10_000,
+                style: LineStyle::Dotted,
+            })
+            .collect();
+        let whole = [p(-1_000_000_000, -1_000_000_000), p(1_000_000_000, 1_000_000_000)];
+        let full: Vec<_> = sheet.iter().map(SheetGraphic::strokes).collect();
+        assert!(full[0].len() > 2_000, "each drawing is a long dotted outline");
+        // A whole-sheet view: a 0.508 mm period is under a point, so each drawing is one stroke.
+        let fit = 1. / 1_000_000.;
+        let pieces: usize = sheet.iter().map(|graphic| canvas_pieces(graphic, fit, whole).len()).sum();
+        assert_eq!(pieces, sheet.len());
+        // Zoomed in on a 10 mm corner: only nearby dots, at the PDF positions.
+        let close = 10. / 508_000.;
+        let window = [p(-5_000_000, -5_000_000), p(5_000_000, 5_000_000)];
+        let mut drawn = 0;
+        for (graphic, full) in sheet.iter().zip(&full) {
+            let near = canvas_pieces(graphic, close, window);
+            drawn += near.len();
+            for piece in near.iter().filter(|piece| piece.iter().all(|q| q.x_nm.abs() < 4_000_000 && q.y_nm.abs() < 4_000_000)) {
+                let same = |other: &Vec<Point>| {
+                    other.len() == piece.len() && other.iter().zip(piece).all(|(a, b)| (a.x_nm - b.x_nm).abs() <= 1 && (a.y_nm - b.y_nm).abs() <= 1)
+                };
+                assert!(full.iter().any(same), "{piece:?} is one of the PDF dots");
+            }
+            let inside = |piece: &&Vec<Point>| piece.iter().all(|q| q.x_nm.abs() < 4_000_000 && q.y_nm.abs() < 4_000_000);
+            assert_eq!(near.iter().filter(inside).count(), full.iter().filter(inside).count());
+        }
+        assert!(drawn < 2_000, "{drawn} pieces near a 10 mm window, of {} in all", full.iter().map(Vec::len).sum::<usize>());
+        // The PDF geometry is the whole pattern, unchanged by any view.
+        assert_eq!(sheet[0].strokes_within(whole), full[0]);
     }
 
     /// The pick distance is measured to the segment, not to its end points or bounding box.

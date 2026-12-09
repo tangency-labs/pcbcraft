@@ -220,9 +220,9 @@ fn copy_cut_and_paste_carry_drawings_across_sheets() {
     assert!(graphics(&s, main).is_empty());
 }
 
-/// Drawings are an optional `graphics` record in the current sheet format: a sheet with
-/// drawings reopens to the same bytes, other sheets keep their exact bytes, and deleting the
-/// last drawing restores the sheet's earlier bytes.
+/// Drawings are an optional `graphics` record of sheet format 13, written only on a sheet that
+/// has one: that sheet opens and reopens to the same bytes, other sheets keep their exact format
+/// 10 bytes, and deleting the last drawing restores the sheet's earlier format and bytes.
 #[test]
 fn storage_round_trip_keeps_sheets_without_drawings_unchanged() {
     let mut s = session();
@@ -238,7 +238,8 @@ fn storage_round_trip_keeps_sheets_without_drawings_unchanged() {
     let second_path = format!("sheets/{}.json", second.id());
     assert_eq!(docs[&second_path], before[&second_path]);
     let saved = String::from_utf8(docs[&main_path].clone()).unwrap();
-    assert!(saved.contains("\"format\": \"pcbcraft-sheet/10\""), "{saved}");
+    assert!(saved.contains("\"format\": \"pcbcraft-sheet/13\""), "{saved}");
+    assert!(String::from_utf8(docs[&second_path].clone()).unwrap().contains("\"format\": \"pcbcraft-sheet/10\""));
     let (texts, drawings) = (saved.find("\"texts\": [\n").unwrap(), saved.find("\"graphics\": [\n").unwrap());
     assert!(texts < drawings, "drawings are the sheet's last record: {saved}");
     assert!(saved.contains("\"style\":\"dashed\""), "{saved}");
@@ -254,8 +255,8 @@ fn storage_round_trip_keeps_sheets_without_drawings_unchanged() {
     assert_eq!(cleared[&main_path], before[&main_path], "removing the last drawing restores the sheet's bytes");
 }
 
-/// The reader accepts drawings only in the current sheet formats, as a non-empty optional
-/// record, and checks every record with the same rules as the commands.
+/// The reader accepts drawings only in sheet format 13, as a non-empty record, refuses format
+/// 13 without one, and checks every record with the same rules as the commands.
 #[test]
 fn reader_refuses_misplaced_or_invalid_drawing_records() {
     let mut s = session();
@@ -271,7 +272,14 @@ fn reader_refuses_misplaced_or_invalid_drawing_records() {
         persistence::decode_documents(&bad)
     };
     assert!(edit(&|_| {}).is_ok());
-    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/9")).unwrap_err().contains("drawings"), "older formats cannot carry drawings");
+    for older in ["pcbcraft-sheet/9", "pcbcraft-sheet/10", "pcbcraft-sheet/11"] {
+        assert!(edit(&|v| v["format"] = json!(older)).unwrap_err().contains("drawings"), "{older} cannot carry drawings");
+    }
+    let refused = edit(&|v| {
+        v.as_object_mut().unwrap().remove("graphics");
+    })
+    .unwrap_err();
+    assert!(refused.contains("format 13 requires at least one drawing"), "{refused}");
     assert!(edit(&|v| v["graphics"] = json!([])).unwrap_err().contains("drawings"), "an empty record is never written");
     for (key, value) in [
         ("stroke_width_nm", json!(0)),

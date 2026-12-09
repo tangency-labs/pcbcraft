@@ -73,6 +73,10 @@ Dashes and dots are computed once in the engine and shared by the canvas and
 the PDF, so both show the same pattern.
 Dashes are four, and gaps two and a half, times the line width (at least
 0.254 mm); dots are two such units apart. The pattern continues around corners.
+A drawing longer than 20 000 pattern periods is drawn solid in both. The canvas
+computes only the dashes and dots near the visible area, and draws a drawing
+solid while its period is under 2 screen points, where the pattern would not
+show; the PDF always keeps the full pattern.
 
 ## Commands
 

@@ -27,7 +27,7 @@ pub const DEFAULT_STROKE_NM: i64 = 152_400;
 pub const STROKE_RANGE_NM: std::ops::RangeInclusive<i64> = 10_000..=2_000_000;
 /// Smallest dash and dot spacing unit, so thin lines still show a readable pattern.
 const MIN_PATTERN_NM: i64 = 254_000;
-/// Most dashes or dots one drawing is split into; a longer pattern is drawn solid.
+/// Most dash or dot periods along one drawing's outline; a longer pattern is drawn solid.
 const MAX_PIECES: usize = 20_000;
 
 /// How a drawing's line is stroked.
@@ -171,16 +171,49 @@ impl SheetGraphic {
     /// The pieces the line is stroked as, with round ends. Solid gives the whole outline;
     /// dashed and dotted split it into dashes or dots that continue around corners. A dot is a
     /// piece whose two points coincide or lie 1 nm apart, which round caps draw as a disc. A
-    /// pattern of more than 20000 pieces is drawn solid instead.
+    /// pattern of more than 20000 periods is drawn solid instead.
     pub fn strokes(&self) -> Vec<Vec<Point>> {
+        self.pieces(None)
+    }
+
+    /// The model length of one dash or dot period, or `None` for a solid line or a pattern long
+    /// enough to be drawn solid. A view can draw the outline solid when this is too small to see.
+    pub fn pattern_period_nm(&self) -> Option<f64> {
+        let (on, off) = self.pattern()?;
         let outline = self.shape.outline();
+        let length: f64 = outline.windows(2).map(|pair| ((pair[1].x_nm - pair[0].x_nm) as f64).hypot((pair[1].y_nm - pair[0].y_nm) as f64)).sum();
+        (length / (on + off) <= MAX_PIECES as f64).then_some(on + off)
+    }
+
+    /// The pieces of [`Self::strokes`] that can reach the model rectangle `window` (its minimum
+    /// and maximum corners), with the same pattern phase. Work is proportional to the pieces
+    /// near the window, not the outline's length. A piece crossing a corner whose previous
+    /// segment lies outside the window starts again at the corner.
+    pub fn strokes_within(&self, window: [Point; 2]) -> Vec<Vec<Point>> {
+        self.pieces(Some(window))
+    }
+
+    /// Dash and gap lengths, or `None` when the line is solid.
+    fn pattern(&self) -> Option<(f64, f64)> {
         let unit = self.stroke_width_nm.max(MIN_PATTERN_NM) as f64;
-        let (on, off) = match self.style {
-            LineStyle::Solid => return vec![outline],
-            LineStyle::Dashed => (4. * unit, 2.5 * unit),
-            LineStyle::Dotted => (1., 2. * unit),
+        match self.style {
+            LineStyle::Solid => None,
+            LineStyle::Dashed => Some((4. * unit, 2.5 * unit)),
+            LineStyle::Dotted => Some((1., 2. * unit)),
+        }
+    }
+
+    /// Split the outline into pattern pieces, keeping only the parts of each segment within
+    /// `window` widened by one period and half the line width when a window is given.
+    fn pieces(&self, window: Option<[Point; 2]>) -> Vec<Vec<Point>> {
+        let outline = self.shape.outline();
+        let Some(period) = self.pattern_period_nm() else {
+            return vec![outline];
         };
-        let period = on + off;
+        let Some((on, _)) = self.pattern() else {
+            return vec![outline];
+        };
+        let margin = period + self.stroke_width_nm as f64 / 2.;
         let mut pieces: Vec<Vec<Point>> = Vec::new();
         // Whether the last piece continues into the next segment.
         let mut open = false;
@@ -192,9 +225,18 @@ impl SheetGraphic {
             if length == 0. {
                 continue;
             }
+            let (mut s, stop) = match window {
+                None => (0., length),
+                Some(window) => match clip(a, b, length, window, margin) {
+                    Some((from, to)) => ((from - (travelled + from) % period).max(0.), to),
+                    None => (length, length),
+                },
+            };
+            if s > 0. {
+                open = false;
+            }
             let at = |s: f64| Point { x_nm: a.x_nm + (dx * s / length).round() as i64, y_nm: a.y_nm + (dy * s / length).round() as i64 };
-            let mut s = 0.;
-            while s < length {
+            while s < stop {
                 let phase = (travelled + s) % period;
                 if phase + 0.5 < on {
                     let end = (s + on - phase).min(length);
@@ -210,14 +252,35 @@ impl SheetGraphic {
                     open = false;
                     s += period - phase;
                 }
-                if pieces.len() > MAX_PIECES {
-                    return vec![outline];
-                }
+            }
+            if stop < length {
+                open = false;
             }
             travelled += length;
         }
         pieces
     }
+}
+
+/// The distances along segment `a`–`b` of the given `length` between which it lies within
+/// `window` widened by `margin`, or `None` when it misses the window.
+fn clip(a: Point, b: Point, length: f64, [min, max]: [Point; 2], margin: f64) -> Option<(f64, f64)> {
+    let (mut from, mut to) = (0f64, 1f64);
+    for (start, delta, low, high) in [
+        (a.x_nm as f64, (b.x_nm - a.x_nm) as f64, min.x_nm as f64 - margin, max.x_nm as f64 + margin),
+        (a.y_nm as f64, (b.y_nm - a.y_nm) as f64, min.y_nm as f64 - margin, max.y_nm as f64 + margin),
+    ] {
+        if delta == 0. {
+            if start < low || start > high {
+                return None;
+            }
+            continue;
+        }
+        let (t0, t1) = ((low - start) / delta, (high - start) / delta);
+        from = from.max(t0.min(t1));
+        to = to.min(t0.max(t1));
+    }
+    (from <= to).then_some((from * length, to * length))
 }
 
 impl Project {
