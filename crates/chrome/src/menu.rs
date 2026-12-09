@@ -24,16 +24,26 @@ fn popup_style(ui: &mut Ui) {
     style.visuals.window_stroke = surface.stroke;
 }
 
-/// Anchor a popup under its label and restore the caller's style after drawing it.
+/// Anchor a popup under its label and restore the caller's style after drawing it. On a bar
+/// with its own inks ([`crate::shell::app_bar_ink`]) the trigger label keeps the bar's text ink.
 fn top<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<Option<R>> {
     let t = Tokens::get();
+    // Read before the popup style replaces the bar's widget inks: the trigger sits on the bar.
+    let bar_ink = crate::shell::app_bar_ink(ui);
     let previous = ui.style().clone();
     popup_style(ui);
     let style = ui.style_mut();
     // Fills the bar's height, so an open menu starts below the bar rather than over it.
     style.spacing.button_padding = vec2(t.space_8, t.space_4);
     style.spacing.interact_size.y = t.control_height;
-    let response = ui.menu_button(RichText::new(label).size(t.font_label), |ui| {
+    let text = RichText::new(label).size(t.font_label);
+    // On a bar with its own inks the trigger keeps the bar's text colour; the popup keeps the
+    // menu surface's colours.
+    let text = match bar_ink {
+        Some(ink) => text.color(ink.text),
+        None => text,
+    };
+    let response = ui.menu_button(text, |ui| {
         ui.set_min_width(200.0);
         ui.spacing_mut().item_spacing.y = 0.0;
         add(ui)
