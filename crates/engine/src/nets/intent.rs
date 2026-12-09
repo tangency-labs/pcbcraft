@@ -217,7 +217,7 @@ fn named_or_null<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -
 
 /// Decode a saved field that is present only when authored; null is refused and the value must be
 /// an object.
-fn present_named<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
+pub(crate) fn present_named<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
     named(de).map(Some)
 }
 

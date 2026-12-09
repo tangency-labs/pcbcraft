@@ -109,6 +109,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::route_quality::ROUTE_QUALITY
             | board::fill::INSPECT_FILL
             | CHECK_DESIGN
+            | board::reference_check::CHECK
             | CHECK_ASSEMBLY
             | EXPORT_FABRICATION
             | EXPORT_ASSEMBLY
@@ -140,6 +141,7 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::PREVIEW_FOOTPRINT_REVISION
             | sources::PREPARE_PART_PUBLICATION
             | sources::PREPARE_PUBLICATION
+            | sources::PREPARE_MODEL_IMPORT
             | check::CHECK
             | sources::lifecycle::LOOKUP
             | sources::lifecycle::INSPECT
