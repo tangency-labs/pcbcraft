@@ -103,8 +103,8 @@ const REVIEW_REFERENCE_BINDINGS: Param = Param {
 };
 const REFERENCE_SIDES: Param = Param {
     name: "references",
-    required: true,
-    summary: "Chosen above/below copper layer and net pairs to compare against the track's layer",
+    required: false,
+    summary: "Chosen above/below copper layer and net pairs for this check only; choose exactly one of profile or references",
     kind: ParamKind::ReferenceSides,
 };
 
@@ -770,7 +770,6 @@ impl ParamKind {
             Self::Relation(kind) => kind.validate(value),
             Self::ReferenceSides if value.is_object() => Ok(()),
             Self::ReferenceSides => Err("must contain an above or below layer/net pair"),
-            Self::ReferenceProfileId => Err("must identify a reference profile by non-nil UUID"),
             Self::ReviewReferenceBindings if value.is_array() => Ok(()),
             Self::ReviewReferenceBindings => Err("must list distinct valid reference binding selectors"),
             Self::ReferenceCopperMethod if value == "zone_fill" => Ok(()),
@@ -957,7 +956,11 @@ impl ParamKind {
             {
                 Ok(())
             }
-            Self::DrawingId | Self::TrackId if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) => Ok(()),
+            Self::DrawingId | Self::TrackId | Self::ReferenceProfileId
+                if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) =>
+            {
+                Ok(())
+            }
             Self::Closed | Self::Locked if value.is_boolean() => Ok(()),
             Self::DragMode => {
                 if matches!(value.as_str(), Some("shove" | "shove_vias" | "walkaround" | "highlight")) {
@@ -1250,6 +1253,7 @@ impl ParamKind {
             }
             Self::DrawingId => Err("must identify a drawing or layer by non-nil UUID"),
             Self::TrackId => Err("must identify a straight track by non-nil UUID"),
+            Self::ReferenceProfileId => Err("must identify a reference profile by non-nil UUID"),
             Self::Closed | Self::Locked => Err("must be a boolean"),
             Self::RoutePosture => Err("must be diagonal or orthogonal"),
             Self::RouteBudget => Err("must be a probe budget from 1 to 65536"),
@@ -3808,7 +3812,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "profile",
                 required: false,
-                summary: "Board-local reference profile UUID whose saved sides to inspect",
+                summary: "Board-local reference profile UUID; choose exactly one of profile or references",
                 kind: ParamKind::ReferenceProfileId,
             },
             Param {

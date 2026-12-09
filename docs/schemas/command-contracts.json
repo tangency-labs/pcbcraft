@@ -5814,8 +5814,7 @@
         "required": [
           "board",
           "track",
-          "expected_revision",
-          "references"
+          "expected_revision"
         ],
         "type": "object"
       }
