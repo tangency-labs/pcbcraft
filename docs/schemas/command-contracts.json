@@ -527,6 +527,14 @@
                   "warning"
                 ],
                 "type": "string"
+              },
+              "symbol.contact.mixed": {
+                "enum": [
+                  "error",
+                  "warning",
+                  "info"
+                ],
+                "type": "string"
               }
             },
             "type": "object"
@@ -7951,6 +7959,10 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "assembly_profile": {
+            "format": "uuid",
+            "type": "string"
+          },
           "board": {
             "format": "uuid",
             "type": "string"
