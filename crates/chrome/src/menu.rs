@@ -73,8 +73,10 @@ pub fn named_choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T
 
 /// Draw a quick action whose label is available to assistive technology.
 /// Disabled actions still show their tooltip and never report a click. The caller runs the action.
+/// The glyph takes `ui`'s palette ([`Tokens::for_ui`]), so on a themed app bar it draws in the
+/// bar's ink.
 pub fn quick_action(ui: &mut Ui, icon: MenuIcon, label: &str, shortcut: &str, enabled: bool) -> Response {
-    let t = Tokens::get();
+    let t = Tokens::for_ui(ui);
     let (_, rect) = ui.allocate_space(vec2(t.space_24, t.control_height));
     let tooltip = if shortcut.is_empty() { label.to_owned() } else { format!("{label} ({shortcut})") };
     let response = crate::controls::glyph_target_with_hover(ui, ui.scope_id().with(("quick_action", label)), rect, label, &tooltip, enabled, false);
@@ -87,7 +89,8 @@ pub fn quick_action(ui: &mut Ui, icon: MenuIcon, label: &str, shortcut: &str, en
     response.on_disabled_hover_text(tooltip)
 }
 
-/// Draw a bordered app bar action with its icon leading the visible label.
+/// Draw a bordered app bar action with its icon leading the visible label. The label and icon
+/// keep the body inks even on a themed app bar, as they sit on the shared button's own surface.
 pub fn labeled_action(ui: &mut Ui, icon: MenuIcon, label: &str) -> Response {
     let t = Tokens::get();
     let text = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(t.font_label), t.text);

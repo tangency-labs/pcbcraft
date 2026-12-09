@@ -68,11 +68,37 @@ pub const SCHEMATIC_BREAK_MARK_RADIUS: f32 = 4.0;
 /// Half the side of the square handles on a selected wire's corners and free ends.
 pub const SCHEMATIC_HANDLE_HALF_SIZE: f32 = 3.0;
 
+/// Inks for the controls drawn directly on the app bar, when a shared theme's bar needs its own
+/// rather than the body inks: SolidCraft 95's white on navy, for example. The bar applies them
+/// only to its own contents ([`Tokens::for_ui`], [`crate::shell::app_bar`]); menus, dropdown
+/// lists, tooltips and windows opened from the bar keep the body palette.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AppBarInk {
+    /// Labels, the brand, the project title and icon glyphs.
+    pub text: Color32,
+    /// Secondary labels: the version and the placeholder project title.
+    pub text_dim: Color32,
+    /// Small marks on the bar, such as the unsaved and Assistant-ready dots.
+    pub accent: Color32,
+    /// Translucent fill behind a hovered menu or text button.
+    pub hover: Color32,
+    /// Translucent fill behind a hovered icon button or window control.
+    pub hover_button: Color32,
+    /// Translucent fill behind an open menu or an active toggle.
+    pub hover_strong: Color32,
+    /// The dividers between groups of controls.
+    pub separator: Color32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tokens {
     /// Background of the title bar that holds the brand and project actions.
     pub app_bar: Color32,
     pub app_bar_tab: Color32,
+    /// The theme's own inks for content drawn on [`Self::app_bar`], when its bar takes them
+    /// (see [`Tokens::themed`]). `None`: the bar uses the body inks, as PCBcraft's own palettes
+    /// and themes whose body text reads on their bar do.
+    pub app_bar_ink: Option<AppBarInk>,
     pub ribbon_tab_text: Color32,
     pub panel: Color32,
     pub panel_header: Color32,
@@ -212,6 +238,7 @@ impl Tokens {
         Self {
             app_bar: Color32::from_rgb(236, 238, 242),
             app_bar_tab: Color32::from_rgb(220, 226, 235),
+            app_bar_ink: None,
             ribbon_tab_text: Color32::from_rgb(20, 69, 123),
             panel: Color32::from_rgb(250, 251, 252),
             panel_header: Color32::from_rgb(236, 238, 242),
@@ -400,6 +427,27 @@ impl Tokens {
         }
     }
 
+    /// The palette for content drawn directly on the app bar: [`Self::app_bar_ink`]'s text, dim
+    /// text, accent and icon-button hover in place of the body ones when the theme gives its bar
+    /// its own inks; otherwise `self` unchanged. Sizes and every other colour stay the same.
+    pub fn on_app_bar(mut self) -> Self {
+        if let Some(ink) = self.app_bar_ink {
+            self.text = ink.text;
+            self.text_dim = ink.text_dim;
+            self.accent = ink.accent;
+            self.hover = ink.hover_button;
+        }
+        self
+    }
+
+    /// The palette for a widget drawn in `ui`: [`Self::on_app_bar`] inside the app bar's own
+    /// `Ui` tree ([`crate::shell::in_app_bar`]), else [`Self::get`]. Menus, dropdown lists and
+    /// tooltips opened from the bar are separate root `Ui`s, so they get the body palette.
+    pub fn for_ui(ui: &egui::Ui) -> Self {
+        let t = Self::get();
+        if crate::shell::in_app_bar(ui) { t.on_app_bar() } else { t }
+    }
+
     /// PCBcraft's own Dark or Light palette for the current base, whatever theme file is applied.
     /// The schematic canvas draws with it, so field text, wires, highlights and selection keep
     /// colours chosen for that canvas rather than a theme's interface text and accent.
@@ -411,8 +459,7 @@ impl Tokens {
     /// accents, fields, the Home page, paged windows and the workspace backdrop take the theme's
     /// tokens. The schematic, stackup material and icon colours stay PCBcraft's own for that base;
     /// the board canvas has its own [`crate::canvas_scheme`], so layer colours keep their meaning
-    /// under any theme. The title bar keeps the theme's colour only when the theme's text reads on
-    /// it; otherwise it uses the panel header.
+    /// under any theme. The app bar takes its colour and inks as `app_bar_inks` describes.
     pub fn themed(dark: bool, theme: &solidcraft_theme::Tokens) -> Self {
         let mut t = if dark { Self::dark() } else { Self::light() };
         t.panel = theme.panel;
@@ -425,7 +472,7 @@ impl Tokens {
         t.hover = theme.hover;
         t.field = theme.field;
         t.error = theme.error;
-        t.app_bar = if solidcraft_theme::contrast_ratio(theme.text, theme.app_bar) >= 4.5 { theme.app_bar } else { theme.panel_header };
+        (t.app_bar, t.app_bar_ink) = app_bar_inks(theme);
         t.app_bar_tab = mix(t.app_bar, theme.border, 0.5);
         t.ribbon_tab_text = theme.form_primary;
         t.file_background = theme.file_background;
@@ -449,6 +496,38 @@ impl Tokens {
         t.backdrop = mix(theme.viewport_top, theme.viewport_bottom, 0.5);
         t
     }
+}
+
+/// A shared theme's app bar fill and, when it needs them, its own inks:
+/// - body text reads on the theme's bar (4.5:1): that bar with the body inks (`None`), as before;
+/// - else the theme's `app_bar_text` reads on it: that bar with [`AppBarInk`] built from the
+///   theme's `app_bar_*` tokens, as SolidCraft draws its bar (SolidCraft 95, Gruvbox Light);
+/// - else the panel header with the body inks.
+///
+/// Dim text is the bar ink a quarter of the way to the bar while it still reads at 4.5:1, and
+/// the accent keeps the theme's when it reads at 3:1 on the bar, else the bar ink. Separators
+/// use SolidCraft's app bar divider mix.
+fn app_bar_inks(theme: &solidcraft_theme::Tokens) -> (Color32, Option<AppBarInk>) {
+    let bar = theme.app_bar;
+    let reads = |ink: Color32, ratio: f64| solidcraft_theme::contrast_ratio(ink, bar) >= ratio;
+    if reads(theme.text, 4.5) {
+        return (bar, None);
+    }
+    if !reads(theme.app_bar_text, 4.5) {
+        return (theme.panel_header, None);
+    }
+    let text = theme.app_bar_text;
+    let soft = mix(text, bar, 0.25);
+    let ink = AppBarInk {
+        text,
+        text_dim: if reads(soft, 4.5) { soft } else { text },
+        accent: if reads(theme.accent, 3.0) { theme.accent } else { text },
+        hover: theme.app_bar_hover,
+        hover_button: theme.app_bar_hover_button,
+        hover_strong: theme.app_bar_hover_strong,
+        separator: mix(bar, theme.app_bar_separator, 0.4),
+    };
+    (bar, Some(ink))
 }
 
 /// Move `from` the fraction `k` of the way to `to`, channel by channel in gamma space, like
@@ -679,10 +758,53 @@ mod tests {
             assert_eq!(canvas(&t), canvas(&base), "{}", theme.id);
             let resolved = theme_files::resolve(theme);
             assert_eq!(t.backdrop, mix(resolved.viewport_top, resolved.viewport_bottom, 0.5), "{}: backdrop is the viewport", theme.id);
-            for surface in [t.panel, t.panel_header, t.field, t.app_bar, t.dialog_body] {
+            for surface in [t.panel, t.panel_header, t.field, t.dialog_body] {
                 assert!(contrast(t.text, surface) >= 3.0, "{}: text {:?} on {surface:?}", theme.id, t.text);
             }
+            // The app bar's contents draw in its own ink, the body text unless the theme gives one.
+            let bar = t.on_app_bar();
+            assert!(contrast(bar.text, t.app_bar) >= 3.0, "{}: app bar text {:?} on {:?}", theme.id, bar.text, t.app_bar);
+            if t.app_bar_ink.is_none() {
+                assert_eq!(bar, t, "{}: a bar without its own ink draws in the body palette", theme.id);
+            }
         }
+    }
+
+    /// SolidCraft 95's black body text does not read on its navy bar, so the bar keeps the navy
+    /// and its contents take the theme's white app bar ink and translucent hovers, as SolidCraft
+    /// draws them; the body palette that menus and popups opened from the bar use is unchanged.
+    /// A theme whose app bar text does not read either keeps the panel header and body inks, and
+    /// one whose body text reads on its bar keeps that bar and the body inks, as before.
+    #[test]
+    fn app_bar_takes_the_themes_own_ink_only_where_body_text_does_not_read() {
+        install_themes();
+        let sc95 = theme_files::find("solidcraft-95", &[]).expect("SolidCraft 95 is built in");
+        let resolved = theme_files::resolve(sc95);
+        let t = Tokens::themed(sc95.base.is_dark(), &resolved);
+        assert_eq!(t.app_bar, Color32::from_rgb(0x00, 0x00, 0x80), "the navy bar");
+        let ink = t.app_bar_ink.expect("SolidCraft 95's bar has its own ink");
+        assert_eq!(ink.text, Color32::WHITE);
+        let hovers = (resolved.app_bar_hover, resolved.app_bar_hover_button, resolved.app_bar_hover_strong);
+        assert_eq!((ink.hover, ink.hover_button, ink.hover_strong), hovers);
+        let bar = t.on_app_bar();
+        assert_eq!((bar.text, bar.hover), (Color32::WHITE, ink.hover_button));
+        assert!(contrast(bar.text_dim, t.app_bar) >= 4.5, "dim bar text reads");
+        assert!(contrast(bar.accent, t.app_bar) >= 3.0, "the unsaved and ready dots show");
+        for fill in [ink.hover, ink.hover_button, ink.hover_strong] {
+            assert!(contrast(ink.text, t.app_bar.blend(fill)) >= 4.5, "bar text on hover {fill:?}");
+        }
+        assert_eq!((t.text, t.hover, t.accent), (resolved.text, resolved.hover, resolved.accent), "body palette unchanged");
+
+        let mut unreadable = resolved;
+        unreadable.app_bar_text = unreadable.text;
+        let t = Tokens::themed(false, &unreadable);
+        assert_eq!((t.app_bar, t.app_bar_ink), (unreadable.panel_header, None), "fallback to the panel header");
+        assert_eq!(t.on_app_bar(), t);
+
+        let nord = theme_files::find("nord", &[]).expect("Nord is built in");
+        let resolved = theme_files::resolve(nord);
+        let t = Tokens::themed(nord.base.is_dark(), &resolved);
+        assert_eq!((t.app_bar, t.app_bar_ink), (resolved.app_bar, None), "body text reads on Nord's bar");
     }
 
     /// Applying a theme file gives both PCBcraft's chrome and the shared toolkit its colours;

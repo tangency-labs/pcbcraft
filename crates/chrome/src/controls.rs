@@ -373,6 +373,8 @@ pub fn glyph_target(ui: &mut Ui, id: egui::Id, bounds: egui::Rect, label: &str, 
 /// Draw a host-identified icon target whose single tooltip is `hover_text`. The toolkit renders the
 /// tooltip from the chrome label, so callers that would otherwise stack a second `on_hover_text`
 /// pass their full text here. The accessible and automation names always stay the plain `label`.
+/// On an app bar whose theme gives it its own inks ([`crate::shell::app_bar_ink`]) the target
+/// is drawn by [`app_bar_glyph_target`] instead, so hover and selection read on the bar.
 pub fn glyph_target_with_hover(
     ui: &mut Ui,
     id: egui::Id,
@@ -382,6 +384,9 @@ pub fn glyph_target_with_hover(
     enabled: bool,
     selected: bool,
 ) -> Response {
+    if let Some(ink) = crate::shell::app_bar_ink(ui) {
+        return app_bar_glyph_target(ui, id, bounds, label, hover_text, enabled, selected, ink);
+    }
     let response = kit::panel_host_control(
         ui,
         id,
@@ -402,6 +407,48 @@ pub fn glyph_target_with_hover(
     response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, enabled, label));
     crate::automation::publish_enabled(ui, &response, format!("button:{label}"), enabled);
     response
+}
+
+/// The app bar form of [`glyph_target_with_hover`], for a theme whose bar has its own inks: the
+/// same hit target, names and single tooltip, with SolidCraft's translucent app bar fills (the
+/// strong one while `selected`, the button one while hovered) and a focus ring in the bar's ink.
+/// A disabled target, or one in a disabled `Ui`, senses hover only and never reports a click.
+#[allow(clippy::too_many_arguments)]
+pub fn app_bar_glyph_target(
+    ui: &mut Ui,
+    id: egui::Id,
+    bounds: egui::Rect,
+    label: &str,
+    hover_text: &str,
+    enabled: bool,
+    selected: bool,
+    ink: crate::theme::AppBarInk,
+) -> Response {
+    use kit::BackingTooltipExt as _;
+    let t = crate::Tokens::get();
+    let active = enabled && ui.is_enabled();
+    let response = ui.interact(bounds, id, if active { egui::Sense::click() } else { egui::Sense::hover() });
+    let fill = if selected {
+        Some(ink.hover_strong)
+    } else if active && response.hovered() {
+        Some(ink.hover_button)
+    } else {
+        None
+    };
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(bounds));
+    let paint_bounds = bounds.shrink(t.space_2.min(bounds.width() / 2.0).min(bounds.height() / 2.0));
+    if let Some(fill) = fill {
+        painter.rect_filled(paint_bounds, t.control_radius, fill);
+    }
+    if response.has_focus() {
+        painter.rect_stroke(paint_bounds, t.radius_sm, egui::Stroke::new(1.5, ink.text), egui::StrokeKind::Inside);
+    }
+    if active && response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, enabled, label));
+    crate::automation::publish_enabled(ui, &response, format!("button:{label}"), enabled);
+    response.backing_on_hover_text(hover_text)
 }
 
 /// A host-identified choice menu rendered by the shared dropdown. The app supplies typed rows

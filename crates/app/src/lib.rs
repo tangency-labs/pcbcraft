@@ -267,7 +267,7 @@ fn display_version() -> String {
 fn utilities(ui: &mut Ui, width: f32, assistant: Option<(bool, bool)>, update: Option<&str>) -> Utilities {
     let mut picked = Utilities::default();
     if width >= 950.0 {
-        ui.label(dim(format!("v{}", display_version())));
+        ui.label(shell::dim_in(ui, format!("v{}", display_version())));
         ui.add_space(Tokens::get().space_8);
         if menu::labeled_action(ui, MenuIcon::Bug, "Report a bug").clicked() {
             picked.help = Some(Help::Report);
