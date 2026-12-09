@@ -2530,7 +2530,7 @@ fn mcp_can_disable_automatic_healing_and_heal_later() {
 }
 
 /// MCP previews a wire cleanup without editing, applies the same routes and undoes them in
-/// one step.
+/// one step. Both replies list no obstructed wires.
 #[test]
 fn mcp_previews_and_applies_wire_cleanup() {
     let mut server = server();
@@ -2547,9 +2547,11 @@ fn mcp_previews_and_applies_wire_cleanup() {
     assert_eq!(report["wire_cleanup"]["before"]["bends"], 4);
     assert_eq!(report["wire_cleanup"]["after"], json!({"bends":0,"crossings":0,"length_nm":12_700_000}));
     assert_eq!(report["wire_cleanup"]["wires"][0]["after"], json!([p(0, 0), p(10, 0)]));
+    assert_eq!(report["wire_cleanup"]["obstructed"], json!([]));
     assert_eq!(body(&call(&mut server, "inspect_project", json!({})))["project"], drawn["project"]);
     let cleaned = body(&call(&mut server, "execute", json!({"command":clean,"params":{"items":items,"expected_revision":drawn["revision"]}})));
     assert_eq!(cleaned["project"]["schematic"]["wires"][0]["bends"], json!([]));
+    assert_eq!(cleaned["wire_cleanup"], json!({"obstructed":[]}));
     let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
     assert_eq!(undone["project"], drawn["project"]);
 }

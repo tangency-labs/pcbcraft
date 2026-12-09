@@ -71,6 +71,24 @@ pub struct Cleanup {
     pub before: Totals,
     pub after: Totals,
     pub wires: Vec<Reroute>,
+    /// Selected wires that, after cleanup, still pass through or along a symbol body or over a
+    /// pin they do not end on (see [`Project::wire_obstructions`]).
+    pub obstructed: Vec<Obstruction>,
+}
+
+/// One selected wire that still runs through or along a symbol body, or over one of its pins.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Obstruction {
+    #[serde(rename = "id", serialize_with = "wire_id")]
+    pub wire: u64,
+    /// The `symbol-N` identity of the symbol in the way.
+    pub symbol: String,
+    /// The symbol's displayed reference, such as `R1`, when it belongs to a part.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    /// The pin number the wire passes over; absent when the wire runs through or along the body.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
 }
 
 /// An axis-aligned box a route must not enter; touching its edge is allowed.
@@ -125,6 +143,26 @@ impl Obstacle {
     }
 }
 
+/// The box of a label's drawn glyph alone, without its name: a bus label's stub and width
+/// slash, two grid steps along its rotation, or a global label's flag, which extends from its
+/// anchor along its rotation and is sized for the default name height. A local label has no
+/// glyph. A hidden name leaves the glyph in place.
+fn label_glyph(label: &Label) -> Option<Obstacle> {
+    let turn = |x: i64, y: i64| match label.rotation {
+        90 => (y, -x),
+        180 => (-x, -y),
+        270 => (-y, x),
+        _ => (x, y),
+    };
+    let at = |(x, y): (i64, i64)| Point { x_nm: label.at.x_nm.saturating_add(x), y_nm: label.at.y_nm.saturating_add(y) };
+    let width = label.name.chars().count() as i64 * GRID_NM * 6 / 10;
+    match label.style {
+        Style::Local => None,
+        Style::Bus => Some(Obstacle::new(at(turn(0, -GRID_NM * 4 / 10)), at(turn(GRID_NM * 2, GRID_NM * 4 / 10)))),
+        Style::Global => Some(Obstacle::new(at(turn(0, -GRID_NM * 9 / 10)), at(turn(width + GRID_NM * 14 / 10, GRID_NM * 9 / 10)))),
+    }
+}
+
 /// The box a named-net label's glyph and name occupy, following the canvas layout. Without
 /// authored text a local or bus name sits one grid above its anchor and reads horizontally away
 /// from it; a bus stub and width slash extend two grid steps along the label's rotation, and a
@@ -163,17 +201,12 @@ fn label_box(label: &Label) -> Option<Obstacle> {
             Obstacle::new(at((x, y - GRID_NM / 2)), at((x + reach, y + GRID_NM / 2)))
         })
     };
-    match label.style {
-        Style::Local if hidden => None,
-        Style::Local => Some(local_name()),
-        Style::Bus => {
-            let stub = Obstacle::new(at(turn(0, -GRID_NM * 4 / 10)), at(turn(GRID_NM * 2, GRID_NM * 4 / 10)));
-            Some(if hidden { stub } else { stub.union(local_name()) })
-        }
-        Style::Global => {
-            let flag = Obstacle::new(at(turn(0, -GRID_NM * 9 / 10)), at(turn(width + GRID_NM * 14 / 10, GRID_NM * 9 / 10)));
-            Some(authored(turn(width / 2 + GRID_NM, 0)).map_or(flag, |name| flag.union(name)))
-        }
+    match (label.style, label_glyph(label)) {
+        (Style::Local, _) if hidden => None,
+        (Style::Local, _) => Some(local_name()),
+        (Style::Bus, Some(stub)) => Some(if hidden { stub } else { stub.union(local_name()) }),
+        (Style::Global, Some(flag)) => Some(authored(turn(width / 2 + GRID_NM, 0)).map_or(flag, |name| flag.union(name))),
+        (_, None) => None,
     }
 }
 
@@ -247,6 +280,10 @@ impl Score {
 /// The fixed surroundings every candidate route of one cleanup is judged against.
 struct Scene {
     obstacles: Vec<Obstacle>,
+    /// The drawn shapes among `obstacles`: symbol boxes and bodies, sheet symbols and label
+    /// glyphs. Label names are estimated text and are left out. Leaving one of these, or a pin
+    /// in `contacts`, is worth a costlier route; see [`revert_costlier`].
+    firm: Vec<Obstacle>,
     /// Pins and hierarchy anchors without a named-net contact: a route may end on one but
     /// never pass over it.
     contacts: Vec<Point>,
@@ -277,7 +314,9 @@ impl Scene {
             let size = project.sheet_symbol_size(block);
             Obstacle::new(block.at, Point { x_nm: block.at.x_nm.saturating_add(size.x_nm), y_nm: block.at.y_nm.saturating_add(size.y_nm) }).outlined()
         });
-        let obstacles = symbols.chain(sheets).chain(project.net_labels.iter().filter_map(label_box)).collect();
+        let drawn: Vec<Obstacle> = symbols.chain(sheets).collect();
+        let firm = drawn.iter().copied().chain(project.net_labels.iter().filter_map(label_glyph)).collect();
+        let obstacles = drawn.into_iter().chain(project.net_labels.iter().filter_map(label_box)).collect();
         let anchors: Vec<Point> = project
             .net_labels
             .iter()
@@ -295,7 +334,7 @@ impl Scene {
             .filter(|at| !joined.contains(&(at.x_nm, at.y_nm)))
             .collect();
         let tips = project.bus_entry_wire_ends().collect();
-        Self { obstacles, contacts, anchors, joined, tips }
+        Self { obstacles, firm, contacts, anchors, joined, tips }
     }
 
     /// The part of the scene a route inside the box `low..=high` can meet: obstacles reaching
@@ -309,6 +348,7 @@ impl Scene {
         let anchors: Vec<Point> = self.anchors.iter().copied().filter(inside).collect();
         Self {
             obstacles: self.obstacles.iter().copied().filter(reaches).collect(),
+            firm: self.firm.iter().copied().filter(reaches).collect(),
             contacts: self.contacts.iter().copied().filter(inside).collect(),
             joined: anchors.iter().map(|at| (at.x_nm, at.y_nm)).collect(),
             anchors,
@@ -326,21 +366,130 @@ impl Scene {
     /// passes over a foreign pin, touches another route's end or corner, puts a bend on
     /// another route, or runs along one: healing would later join such contacts.
     fn score(&self, path: &[Point], others: &[&[Point]]) -> Score {
-        let (a, b) = (path[0], path[path.len() - 1]);
-        let own = |at: Point| at == a || at == b;
-        let inner = &path[1..path.len() - 1];
-        let blocked = self
-            .obstacles
-            .iter()
-            .any(|obstacle| !obstacle.contains(a) && !obstacle.contains(b) && path.windows(2).any(|leg| obstacle.blocks(leg[0], leg[1])))
-            || self.contacts.iter().any(|at| !own(*at) && path_contains_point(path, *at))
-            || others.iter().any(|other| {
-                other.iter().any(|at| !own(*at) && path_contains_point(path, *at))
-                    || inner.iter().any(|at| path_contains_point(other, *at))
-                    || path.windows(2).any(|leg| other.windows(2).any(|run| heal::overlap(leg, run).is_some()))
-            });
+        let blocked = enters(&self.obstacles, path) || self.passes_contact(path) || others.iter().any(|other| touches(path, other));
         Score::new(blocked, others.iter().map(|other| crossings(path, other, &self.joined)).sum(), bends(path), length(path))
     }
+
+    /// Whether a route enters a drawn shape ([`Self::firm`]) that does not hold one of its own
+    /// ends, or passes over a pin or hierarchy anchor it does not end on.
+    fn firmly_blocked(&self, path: &[Point]) -> bool {
+        enters(&self.firm, path) || self.passes_contact(path)
+    }
+
+    /// Whether a route passes over a pin or hierarchy anchor other than at its own ends.
+    fn passes_contact(&self, path: &[Point]) -> bool {
+        let (a, b) = (path[0], path[path.len() - 1]);
+        self.contacts.iter().any(|at| *at != a && *at != b && path_contains_point(path, *at))
+    }
+}
+
+/// Whether a route enters one of the boxes, skipping a box that holds one of the route's ends.
+fn enters(obstacles: &[Obstacle], path: &[Point]) -> bool {
+    let (a, b) = (path[0], path[path.len() - 1]);
+    obstacles.iter().any(|obstacle| !obstacle.contains(a) && !obstacle.contains(b) && path.windows(2).any(|leg| obstacle.blocks(leg[0], leg[1])))
+}
+
+/// Whether a route makes a contact with another route that healing would join: one of the
+/// other's points lies on it away from its own ends, one of its corners lies on the other,
+/// or a leg runs along one of the other's legs. Crossings are not contacts.
+fn touches(path: &[Point], other: &[Point]) -> bool {
+    let (a, b) = (path[0], path[path.len() - 1]);
+    other.iter().any(|at| *at != a && *at != b && path_contains_point(path, *at))
+        || path[1..path.len() - 1].iter().any(|at| path_contains_point(other, *at))
+        || path.windows(2).any(|leg| other.windows(2).any(|run| heal::overlap(leg, run).is_some()))
+}
+
+/// Whether two optional route boxes overlap or touch.
+fn meets(a: Option<(Point, Point)>, b: Option<(Point, Point)>) -> bool {
+    match (a, b) {
+        (Some((low, high)), Some((min, max))) => min.x_nm <= high.x_nm && max.x_nm >= low.x_nm && min.y_nm <= high.y_nm && max.y_nm >= low.y_nm,
+        _ => false,
+    }
+}
+
+/// The weighted cost of one wire's `route` among the current `routes`: its length and bends
+/// plus its crossings with every other wire whose box meets the route's, weighted as in
+/// [`Score`]. Reverting or redrawing that wire changes the selection's weighted total by
+/// exactly the change in this cost, because the totals count each of its crossings once.
+/// Each comparison is charged to `budget`; `None` when the budget runs out.
+fn wire_cost(
+    scene: &Scene,
+    routes: &[Vec<Point>],
+    boxes: &[Option<(Point, Point)>],
+    index: usize,
+    route: &[Point],
+    budget: &mut usize,
+) -> Option<i64> {
+    let frame = bounds(route.iter().copied());
+    let mut crossed = 0;
+    for (other, path) in routes.iter().enumerate() {
+        if other != index && path.len() >= 2 && meets(frame, boxes[other]) {
+            *budget = budget.checked_sub(route.len().saturating_mul(path.len()))?;
+            crossed += crossings(route, path, &scene.joined);
+        }
+    }
+    Some(Score::new(false, crossed, bends(route), length(route)).cost_nm)
+}
+
+/// One bounded pass after the rounds of redrawing: put back the original route of each
+/// redrawn wire whose new route raises the selection's weighted cost, largest increase first.
+/// A wire whose original route entered a drawn shape or passed over a pin ([`Scene::firmly_blocked`])
+/// and whose new route leaves it keeps the new route whatever it costs; leaving such a shape
+/// ranks ahead of cost. A new route that still enters one is weighed like any other. A revert
+/// that would touch or run along another redrawn wire's current route is skipped, because
+/// healing would join them. Each redrawn wire is weighed in at most two rounds, so the pass
+/// stays linear in the selection. Returns whether any kept route left a drawn shape or pin. Refused with `dense`
+/// when the work bound runs out.
+fn revert_costlier(
+    scene: &Scene,
+    chosen: &[usize],
+    original: &[Vec<Point>],
+    routes: &mut [Vec<Point>],
+    boxes: &mut [Option<(Point, Point)>],
+    budget: &mut usize,
+    dense: impl Fn() -> CommandError,
+) -> Result<bool, CommandError> {
+    let mut cleared = false;
+    let mut suspects = Vec::new();
+    for &index in chosen.iter().filter(|&&index| routes[index] != original[index]) {
+        let path = &original[index];
+        *budget = budget
+            .checked_sub((path.len() + routes[index].len()).saturating_mul(scene.firm.len().saturating_add(scene.contacts.len())))
+            .ok_or_else(&dense)?;
+        if scene.firmly_blocked(path) && !scene.firmly_blocked(&routes[index]) {
+            cleared = true;
+            continue;
+        }
+        let now = wire_cost(scene, routes, boxes, index, &routes[index], budget).ok_or_else(&dense)?;
+        let was = wire_cost(scene, routes, boxes, index, path, budget).ok_or_else(&dense)?;
+        if now > was {
+            suspects.push((now - was, index));
+        }
+    }
+    // Largest increase first; equal increases in wire order.
+    suspects.sort_by_key(|&(increase, index)| (std::cmp::Reverse(increase), index));
+    for (_, index) in suspects {
+        let path = &original[index];
+        let frame = bounds(path.iter().copied());
+        let mut clash = false;
+        for (other, route) in routes.iter().enumerate() {
+            if other != index && route.len() >= 2 && route != &original[other] && meets(frame, boxes[other]) {
+                *budget = budget.checked_sub(path.len().saturating_mul(route.len())).ok_or_else(&dense)?;
+                clash |= touches(path, route);
+            }
+        }
+        if clash {
+            continue;
+        }
+        // Earlier reverts may have changed this wire's crossings; weigh it again.
+        let now = wire_cost(scene, routes, boxes, index, &routes[index], budget).ok_or_else(&dense)?;
+        let was = wire_cost(scene, routes, boxes, index, path, budget).ok_or_else(&dense)?;
+        if was < now {
+            routes[index] = path.clone();
+            boxes[index] = frame;
+        }
+    }
+    Ok(cleared)
 }
 
 /// Grid lines within the margin around `low..=high`; when capped, those nearest the middle.
@@ -382,7 +531,11 @@ impl Project {
     /// through them, and through exactly the bus entry wire ends it already runs through, so no
     /// entry changes the net it reaches. Bus labels remain drawn obstacles but make no
     /// electrical contact. A wire
-    /// with no better route keeps its drawing. Unselected
+    /// with no better route keeps its drawing. After the rounds of redrawing,
+    /// one bounded pass puts back original routes that make the selection's weighted cost
+    /// higher, and when the total is still higher and no wire left a drawn shape or pin, every
+    /// wire keeps its drawing. [`Cleanup::obstructed`] lists the selected wires still through a
+    /// symbol body or over a pin after all that. Unselected
     /// wires are fixed. The selection must name one to [`MAX_WIRES`] existing wires and
     /// nothing else; a selection in a region too dense to compare within the work bound is
     /// refused as a whole.
@@ -469,6 +622,7 @@ impl Project {
                 break;
             }
         }
+        let cleared = revert_costlier(&scene, &chosen, &original, &mut routes, &mut boxes, &mut budget, dense)?;
         // Only routes whose boxes meet can cross; those comparisons share the work bound.
         let mut totals = |routes: &[Vec<Point>], boxes: &[Option<(Point, Point)>]| -> Result<Totals, CommandError> {
             let mut totals = Totals::default();
@@ -489,12 +643,105 @@ impl Project {
             }
             Ok(totals)
         };
+        let before = totals(&original, &frames)?;
+        let mut after = totals(&routes, &boxes)?;
+        let weighted = |totals: &Totals| Score::new(false, totals.crossings, totals.bends, totals.length_nm).cost_nm;
+        // Backstop for reverts the pass had to skip: unless a wire left a drawn shape or pin,
+        // the selection never ends up costlier than it was drawn.
+        if !cleared && weighted(&after) > weighted(&before) {
+            routes.clone_from(&original);
+            after = before;
+        }
         let wires = chosen
             .iter()
             .filter(|&&index| routes[index] != original[index])
             .map(|&index| Reroute { wire: self.wires[index].ordinal, before: original[index].clone(), after: routes[index].clone() })
             .collect();
-        Ok(Cleanup { before: totals(&original, &frames)?, after: totals(&routes, &boxes)?, wires })
+        let obstructed = self.obstructions(&chosen, &routes, &scene.joined, &mut budget).ok_or_else(dense)?;
+        Ok(Cleanup { before, after, wires, obstructed })
+    }
+
+    /// List the selected wires that still pass through or along a symbol body as drawn now, or
+    /// over a pin they do not end on, in wire order and then symbol order; a wire's body
+    /// entry comes before its pins. A leg running along the body's outline counts only when
+    /// neither of its ends is one of the wire's ends, so a wire leaving a pin on the outline is
+    /// not listed. A pin on a single-net label or power terminal anchor is a
+    /// connection and is not listed. Unlike routing, a body that holds one of the wire's ends is
+    /// still listed. The selection is checked as for [`Self::wire_cleanup`]. Refused when the
+    /// work bound runs out, which cleanup of the same selection would also refuse.
+    pub fn wire_obstructions(&self, items: &Selection) -> Result<Vec<Obstruction>, CommandError> {
+        if items.wires.is_empty() || items.len() != items.wires.len() {
+            return Err(CommandError::InvalidParams("select one or more wires to clean up".into()));
+        }
+        if items.wires.len() > MAX_WIRES {
+            return Err(CommandError::CapExceeded(format!("clean up at most {MAX_WIRES} wires at once")));
+        }
+        let mut chosen = Vec::new();
+        for id in &items.wires {
+            chosen.push(
+                self.wires.iter().position(|wire| wire.id() == *id).ok_or_else(|| CommandError::NotFound("selected wire does not exist".into()))?,
+            );
+        }
+        chosen.sort_unstable();
+        chosen.dedup();
+        let routes: Vec<Vec<Point>> = self.wires.iter().map(|wire| self.wire_path(wire)).collect();
+        let joined = Scene::new(self).joined;
+        let mut budget = WORK_BUDGET;
+        self.obstructions(&chosen, &routes, &joined, &mut budget)
+            .ok_or_else(|| CommandError::Unavailable("too many wires near this selection to clean up at once; select fewer wires".into()))
+    }
+
+    /// The obstructions of the wires at `chosen` drawn along `routes` (see
+    /// [`Self::wire_obstructions`]), skipping pins at the `joined` anchors. Each leg checked
+    /// against a body and each point checked against a pin is charged to `budget`; `None` when
+    /// it runs out.
+    fn obstructions(&self, chosen: &[usize], routes: &[Vec<Point>], joined: &BTreeSet<(i64, i64)>, budget: &mut usize) -> Option<Vec<Obstruction>> {
+        let symbols: Vec<_> = self
+            .symbols
+            .iter()
+            .map(|symbol| {
+                let body = crate::schematic_pdf::body_extent(symbol, &symbol.unit_definition().drawing);
+                let pins: Vec<(Point, &str)> = symbol
+                    .pins()
+                    .into_iter()
+                    .zip(symbol.unit_definition().pins())
+                    .filter(|(at, _)| !joined.contains(&(at.x_nm, at.y_nm)))
+                    .map(|(at, pin)| (at, pin.number.as_str()))
+                    .collect();
+                (symbol, body.map(|[low, high]| Obstacle::new(low, high).outlined()), pins)
+            })
+            .collect();
+        let mut found = Vec::new();
+        for &index in chosen {
+            let path = &routes[index];
+            if path.len() < 2 {
+                continue;
+            }
+            let (a, b) = (path[0], path[path.len() - 1]);
+            for (symbol, body, pins) in &symbols {
+                *budget = budget.checked_sub(path.len().saturating_mul(pins.len().saturating_add(1)))?;
+                let entry = |pin: Option<&str>| Obstruction {
+                    wire: self.wires[index].ordinal,
+                    symbol: symbol.id(),
+                    reference: self.component(symbol).map(|part| symbol.display_reference(part.reference())),
+                    pin: pin.map(str::to_owned),
+                };
+                let own = |at: Point| at == a || at == b;
+                let crosses = |body: &Obstacle| {
+                    let inside = Obstacle { outlined: false, ..*body };
+                    path.windows(2).any(|leg| inside.blocks(leg[0], leg[1]) || (body.blocks(leg[0], leg[1]) && !own(leg[0]) && !own(leg[1])))
+                };
+                if body.as_ref().is_some_and(crosses) {
+                    found.push(entry(None));
+                }
+                for (at, number) in pins {
+                    if !own(*at) && path_contains_point(path, *at) {
+                        found.push(entry(Some(*number)));
+                    }
+                }
+            }
+        }
+        Some(found)
     }
 
     /// Apply a cleanup planned on this same project: each listed wire takes its new bends.
@@ -523,6 +770,18 @@ impl Session {
         let view = project.for_sheet(target).ok_or_else(|| CommandError::NotFound("unknown sheet ID".into()))?;
         let items = Selection::parse(&params["items"]).ok_or_else(|| CommandError::InvalidParams("invalid wire selection".into()))?;
         Ok(json!({"revision": self.revision(), "wire_cleanup": view.wire_cleanup(&items)?}))
+    }
+
+    /// The `wire_cleanup` part of the [`CLEAN_UP`] reply, read after the cleanup was applied:
+    /// `obstructed` lists the selected wires that still pass through or along a symbol body or
+    /// over a pin, on the target sheet as drawn now. Because apply commits exactly the routes
+    /// the preview reports, this equals the preview's `obstructed` list.
+    pub(crate) fn wire_cleanup_reply(&self, params: &Value) -> Result<Value, CommandError> {
+        let project = self.open_project()?;
+        let target = project.resolve_sheet(params.get("sheet").and_then(Value::as_str))?;
+        let view = project.for_sheet(target).ok_or_else(|| CommandError::NotFound("unknown sheet ID".into()))?;
+        let items = Selection::parse(&params["items"]).ok_or_else(|| CommandError::InvalidParams("invalid wire selection".into()))?;
+        Ok(json!({"obstructed": view.wire_obstructions(&items)?}))
     }
 
     /// Reroute the selected wires exactly as [`PREVIEW`] reports at the caller's revision, as
