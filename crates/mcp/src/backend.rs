@@ -426,6 +426,22 @@ impl Headless {
     pub(crate) fn with_command_api(api_version: u32, deprecations: &'static [Deprecation]) -> Self {
         Self { api_version, deprecations, ..Self::default() }
     }
+
+    /// Open a validated snapshot in this existing session, preserving its monotonic revision
+    /// counter, scope, libraries and installed file writers.
+    pub fn open_snapshot(&mut self, project: std::sync::Arc<Project>) {
+        self.session.open_snapshot(project);
+    }
+
+    /// Check occupancy without inspecting or traversing the open project.
+    pub fn has_project(&self) -> bool {
+        self.session.project().is_some()
+    }
+
+    /// Return the current session revision without inspecting the project.
+    pub fn revision(&self) -> u64 {
+        self.session.revision()
+    }
 }
 
 impl Backend for Headless {
@@ -565,6 +581,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::board::arc::SET_ARCS
                         | pcbcraft_engine::board::arc::TRANSFORM_ARCS
                         | pcbcraft_engine::MERGE_TRACKS
+                        | pcbcraft_engine::EDIT_OUTLINE_CORNERS
                         | pcbcraft_engine::REPLACE_TRACK_PATH
                         | pcbcraft_engine::board::teardrop::EDIT_TEARDROPS
                         | pcbcraft_engine::netlist::EXPORT_NETLIST
