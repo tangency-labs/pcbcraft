@@ -5050,6 +5050,111 @@ fn net_highlight_respects_copper_layer_visibility() {
     assert_eq!(h.state().session.revision(), revision);
 }
 
+/// Active-layer copper is painted above other layers: with Bottom active, a Top land under a
+/// Bottom track is painted before that track, and switching to Top reverses the order. Dim
+/// inactive layers fades only copper off the active layer, which stays selectable. With a Top
+/// pour, an inactive Bottom track is painted beneath the active fill and Top tracks above it.
+#[test]
+fn active_layer_copper_paints_above_and_dims_inactive_copper() {
+    let mut h = routable();
+    let line = airwires(&h)[0].clone();
+    let a = line.from.position;
+    let (top, bottom) = (layer_named(&h, "Top"), layer_named(&h, "Bottom"));
+    let across = [Point { x_nm: a.x_nm - 1_270_000, y_nm: a.y_nm }, Point { x_nm: a.x_nm + 1_270_000, y_nm: a.y_nm }];
+    let beside = [Point { x_nm: 0, y_nm: 2_540_000 }, Point { x_nm: 7_620_000, y_nm: 2_540_000 }];
+    for (layer, path) in [(&bottom, across), (&top, beside)] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":250_000,"points":path,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.state_mut().views.active.board.set_layer(&bottom, true, None);
+    h.run();
+    let scheme = pcbcraft_chrome::canvas_scheme::active();
+    let (front, back) = (scheme.copper_front, scheme.copper_back);
+    let dim = |color| pcbcraft_chrome::board::copper_emphasis(color, Some(false));
+    // Paint positions of the Top land at `a` and of the Bottom track across it.
+    let order = |h: &Harness<'_, PcbApp>, land: egui::Color32, track: egui::Color32| {
+        let (pad, start) = (at(h, a), at(h, across[0]));
+        let shapes = &h.output().shapes;
+        let land = shapes.iter().position(|shape| match &shape.shape {
+            egui::Shape::Path(path) => path.fill == land && egui::Rect::from_points(&path.points).contains(pad),
+            _ => false,
+        });
+        let track = shapes.iter().position(|shape| match &shape.shape {
+            egui::Shape::LineSegment { points, stroke } => stroke.color == track && points[0].distance(start) < 0.001,
+            _ => false,
+        });
+        (land.expect("the Top land is painted"), track.expect("the Bottom track is painted"))
+    };
+    let (land, track) = order(&h, front, back);
+    assert!(land < track, "the inactive Top land is painted beneath the active Bottom track");
+    assert!(track_has_color(&h, beside, front), "copper keeps full strength until dimming is on");
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    let revision = h.state().session.revision();
+    h.state_mut().run_window_command(&ctx, "view.set_dim_inactive_layers", &json!({"view":view,"dim":true})).unwrap();
+    h.run();
+    assert!(track_has_color(&h, beside, dim(front)));
+    assert!(track_has_color(&h, across, back), "active copper keeps its color");
+    let (land, track) = order(&h, dim(front), back);
+    assert!(land < track, "the dimmed land stays visible beneath active copper");
+    h.state_mut().views.active.board.set_layer(&top, true, None);
+    h.run();
+    assert!(track_has_color(&h, beside, front));
+    let (land, track) = order(&h, front, dim(back));
+    assert!(track < land, "the active Top land is painted above the inactive Bottom track");
+    h.state_mut().views.active.board.set_layer(&bottom, true, None);
+    h.run();
+    let id = tracks(&h).iter().find(|track| track.layer.to_string() == top).unwrap().id;
+    let pick = at(&h, Point { x_nm: 3_810_000, y_nm: 2_540_000 });
+    click_canvas_at(&mut h, pick);
+    assert_eq!(h.state().views.active.board.tracks.selected, BTreeSet::from([id]), "dimmed copper stays selectable");
+    assert_eq!(h.state().session.revision(), revision);
+
+    // A Top pour on the airwire's net: with Top active, the Bottom track lies beneath the fill.
+    h.state_mut().run_window_command(&ctx, "view.set_dim_inactive_layers", &json!({"view":view,"dim":false})).unwrap();
+    h.state_mut().views.active.board.tracks.selected.clear();
+    h.state_mut().views.active.board.set_layer(&top, true, None);
+    let (outline, target) = {
+        let project = h.state().session.project().unwrap();
+        let board = project.board_view(project.board_target().unwrap()).unwrap();
+        let pad = format!("{}:{}", line.from.footprint, line.from.pad.inspect()["pad"].as_str().unwrap());
+        let outline = board.layers().iter().find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline).unwrap().id;
+        (outline, board.net_class_target_for_copper(&pad).unwrap().unwrap())
+    };
+    let area = [[-4_000_000, -4_000_000], [14_000_000, -4_000_000], [14_000_000, 6_000_000], [-4_000_000, 6_000_000]]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    for (command, mut params) in [
+        (pcbcraft_engine::ADD_DRAWING, json!({"layer":outline,"points":area,"closed":true})),
+        (pcbcraft_engine::board::zones::ADD_ZONE, json!({"target":target,"layer":top,"points":area})),
+    ] {
+        params["expected_revision"] = json!(h.state().session.revision());
+        h.state_mut().run(command, &params);
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+    h.run();
+    let fill = front.gamma_multiply(0.32);
+    let (bottom_start, top_start) = (at(&h, across[0]), at(&h, beside[0]));
+    let shapes = &h.output().shapes;
+    let position = |matches: &dyn Fn(&egui::Shape) -> bool| shapes.iter().position(|shape| matches(&shape.shape));
+    let fill = position(&|shape: &egui::Shape| match shape {
+        egui::Shape::Mesh(mesh) => !mesh.vertices.is_empty() && mesh.vertices.iter().all(|vertex| vertex.color == fill),
+        _ => false,
+    });
+    let under = position(&|shape: &egui::Shape| match shape {
+        egui::Shape::LineSegment { points, stroke } => stroke.color == back && points[0].distance(bottom_start) < 0.001,
+        _ => false,
+    });
+    let over = position(&|shape: &egui::Shape| match shape {
+        egui::Shape::LineSegment { points, stroke } => stroke.color == front && points[0].distance(top_start) < 0.001,
+        _ => false,
+    });
+    let (fill, under, over) = (fill.expect("the Top fill is painted"), under.expect("Bottom track"), over.expect("Top track"));
+    assert!(under < fill, "the inactive Bottom track is painted beneath the active Top fill");
+    assert!(fill < over, "active Top tracks are painted above their fill");
+}
+
 /// Routing from a track body joins it at the projected point. An island without a named net
 /// stays bright through the draft and unrelated copper returns to normal after cancellation.
 #[test]
