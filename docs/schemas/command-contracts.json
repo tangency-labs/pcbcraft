@@ -13105,6 +13105,23 @@
         "type": "object"
       }
     },
+    "pcb.matching_group_report": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "group": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "pcb.measure_routes": {
       "params": {
         "additionalProperties": false,
@@ -29572,6 +29589,36 @@
           "view",
           "panel",
           "position"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.set_ratsnest_net": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "hide",
+              "show",
+              "only",
+              "all"
+            ],
+            "type": "string"
+          },
+          "net": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "action"
         ],
         "type": "object"
       },

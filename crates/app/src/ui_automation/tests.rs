@@ -3889,3 +3889,58 @@ fn named_model_binding_is_chosen_aligned_and_cleared_through_ui_handles() {
     click_handle(&mut h, &format!("{model}:clear"));
     assert_eq!(binding(&h), None);
 }
+
+/// The board Net Inspector's ratsnest eyes and the board context menu's ratsnest rows are live
+/// targets keyed by view and persistent net. They run the view's per-net filter without editing
+/// the project.
+#[test]
+fn named_ratsnest_net_controls_reach_the_view_filter() {
+    let (mut h, _) = crate::tests::two_nets_harness();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.state_mut().net_inspector.open = true;
+    h.run();
+    let before = h.state().session.inspect();
+    let view = h.state().views.active.id().0;
+    let nets = crate::tests::ratsnest_nets(&mut h);
+    let (net, _, pad) = nets[0].clone();
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("net_inspector:{view}:")})).unwrap();
+    let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|target| target["name"].as_str()).collect();
+    for (id, _, _) in &nets {
+        assert!(names.contains(&format!("net_inspector:{view}:ratsnest:{id}").as_str()), "{handles}");
+        assert!(names.contains(&format!("net_inspector:{view}:net:{id}").as_str()), "{handles}");
+    }
+    assert!(!names.contains(&format!("net_inspector:{view}:ratsnest:all").as_str()), "{handles}");
+
+    click_handle(&mut h, &format!("net_inspector:{view}:ratsnest:{net}"));
+    assert!(h.state().views.active.board.ratsnest_nets.hides(Some(net)));
+    click_handle(&mut h, &format!("net_inspector:{view}:ratsnest:all"));
+    assert!(h.state().views.active.board.ratsnest_nets.is_default());
+
+    // Collapsing the card through `window.set_panel` withdraws its rows; expanding republishes them.
+    let eye = format!("net_inspector:{view}:ratsnest:{net}");
+    let published = |h: &mut Harness<'_, PcbApp>| {
+        let handles = command(h, "ui.handles", json!({"window":0,"prefix":format!("net_inspector:{view}:")})).unwrap();
+        handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == eye.as_str())
+    };
+    for collapsed in [true, false] {
+        command(&mut h, "window.set_panel", json!({"window":0,"panel":"nets","collapsed":collapsed})).unwrap();
+        h.run();
+        assert_eq!(published(&mut h), !collapsed, "collapsed {collapsed}");
+    }
+
+    h.state_mut().net_inspector.open = false;
+    h.run();
+    let at = project(&mut h, view, pad.x_nm, pad.y_nm).unwrap();
+    command(&mut h, "ui.click", json!({"window":0,"button":"right","target":{"x":at["x"],"y":at["y"]}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    let menu = format!("canvas_menu:{view}:board:ratsnest");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{menu}:all")})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, &format!("{menu}:only"));
+    assert!(h.state().views.active.board.ratsnest_nets.only());
+    assert!(!h.state().views.active.board.ratsnest_nets.hides(Some(net)));
+    assert!(h.state().views.active.board.ratsnest_nets.hides(Some(nets[1].0)));
+    assert_eq!(h.state().session.inspect(), before);
+}

@@ -334,8 +334,10 @@ edit and remove them, with one Undo per change. Pairs do not affect routing yet.
 [Length-matching groups](../formats/matching-groups.md) record board-scoped sets of
 persistent nets with an optional reference member and an absolute or reference-relative
 tolerance, authored through shared headless/live MCP commands with Undo, dry runs and
-named refusals. They are saved in `board.json` without a format change and are not yet
-evaluated against routed lengths, checked by DRC or used by the router.
+named refusals. They are saved in `board.json` without a format change.
+`pcb.matching_group_report` evaluates them read-only against routed lengths: each
+member's length, the target, the deviation and pass/fail, with unmeasurable members
+named. DRC and the router do not use them yet.
 [Net-class assignments](../formats/net-class-assignments.md)
 can be authored through shared commands, with retained origins, split inheritance,
 merge conflicts and protected class removal. [Class-aware routing, clearance
@@ -362,8 +364,8 @@ commands and headless/live MCP. Desired assignments and accepted geometry remain
 distinct across offline reopen; package choices can be assigned and saved before
 any board exists, then adopted by explicit first-board creation. Deleted schematic parts retain their footprints
 until acceptance. The [PCB ratsnest](../pcb/board-ratsnest.md) displays only accepted
-logical connections, with per-view visibility, live MCP control and explicit
-unavailable endpoints. The Update PCB dialog reviews those typed changes from
+logical connections, with per-view visibility, per-net hiding keyed by persistent
+net ID, live MCP control and explicit unavailable endpoints. The Update PCB dialog reviews those typed changes from
 either workspace in a scrollable change report, with category filters, unfiltered
 warning/error totals and clipboard export. Activating a review message highlights
 its affected symbols and existing footprints without approving the update or
