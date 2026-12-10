@@ -93,7 +93,8 @@ release and ordinary development profiles are unchanged. Native Linux, Windows,
 macOS and browser WebAssembly restore one shared Cargo source snapshot. The
 Linux test job refreshes it weekly on successful main runs. The snapshot contains
 registry downloads and Git objects, so Cargo can fetch any new locked inputs
-from the restored snapshot.
+from the restored snapshot. The archive unpacks into a Cargo home outside the
+checkout so Cargo resolves nested Git dependency workspaces independently.
 
 Each platform and target has a 1 GiB local sccache for libraries from the SolidCraft
 Git repository, including SolidCore. The action selects those packages from

@@ -23,27 +23,26 @@ runs:
       if: inputs.publish-sources == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: |
-          .ci-rust-cache/cargo/git/db
-          .ci-rust-cache/cargo/registry/index
-          .ci-rust-cache/cargo/registry/cache
-        key: pcbcraft-cargo-sources-v1-${{ steps.config.outputs.source-week }}
-        restore-keys: pcbcraft-cargo-sources-v1-
+        path: .ci-rust-cache/cargo-sources.tar
+        key: pcbcraft-cargo-sources-v2-${{ steps.config.outputs.source-week }}
+        restore-keys: pcbcraft-cargo-sources-v2-
         enableCrossOsArchive: true
     - if: steps.source-writer.outcome == 'skipped'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: |
-          .ci-rust-cache/cargo/git/db
-          .ci-rust-cache/cargo/registry/index
-          .ci-rust-cache/cargo/registry/cache
-        key: pcbcraft-cargo-sources-v1-${{ steps.config.outputs.source-week }}
-        restore-keys: pcbcraft-cargo-sources-v1-
+        path: .ci-rust-cache/cargo-sources.tar
+        key: pcbcraft-cargo-sources-v2-${{ steps.config.outputs.source-week }}
+        restore-keys: pcbcraft-cargo-sources-v2-
         enableCrossOsArchive: true
+    - name: Restore Cargo sources outside the checkout
+      shell: bash
+      run: python -B scripts/ci/cargo_source_snapshot.py restore
     - name: Fetch locked Cargo sources for all targets
       if: steps.source-writer.outcome == 'success' && steps.source-writer.outputs.cache-hit != 'true'
       shell: bash
-      run: cargo fetch --locked
+      run: |
+        cargo fetch --locked
+        python -B scripts/ci/cargo_source_snapshot.py pack
     - id: compiler-writer
       if: inputs.publish == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
