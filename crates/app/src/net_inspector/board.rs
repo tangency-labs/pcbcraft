@@ -155,7 +155,7 @@ impl NetInspector {
                                     tip.push_str(" · ratsnest hidden in this view");
                                 }
                                 let accessible = format!("Net {}", row.name);
-                                let response = workspace::named_tree_row(
+                                let response = workspace::tree_row(
                                     ui,
                                     ui.scope_id().with("net"),
                                     &workspace::TreeRow {
@@ -167,8 +167,8 @@ impl NetInspector {
                                         tip: &tip,
                                         selected: false,
                                     },
-                                    format!("net_inspector:{}:net:{}", view.0, row.id),
                                 );
+                                automation::publish(ui, &response.response, format!("net_inspector:{}:net:{}", view.0, row.id));
                                 if response.clicked {
                                     action = Some(BoardAction::Highlight(row.membership));
                                 }
