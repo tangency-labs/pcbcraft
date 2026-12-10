@@ -3642,6 +3642,9 @@ impl PcbApp {
         self.poll_remote_pair(ctx);
         self.poll_remote_package_completion(ctx);
         self.poll_remote_screenshots(ctx);
+        // Finish library and zone fill workers a hidden window started, before the next request.
+        self.poll_library_sources(ctx);
+        self.poll_zone_fills(ctx);
         self.poll_live_control_unpainted(ctx);
         self.assistant.poll_chat_events(ctx);
         self.update_tick(ctx);
