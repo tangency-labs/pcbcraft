@@ -456,8 +456,12 @@ may be empty. Setup is optional, so a bare board or an older marker board can
 save without acquiring a stackup. Authored rules, zones, copper, locks, origin,
 profiles, groups and package records keep their existing prerequisites.
 Explicitly stored optional arrays that require content, such as tracks, vias,
-zones and named groups, remain nonempty. Clearing any of those records does
-not change the board header.
+zones and named groups, remain nonempty. Clearing records that select no
+format leaves the board header unchanged. When a removal takes away the last
+record that selects the header, the next save writes the format the remaining
+content needs, from the list below: removing the last matching group, for
+example, takes a board without solder mask entries or drawing arcs from `/71`
+back to `/59`.
 
 The first Save, Save As or browser Download of a board at version 43 or an
 earlier supported version writes the current format for its contents to its
@@ -1443,7 +1447,9 @@ spans every copper layer and needs a setup with at least two; a board holds at m
 16,384 (2,048 in earlier releases), within the native board document size limit.
 Format 13 requires at least one via, and its `tracks` array is optional. Either
 array is omitted when empty, and formats before 12 reject both fields.
-Deleting the last track or via does not change the current board header.
+Deleting the last track or via does not by itself change the current board header;
+deleting the last protected via can lower it, because the remaining content then
+selects the format, as for the current board records above.
 Net membership is not stored; it is derived from copper geometry and the accepted nets.
 Legacy single-file export refuses tracks and vias.
 
@@ -1479,7 +1485,9 @@ explicit nulls are rejected. The format carries every field supported by format
 stroked graphic. Older formats reject the new field. Graphics reference existing
 non-copper layer UUIDs; conductive copper linework uses the existing track records
 and their connectivity/DRC/export rules. Removing the last stroked graphic
-does not change the current board header.
+does not change the current board header unless it was the last drawing with an
+arc, or another last record that selects the header; the remaining content then
+selects the format, as for the current board records above.
 
 Board format 18 adds optional `locked: true` on track and via records and
 requires at least one authored lock. It is a superset of format 17, including

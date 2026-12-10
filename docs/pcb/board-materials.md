@@ -316,8 +316,10 @@ for all supported stackups, including those with materials, copper roles,
 thickness qualifiers, and thermal or insulation reports. A stackup with a solder
 mask entry saves as `pcbcraft-board/72` (`pcbcraft-board/76` when a board
 drawing also has circular-arc edges), so an older build reports the board as
-saved by a newer release instead of failing on an unknown field; clearing both
-entries returns the board to its earlier format. Embedded material
+saved by a newer release instead of failing on an unknown field. After both
+entries are cleared, the remaining board content selects the format: a board
+with a curved drawing stays at `pcbcraft-board/76`, and one without returns to
+the format its other records need. Embedded material
 definitions resolve without the source library. Each material revision and
 dielectric gap has a stable record line, with ordered plies nested within
 their gap. Unknown fields, unresolved pins and duplicate JSON keys fail

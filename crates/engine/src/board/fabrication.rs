@@ -932,6 +932,8 @@ impl BoardView<'_> {
     /// populated side, in this frame and under the configuration's file stem. When such a layer
     /// cannot be generated the whole set is refused and no file is returned. Reading the package
     /// back, once it is a ZIP, is [`Session::fabrication`]'s step.
+    /// Any curved drawing on the board refuses the whole set, including a drawing on a layer
+    /// the selection leaves out, until native arc Gerber output is supported.
     fn fabrication_selection(self, selection: Selection<'_>) -> Result<Fabrication, String> {
         self.require_post_machining_support()?;
         let layers = self.layers();

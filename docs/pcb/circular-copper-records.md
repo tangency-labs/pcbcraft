@@ -117,8 +117,9 @@ Canvas picking and editing remain unavailable while any arc exists. Shared
 [clearance queries](copper-clearance-query.md) and both DRC paths check arc
 spacing on common copper layers and electrical shorts. Only the two DRC paths
 also check arc track width and arc spacing to Board Outline edges (straight
-and circular-arc); clearance queries check copper spacing and shorts only,
-not track width or the outline. When a current zone fill cannot be computed,
+and circular-arc); clearance queries check copper spacing, shorts and
+clearance to through-hole obstacles, including non-plated holes, but not
+track width or the outline. When a current zone fill cannot be computed,
 DRC reports the affected zones as unavailable. Route-rule contact queries,
 route planning, copper preparation and `pcb.move_tracks` still refuse arc
 boards instead of omitting arcs or treating their endpoints as a straight

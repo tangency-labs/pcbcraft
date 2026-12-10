@@ -398,8 +398,12 @@ impl Contour {
     }
 
     /// Exact analytic separation from this contour to a circular-arc edge in nanometers.
+    /// The edge is its start-radius sweep plus the radial join to an authored end off that
+    /// circle, so copper reached only by the join has zero gap and the caller's open-interior
+    /// penetration test tells a crossing from tangency.
     /// Zero or negative means contact; core containment returns zero. Circular copper sweeps
-    /// normalize numerical tangency using the documented arc contact tolerance.
+    /// normalize numerical tangency using the documented arc contact tolerance, and measure the
+    /// join through its two ends, as their penetration test does.
     pub(crate) fn gap_to_arc(&self, arc: ArcEdge) -> f64 {
         if let Some(regions) = self.resolved_regions() {
             let Ok(edge_arc) = ArcGeometry::from_edge(arc) else {
@@ -409,10 +413,8 @@ impl Contour {
             let sweep = if edge_arc.direction() == Direction::Clockwise { edge_arc.sweep() } else { -edge_arc.sweep() };
             let sweep_gap = regions.arc_gap_nm([cx, cy], edge_arc.radius(), edge_arc.start_angle(), sweep).ok().flatten();
             let end_gap = regions.signed_point_margin_nm(point_nm_f64(edge_arc.end_point())).ok().flatten().map(|margin| margin.max(0.0));
-            return match (sweep_gap, end_gap) {
-                (Some(a), Some(b)) => a.min(b),
-                (a, b) => a.or(b).unwrap_or(f64::INFINITY),
-            };
+            let join_gap = radial_join(arc).and_then(|(from, to)| regions.segment_gap_nm([from.0, from.1], [to.0, to.1]).ok().flatten());
+            return [sweep_gap, end_gap, join_gap].into_iter().flatten().fold(f64::INFINITY, f64::min);
         }
         if let Some(copper_arc) = self.arc_geometry() {
             let Ok(edge_arc) = ArcGeometry::from_edge(arc) else {
@@ -424,7 +426,17 @@ impl Contour {
         if self.contains_core(arc.start) || self.contains_core(arc.end) {
             return 0.;
         }
-        let d_core = self.edges().map(|(a, b)| segment_to_arc_distance(a, b, arc)).fold(f64::INFINITY, f64::min);
+        if self.radius == 0. && self.join_enters_core(arc) {
+            return 0.;
+        }
+        let join = radial_join(arc);
+        let d_core = self
+            .edges()
+            .map(|(a, b)| {
+                let sweep = segment_to_arc_distance(a, b, arc);
+                join.map_or(sweep, |(from, to)| sweep.min(xy_segment_distance(point_xy(a), point_xy(b), from, to)))
+            })
+            .fold(f64::INFINITY, f64::min);
         if d_core == 0. && self.radius == 0. {
             return 0.;
         }
@@ -864,6 +876,31 @@ pub(super) fn point_distance(p: Point, a: Point, b: Point) -> f64 {
 
 type XY = (f64, f64);
 type Witness = (XY, XY);
+
+/// The radial join of an arc edge whose authored end lies off its start-radius circle, from
+/// the sweep's circular end to the authored end; `None` when the end is on the circle.
+fn radial_join(arc: ArcEdge) -> Option<(XY, XY)> {
+    if squared_distance(arc.center, arc.start) == squared_distance(arc.center, arc.end) {
+        return None;
+    }
+    ArcGeometry::from_edge(arc).ok().map(|edge_arc| (edge_arc.circular_end(), point_xy(arc.end)))
+}
+
+/// Shortest distance between two closed floating segments; zero when they cross.
+fn xy_segment_distance(a: XY, b: XY, c: XY, d: XY) -> f64 {
+    let cross = |o: XY, p: XY, q: XY| (p.0 - o.0) * (q.1 - o.1) - (p.1 - o.1) * (q.0 - o.0);
+    let (d1, d2, d3, d4) = (cross(c, d, a), cross(c, d, b), cross(a, b, c), cross(a, b, d));
+    if d1 * d2 < 0. && d3 * d4 < 0. {
+        return 0.;
+    }
+    let to_segment = |p: XY, a: XY, b: XY| {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len_sq = dx * dx + dy * dy;
+        let t = if len_sq == 0. { 0. } else { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len_sq).clamp(0., 1.) };
+        (p.0 - a.0 - t * dx).hypot(p.1 - a.1 - t * dy)
+    };
+    [to_segment(a, c, d), to_segment(b, c, d), to_segment(c, a, b), to_segment(d, a, b)].into_iter().fold(f64::INFINITY, f64::min)
+}
 
 fn point_nm_f64(point: Point) -> [f64; 2] {
     [point.x_nm as f64, point.y_nm as f64]
@@ -1729,6 +1766,30 @@ fn radial_join_into_a_pad_is_penetration_and_tangent_sweep_is_not() {
     let tangent = quarter(p(0, 5_000_000));
     assert!(!sharp.penetrates_arc(tangent), "sharp core: boundary-only contact");
     assert!(!resolved.penetrates_arc(tangent), "resolved material: boundary-only contact");
+}
+
+/// A sharp pad that crosses only an open arc edge's radial join has zero gap to the edge, so
+/// the open-interior test reports the crossing; one just past the join keeps a positive gap.
+#[cfg(test)]
+#[test]
+fn radial_join_crossing_has_zero_gap_and_penetrates() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let arc = ArcEdge { center: p(0, 0), start: p(0, -1000), end: p(1001, 0), direction: Direction::Clockwise };
+    super::arc::validate_arc_geometry(arc.center, arc.start, arc.end).unwrap();
+    let sliver = |dx: i64| [p(1000 + dx, -1), p(1_001_000 + dx, 1_999_999), p(2_001_000 + dx, 2_999_999)];
+    let pads = |points: [Point; 3]| {
+        let resolved = Contour::from_regions(Arc::new(Regions::polygon(&points.map(|c| [c.x_nm, c.y_nm])).unwrap()), points[0]);
+        [Contour::polygon(Arc::from(points), 0), resolved]
+    };
+    for (index, pad) in pads(sliver(0)).iter().enumerate() {
+        assert!(pad.edges().all(|(a, b)| segment_to_arc_distance(a, b, arc) > 0.), "the sweep alone stays clear");
+        assert_eq!(pad.gap_to_arc(arc), 0., "pad {index}: the join meets the pad");
+        assert!(pad.penetrates_arc(arc), "pad {index}: the join crosses the pad's interior");
+    }
+    for (index, pad) in pads(sliver(1)).iter().enumerate() {
+        assert!(pad.gap_to_arc(arc) > 0., "pad {index}: the pad lies past the join");
+        assert!(!pad.penetrates_arc(arc), "pad {index}");
+    }
 }
 
 /// Nearly parallel endpoint rays take their sweep from exact integer products, so a short
