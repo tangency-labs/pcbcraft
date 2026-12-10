@@ -406,7 +406,7 @@ impl CheckJob {
                     return false;
                 }
                 if let Some(silk) = self.silk_check.take() {
-                    self.mask_check = Some(super::mask::SliverCheck::new(view, silk.into_openings(), &self.source.effective.solder_mask));
+                    self.mask_check = Some(super::mask::SliverCheck::new(silk.into_openings(), &self.source.effective.solder_mask));
                 }
             }
             10 => {

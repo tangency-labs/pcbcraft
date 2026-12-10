@@ -68,8 +68,8 @@ the least, and remove a narrower dam, which joins the openings and invites solde
 - The openings are the ones the mask Gerber plots for that face: pad openings with their
   solder-mask expansion, mask artwork in footprints and on the board's mask layers, mask
   openings of mechanical slots, and vias whose [protection](via-protection.md) leaves the
-  face open. Silkscreen clearance checks legend against the same pad, artwork and slot
-  openings.
+  face open. Silkscreen clearance checks legend against the same openings, open via faces
+  included.
 - Front and back are checked separately; an opening is never paired with one on the other face.
 - Openings that overlap or touch are already one opening and leave no strip. A gap whose
   middle another opening covers is open there and is not reported either. The strips

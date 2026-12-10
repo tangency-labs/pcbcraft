@@ -373,7 +373,9 @@ text and the spacing rule for ink near solder-mask openings. PCB Layout, the 3D
 workspace and Gerber export preserve the full authored artwork. Run Design Rule
 Check to find legend that overlaps or comes within the configured clearance of
 an opening on the same face. The checker uses the resolved opening geometry,
-including mask expansions, explicit aperture overrides and mask artwork.
+including mask expansions, explicit aperture overrides, mask artwork, mechanical
+slot openings and every via face that its [protection](via-protection.md) leaves
+open; such a finding names the via by UUID.
 
 The Profiles page exports named `.pcsetup.json` snapshots as
 `pcbcraft-setup-profile/6`. Stack extensions, solder mask entries, thermal and

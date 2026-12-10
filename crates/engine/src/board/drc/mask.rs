@@ -2,15 +2,15 @@
 //! resumable job.
 //!
 //! The openings are the ones fabrication plots to each mask face: the pad apertures, mask
-//! artwork and mechanical-slot openings the silkscreen check captured, plus the vias whose
-//! protection leaves the face open. Two openings of different objects on one face that are
-//! closer than the rule leave a strip of mask the fabricator may not be able to print.
+//! artwork, mechanical-slot openings and open via faces the silkscreen check captured. Two
+//! openings of different objects on one face that are closer than the rule leave a strip of
+//! mask the fabricator may not be able to print.
 //! Openings that overlap or touch are one opening and leave no strip, and a gap whose
 //! middle another opening covers is open there too. Candidates come from a per-face bounds
 //! index, never an all-pairs scan.
-use super::{BoardView, Findings, Kind, Point, Violation, mm, silkscreen::Openings, silkscreen::Shape};
-use crate::board::{clearance::index::Tree, geometry::Contour, rules::SolderMask};
-use std::{collections::BTreeMap, sync::Arc, vec::IntoIter};
+use super::{Findings, Kind, Point, Violation, mm, silkscreen::Openings, silkscreen::Shape};
+use crate::board::{clearance::index::Tree, rules::SolderMask};
+use std::{collections::BTreeMap, vec::IntoIter};
 
 /// Gaps narrower than this are touching openings: board coordinates are whole nanometres,
 /// so a smaller positive gap is a rounding residue of shared edges, not printable mask.
@@ -44,27 +44,14 @@ pub(super) struct SliverCheck {
 }
 
 impl SliverCheck {
-    /// Take the openings the silkscreen check captured, add the vias left open on each face
-    /// and index both faces. With the rule unset nothing is collected or indexed.
-    pub(super) fn new(view: BoardView<'_>, openings: Openings, rules: &SolderMask) -> Self {
+    /// Take the openings the silkscreen check captured, open vias included, and index both
+    /// faces. With the rule unset nothing is kept or indexed.
+    pub(super) fn new(openings: Openings, rules: &SolderMask) -> Self {
         let limit = rules.min_mask_sliver_nm.map(|limit| limit as f64);
         let Openings { mut faces, mut incomplete } = openings;
         if limit.is_none() {
             faces = [Vec::new(), Vec::new()];
             incomplete.clear();
-        } else {
-            let mut owner = faces.iter().flatten().map(|shape| shape.owner).max().unwrap_or(0);
-            for via in view.vias() {
-                let Some(protection) = view.via_protection(via) else { continue };
-                owner += 1;
-                let item: Arc<str> = Arc::from(via.id.to_string());
-                for (face, shapes) in faces.iter_mut().enumerate() {
-                    if protection.opens_mask(face == 1) {
-                        let contour = Contour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.);
-                        shapes.push(Shape { item: Arc::clone(&item), owner, contour });
-                    }
-                }
-            }
         }
         let trees = faces.each_ref().map(|shapes| Tree::new(shapes.iter().map(|shape| shape.contour.bounds()).collect()));
         Self { limit, faces, trees, incomplete, face: 0, next: 0, candidates: None, slivers: BTreeMap::new(), unmeasured: BTreeMap::new() }

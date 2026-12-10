@@ -702,7 +702,7 @@ impl BoardView<'_> {
         }
         let mut silk = silk.finish(self, &mut found);
         while !silk.step(4096, &mut found) {}
-        let mut slivers = mask::SliverCheck::new(self, silk.into_openings(), &effective.solder_mask);
+        let mut slivers = mask::SliverCheck::new(silk.into_openings(), &effective.solder_mask);
         while !slivers.step(4096, &mut found) {}
         let mut drills = holes::HoleCheck::new(self, &geometry, holes, &effective.hole_spacing);
         while !drills.step(&geometry, 4096, &mut found) {}

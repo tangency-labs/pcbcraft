@@ -1,4 +1,5 @@
-//! Check authored legend ink against the same-face openings plotted to solder mask.
+//! Check authored legend ink against the same-face openings plotted to solder mask: pad
+//! apertures, mechanical slots, mask artwork and the faces via protection leaves open.
 
 use super::{BoardView, Contour, Findings, Kind, Point, Violation};
 use crate::board::{
@@ -139,13 +140,33 @@ impl Capture {
         }
     }
 
+    /// Append the via openings fabrication plots to each mask face: a round opening at the
+    /// via pad diameter, named by the via ID, on every face its protection leaves open. Open
+    /// vias open both faces and a one-sided tent opens only its uncovered face; vias that are
+    /// tented, plugged, filled or of unspecified protection open neither. Each via is one
+    /// owner, so its two faces are never measured against each other.
+    fn vias(&mut self, view: BoardView<'_>) {
+        for via in view.vias() {
+            let Some(protection) = view.via_protection(via) else { continue };
+            let owner = self.owner();
+            let item: Arc<str> = Arc::from(via.id.to_string());
+            for side in [Side::Front, Side::Back] {
+                if protection.opens_mask(side == Side::Back) {
+                    let contour = Contour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.);
+                    self.openings[face(side)].push(Shape { item: Arc::clone(&item), owner, contour });
+                }
+            }
+        }
+    }
+
     /// Append every contour of one opening-producing object under one name and owner.
     fn openings(to: &mut Vec<Shape>, item: &str, owner: usize, contours: Vec<Contour>) {
         let item = Arc::from(item);
         to.extend(contours.into_iter().map(|contour| Shape { item: Arc::clone(&item), owner, contour }));
     }
 
-    /// Append standalone legend and mask markings, then index only the opening envelopes.
+    /// Append standalone legend and mask markings and the vias left open in the mask, then
+    /// index only the opening envelopes.
     /// Unresolved openings are reported as silkscreen findings only when there is legend to
     /// check; they are retained for the solder mask sliver check either way.
     pub(super) fn finish(mut self, view: BoardView<'_>, found: &mut Findings) -> Check {
@@ -175,6 +196,7 @@ impl Capture {
                 self.ink.push(Ink { item: Arc::from(id), side, strokes: shapes });
             }
         }
+        self.vias(view);
         let mut incomplete = Vec::new();
         if let Some(at) = self.unresolved_pad {
             incomplete.push(("initialize the board setup to resolve pad mask openings".to_string(), at, Vec::new()));

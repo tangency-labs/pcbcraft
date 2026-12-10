@@ -1,10 +1,11 @@
 //! Optional minimum solder mask sliver (#1217): strips between same-face openings, overlap and
 //! touch exclusions, separate faces, parity with the resumable job and the mask Gerber, and
-//! unchanged reports and bytes while unset.
+//! unchanged reports and bytes while unset. Silkscreen clearance measures the same openings,
+//! open via faces included (#1219).
 use super::*;
 use crate::board::{rules::Values, track::tests::view};
 use crate::persistence::{decode_documents, encode_documents};
-use crate::{ADD_VIA, INITIALIZE_BOARD_SETUP, SET_RULES, SET_VIA_PROTECTION, kicad_import};
+use crate::{ADD_DRAWING, ADD_VIA, INITIALIZE_BOARD_SETUP, SET_RULES, SET_VIA_PROTECTION, kicad_import};
 use serde_json::json;
 
 const MM: i64 = 1_000_000;
@@ -244,5 +245,64 @@ fn saved_mask_rule_round_trips_and_unset_keeps_bytes() {
         let mut documents = saved.clone();
         documents.insert(path.clone(), text.replace(authored, mask).into_bytes());
         assert!(decode_documents(&documents).is_err(), "{mask}");
+    }
+}
+
+/// Draw a short 0.1 mm legend stroke on one face, 0.4 mm right of the via at 10 mm, 10 mm,
+/// and return the drawing ID. Its edge is 0.05 mm from a 0.6 mm via opening.
+fn legend_beside_via(s: &mut Session, side: crate::board::setup::Side) -> String {
+    let layer = view(s)
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Silkscreen && layer.side == Some(side))
+        .unwrap()
+        .id;
+    let points = [json!({"x_nm":10 * MM + 400_000,"y_nm":10 * MM - 100_000}), json!({"x_nm":10 * MM + 400_000,"y_nm":10 * MM + 100_000})];
+    s.apply(ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":false,"stroke_nm":100_000,"expected_revision":s.revision()})).unwrap();
+    view(s).drawings().iter().find(|drawing| drawing.layer == layer).unwrap().id.to_string()
+}
+
+/// Legend beside a via is checked against the opening the mask Gerber plots for it (#1219):
+/// none while the via is covered or tented, both faces when open, and only the uncovered
+/// face of a one-sided tent. Each finding names the via and the legend, and the resumable
+/// job reports the same.
+#[test]
+fn silkscreen_clearance_includes_open_via_faces() {
+    use crate::board::setup::Side;
+    let mut s = two_layers();
+    let via = via(&mut s, 10 * MM, 10 * MM);
+    let front = legend_beside_via(&mut s, Side::Front);
+    let back = legend_beside_via(&mut s, Side::Back);
+    let silk = |s: &Session| {
+        let report = s.check_design(&json!({})).unwrap();
+        assert!(findings(&report, "silkscreen_unavailable").is_empty(), "{report:#}");
+        findings(&report, "silkscreen_clearance")
+            .into_iter()
+            .map(|finding| (finding["message"].as_str().unwrap().to_string(), finding["items"].clone()))
+            .collect::<Vec<_>>()
+    };
+    let named = |legend: &str| {
+        let mut items = vec![via.clone(), legend.to_string()];
+        items.sort();
+        json!(items)
+    };
+    let front_finding = ("Front silkscreen to solder-mask opening: 0.050 mm, required 0.250 mm".to_string(), named(&front));
+    let back_finding = ("Back silkscreen to solder-mask opening: 0.050 mm, required 0.250 mm".to_string(), named(&back));
+    assert!(silk(&s).is_empty(), "a via of unspecified protection is covered by mask");
+
+    open_vias(&mut s);
+    let found = silk(&s);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found.contains(&front_finding) && found.contains(&back_finding), "{found:?}");
+    assert_job_matches(&s, &json!({}));
+
+    protect(&mut s, &[&via], "tented_top");
+    assert_eq!(silk(&s), vec![back_finding], "only the uncovered back face is open");
+    protect(&mut s, &[&via], "tented_bottom");
+    assert_eq!(silk(&s), vec![front_finding], "only the uncovered front face is open");
+    assert_job_matches(&s, &json!({}));
+    for covered in ["tented", "plugged"] {
+        protect(&mut s, &[&via], covered);
+        assert!(silk(&s).is_empty(), "a {covered} via plots no opening");
     }
 }
