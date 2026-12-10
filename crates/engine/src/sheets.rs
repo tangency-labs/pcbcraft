@@ -293,14 +293,16 @@ impl Session {
     /// `schematic.connect_pins` without `sheet` in a multi-sheet project targets the sheet
     /// holding both terminals' symbols; every other command keeps [`Project::resolve_sheet`].
     pub(super) fn apply_to_sheet(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
-        let command = command(id).ok_or_else(|| CommandError::Unknown(id.into()))?;
-        check_params(command, params)?;
-        let project = self.open_project()?;
-        let target = match params.get("sheet").and_then(Value::as_str) {
-            None if id == CONNECT_PINS && project.sheets.len() > 1 => project.sheet_for_terminals(params, ["from", "to"])?,
-            sheet => project.resolve_sheet(sheet)?,
-        };
-        let projected = project.for_sheet(target).ok_or_else(|| CommandError::NotFound("unknown sheet ID".into()))?;
+        let projected = crate::phase_timing::timed("sheet_projection", || {
+            let command = command(id).ok_or_else(|| CommandError::Unknown(id.into()))?;
+            check_params(command, params)?;
+            let project = self.open_project()?;
+            let target = match params.get("sheet").and_then(Value::as_str) {
+                None if id == CONNECT_PINS && project.sheets.len() > 1 => project.sheet_for_terminals(params, ["from", "to"])?,
+                sheet => project.resolve_sheet(sheet)?,
+            };
+            project.for_sheet(target).ok_or_else(|| CommandError::NotFound("unknown sheet ID".into()))
+        })?;
         let mut transaction = Self {
             libraries: self.libraries.clone(),
             project: Some(Arc::new(projected)),
@@ -310,14 +312,14 @@ impl Session {
             relation_stage: crate::board::relations::RelationStage::Raw,
             ..Self::default()
         };
-        transaction.apply_inner(id, params)?;
+        crate::phase_timing::timed("transaction", || transaction.apply_inner(id, params))?;
         if transaction.revision != self.revision {
             let mut project = transaction.open_project()?.clone();
             if project.components.len() > MAX_SYMBOLS || project.sheets.iter().map(|s| s.wires.len()).sum::<usize>() > MAX_WIRES {
                 return Err(CommandError::CapExceeded("project exceeds the symbol or wire limit".into()));
             }
             project.sheet_index = 0;
-            self.change(project)?;
+            crate::phase_timing::timed("adopt", || self.change(project))?;
             self.wire_lineage = transaction.wire_lineage.take();
         }
         Ok(self.revision)

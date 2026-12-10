@@ -40,5 +40,8 @@ rust_xlsxwriter = { version = "=0.105.0", default-features = false, features = [
 [features]
 # Opt-in diagnostics for editor regression tests; not used by production builds.
 copper-test-diagnostics = []
+# Records nested engine command phase timings for the wire commit diagnostic (#646); never
+# enabled in a normal build, where the timers compile to plain calls.
+command-phase-timing = []
 # Lets host crates' tests shrink the catalog data budget; never enabled in a normal build.
 test-budget = []
