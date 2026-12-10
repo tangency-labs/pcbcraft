@@ -10,11 +10,66 @@ pub fn identity(ui: &mut Ui, reference: &str, value: &str) {
     ui.add_space(t.space_8);
 }
 
+/// Width of the label column every labelled row shares unless a [`label_column`] widens it.
+const LABEL_WIDTH: f32 = 72.0;
+
+/// The label column of the innermost [`label_column`]: its width this frame and the widest label
+/// drawn in it so far.
+#[derive(Clone, Copy, Default)]
+struct LabelColumn {
+    width: f32,
+    widest: f32,
+}
+
+fn label_column_id() -> egui::Id {
+    egui::Id::unique("properties_label_column")
+}
+
+/// Rows added in `add` share a label column as wide as their widest label (measured the frame
+/// before), at least the default 72 points and at most `max`; only a label wider than `max` is
+/// truncated. Row heights do not change.
+pub fn label_column<R>(ui: &mut Ui, max: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let id = ui.scope_id().with("label_column");
+    let ctx = ui.ctx().clone();
+    let width = ctx.data(|d| d.get_temp::<f32>(id)).unwrap_or(LABEL_WIDTH).min(max);
+    let outer = ctx.data_mut(|d| d.remove_temp::<LabelColumn>(label_column_id()));
+    ctx.data_mut(|d| d.insert_temp(label_column_id(), LabelColumn { width, widest: 0. }));
+    let inner = add(ui);
+    let widest = ctx.data_mut(|d| d.remove_temp::<LabelColumn>(label_column_id())).map_or(width, |column| column.widest.ceil().max(LABEL_WIDTH));
+    if let Some(outer) = outer {
+        ctx.data_mut(|d| d.insert_temp(label_column_id(), outer));
+    }
+    if ctx.data(|d| d.get_temp::<f32>(id)) != Some(widest) {
+        ctx.data_mut(|d| d.insert_temp(id, widest));
+        ctx.request_repaint();
+    }
+    inner
+}
+
+/// A row's label, left-aligned in a fixed-width column so every value starts at one x. A longer
+/// label is truncated, keeping the row height, and shows in full on hover. (`add_sized` centres
+/// a narrower label and lets a wider one push its value right.)
+fn label_cell(ui: &mut Ui, label: &str) -> egui::Response {
+    let t = Tokens::get();
+    let column = ui.ctx().data(|d| d.get_temp::<LabelColumn>(label_column_id()));
+    let width = column.map_or(LABEL_WIDTH, |column| column.width);
+    let response = ui
+        .allocate_ui_with_layout(vec2(width, t.control_height), Layout::left_to_right(Align::Center), |ui| {
+            ui.set_min_size(vec2(width, t.control_height));
+            ui.add(egui::Label::new(label).truncate())
+        })
+        .inner;
+    if let (Some(column), Some(size)) = (column, response.intrinsic_size()) {
+        let widest = column.widest.max(size.x);
+        ui.ctx().data_mut(|d| d.insert_temp(label_column_id(), LabelColumn { widest, ..column }));
+    }
+    response
+}
+
 /// Align a short label with a flexible field; stacked forms use the same control height.
 pub fn field<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let t = Tokens::get();
     ui.horizontal(|ui| {
-        ui.add_sized(vec2(72.0, t.control_height), egui::Label::new(label).halign(Align::Min));
+        label_cell(ui, label);
         ui.with_layout(Layout::left_to_right(Align::Center), add).inner
     })
     .inner
@@ -31,9 +86,8 @@ pub fn input(value: &mut String) -> egui::TextEdit<'_> {
 
 /// A single-line editable field with a stable accessible name, independent of label placement.
 pub fn text(ui: &mut Ui, label: &str, value: &mut String) -> egui::Response {
-    let t = Tokens::get();
     ui.horizontal(|ui| {
-        let label_response = ui.add_sized(vec2(72.0, t.control_height), egui::Label::new(label).halign(Align::Min));
+        let label_response = label_cell(ui, label);
         let response = crate::controls::text(ui, value).labelled_by(label_response.id);
         crate::automation::publish(ui, &response, format!("field:{label}"));
         response
@@ -51,9 +105,8 @@ pub fn named_text(ui: &mut Ui, label: &str, value: &mut String, handle: impl Int
 /// A labelled single-line field whose empty state shows `hint` dimmed, such as an inherited
 /// value. Its accessible and automation names come from `label`, like [`text`].
 pub fn text_hint(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> egui::Response {
-    let t = Tokens::get();
     ui.horizontal(|ui| {
-        let label_response = ui.add_sized(vec2(72.0, t.control_height), egui::Label::new(label).halign(Align::Min));
+        let label_response = label_cell(ui, label);
         let response = solidcraft_ui_kit::text_field_reserving(ui, value, hint, 0.0).1.labelled_by(label_response.id);
         crate::automation::publish(ui, &response, format!("field:{label}"));
         response
@@ -66,7 +119,7 @@ pub fn text_hint(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> eg
 pub fn text_action(ui: &mut Ui, label: &str, value: &mut String, action: &str, handle: Option<&str>) -> bool {
     let t = Tokens::get();
     ui.horizontal(|ui| {
-        let label_response = ui.add_sized(vec2(72.0, t.control_height), egui::Label::new(label).halign(Align::Min));
+        let label_response = label_cell(ui, label);
         let action_width =
             egui::WidgetText::from(action).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button).size().x
                 + ui.spacing().button_padding.x * 2.0
@@ -116,9 +169,8 @@ fn choice_control(
     options: &[(&str, String)],
     handle: Option<&str>,
 ) -> egui::Response {
-    let t = Tokens::get();
     ui.horizontal(|ui| {
-        let label = ui.add_sized(vec2(72.0, t.control_height), egui::Label::new(label).halign(Align::Min));
+        let label = label_cell(ui, label);
         let selected = options.iter().find(|(key, _)| *key == value.as_str()).map(|(_, text)| text.as_str()).unwrap_or(value.as_str()).to_owned();
         let response = solidcraft_ui_kit::dropdown_menu(ui, id, &selected, |ui| {
             for (key, text) in options {
@@ -280,9 +332,8 @@ pub fn named_rotation(ui: &mut Ui, degrees: &mut u16, handle: &str) {
 
 /// Ordinary and named rotation fields use the same shared choice and accessible label.
 fn rotation_control(ui: &mut Ui, degrees: &mut u16, handle: Option<&str>) {
-    let t = Tokens::get();
     ui.horizontal(|ui| {
-        let label = ui.add_sized(vec2(72.0, t.control_height), egui::Label::new("Rotation").halign(Align::Min));
+        let label = label_cell(ui, "Rotation");
         let response = crate::controls::Choice::from_id_salt("property_rotation")
             .selected_text(format!("{degrees}°"))
             .show_ui(ui, |ui| {
@@ -650,5 +701,69 @@ mod link_tests {
         ] {
             assert!(super::web_link(value).is_none(), "{value:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod field_tests {
+    use egui::{Pos2, Rect, vec2};
+
+    /// Short and long labels start at one left edge and every value starts at one column.
+    #[test]
+    fn field_labels_and_values_share_columns() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let labels = ["Code", "Power", "Description", "Manufacturer part", "Supplier order code #"];
+        let mut values = Vec::new();
+        let output =
+            ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 400.))), ..Default::default() }, |ui| {
+                for label in labels {
+                    values.push(super::field(ui, label, |ui| ui.label("value").rect.left()));
+                }
+            });
+        let label_x: Vec<f32> = labels
+            .iter()
+            .map(|label| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|clipped| match &clipped.shape {
+                        egui::Shape::Text(text) if text.galley.text() == *label => Some(text.pos.x + text.galley.rect.left()),
+                        _ => None,
+                    })
+                    .unwrap_or(f32::NAN)
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        assert!(label_x.iter().all(|x| (x - label_x[0]).abs() < 0.5), "label x {label_x:?}");
+        assert!(values.iter().all(|x| (x - values[0]).abs() < 0.5), "value x {values:?}");
+    }
+
+    /// A label column fits its widest label up to the cap, a frame after first measuring it.
+    #[test]
+    fn label_column_fits_the_widest_label_up_to_its_cap() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let value_x = |max: f32| {
+            let mut values = Vec::new();
+            for _ in 0..2 {
+                values.clear();
+                let output =
+                    ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 400.))), ..Default::default() }, |ui| {
+                        super::label_column(ui, max, |ui| {
+                            for label in ["Code", "Manufacturer part"] {
+                                values.push(super::field(ui, label, |ui| ui.label("value").rect.left()));
+                            }
+                        });
+                    });
+                output.drop_without_applying_deltas();
+            }
+            assert_eq!(values[0], values[1]);
+            values[0]
+        };
+        let fitted = value_x(300.);
+        assert!(fitted > 100., "{fitted}");
+        let capped = value_x(80.);
+        assert!(capped < 100. && capped > 80., "{capped}");
     }
 }

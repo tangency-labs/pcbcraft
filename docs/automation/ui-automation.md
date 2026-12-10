@@ -283,15 +283,23 @@ schematic point for the final click. The expanded catalog also exposes
 
 Choose the library filter with `catalog:library:all` or
 `catalog:library:library:LIBRARY_ID`. If the library list is shown as a dropdown,
-open `catalog:library` first. The docked panel exposes `catalog:collapse`,
+open `catalog:library` first. Choose a category with `catalog:category:all`,
+`catalog:category:named:NAME` or `catalog:category:uncategorized`; open
+`catalog:category` first when categories are shown as a dropdown. A category
+with no rows has no handle unless it is the current choice. The docked panel exposes `catalog:collapse`,
 `catalog:expand`, `catalog:close`, and `catalog:position`. After opening
 Position, choose `catalog:position:float`, `left`, or `right` under that
 prefix. When density choices are visible, use `catalog:density:small`,
-`medium`, `large`, or `list`. Use `catalog:filters` for the filter form.
+`medium`, `large`, or `list`. `catalog:filters` opens the Filters menu:
+`catalog:filters:sort:name` and `catalog:filters:sort:library` order the list,
+`catalog:filters:has_manufacturer_parts` keeps parts with an orderable option,
+and `catalog:filters:enabled`, `catalog:filters:manufacturer` and
+`catalog:filters:footprint` change the saved placement filters.
 Where a pinned project part has an unplaced unit, open `catalog:existing_unit` and select
 `catalog:existing_unit:[COMPONENT_ID,UNIT_ID]`.
 
-Open `catalog:filters` to edit placement rules in Preferences. Choose a
+Open `catalog:filters`, then `catalog:filters:preferences`, to edit
+placement rules in Preferences. Choose a
 category and parameter through the `catalog:filter:` handles. Comparison
 controls include the category revision and parameter key in their names.
 Use `preferences:apply` to keep the criteria or `preferences:cancel` to
