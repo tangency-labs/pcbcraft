@@ -1722,10 +1722,11 @@ fn multi_layer_zone_fills_each_copper_layer_independently() {
     assert!(job.accept_worker_response(&short.to_string()).is_err());
 }
 
-/// A minimum width on a zone filled on both copper layers trims each layer's fill (#855). The
-/// zone outline is two 5 mm squares joined by a 50 µm neck, clear of the fixture's copper:
-/// without a width every layer fills it as one island through the neck; at 100 µm every layer
-/// loses the neck and keeps both squares as separate islands.
+/// A minimum width on a zone filled on both copper layers trims the fabrication copper of each
+/// layer (#855). The zone outline is two 5 mm squares joined by a 50 µm neck, clear of the
+/// fixture's copper. Refill keeps every layer as one island through the neck, as the editor
+/// shows it; the copper export and its design-check preflight write for each layer at 100 µm
+/// loses the neck and keeps both squares as separate pieces.
 #[test]
 fn minimum_width_trims_each_layer_of_a_multi_layer_zone() {
     let mut s = two_islands(false);
@@ -1748,32 +1749,25 @@ fn minimum_width_trims_each_layer_of_a_multi_layer_zone() {
         [40_000_000, 10_000_000],
     ]
     .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
-    let fill = |s: &mut Session, min_width_nm: i64| {
-        let options = Options { min_width_nm, ..zone.options.clone() };
-        s.apply(
-            super::super::zones::SET_ZONE,
-            &json!({"zone":zone.id,"layers":layers,"points":points,"options":options,"expected_revision":s.revision()}),
-        )
-        .unwrap();
-        let result = compute(view(s)).unwrap();
-        let mut filled: Vec<_> = result.zones.iter().map(|entry| entry.layer).collect();
-        filled.sort();
-        assert_eq!(filled, layers, "one fill per selected layer at width {min_width_nm}");
-        result
-    };
-    let covers = |entry: &ZoneFill, point: [i64; 2]| entry.islands.iter().any(|island| island.region.contains(point).unwrap() == Some(true));
+    let options = Options { min_width_nm: 100_000, ..zone.options.clone() };
+    s.apply(
+        super::super::zones::SET_ZONE,
+        &json!({"zone":zone.id,"layers":layers,"points":points,"options":options,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let result = compute(view(&s)).unwrap();
+    let mut filled: Vec<_> = result.zones.iter().map(|entry| entry.layer).collect();
+    filled.sort();
+    assert_eq!(filled, layers, "one fill per selected layer");
+    let covers = |pieces: &[Regions], point: [i64; 2]| pieces.iter().any(|piece| piece.contains(point).unwrap() == Some(true));
     let (neck, left, right) = ([47_500_000, neck_y], [42_500_000, neck_y], [52_500_000, neck_y]);
-    let plain = fill(&mut s, 0);
-    for entry in &plain.zones {
-        assert_eq!(entry.islands.len(), 1, "layer {}", entry.layer);
-        assert!(covers(entry, neck), "layer {}", entry.layer);
-    }
-    let trimmed = fill(&mut s, 100_000);
-    for entry in &trimmed.zones {
-        assert_eq!(entry.islands.len(), 2, "layer {}", entry.layer);
-        assert!(!covers(entry, neck), "layer {} keeps the neck", entry.layer);
-        assert!(covers(entry, left) && covers(entry, right), "layer {}", entry.layer);
-        assert!(entry.removed.is_empty(), "layer {}: {:?}", entry.layer, entry.removed);
+    for entry in &result.zones {
+        let [island] = entry.islands.as_slice() else { panic!("layer {}: {} islands", entry.layer, entry.islands.len()) };
+        assert!(covers(std::slice::from_ref(&island.region), neck), "layer {} shows the neck", entry.layer);
+        let written = fabrication_copper(&island.region, options.min_width_nm).unwrap();
+        assert_eq!(written.len(), 2, "layer {}", entry.layer);
+        assert!(!covers(&written, neck), "layer {} writes the neck", entry.layer);
+        assert!(covers(&written, left) && covers(&written, right), "layer {}", entry.layer);
     }
 }
 
