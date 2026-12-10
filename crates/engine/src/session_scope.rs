@@ -93,6 +93,7 @@ pub fn is_read_command(id: &str) -> bool {
             | netlist::EXPORT_BOARD_NETLIST
             | PREVIEW_UPDATE
             | CANCEL_UPDATE
+            | board::back_annotation::PREVIEW_REFERENCE_RENAME
             | PREVIEW_BOARD_SETUP
             | CANCEL_BOARD_SETUP_PREVIEW
             | INSPECT_LAYER_GROUPS
@@ -139,6 +140,7 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::PARSE_QUANTITY
             | sources::PREVIEW_PIN_REMAP
             | sources::PREVIEW_PIN_TABLE
+            | sources::CHECK_LAND_PATTERN_DEVIATION
             | sources::PREVIEW_FOOTPRINT_REVISION
             | sources::PREPARE_PART_PUBLICATION
             | sources::PREPARE_PUBLICATION

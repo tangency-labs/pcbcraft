@@ -212,8 +212,10 @@ it.
 
 ## Storage
 
-A board with groups saves as `pcbcraft-board/71` (`pcbcraft-board/72` when
-its stackup also records a solder mask entry) and stores a nonempty
+A board with groups saves as `pcbcraft-board/71`, as `pcbcraft-board/72` when
+its stackup also records a solder mask entry, and as `pcbcraft-board/79` when it
+also has a [zone on several copper layers](native-project-storage.md#current-board-records)
+and stores a nonempty
 `matching_groups` array in `board.json`, one group per line in UUID order.
 Boards without groups keep their earlier format and bytes. Removing the last
 group restores the format required by the board’s other records. Older builds
