@@ -421,16 +421,17 @@ pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize
         ..request.clone()
     };
     let mut picker = super::walkaround::Walker::new(query, &start, budget, progress.clone())?;
-    let rejected = match picker.displacement_anchor(point).await {
-        Ok(true) => None,
-        Ok(false) => Some((Outcome::Blocked { last_legal: request.head }, true)),
-        Err(super::walkaround::Stop::Exhausted) => Some((Outcome::Incomplete, false)),
+    let rejected = match picker.displacement_pickup(point).await {
+        Ok((true, _)) => None,
+        Ok((false, blocker)) => Some((Outcome::Blocked { last_legal: request.head }, true, blocker)),
+        Err(super::walkaround::Stop::Exhausted) => Some((Outcome::Incomplete, false, None)),
         Err(super::walkaround::Stop::Failed(error)) => return Err(error),
     };
-    if let Some((outcome, start_blocked)) = rejected {
+    if let Some((outcome, start_blocked, start_blocker)) = rejected {
         return Ok(Plan {
             adjusted_target: None,
             start_blocked,
+            start_blocker,
             via_moves: Vec::new(),
             replacements: Vec::new(),
             shove: Some(ShoveStats::default()),
@@ -448,6 +449,7 @@ pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize
             return Ok(Plan {
                 adjusted_target: None,
                 start_blocked: false,
+                start_blocker: None,
                 via_moves: Vec::new(),
                 replacements: Vec::new(),
                 shove: Some(ShoveStats::default()),
@@ -634,6 +636,7 @@ impl<'a> Search<'a> {
                     outcome: Outcome::Reached,
                     adjusted_target: None,
                     start_blocked: false,
+                    start_blocker: None,
                     replacements: Vec::new(),
                     via_moves: Vec::new(),
                     shove: None,
@@ -735,6 +738,7 @@ impl<'a> Search<'a> {
         Ok(Plan {
             adjusted_target: None,
             start_blocked: false,
+            start_blocker: None,
             via_moves: Vec::new(),
             replacements: Vec::new(),
             shove: Some(stats),
@@ -777,6 +781,7 @@ impl<'a> Search<'a> {
                     return Ok(Plan {
                         adjusted_target: None,
                         start_blocked: false,
+                        start_blocker: None,
                         via_moves: Vec::new(),
                         replacements: Vec::new(),
                         shove: None,
@@ -799,6 +804,7 @@ impl<'a> Search<'a> {
             Err(super::walkaround::Stop::Exhausted) => Ok(Plan {
                 adjusted_target: None,
                 start_blocked: false,
+                start_blocker: None,
                 via_moves: Vec::new(),
                 replacements: Vec::new(),
                 shove: None,

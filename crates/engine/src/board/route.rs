@@ -114,6 +114,11 @@ pub struct Plan {
     /// The captured head itself violates a rule, rather than merely having a blocked target.
     /// A host may reject an initial pickup while retaining a valid multi-vertex gesture.
     pub start_blocked: bool,
+    /// Query address of the object that makes the captured head illegal, absent when the head
+    /// only touches the board edge, a rule area or a width limit. A host explains the refusal with
+    /// this, never with [`Self::blocker`], which can name a later preview leg.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_blocker: Option<String>,
     /// Source track paths to replace atomically with this route; empty for walkaround.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub replacements: Vec<super::track::replacements::Replacement>,
@@ -224,6 +229,7 @@ impl Session {
                 narrowed: None,
                 outcome: Outcome::Stale,
                 blocker: None,
+                start_blocker: None,
                 collisions: Default::default(),
                 probes: 0,
             });
@@ -269,6 +275,7 @@ impl Session {
                 narrowed: None,
                 outcome: Outcome::Stale,
                 blocker: None,
+                start_blocker: None,
                 collisions: Default::default(),
                 probes: 0,
             }
@@ -286,6 +293,9 @@ impl Session {
         }
         if let Some(leg) = plan.narrowed {
             result["route_plan"]["narrowed"] = json!(leg);
+        }
+        if let Some(blocker) = plan.start_blocker {
+            result["route_plan"]["start_blocker"] = json!(blocker);
         }
         Ok(result)
     }

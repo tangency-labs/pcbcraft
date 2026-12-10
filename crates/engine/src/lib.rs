@@ -219,6 +219,7 @@ enum ParamKind {
     FootprintMapping,
     FootprintId,
     FootprintIds,
+    BlockFootprintIds,
     PartIds,
     ResolveExistingFootprints,
     BoardRotation,
@@ -709,6 +710,13 @@ impl ParamKind {
                 json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":{"type":"string","pattern":"^component-[1-9][0-9]*$"}})
             }
             Self::FootprintIds => json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":Self::FootprintId.schema()}),
+            Self::BlockFootprintIds => json!({
+                "type":"array",
+                "minItems":1,
+                "maxItems":board::replication::MAX_SOURCE_PARTS,
+                "uniqueItems":true,
+                "items":Self::FootprintId.schema()
+            }),
             Self::ResolveExistingFootprints => json!({"type":"boolean"}),
             Self::SymbolId => json!({"type": "string", "pattern": "^symbol-[1-9][0-9]*$"}),
             Self::FootprintDefinition => {
@@ -1349,6 +1357,16 @@ impl ParamKind {
             {
                 Ok(())
             }
+            Self::BlockFootprintIds
+                if value.as_array().is_some_and(|ids| {
+                    !ids.is_empty()
+                        && ids.len() <= board::replication::MAX_SOURCE_PARTS
+                        && ids.iter().all(|id| Self::FootprintId.validate(id).is_ok())
+                        && ids.iter().filter_map(Value::as_str).collect::<std::collections::BTreeSet<_>>().len() == ids.len()
+                }) =>
+            {
+                Ok(())
+            }
             Self::PartIds if board::assignment::component_ids(value).is_some() => Ok(()),
             Self::ResolveExistingFootprints if value.is_boolean() => Ok(()),
             Self::PadNumber if matches!(value.as_u64(), Some(1 | 2)) => Ok(()),
@@ -1404,6 +1422,7 @@ impl ParamKind {
             Self::FootprintId => Err("must identify a placed footprint"),
             Self::PartIds => Err("must contain unique component IDs within the symbol limit"),
             Self::FootprintIds => Err("must contain unique placed footprint IDs within the symbol limit"),
+            Self::BlockFootprintIds => Err("must contain 1 to 256 unique placed footprint IDs"),
             Self::ResolveExistingFootprints => Err("must be a boolean"),
             Self::PadNumber => Err("must be physical pad 1 or 2"),
             Self::PadAddress => Err("must give a footprint ID and a pad number on the addressed board"),
@@ -1515,6 +1534,10 @@ impl Command {
         if self.id == sheet_split::SPLIT {
             schema["dependentRequired"] = json!({"x_nm":["y_nm"], "y_nm":["x_nm"]});
         }
+        if self.id == EXPORT_FABRICATION {
+            schema["if"] = json!({"required": ["recipe"]});
+            schema["then"] = json!({"properties": {"configuration": {"type": "null"}}});
+        }
         if self.id == no_connect::SET {
             schema["oneOf"] = json!([{"required":["target"]}, {"required":["targets"]}]);
         }
@@ -1587,6 +1610,7 @@ const SYMBOL_FIELD_EDITS: [&str; 8] = ["reference", "value", "designator_locked"
 /// Assign a pinned generic footprint and record its physical pad mapping.
 pub const PLACE_FOOTPRINT: &str = "pcb.place_footprint";
 pub use board::assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINTS};
+pub use board::back_annotation::PREVIEW_REFERENCE_RENAME;
 pub use board::near::PLACE_NEAR_PAD;
 pub use board::transform::{ALIGN_FOOTPRINTS, ALIGN_MODES, AlignMode};
 pub use board::update::INITIALIZE_BASELINE as INITIALIZE_UPDATE_BASELINE;
@@ -2715,6 +2739,17 @@ const CATALOG: &[Command] = &[
         params: &[BOARD, EXPECTED_REVISION, board::relations::commands::REMAP_CHOICES],
     },
     Command {
+        id: PREVIEW_REFERENCE_RENAME,
+        title: "Preview Board Reference Rename",
+        summary: "Preview a schematic reference rename for a placed footprint. Addresses the part by placed footprint identity and does not edit the project. Printed text is not a part reference.",
+        params: &[
+            Param { required: true, name: "board", summary: "UUID of the physical board from project inspection", kind: ParamKind::BoardId },
+            Param { required: true, name: "footprint", summary: "Placed footprint ID from the addressed board", kind: ParamKind::FootprintId },
+            Param { required: true, name: "reference", summary: "Proposed shared reference, such as R50", kind: ParamKind::Text },
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
         id: APPLY_UPDATE,
         title: "Apply Board Update",
         summary: "Accept one current preview atomically, preserving unchanged footprint placement. Stale, replaced or foreign-session tokens are refused.",
@@ -3601,6 +3636,20 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::replication::MATCH_BLOCK_TARGETS,
+        title: "Match Block Targets",
+        summary: "Find other copies of a source block of placed footprints by accepted parts and connectivity, without editing. Each target grows from one anchored group and lists its decided part pairs, any remaining source parts (unconnected or tied only by shared nets) as undecided, and pairs the connectivity could exchange.",
+        params: &[
+            BOARD,
+            Param {
+                required: true,
+                name: "footprints",
+                summary: "Unique placed footprint IDs of the source block, at most 256",
+                kind: ParamKind::BlockFootprintIds,
+            },
+        ],
+    },
+    Command {
         id: board::class_rules::ROUTE_RULES,
         title: "Inspect Routing Rules",
         summary: "Inspect scoped net-class routing defaults, hard limits, origins and conflicts at a current copper contact.",
@@ -4054,7 +4103,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: EXPORT_FABRICATION,
         title: "Generate Fabrication Outputs",
-        summary: "Generate Gerber and drill files. Uses the supplied configuration or defaults for Gerber X2 and Excellon, and includes any selected Gerber X3 assembly layers. Returns each file's name and text without editing the project. In a read-only session, a copper zone fill not yet calculated is poured in memory first, as pcb.check_design does.",
+        summary: "Generate Gerber and drill files. Uses the supplied configuration, a saved output recipe, or defaults for Gerber X2 and Excellon, and includes any selected Gerber X3 assembly layers. Returns each file's name and text without editing the project. In a read-only session, a copper zone fill not yet calculated is poured in memory first, as pcb.check_design does.",
         params: &[
             BOARD,
             Param {
@@ -4062,6 +4111,12 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Optional output recipe content selecting Gerber layers, drill, assembly layers, filename stem and origin for this run",
                 kind: ParamKind::OutputRecipeContent,
+            },
+            Param {
+                name: "recipe",
+                required: false,
+                summary: "Optional saved output recipe UUID for a captured run (cannot be combined with configuration)",
+                kind: ParamKind::OutputRecipeId,
             },
         ],
     },
@@ -4789,6 +4844,14 @@ impl Project {
         self.symbol_index(id).map(|index| &self.symbols[index])
     }
 
+    /// Reject a reference already owned by a different part instance in the project.
+    fn check_reference_available(&self, owner: u64, reference: &str) -> Result<(), CommandError> {
+        if self.components.values().any(|other| other.ordinal != owner && other.reference == reference) {
+            return Err(CommandError::InvalidParams(format!("another component is already {reference}")));
+        }
+        Ok(())
+    }
+
     /// Resolve a placement's owner in this snapshot. Foreign placements may have no component.
     pub fn component(&self, symbol: &SymbolPlacement) -> Option<&PartInstance> {
         self.components.get(&symbol.component)
@@ -5416,6 +5479,7 @@ impl Session {
             | ASSIGN_FOOTPRINT
             | INITIALIZE_UPDATE_BASELINE
             | PREVIEW_UPDATE
+            | PREVIEW_REFERENCE_RENAME
             | APPLY_UPDATE
             | APPLY_FOOTPRINT_REVISION
             | CANCEL_UPDATE
@@ -5458,6 +5522,7 @@ impl Session {
             | REFILL_ZONES
             | UNFILL_ZONES
             | board::fill::INSPECT_FILL
+            | board::replication::MATCH_BLOCK_TARGETS
             | board::class_rules::ROUTE_RULES
             | board::region::INSPECT_REGION
             | board::power::TRACK_CAPACITY
@@ -5691,6 +5756,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.preview_annotation(params);
         }
+        if id == PREVIEW_REFERENCE_RENAME {
+            self.validate_project_command(id, params)?;
+            return self.preview_reference_rename(params);
+        }
         if id == sheet_split::PREVIEW {
             self.validate_project_command(id, params)?;
             return self.preview_split(params);
@@ -5813,6 +5882,10 @@ impl Session {
         if id == board::class_rules::ROUTE_RULES {
             self.validate_project_command(id, params)?;
             return self.route_rule_query(params);
+        }
+        if id == board::replication::MATCH_BLOCK_TARGETS {
+            self.validate_project_command(id, params)?;
+            return self.match_block_targets(params);
         }
         if id == board::region::INSPECT_REGION {
             self.validate_project_command(id, params)?;
@@ -6292,10 +6365,11 @@ impl Session {
     }
 
     /// Check catalog parameters, board identity and availability without generating query data
-    /// or changing the session. Layer-group inspection and output-recipe edits read or store only
-    /// metadata, and the assembly check does not interpret stored copper arcs or teardrops (it
+    /// or changing the session. Layer-group inspection, output-recipe edits and reference-rename previews
+    /// read or store only metadata and identity, the assembly check does not interpret stored copper arcs or teardrops (it
     /// reads package definitions with their orientation statements, the board's silkscreen
-    /// settings, and placements with their references and positions), so they can run regardless
+    /// settings, and placements with their references and positions), and block matching reads
+    /// only accepted parts, pins, nets and baseline references, so they can run regardless
     /// of copper geometry. Track capacity reads the arc-aware copper presentation, which accounts
     /// for circular arcs, so it also runs on arc boards; design checking, zone refill, removal
     /// and status, arc transforms, explicit item moves and board clipboard support circular tracks
@@ -6309,7 +6383,14 @@ impl Session {
         let check_copper_geometry = id.starts_with("pcb.")
             && !matches!(
                 id,
-                INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION | EXPORT_ASSEMBLY | board::reference_check::CHECK
+                INSPECT_LAYER_GROUPS
+                    | SET_OUTPUT_RECIPE
+                    | CHECK_ASSEMBLY
+                    | EXPORT_FABRICATION
+                    | EXPORT_ASSEMBLY
+                    | PREVIEW_REFERENCE_RENAME
+                    | board::reference_check::CHECK
+                    | board::replication::MATCH_BLOCK_TARGETS
             );
         if check_copper_geometry
             && !matches!(
@@ -6358,6 +6439,7 @@ impl Session {
             id,
             INITIALIZE_UPDATE_BASELINE
                 | PREVIEW_UPDATE
+                | PREVIEW_REFERENCE_RENAME
                 | APPLY_UPDATE
                 | APPLY_FOOTPRINT_REVISION
                 | PLACE_ASSIGNED_FOOTPRINT
@@ -6393,6 +6475,7 @@ impl Session {
                 | REFILL_ZONES
                 | UNFILL_ZONES
                 | board::fill::INSPECT_FILL
+                | board::replication::MATCH_BLOCK_TARGETS
                 | board::class_rules::ROUTE_RULES
                 | board::region::INSPECT_REGION
                 | board::power::TRACK_CAPACITY
@@ -6519,6 +6602,7 @@ impl Session {
                 | ASSIGN_FOOTPRINT
                 | INITIALIZE_UPDATE_BASELINE
                 | PREVIEW_UPDATE
+                | PREVIEW_REFERENCE_RENAME
                 | APPLY_UPDATE
                 | APPLY_FOOTPRINT_REVISION
                 | CANCEL_UPDATE
@@ -6781,6 +6865,9 @@ impl Session {
             ASSIGN_FOOTPRINT => self.assign_footprint(params)?,
             INITIALIZE_UPDATE_BASELINE => self.initialize_update_baseline(params)?,
             PREVIEW_UPDATE => self.preview_board_update(params)?,
+            PREVIEW_REFERENCE_RENAME => {
+                self.preview_reference_rename(params)?;
+            }
             APPLY_UPDATE => self.apply_board_update(params)?,
             APPLY_FOOTPRINT_REVISION => self.apply_footprint_revision(params)?,
             CANCEL_UPDATE => self.cancel_board_update(params)?,
@@ -6853,6 +6940,9 @@ impl Session {
             }
             board::class_rules::ROUTE_RULES => {
                 self.route_rule_query(params)?;
+            }
+            board::replication::MATCH_BLOCK_TARGETS => {
+                self.match_block_targets(params)?;
             }
             board::power::TRACK_CAPACITY => {
                 self.track_capacity_query(params)?;
@@ -7191,9 +7281,7 @@ impl Session {
         }
         if supplied_reference.is_some() {
             schematic::check_reference(&reference).map_err(CommandError::InvalidParams)?;
-            if project.components.values().any(|other| other.ordinal != component.ordinal && other.reference == reference) {
-                return Err(CommandError::InvalidParams(format!("another component is already {reference}")));
-            }
+            project.check_reference_available(component.ordinal, &reference)?;
         }
         if supplied_value.is_some() {
             schematic::check_value(&value).map_err(CommandError::InvalidParams)?;
