@@ -71,6 +71,21 @@ struct RenamedNet {
     net: String,
 }
 
+/// A sheet parameter that a moved child text note refers to with `@sheet.Name` and that would
+/// show a different value on the parent sheet, because the child's own parameter list is
+/// removed with the child sheet. Merging refuses rather than change what the note says.
+#[derive(Debug, Serialize)]
+struct SheetParameterConflict {
+    /// The parameter name as the note spells it.
+    name: String,
+    /// The notes (`text-*`) that refer to it.
+    texts: Vec<String>,
+    /// What the notes show on the child sheet now.
+    child_value: String,
+    /// What they would show on the parent sheet.
+    parent_value: String,
+}
+
 /// What `schematic.preview_merge_sheet` reports and `schematic.merge_sheet` applies.
 #[derive(Debug, Serialize)]
 struct MergePreview {
@@ -93,6 +108,9 @@ struct MergePreview {
     offset: Point,
     local_label_conflicts: Vec<LocalLabelConflict>,
     designator_clashes: Vec<DesignatorClash>,
+    /// Sheet parameters whose `@sheet` references in moved text notes would change value.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    sheet_parameter_conflicts: Vec<SheetParameterConflict>,
     /// Why Apply would refuse a merge that has no conflicts, so the preview never offers a
     /// merge the engine then refuses. Absent when the merge would apply.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -283,6 +301,25 @@ fn designator_clashes(project: &Project, parent_index: usize, child_index: usize
         }
     }
     clashes
+}
+
+/// Find `@sheet` references in the child's text notes that would show a different value once
+/// the notes sit on the parent sheet and the child's parameter list is gone, grouped by the
+/// parameter name as typed, in name order.
+fn sheet_parameter_conflicts(project: &Project, parent_index: usize, child_index: usize) -> Vec<SheetParameterConflict> {
+    let (Some(parent), Some(child)) = (project.sheets.get(parent_index), project.sheets.get(child_index)) else {
+        return Vec::new();
+    };
+    let from = SheetTarget { project: project.id, sheet: child.sheet_id };
+    let to = SheetTarget { project: project.id, sheet: parent.sheet_id };
+    let mut by_name: BTreeMap<String, SheetParameterConflict> = BTreeMap::new();
+    for text in child.texts.iter() {
+        for (_, name, child_value, parent_value) in project.changed_sheet_references(from, to, &text.text) {
+            let conflict = by_name.entry(name.clone()).or_insert_with(|| SheetParameterConflict { name, texts: Vec::new(), child_value, parent_value });
+            conflict.texts.push(text.object_id());
+        }
+    }
+    by_name.into_values().collect()
 }
 
 /// Map each placed symbol ordinal to its owning part-instance (component) ID across all sheets.
@@ -515,6 +552,7 @@ fn merge_plan(project: &Project, child_id: Uuid) -> Result<MergePreview, Command
     let offset = placement_offset(project, parent_index, child_index)?;
     let local_label_conflicts = local_label_conflicts(project, parent_index, child_index);
     let designator_clashes = designator_clashes(project, parent_index, child_index);
+    let sheet_parameter_conflicts = sheet_parameter_conflicts(project, parent_index, child_index);
 
     let removed_child_wires = removed_child_wire_ordinals(child);
     let symbols: Vec<MovedSymbol> = child
@@ -546,7 +584,7 @@ fn merge_plan(project: &Project, child_id: Uuid) -> Result<MergePreview, Command
         sheet_name: child.sheet_name.clone(),
         parent_sheet: parent.sheet_id,
         parent_sheet_name: parent.sheet_name.clone(),
-        can_merge: local_label_conflicts.is_empty() && designator_clashes.is_empty(),
+        can_merge: local_label_conflicts.is_empty() && designator_clashes.is_empty() && sheet_parameter_conflicts.is_empty(),
         symbols,
         part_instances,
         wires,
@@ -559,6 +597,7 @@ fn merge_plan(project: &Project, child_id: Uuid) -> Result<MergePreview, Command
         offset,
         local_label_conflicts,
         designator_clashes,
+        sheet_parameter_conflicts,
         refusal: None,
         parent_index,
         child_index,
@@ -684,6 +723,13 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
     if !plan.local_label_conflicts.is_empty() {
         let names: Vec<&str> = plan.local_label_conflicts.iter().map(|conflict| conflict.name.as_str()).collect();
         return Err(CommandError::InvalidParams(format!("Merging would short separate nets sharing sheet-local name(s): {}.", names.join(", "))));
+    }
+    if !plan.sheet_parameter_conflicts.is_empty() {
+        let names: Vec<&str> = plan.sheet_parameter_conflicts.iter().map(|conflict| conflict.name.as_str()).collect();
+        return Err(CommandError::InvalidParams(format!(
+            "Merging would change what moved text notes show: the child sheet's parameter(s) {} would read differently on the parent sheet; set the same value on the parent sheet or edit the notes before merging.",
+            names.join(", ")
+        )));
     }
 
     let Some(parent_before) = project.sheets.get(plan.parent_index) else {

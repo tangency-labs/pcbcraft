@@ -1719,3 +1719,68 @@ fn merge_refuses_retained_wire_and_generated_leg_bends_exceeding_bounds() {
     assert_eq!(sg.revision(), g_rev);
     assert!(Arc::ptr_eq(&g_before, &sg.snapshot().unwrap()));
 }
+
+/// A moved note that refers to a child sheet parameter with `@sheet.Name` must keep what it
+/// shows. The child's parameter list goes with the child sheet, so preview and apply refuse a
+/// merge whose note would read differently on the parent, naming the parameter, whether the
+/// parent lacks it or defines it differently. Equal parent values, `@project` and `@instance`
+/// references, and plain notes merge as before, and the note keeps showing the same text.
+#[test]
+fn merge_refuses_moved_notes_whose_sheet_parameters_would_change() {
+    use crate::parameters::SET as SET_PARAMETER;
+    use crate::sheet_text::ADD as ADD_TEXT;
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    let child = add_child(&mut s, main, "Child");
+    apply(&mut s, ADD_TEXT, json!({"sheet":child.id(),"text":"Assembly @sheet.Build","x_nm":10 * GRID_NM,"y_nm":10 * GRID_NM}));
+    let note = s.project().unwrap().for_sheet(child).unwrap().texts()[0].clone();
+    apply(&mut s, SET_PARAMETER, json!({"scope":"sheet","sheet":child.id(),"name":"Build","value":"child build"}));
+    assert_eq!(s.project().unwrap().resolve_text(Some(child), &note.text).text, "Assembly child build");
+
+    let refused = |s: &mut Session, parent_value: &str| {
+        let before = s.snapshot().unwrap();
+        let rev = s.revision();
+        let preview = &s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap()["merge_preview"];
+        assert_eq!(preview["can_merge"], json!(false), "{preview}");
+        assert_eq!(
+            preview["sheet_parameter_conflicts"],
+            json!([{"name":"Build","texts":[note.object_id()],"child_value":"child build","parent_value":parent_value}]),
+            "{preview}"
+        );
+        assert!(preview.get("refusal").is_none(), "{preview}");
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        let err = s.apply(MERGE, &json!({"sheet":child.id(),"expected_revision":rev})).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidParams);
+        assert!(err.to_string().contains("parameter(s) Build"), "{err}");
+        assert_eq!(s.revision(), rev);
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    };
+
+    // The parent has no Build: the note would show the reference as typed.
+    refused(&mut s, "@sheet.Build");
+    // The parent defines Build differently: the note would silently show the parent's value.
+    apply(&mut s, SET_PARAMETER, json!({"scope":"sheet","sheet":main.id(),"name":"Build","value":"parent build"}));
+    refused(&mut s, "parent build");
+
+    // References that read the same everywhere never block a merge.
+    let other = add_child(&mut s, main, "Other");
+    apply(&mut s, SET_PARAMETER, json!({"scope":"project","name":"Revision","value":"B"}));
+    apply(&mut s, ADD_TEXT, json!({"sheet":other.id(),"text":"Rev @project.Revision page @instance.Page","x_nm":30 * GRID_NM,"y_nm":30 * GRID_NM}));
+    apply(&mut s, ADD_TEXT, json!({"sheet":other.id(),"text":"Plain note","x_nm":30 * GRID_NM,"y_nm":34 * GRID_NM}));
+    let preview = &s.execute(PREVIEW_MERGE, &json!({"sheet":other.id()})).unwrap()["merge_preview"];
+    assert_eq!(preview["can_merge"], json!(true), "{preview}");
+    assert!(preview.get("sheet_parameter_conflicts").is_none(), "{preview}");
+    apply(&mut s, MERGE, json!({"sheet":other.id()}));
+
+    // With the same value on the parent, the merge applies and the note shows the same text.
+    apply(&mut s, SET_PARAMETER, json!({"scope":"sheet","sheet":main.id(),"name":"Build","value":"child build"}));
+    let preview = &s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap()["merge_preview"];
+    assert_eq!(preview["can_merge"], json!(true), "{preview}");
+    apply(&mut s, MERGE, json!({"sheet":child.id()}));
+    let merged = s.project().unwrap();
+    let moved = merged.texts().iter().find(|text| text.id == note.id).unwrap();
+    assert_eq!(moved.text, note.text);
+    assert_eq!(merged.resolve_text(Some(main), &moved.text).text, "Assembly child build");
+}

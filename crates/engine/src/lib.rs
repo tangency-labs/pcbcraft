@@ -2531,13 +2531,13 @@ const CATALOG: &[Command] = &[
     Command {
         id: sheet_split::PREVIEW_MERGE,
         title: "Preview Merge into Parent Sheet",
-        summary: "Review merging a single-use child sheet back into its parent sheet without editing. Reports the symbols, part instances, wires and labels that move with their IDs, the ports removed, any placement offset applied when a child anchor coincides with a parent object (including coincident anchors split across the boundary), any sheet-local name or designator conflicts, and any preparation refusal.",
+        summary: "Review merging a single-use child sheet back into its parent sheet without editing. Reports the symbols, part instances, wires and labels that move with their IDs, the ports removed, any placement offset applied when a child anchor coincides with a parent object (including coincident anchors split across the boundary), any sheet-local name or designator conflicts, any sheet parameters that moved notes would show differently, and any preparation refusal.",
         params: &[sheets::SHEET, Param { required: false, ..EXPECTED_REVISION }],
     },
     Command {
         id: sheet_split::MERGE,
         title: "Merge into Parent Sheet",
-        summary: "Merge a single-use child sheet back into its parent sheet as one undo step. Retained objects keep their IDs and terminal connectivity is preserved; child objects shift right when any child anchor coincides with a parent object (including coincident anchors split across the boundary), boundary ports and the sheet symbol are removed, wires attached to removed ports may be replaced, and a port-derived net name may be lost. Refuses root sheets, multi-use sheets, sheets with children, sheet-local name or designator conflicts, and merges that cannot preserve netlist or persistent net identity.",
+        summary: "Merge a single-use child sheet back into its parent sheet as one undo step. Retained objects keep their IDs and terminal connectivity is preserved; child objects shift right when any child anchor coincides with a parent object (including coincident anchors split across the boundary), boundary ports and the sheet symbol are removed, wires attached to removed ports may be replaced, and a port-derived net name may be lost. Refuses root sheets, multi-use sheets, sheets with children, sheet-local name or designator conflicts, moved notes whose @sheet references would show a different value, and merges that cannot preserve netlist or persistent net identity.",
         params: &[sheets::SHEET, EXPECTED_REVISION],
     },
     Command {

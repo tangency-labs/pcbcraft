@@ -497,6 +497,34 @@ impl Project {
         })
     }
 
+    /// The `@sheet` references in `text` that would show differently if the text moved from
+    /// sheet `from` onto sheet `to`, each once in text order, as `(reference as typed, name,
+    /// shown on from, shown on to)`. Nested references are followed. `@project` reads the same
+    /// list everywhere, and `@instance` always describes the page that shows the text, so
+    /// neither counts as a difference; an `@instance` reference nested in a sheet value is kept
+    /// as typed on both sides.
+    pub(crate) fn changed_sheet_references(&self, from: SheetTarget, to: SheetTarget, text: &str) -> Vec<(String, String, String, String)> {
+        let shown = |sheet: SheetTarget, raw: &str| {
+            Self::resolve_text_with(raw, &|scope, name| match scope {
+                Scope::Instance => None,
+                _ => self.parameter_value(scope, Some(sheet), name),
+            })
+            .text
+        };
+        let mut changed: Vec<(String, String, String, String)> = Vec::new();
+        for piece in pieces(text) {
+            let Piece::Reference { scope: Scope::Sheet, name, raw } = piece else { continue };
+            if changed.iter().any(|(seen, ..)| seen == raw) {
+                continue;
+            }
+            let (before, after) = (shown(from, raw), shown(to, raw));
+            if before != after {
+                changed.push((raw.to_owned(), name.to_owned(), before, after));
+            }
+        }
+        changed
+    }
+
     /// Resolve all references, including nested ones, through the same lookup for this text.
     fn resolve_text_with(text: &str, lookup: &dyn Fn(Scope, &str) -> Option<String>) -> Resolved {
         let mut out = Resolved::default();
