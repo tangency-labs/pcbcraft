@@ -130,9 +130,9 @@ registry's UUID order.
 ## Storage
 
 A board with groups saves as `pcbcraft-board/71`, as `pcbcraft-board/72` when
-its stackup also records a solder mask entry, and as `pcbcraft-board/79` when it
-also has a [zone on several copper layers](native-project-storage.md#current-board-records)
-and stores a nonempty
+its stackup also records a solder mask entry, as `pcbcraft-board/79` when it
+also has a [zone on several copper layers](native-project-storage.md#current-board-records),
+and as `pcbcraft-board/75` when a zone also sets a fill minimum width. It stores a nonempty
 `matching_groups` array in `board.json`, one group per line in UUID order.
 Boards without groups keep their earlier format and bytes. Removing the last
 group restores the format required by the board’s other records. Older builds

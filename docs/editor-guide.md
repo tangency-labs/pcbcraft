@@ -1061,7 +1061,12 @@ beside its name. The eye at the right toggles visibility independently: a pupil
 means visible, a slash means hidden, and its outline is always shown. Hidden
 active layers carry a **(hidden)** suffix. **Show all**
 and **Isolate active** change only visibility in the focused view, leaving saved
-board data and document undo unchanged. Click a layer color swatch to open the
+board data and document undo unchanged. Active-layer copper is drawn above copper on
+other layers, so a pad on the far side cannot cover a track you are routing.
+**Dim inactive layers** fades fills, tracks and single-layer pads that are not on the
+active layer. They stay visible and selectable, and vias and through-hole pads, which
+reach the active layer, keep full strength. Each view keeps its own choice; silkscreen,
+mask and other technical layers are not dimmed. Click a layer color swatch to open the
 themed color form. Choose a color or enter **#RRGGBB**,
 then **Apply color**; **Cancel** discards the draft, and **Reset to default** removes
 that layer's override. Colors are local settings shared by every view of this
