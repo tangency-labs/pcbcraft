@@ -238,6 +238,17 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             board::region::INSPECT_REGION => {
                 json!({"bounds":{"min":{"x_nm":-100_000_000,"y_nm":-100_000_000},"max":{"x_nm":100_000_000,"y_nm":100_000_000}},"layer":layer})
             }
+            board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING => {
+                // A read refused the same way on both hosts: the fixture board has no placed
+                // part. The successful runs are in board::assembly::drawing::tests.
+                let params = json!({"board":board});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             board::power::TRACK_CAPACITY => {
                 // A read: the derived target resolves identically on both hosts, never by
                 // scope. Here it has no board counterpart; the successful runs are in

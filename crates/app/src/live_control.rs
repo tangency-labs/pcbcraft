@@ -26,8 +26,12 @@ use pcbcraft_engine::{
     nets,
 };
 use pcbcraft_mcp::{
-    Failure,
-    live::{Editor, TOKEN_ENV, call_editor_with_package_commit, check_deferred_version, normalize_request, setup_upload::Upload, success_reply},
+    Failure, TimingSink,
+    live::{
+        Editor, TOKEN_ENV, call_editor_with_package_commit, call_editor_with_package_commit_timed, check_deferred_version, normalize_request,
+        setup_upload::Upload, success_reply,
+    },
+    timing::{CallRecord, CallStart, EditorTiming, PhaseDetails, SessionKind, WIRE_TIMING_KEY, duration_ns, elapsed_ns},
 };
 use serde_json::{Value, json};
 
@@ -203,6 +207,30 @@ impl RequestAuthority {
     }
 }
 
+/// Per-request timing state shared between the socket worker and the editor thread only while
+/// opt-in live timing is active. Locks are never held across command execution or socket I/O.
+struct LiveRequestTiming {
+    editor: EditorTiming,
+    enqueued_at: Instant,
+    screenshot_held_at: Option<Instant>,
+}
+
+impl LiveRequestTiming {
+    /// Start tracking a timed live request after authentication and dispatch checks on the socket thread.
+    fn new(authenticate_ns: u64, editor_dispatch_ns: u64) -> Self {
+        Self {
+            editor: EditorTiming { authenticate_ns, editor_dispatch_ns, ..EditorTiming::default() },
+            enqueued_at: Instant::now(),
+            screenshot_held_at: None,
+        }
+    }
+
+    /// Snapshot the accumulated editor-side phase timings.
+    fn snapshot(&self) -> EditorTiming {
+        self.editor
+    }
+}
+
 /// Keep the response channel and deadline with the request until the editor answers it.
 pub(super) struct Request {
     body: Value,
@@ -211,9 +239,25 @@ pub(super) struct Request {
     /// The endpoint's generation when the request authenticated.
     generation: u64,
     authority: Arc<RequestAuthority>,
+    timing: Option<Arc<Mutex<LiveRequestTiming>>>,
 }
 
 impl Request {
+    /// Update the request's live timing state when opt-in timing is active.
+    fn with_timing(&self, update: impl FnOnce(&mut LiveRequestTiming)) {
+        if let Some(timing) = &self.timing {
+            let mut guard = timing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            update(&mut guard);
+        }
+    }
+
+    /// Record how long the request waited in the channel before the UI thread took it.
+    fn mark_ui_taken(&self) {
+        self.with_timing(|timing| {
+            timing.editor.ui_wait_ns = timing.editor.ui_wait_ns.saturating_add(elapsed_ns(timing.enqueued_at));
+        });
+    }
+
     /// The authenticated request, as `{"method": ..., "params": ...}`.
     pub(super) fn body(&self) -> &Value {
         &self.body
@@ -248,21 +292,46 @@ impl Request {
     /// Dispatch on the editor thread. Effectful package completion and bulk component edits
     /// acquire the socket's commit grant after validation and preparation.
     pub(super) fn dispatch(&self, app: &mut PcbApp, ctx: &egui::Context) -> Result<Value, Failure> {
-        call_editor_with_package_commit(&mut LiveEditor { app, ctx }, self.body(), || {
+        let authorize = || {
             if self.authority.grant_commit(self.deadline) {
                 Ok(())
             } else {
                 Err(Failure::new(ErrorCode::Cancelled, "Edit request expired or disconnected before publication"))
             }
-        })
+        };
+        if self.timing.is_some() {
+            let mut editor_timing = EditorTiming::default();
+            let result = call_editor_with_package_commit_timed(&mut LiveEditor { app, ctx }, self.body(), &mut editor_timing, authorize);
+            self.with_timing(|timing| {
+                timing.editor.editor_dispatch_ns = timing.editor.editor_dispatch_ns.saturating_add(editor_timing.editor_dispatch_ns);
+                timing.editor.execute_ns = timing.editor.execute_ns.saturating_add(editor_timing.execute_ns);
+                timing.editor.post_edit_inspect_ns = timing.editor.post_edit_inspect_ns.saturating_add(editor_timing.post_edit_inspect_ns);
+                timing.editor.reply_size_check_ns = timing.editor.reply_size_check_ns.saturating_add(editor_timing.reply_size_check_ns);
+                timing.editor.serialize_ns = timing.editor.serialize_ns.saturating_add(editor_timing.serialize_ns);
+            });
+            return result;
+        }
+        call_editor_with_package_commit(&mut LiveEditor { app, ctx }, self.body(), authorize)
     }
 
     /// Send the editor's answer. A failure keeps its message in `error` and adds its stable
     /// `code` and `details`. A peer that has already given up is ignored.
     pub(super) fn answer(self, result: Result<Value, Failure>) {
-        let response = match result {
-            Ok(result) => success_reply(&self.body, result),
-            Err(failure) => failed_reply(&failure),
+        let response = if self.timing.is_some() {
+            let started = Instant::now();
+            let response = match result {
+                Ok(result) => success_reply(&self.body, result),
+                Err(failure) => failed_reply(&failure),
+            };
+            self.with_timing(|timing| {
+                timing.editor.serialize_ns = timing.editor.serialize_ns.saturating_add(elapsed_ns(started));
+            });
+            response
+        } else {
+            match result {
+                Ok(result) => success_reply(&self.body, result),
+                Err(failure) => failed_reply(&failure),
+            }
         };
         let Request { body, reply, authority, .. } = self;
         drop(body);
@@ -276,7 +345,7 @@ impl Request {
     /// A request as an authenticated peer sends it, with the receiver its answer goes to.
     pub(super) fn local(body: Value, deadline: Instant, generation: u64) -> (Self, Receiver<Value>) {
         let (reply, response) = mpsc::sync_channel(1);
-        (Request { body, deadline, reply, generation, authority: Arc::new(RequestAuthority::default()) }, response)
+        (Request { body, deadline, reply, generation, authority: Arc::new(RequestAuthority::default()), timing: None }, response)
     }
 }
 
@@ -434,6 +503,18 @@ impl LiveControl {
 
     /// Bind the endpoint with separate waits for ordinary requests and deferred background jobs.
     fn start_with_waits(ctx: &egui::Context, wait: Waits) -> io::Result<Self> {
+        let timing_sink = TimingSink::from_env().ok().flatten();
+        Self::start_with_waits_and_timing(ctx, wait, timing_sink)
+    }
+
+    /// Start a live endpoint with an explicit opt-in timing sink for tests.
+    #[cfg(test)]
+    pub(super) fn start_with_timing(ctx: &egui::Context, timing_sink: Option<TimingSink>) -> io::Result<Self> {
+        Self::start_with_waits_and_timing(ctx, Waits { command: EDITOR_TIMEOUT, deferred: DEFERRED_JOB_TIMEOUT }, timing_sink)
+    }
+
+    /// Bind the endpoint with explicit waits and optional direct-request timing sink.
+    fn start_with_waits_and_timing(ctx: &egui::Context, wait: Waits, timing_sink: Option<TimingSink>) -> io::Result<Self> {
         let listener = Listener::bind(0)?;
         listener.set_nonblocking(true)?;
         let port = listener.port()?;
@@ -446,7 +527,7 @@ impl LiveControl {
         let worker_stop = Arc::clone(&stop);
         let worker_generation = Arc::clone(&generation);
         let worker = thread::Builder::new().name("pcbcraft-live-mcp".to_owned()).spawn(move || {
-            listen(listener, &worker_token, &worker_stop, &worker_generation, &send, &ctx, wait);
+            listen(listener, &worker_token, &worker_stop, &worker_generation, &send, &ctx, wait, timing_sink.as_ref());
             drop(send);
             ctx.request_repaint();
         })?;
@@ -506,6 +587,7 @@ impl LiveControl {
             Err(mpsc::TryRecvError::Empty) => return Ok(None),
             Err(mpsc::TryRecvError::Disconnected) => return Err("The local MCP connection stopped".to_owned()),
         };
+        request.mark_ui_taken();
         if !request.expired() && (!request.body.is_null() || request.generation() == self.current()) {
             if request.body.is_null()
                 && let Some(body) = request.authority.admit_setup_upload()
@@ -698,6 +780,15 @@ impl Work for RemoteEditJob {
         }
         .transpose())
     }
+
+    /// Copper edits share their own cancellation so a live cancel also stops indivisible work
+    /// inside a step, such as a fan-out's zone fill; other edits cancel between steps.
+    fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        match self {
+            Self::Copper(job) => Some(job.cancellation()),
+            Self::Footprint(_) | Self::MatchingGroup(_) => None,
+        }
+    }
 }
 
 impl PreparedRemoteEdit {
@@ -765,8 +856,10 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// Background preparation result: `None` when the worker observed cancellation.
-type PackageCompletionOutcome = Result<Option<pcbcraft_engine::package_completion::PreparedPackageCompletion>, pcbcraft_engine::CommandError>;
+/// Background preparation result: `None` when the worker observed cancellation, together with
+/// separate worker queue wait and execution durations in nanoseconds.
+type PackageCompletionOutcome =
+    (Result<Option<pcbcraft_engine::package_completion::PreparedPackageCompletion>, pcbcraft_engine::CommandError>, u64, u64);
 
 struct PendingPackageCompletion {
     source: pcbcraft_engine::package_completion::PackageCompletionSource,
@@ -837,6 +930,9 @@ impl PcbApp {
     pub(super) fn answer_or_hold(&mut self, request: Request, result: Result<Value, Failure>, chat: bool) {
         match screenshot_token(request.body(), &result) {
             Some(token) => {
+                request.with_timing(|timing| {
+                    timing.screenshot_held_at = Some(Instant::now());
+                });
                 let port = self.live_control.as_ref().map_or(0, LiveControl::port);
                 self.remote_screenshots.0.push((request, chat, port, token));
             }
@@ -873,6 +969,12 @@ impl PcbApp {
                 request.answer(Err(Failure::new(ErrorCode::Cancelled, "Screenshot request expired or its connection closed")));
             } else if let Some(index) = finished.iter().position(|(answered, _)| *answered == token) {
                 let (_, result) = finished.swap_remove(index);
+                request.with_timing(|timing| {
+                    if let Some(held_at) = timing.screenshot_held_at.take() {
+                        timing.editor.deferred_run_ns =
+                            timing.editor.deferred_run_ns.saturating_add(duration_ns(now.saturating_duration_since(held_at)));
+                    }
+                });
                 request.answer(result.map_err(Failure::from));
             } else if request.deadline.saturating_duration_since(now) <= SCREENSHOT_ANSWER_MARGIN {
                 let why = if self.automation_screenshot_awaits_frame(token) {
@@ -895,30 +997,55 @@ impl PcbApp {
 
     /// Validate policy and version before capturing immutable check inputs and retaining the request.
     pub(super) fn start_remote_check(&mut self, ctx: &egui::Context, request: Request, chat: bool) {
+        let timed = request.timing.is_some();
+        let dispatch_start = timed.then(Instant::now);
         let Some(kind) = CheckKind::from_request(request.body()) else {
+            if let Some(started) = dispatch_start {
+                request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+            }
             request.answer(Err(Failure::new(ErrorCode::InvalidRequest, "Expected a deferred board check")));
             return;
         };
         let subject = kind.subject();
         if request.expired() {
+            if let Some(started) = dispatch_start {
+                request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+            }
             request.answer(Err(Failure::new(ErrorCode::Cancelled, format!("{subject} request expired"))));
             return;
         }
         if self.remote_check.queue.busy() {
+            if let Some(started) = dispatch_start {
+                request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+            }
             request.answer(Err(Failure::new(ErrorCode::Busy, "A board check is already running; retry after it completes")));
             return;
         }
         let command = kind.command();
         if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(command) {
+            if let Some(started) = dispatch_start {
+                request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+            }
             request.answer(Err(failure));
             return;
         }
         let call = &request.body()["params"];
         if let Err(failure) = check_deferred_version(command, call) {
+            if let Some(started) = dispatch_start {
+                request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+            }
             request.answer(Err(failure));
             return;
         }
-        match kind.capture(&mut self.session, &call["params"]) {
+        if let Some(started) = dispatch_start {
+            request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+        }
+        let exec_start = timed.then(Instant::now);
+        let job = kind.capture(&mut self.session, &call["params"]);
+        if let Some(started) = exec_start {
+            request.with_timing(|t| t.editor.execute_ns = t.editor.execute_ns.saturating_add(elapsed_ns(started)));
+        }
+        match job {
             Ok(job) => {
                 let port = self.live_control.as_ref().map_or(0, LiveControl::port);
                 self.remote_check.queue.submit(jobs::Request { id: 0, job });
@@ -946,6 +1073,11 @@ impl PcbApp {
         if let Some(completion) = self.remote_check.queue.poll()
             && let Some(pending) = self.remote_check.request.take()
         {
+            pending.request.with_timing(|t| {
+                t.editor.deferred_queue_wait_ns = t.editor.deferred_queue_wait_ns.saturating_add(completion.queue_wait_ns);
+                t.editor.deferred_run_ns = t.editor.deferred_run_ns.saturating_add(completion.run_ns);
+            });
+            let prep_start = pending.request.timing.is_some().then(Instant::now);
             let valid = pending.valid(self);
             let subject = pending.kind.subject();
             let result = if !valid || !completion.source.is_current(&self.session) {
@@ -957,6 +1089,9 @@ impl PcbApp {
                         .ok_or_else(|| Failure::new(ErrorCode::Cancelled, format!("{subject} canceled")))
                 })
             };
+            if let Some(started) = prep_start {
+                pending.request.with_timing(|t| t.editor.serialize_ns = t.editor.serialize_ns.saturating_add(elapsed_ns(started)));
+            }
             pending.request.answer(result);
         }
         if self.remote_check.queue.busy() {
@@ -978,25 +1113,43 @@ impl PcbApp {
 
     /// Capture a read-only preparation job after policy checks, without executing a mutation.
     pub(super) fn start_remote_copper(&mut self, ctx: &egui::Context, mut request: Request, chat: bool) {
+        let timed = request.timing.is_some();
+        let dispatch_start = timed.then(Instant::now);
         let command = request.body()["params"]["command"].as_str().unwrap_or_default().to_owned();
         if request.expired() {
+            if let Some(started) = dispatch_start {
+                request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+            }
             let subject = edit_request_subject(&command);
             request.answer(Err(Failure::new(ErrorCode::Cancelled, format!("{subject} request expired or disconnected"))));
             return;
         }
         if self.remote_copper.queue.busy() {
+            if let Some(started) = dispatch_start {
+                request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+            }
             let subject = if command == APPLY_FOOTPRINT_REVISION || matching_groups::is_edit(&command) { "An edit" } else { "A copper edit" };
             request.answer(Err(Failure::new(ErrorCode::Busy, format!("{subject} is already preparing; retry after it completes"))));
             return;
         }
         if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(&command) {
+            if let Some(started) = dispatch_start {
+                request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+            }
             request.answer(Err(failure));
             return;
         }
         if let Err(failure) = check_deferred_version(&command, &request.body()["params"]) {
+            if let Some(started) = dispatch_start {
+                request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+            }
             request.answer(Err(failure));
             return;
         }
+        if let Some(started) = dispatch_start {
+            request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+        }
+        let exec_start = timed.then(Instant::now);
         let job = if command == APPLY_FOOTPRINT_REVISION {
             self.session.prepare_footprint_revision(&request.body()["params"]["params"]).map(|job| RemoteEditJob::Footprint(Box::new(job)))
         } else if matching_groups::is_edit(&command) {
@@ -1015,6 +1168,9 @@ impl PcbApp {
                 RemoteEditJob::Copper(Box::new(job))
             })
         };
+        if let Some(started) = exec_start {
+            request.with_timing(|t| t.editor.execute_ns = t.editor.execute_ns.saturating_add(elapsed_ns(started)));
+        }
         match job {
             Ok(job) => {
                 let port = self.live_control.as_ref().map_or(0, LiveControl::port);
@@ -1048,6 +1204,11 @@ impl PcbApp {
         if let Some(completion) = self.remote_copper.queue.poll()
             && let Some((request, chat, _)) = self.remote_copper.request.take()
         {
+            let timed = request.timing.is_some();
+            request.with_timing(|t| {
+                t.editor.deferred_queue_wait_ns = t.editor.deferred_queue_wait_ns.saturating_add(completion.queue_wait_ns);
+                t.editor.deferred_run_ns = t.editor.deferred_run_ns.saturating_add(completion.run_ns);
+            });
             let revision = self.session.revision();
             let command = request.body()["params"]["command"].as_str().unwrap_or_default();
             let refusal = (LiveEditor { app: self, ctx }).refusal_failure(command);
@@ -1068,13 +1229,23 @@ impl PcbApp {
                         return Err(Failure::new(ErrorCode::Cancelled, format!("{subject} request expired or disconnected before publication")));
                     }
                     let created = edit.created_report();
+                    let commit_start = timed.then(Instant::now);
                     let (revision, report) = edit.commit(&mut self.session, Self::inspect_via_array(command, &request))?;
+                    if let Some(started) = commit_start {
+                        request.with_timing(|t| t.editor.execute_ns = t.editor.execute_ns.saturating_add(elapsed_ns(started)));
+                    }
                     let mut reply = if let Some(report) = report {
                         report
                     } else if request.body()["params"]["inspect"].as_bool() == Some(false) {
                         json!({"revision":revision})
                     } else {
-                        self.session.inspect()
+                        let inspect_start = timed.then(Instant::now);
+                        let inspected = self.session.inspect();
+                        if let Some(started) = inspect_start {
+                            request
+                                .with_timing(|t| t.editor.post_edit_inspect_ns = t.editor.post_edit_inspect_ns.saturating_add(elapsed_ns(started)));
+                        }
+                        inspected
                     };
                     if let (Some(created), Some(fields)) = (created, reply.as_object_mut()) {
                         fields.extend(created);
@@ -1126,20 +1297,36 @@ impl PcbApp {
 
     /// Run policy and version checks before retaining a snapshot; never execute the edit here.
     pub(super) fn start_remote_pair(&mut self, ctx: &egui::Context, request: Request, chat: bool) {
+        let timed = request.timing.is_some();
+        let dispatch_start = timed.then(Instant::now);
         let Some(owner) = self.pair_owner(chat, request.generation()).filter(|owner| self.pair_lease_current(&request, owner)) else {
+            if let Some(started) = dispatch_start {
+                request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+            }
             request.answer(Err(Failure::new(ErrorCode::Cancelled, "Pair request expired or lost its endpoint")));
             return;
         };
         let command = request.body()["params"]["command"].as_str().unwrap_or_default();
-        let result = if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(command) {
+        let precheck = if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(command) {
             Err(failure)
         } else if let Err(failure) = check_deferred_version(command, &request.body()["params"]) {
             Err(failure)
         } else if self.remote_pair.queue.busy() {
             Err(Failure::new(ErrorCode::Busy, "A pair edit is already preparing; retry after it completes"))
         } else {
-            self.session.prepare_pair_edit(command, &request.body()["params"]["params"]).map_err(Failure::from)
+            Ok(())
         };
+        if let Some(started) = dispatch_start {
+            request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+        }
+        let result = precheck.and_then(|()| {
+            let exec_start = timed.then(Instant::now);
+            let prepared = self.session.prepare_pair_edit(command, &request.body()["params"]["params"]).map_err(Failure::from);
+            if let Some(started) = exec_start {
+                request.with_timing(|t| t.editor.execute_ns = t.editor.execute_ns.saturating_add(elapsed_ns(started)));
+            }
+            prepared
+        });
         match result {
             Ok(job) => {
                 self.remote_pair.queue.submit(jobs::Request { id: 0, job });
@@ -1169,6 +1356,11 @@ impl PcbApp {
         if let Some(completion) = self.remote_pair.queue.poll()
             && let Some((request, owner)) = self.remote_pair.request.take()
         {
+            let timed = request.timing.is_some();
+            request.with_timing(|t| {
+                t.editor.deferred_queue_wait_ns = t.editor.deferred_queue_wait_ns.saturating_add(completion.queue_wait_ns);
+                t.editor.deferred_run_ns = t.editor.deferred_run_ns.saturating_add(completion.run_ns);
+            });
             let revision = self.session.revision();
             let command = request.body()["params"]["command"].as_str().unwrap_or_default();
             let result = if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(command) {
@@ -1189,7 +1381,36 @@ impl PcbApp {
                         }
                     }
                     // Refuse a reply the transport cannot carry before the edit is published.
-                    self.session.complete_pair_edit_with_reply_check(edit, inspect, check_pair_reply_size)
+                    if timed {
+                        let commit_start = Instant::now();
+                        let mut inspect_ns: u64 = 0;
+                        let mut size_ns: u64 = 0;
+                        let reply = self.session.complete_pair_edit_with_reply_check_and_inspector(
+                            edit,
+                            inspect,
+                            |value| {
+                                let size_start = Instant::now();
+                                let checked = check_pair_reply_size(value);
+                                size_ns = size_ns.saturating_add(elapsed_ns(size_start));
+                                checked
+                            },
+                            |session| {
+                                let inspect_start = Instant::now();
+                                let inspected = session.inspect();
+                                inspect_ns = inspect_ns.saturating_add(elapsed_ns(inspect_start));
+                                inspected
+                            },
+                        );
+                        let wall_ns = elapsed_ns(commit_start);
+                        request.with_timing(|t| {
+                            t.editor.execute_ns = t.editor.execute_ns.saturating_add(wall_ns.saturating_sub(inspect_ns.saturating_add(size_ns)));
+                            t.editor.post_edit_inspect_ns = t.editor.post_edit_inspect_ns.saturating_add(inspect_ns);
+                            t.editor.reply_size_check_ns = t.editor.reply_size_check_ns.saturating_add(size_ns);
+                        });
+                        reply
+                    } else {
+                        self.session.complete_pair_edit_with_reply_check(edit, inspect, check_pair_reply_size)
+                    }
                 })
             };
             if revision != self.session.revision() {
@@ -1217,32 +1438,63 @@ impl PcbApp {
     /// Validate policy, version, scope and revision on the editor thread, then move planning and
     /// net reconciliation onto a background worker without mutating session state.
     pub(super) fn start_remote_package_completion(&mut self, ctx: &egui::Context, request: Request, chat: bool) {
+        let timed = request.timing.is_some();
+        let dispatch_start = timed.then(Instant::now);
         if request.expired() {
+            if let Some(started) = dispatch_start {
+                request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+            }
             request.answer(Err(Failure::new(ErrorCode::Cancelled, "Package completion request expired or disconnected")));
             return;
         }
         if self.remote_package_completion.busy() {
+            if let Some(started) = dispatch_start {
+                request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+            }
             request.answer(Err(Failure::new(ErrorCode::Busy, "Package completion is already preparing; retry after it completes")));
             return;
         }
         if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::COMPLETE_PACKAGES) {
+            if let Some(started) = dispatch_start {
+                request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+            }
             request.answer(Err(failure));
             return;
         }
         if let Err(failure) = check_deferred_version(pcbcraft_engine::COMPLETE_PACKAGES, &request.body()["params"]) {
+            if let Some(started) = dispatch_start {
+                request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+            }
             request.answer(Err(failure));
             return;
         }
-        match self.session.prepare_package_completion(&request.body()["params"]["params"]) {
+        if let Some(started) = dispatch_start {
+            request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+        }
+        let exec_start = timed.then(Instant::now);
+        let prepared = self.session.prepare_package_completion(&request.body()["params"]["params"]);
+        if let Some(started) = exec_start {
+            request.with_timing(|t| t.editor.execute_ns = t.editor.execute_ns.saturating_add(elapsed_ns(started)));
+        }
+        match prepared {
             Ok(job) => {
                 let source = job.source().clone();
                 let cancel = Arc::new(AtomicBool::new(false));
                 let worker_cancel = Arc::clone(&cancel);
                 let worker_ctx = ctx.clone();
                 let (tx, result) = mpsc::sync_channel(1);
+                let queued_at = timed.then(Instant::now);
                 match thread::Builder::new().name("pcbcraft-pkg-complete".to_owned()).spawn(move || {
+                    let (queue_wait_ns, run_start) = match queued_at {
+                        Some(queued) => {
+                            let started = Instant::now();
+                            (duration_ns(started.saturating_duration_since(queued)), Some(started))
+                        }
+                        None => (0, None),
+                    };
                     let outcome = job.run_cancellable(&worker_cancel);
-                    let _ = tx.try_send(outcome);
+                    let run_ns = run_start.map_or(0, elapsed_ns);
+                    let _ = tx.try_send((outcome, queue_wait_ns, run_ns));
                     worker_ctx.request_repaint();
                 }) {
                     Ok(_) => {
@@ -1295,6 +1547,17 @@ impl PcbApp {
         let Some(PendingPackageCompletion { source, request, chat, .. }) = self.remote_package_completion.pending.take() else {
             return;
         };
+        let timed = request.timing.is_some();
+        let outcome = match outcome {
+            Ok((worker_result, queue_wait_ns, run_ns)) => {
+                request.with_timing(|t| {
+                    t.editor.deferred_queue_wait_ns = t.editor.deferred_queue_wait_ns.saturating_add(queue_wait_ns);
+                    t.editor.deferred_run_ns = t.editor.deferred_run_ns.saturating_add(run_ns);
+                });
+                Ok(worker_result)
+            }
+            Err(error) => Err(error),
+        };
         let revision = self.session.revision();
         let refusal = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::COMPLETE_PACKAGES);
         let reply_limit = self.remote_package_completion.reply_limit();
@@ -1309,16 +1572,26 @@ impl PcbApp {
             outcome.and_then(|worker_result| {
                 let prepared =
                     worker_result.map_err(Failure::from)?.ok_or_else(|| Failure::new(ErrorCode::Cancelled, "Package completion canceled"))?;
-                pcbcraft_mcp::live::check_package_completion_reply_size_limit(
+                let size_start = timed.then(Instant::now);
+                let checked = pcbcraft_mcp::live::check_package_completion_reply_size_limit(
                     request.body(),
                     prepared.report(),
                     prepared.is_effectful(),
                     reply_limit,
-                )?;
+                );
+                if let Some(started) = size_start {
+                    request.with_timing(|t| t.editor.reply_size_check_ns = t.editor.reply_size_check_ns.saturating_add(elapsed_ns(started)));
+                }
+                checked?;
                 if prepared.is_effectful() && !request.authority.grant_commit(request.deadline) {
                     return Err(Failure::new(ErrorCode::Cancelled, "Package completion request expired or disconnected before publication"));
                 }
-                self.session.commit_package_completion(prepared).map_err(Failure::from)
+                let commit_start = timed.then(Instant::now);
+                let committed = self.session.commit_package_completion(prepared).map_err(Failure::from);
+                if let Some(started) = commit_start {
+                    request.with_timing(|t| t.editor.execute_ns = t.editor.execute_ns.saturating_add(elapsed_ns(started)));
+                }
+                committed
             })
         };
         if self.session.revision() != revision {
@@ -1588,6 +1861,7 @@ impl Drop for LiveControl {
 
 /// Accept peers independently of authentication and replies. At capacity, leave new peers
 /// in the OS backlog until a worker finishes. Close the listener before waiting for workers.
+#[allow(clippy::too_many_arguments)]
 fn listen(
     listener: Listener,
     token: &Token,
@@ -1596,6 +1870,7 @@ fn listen(
     send: &SyncSender<Request>,
     ctx: &egui::Context,
     wait: Waits,
+    timing_sink: Option<&TimingSink>,
 ) {
     thread::scope(|scope| {
         let mut workers: Vec<ScopedJoinHandle<'_, ()>> = Vec::with_capacity(MAX_PEERS);
@@ -1616,7 +1891,7 @@ fn listen(
                     _ => break,
                 },
             };
-            match thread::Builder::new().spawn_scoped(scope, move || serve_peer(peer, token, stop, generation, send, ctx, wait)) {
+            match thread::Builder::new().spawn_scoped(scope, move || serve_peer(peer, token, stop, generation, send, ctx, wait, timing_sink)) {
                 Ok(worker) => workers.push(worker),
                 Err(_) => thread::park_timeout(ACCEPT_POLL),
             }
@@ -1651,11 +1926,117 @@ fn deferred_reply(answer: Value, deadline: Instant, command: Option<&str>, wait:
 }
 
 /// Reserve expanded request capacity after authentication and before accepting its body.
-fn receive_setup_upload(peer: &mut craft_control::loopback::Connection, body: &mut Value) -> Result<Option<SetupUploadPermit>, Failure> {
-    let Some(upload) = Upload::from_header(body)? else { return Ok(None) };
+/// Returns the permit, the body's declared byte count and whether the body asked for inline
+/// timing: a timed MCP client puts that flag in the body, because the header must keep exactly
+/// the two members older editors accept.
+fn receive_setup_upload(
+    peer: &mut craft_control::loopback::Connection,
+    body: &mut Value,
+) -> Result<(Option<SetupUploadPermit>, usize, bool), Failure> {
+    let Some(upload) = Upload::from_header(body)? else { return Ok((None, 0, false)) };
     let permit = SetupUploadPermit::acquire()?;
+    let bytes = upload.bytes();
     *body = upload.receive(peer)?;
-    Ok(Some(permit))
+    let requested_timing = body.as_object_mut().and_then(|fields| fields.remove(WIRE_TIMING_KEY)) == Some(Value::Bool(true));
+    Ok((Some(permit), bytes, requested_timing))
+}
+
+/// Send a live reply back to the peer, attaching inline editor phase timings when requested or
+/// writing one direct [`CallRecord`] to `timing_sink` when editor-side timing is active.
+#[allow(clippy::too_many_arguments)]
+fn send_live_reply(
+    peer: &mut craft_control::loopback::Connection,
+    mut response: Value,
+    client_requested_timing: bool,
+    timing_sink: Option<&TimingSink>,
+    editor_timing: EditorTiming,
+    peer_started: CallStart,
+    method: &str,
+    command: Option<&str>,
+    request_bytes: usize,
+) {
+    if client_requested_timing {
+        if let Some(fields) = response.as_object_mut()
+            && let Ok(encoded) = serde_json::to_value(editor_timing)
+        {
+            fields.insert(WIRE_TIMING_KEY.to_owned(), encoded);
+        }
+        let _ = peer.send(&response);
+        return;
+    }
+    let Some(sink) = timing_sink else {
+        let _ = peer.send(&response);
+        return;
+    };
+    let ok = response.get("result").is_some();
+    let send = peer.send_timed(&response);
+    let (serialize_extra_ns, send_ns, reply_bytes) = match send {
+        Ok(timing) => (timing.serialize_ns, timing.write_ns, timing.bytes),
+        Err(_) => (0, 0, 0),
+    };
+    let total_ns = elapsed_ns(peer_started.instant);
+    let details = editor_details(editor_timing, send_ns, serialize_extra_ns);
+    sink.record(&CallRecord::new(
+        method.to_owned(),
+        None,
+        command.map(str::to_owned),
+        SessionKind::LiveEditor,
+        ok,
+        peer_started,
+        total_ns,
+        details,
+        request_bytes,
+        reply_bytes,
+    ));
+}
+
+/// The editor's own phases for a direct [`CallRecord`], with the reply's socket write and any
+/// extra serialization measured by the socket worker.
+fn editor_details(editor_timing: EditorTiming, send_ns: u64, serialize_extra_ns: u64) -> PhaseDetails {
+    PhaseDetails {
+        authenticate_ns: editor_timing.authenticate_ns,
+        send_ns,
+        editor_dispatch_ns: editor_timing.editor_dispatch_ns,
+        ui_wait_ns: editor_timing.ui_wait_ns,
+        execute_ns: editor_timing.execute_ns,
+        deferred_queue_wait_ns: editor_timing.deferred_queue_wait_ns,
+        deferred_run_ns: editor_timing.deferred_run_ns,
+        post_edit_inspect_ns: editor_timing.post_edit_inspect_ns,
+        reply_size_check_ns: editor_timing.reply_size_check_ns,
+        serialize_ns: editor_timing.serialize_ns.saturating_add(serialize_extra_ns),
+        ..PhaseDetails::default()
+    }
+}
+
+/// Record an authenticated direct request that ends without a reply (it outlived its wait, the
+/// peer closed, the editor dropped it, the endpoint stopped or was replaced) as one failed
+/// [`CallRecord`] with `reply_bytes` 0. A request that asked for inline timing is recorded by
+/// its MCP client instead, which reports the lost reply itself.
+fn record_unanswered(
+    client_requested_timing: bool,
+    timing_sink: Option<&TimingSink>,
+    editor_timing: EditorTiming,
+    peer_started: CallStart,
+    method: &str,
+    command: Option<&str>,
+    request_bytes: usize,
+) {
+    if client_requested_timing {
+        return;
+    }
+    let Some(sink) = timing_sink else { return };
+    sink.record(&CallRecord::new(
+        method.to_owned(),
+        None,
+        command.map(str::to_owned),
+        SessionKind::LiveEditor,
+        false,
+        peer_started,
+        elapsed_ns(peer_started.instant),
+        editor_details(editor_timing, 0, 0),
+        request_bytes,
+        0,
+    ));
 }
 
 /// Configure and authenticate one peer before submitting its request to the editor.
@@ -1663,6 +2044,7 @@ fn receive_setup_upload(peer: &mut craft_control::loopback::Connection, body: &m
 /// queue gets a busy reply; the single-request exchange never leaves trailing bytes unread.
 /// A deferred job that outlives its wait gets a typed `cancelled` reply; any other request that
 /// outlives it is closed without a reply, because it may already have run.
+#[allow(clippy::too_many_arguments)]
 fn serve_peer(
     peer: AcceptedPeer,
     token: &Token,
@@ -1671,22 +2053,58 @@ fn serve_peer(
     send: &SyncSender<Request>,
     ctx: &egui::Context,
     wait: Waits,
+    timing_sink: Option<&TimingSink>,
 ) {
+    let peer_started = CallStart::now();
     let Ok(mut peer) = peer.configure(IO_TIMEOUT) else {
         return;
     };
-    let Ok(mut body) = peer.authenticate(token) else {
+    let Ok((mut body, auth_timing)) = peer.authenticate_timed(token) else {
         return;
     };
+    let mut client_requested_timing = body.as_object_mut().and_then(|fields| fields.remove(WIRE_TIMING_KEY)) == Some(Value::Bool(true));
+    let mut timed = client_requested_timing || timing_sink.is_some();
+    let mut authenticate_ns = if timed { elapsed_ns(peer_started.instant) } else { 0 };
+    let mut request_bytes = auth_timing.bytes;
     // Authentication anchors this exchange even while a separate body is in flight.
     let authenticated_generation = generation.load(Ordering::Acquire);
     if stop.load(Ordering::Acquire) {
+        record_unanswered(
+            client_requested_timing,
+            timing_sink,
+            EditorTiming { authenticate_ns, ..EditorTiming::default() },
+            peer_started,
+            body["method"].as_str().unwrap_or("<unknown>"),
+            body["params"]["command"].as_str(),
+            request_bytes,
+        );
         return;
     }
     let setup = match receive_setup_upload(&mut peer, &mut body) {
-        Ok(setup) => setup,
+        Ok((setup, extra_bytes, body_requested_timing)) => {
+            if setup.is_some() {
+                client_requested_timing |= body_requested_timing;
+                timed = client_requested_timing || timing_sink.is_some();
+                request_bytes = request_bytes.saturating_add(extra_bytes);
+                // Authentication and the body transfer, which only an upload has.
+                authenticate_ns = if timed { elapsed_ns(peer_started.instant) } else { 0 };
+            }
+            setup
+        }
         Err(failure) => {
-            let _ = peer.send(&failed_reply(&failure));
+            let method = body["method"].as_str().unwrap_or("<setup_upload>").to_owned();
+            let command = body["params"]["command"].as_str().map(str::to_owned);
+            send_live_reply(
+                &mut peer,
+                failed_reply(&failure),
+                client_requested_timing,
+                timing_sink,
+                EditorTiming { authenticate_ns, ..EditorTiming::default() },
+                peer_started,
+                &method,
+                command.as_deref(),
+                request_bytes,
+            );
             return;
         }
     };
@@ -1695,29 +2113,73 @@ fn serve_peer(
             || authenticated_generation != generation.load(Ordering::Acquire)
             || peer.peer_closed_or_pending_input().unwrap_or(true))
     {
+        record_unanswered(
+            client_requested_timing,
+            timing_sink,
+            EditorTiming { authenticate_ns, ..EditorTiming::default() },
+            peer_started,
+            body["method"].as_str().unwrap_or("<unknown>"),
+            body["params"]["command"].as_str(),
+            request_bytes,
+        );
         return;
     }
+    let dispatch_start = timed.then(Instant::now);
     if let Err(failure) = normalize_request(&mut body) {
+        let editor_dispatch_ns = dispatch_start.map_or(0, elapsed_ns);
+        let method = body["method"].as_str().unwrap_or("<invalid>").to_owned();
+        let command = body["params"]["command"].as_str().map(str::to_owned);
         drop(body);
         drop(setup);
-        let _ = peer.send(&failed_reply(&failure));
+        send_live_reply(
+            &mut peer,
+            failed_reply(&failure),
+            client_requested_timing,
+            timing_sink,
+            EditorTiming { authenticate_ns, editor_dispatch_ns, ..EditorTiming::default() },
+            peer_started,
+            &method,
+            command.as_deref(),
+            request_bytes,
+        );
         return;
     }
     let (reply, response) = mpsc::sync_channel(1);
     let budget = wait.for_request(&body);
     let deferred = is_deferred_job(&body);
+    let method = if timed { body["method"].as_str().unwrap_or("<unknown>").to_owned() } else { String::new() };
     let command = body["params"]["command"].as_str().map(str::to_owned);
     let deadline = Instant::now() + budget;
     let staged = setup.is_some();
     let upload = setup.map(|permit| SetupUpload::Queued(std::mem::take(&mut body), permit));
     let authority = Arc::new(RequestAuthority { setup_upload: Mutex::new(upload), ..RequestAuthority::default() });
-    if let Err(rejected) = send.try_send(Request { body, deadline, reply, generation: authenticated_generation, authority: authority.clone() }) {
+    let editor_dispatch_ns = dispatch_start.map_or(0, elapsed_ns);
+    let request_timing = timed.then(|| Arc::new(Mutex::new(LiveRequestTiming::new(authenticate_ns, editor_dispatch_ns))));
+    if let Err(rejected) = send.try_send(Request {
+        body,
+        deadline,
+        reply,
+        generation: authenticated_generation,
+        authority: authority.clone(),
+        timing: request_timing.clone(),
+    }) {
         drop(rejected);
         authority.finish_setup_upload();
-        let _ = peer.send(&json!({"error": "The PCBCraft editor is busy", "code": ErrorCode::Busy.as_str(), "details": {}}));
+        send_live_reply(
+            &mut peer,
+            json!({"error": "The PCBCraft editor is busy", "code": ErrorCode::Busy.as_str(), "details": {}}),
+            client_requested_timing,
+            timing_sink,
+            EditorTiming { authenticate_ns, editor_dispatch_ns, ..EditorTiming::default() },
+            peer_started,
+            &method,
+            command.as_deref(),
+            request_bytes,
+        );
         return;
     }
     ctx.request_repaint();
+    let mut answered = false;
     while !stop.load(Ordering::Acquire) {
         if (staged && authenticated_generation != generation.load(Ordering::Acquire)) || peer.peer_closed_or_pending_input().unwrap_or(true) {
             break;
@@ -1729,19 +2191,52 @@ fn serve_peer(
             // client reports `no_reply` and inspects before retrying.
             if deferred {
                 let answer = response.try_recv().unwrap_or_else(|_| expired_reply(command.as_deref(), budget));
-                let _ = peer.send(&deferred_reply(answer, deadline, command.as_deref(), budget));
+                let editor_timing = request_timing
+                    .as_ref()
+                    .map_or_else(EditorTiming::default, |t| t.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot());
+                send_live_reply(
+                    &mut peer,
+                    deferred_reply(answer, deadline, command.as_deref(), budget),
+                    client_requested_timing,
+                    timing_sink,
+                    editor_timing,
+                    peer_started,
+                    &method,
+                    command.as_deref(),
+                    request_bytes,
+                );
+                answered = true;
             }
             break;
         };
         match response.recv_timeout(wait) {
             Ok(response) => {
                 let response = if deferred { deferred_reply(response, deadline, command.as_deref(), budget) } else { response };
-                let _ = peer.send(&response);
+                let editor_timing = request_timing
+                    .as_ref()
+                    .map_or_else(EditorTiming::default, |t| t.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot());
+                send_live_reply(
+                    &mut peer,
+                    response,
+                    client_requested_timing,
+                    timing_sink,
+                    editor_timing,
+                    peer_started,
+                    &method,
+                    command.as_deref(),
+                    request_bytes,
+                );
+                answered = true;
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
+    }
+    if !answered && let Some(timing) = &request_timing {
+        // Closed without a reply: still one record, so abandoned and expired requests count.
+        let editor_timing = timing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot();
+        record_unanswered(client_requested_timing, timing_sink, editor_timing, peer_started, &method, command.as_deref(), request_bytes);
     }
     authority.cancel();
     authority.retire_queued_setup();
@@ -1822,6 +2317,7 @@ mod tests {
                 reply,
                 generation: 0,
                 authority,
+                timing: None,
             };
             let result = request.dispatch(app, &ctx);
             request.answer(result);
@@ -1986,8 +2482,14 @@ impl PcbApp {
         let live = self.live_control.get_or_insert_with(|| LiveControl::start(ctx).unwrap());
         let (reply, replies) = mpsc::sync_channel(1);
         let authority = Arc::new(RequestAuthority::default());
-        let request =
-            Request { body, deadline: Instant::now() + Duration::from_secs(10), reply, generation: live.current(), authority: authority.clone() };
+        let request = Request {
+            body,
+            deadline: Instant::now() + Duration::from_secs(10),
+            reply,
+            generation: live.current(),
+            authority: authority.clone(),
+            timing: None,
+        };
         self.run_live_request(ctx, request);
         (replies, move || authority.cancel())
     }
@@ -2014,6 +2516,7 @@ mod checker_tests {
                     reply,
                     generation: app.live_control.as_ref().unwrap().current(),
                     authority: Arc::new(RequestAuthority::default()),
+                    timing: None,
                 },
                 receive,
             )
@@ -2090,6 +2593,7 @@ mod copper_tests {
                 reply,
                 generation: app.live_control.as_ref().unwrap().current(),
                 authority: authority.clone(),
+                timing: None,
             },
             receive,
             authority,
@@ -3611,6 +4115,7 @@ mod package_completion_tests {
                 reply,
                 generation: app.live_control.as_ref().unwrap().current(),
                 authority: authority.clone(),
+                timing: None,
             },
             receive,
             authority,
@@ -3738,5 +4243,446 @@ mod package_completion_tests {
         assert_eq!(answer["result"]["changes"].as_array().unwrap().len(), 1);
         assert_eq!(answer["result"]["revision"], redo_revision + 1);
         assert_eq!(app.session.revision(), redo_revision + 1);
+    }
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    use craft_control::loopback::Connection;
+    use pcbcraft_mcp::{
+        Server,
+        live::Remote,
+        timing::{SessionKind, TimingSink, WIRE_TIMING_KEY, run_id},
+    };
+
+    /// Every record carries `record_version` 1, this process's run id and a UTC RFC 3339 start
+    /// time (`YYYY-MM-DDThh:mm:ss.ffffffZ`). Start times follow the system clock, which may step
+    /// back, so their order is not checked here.
+    fn assert_record_identity(records: &[CallRecord]) {
+        assert!(!records.is_empty());
+        for record in records {
+            let line = serde_json::to_value(record).unwrap();
+            assert_eq!(line["record_version"], json!(1), "{line}");
+            assert_eq!(line["run_id"], json!(run_id()), "{line}");
+            let shape = "dddd-dd-ddTdd:dd:dd.ddddddZ";
+            let started_at = line["started_at"].as_str().unwrap();
+            assert!(
+                started_at.len() == shape.len()
+                    && started_at.bytes().zip(shape.bytes()).all(|(byte, want)| if want == b'd' { byte.is_ascii_digit() } else { byte == want }),
+                "{line}"
+            );
+        }
+    }
+
+    /// Pump all live-control and deferred-job polls on `app` until `done` becomes true.
+    fn pump_live(app: &mut PcbApp, ctx: &egui::Context, done: &AtomicBool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !done.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "live MCP client thread did not finish in time");
+            app.poll_remote_check(ctx);
+            app.poll_remote_copper(ctx);
+            app.poll_remote_pair(ctx);
+            app.poll_remote_package_completion(ctx);
+            app.poll_remote_screenshots(ctx);
+            app.poll_live_control(ctx);
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Run a newline-delimited MCP transcript over a real loopback [`Remote`] connection into
+    /// `app` loaded with `project`, pumping the editor thread until the MCP server exits, and
+    /// return raw stdout bytes.
+    fn run_live_mcp(
+        project: Arc<pcbcraft_engine::Project>,
+        transcript: &[Value],
+        mcp_timing: Option<TimingSink>,
+        editor_timing: Option<TimingSink>,
+    ) -> Vec<u8> {
+        let ctx = egui::Context::default();
+        let mut app = PcbApp::default();
+        app.session.open_snapshot(project);
+        app.views.sync(&app.session);
+        let live = LiveControl::start_with_timing(&ctx, editor_timing).unwrap();
+        let port = live.port();
+        let token = live.token.secret().to_owned();
+        app.live_control = Some(live);
+
+        let mut input = String::new();
+        for line in transcript {
+            input.push_str(&line.to_string());
+            input.push('\n');
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        let done_worker = Arc::clone(&done);
+        let client = thread::spawn(move || {
+            let remote = Remote::new(port, &token).unwrap();
+            let mut output = Vec::new();
+            Server::new(Box::new(remote)).with_optional_timing(mcp_timing).serve(Cursor::new(input), &mut output).unwrap();
+            done_worker.store(true, Ordering::Release);
+            output
+        });
+        pump_live(&mut app, &ctx, &done);
+        client.join().unwrap()
+    }
+
+    /// End-to-end live MCP calls (inspection, synchronous edit with inspection, window command,
+    /// and deferred background design check) record every phase non-negatively, stay within total,
+    /// preserve byte-identical MCP responses without leaking `_timing`, and do not double-record
+    /// when the editor also holds a timing sink.
+    #[test]
+    fn live_mcp_records_all_phases_including_deferred_jobs_without_changing_replies() {
+        let mut seed = pcbcraft_engine::Session::default();
+        seed.apply("project.new", &json!({"name":"Live Timing","create_board":true})).unwrap();
+        let project = seed.snapshot().unwrap();
+        let transcript = vec![
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inspect_project","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"execute","arguments":{"command":"project.rename","params":{"name":"Timed Live"},"inspect":true}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"execute","arguments":{"command":"window.set_panel","params":{"window":0,"panel":"browser","open":false}}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"execute","arguments":{"command":pcbcraft_engine::CHECK_DESIGN,"params":{}}}}),
+        ];
+
+        let untimed_output = run_live_mcp(Arc::clone(&project), &transcript, None, None);
+        let (mcp_sink, mcp_captured) = TimingSink::memory();
+        let (editor_sink, editor_captured) = TimingSink::memory();
+        let timed_output = run_live_mcp(project, &transcript, Some(mcp_sink), Some(editor_sink));
+
+        assert_eq!(timed_output, untimed_output, "live timing must leave every MCP reply byte-identical");
+        assert!(!std::str::from_utf8(&timed_output).unwrap().contains(WIRE_TIMING_KEY), "wire timing envelope must never leak into MCP stdout");
+        assert!(editor_captured.lock().unwrap().is_empty(), "editor sink must not duplicate records when the MCP client requested inline timing");
+
+        let records = mcp_captured.lock().unwrap().clone();
+        assert_eq!(records.len(), transcript.len());
+        for record in &records {
+            assert_eq!(record.session, SessionKind::Live);
+            assert!(record.ok, "{record:?}");
+            assert!(record.request_bytes > 0, "{record:?}");
+            assert!(record.reply_bytes > 0, "{record:?}");
+            assert!(record.phases.sum() <= record.total_ns, "phases {} > total {} in {record:?}", record.phases.sum(), record.total_ns);
+            assert_eq!(record.clamped_ns, 0, "measured phases overlapped or were counted twice: {record:?}");
+            let serialized = serde_json::to_value(record).unwrap();
+            let phases = serialized["phases"].as_object().unwrap();
+            for key in ["transport_ns", "dispatch_ns", "command_execution_ns", "response_preparation_ns"] {
+                assert!(phases.get(key).and_then(Value::as_u64).is_some(), "missing {key} in {serialized}");
+            }
+            // Live transport phases are populated on every loopback call.
+            assert!(record.phases.transport_ns > 0, "expected live transport_ns > 0: {record:?}");
+        }
+
+        assert_record_identity(&records);
+
+        let rename = &records[1];
+        assert_eq!(rename.command.as_deref(), Some("project.rename"));
+        assert!(rename.details.post_edit_inspect_ns > 0, "live edit with inspect:true must time post-edit inspect: {rename:?}");
+
+        let window_cmd = &records[2];
+        assert_eq!(window_cmd.command.as_deref(), Some("window.set_panel"));
+
+        let drc = &records[3];
+        assert_eq!(drc.command.as_deref(), Some(pcbcraft_engine::CHECK_DESIGN));
+        assert!(
+            drc.details.deferred_run_ns > 0 || drc.details.deferred_queue_wait_ns > 0,
+            "deferred design check must populate deferred job timing fields: {drc:?}"
+        );
+    }
+
+    /// Cached catalog requests and deferred edits answer the same with timing on and off. The
+    /// bridge's repeated discovery revalidates its cached catalog with `if_none_match` and reuses
+    /// it (a timed reuse hashes nothing), a current `if_none_match` on `list_commands` answers
+    /// only `unchanged`, and copper edits run on the background worker with their queue wait and
+    /// run time recorded, both the compact `inspect: false` reply and the inspected one.
+    #[test]
+    fn live_mcp_cached_catalog_and_deferred_edits_answer_the_same_timed_and_untimed() {
+        use pcbcraft_engine::board::setup::{LayerPurpose, Side};
+        let mut seed = pcbcraft_engine::Session::default();
+        seed.apply("project.new", &json!({"name":"Live Cache Timing","create_board":true})).unwrap();
+        seed.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":seed.revision()})).unwrap();
+        let (board, layer) = {
+            let project = seed.project().unwrap();
+            let view = project.board_view(project.board_target().unwrap()).unwrap();
+            let layer = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+            (view.target.board, layer)
+        };
+        let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":1_000_000,"y_nm":0}]);
+        let added = json!({"board":board,"layer":layer,"width_nm":250_000,"points":points,"expected_revision":seed.revision()});
+        seed.apply(pcbcraft_engine::ADD_TRACKS, &added).unwrap();
+        let track = seed.project().unwrap().boards().next().unwrap().tracks()[0].id;
+        let project = seed.snapshot().unwrap();
+        let mut opened = pcbcraft_engine::Session::default();
+        opened.open_snapshot(Arc::clone(&project));
+        let revision = opened.revision();
+        let catalog_revision = live_catalog_revision();
+
+        let call = |id: u64, name: &str, arguments: Value| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        let width = |width_nm: u64, expected_revision: u64, inspect: bool| {
+            json!({"command":pcbcraft_engine::SET_TRACK_WIDTH,"inspect":inspect,
+                "params":{"board":board,"tracks":[track],"width_nm":width_nm,"expected_revision":expected_revision}})
+        };
+        let transcript = vec![
+            call(1, "list_commands", json!({"filter":pcbcraft_engine::SET_TRACK_WIDTH})),
+            call(2, "list_commands", json!({"detail":false,"filter":pcbcraft_engine::SET_TRACK_WIDTH})),
+            call(3, "describe_command", json!({"command":pcbcraft_engine::SET_TRACK_WIDTH})),
+            call(4, "list_commands", json!({"if_none_match":catalog_revision})),
+            call(5, "execute", width(300_000, revision, false)),
+            call(6, "execute", width(350_000, revision + 1, true)),
+            call(7, "describe_commands", json!({"commands":[pcbcraft_engine::SET_TRACK_WIDTH]})),
+        ];
+
+        let untimed_output = run_live_mcp(Arc::clone(&project), &transcript, None, None);
+        let (mcp_sink, mcp_captured) = TimingSink::memory();
+        let timed_output = run_live_mcp(project, &transcript, Some(mcp_sink), None);
+        assert_eq!(timed_output, untimed_output, "cached catalog requests and deferred edits must answer byte-identically");
+
+        let replies: Vec<Value> = std::str::from_utf8(&untimed_output).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(replies.len(), transcript.len());
+        for reply in &replies {
+            assert_ne!(reply["result"]["isError"], true, "{reply}");
+        }
+        assert_eq!(replies[0]["result"]["structuredContent"]["catalog_revision"], catalog_revision);
+        assert_eq!(replies[3]["result"]["structuredContent"]["unchanged"], true, "{}", replies[3]);
+        let executed = |reply: &Value| serde_json::from_str::<Value>(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let compact = executed(&replies[4]);
+        assert_eq!(compact["revision"], json!(revision + 1), "{compact}");
+        assert!(compact.get("project").is_none(), "inspect: false answers without the inspection: {compact}");
+        let inspected = executed(&replies[5]);
+        assert!(inspected["project"].is_object(), "{inspected}");
+
+        let records = mcp_captured.lock().unwrap().clone();
+        assert_eq!(records.len(), transcript.len());
+        for record in &records {
+            assert_eq!(record.session, SessionKind::Live);
+            assert!(record.ok, "{record:?}");
+            assert!(record.phases.sum() <= record.total_ns, "{record:?}");
+            assert_eq!(record.clamped_ns, 0, "{record:?}");
+        }
+        assert!(records[0].details.catalog_hash_ns > 0, "the first discovery hashes the catalog: {:?}", records[0]);
+        for cached in [&records[1], &records[2], &records[3], &records[6]] {
+            assert_eq!(cached.details.catalog_hash_ns, 0, "a revalidated cached catalog is reused, not hashed again: {cached:?}");
+        }
+        for edit in [&records[4], &records[5]] {
+            assert_eq!(edit.command.as_deref(), Some(pcbcraft_engine::SET_TRACK_WIDTH));
+            assert!(edit.details.deferred_run_ns > 0, "a deferred edit records its run time: {edit:?}");
+        }
+        assert_record_identity(&records);
+    }
+
+    /// A live editor's `inspect_project` reads `board_view` the same way with timing on and off,
+    /// on the bridge and on the editor: each projection answers byte-identically, and an unknown
+    /// view is refused as invalid parameters in every mode.
+    #[test]
+    fn live_mcp_inspect_project_board_view_answers_the_same_timed_and_untimed() {
+        use pcbcraft_engine::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR};
+        let mut seed = pcbcraft_engine::Session::default();
+        seed.apply("project.new", &json!({"name":"Live Board View Timing","create_board":true})).unwrap();
+        seed.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":seed.revision()})).unwrap();
+        let component = seed.inspect()["project"]["components"][0]["id"].clone();
+        let definition = seed.project().unwrap().footprint_catalog().into_iter().find(|definition| definition.id == "resistor-0402").unwrap();
+        seed.apply(
+            ASSIGN_FOOTPRINT,
+            &json!({"component":component,"library":definition.library,"definition":definition.id,
+                "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":seed.revision()}),
+        )
+        .unwrap();
+        seed.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":seed.revision()})).unwrap();
+        let project = seed.snapshot().unwrap();
+
+        let call = |id: u64, arguments: Value| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"inspect_project","arguments":arguments}});
+        let transcript = vec![
+            call(1, json!({})),
+            call(2, json!({"board_view":"compatibility"})),
+            call(3, json!({"board_view":"boards"})),
+            call(4, json!({"board_view":"both"})),
+            call(5, json!({"board_view":"board"})),
+        ];
+
+        let untimed_output = run_live_mcp(Arc::clone(&project), &transcript, None, None);
+        let (mcp_sink, mcp_captured) = TimingSink::memory();
+        let timed_output = run_live_mcp(Arc::clone(&project), &transcript, Some(mcp_sink), None);
+        assert_eq!(timed_output, untimed_output, "inspect_project must answer byte-identically for every board_view");
+        let (editor_sink, editor_captured) = TimingSink::memory();
+        let editor_timed_output = run_live_mcp(project, &transcript, None, Some(editor_sink));
+        assert_eq!(editor_timed_output, untimed_output, "editor timing must not change inspect_project's replies");
+
+        let replies: Vec<Value> = std::str::from_utf8(&untimed_output).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(replies.len(), transcript.len());
+        let content = |index: usize| serde_json::from_str::<Value>(replies[index]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let footprints = content(0)["project"]["board"]["footprints"].clone();
+        assert_eq!(footprints.as_array().unwrap().len(), 1, "{}", replies[0]);
+        assert!(content(0)["project"]["boards"][0].get("footprints").is_none(), "{}", replies[0]);
+        assert!(content(2)["project"]["board"].get("footprints").is_none(), "{}", replies[2]);
+        assert_eq!(content(2)["project"]["boards"][0]["footprints"], footprints);
+        assert_eq!(content(3)["project"]["board"]["footprints"], footprints);
+        assert_eq!(content(3)["project"]["boards"][0]["footprints"], footprints);
+        assert_eq!(replies[4]["result"]["isError"], true, "{}", replies[4]);
+        assert_eq!(replies[4]["result"]["structuredContent"]["error"]["code"], "invalid_params");
+
+        let records = mcp_captured.lock().unwrap().clone();
+        assert_eq!(records.len(), transcript.len());
+        for (index, record) in records.iter().enumerate() {
+            assert_eq!(record.session, SessionKind::Live);
+            assert_eq!(record.ok, index != 4, "{record:?}");
+            assert!(record.phases.sum() <= record.total_ns, "{record:?}");
+        }
+        for record in editor_captured.lock().unwrap().iter() {
+            assert!(record.phases.sum() <= record.total_ns, "{record:?}");
+        }
+    }
+
+    /// Direct loopback requests to `LiveControl` (without `_timing: true`) write one
+    /// `SessionKind::LiveEditor` record when editor timing is enabled, and write nothing / omit
+    /// `_timing` when timing is off.
+    #[test]
+    fn direct_live_editor_requests_record_only_when_editor_timing_is_enabled() {
+        let request = json!({"method":"project.inspect","params":{}});
+
+        // Off by default: no `_timing` key in loopback reply.
+        {
+            let ctx = egui::Context::default();
+            let mut app = PcbApp::default();
+            let live = LiveControl::start(&ctx).unwrap();
+            let port = live.port();
+            let token = Token::parse(live.token.secret()).unwrap();
+            app.live_control = Some(live);
+            let done = Arc::new(AtomicBool::new(false));
+            let done_worker = Arc::clone(&done);
+            let req = request.clone();
+            let client = thread::spawn(move || {
+                let mut conn = Connection::connect(port, &token, req, Duration::from_secs(5)).unwrap();
+                let reply = conn.receive(1 << 20).unwrap().unwrap();
+                done_worker.store(true, Ordering::Release);
+                reply
+            });
+            pump_live(&mut app, &ctx, &done);
+            let reply = client.join().unwrap();
+            assert!(reply.get("result").is_some(), "{reply}");
+            assert!(reply.get(WIRE_TIMING_KEY).is_none(), "untimed live reply must not carry {WIRE_TIMING_KEY}");
+        }
+
+        // Enabled on editor: records one `LiveEditor` call and still omits `_timing` on the wire.
+        {
+            let ctx = egui::Context::default();
+            let mut app = PcbApp::default();
+            let (sink, captured) = TimingSink::memory();
+            let live = LiveControl::start_with_timing(&ctx, Some(sink)).unwrap();
+            let port = live.port();
+            let token = Token::parse(live.token.secret()).unwrap();
+            app.live_control = Some(live);
+            let done = Arc::new(AtomicBool::new(false));
+            let done_worker = Arc::clone(&done);
+            let client = thread::spawn(move || {
+                let mut conn = Connection::connect(port, &token, request, Duration::from_secs(5)).unwrap();
+                let reply = conn.receive(1 << 20).unwrap().unwrap();
+                done_worker.store(true, Ordering::Release);
+                reply
+            });
+            pump_live(&mut app, &ctx, &done);
+            let reply = client.join().unwrap();
+            assert!(reply.get("result").is_some(), "{reply}");
+            assert!(reply.get(WIRE_TIMING_KEY).is_none(), "direct reply must not carry {WIRE_TIMING_KEY}");
+
+            let records = captured.lock().unwrap().clone();
+            assert_eq!(records.len(), 1);
+            let record = &records[0];
+            assert_eq!(record.session, SessionKind::LiveEditor);
+            assert_eq!(record.method, "project.inspect");
+            assert!(record.ok);
+            assert!(record.request_bytes > 0);
+            assert!(record.reply_bytes > 0);
+            assert!(record.phases.sum() <= record.total_ns);
+            assert_eq!(record.clamped_ns, 0, "{record:?}");
+            assert_record_identity(&records);
+        }
+    }
+
+    /// Wait until `captured` holds `count` records, then return them.
+    fn wait_for_records(captured: &Arc<Mutex<Vec<CallRecord>>>, count: usize) -> Vec<CallRecord> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let records = captured.lock().unwrap().clone();
+            if records.len() >= count {
+                return records;
+            }
+            assert!(Instant::now() < deadline, "expected {count} timing records, got {records:?}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// A direct request that ends without a reply still writes one failed `LiveEditor` record
+    /// with no reply bytes: when it outlives its wait, and when the editor drops it unanswered.
+    #[test]
+    fn direct_live_editor_requests_closed_without_a_reply_are_recorded() {
+        let waits = Waits { command: Duration::from_millis(200), deferred: Duration::from_secs(1) };
+        let (sink, captured) = TimingSink::memory();
+        let endpoint = LiveControl::start_with_waits_and_timing(&egui::Context::default(), waits, Some(sink)).unwrap();
+        let inspect = json!({"method": "project.inspect", "params": {}});
+
+        // Outlives its wait: the editor holds it, the socket closes without a reply.
+        let mut client = Connection::connect(endpoint.port, &endpoint.token, inspect.clone(), Duration::from_secs(10)).unwrap();
+        let held = endpoint.requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(client.receive(4096).map_or(true, |reply| reply.is_none()), "an expired ordinary request closes without a reply");
+        let records = wait_for_records(&captured, 1);
+        drop(held);
+
+        // Dropped by the editor without an answer.
+        let mut client = Connection::connect(endpoint.port, &endpoint.token, inspect, Duration::from_secs(10)).unwrap();
+        drop(endpoint.requests.recv_timeout(Duration::from_secs(2)).unwrap());
+        assert!(client.receive(4096).map_or(true, |reply| reply.is_none()), "a dropped request closes without a reply");
+        let records = [records, wait_for_records(&captured, 2)[1..].to_vec()].concat();
+
+        assert_eq!(records.len(), 2, "{records:?}");
+        for record in &records {
+            assert_eq!(record.session, SessionKind::LiveEditor);
+            assert_eq!(record.method, "project.inspect");
+            assert!(!record.ok, "{record:?}");
+            assert!(record.request_bytes > 0, "{record:?}");
+            assert_eq!(record.reply_bytes, 0, "{record:?}");
+            assert!(record.phases.sum() <= record.total_ns, "{record:?}");
+            assert_eq!(record.clamped_ns, 0, "{record:?}");
+        }
+        assert!(records[0].total_ns >= duration_ns(waits.command), "the expired request was held for its wait: {:?}", records[0]);
+        assert_record_identity(&records);
+    }
+
+    /// An `engine.commands` request whose `if_none_match` the editor does not hold builds the
+    /// catalog and hashes it on the UI thread; that hashing is response preparation and reaches
+    /// the request's editor timing, while a plain discovery hashes nothing. The reply still
+    /// carries the whole catalog, and the record's phases stay within its total.
+    #[test]
+    fn direct_live_editor_stale_catalog_revalidation_times_its_hashing_as_response_preparation() {
+        let ctx = egui::Context::default();
+        let mut app = PcbApp::default();
+        let (sink, captured) = TimingSink::memory();
+        let endpoint = LiveControl::start_with_timing(&ctx, Some(sink)).unwrap();
+        let editor_serialize = |request: &Request| request.timing.as_ref().unwrap().lock().unwrap().snapshot().serialize_ns;
+
+        let mut replies = Vec::new();
+        for (params, hashes) in [(json!({}), false), (json!({"if_none_match": "stale-revision"}), true)] {
+            let request = json!({"method": "engine.commands", "params": params});
+            let mut client = Connection::connect(endpoint.port, &endpoint.token, request, Duration::from_secs(10)).unwrap();
+            let held = endpoint.requests.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(editor_serialize(&held), 0);
+            let result = held.dispatch(&mut app, &ctx);
+            let dispatched = editor_serialize(&held);
+            if hashes {
+                assert!(dispatched > 0, "a stale if_none_match hashes the built catalog on the editor");
+            } else {
+                assert_eq!(dispatched, 0, "a plain discovery hashes nothing");
+            }
+            held.answer(result);
+            replies.push(client.receive(1 << 24).unwrap().unwrap());
+            let records = wait_for_records(&captured, replies.len());
+            let record = records.last().unwrap();
+            assert_eq!(record.session, SessionKind::LiveEditor);
+            assert_eq!(record.method, "engine.commands");
+            assert!(record.ok, "{record:?}");
+            assert!(record.details.serialize_ns >= dispatched, "the editor's hashing reaches its record: {record:?}");
+            assert!(record.phases.sum() <= record.total_ns, "{record:?}");
+            assert_eq!(record.clamped_ns, 0, "{record:?}");
+        }
+        assert!(replies[1]["result"].is_array(), "a stale revision answers the whole catalog: {}", replies[1]);
+        assert_eq!(replies[0]["result"], replies[1]["result"]);
+        assert_record_identity(&wait_for_records(&captured, 2));
     }
 }
