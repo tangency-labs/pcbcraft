@@ -13,6 +13,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+mod arc_contacts;
 mod shove_cursor;
 mod stop_cursor;
 pub use shove_cursor::{ShoveCursor, ShoveLanding};
@@ -277,6 +278,8 @@ pub struct CopperEditJob {
     class_rules: Option<crate::board::class_rules::Context>,
     /// The candidate's circular arcs were validated by [`CopperEditJob::advance_arc_route`].
     arc_checked: bool,
+    /// The arc-board candidate's resumable contact build, kept between budgeted steps.
+    arc_contacts: Option<arc_contacts::Build>,
     /// Host cancellation shared with indivisible work inside a step, such as the zone fill a
     /// fan-out computes for its plane check. Once set, the job finishes without a result.
     canceled: Arc<AtomicBool>,
@@ -475,6 +478,7 @@ impl Session {
             first_segment_width_nm: None,
             class_rules: None,
             arc_checked: false,
+            arc_contacts: None,
             canceled: Arc::new(AtomicBool::new(false)),
             inspect_vias: false,
             inspection_copper: None,
@@ -792,6 +796,7 @@ impl CopperEditJob {
         self.regeneration = None;
         self.finalize = None;
         self.replacement_validation = None;
+        self.arc_contacts = None;
         self.inspection_copper = None;
         self.via_inspection = None;
         self.result = None;
@@ -825,6 +830,7 @@ impl CopperEditJob {
                 self.regeneration = None;
                 self.finalize = None;
                 self.replacement_validation = None;
+                self.arc_contacts = None;
                 self.result = Some(Err(error));
                 self.phase = PHASE_DONE;
                 true
@@ -996,26 +1002,57 @@ impl CopperEditJob {
         self.displacements = Some(replacements::Changes { tracks: plan.replacements, vias: plan.via_moves });
         Ok(false)
     }
-    /// Validate a route candidate on a board with circular copper arcs in one input-sized
-    /// unit, in place of the straight-only incremental contact phases. Only `pcb.add_tracks`
-    /// (including shove `replacements` and `via_moves`) is supported; any other command on an
-    /// arc board fails with the shared arc refusal before contact building. The candidate's
-    /// physical islands, shorts, net-tie contacts, class dimensions and via-hole spacing use
-    /// the same arc-aware geometry as DRC. Replacements continue to the shared compound
-    /// validation in phase 4, which treats the arcs as stationary copper. The job publishes
-    /// nothing on failure, and the unchanged arcs are accepted only after these checks pass.
-    fn advance_arc_route(&mut self, defer_short: bool) -> Result<bool, CommandError> {
+    /// Validate a route candidate on a board with circular copper arcs, in place of the
+    /// straight-only incremental contact phases. Only `pcb.add_tracks` (including shove
+    /// `replacements` and `via_moves`) is supported; any other command on an arc board fails
+    /// with the shared arc refusal before contact building.
+    ///
+    /// Each call projects at most 32 footprints or advances the mixed pad, track, via and arc
+    /// island walk by `budget` pair units and returns `Ok(false)`, so the host can repaint and
+    /// observe cancellation between calls. Once the walk completes, one input-sized unit groups
+    /// the islands, joins direct pad contacts and projects the arc-aware geometry, then runs
+    /// every check against those same contacts: shorts, net-tie contacts, class dimensions and
+    /// via-hole spacing as DRC sees them, plus requested routed via inspection. Replacements
+    /// continue to the shared compound validation in phase 4, which treats the arcs as
+    /// stationary copper and keeps the inspection for the result. The job publishes nothing on
+    /// failure, and the unchanged arcs are accepted only after these checks pass.
+    fn advance_arc_route(&mut self, budget: usize, defer_short: bool) -> Result<bool, CommandError> {
         if self.command != ADD_TRACKS {
             return Err(CommandError::Unavailable(crate::board::arc::UNSUPPORTED.into()));
         }
         let candidate = self.candidate.clone().ok_or_else(|| CommandError::Unavailable("missing route candidate".into()))?;
         let source = &self.context.source;
         let view = candidate.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-        let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::Unavailable)?;
-        if let Some(join) = short_for_copper_edit(&candidate, &self.added, &BTreeSet::new()).map_err(CommandError::Unavailable)? {
+        let build = self.arc_contacts.get_or_insert_with(Default::default);
+        let walking = build.walking();
+        let Some(contacts) = build.step(view, budget).map_err(CommandError::Unavailable)? else {
+            if walking {
+                self.work = self.work.saturating_add(budget);
+            }
+            return Ok(false);
+        };
+        self.arc_contacts = None;
+        let arc_contacts::Contacts { lands, arcs, copper, members, merged } = contacts;
+        // Direct pad contacts join islands for shorts and naming only when a via carries an
+        // explicit assignment, as in the synchronous short check and routed inspection.
+        let pad_ties = view.vias().iter().any(|via| via.net_assignment.is_some()).then(|| DirectPadTies::capture(view));
+        let logical = if pad_ties.is_some() { &merged } else { &members };
+        if self.inspect_vias && self.via_inspection.is_none() {
+            self.via_inspection = Some(match view.require_no_teardrops() {
+                Ok(()) => {
+                    let presentation = view.net_presentation_from_contacts(&lands, logical, false, None);
+                    view.inspect_routed_with_contacts(Ok((&copper, &presentation)))
+                }
+                Err(error) => view.inspect_routed_with_contacts(Err(&error)),
+            });
+        }
+        let items = CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
+        if let Some(join) = short_from_members(&candidate, items, logical, &self.added, &BTreeSet::new(), None, pad_ties.as_ref(), &RouteIndex::new())
+        {
             let error = join.refuse(|a, b| format!("This copper would connect nets {a} and {b}."), &self.route);
             reject_short(defer_short, &mut self.deferred_short, error)?;
         }
+        let geometry = BoardGeometry::project_contacts(view, lands, copper, members, merged, arcs);
         if let Err(error) = validate_tie_contacts(&source.snapshot, view.target, &geometry, &self.added, &self.moved_footprints) {
             reject_short(defer_short, &mut self.deferred_short, error)?;
         }
@@ -1072,7 +1109,7 @@ impl CopperEditJob {
         let allow_overlap = self.allows_copper_collisions();
         let defer_short = self.collect_collisions && self.replacement_origins.is_some();
         if (1..=3).contains(&self.phase) && self.candidate.as_ref().is_some_and(|candidate| !candidate.board.arcs.is_empty()) {
-            return self.advance_arc_route(defer_short);
+            return self.advance_arc_route(budget, defer_short);
         }
         match self.phase {
             0 if is_pitch_edit(self.command, &self.params) => {

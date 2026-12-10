@@ -283,3 +283,71 @@ fn non_route_copper_edits_still_refuse_arc_boards() {
     assert_eq!(s.apply(crate::MOVE_TRACKS, &moved).unwrap_err(), unsupported);
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
+
+/// [`blank_board`] with an 8 x 8 grid of separate front-layer semicircles of radius 0.5 mm.
+fn many_arc_board() -> (Session, Vec<ArcTrack>) {
+    let mut s = blank_board();
+    let front = copper_layers(&s)[0];
+    let arcs: Vec<_> =
+        (0..64_i64).map(|k| semicircle(0x1000 + k as u128, front, p((1 + 2 * (k % 8)) * MM, (2 + 2 * (k / 8)) * MM), MM / 2)).collect();
+    add(&mut s, SET_ARCS, json!({"board":view(&s).target.board,"arcs":arcs}));
+    (s, arcs)
+}
+
+/// Prepare a back-layer route under the [`many_arc_board`] grid with via inspection, stepping
+/// the copper job by `budget` until it finishes. Returns the job's step count with the result.
+fn prepare_arc_route(s: &Session, budget: usize) -> (usize, crate::board::track::preparation::PreparedCopperEdit) {
+    let back = copper_layers(s)[1];
+    let params = json!({"board":view(s).target.board,"layer":back,"width_nm":WIDTH,
+        "points":[p(-2 * MM, 2 * MM), p(18 * MM, 2 * MM)],"expected_revision":s.revision()});
+    let preparation = s.copper_preparation(view(s).target).unwrap();
+    let mut job = s.prepare_interactive_route_with(&preparation, &params).unwrap().with_via_inspection();
+    let mut steps = 1;
+    while !job.step(budget) {
+        steps += 1;
+        assert!(steps < 1_000_000, "the job must finish");
+    }
+    (steps, job.take_result().unwrap().unwrap())
+}
+
+/// The arc-aware contact checks of a route job honour the job's budget: with a budget of one
+/// the job yields at least once per routed node, while an unlimited budget finishes in a few
+/// steps. Both publish the same route, keep every arc and return routed inspection equal to
+/// ordinary inspection of the committed board. Cancelling mid-walk publishes nothing.
+#[test]
+fn arc_route_contacts_advance_by_budget_and_match_an_unlimited_budget() {
+    let (mut s, arcs) = many_arc_board();
+    let before = s.snapshot().unwrap();
+    let back = copper_layers(&s)[1];
+    let params = json!({"board":view(&s).target.board,"layer":back,"width_nm":WIDTH,
+        "points":[p(-2 * MM, 2 * MM), p(18 * MM, 2 * MM)],"expected_revision":s.revision()});
+    let preparation = s.copper_preparation(view(&s).target).unwrap();
+    let mut canceled = s.prepare_interactive_route_with(&preparation, &params).unwrap();
+    for _ in 0..16 {
+        assert!(!canceled.step(1), "a budget of one cannot finish the arc walk this early");
+    }
+    canceled.cancellation().store(true, std::sync::atomic::Ordering::Release);
+    assert!(canceled.step(1));
+    assert!(canceled.take_result().unwrap().is_none());
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+    let routed = |s: &Session| {
+        let mut legs: Vec<_> = view(s).tracks().iter().map(|t| (t.layer, t.start.x_nm, t.start.y_nm, t.end.x_nm, t.end.y_nm, t.width_nm)).collect();
+        legs.sort_unstable();
+        legs
+    };
+    let (bounded_steps, bounded) = prepare_arc_route(&s, 1);
+    assert!(bounded_steps > arcs.len(), "{bounded_steps} steps for {} arcs", arcs.len());
+    let inspected = s.commit_copper_edit_with_via_inspection(bounded).unwrap();
+    assert_eq!(inspected, s.inspect());
+    let bounded_route = routed(&s);
+    assert_eq!(bounded_route.len(), 1);
+    assert_eq!(view(&s).arc_tracks(), arcs);
+
+    s.apply("edit.undo", &json!({})).unwrap();
+    let (unlimited_steps, unlimited) = prepare_arc_route(&s, usize::MAX);
+    assert!(unlimited_steps < bounded_steps, "{unlimited_steps} unlimited steps, {bounded_steps} bounded");
+    assert_eq!(s.commit_copper_edit_with_via_inspection(unlimited).unwrap(), s.inspect());
+    assert_eq!(routed(&s), bounded_route);
+    assert_eq!(view(&s).arc_tracks(), arcs);
+}
