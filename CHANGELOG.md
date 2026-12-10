@@ -10,7 +10,6 @@
 - Headless MCP can save an edited project as a new folder or archive with `file.save_as`. [#820](https://github.com/tangency-labs/pcbcraft/pull/820)
 - **Parts Library → New → Library** creates the library directly in the selected empty folder. [#819](https://github.com/tangency-labs/pcbcraft/pull/819)
 - Release packages have stable download names so the README can link to the latest desktop builds. [#1025](https://github.com/tangency-labs/pcbcraft/pull/1025)
-- An optional minimum solder mask sliver board rule reports neighbouring mask openings on one side that leave too narrow a strip of mask, such as fine-pitch pads after mask expansion. DRC measures the openings the mask Gerber plots. [#1217](https://github.com/tangency-labs/pcbcraft/issues/1217)
 
 ## 0.2.0 · 2026-12-05
 
