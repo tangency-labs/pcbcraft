@@ -17,7 +17,7 @@ without parts has no page. Each page has a bookmark and carries:
 - each part's reference designator as searchable PDF text, centred on the
   footprint's [assembly label](../libraries/footprint-schema.md#assembly-label) position, at its
   rotation and size. A placement without a pinned footprint definition prints it
-  unrotated at the footprint origin, 1 mm high. Text is never printed smaller than 4 pt;
+  at the footprint origin along the part's rotation, 1 mm high. Text is never printed smaller than 4 pt;
 - with `notes_layer`, every drawing on that User layer, as assembly notes.
 
 The bottom page is the view from below: it is mirrored left to right, and its title

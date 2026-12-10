@@ -30,7 +30,7 @@ pub const EXPORT_ASSEMBLY_DRAWING: &str = "pcb.export_assembly_drawing";
 pub(crate) const COMMAND: Command = Command {
     id: EXPORT_ASSEMBLY_DRAWING,
     title: "Generate Assembly Drawing",
-    summary: "Draw a board's assembly drawing as one vector PDF without editing the project. It has one page per side with placed parts, top first: the closed Board Outline, that side's footprint fabrication outlines, each part's reference designator at its footprint's assembly label position as searchable text (unrotated at the origin for a placement without a pinned definition), and the paths of an optional User layer as notes. The bottom page is the view from below, mirrored left to right, and its title says so. Refused without a closed Board Outline or without placed parts. Returns the suggested file name, its base64 contents and the sides drawn; the caller writes the file.",
+    summary: "Draw a board's assembly drawing as one vector PDF without editing the project. It has one page per side with placed parts, top first: the closed Board Outline, that side's footprint fabrication outlines, each part's reference designator at its footprint's assembly label position as searchable text (at the origin, along the part's rotation, for a placement without a pinned definition), and the paths of an optional User layer as notes. The bottom page is the view from below, mirrored left to right, and its title says so. Refused without a closed Board Outline or without placed parts. Returns the suggested file name, its base64 contents and the sides drawn; the caller writes the file.",
     params: &[
         crate::BOARD,
         Param {
@@ -106,7 +106,8 @@ impl Part {
     /// Resolve the side, the fabrication outlines (definition graphics and layer artwork on the
     /// part's own Fabrication layer, `fabrication` by side) and, for a part with a reference, the
     /// reference at the pinned definition's assembly label position and rotation. A legacy
-    /// placement without a pinned definition prints it unrotated at its origin at the default size.
+    /// placement without a pinned definition prints it at its origin along the part's rotation, at
+    /// the default size, as a pinned label at rotation 0 would.
     fn new(view: BoardView<'_>, footprint: &FootprintView<'_>, fabrication: [Option<Uuid>; 2]) -> Self {
         use super::super::definition::{AssemblyLabel, GraphicPurpose, ResolvedAssemblyLabel};
         let side = if footprint.bottom { Side::Back } else { Side::Front };

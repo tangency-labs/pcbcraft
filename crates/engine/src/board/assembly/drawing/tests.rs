@@ -264,7 +264,8 @@ fn a_far_assembly_label_stays_on_the_page() {
     assert!((MARGIN - 1e-6..PAPER[0] - MARGIN).contains(&matrix[4]), "R1 starts inside the page: {matrix:?}");
 }
 
-/// A legacy placement without a pinned definition prints its reference upright at its origin.
+/// A legacy placement without a pinned definition prints its reference at its origin, along the
+/// part's rotation.
 #[test]
 fn a_legacy_placement_prints_its_reference_at_its_origin() {
     let (mut s, _) = bare_board();
@@ -276,8 +277,16 @@ fn a_legacy_placement_prints_its_reference_at_its_origin() {
         crate::PLACE_FOOTPRINT,
         json!({"symbol":symbol,"definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":5_000_000,"y_nm":10_000_000}),
     );
-    let drawing = view(&s).assembly_drawing(None).unwrap();
-    let objects = objects(&drawing.bytes);
-    let text: Vec<_> = text_runs(&objects, kids(&objects)[0]).into_iter().map(|(text, _)| text).collect();
-    assert!(text.iter().any(|line| line == "R1"), "{text:?}");
+    let reference = |s: &Session| {
+        let drawing = view(s).assembly_drawing(None).unwrap();
+        let objects = objects(&drawing.bytes);
+        text_runs(&objects, kids(&objects)[0]).into_iter().find(|(text, _)| text == "R1").map(|(_, matrix)| matrix)
+    };
+    let matrix = reference(&s).expect("R1 is printed");
+    assert!((matrix[0] - 1.).abs() < 1e-6 && matrix[1].abs() < 1e-6, "upright: {matrix:?}");
+    // Like a pinned label at rotation 0, the reference turns with the part.
+    let footprint = view(&s).footprint_ids().last().unwrap();
+    apply(&mut s, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":footprint,"x_nm":5_000_000,"y_nm":10_000_000,"rotation":90,"side":"front"}));
+    let matrix = reference(&s).expect("R1 is printed");
+    assert!(matrix[0].abs() < 1e-6 && (matrix[1] - 1.).abs() < 1e-6, "turned 90 degrees counterclockwise: {matrix:?}");
 }
