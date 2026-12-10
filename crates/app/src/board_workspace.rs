@@ -696,8 +696,32 @@ impl PcbApp {
         }
     }
 
-    /// Expose setup and package review from the PCB Layout workspace.
+    /// Expose setup, package review and saved output recipes from the PCB Layout workspace.
     fn board_manufacture_tab(&mut self, ui: &mut Ui) {
+        let board = self.views.active.board.target.map(|target| target.board);
+        let setup_tool = self.output_setup_tool();
+        let busy = self.fabrication_exports.busy();
+        let recipe_enabled = setup_tool.enabled;
+        let recipes: Vec<(uuid::Uuid, String, String, String)> = self
+            .session
+            .project()
+            .zip(board)
+            .map(|(project, board)| {
+                project
+                    .output_recipes()
+                    .iter()
+                    .filter(|recipe| recipe.content.board == board)
+                    .map(|recipe| {
+                        (
+                            recipe.id,
+                            format!("recipe:{}", recipe.id),
+                            recipe.content.name.clone(),
+                            format!("Generate output recipe {}", recipe.content.name),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let review = RibbonTool {
             icon: ToolIcon::Factory,
             label: "Manufacturing",
@@ -707,11 +731,63 @@ impl PcbApp {
             active: false,
             menu_check: None,
         };
-        match workspace::ribbon_group(ui, "Fabrication", &[self.output_setup_tool(), review]) {
+        let recipe_tools: Vec<(&str, RibbonTool<'_>)> = recipes
+            .iter()
+            .map(|(_, key, name, description)| {
+                (
+                    key.as_str(),
+                    RibbonTool {
+                        icon: ToolIcon::Outputs,
+                        label: name.as_str(),
+                        description: description.as_str(),
+                        shortcut: "",
+                        enabled: recipe_enabled,
+                        active: busy,
+                        menu_check: None,
+                    },
+                )
+            })
+            .collect();
+        match workspace::ribbon_group_with_named_menu(ui, "Fabrication", &[setup_tool, review], &recipe_tools) {
             Some(0) => self.begin_output_setup(),
             Some(1) => self.message = self.enter_workspace(ui.ctx(), "manufacturing", Placement::Here).err(),
-            _ => {}
+            Some(index) => {
+                if let Some((recipe, _, _, _)) = recipes.get(index - 2) {
+                    self.export_fabrication_recipe(ui.ctx(), *recipe);
+                }
+            }
+            None => {}
         }
+    }
+
+    /// Capture and export one saved output recipe for the focused board as a ZIP archive
+    /// without editing the project.
+    pub(super) fn export_fabrication_recipe(&mut self, ctx: &egui::Context, recipe: uuid::Uuid) {
+        if !matches!(self.dialog, Dialog::None) || self.fabrication_exports.busy() || self.files.busy() || self.project_action_pending() {
+            return;
+        }
+        let Some(target) = self.views.active.board.target else { return };
+        self.file_notice = None;
+        let stem = self
+            .session
+            .project()
+            .and_then(|project| project.output_recipes().iter().find(|saved| saved.id == recipe))
+            .map_or("board", |saved| saved.content.file_stem.as_str());
+        let name = pcbcraft_engine::board::fabrication::archive_name(stem);
+        let result = self
+            .session
+            .export_fabrication_archive(&serde_json::json!({"board": target.board, "recipe": recipe}))
+            .map_err(|error| error.to_string())
+            .and_then(|archive| {
+                let source = crate::board_outputs::Source {
+                    board: target,
+                    opening: self.session.history_root_revision(),
+                    kind: crate::board_outputs::Kind::Fabrication,
+                };
+                let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
+                self.fabrication_exports.start(ctx, source, name, archive, directory)
+            });
+        self.message = result.err();
     }
 
     /// The ribbon's active-layer chooser, sharing the Layers card's view-local handler. Hidden

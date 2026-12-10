@@ -499,6 +499,7 @@ impl PcbApp {
             self.views.active.id(),
             &mut self.views.active.camera,
             &mut self.views.active.schematic.overlap_cache,
+            &mut Default::default(),
             None,
             &selection,
             None,

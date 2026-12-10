@@ -76,6 +76,8 @@ mod sheet_parameters;
 mod sheet_split;
 mod sheet_text;
 mod split_editors;
+#[cfg(not(target_arch = "wasm32"))]
+mod symbol_alignment;
 mod symbol_overlap;
 mod tool_modes;
 mod wire_cleanup;

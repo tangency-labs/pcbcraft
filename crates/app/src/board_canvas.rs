@@ -196,7 +196,7 @@ fn paint_reference_location(
 ) {
     let tokens = pcbcraft_chrome::Tokens::get();
     if let Some(id) = location.zone
-        && let Some(zone) = board.zones().iter().find(|zone| zone.id == id && zone.layer == location.layer)
+        && let Some(zone) = board.zones().iter().find(|zone| zone.id == id && zone.layers.contains(&location.layer))
     {
         for ring in std::iter::once(&zone.points).chain(&zone.holes) {
             let points = ring.iter().map(|&point| camera.screen(point, canvas)).collect();
@@ -2031,7 +2031,7 @@ fn geometry_for_box(
     let zones = project
         .zones()
         .iter()
-        .filter(|z| filters.zones && !state.hidden_layers.contains(&z.layer.to_string()))
+        .filter(|z| filters.zones && z.layers.iter().any(|layer| !state.hidden_layers.contains(&layer.to_string())))
         .filter(|zone| {
             let mut rings = std::iter::once(zone.points.as_slice()).chain(zone.holes.iter().map(Vec::as_slice));
             let hits = |ring: &[Point]| stroke(ring.iter().map(|point| camera.screen(*point, rect)).collect(), true, 0.);
@@ -2182,7 +2182,7 @@ mod tests {
         let session = &mut h.state_mut().session;
         let board = session.project().unwrap().boards().next().unwrap();
         let target = board.target;
-        let (zone, layer) = (board.zones()[0].id, board.zones()[0].layer);
+        let (zone, layer) = (board.zones()[0].id, board.zones()[0].layers[0]);
         let hole =
             [[3_000_000, 1_000_000], [4_000_000, 1_000_000], [4_000_000, 2_000_000], [3_000_000, 2_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
         session

@@ -430,13 +430,7 @@ pub fn ribbon_with_controls(
     let wide = ui.available_width() >= 600.0;
     let tab_gap = if wide { t.space_6 } else { t.space_2 };
     let tab_padding = if wide { t.space_8 } else { t.space_4 };
-    let tab_width = tabs
-        .iter()
-        .map(|title| {
-            ui.painter().layout_no_wrap((*title).to_owned(), FontId::proportional(t.font_body), t.text).size().x + 2.0 * tab_padding + tab_gap
-        })
-        .sum::<f32>()
-        + trailing_min;
+    let tab_width = tabs.iter().map(|title| ribbon_tab_label_width(ui, title) + 2.0 * tab_padding + tab_gap).sum::<f32>() + trailing_min;
     let tab_room = (ui.available_width() - if wide { WORKSPACE_WIDTH + t.space_8 * 5.0 } else { t.space_8 * 4.0 }).max(1.0);
     let extra_tab_rows = (tab_width / tab_room).ceil().max(1.0) - 1.0;
     let field_width = t.control_height * 6.0;
@@ -892,12 +886,14 @@ fn workspace_row(ui: &mut Ui, entry: &Workspace<'_>, width: f32, native: bool) -
     (response, actions)
 }
 
-/// Draw one ribbon tab as PCBcraft Next does: a quiet 22 point button in regular text, with the
-/// selection fill on the tab shown.
+/// Draw one ribbon tab as PCBcraft Next does, a quiet button, with the selected one marked as in
+/// the shared toolkit's `ribbon::tabs`: a semibold label on the tab style's fill. The weight still
+/// tells it apart where the selected fill is the ribbon's own colour (1-bit). The style's outline
+/// is drawn too; the toolkit gives one only to contextual tabs.
 fn ribbon_tab(ui: &mut Ui, title: &str, selected: bool, wide: bool) -> Response {
     let t = Tokens::get();
-    let galley = ui.painter().layout_no_wrap(title.to_owned(), FontId::proportional(t.font_body), t.text);
-    let size = vec2(galley.size().x + 2.0 * if wide { t.space_8 } else { t.space_4 }, t.space_24);
+    let width = ribbon_tab_label_width(ui, title);
+    let size = vec2(width + 2.0 * if wide { t.space_8 } else { t.space_4 }, t.space_24);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| WidgetInfo::selected(Role::Tab, true, selected, title));
     crate::automation::publish(ui, &response, format!("tab:{title}"));
@@ -911,10 +907,22 @@ fn ribbon_tab(ui: &mut Ui, title: &str, selected: bool, wide: bool) -> Response 
             response.hovered() || response.has_focus(),
         );
         let p = ui.painter();
-        p.rect_filled(rect, t.radius_sm, style.fill);
-        p.galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, style.ink);
+        p.rect(rect, t.radius_sm, style.fill, Stroke::new(1.0, style.outline), egui::StrokeKind::Inside);
+        p.text(rect.center(), Align2::CENTER_CENTER, title, ribbon_tab_font(selected, t.font_body), style.ink);
     }
     response
+}
+
+/// The width of a ribbon tab's label, measured semibold whether or not the tab is selected: a tab
+/// keeps its width when selected, and the ribbon's height counts the rows the tabs really take.
+fn ribbon_tab_label_width(ui: &Ui, title: &str) -> f32 {
+    let t = Tokens::get();
+    ui.painter().layout_no_wrap(title.to_owned(), fonts::semibold(t.font_body), t.text).size().x
+}
+
+/// The face of a ribbon tab's label: semibold when the tab is selected, regular otherwise.
+fn ribbon_tab_font(selected: bool, size: f32) -> FontId {
+    if selected { fonts::semibold(size) } else { FontId::proportional(size) }
 }
 
 /// Draw one Browser row with a stable `id`, so a press and its release stay on the same row
@@ -1083,6 +1091,13 @@ pub fn ribbon_group_with_menu(ui: &mut Ui, title: &str, tools: &[RibbonTool<'_>]
     ribbon_group_with_popups(ui, title, tools, menu_tools, |_, _, _| {})
 }
 
+/// Draw a ribbon group with additional menu-only options whose automation identities are supplied
+/// separately from their display labels, keeping user-named items distinct from built-in actions
+/// and from other menu items sharing the same label.
+pub fn ribbon_group_with_named_menu(ui: &mut Ui, title: &str, tools: &[RibbonTool<'_>], menu_tools: &[(&str, RibbonTool<'_>)]) -> Option<usize> {
+    ribbon_group_inner(ui, title, tools, menu_tools, |_, _, _| {})
+}
+
 /// Attach host-owned choice menus to actual shared ribbon button responses. The host
 /// renders menu rows through chrome and handles choices after the ribbon pass.
 pub fn ribbon_group_with_popups(
@@ -1090,6 +1105,31 @@ pub fn ribbon_group_with_popups(
     title: &str,
     tools: &[RibbonTool<'_>],
     menu_tools: &[RibbonTool<'_>],
+    popup: impl FnMut(&mut Ui, usize, &Response),
+) -> Option<usize> {
+    let menu_tools: Vec<_> = menu_tools.iter().map(|&tool| (tool.label, tool)).collect();
+    ribbon_group_inner(ui, title, tools, &menu_tools, popup)
+}
+
+/// Shared body of the public ribbon-group helpers: draws `tools` as ribbon buttons and lists them,
+/// followed by `menu_tools` after a separator, in the group's caption menu.
+///
+/// The returned index addresses the visible tools first (`0..tools.len()`), then the menu-only
+/// entries (`tools.len() + i` for `menu_tools[i]`), whether the pick came from a button or a menu row.
+///
+/// Each menu row's automation handle is `toolbar:{title}:menu:{key}` and its egui id is salted with
+/// `key`, where a visible tool's key is its label and a menu-only tool's key is the first element
+/// of its pair. Callers keep these keys unique within the group (user-named items take keys distinct
+/// from built-in labels and from each other), or handles and row ids collide.
+///
+/// `popup` runs once per visible button with its index and response, so the host owns any choice
+/// popup it attaches to that button and handles the choice after the ribbon pass; chrome owns only
+/// the group's caption menu.
+fn ribbon_group_inner(
+    ui: &mut Ui,
+    title: &str,
+    tools: &[RibbonTool<'_>],
+    menu_tools: &[(&str, RibbonTool<'_>)],
     mut popup: impl FnMut(&mut Ui, usize, &Response),
 ) -> Option<usize> {
     use solidcraft_ui_kit::ribbon as shared;
@@ -1131,7 +1171,7 @@ pub fn ribbon_group_with_popups(
             })
             .collect(),
         cells: Vec::new(),
-        commands: tools.iter().chain(menu_tools).map(|tool| tool.description).collect(),
+        commands: tools.iter().map(|tool| tool.description).chain(menu_tools.iter().map(|(_, tool)| tool.description)).collect(),
         icon: None,
         enabled: true,
         open: false,
@@ -1190,16 +1230,17 @@ pub fn ribbon_group_with_popups(
         egui::Popup::menu(response).frame(crate::menu::frame()).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_min_width(t.control_height * 7.0);
             ui.spacing_mut().item_spacing.y = 0.0;
-            for (index, tool) in tools.iter().chain(menu_tools).enumerate() {
+            let entries = tools.iter().map(|tool| (tool.label, tool)).chain(menu_tools.iter().map(|(key, tool)| (*key, tool)));
+            for (index, (key, tool)) in entries.enumerate() {
                 if index == tools.len() && index > 0 {
                     ui.separator();
                 }
-                let handle = format!("toolbar:{title}:menu:{}", tool.label);
+                let handle = format!("toolbar:{title}:menu:{key}");
                 let mut item = crate::MenuItem::new(tool.label).named(&handle).tool_icon(tool.icon).shortcut(tool.shortcut).enabled(tool.enabled);
                 if let Some(kind) = tool.menu_check {
                     item = item.with_check(kind, tool.active);
                 }
-                if item.show(ui) {
+                if ui.push_id(key, |ui| item.show(ui)).inner {
                     picked = Some(index);
                 }
             }
@@ -2014,6 +2055,57 @@ pub fn ribbon_licenses(ui: &mut Ui) {
 mod ribbon_tests {
     use super::*;
 
+    /// The selected ribbon tab stands out under PCBcraft's Dark and Light and every built-in theme,
+    /// 1-bit included, where its fill is the ribbon's own white: its label is semibold where the
+    /// others are regular, its ink reads on its fill, and selecting it does not change its width.
+    #[test]
+    fn selected_ribbon_tab_stands_out_under_every_built_in_theme() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let builtin = crate::theme::theme_files::builtin();
+        assert!(builtin.iter().any(|theme| theme.id == "1-bit"), "1-bit is built in");
+        let plain = [("Dark", true, None), ("Light", false, None)];
+        let themes = plain.into_iter().chain(builtin.iter().map(|theme| (theme.id.as_str(), theme.base.is_dark(), Some(theme))));
+        for (id, dark, theme) in themes {
+            crate::theme::apply_theme(&ctx, dark, theme);
+            let mut tabs = Vec::new();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for selected in [true, false] {
+                            tabs.push(ribbon_tab(ui, "Layout", selected, true).rect);
+                        }
+                    });
+                });
+            });
+            output.textures_delta.clear();
+            assert_eq!(tabs[0].size(), tabs[1].size(), "{id}: selecting a tab keeps its width");
+            let fill_of = |tab: Rect| {
+                output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                    Shape::Rect(rect) if rect.rect == tab => Some(rect.fill),
+                    _ => None,
+                })
+            };
+            let label_of = |tab: Rect| {
+                output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                    Shape::Text(text) if tab.contains(text.pos) => {
+                        let format = &text.galley.job.sections[0].format;
+                        Some((format.font_id.clone(), format.color))
+                    }
+                    _ => None,
+                })
+            };
+            let (font, ink) = label_of(tabs[0]).expect("the selected tab has a label");
+            let (idle_font, _) = label_of(tabs[1]).expect("the other tab has a label");
+            let size = Tokens::get().font_body;
+            assert_eq!(font, fonts::semibold(size), "{id}: the selected label is semibold");
+            assert_eq!(idle_font, FontId::proportional(size), "{id}: other labels stay regular");
+            let fill = fill_of(tabs[0]).expect("the selected tab has a fill");
+            assert!(solidcraft_theme::contrast_ratio(ink, fill) >= 4.5, "{id}: selected label {ink:?} on {fill:?}");
+        }
+        crate::theme::apply(&ctx, false);
+    }
+
     /// Extra window width must not expand the Board command group. Its tool pair and caption
     /// stay centered in their compact allocation beside the preceding command groups.
     #[test]
@@ -2135,5 +2227,66 @@ mod ribbon_tests {
         }
         assert!((panel_min_height(true) - 34.0).abs() < f32::EPSILON);
         assert!((panel_min_height(false) - (card_header_height() + 2.0 * FLOATING_GAP)).abs() < f32::EPSILON);
+    }
+
+    /// Named menu items keep their visible labels independent of their automation identities,
+    /// so entries sharing a label with a built-in action or with each other publish distinct handles.
+    #[test]
+    fn named_menu_items_publish_distinct_handles_for_duplicate_labels() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let setup = RibbonTool {
+            icon: ToolIcon::Outputs,
+            label: "Output Setup",
+            description: "Configure fabrication outputs",
+            shortcut: "",
+            enabled: true,
+            active: false,
+            menu_check: None,
+        };
+        let recipe = RibbonTool {
+            icon: ToolIcon::Outputs,
+            label: "Output Setup",
+            description: "Generate output recipe Output Setup",
+            shortcut: "",
+            enabled: true,
+            active: false,
+            menu_check: None,
+        };
+        let draw = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0))),
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    crate::automation::begin(ui.ctx(), true);
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ribbon_group_with_named_menu(ui, "Fabrication", &[setup], &[("recipe:first", recipe), ("recipe:second", recipe)]);
+                    });
+                },
+            );
+            output.textures_delta.clear();
+        };
+        draw(Vec::new());
+        let trigger =
+            crate::automation::targets(&ctx).into_iter().find(|target| target.name == "toolbar:Fabrication:menu").expect("menu trigger handle");
+        let pos = trigger.rect.center();
+        draw(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        ]);
+        draw(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ]);
+        draw(Vec::new());
+        let targets = crate::automation::targets(&ctx);
+        for expected in ["toolbar:Fabrication:menu:Output Setup", "toolbar:Fabrication:menu:recipe:first", "toolbar:Fabrication:menu:recipe:second"] {
+            let count = targets.iter().filter(|target| target.name == expected).count();
+            assert_eq!(count, 1, "{expected} should publish exactly once: {targets:?}");
+        }
     }
 }
