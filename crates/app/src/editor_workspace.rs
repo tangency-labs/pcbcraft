@@ -2094,6 +2094,7 @@ impl PcbApp {
                         })
                     };
                     if self.views.active.workspace == Workspace::Board {
+                        let scheme = pcbcraft_chrome::canvas_scheme::active();
                         workspace::canvas_heading(
                             ui.painter(),
                             canvas,
@@ -2101,10 +2102,12 @@ impl PcbApp {
                             covered[2],
                             &path,
                             &count,
-                            [pcbcraft_chrome::canvas_scheme::active().text; 2],
+                            [scheme.text; 2],
+                            Some(scheme.background),
                         );
                     } else {
-                        workspace::sheet_heading(ui.painter(), canvas, covered[0], &path, &count);
+                        let backing = self.preferences.schematic_display().appearance.canvas;
+                        workspace::sheet_heading(ui.painter(), canvas, covered[0], &path, &count, backing);
                     }
                 }
             });
