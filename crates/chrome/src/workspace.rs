@@ -309,8 +309,9 @@ pub struct Workspaces<'a> {
     pub footer: &'a str,
     pub native_windows: bool,
     /// The key that opens command search. `Some` puts the compact Search commands control at
-    /// the right end of the ribbon's tab row, showing this key; `None` leaves it out.
-    pub search: Option<egui::KeyboardShortcut>,
+    /// the right end of the ribbon's tab row, showing this key (or just the hint when empty);
+    /// `None` leaves it out.
+    pub search: Option<&'a str>,
 }
 
 /// How a chosen workspace is presented; document state remains owned by the application.
@@ -423,7 +424,7 @@ pub fn ribbon_with_controls(
     let t = Tokens::get();
     // Search and the quick controls share the tab row's right end; they always keep the room of
     // a compact search and every quick control, wrapping onto their own row when tabs take it.
-    let search_shortcut = workspaces.search.map(|shortcut| ui.ctx().format_shortcut(&shortcut));
+    let search_shortcut = workspaces.search;
     let quick_width = quick.len() as f32 * (t.space_24 + ui.spacing().item_spacing.x);
     let trailing_min = quick_width + if search_shortcut.is_some() { solidcraft_ui_kit::CommandSearch::compact_width(t.space_24) } else { 0.0 };
     let wide = ui.available_width() >= 600.0;
@@ -498,7 +499,7 @@ pub fn ribbon_with_controls(
                                 ui.end_row();
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if let Some(shortcut) = &search_shortcut {
+                                if let Some(shortcut) = search_shortcut {
                                     searched = ribbon_search(ui, shortcut, quick_width);
                                 }
                                 for (index, tool) in quick.iter().enumerate().rev() {
@@ -627,7 +628,7 @@ pub fn ribbon_with_controls(
 fn ribbon_search(ui: &mut Ui, shortcut: &str, reserved: f32) -> bool {
     use solidcraft_ui_kit::CommandSearch;
     let t = Tokens::get();
-    let full = CommandSearch::closed_width(ui.ctx(), Some(shortcut));
+    let full = CommandSearch::closed_width(ui.ctx(), (!shortcut.is_empty()).then_some(shortcut));
     let width = if ui.available_width() >= full + reserved { full } else { CommandSearch::compact_width(t.space_24) };
     let (_, rect) = ui.allocate_space(vec2(width, t.space_24));
     crate::controls::set_command_search_anchor(ui.ctx(), rect);
@@ -635,7 +636,8 @@ fn ribbon_search(ui: &mut Ui, shortcut: &str, reserved: f32) -> bool {
         return false;
     }
     let enabled = ui.is_enabled();
-    let response = ui.interact(rect, ui.scope_id().with("ribbon_search"), Sense::click()).on_hover_text(format!("Search commands ({shortcut})"));
+    let hover = if shortcut.is_empty() { "Search commands".to_owned() } else { format!("Search commands ({shortcut})") };
+    let response = ui.interact(rect, ui.scope_id().with("ribbon_search"), Sense::click()).on_hover_text(hover);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, "Search commands"));
     crate::controls::paint_command_search_closed(ui, rect, shortcut, enabled && (response.hovered() || response.has_focus()));
     crate::automation::publish(ui, &response, "toolbar:search");

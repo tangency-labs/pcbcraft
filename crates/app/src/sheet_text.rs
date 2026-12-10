@@ -186,7 +186,7 @@ fn stroke_paths(painter: &egui::Painter, paths: &[Vec<Point>], to_screen: impl F
 /// Paint committed notes and the placement preview with the stroke font used everywhere else.
 pub(super) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, tool: Option<&Tool>, pointer: Option<Point>, selected: &Selection) {
     let painter = ui.painter_at(rect);
-    let tokens = Tokens::plain();
+    let tokens = Tokens::drawing();
     let scale = camera.unit_step() / GRID_NM as f32;
     let draw = |text: &Text, ink| {
         let lettering = lettering(ui.ctx(), text);
@@ -217,6 +217,7 @@ pub(super) fn input(
     selection: &Selection,
     pointer: Option<Point>,
     filters: crate::selection_filters::Filters,
+    keymap: &crate::keymap::Keymap,
 ) -> Option<Option<Click>> {
     let routed = enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
     if let Some(Tool::Text { text, .. }) = tool {
@@ -227,7 +228,7 @@ pub(super) fn input(
         {
             return Some(Some(Click::TextCancel));
         }
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::R)) {
+        if keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_ROTATE) {
             return Some(Some(Click::TextRotate));
         }
         if response.clicked()
@@ -286,14 +287,14 @@ pub(super) fn input(
         && let Some(menu) =
             pcbcraft_chrome::menu::named_context_with_click(response, format!("canvas_menu:{}:schematic:text:{id}", view.0), routed, |ui| {
                 for (name, key, action) in [
-                    ("Properties…", "E", Action::Properties),
-                    ("Move", "M", Action::Move),
-                    ("Rotate", "R", Action::Rotate),
-                    ("Mirror X", "X", Action::Mirror(MirrorAxis::Horizontal)),
-                    ("Mirror Y", "Y", Action::Mirror(MirrorAxis::Vertical)),
-                    ("Delete Text", "Del", Action::Delete),
+                    ("Properties…", keymap.display_or_empty(crate::keymap::SCHEMATIC_EDIT), Action::Properties),
+                    ("Move", keymap.display_or_empty(crate::keymap::SCHEMATIC_MOVE), Action::Move),
+                    ("Rotate", keymap.display_or_empty(crate::keymap::SCHEMATIC_ROTATE), Action::Rotate),
+                    ("Mirror X", keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_X), Action::Mirror(MirrorAxis::Horizontal)),
+                    ("Mirror Y", keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_Y), Action::Mirror(MirrorAxis::Vertical)),
+                    ("Delete Text", "Del".to_owned(), Action::Delete),
                 ] {
-                    if MenuItem::new(name).shortcut(key).show(ui) {
+                    if MenuItem::new(name).shortcut(&key).show(ui) {
                         return Some(Click::TextAction(text.clone(), action));
                     }
                 }
@@ -307,18 +308,19 @@ pub(super) fn input(
     }
     let hovered = hit.is_some();
     let text = hit.or_else(|| selection.single_text().and_then(|id| project.texts().iter().find(|t| t.id == id && filters.text).cloned()))?;
-    for (key, action) in [
-        (Key::E, Action::Properties),
-        (Key::M, Action::Move),
-        (Key::R, Action::Rotate),
-        (Key::X, Action::Mirror(MirrorAxis::Horizontal)),
-        (Key::Y, Action::Mirror(MirrorAxis::Vertical)),
-        (Key::Delete, Action::Delete),
-        (Key::Backspace, Action::Delete),
+    for (action_id, action) in [
+        (crate::keymap::SCHEMATIC_EDIT, Action::Properties),
+        (crate::keymap::SCHEMATIC_MOVE, Action::Move),
+        (crate::keymap::SCHEMATIC_ROTATE, Action::Rotate),
+        (crate::keymap::SCHEMATIC_MIRROR_X, Action::Mirror(MirrorAxis::Horizontal)),
+        (crate::keymap::SCHEMATIC_MIRROR_Y, Action::Mirror(MirrorAxis::Vertical)),
     ] {
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
+        if keymap.consume(ui.ctx(), action_id) {
             return Some(Some(Click::TextAction(text, action)));
         }
+    }
+    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace)) {
+        return Some(Some(Click::TextAction(text, Action::Delete)));
     }
     if hovered && response.double_clicked() {
         return Some(Some(Click::TextAction(text, Action::Properties)));
