@@ -683,13 +683,8 @@ fn convert(
                     let library = ink.and_then(|(low, high)| {
                         let centre = Point { x_nm: (low.x_nm + high.x_nm) / 2, y_nm: (low.y_nm + high.y_nm) / 2 };
                         let preview = board::reference::Text { visible: Some(true), ..Default::default() };
-                        definition.reference_offset_for_ink(
-                            &footprint.reference,
-                            Default::default(),
-                            &preview,
-                            centre,
-                            board::drawing::VerticalAlign::Middle,
-                        )
+                        // The library canvas previews "REF", so calibrate with that text's ink.
+                        definition.reference_offset_for_ink("REF", Default::default(), &preview, centre, board::drawing::VerticalAlign::Middle)
                     });
                     let remainder = library.map(|library| Point { x_nm: offset.x_nm - library.x_nm, y_nm: offset.y_nm - library.y_nm });
                     if let Some((library, remainder)) = library.zip(remainder).filter(|(_, remainder)| board::valid_reference_offset(*remainder)) {
@@ -3128,7 +3123,10 @@ mod tests {
         let (placed, visible) = definition("Q1");
         assert_eq!(visible.reference.as_deref(), Some("pcbcraft-technical-1"));
         let offset = visible.reference_offset.expect("the source anchor is not the automatic one");
-        assert_eq!(placed.reference_offset, None, "the definition default carries the offset");
+        assert!(
+            placed.reference_offset.is_none_or(|rest| rest.x_nm.abs() < 300_000 && rest.y_nm.abs() < 300_000),
+            "the definition default carries the offset; the placement keeps only the glyph difference from REF"
+        );
         visible.validate().unwrap();
         let item = crate::authoring::Item::from_footprint(visible).unwrap();
         assert_eq!((item.reference_font.as_deref(), item.reference_offset), (Some("pcbcraft-technical-1"), Some(offset)));
@@ -3155,13 +3153,13 @@ mod tests {
         let source = r#"(kicad_pcb (version 20260206)
           (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts"))
           (footprint "Original:Three_Lead" (layer "F.Cu") (at 10 10)
-            (property "Reference" "Q1" (at 0 -3 0) (layer "F.SilkS") (effects (font (size 2 2) (thickness 0.3))))
+            (property "Reference" "g1" (at 0 -3 0) (layer "F.SilkS") (effects (font (size 2 2) (thickness 0.3))))
             (pad "1" smd rect (at -1 1 0) (size 0.9 0.8) (layers "F.Cu"))
             (pad "2" smd rect (at 1 1 0) (size 0.9 0.8) (layers "F.Cu"))
             (pad "3" smd rect (at 0 -1 0) (size 0.9 0.8) (layers "F.Cu"))))"#;
         let imported = import_standalone("Library reference preview", source, &mut |_| None).unwrap();
         let project = imported.project;
-        let placed = project.board.footprints().iter().find(|f| f.board_reference.as_deref() == Some("Q1")).unwrap();
+        let placed = project.board.footprints().iter().find(|f| f.board_reference.as_deref() == Some("g1")).unwrap();
         let definition = project.board.definition_for(placed).unwrap();
         let centre = |points: Vec<(i64, i64)>| {
             let (xs, ys): (Vec<_>, Vec<_>) = points.into_iter().unzip();
@@ -3169,12 +3167,12 @@ mod tests {
         };
         let (preview, _) = definition.reference_preview("REF", Default::default(), board::DEFAULT_REFERENCE_OFFSET);
         let (x, y) = centre(preview.iter().flatten().map(|point| (point.x_nm, point.y_nm)).collect());
-        assert!(x.abs() < 100_000 && (y + 3_000_000).abs() < 100_000, "library preview centred on the source anchor, got ({x}, {y})");
+        assert!(x.abs() < 20_000 && (y + 3_000_000).abs() < 20_000, "library preview centred on the source anchor, got ({x}, {y})");
 
         let mut session = crate::Session::default();
         session.open_snapshot(project.clone());
         let view = session.project().unwrap().boards().next().unwrap();
-        let footprint = view.footprints().find(|footprint| footprint.reference == "Q1").unwrap();
+        let footprint = view.footprints().find(|footprint| footprint.reference == "g1").unwrap();
         let (x, y) = centre(
             footprint
                 .graphics
