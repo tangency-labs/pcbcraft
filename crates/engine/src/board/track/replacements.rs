@@ -168,6 +168,9 @@ pub(super) struct Validation {
     chains: Option<Arc<super::chains::Chains>>,
     chain_paths: Vec<Replacement>,
     chain_checked: bool,
+    /// Vias the candidate moves, checked against the source's plane contacts.
+    moved_vias: BTreeSet<Uuid>,
+    planes: crate::board::route::pours::PlaneContacts,
 }
 /// Candidate geometry and identities carried from edit preparation into compound validation.
 pub(super) struct CandidateGeometry {
@@ -205,9 +208,7 @@ impl Validation {
         let allow_clearance = allow_overlap || params["allow_clearance_violations"].as_bool() == Some(true);
         let direct_drag = params["mode"] == "highlight" && !dragged.is_empty() && moves.is_empty();
         let track_drag = direct_drag || !dragged.is_empty() && matches!(params["mode"].as_str(), Some("shove" | "shove_vias"));
-        if !joints.is_empty() && !track_drag {
-            crate::board::route::check_joint_drag_pours(view)?;
-        }
+        let moved_vias = moves.iter().map(|m| m.via).collect();
         let mut chain_paths = changes.tracks.clone();
         let mut centers = BTreeMap::new();
         for movement in moves {
@@ -249,6 +250,8 @@ impl Validation {
             }
         }
         Ok(Self {
+            moved_vias,
+            planes: Default::default(),
             chain_paths,
             chain_checked,
             chain_job: None,
@@ -296,6 +299,8 @@ impl Validation {
     /// Preserve each source island as one final physical island, including interior pad and
     /// branch contacts. Then check changed contours with original membership/island identities,
     /// so a newly created connection cannot grant its own same-net or same-island exemption.
+    /// A moved via that touches a pour of its own net in the source is refused, judged by the
+    /// source capture's current fill or, while that is unavailable, by the zone outline.
     pub(super) fn step(&mut self, budget: usize) -> Result<bool, CommandError> {
         if budget == 0 {
             return Ok(false);
@@ -328,6 +333,14 @@ impl Validation {
                     .final_positions
                     .get(object)
                     .ok_or_else(|| CommandError::InvalidParams("A route replacement removed existing copper.".into()))?;
+                // The planner pins the same vias; a submitted move must not drop a plane connection.
+                if object.kind == ObjectKind::Via
+                    && Uuid::parse_str(&object.name).is_ok_and(|id| self.moved_vias.contains(&id))
+                    && self.planes.pins(source.authority(), object)?
+                {
+                    let message = "A via touching a copper pour of its own net cannot move. Use Remove pours first.";
+                    return Err(CommandError::InvalidParams(message.into()));
+                }
                 if !self.joints.is_empty() && Uuid::parse_str(&object.name).is_ok_and(|id| self.joints.contains(&id)) {
                     for i in source.candidates(&object.contour, &object.layers)? {
                         let other = &source.objects()[i];

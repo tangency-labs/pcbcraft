@@ -272,7 +272,12 @@ track edits.
 `pcb.add_via` places one standalone through via from `at`, with optional `via_diameter_nm` and
 `via_drill_nm`, in one undo step, refusing a second via at the same position, a pad
 that would join two nets, or a via inside a footprint rule area that forbids vias. Its result adds the new via's UUID as `via_id`. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and
-`dy_nm`, keeping sizes and layers. `pcb.reshape_tracks` sets new `start` and `end` points for each listed `track` at once,
+`dy_nm`, keeping sizes and layers. It moves only the addressed copper, so a track ending on a moved
+via is left behind; use `pcb.move_items` with `preserve_contacts: true` to keep it attached, as the
+editor's via drag, M move and arrow nudge do. Such a move of tracks and vias only runs as a
+prepared copper edit, like `pcb.move_tracks`, so an open editor validates it on the background
+copper worker; a `pcb.move_items` with footprints, graphics, zones or arcs, or without
+`preserve_contacts`, runs directly. `pcb.reshape_tracks` sets new `start` and `end` points for each listed `track` at once,
 keeping layers and widths; a collapsed segment is refused. `pcb.set_track_width` gives
 `tracks` one `width_nm`,
 and `pcb.set_via_size` gives `vias` one `via_diameter_nm` and `via_drill_nm`. Each is one
@@ -306,7 +311,7 @@ vias and their attached track ends. Submit the reached plan's `replacements`
 and `via_moves` together with the route and its captured revision. For a
 connected drag, `pcb.reshape_tracks` accepts the same shove modes and computes
 the displacements during preparation. A shove drag accepts up to 256 directly
-dragged segments. With pours enabled, `pcb.plan_route` keeps vias fixed.
+dragged segments. With pours enabled, a via touching a pour of its own net stays fixed.
 Connected drags can shove eligible tracks and vias on the same board. See the
 [route planning and drag contract](../pcb/route-planning.md#through-vias-and-connected-segment-drags).
 
@@ -536,6 +541,21 @@ edits as the editor. Both accept `items: {"symbols": ["symbol-2"], "wires": []}`
 and `expected_revision`; moving also takes `dx_nm` and `dy_nm`. Obtain IDs from
 inspection. Missing IDs, stale revisions and invalid geometry reject the complete
 operation. Selecting a group and the live rectangle remain window state.
+
+`schematic.align_symbols` and `schematic.distribute_symbols` move `symbols` along one
+`axis` so their origins line up or are evenly spaced, with attached wiring kept
+orthogonal and connected, as one undo step. Targets snap to `grid_nm` when given, as the
+editor passes its active schematic grid, and otherwise to the 1.27 mm grid. `dry_run: true` reports the planned
+positions, pins landing on other pins, wires or labels, and nets that would be joined,
+split or renamed; a move that changes connectivity is refused unless
+`allow_connectivity_change` is true. Before committing, check both `refusal` and
+`connectivity_changes`: a plan can list joined, split or renamed nets without a
+`refusal`, and the commit still needs the flag. A stretched wire crossing another
+net's label reports `refusal` and no `connectivity_changes`; repeat the dry run with
+`allow_connectivity_change: true` to see the nets it would change. Other refusals,
+such as a pin leaving the sheet or wire healing failing, do not depend on the flag:
+change the arrangement instead. See
+[align and distribute symbols](../schematic/align-distribute.md#through-mcp).
 
 Library authoring actions now include atomic `replace_many`, `resize_rectangle`
 (resize one rectangle; attached symbol pins follow unless `shape_only`), `edit_pins` (symbol

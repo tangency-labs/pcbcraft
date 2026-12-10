@@ -1998,8 +1998,8 @@ fn shove_vias_preserves_a_vias_connection_to_its_own_pour() {
     assert_eq!(view(&s).vias().iter().find(|v| v.id == via).unwrap().at, at);
 }
 
-/// A via drag can carry both layers with pours enabled. New-route via moves
-/// still require suppressed pours, and repour revokes a prepared drag.
+/// A via drag can carry both layers with pours enabled. A new route moves a via that
+/// no pour of its own net reaches, and repour revokes a prepared drag.
 #[test]
 fn connected_via_shove_on_a_zoned_board_preserves_followers_and_fill_authority() {
     let mut s = crate::board::track::tests::routed_fixture();
@@ -2027,9 +2027,9 @@ fn connected_via_shove_on_a_zoned_board_preserves_followers_and_fill_authority()
     let zoned = encode_documents(s.snapshot().unwrap()).unwrap();
     let revision = s.revision();
 
+    // A pour of another net clears around the moved via on refill, so it does not pin the via.
     let plan = s.plan_route(&query(&s), &request, MAX_BUDGET, &|| false).unwrap();
-    assert!(plan.via_moves.is_empty(), "{plan:?}");
-    assert!(plan.replacements.iter().all(|r| followers.iter().all(|f| f.id != r.track)), "{plan:?}");
+    assert_eq!(plan.via_moves, without_zone.via_moves, "{plan:?}");
     assert_eq!(view(&s).vias().iter().find(|v| v.id == via).unwrap().at, at);
 
     let params = json!({"tracks":[{"track":a,"start":p(20,y+1),"end":p(80,y+1)},{"track":b,"start":p(20,y+60),"end":p(20,y+1)}],

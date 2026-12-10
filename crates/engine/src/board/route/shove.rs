@@ -465,7 +465,6 @@ pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize
     };
     let pickup = pickup(query, request)?;
     if request.mode == Mode::ShoveVias
-        && !query.authority().view().is_some_and(crate::board::route::has_enabled_zone_pours)
         && let Some(plan) = joints::Motion::route(query, &chains, request, &pickup, budget, progress.clone()).await?
     {
         return Ok(plan);
