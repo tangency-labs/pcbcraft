@@ -475,15 +475,33 @@ impl PcbApp {
 #[derive(Debug)]
 pub(super) struct ZoneChoice {
     source: ViewInput,
+    host: HostId,
     params: Value,
     choices: Vec<pcbcraft_engine::board::via_nets::ZoneNetChoice>,
-    at: Option<egui::Pos2>,
+    canvas: Option<egui::Rect>,
+    pointer: Option<egui::Pos2>,
 }
 
 impl ZoneChoice {
-    /// Capture the refused click; the menu anchors at the pointer when it first shows.
-    pub(super) fn new(source: ViewInput, params: Value, choices: Vec<pcbcraft_engine::board::via_nets::ZoneNetChoice>) -> Self {
-        Self { source, params, choices, at: None }
+    /// Capture the refused click, the window that shows its view and that view's canvas rect.
+    pub(super) fn new(
+        source: ViewInput,
+        host: HostId,
+        params: Value,
+        choices: Vec<pcbcraft_engine::board::via_nets::ZoneNetChoice>,
+        canvas: Option<egui::Rect>,
+    ) -> Self {
+        Self { source, host, params, choices, canvas, pointer: None }
+    }
+
+    /// The window that shows the menu: the one that shows the clicked view.
+    pub(super) fn host(&self) -> HostId {
+        self.host
+    }
+
+    /// The clicked view and the revision it showed.
+    pub(super) fn source(&self) -> ViewInput {
+        self.source
     }
 }
 
@@ -523,7 +541,13 @@ impl PcbApp {
             self.message = Some("The board changed; place the via again.".into());
             return;
         }
-        let at = *choice.at.get_or_insert_with(|| ctx.pointer_latest_pos().unwrap_or(ctx.content_rect().center()));
+        // The via's point in its view, so the menu follows that view; the pointer only without one.
+        let point = serde_json::from_value::<pcbcraft_engine::schematic::Point>(choice.params["at"].clone()).ok();
+        let view = self.views.view(choice.source.view());
+        let at = match (view, choice.canvas, point) {
+            (Some(view), Some(canvas), Some(point)) => view.camera.screen(point, canvas),
+            _ => *choice.pointer.get_or_insert_with(|| ctx.pointer_latest_pos().unwrap_or(ctx.content_rect().center())),
+        };
         let mut open = !ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let mut picked = None;
         egui::Popup::new(egui::Id::unique("via_zone_net"), ctx.clone(), at, egui::LayerId::background())

@@ -279,7 +279,7 @@ fn width_commit_precedes_same_frame_via_net_picker() {
 }
 
 /// Add a global label for `name` and return the derived target of its net.
-fn named_net(h: &mut Harness<'_, PcbApp>, name: &str, y_nm: i64) -> Value {
+pub(super) fn named_net(h: &mut Harness<'_, PcbApp>, name: &str, y_nm: i64) -> Value {
     let revision = h.state().session.revision();
     h.state_mut()
         .run(pcbcraft_engine::net_labels::ADD, &json!({"name":name,"style":"global","x_nm":-50_000_000,"y_nm":y_nm,"expected_revision":revision}));
@@ -290,7 +290,7 @@ fn named_net(h: &mut Harness<'_, PcbApp>, name: &str, y_nm: i64) -> Value {
 }
 
 /// Copper layer names and IDs of the fixture board, in stack order.
-fn copper_layers(h: &Harness<'_, PcbApp>) -> Vec<(String, String)> {
+pub(super) fn copper_layers(h: &Harness<'_, PcbApp>) -> Vec<(String, String)> {
     let project = h.state().session.project().unwrap();
     let board = project.boards().next().unwrap();
     board
@@ -302,7 +302,7 @@ fn copper_layers(h: &Harness<'_, PcbApp>) -> Vec<(String, String)> {
 }
 
 /// Author a zone of `target` on `layer` around the placement point used by [`place`].
-fn zone_at_placement(h: &mut Harness<'_, PcbApp>, target: &Value, layer: &str) {
+pub(super) fn zone_at_placement(h: &mut Harness<'_, PcbApp>, target: &Value, layer: &str) {
     let revision = h.state().session.revision();
     h.state_mut().run(
         pcbcraft_engine::board::zones::ADD_ZONE,
@@ -333,7 +333,8 @@ fn open_zone_chooser(h: &mut Harness<'_, PcbApp>, same_layer: bool) -> (String, 
     h.state_mut().start_via();
     h.run();
     let revision = h.state().session.revision();
-    let p = at(h, Point { x_nm: 5_080_000, y_nm: 5_080_000 });
+    // Off the grid point, so the click pixel and the snapped via point differ.
+    let p = at(h, Point { x_nm: 5_080_000, y_nm: 5_080_000 }) + egui::vec2(5., 4.);
     click_canvas_at(h, p);
     publish(h);
     assert!(vias(h).is_empty());
@@ -350,11 +351,17 @@ fn open_zone_chooser(h: &mut Harness<'_, PcbApp>, same_layer: bool) -> (String, 
 fn zone_chooser_places_the_chosen_net_as_one_edit() {
     for same_layer in [true, false] {
         let mut h = routable();
-        let (_, vcc) = open_zone_chooser(&mut h, same_layer);
+        let (gnd, vcc) = open_zone_chooser(&mut h, same_layer);
         let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let rows = [h.get_by_label(&gnd).rect(), h.get_by_label(&vcc).rect()];
+        let first = if rows[0].top() < rows[1].top() { rows[0] } else { rows[1] };
         click(&mut h, &vcc);
         publish(&mut h);
         assert_eq!(vias(&h).len(), 1, "{:?}", h.state().message);
+        let anchor = at(&h, vias(&h)[0].at);
+        // The first row starts inside the menu frame's margin from the via point.
+        let offset = first.min - anchor;
+        assert!((0.0..10.0).contains(&offset.x) && (0.0..10.0).contains(&offset.y), "menu row {first:?} is not at the via point {anchor:?}");
         let project = h.state().session.project().unwrap();
         let view = project.boards().next().unwrap();
         assert_eq!(view.copper_nets().unwrap()[&vias(&h)[0].id], "VCC");

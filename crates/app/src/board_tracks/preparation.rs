@@ -360,6 +360,7 @@ impl PcbApp {
     /// Polling never waits on a worker, and a source change invalidates other views' pending edits.
     pub(crate) fn poll_copper_preparations(&mut self, ctx: &egui::Context) {
         let mut changed = false;
+        let mut zone_menu = None;
         let blocked = self.close_allowed
             || !matches!(self.dialog, crate::Dialog::None)
             || self.files.busy()
@@ -448,7 +449,7 @@ impl PcbApp {
                         match (tracks.preparation.zone_choices.take(), source) {
                             (Some((params, choices)), Some(source)) if tracks.via_tool => {
                                 self.message = None;
-                                self.dialog = crate::Dialog::ViaZoneNet(Box::new(crate::board_net_choice::ZoneChoice::new(source, params, choices)));
+                                zone_menu = Some((source, params, choices, tracks.via_canvas));
                             }
                             _ => self.message = Some(error),
                         }
@@ -463,6 +464,11 @@ impl PcbApp {
             {
                 ctx.request_repaint();
             }
+        }
+        if let Some((source, params, choices, canvas)) = zone_menu {
+            // The menu belongs to the window that shows the clicked view.
+            let host = self.views.owner(source.view()).unwrap_or(self.views.host);
+            self.dialog = crate::Dialog::ViaZoneNet(Box::new(crate::board_net_choice::ZoneChoice::new(source, host, params, choices, canvas)));
         }
         if changed {
             self.views.sync(&self.session);

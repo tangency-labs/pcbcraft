@@ -23,7 +23,8 @@ first: a via on a netted pad stays Automatic. When zones of different nets
 contain the point, or a zone's net is retired, missing or ambiguous, placement
 is refused and nothing changes.
 
-In the editor, a Via tool click there opens a menu at the click point. Each row
+In the editor, a Via tool click there opens a menu at the via's point, in the
+window that shows the board. Each row
 names one active net and the copper layers of its zones that contain the point,
 for example `GND (Top zone)` and `VCC (Bottom zone)`. Zones count on every copper
 layer, hidden layers included. Choosing a row places the via on that net as one
