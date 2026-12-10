@@ -8,7 +8,7 @@ use crate::{
 use pcbcraft_chrome::{automation, controls, properties, shell};
 use pcbcraft_engine::board::{
     view::BoardView,
-    zones::{Connection, Options},
+    zones::{Connection, Options, Zone},
 };
 use serde_json::{Value, json};
 
@@ -127,26 +127,40 @@ pub(super) fn properties(
         }));
     }
     let mut changed = net_changed;
-    let mut layer = zone.layer.to_string();
-    let layers: Vec<_> = view
-        .layers()
-        .into_iter()
-        .filter(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
-        .map(|l| (l.id.to_string(), l.name))
-        .collect();
-    let refs: Vec<_> = layers.iter().map(|(id, label)| (id.as_str(), label.clone())).collect();
-    properties::named_choice(ui, "Layer", egui::Id::unique(("zone_layer", zone.id)), &mut layer, &refs, &format!("{handle}:layer"));
-    changed |= layer != zone.layer.to_string();
+    let (layers, layers_changed) = layer_choice(ui, view, zone, &handle);
+    changed |= layers_changed;
     let mut options = zone.options.clone();
     edit_options(ui, &mut options, &handle, unit, (revision, false));
     changed |= options != zone.options;
     changed.then(|| {
-        let mut params = json!({"zone":zone.id,"layer":layer,"options":options});
+        let mut params = json!({"zone":zone.id,"layers":layers,"options":options});
         if let Some(choice) = choices.iter().find(|choice| choice.key() == net) {
             params["target"] = json!(choice.target);
         }
         (pcbcraft_engine::board::zones::SET_ZONE, params)
     })
+}
+
+/// Offer every copper layer of the board in stack order as a multi-select, published as
+/// `{handle}:layers` with one `{handle}:layers:{layer UUID}` choice per layer. Returns the
+/// chosen layers and whether they differ from the zone's. Clearing the last layer is not a
+/// change: a zone keeps at least one layer, and the next commit sends the current set.
+fn layer_choice(ui: &mut egui::Ui, view: BoardView<'_>, zone: &Zone, handle: &str) -> (Vec<String>, bool) {
+    // The layer catalog is in UUID order; list the copper layers in stack order instead.
+    let stack: Vec<uuid::Uuid> = view.setup().map(|setup| setup.copper_stack().map(|copper| copper.layer).collect()).unwrap_or_default();
+    let mut copper: Vec<_> = view.layers().into_iter().filter(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper).collect();
+    copper.sort_by_key(|l| stack.iter().position(|layer| *layer == l.id).unwrap_or(usize::MAX));
+    let copper: Vec<_> = copper.into_iter().map(|l| (l.id.to_string(), l.name)).collect();
+    let refs: Vec<_> = copper.iter().map(|(id, label)| (id.as_str(), label.clone())).collect();
+    let current: Vec<String> =
+        copper.iter().filter(|(id, _)| zone.layers.iter().any(|layer| layer.to_string() == *id)).map(|(id, _)| id.clone()).collect();
+    let mut chosen = current.clone();
+    properties::named_multi_choice(ui, "Layers", egui::Id::unique(("zone_layers", zone.id)), &mut chosen, &refs, &format!("{handle}:layers"));
+    if chosen.is_empty() {
+        return (current, false);
+    }
+    let changed = chosen != current;
+    (chosen, changed)
 }
 
 /// Edit ordinary zone options without issuing a command. Explicit forms keep hidden text and

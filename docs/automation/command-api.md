@@ -26,7 +26,7 @@ one round trip) when inspecting multiple commands, or `describe_command` for an
 individual command's full descriptor. Builds from before the `detail` option was added reject that
 argument, so omit it when requesting full descriptors from those builds. A
 second text part reads
-`{"command_api_version": 2, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`,
+`{"command_api_version": 3, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`,
 plus `scope` in a headless session. The result's `structuredContent` holds the
 same fields and the listed commands under `commands`, so a client that reads
 only `structuredContent` gets the same list as the first text part. Both lists
@@ -48,7 +48,8 @@ These are three separate things:
   never falls. Version 2 raised the version for the semantic changes to
   `annotate.preview` (Browser page order, 1.27 mm grid-band sorting, lowest-unit-ID
   multi-unit representative selection) and `annotate.apply` (preserving internal
-  reference numbers when writing display names). There is no version per command.
+  reference numbers when writing display names). Version 3 raised it for the
+  copper-zone layer selectors described [below](#version-3). There is no version per command.
 - `catalog_revision` is the SHA-256 of every command this session describes,
   sorted by id, with object keys sorted and titles, summaries and descriptions
   included. It changes whenever a command is added or removed or a description
@@ -179,10 +180,10 @@ The MCP bridge and raw live clients that need a guarantee across editor versions
 use `engine.execute_versioned` with a required non-null `params.version` beside
 `params.command`. Use the `command_api_version` reported by the serving
 editor's command discovery (`list_commands` over MCP, `engine.commands` on the
-raw live endpoint). For example, if the editor reports version 2:
+raw live endpoint). For example, if the editor reports version 3:
 
 ```json
-{"method":"engine.execute_versioned","params":{"command":"edit.undo","version":2}}
+{"method":"engine.execute_versioned","params":{"command":"edit.undo","version":3}}
 ```
 
 A missing or null pin on that method is `invalid_request`; an older editor
@@ -199,6 +200,25 @@ Outer admission checks still run first, including assistant approval, ordinary
 project/window editor refusal and deferred-job expiry, busy and editor refusal.
 The `ui.` handler's own checks, such as busy or native focus, run only after a
 matching or omitted pin.
+
+### Version 3
+
+Version 3 publishes the copper-zone layer selectors as whole-object schema
+constraints ([#1062](https://github.com/tangency-labs/pcbcraft/issues/1062)):
+`pcb.add_zone` has a top-level `oneOf` requiring exactly one of `layer` or
+`layers`, and `pcb.set_zone` has a top-level `not` refusing both together
+(neither keeps the zone's layers). Version 2 required `layer` on
+`pcb.add_zone`, and the classifier treats an added `oneOf` or `not` as breaking.
+No request valid under version 2 is refused or changes meaning: a
+single-layer `layer` request is still accepted by both commands, and neither
+command accepted `layers` before.
+
+The raise affects only pinned calls. A client that pins `"version": 2`, on
+`execute` or `engine.execute_versioned`, receives `version_mismatch` with
+`"current_version": 3` for a known, routable command that passes the admission
+checks above, and the command does not run.
+Refresh `list_commands` and pin 3; the requests themselves need no change.
+Unpinned calls are unaffected.
 
 ### Deprecated commands and parameters
 

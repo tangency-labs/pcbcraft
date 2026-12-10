@@ -293,7 +293,13 @@ impl<'q> Planner<'q> {
         let copper: Vec<_> = view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
         let inner: BTreeSet<_> =
             view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper && layer.side.is_none()).map(|layer| layer.id).collect();
-        let planes = view.zones().iter().enumerate().filter(|(_, zone)| inner.contains(&zone.layer)).map(|(index, zone)| (zone.net, index)).collect();
+        let planes = view
+            .zones()
+            .iter()
+            .enumerate()
+            .filter(|(_, zone)| zone.layers.iter().any(|layer| inner.contains(layer)))
+            .map(|(index, zone)| (zone.net, index))
+            .collect();
         let memberships = super::super::fill::persistent_memberships(view).map_err(CommandError::Unavailable)?;
         let mut pads: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut transitions: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -334,7 +340,11 @@ impl<'q> Planner<'q> {
     /// the job's cancellation between zones and kernel operations. A fill that cannot be computed,
     /// or one cancelled part-way, fails the request as unavailable with no partial fill kept.
     fn reaches_plane(&mut self, view: BoardView<'_>, island: usize, planes: &[usize]) -> Result<bool, CommandError> {
-        let candidates: Vec<(usize, Uuid)> = self
+        // A zone on several layers fills each separately, so only its inner layers that the
+        // transition reaches can show a plane connection.
+        let inner: BTreeSet<Uuid> =
+            view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper && layer.side.is_none()).map(|layer| layer.id).collect();
+        let candidates: Vec<(usize, Uuid, Vec<Uuid>)> = self
             .transitions
             .get(&island)
             .into_iter()
@@ -343,7 +353,8 @@ impl<'q> Planner<'q> {
             .filter_map(|(object, zone)| {
                 let (at, layers) = (&self.query.objects()[object].at, &self.query.objects()[object].layers);
                 let zone = &view.zones()[zone];
-                (layers.contains(&zone.layer) && zone.contains(*at)).then_some((object, zone.id))
+                let reached: Vec<Uuid> = zone.layers.iter().copied().filter(|layer| inner.contains(layer) && layers.contains(layer)).collect();
+                (!reached.is_empty() && zone.contains(*at)).then_some((object, zone.id, reached))
             })
             .collect();
         if candidates.is_empty() {
@@ -359,8 +370,8 @@ impl<'q> Planner<'q> {
                 self.fill.insert(fill).clone()
             }
         };
-        for (object, zone) in candidates {
-            if super::super::fill::zone_contacts(&fill, zone, &self.query.objects()[object]).map_err(CommandError::Unavailable)? {
+        for (object, zone, layers) in candidates {
+            if super::super::fill::zone_contacts(&fill, zone, &layers, &self.query.objects()[object]).map_err(CommandError::Unavailable)? {
                 return Ok(true);
             }
         }

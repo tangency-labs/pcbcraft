@@ -147,9 +147,10 @@ impl Obstacles {
         let mut pads = Vec::new();
         let total_footprints = project.board.footprints.len();
         let mut next = 0;
+        let mut projection = crate::board::view::ProjectionIndex::default();
         while next < total_footprints {
             yield_unit().await;
-            for land in lands_from_footprints(view.footprints_range(next, 32)) {
+            for land in lands_from_footprints(view.footprints_batch(&mut projection, next, 32)) {
                 let contour = land.contour();
                 pads.push((contour.bounds(), contour, land.layers));
             }

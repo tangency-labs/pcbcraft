@@ -24,7 +24,9 @@ Address the pads in one of two ways:
   listed pads.
 
 A pad qualifies when it has a single persistent net and that net has a zone
-outline on an inner copper layer. A pad already joined to its plane only through
+outline on an inner copper layer; a [zone on several layers](copper-zone-outlines.md#several-copper-layers)
+qualifies through its inner layers, and only its fill on those layers counts for
+`already_connected`. A pad already joined to its plane only through
 a pour (zone fill) is not treated as connected: it still gets its own stub and
 via, because `already_connected` looks only at tracks, vias and pads. A via or
 through-hole pad on the pad's copper counts only when its centre lies inside an

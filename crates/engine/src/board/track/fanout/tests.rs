@@ -108,7 +108,7 @@ fn a_decoupling_cap_gets_a_stub_and_via_on_its_plane() {
     assert_eq!(via.at.y_nm, center.y_nm);
     let stub = via.at.x_nm - center.x_nm;
     assert!((500_000..=1_000_000).contains(&stub), "stub {stub} nm should be short");
-    let gnd = view(&s).zones().iter().find(|zone| zone.layer == copper(&s)[1]).unwrap().clone();
+    let gnd = view(&s).zones().iter().find(|zone| zone.on_layer(copper(&s)[1])).unwrap().clone();
     assert!(gnd.contains(via.at));
     let report = view(&s).check_design(Rules::default());
     for kind in [Kind::Clearance, Kind::Short] {
@@ -220,7 +220,7 @@ fn a_distant_plane_is_out_of_reach_in_both_modes() {
     let (mut s, footprints) = decoupling_board();
     let b = board(&s);
     let inner = copper(&s)[1];
-    let gnd = view(&s).zones().iter().find(|zone| zone.layer == inner).unwrap().id;
+    let gnd = view(&s).zones().iter().find(|zone| zone.on_layer(inner)).unwrap().id;
     run(&mut s, crate::board::zones::DELETE_ZONES, json!({"zones":[gnd]}));
     let corner = json!([{"x_nm":7_000_000,"y_nm":7_000_000},{"x_nm":9_000_000,"y_nm":7_000_000},{"x_nm":9_000_000,"y_nm":9_000_000},{"x_nm":7_000_000,"y_nm":9_000_000}]);
     let target = net_target(&s, "GND");
@@ -269,7 +269,7 @@ fn an_existing_via_off_the_plane_keeps_the_pad_eligible() {
     let (mut s, footprints) = decoupling_board();
     let b = board(&s);
     let inner = copper(&s)[1];
-    let gnd = view(&s).zones().iter().find(|zone| zone.layer == inner).unwrap().id;
+    let gnd = view(&s).zones().iter().find(|zone| zone.on_layer(inner)).unwrap().id;
     run(&mut s, crate::board::zones::DELETE_ZONES, json!({"zones":[gnd]}));
     let strip = json!([{"x_nm":-9_000_000,"y_nm":-1_000_000},{"x_nm":9_000_000,"y_nm":-1_000_000},{"x_nm":9_000_000,"y_nm":1_000_000},{"x_nm":-9_000_000,"y_nm":1_000_000}]);
     let target = net_target(&s, "GND");
@@ -279,7 +279,7 @@ fn an_existing_via_off_the_plane_keeps_the_pad_eligible() {
     run(&mut s, crate::ADD_VIA, json!({"at":above,"target":target}));
     let top = copper(&s)[0];
     run(&mut s, crate::ADD_TRACKS, json!({"layer":top,"width_nm":250_000,"points":[pad, above]}));
-    let strip_zone = view(&s).zones().iter().find(|zone| zone.layer == inner).unwrap().clone();
+    let strip_zone = view(&s).zones().iter().find(|zone| zone.on_layer(inner)).unwrap().clone();
     assert!(!strip_zone.contains(above) && strip_zone.contains(pad));
 
     let pads = json!([{"footprint":footprints[0],"pad":"2"}]);
@@ -320,7 +320,7 @@ fn an_existing_via_in_a_gap_of_the_plane_fill_keeps_the_pad_eligible() {
     let keepout = crate::board::zones::PourKeepout { name: "Gap".into(), layers: vec![inner], points: gap.to_vec(), holes: Vec::new() };
     Arc::make_mut(&mut Arc::make_mut(&mut project).board).pour_keepouts.push(keepout);
     s.open_snapshot(project);
-    let plane = view(&s).zones().iter().find(|zone| zone.layer == inner && zone.options.priority == 0).unwrap().clone();
+    let plane = view(&s).zones().iter().find(|zone| zone.on_layer(inner) && zone.options.priority == 0).unwrap().clone();
     assert!(plane.contains(above));
 
     let pads = json!([{"footprint":footprints[0],"pad":"2"}]);

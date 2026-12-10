@@ -160,6 +160,45 @@ pub fn named_choice(
     choice_control(ui, label, id, value, options, Some(handle))
 }
 
+/// Choose several stored keys in one labelled dropdown aligned with [`named_choice`]. Each
+/// option is a checkbox published as `{handle}:{key}`, and the popup stays open while options
+/// are toggled, so a caller can commit every change. `values` keeps the options' order; the
+/// trigger reads "None" when nothing is chosen. Callers validate empty or invalid sets.
+pub fn named_multi_choice(
+    ui: &mut Ui,
+    label: &str,
+    id: impl egui::AsIdSalt,
+    values: &mut Vec<String>,
+    options: &[(&str, String)],
+    handle: &str,
+) -> egui::Response {
+    let t = Tokens::get();
+    ui.horizontal(|ui| {
+        let label = ui.add_sized(vec2(72.0, t.control_height), egui::Label::new(label).halign(Align::Min));
+        let chosen: Vec<_> = options.iter().filter(|(key, _)| values.iter().any(|value| value == key)).map(|(_, text)| text.as_str()).collect();
+        let selected = if chosen.is_empty() { "None".to_owned() } else { chosen.join(", ") };
+        let escape = escape_pending(ui);
+        let response = solidcraft_ui_kit::dropdown_menu_with_close_behavior(ui, id, &selected, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+            for (key, text) in options {
+                let mut checked = values.iter().any(|value| value == key);
+                if crate::controls::named_checkbox(ui, &mut checked, text, format!("{handle}:{key}")).changed() {
+                    if checked {
+                        values.push((*key).into());
+                    } else {
+                        values.retain(|value| value != key);
+                    }
+                }
+            }
+            values.sort_by_key(|value| options.iter().position(|(key, _)| key == value));
+        });
+        release_after_escape(ui, &response, escape);
+        crate::shell::keep_dropdown_above(ui, &response);
+        crate::automation::publish(ui, &response, handle);
+        response.labelled_by(label.id)
+    })
+    .inner
+}
+
 /// Keep ordinary and named choices on the same accessible control and popup path.
 fn choice_control(
     ui: &mut Ui,
@@ -172,6 +211,7 @@ fn choice_control(
     ui.horizontal(|ui| {
         let label = label_cell(ui, label);
         let selected = options.iter().find(|(key, _)| *key == value.as_str()).map(|(_, text)| text.as_str()).unwrap_or(value.as_str()).to_owned();
+        let escape = escape_pending(ui);
         let response = solidcraft_ui_kit::dropdown_menu(ui, id, &selected, |ui| {
             for (key, text) in options {
                 let option = ui.selectable_value(value, (*key).into(), text);
@@ -180,6 +220,7 @@ fn choice_control(
                 }
             }
         });
+        release_after_escape(ui, &response, escape);
         crate::shell::keep_dropdown_above(ui, &response);
         if let Some(handle) = handle {
             crate::automation::publish(ui, &response, handle);
@@ -187,6 +228,23 @@ fn choice_control(
         response.labelled_by(label.id)
     })
     .inner
+}
+
+/// Report an unhandled Escape press before a dropdown is shown, for [`release_after_escape`].
+fn escape_pending(ui: &Ui) -> bool {
+    ui.input(|input| input.key_pressed(egui::Key::Escape))
+}
+
+/// Release keyboard focus when this dropdown's open popup consumed a pending Escape.
+///
+/// The shared dropdown closes its popup on Escape and hands focus back to its trigger, but the
+/// application ignores editor shortcuts such as Undo while any widget holds focus. Releasing it
+/// here lets Escape followed by Ctrl/Cmd+Z undo the choice just committed. A closed dropdown leaves
+/// Escape unconsumed, so other owners of that key keep their behaviour and focus is unchanged.
+fn release_after_escape(ui: &Ui, response: &egui::Response, escape_before: bool) {
+    if escape_before && !escape_pending(ui) && response.has_focus() {
+        response.surrender_focus();
+    }
 }
 
 /// Compose a value selector with one creation action using the shared dropdown and aligned

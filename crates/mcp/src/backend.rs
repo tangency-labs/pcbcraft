@@ -585,6 +585,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::MERGE_TRACKS
                         | pcbcraft_engine::EDIT_OUTLINE_CORNERS
                         | pcbcraft_engine::REPLACE_TRACK_PATH
+                        | pcbcraft_engine::TUNE_TRACK_LENGTH
                         | pcbcraft_engine::board::teardrop::EDIT_TEARDROPS
                         | pcbcraft_engine::netlist::EXPORT_NETLIST
                         | pcbcraft_engine::netlist::EXPORT_BOARD_NETLIST
