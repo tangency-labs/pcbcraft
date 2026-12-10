@@ -235,7 +235,9 @@ pub struct ZoneNetChoice {
     pub target: ClassTarget,
     /// The net's current name, or `None` when it has none.
     pub name: Option<String>,
-    /// Each authored zone of this net that contains the point, in board order.
+    /// One entry per copper layer of each authored zone of this net containing the point.
+    /// Zones are visited in board order and layers in each zone's stored order. The same
+    /// zone ID appears in multiple entries when the zone spans multiple layers.
     pub zones: Vec<ChoiceZone>,
 }
 

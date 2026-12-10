@@ -39,7 +39,9 @@ without the menu.
 Automation gets the same choices: the refusal is `invalid_params` with
 `details.reason` `choose_via_net` and `details.choices`, one entry per active
 net with its persistent `target`, its `name` (null when it has none) and
-`zones` (each with `zone`, `layer` and `layer_name`). Pass one `target` back
+`zones` with one entry per copper layer of each containing zone, in board order and
+then each zone's layer order. Every entry has `zone`, `layer`, and `layer_name`, so
+one zone ID can appear more than once. Pass one `target` back
 to `pcb.add_via`. A zone of an inactive net alone has no choices and empty
 details. The refusal message names each net with
 its UUID and shows the persistent `target` form filled in with the project and
