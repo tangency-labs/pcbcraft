@@ -252,7 +252,7 @@ and `:reset`. The reference chooser publishes `part_reference_picker:search`,
 `part_reference_picker:choice:LIBRARY/ID/rREVISION`.
 
 Open File with `menu:File`. Its actions include `file:project.rename`,
-`file:save_as`, and `file:close_project`. Open `file:layouts` to discover
+`file:import_artwork`, `file:save_as`, and `file:close_project`. Open `file:layouts` to discover
 `file:layouts:LAYOUT_ID` entries. Open an entry to discover actions such as
 `file:layouts:LAYOUT_ID:activate` and `file:layouts:LAYOUT_ID:rename`.
 

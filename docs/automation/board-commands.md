@@ -595,3 +595,33 @@ selected corner is not between two straight edges, the distance does not fit an
 adjoining edge, two chamfers on the same edge would overlap, the edit would
 self-intersect or collide with another outline contour, or `expected_revision` is
 stale.
+
+## Artwork import
+
+`pcb.import_artwork` adds SVG or DXF artwork to a non-copper board layer as
+ordinary drawings, or imports a board outline from closed contours, in one undo
+step. It takes `format` (`"svg"` or `"dxf"`), `text` (the file's UTF-8 text, at
+most 4 MiB), `layer` (a non-copper layer UUID) and `expected_revision`, plus
+optional `board`, `units` (`mm`, `cm`, `m`, `in`, `mil`, `ft`, `um`, `pt` or
+`px`; omit to use the file's own units), `scale` (0.001 to 1000), `anchor`
+(`file_origin`, `center`, `top_left`, `top_right`, `bottom_left` or
+`bottom_right`), `origin` (`{x_nm, y_nm}`), `mirror`, `fill` (`outline` or
+`solid`; solid on silkscreen only), `stroke_nm` (required off Board Outline),
+`tolerance_nm` (curve chord tolerance, 1000 to 1000000, default 10000),
+`source_layers` (names of file layers to import), `replace_outline` (Board
+Outline only), `skip_unsupported` and `dry_run`.
+
+The reply's `artwork_import` reports the placement (`units`, `mm_per_unit`,
+`units_source`, `scale`, `anchor`, `origin`, `mirror`, `bounds`), the
+`drawings` with their points, `stroked_points`, `filled_points`, `replaced`,
+`skipped` elements with their locations, `notes`, the file's `source_layers`
+and `dry_run`; an applied import adds `drawing_ids`. A refusal changes nothing
+and names each reason with its location: elements the import can't represent
+(unless `skip_unsupported`), open, crossing or touching contours on Board
+Outline, an invalid resulting outline, and imports beyond the board drawing
+limits, with their counts. See [Artwork import](../pcb/artwork-import.md) for
+what each format reads. The dialog publishes `artwork_import:VIEW_ID:` targets
+`browse`, `path`, `load`, `format`, `layer`, `units`, `scale`, `anchor`, `x`,
+`y`, `stroke`, `fill`, `tolerance`, `mirror`, `replace_outline`,
+`skip_unsupported`, `source_layer:INDEX`, `ok` and `cancel`; dropdown options
+append their key, such as `:anchor:center`.

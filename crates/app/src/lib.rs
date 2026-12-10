@@ -17,6 +17,7 @@ mod assistant;
 #[cfg(not(target_arch = "wasm32"))]
 mod autosave;
 mod board_appearance;
+mod board_artwork_import;
 mod board_canvas;
 mod board_clipboard;
 mod board_drawing;
@@ -381,6 +382,8 @@ enum Dialog {
     RoutingSize(board_presets::Edit),
     /// Board outline corner chamfer preview and commit dialog.
     OutlineCorners(Box<board_outline_corners::Edit>),
+    /// SVG or DXF artwork import onto a board layer, previewed by the engine before commit.
+    ArtworkImport(Box<board_artwork_import::Edit>),
     /// Disposable layer/stackup edits retain their originating board and revision.
     BoardSetup(Box<board_setup::Edit>),
     OutputSetup(Box<output_setup::Draft>),
@@ -1072,6 +1075,11 @@ impl PcbApp {
         if MenuItem::new("Import…").named("file:import").enabled(file_ready).show(ui) {
             self.request_kicad_import(ui.ctx());
         }
+        let can_import_artwork =
+            matches!(self.dialog, Dialog::None) && self.session.project().is_some_and(|project| project.board_target().is_some());
+        if MenuItem::new("Import Artwork…").named("file:import_artwork").enabled(can_import_artwork).show(ui) {
+            self.open_artwork_import();
+        }
 
         menu::separator(ui);
         let can_save = self.can_save_project();
@@ -1377,6 +1385,7 @@ impl PcbApp {
             .or_else(|| match &self.dialog {
                 Dialog::BoardProperties(edit) => self.views.owner(edit.source.view()),
                 Dialog::OutlineCorners(edit) => self.views.owner(edit.source.view()),
+                Dialog::ArtworkImport(edit) => self.views.owner(edit.view),
                 _ => None,
             })
             .or_else(|| self.copper_pour_host())
@@ -3224,6 +3233,7 @@ impl PcbApp {
             Dialog::BrowseRenderBoard(browse) => self.render_board_dialog(ctx, browse),
             Dialog::RoutingSize(edit) => self.routing_size_dialog(ctx, edit),
             Dialog::OutlineCorners(edit) => self.outline_corners_dialog(ctx, edit),
+            Dialog::ArtworkImport(edit) => self.artwork_import_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
             Dialog::BoardProperties(edit) => self.board_properties_dialog(ctx, edit),

@@ -21,6 +21,8 @@ sha2 = "=0.10.9"
 zip = { version = "=9.1.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 getrandom = "=0.3.4"
 png = "=0.18.1"
+# Reads SVG artwork for pcb.import_artwork (MIT OR Apache-2.0, no dependencies).
+roxmltree = "=0.20.0"
 # Writes the BOM table as an Excel (XLSX) workbook.
 rust_xlsxwriter = { version = "=0.105.0", default-features = false }
 uuid = { version = "=1.29.0", features = ["serde"] }

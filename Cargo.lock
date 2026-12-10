@@ -3176,6 +3176,7 @@ dependencies = [
  "pcbcraft-kicad",
  "pcbcraft-units",
  "png 0.18.1",
+ "roxmltree",
  "rstar",
  "rust_xlsxwriter",
  "serde",
