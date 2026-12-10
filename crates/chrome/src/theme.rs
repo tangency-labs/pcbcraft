@@ -18,6 +18,8 @@ thread_local! {
     /// The palette of a shared theme file in place of the built-in one of its base, keyed by that
     /// base. `None`: PCBcraft's own Dark and Light palettes.
     static THEMED: Cell<Option<(bool, Tokens)>> = const { Cell::new(None) };
+    /// The schematic and symbol drawing palette for that theme (see [`Tokens::drawing`]).
+    static DRAWING: Cell<Option<(bool, Tokens)>> = const { Cell::new(None) };
 }
 
 /// Unresolved parameter references on the paper, such as a misspelt `@sheet.Titel`, are drawn
@@ -68,11 +70,37 @@ pub const SCHEMATIC_BREAK_MARK_RADIUS: f32 = 4.0;
 /// Half the side of the square handles on a selected wire's corners and free ends.
 pub const SCHEMATIC_HANDLE_HALF_SIZE: f32 = 3.0;
 
+/// Inks for the controls drawn directly on the app bar, when a shared theme's bar needs its own
+/// rather than the body inks: SolidCraft 95's white on navy, for example. The bar applies them
+/// only to its own contents ([`Tokens::for_ui`], [`crate::shell::app_bar`]); menus, dropdown
+/// lists, tooltips and windows opened from the bar keep the body palette.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AppBarInk {
+    /// Labels, the brand, the project title and icon glyphs.
+    pub text: Color32,
+    /// Secondary labels: the version and the placeholder project title.
+    pub text_dim: Color32,
+    /// Small marks on the bar, such as the unsaved and Assistant-ready dots.
+    pub accent: Color32,
+    /// Translucent fill behind a hovered menu or text button.
+    pub hover: Color32,
+    /// Translucent fill behind a hovered icon button or window control.
+    pub hover_button: Color32,
+    /// Translucent fill behind an open menu or an active toggle.
+    pub hover_strong: Color32,
+    /// The dividers between groups of controls.
+    pub separator: Color32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tokens {
     /// Background of the title bar that holds the brand and project actions.
     pub app_bar: Color32,
     pub app_bar_tab: Color32,
+    /// The theme's own inks for content drawn on [`Self::app_bar`], when its bar takes them
+    /// (see [`Tokens::themed`]). `None`: the bar uses the body inks, as PCBcraft's own palettes
+    /// and themes whose body text reads on their bar do.
+    pub app_bar_ink: Option<AppBarInk>,
     pub ribbon_tab_text: Color32,
     pub panel: Color32,
     pub panel_header: Color32,
@@ -103,6 +131,8 @@ pub struct Tokens {
     pub schematic_no_connect: Color32,
     /// Counterpart highlight from another editor, distinct from this view's edit selection.
     pub schematic_highlight: Color32,
+    /// Unresolved `@` references in frame text, readable on the paper.
+    pub schematic_unresolved: Color32,
     /// Material-role colors for the illustrative stackup, independent of editor layer colors.
     pub stack_copper: Color32,
     pub stack_copper_highlight: Color32,
@@ -212,6 +242,7 @@ impl Tokens {
         Self {
             app_bar: Color32::from_rgb(236, 238, 242),
             app_bar_tab: Color32::from_rgb(220, 226, 235),
+            app_bar_ink: None,
             ribbon_tab_text: Color32::from_rgb(20, 69, 123),
             panel: Color32::from_rgb(250, 251, 252),
             panel_header: Color32::from_rgb(236, 238, 242),
@@ -232,6 +263,7 @@ impl Tokens {
             schematic_wire: Color32::from_rgb(20, 112, 75),
             schematic_no_connect: Color32::from_rgb(30, 90, 190),
             schematic_highlight: Color32::from_rgb(145, 88, 12),
+            schematic_unresolved: SCHEMATIC_UNRESOLVED,
             stack_copper: Color32::from_rgb(177, 104, 54),
             stack_copper_highlight: Color32::from_rgb(231, 170, 110),
             stack_dielectric: Color32::from_rgb(177, 202, 192),
@@ -400,6 +432,27 @@ impl Tokens {
         }
     }
 
+    /// The palette for content drawn directly on the app bar: [`Self::app_bar_ink`]'s text, dim
+    /// text, accent and icon-button hover in place of the body ones when the theme gives its bar
+    /// its own inks; otherwise `self` unchanged. Sizes and every other colour stay the same.
+    pub fn on_app_bar(mut self) -> Self {
+        if let Some(ink) = self.app_bar_ink {
+            self.text = ink.text;
+            self.text_dim = ink.text_dim;
+            self.accent = ink.accent;
+            self.hover = ink.hover_button;
+        }
+        self
+    }
+
+    /// The palette for a widget drawn in `ui`: [`Self::on_app_bar`] inside the app bar's own
+    /// `Ui` tree ([`crate::shell::in_app_bar`]), else [`Self::get`]. Menus, dropdown lists and
+    /// tooltips opened from the bar are separate root `Ui`s, so they get the body palette.
+    pub fn for_ui(ui: &egui::Ui) -> Self {
+        let t = Self::get();
+        if crate::shell::in_app_bar(ui) { t.on_app_bar() } else { t }
+    }
+
     /// PCBcraft's own Dark or Light palette for the current base, whatever theme file is applied.
     /// The schematic canvas draws with it, so field text, wires, highlights and selection keep
     /// colours chosen for that canvas rather than a theme's interface text and accent.
@@ -407,12 +460,53 @@ impl Tokens {
         if is_dark() { Self::dark() } else { Self::light() }
     }
 
+    /// The palette the schematic and symbol drawings use: [`Self::plain`] under PCBcraft's own
+    /// themes. Under a shared theme it takes that theme's drawing colours (canvas, paper, symbol
+    /// body and inks, see [`Self::themed`]) and an accent, text and error ink that read on its
+    /// canvas and paper, while material and icon colours stay plain. The board canvas draws
+    /// with [`crate::canvas_scheme`] instead.
+    pub fn drawing() -> Self {
+        let dark = is_dark();
+        match DRAWING.get() {
+            Some((base, tokens)) if base == dark => tokens,
+            _ => Self::plain(),
+        }
+    }
+
+    /// [`Self::drawing`] for a theme whose palette is `themed`, on the base `dark`.
+    fn drawing_palette(dark: bool, themed: &Tokens) -> Self {
+        let mut d = if dark { Self::dark() } else { Self::light() };
+        d.canvas = themed.canvas;
+        d.backdrop = themed.backdrop;
+        d.canvas_ink = themed.canvas_ink;
+        d.canvas_grid = themed.canvas_grid;
+        d.symbol_body = themed.symbol_body;
+        d.schematic_paper = themed.schematic_paper;
+        d.schematic_wire = themed.schematic_wire;
+        d.schematic_no_connect = themed.schematic_no_connect;
+        d.schematic_highlight = themed.schematic_highlight;
+        d.schematic_unresolved = themed.schematic_unresolved;
+        d.catalog_symbol = themed.catalog_symbol;
+        let surfaces = [themed.canvas, themed.schematic_paper];
+        // Selected symbol artwork draws in the accent over the body fill as well.
+        d.accent = legible_on(themed.accent, &[themed.canvas, themed.schematic_paper, themed.symbol_body], 3.0);
+        // Body text sits on the paper; around it, on a saturated backdrop such as SolidCraft 95's
+        // teal, neither black nor white reaches 4.5:1, so the backdrop gets the 3:1 floor.
+        d.text = legible_on(themed.text, &[themed.schematic_paper], 4.5);
+        if solidcraft_theme::contrast_ratio(d.text, themed.canvas) < 3.0 {
+            d.text = legible_on(d.text, &surfaces, 3.0);
+        }
+        // Symbol selection outlines and the origin cross draw in it over the body fill too.
+        d.text_dim = legible_on(themed.text_dim, &[themed.canvas, themed.schematic_paper, themed.symbol_body], 3.0);
+        d.error = legible_on(themed.error, &surfaces, 3.0);
+        d
+    }
+
     /// PCBcraft's palette for `dark` with a shared theme's interface colours: panels, text,
     /// accents, fields, the Home page, paged windows and the workspace backdrop take the theme's
-    /// tokens. The schematic, stackup material and icon colours stay PCBcraft's own for that base;
-    /// the board canvas has its own [`crate::canvas_scheme`], so layer colours keep their meaning
-    /// under any theme. The title bar keeps the theme's colour only when the theme's text reads on
-    /// it; otherwise it uses the panel header.
+    /// tokens, as do the schematic and symbol drawing colours ([`Self::with_themed_drawing`]).
+    /// The board canvas keeps its own [`crate::canvas_scheme`], and stackup materials keep their
+    /// PCBcraft colours. The app bar takes its colour and inks as `app_bar_inks` describes.
     pub fn themed(dark: bool, theme: &solidcraft_theme::Tokens) -> Self {
         let mut t = if dark { Self::dark() } else { Self::light() };
         t.panel = theme.panel;
@@ -425,7 +519,7 @@ impl Tokens {
         t.hover = theme.hover;
         t.field = theme.field;
         t.error = theme.error;
-        t.app_bar = if solidcraft_theme::contrast_ratio(theme.text, theme.app_bar) >= 4.5 { theme.app_bar } else { theme.panel_header };
+        (t.app_bar, t.app_bar_ink) = app_bar_inks(theme);
         t.app_bar_tab = mix(t.app_bar, theme.border, 0.5);
         t.ribbon_tab_text = theme.form_primary;
         t.file_background = theme.file_background;
@@ -447,8 +541,126 @@ impl Tokens {
         t.form_primary = theme.form_primary;
         t.form_dim = theme.form_dim;
         t.backdrop = mix(theme.viewport_top, theme.viewport_bottom, 0.5);
-        t
+        t.with_themed_drawing(theme)
     }
+
+    /// The theme file's icon palette, as the shared icon renderer draws with it, applied to
+    /// PCBcraft's own icon roles: `ink`, `line` and `passive-1..3` by role name, and the active
+    /// ramp from the palette's base (`solid`) ramp, else its `active-1..3` roles. A role the
+    /// palette leaves unset keeps PCBcraft's colour, as does a theme without an icon palette.
+    fn with_icon_palette(mut self, palette: Option<&solidcraft_ui_kit::icons::Palette>) -> Self {
+        let Some(palette) = palette else { return self };
+        let names = solidcraft_ui_kit::icons::installed().data().role_names;
+        let role = |name: &str| {
+            let index = names.iter().position(|n| *n == name)?;
+            palette.roles.get(index).copied().flatten().map(|[r, g, b]| Color32::from_rgb(r, g, b))
+        };
+        let set = |slot: &mut Color32, color: Option<Color32>| {
+            if let Some(color) = color {
+                *slot = color;
+            }
+        };
+        set(&mut self.icon_ink, role("ink"));
+        set(&mut self.icon_line, role("line"));
+        set(&mut self.icon_face_1, role("passive-1"));
+        set(&mut self.icon_face_2, role("passive-2"));
+        set(&mut self.icon_face_3, role("passive-3"));
+        let ramp = palette.accents[0].map(|ramp| ramp.map(|[r, g, b]| Color32::from_rgb(r, g, b)));
+        set(&mut self.icon_active_1, ramp.map(|r| r[0]).or_else(|| role("active-1")));
+        set(&mut self.icon_active_2, ramp.map(|r| r[1]).or_else(|| role("active-2")));
+        set(&mut self.icon_active_3, ramp.map(|r| r[2]).or_else(|| role("active-3")));
+        self
+    }
+
+    /// The schematic and symbol drawing colours for a shared theme. The canvas is the theme's
+    /// viewport, the same colour as the backdrop, and the optional shaded paper its field colour.
+    /// Lines and marks read at 3:1 at least, as in PCBcraft's own palettes.
+    /// Each ink keeps the meaning of PCBcraft's own (green wires, blue no-connects, a warm
+    /// highlight and symbol body) through the theme colour with that role, mixed toward black or
+    /// white until it reads on the canvas, the paper and, for symbol ink, the body fill.
+    fn with_themed_drawing(mut self, theme: &solidcraft_theme::Tokens) -> Self {
+        let canvas = self.backdrop;
+        // The optional shaded paper is the theme's field colour, nudged off the canvas when the
+        // two are the same.
+        let mut paper = theme.field;
+        if paper == canvas {
+            let [lighter, darker] = [Color32::WHITE, Color32::BLACK].map(|toward| mix(canvas, toward, 0.1));
+            paper = if color_distance(lighter, canvas) >= color_distance(darker, canvas) { lighter } else { darker };
+        }
+        let mut body = mix(paper, theme.warning, 0.2);
+        if color_distance(body, canvas) < 40.0 || color_distance(body, paper) < 40.0 {
+            body = mix(paper, theme.warning, 0.35);
+        }
+        let surfaces = [canvas, paper];
+        self.canvas = canvas;
+        self.schematic_paper = paper;
+        self.symbol_body = body;
+        self.canvas_ink = legible_on(theme.text_dim, &[canvas, paper, body], 3.0);
+        self.canvas_grid = legible_on(theme.grid_major, &[canvas], 1.6);
+        self.schematic_wire = legible_on(theme.axis_y, &surfaces, 3.0);
+        self.schematic_no_connect = legible_on(theme.axis_z, &surfaces, 3.0);
+        // A highlight is a mark, not text: 3:1, which SolidCraft 95's teal and white both allow.
+        self.schematic_highlight = legible_on(theme.warning, &surfaces, 3.0);
+        // Unresolved references are drawn on the canvas (Uniform) or the paper (Shaded).
+        self.schematic_unresolved = legible_on(theme.error, &surfaces, 3.0);
+        self.catalog_symbol = legible_on(theme.accent, &[theme.field, theme.panel], 3.0);
+        self
+    }
+}
+
+/// Straight-line distance of two colours in 8-bit RGB.
+fn color_distance(a: Color32, b: Color32) -> f32 {
+    [(a.r(), b.r()), (a.g(), b.g()), (a.b(), b.b())].iter().map(|(x, y)| (f32::from(*x) - f32::from(*y)).powi(2)).sum::<f32>().sqrt()
+}
+
+/// `color` where it reads at `ratio`:1 on every one of `surfaces`; otherwise the least mix of it
+/// toward black, then toward white, in 5% steps that does; otherwise whichever of black and white
+/// reads best on the worst surface.
+fn legible_on(color: Color32, surfaces: &[Color32], ratio: f64) -> Color32 {
+    let reads = |c: Color32| surfaces.iter().all(|s| solidcraft_theme::contrast_ratio(c, *s) >= ratio);
+    let worst = |c: Color32| surfaces.iter().map(|s| solidcraft_theme::contrast_ratio(c, *s)).fold(f64::INFINITY, f64::min);
+    let mut best = None;
+    for toward in [Color32::BLACK, Color32::WHITE] {
+        if let Some(step) = (0..=20).find(|step| reads(color.lerp_to_gamma(toward, *step as f32 * 0.05))) {
+            best = match best {
+                Some((s, _)) if s <= step => best,
+                _ => Some((step, color.lerp_to_gamma(toward, step as f32 * 0.05))),
+            };
+        }
+    }
+    best.map_or_else(|| if worst(Color32::BLACK) >= worst(Color32::WHITE) { Color32::BLACK } else { Color32::WHITE }, |(_, c)| c)
+}
+
+/// A shared theme's app bar fill and, when it needs them, its own inks:
+/// - body text reads on the theme's bar (4.5:1): that bar with the body inks (`None`), as before;
+/// - else the theme's `app_bar_text` reads on it: that bar with [`AppBarInk`] built from the
+///   theme's `app_bar_*` tokens, as SolidCraft draws its bar (SolidCraft 95, Gruvbox Light);
+/// - else the panel header with the body inks.
+///
+/// Dim text is the bar ink a quarter of the way to the bar while it still reads at 4.5:1, and
+/// the accent keeps the theme's when it reads at 3:1 on the bar, else the bar ink. Separators
+/// use SolidCraft's app bar divider mix.
+fn app_bar_inks(theme: &solidcraft_theme::Tokens) -> (Color32, Option<AppBarInk>) {
+    let bar = theme.app_bar;
+    let reads = |ink: Color32, ratio: f64| solidcraft_theme::contrast_ratio(ink, bar) >= ratio;
+    if reads(theme.text, 4.5) {
+        return (bar, None);
+    }
+    if !reads(theme.app_bar_text, 4.5) {
+        return (theme.panel_header, None);
+    }
+    let text = theme.app_bar_text;
+    let soft = mix(text, bar, 0.25);
+    let ink = AppBarInk {
+        text,
+        text_dim: if reads(soft, 4.5) { soft } else { text },
+        accent: if reads(theme.accent, 3.0) { theme.accent } else { text },
+        hover: theme.app_bar_hover,
+        hover_button: theme.app_bar_hover_button,
+        hover_strong: theme.app_bar_hover_strong,
+        separator: mix(bar, theme.app_bar_separator, 0.4),
+    };
+    (bar, Some(ink))
 }
 
 /// Move `from` the fraction `k` of the way to `to`, channel by channel in gamma space, like
@@ -553,13 +765,19 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
 /// Switch to `theme`'s palette, or to PCBcraft's own Dark or Light (`None`), and style the widgets
 /// to match. `dark` is the base: the theme file's own when there is one. The shared toolkit's
 /// controls take the theme's resolved tokens, and PCBcraft's chrome takes [`Tokens::themed`].
-/// Call it when the choice changes, not every frame: it asks for a repaint.
+/// The theme's icon palette, if it has one, recolours both the shared toolkit's icons and
+/// PCBcraft's own ribbon icons. Call it when the choice changes, not every frame: it asks for a repaint.
 pub fn apply_theme(ctx: &egui::Context, dark: bool, theme: Option<&ThemeFile>) {
     let resolved = theme.map(theme_files::resolve);
+    let icons = theme.and_then(|theme| theme_files::resolve_icon_palette(theme, &Default::default()));
     DARK.set(dark);
     solidcraft_theme::set_dark(dark);
     solidcraft_theme::set_custom(resolved.map(|tokens| solidcraft_theme::Custom { dark, tokens }));
-    THEMED.set(resolved.map(|tokens| (dark, Tokens::themed(dark, &tokens))));
+    // The shared renderer's icons and PCBcraft's own ribbon icons take the same palette.
+    solidcraft_ui_kit::icons::set_theme_palette(icons.map(|palette| (dark, palette)));
+    let themed = resolved.map(|tokens| Tokens::themed(dark, &tokens).with_icon_palette(icons.as_ref()));
+    THEMED.set(themed.map(|tokens| (dark, tokens)));
+    DRAWING.set(themed.map(|tokens| (dark, Tokens::drawing_palette(dark, &tokens))));
     let t = Tokens::get();
     ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
     ctx.set_visuals(visuals(t, dark));
@@ -649,40 +867,92 @@ mod tests {
         }
     }
 
-    /// Every built-in theme takes over the interface colours and keeps PCBcraft's canvas, layer,
-    /// material and icon colours for its base, and its text stays readable on the chrome.
+    /// Every built-in theme takes over the interface colours and the schematic and symbol
+    /// drawing colours, and keeps PCBcraft's material and icon colours for its base. Its
+    /// text reads on the chrome, and the drawing inks read on the canvas, the paper and the
+    /// symbol body.
     #[test]
-    fn built_in_themes_theme_the_chrome_and_keep_the_canvas() {
+    fn built_in_themes_theme_the_chrome_and_the_drawing() {
         install_themes();
         let themes = theme_files::builtin();
         assert!(themes.len() >= 20, "the toolkit's built-in themes are installed");
         for theme in themes {
             let dark = theme.base.is_dark();
-            let t = Tokens::themed(dark, &theme_files::resolve(theme));
-            let base = if dark { Tokens::dark() } else { Tokens::light() };
-            let canvas = |t: &Tokens| {
-                [
-                    t.canvas,
-                    t.canvas_ink,
-                    t.canvas_grid,
-                    t.symbol_body,
-                    t.schematic_paper,
-                    t.schematic_wire,
-                    t.schematic_no_connect,
-                    t.schematic_highlight,
-                    t.stack_copper,
-                    t.stack_dielectric,
-                    t.icon_ink,
-                    t.icon_line,
-                ]
-            };
-            assert_eq!(canvas(&t), canvas(&base), "{}", theme.id);
             let resolved = theme_files::resolve(theme);
-            assert_eq!(t.backdrop, mix(resolved.viewport_top, resolved.viewport_bottom, 0.5), "{}: backdrop is the viewport", theme.id);
-            for surface in [t.panel, t.panel_header, t.field, t.app_bar, t.dialog_body] {
-                assert!(contrast(t.text, surface) >= 3.0, "{}: text {:?} on {surface:?}", theme.id, t.text);
+            let t = Tokens::themed(dark, &resolved);
+            let base = if dark { Tokens::dark() } else { Tokens::light() };
+            let kept = |t: &Tokens| [t.stack_copper, t.stack_dielectric, t.icon_ink, t.icon_line];
+            assert_eq!(kept(&t), kept(&base), "{}", theme.id);
+            let id = theme.id.as_str();
+            assert_eq!(t.canvas, t.backdrop, "{id}: the drawing canvas is the backdrop");
+            assert_eq!(t.backdrop, mix(resolved.viewport_top, resolved.viewport_bottom, 0.5), "{id}: backdrop is the viewport");
+            assert_ne!(t.schematic_paper, t.canvas, "{id}: shaded paper stays distinct");
+            for surface in [t.panel, t.panel_header, t.field, t.dialog_body] {
+                assert!(contrast(t.text, surface) >= 3.0, "{id}: text {:?} on {surface:?}", t.text);
+            }
+            for surface in [t.canvas, t.schematic_paper] {
+                for (ink, name) in
+                    [(t.canvas_ink, "ink"), (t.schematic_wire, "wire"), (t.schematic_no_connect, "no-connect"), (t.schematic_highlight, "highlight")]
+                {
+                    assert!(contrast(ink, surface) >= 3.0, "{id}: {name} {ink:?} on {surface:?}");
+                }
+            }
+            assert!(contrast(t.canvas_ink, t.symbol_body) >= 3.0, "{id}: ink on the symbol body");
+            for surface in [t.canvas, t.schematic_paper] {
+                assert!(contrast(t.schematic_unresolved, surface) >= 3.0, "{id}: unresolved reference on {surface:?}");
+            }
+            for surface in [t.canvas, t.schematic_paper] {
+                let distance = [(t.symbol_body.r(), surface.r()), (t.symbol_body.g(), surface.g()), (t.symbol_body.b(), surface.b())]
+                    .iter()
+                    .map(|(a, b)| (f32::from(*a) - f32::from(*b)).powi(2))
+                    .sum::<f32>()
+                    .sqrt();
+                assert!(distance >= 40.0, "{id}: symbol body {:?} too close to {surface:?}", t.symbol_body);
+            }
+            // The app bar's contents draw in its own ink, the body text unless the theme gives one.
+            let bar = t.on_app_bar();
+            assert!(contrast(bar.text, t.app_bar) >= 3.0, "{}: app bar text {:?} on {:?}", theme.id, bar.text, t.app_bar);
+            if t.app_bar_ink.is_none() {
+                assert_eq!(bar, t, "{}: a bar without its own ink draws in the body palette", theme.id);
             }
         }
+    }
+
+    /// SolidCraft 95's black body text does not read on its navy bar, so the bar keeps the navy
+    /// and its contents take the theme's white app bar ink and translucent hovers, as SolidCraft
+    /// draws them; the body palette that menus and popups opened from the bar use is unchanged.
+    /// A theme whose app bar text does not read either keeps the panel header and body inks, and
+    /// one whose body text reads on its bar keeps that bar and the body inks, as before.
+    #[test]
+    fn app_bar_takes_the_themes_own_ink_only_where_body_text_does_not_read() {
+        install_themes();
+        let sc95 = theme_files::find("solidcraft-95", &[]).expect("SolidCraft 95 is built in");
+        let resolved = theme_files::resolve(sc95);
+        let t = Tokens::themed(sc95.base.is_dark(), &resolved);
+        assert_eq!(t.app_bar, Color32::from_rgb(0x00, 0x00, 0x80), "the navy bar");
+        let ink = t.app_bar_ink.expect("SolidCraft 95's bar has its own ink");
+        assert_eq!(ink.text, Color32::WHITE);
+        let hovers = (resolved.app_bar_hover, resolved.app_bar_hover_button, resolved.app_bar_hover_strong);
+        assert_eq!((ink.hover, ink.hover_button, ink.hover_strong), hovers);
+        let bar = t.on_app_bar();
+        assert_eq!((bar.text, bar.hover), (Color32::WHITE, ink.hover_button));
+        assert!(contrast(bar.text_dim, t.app_bar) >= 4.5, "dim bar text reads");
+        assert!(contrast(bar.accent, t.app_bar) >= 3.0, "the unsaved and ready dots show");
+        for fill in [ink.hover, ink.hover_button, ink.hover_strong] {
+            assert!(contrast(ink.text, t.app_bar.blend(fill)) >= 4.5, "bar text on hover {fill:?}");
+        }
+        assert_eq!((t.text, t.hover, t.accent), (resolved.text, resolved.hover, resolved.accent), "body palette unchanged");
+
+        let mut unreadable = resolved;
+        unreadable.app_bar_text = unreadable.text;
+        let t = Tokens::themed(false, &unreadable);
+        assert_eq!((t.app_bar, t.app_bar_ink), (unreadable.panel_header, None), "fallback to the panel header");
+        assert_eq!(t.on_app_bar(), t);
+
+        let nord = theme_files::find("nord", &[]).expect("Nord is built in");
+        let resolved = theme_files::resolve(nord);
+        let t = Tokens::themed(nord.base.is_dark(), &resolved);
+        assert_eq!((t.app_bar, t.app_bar_ink), (resolved.app_bar, None), "body text reads on Nord's bar");
     }
 
     /// Applying a theme file gives both PCBcraft's chrome and the shared toolkit its colours;
@@ -703,6 +973,69 @@ mod tests {
         apply(&ctx, true);
         assert_eq!(Tokens::get(), Tokens::dark());
         assert_eq!(solidcraft_theme::custom(), None);
+    }
+
+    /// Under every theme the drawing palette's accent, text and error inks read on its canvas
+    /// and paper (body text at 4.5:1 on the paper, 3:1 around it), the accent also on the symbol body, and without a theme it is the plain palette.
+    #[test]
+    fn the_drawing_palette_reads_on_the_themed_canvas() {
+        install_themes();
+        let ctx = egui::Context::default();
+        for theme in theme_files::builtin() {
+            let dark = theme.base.is_dark();
+            apply_theme(&ctx, dark, Some(theme));
+            let d = Tokens::drawing();
+            for (surface, text_ratio) in [(d.canvas, 3.0), (d.schematic_paper, 4.5)] {
+                for (ink, ratio, name) in
+                    [(d.accent, 3.0, "accent"), (d.text, text_ratio, "text"), (d.text_dim, 3.0, "dim text"), (d.error, 3.0, "error")]
+                {
+                    assert!(contrast(ink, surface) >= ratio, "{}: {name} {ink:?} on {surface:?}", theme.id);
+                }
+            }
+            assert!(contrast(d.accent, d.symbol_body) >= 3.0, "{}: selected artwork on the symbol body", theme.id);
+            assert!(contrast(d.text_dim, d.symbol_body) >= 3.0, "{}: markers on the symbol body", theme.id);
+            assert_eq!(d.canvas, Tokens::get().canvas, "{}", theme.id);
+        }
+        apply(&ctx, false);
+        assert_eq!(Tokens::drawing(), Tokens::light());
+    }
+
+    /// A mid-grey accent and dim text that read on a white canvas and light paper but not on the
+    /// derived symbol body are darkened until selected artwork and markers read on the body too.
+    #[test]
+    fn the_drawing_accent_and_dim_text_read_on_the_symbol_body() {
+        let mut themed = Tokens::light();
+        themed.canvas = Color32::WHITE;
+        themed.schematic_paper = Color32::from_rgb(0xf0, 0xf0, 0xf0);
+        themed.symbol_body = Color32::from_rgb(0xc0, 0xc0, 0xc0);
+        themed.accent = Color32::from_rgb(0x80, 0x80, 0x80);
+        themed.text_dim = Color32::from_rgb(0x88, 0x88, 0x88);
+        assert!(contrast(themed.accent, themed.symbol_body) < 3.0, "the case needs an accent that fails on the body");
+        assert!(contrast(themed.text_dim, themed.symbol_body) < 3.0, "and dim text that fails on it");
+        let d = Tokens::drawing_palette(false, &themed);
+        for surface in [themed.canvas, themed.schematic_paper, themed.symbol_body] {
+            assert!(contrast(d.accent, surface) >= 3.0, "accent {:?} on {surface:?}", d.accent);
+            assert!(contrast(d.text_dim, surface) >= 3.0, "dim text {:?} on {surface:?}", d.text_dim);
+        }
+    }
+
+    /// A theme's icon palette reaches the shared icon renderer and PCBcraft's own icon roles,
+    /// and PCBcraft's palettes come back without a theme.
+    #[test]
+    fn icons_take_the_theme_icon_palette() {
+        install_themes();
+        let ctx = egui::Context::default();
+        let amber = theme_files::find("amber-phosphor", &[]).expect("Amber Phosphor is built in");
+        apply_theme(&ctx, true, Some(amber));
+        assert!(solidcraft_ui_kit::icons::theme_palette(true).is_some());
+        let t = Tokens::get();
+        assert_eq!(t.icon_line, Color32::from_rgb(0xf3, 0xca, 0x87));
+        assert_eq!(t.icon_face_1, Color32::from_rgb(0xd3, 0xbd, 0xa4));
+        assert_eq!(t.icon_active_2, Color32::from_rgb(0xfe, 0xc2, 0x5f));
+        assert_ne!(t.icon_active_2, Tokens::dark().icon_active_2);
+        apply(&ctx, false);
+        assert!(solidcraft_ui_kit::icons::theme_palette_state().is_none());
+        assert_eq!(Tokens::get().icon_line, Tokens::light().icon_line);
     }
 
     /// SolidCraft 95 selects rows in navy under black body text; a selected row's text switches

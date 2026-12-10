@@ -166,9 +166,11 @@ in `project.rename {`, and typing `"name": "Amplifier"}` then **Enter** renames 
 **Light**, then the shared Craft themes (such as Nord, Gruvbox, Solarized, High
 Contrast and the phosphor themes), then any theme files you imported. Click a
 card to use it; the window changes at once, **Cancel** goes back to the theme you
-had and **Apply** or **OK** keeps it. A theme colours the interface and the
-workspace behind the panels and around the schematic sheet; the sheet, symbol and
-footprint drawing surfaces and the layer colours keep PCBcraft's own. **System** follows your desktop or browser
+had and **Apply** or **OK** keeps it. A theme colours the interface, the
+workspace behind the panels, and the schematic and symbol editor drawings:
+their background, wires, symbols and highlights take the theme's colours,
+adjusted so they stay readable. The PCB canvas and footprint editor use the
+canvas colour schemes described below. **System** follows your desktop or browser
 with Dark and Light. **Import theme fileâ€¦** reads a `solidcraft-theme/1` JSON file
 (at most 256 KiB) and uses it; a file that does not read is refused with the
 reason and changes nothing. Imported themes are kept with your
@@ -1047,10 +1049,20 @@ Accepted PCB names wait for reviewed Update PCB when the schematic has changed.
 The Layout ribbon's **Active layer** selector and status bar identify the drawing
 layer. Click a row in Layers to activate it, with an arrow and color swatch
 beside its name. The eye at the right toggles visibility independently: a pupil
-means visible, a slash means hidden, and its outline is always shown. Hidden
+means visible, a slash means hidden, and its outline is always shown. Hiding
+**Top** or **Bottom** copper offers, under its row, to hide the other visible
+layers of that side (silkscreen, mask, paste, fabrication, courtyard); Board
+Outline and user layers are never included. Showing the copper again offers to
+restore only the layers that offer hid and that are still hidden; **Keep as is**
+leaves every layer unchanged. Hidden
 active layers carry a **(hidden)** suffix. **Show all**
 and **Isolate active** change only visibility in the focused view, leaving saved
-board data and document undo unchanged. Click a layer color swatch to open the
+board data and document undo unchanged. Active-layer copper is drawn above copper on
+other layers, so a pad on the far side cannot cover a track you are routing.
+**Dim inactive layers** fades fills, tracks and single-layer pads that are not on the
+active layer. They stay visible and selectable, and vias and through-hole pads, which
+reach the active layer, keep full strength. Each view keeps its own choice; silkscreen,
+mask and other technical layers are not dimmed. Click a layer color swatch to open the
 themed color form. Choose a color or enter **#RRGGBB**,
 then **Apply color**; **Cancel** discards the draft, and **Reset to default** removes
 that layer's override. Colors are local settings shared by every view of this
@@ -1385,7 +1397,15 @@ selection. With copper selected and no footprint selected, **M** (or **Layout â†
 moves the selection
 with the pointer until the next click, and dragging a track or via moves it directly;
 both snap to the grid, Esc or right-click cancels, and each completed move is one undo
-step. Properties shows the selected tracks and vias, with editable **Width**, **Via
+step. When an unselected track ends exactly at a moved via's centre, the move keeps it
+attached, as the arrow keys do: that end, and the ends of unselected tracks joined to moved
+tracks, follow, and a move that would detach a direct pad, track or via contact or join two
+nets is refused, leaving the board unchanged. Connections made only through zone fills are
+not checked, and DRC may not report every one that is lost, such as an unassigned via and
+its track moved off a zone; refill and inspect them after moving copper. A selected track whose end meets the middle of an
+unselected track keeps that end there and pivots, unless an end of the unselected track also
+touches the selected one; then that end follows instead. Otherwise the move is rigid, and a track touching a via off-centre stays
+where it is. Properties shows the selected tracks and vias, with editable **Width**, **Via
 pad** and **Via drill** fields in the display units; a value applies to every selected
 item when you release a drag or press Enter. Copper Properties stays read-only while
 an accepted edit prepares, then becomes editable against its published values. A move or resize whose copper would reach

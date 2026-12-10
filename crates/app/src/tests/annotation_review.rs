@@ -368,3 +368,34 @@ fn annotate_short_viewport_keeps_controls_and_close_usable() {
     assert_eq!(h.state().session.revision(), revision);
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
+
+/// With parts selected on the canvas, the Selection scope previews and applies only those parts
+/// in one undo step; without a selection the scope is not offered.
+#[test]
+fn annotate_selection_scope_renames_only_the_selected_parts() {
+    let (mut h, sheets) = fixture();
+    open(&mut h);
+    assert!(h.query_by_label_contains("Selection:").is_none());
+    click(&mut h, "Close");
+
+    let project = h.state().session.project().unwrap();
+    let placeholder = project.all_symbols().find(|unit| project.component(unit).unwrap().reference() == "C?").unwrap().id();
+    h.state_mut().views.active.schematic.selection = pcbcraft_engine::selection::Selection::one_symbol(placeholder);
+    h.run();
+    let revision = h.state().session.revision();
+    open(&mut h);
+    click(&mut h, "Selection: 1 part");
+    h.get_by_label(&format!("C? → C1 · {}", sheets.shown));
+    assert!(h.query_by_label(&format!("R? → R2 · {}", sheets.shown)).is_none());
+    assert!(h.query_by_label(&format!("D? → D1 · {}", sheets.other)).is_none());
+    assert_eq!(h.state().session.revision(), revision);
+
+    click(&mut h, "Annotate");
+    assert_eq!(references(&h), ["C1", "D?", "R1", "R?"]);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    h.get_by_label("Annotated 1 part. Undo restores the previous designators.");
+    click(&mut h, "Close");
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert_eq!(references(&h), ["C?", "D?", "R1", "R?"]);
+}

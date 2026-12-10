@@ -227,12 +227,38 @@ pub struct RoutedInspection {
     pub vias: Vec<Value>,
 }
 
+/// One net a caller may choose for a via placed where authored zones of several nets, or a zone
+/// of an inactive net, contain the point. Only active nets are offered.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ZoneNetChoice {
+    /// The persistent `target` that `pcb.add_via` takes to choose this net.
+    pub target: ClassTarget,
+    /// The net's current name, or `None` when it has none.
+    pub name: Option<String>,
+    /// One entry per copper layer of each authored zone of this net containing the point.
+    /// Zones are visited in board order and layers in each zone's stored order. The same
+    /// zone ID appears in multiple entries when the zone spans multiple layers.
+    pub zones: Vec<ChoiceZone>,
+}
+
+/// An authored zone offered by a [`ZoneNetChoice`] and the copper layer it lies on.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ChoiceZone {
+    /// The zone's persistent ID.
+    pub zone: Uuid,
+    /// The zone's copper layer ID.
+    pub layer: Uuid,
+    /// The copper layer's current name.
+    pub layer_name: String,
+}
+
 /// Give a via placed without a chosen net the net of the authored zones containing its centre.
 /// A through via spans every copper layer, so a zone on any copper layer counts. Copper the via
 /// already touches decides first: when it has a net, the via stays automatic. One distinct active
 /// zone net becomes a retained assignment. Different nets, or a zone whose net is not active,
 /// refuse the placement, naming each net with its UUID and showing the `target` form that
-/// chooses one explicitly. On a board with straight via teardrops the touched copper's net
+/// chooses one explicitly. When any active net is among them, the refusal is
+/// [`CommandError::ChooseViaNet`], carrying one typed choice per active net. On a board with straight via teardrops the touched copper's net
 /// cannot be resolved yet, so a via that touches copper inside a zone is refused the same way
 /// rather than saved without a net; a via that touches no copper still takes the zone's net.
 /// Returns the assigned address, or `None` when the via stays automatic.
@@ -267,33 +293,38 @@ pub(super) fn inherit_zone_net(next: &mut Project, via: Uuid) -> Result<Option<N
             return Ok(None);
         }
     }
+    let layers: BTreeMap<Uuid, String> = view.layers().into_iter().map(|layer| (layer.id, layer.name)).collect();
     let rows = next.inspect_net_registry().unwrap_or(Value::Null);
     // Registry records keep no name, so a retired or ambiguous net (no current network row) is
     // identified by its UUID alone; its former name is not recoverable without inference.
-    let name = |net: Uuid| {
+    let registry_name = |net: Uuid| {
         rows["nets"]
             .as_array()
             .and_then(|rows| rows.iter().find(|row| row["id"] == json!(net)))
             .and_then(|row| row["name"].as_str())
             .filter(|name| !name.is_empty())
-            .map_or_else(|| format!("net {net}"), |name| format!("{name} (net {net})"))
+            .map(str::to_owned)
     };
-    if let Some(&net) = nets.iter().find(|&&net| next.zone_net_state(net) != "active") {
-        return Err(CommandError::InvalidParams(format!(
+    let name = |net: Uuid| registry_name(net).map_or_else(|| format!("net {net}"), |name| format!("{name} (net {net})"));
+    let message = if let Some(&net) = nets.iter().find(|&&net| next.zone_net_state(net) != "active") {
+        format!(
             "A zone here has a net that is {}; choose the via net explicitly: {}",
             next.inactive_net_detail(net),
             target_hint(next, "<an active net ID>")
-        )));
-    }
-    let mut nets = nets.into_iter();
-    let (Some(net), None) = (nets.next(), nets.next()) else {
-        let names: Vec<_> =
-            next.board.zones.iter().filter(|zone| zone.contains(at)).map(|zone| name(zone.net)).collect::<BTreeSet<_>>().into_iter().collect();
-        return Err(CommandError::InvalidParams(format!(
+        )
+    } else if nets.len() > 1 {
+        let names: Vec<_> = nets.iter().map(|&net| name(net)).collect::<BTreeSet<_>>().into_iter().collect();
+        format!(
             "Zones of several nets contain this point ({}); choose the via net: {}",
             names.join(", "),
             target_hint(next, "<one of these net IDs>")
-        )));
+        )
+    } else {
+        String::new()
+    };
+    let Some(&net) = nets.first().filter(|_| message.is_empty()) else {
+        let choices = zone_net_choices(next, at, &layers, registry_name);
+        return Err(if choices.is_empty() { CommandError::InvalidParams(message) } else { CommandError::ChooseViaNet { message, choices } });
     };
     let address = NetAddress { project: next.id, scope: next.net_scope(), net };
     let board = std::sync::Arc::make_mut(&mut next.board);
@@ -301,6 +332,31 @@ pub(super) fn inherit_zone_net(next: &mut Project, via: Uuid) -> Result<Option<N
         placed.net_assignment = Some(address);
     }
     Ok(Some(address))
+}
+
+/// The active nets of the authored zones containing `at`, in net ID order, each with its
+/// persistent target, current name and one entry per layer of each containing zone. Retired, missing and ambiguous nets
+/// are never offered, so a stale or unresolved identity cannot be chosen.
+fn zone_net_choices(
+    project: &Project,
+    at: crate::schematic::Point,
+    layers: &BTreeMap<Uuid, String>,
+    name: impl Fn(Uuid) -> Option<String>,
+) -> Vec<ZoneNetChoice> {
+    let mut choices = BTreeMap::<Uuid, ZoneNetChoice>::new();
+    for zone in project.board.zones.iter().filter(|zone| zone.contains(at) && project.zone_net_state(zone.net) == "active") {
+        let choice = choices.entry(zone.net).or_insert_with(|| ZoneNetChoice {
+            target: ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: zone.net },
+            name: name(zone.net),
+            zones: Vec::new(),
+        });
+        choice.zones.extend(zone.layers.iter().copied().map(|layer| ChoiceZone {
+            zone: zone.id,
+            layer,
+            layer_name: layers.get(&layer).cloned().unwrap_or_default(),
+        }));
+    }
+    choices.into_values().collect()
 }
 
 /// Tell a caller refused by [`inherit_zone_net`] how to name the via net: `pcb.add_via` takes it

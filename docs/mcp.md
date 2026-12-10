@@ -529,6 +529,15 @@ Parallel routes and pads joined through a pour are `ambiguous`, unrouted pads
 `not_connected`. The read-only report is identical headless and live and kept
 with `inspect: false`; see [Route length](pcb/route-length.md).
 
+`pcb.measure_signal_path` measures a path from a `from` pad to a `to` pad on
+another net through two-pad series parts, such as a termination resistor. It
+reports each net's segment as `pcb.measure_routes` reports a path, each series
+part's pad-centre to pad-centre span, and the total. The parts come from
+`through` (footprint IDs) or from the only chain of two-pad parts between the
+end nets; a second chain of any length, or a found chain crossing a net that
+joins other pads (a possible shunt), is `ambiguous`, and a branching `through` list `unsupported`. See
+[Signal paths](pcb/route-length.md#signal-paths-through-series-parts).
+
 `pcb.tune_track_length` replaces one straight track segment with a meander of
 45° corners that adds `add_length_nm`, or brings the net or a pad-to-pad path
 to `target_length_nm`, in one undo step through `pcb.replace_track_path`.
@@ -563,6 +572,60 @@ optional `footprints` list limits it to airwires touching those parts, and
 flagged by `crossings_complete: false`. It is read-only, runs headless and live, and keeps its
 report with `inspect: false`. See [Placement report](pcb/board-ratsnest.md#placement-report).
 
+## Per-phase call timing
+
+Per-phase call timing is off by default and changes no MCP tool result, error
+shape or command catalog entry. To record where agent calls spend their time,
+set `PCBCRAFT_MCP_TIMING` to a JSON Lines output file path before starting
+`pcbcraft-cli mcp` (headless or live) or the desktop `pcbcraft` editor:
+
+```sh
+PCBCRAFT_MCP_TIMING=mcp-timing.jsonl pcbcraft-cli mcp --project path/to/project.pc
+```
+
+For a live session, setting `PCBCRAFT_MCP_TIMING` on `pcbcraft-cli mcp --connect`
+(or `--connection-file`) automatically collects both the bridge phases and the
+live editor's internal phases in one record per MCP call. Setting
+`PCBCRAFT_MCP_TIMING` on `pcbcraft` itself also records direct loopback requests
+that do not ask for inline timing (without duplicating records for MCP clients
+that already record them).
+
+Each completed call appends one JSON object with:
+
+- `record_version`, `run_id` and `started_at`: the record format version (1;
+  the format is versioned so a future exporter can tell layouts apart), one id
+  shared by every record of a process, and the call's start time in UTC RFC 3339
+  from the system clock
+- `method`, optional `tool` and `command`, `session` (`headless`, `live` or
+  `live_editor`), `ok`, `total_ns`, `request_bytes` and `reply_bytes`
+- `phases`: the four top-level phase totals in nanoseconds:
+  - `transport_ns`: stdio framing, and on the live path loopback connect,
+    authentication, send and receive
+  - `dispatch_ns`: JSON-RPC/request parsing, argument checks, and on the live
+    path socket-to-UI wait until the editor thread takes the request
+  - `command_execution_ns`: engine or window command execution, including a
+    deferred background job's queue wait and run time
+  - `response_preparation_ns`: post-edit project inspection, reply-size checks,
+    catalog revision hashing and response serialization
+- `details`: the granular sub-phase breakdown, including separate
+  `deferred_queue_wait_ns` and `deferred_run_ns` values for deferred background
+  jobs (`pcb.check_design`, prepared copper edits, footprint revisions, pair
+  edits, `schematic.complete_packages` and `ui.screenshot`).
+- `clamped_ns`: nanoseconds by which the measured sub-phases exceeded
+  `total_ns` and were scaled down to fit. Phases are disjoint, so this is 0
+  unless two of them overlapped; `timing-summary` reports any such calls.
+
+A direct request to the editor that ends without a reply (it outlived its wait,
+the client closed, or the editor stopped) is still recorded once, with `ok`
+false and `reply_bytes` 0.
+
+Summarize a recorded run into per-method/command and per-phase call counts and
+totals with:
+
+```sh
+pcbcraft-cli timing-summary mcp-timing.jsonl
+```
+
 ## MCP reference
 
 - <a name="command-api-version"></a>[Command API version](automation/command-api.md#command-api-version),
@@ -572,6 +635,7 @@ report with `inspect: false`. See [Placement report](pcb/board-ratsnest.md#place
 - <a name="native-part-definitions-and-quantities"></a>[Native part and quantity commands](automation/part-commands.md)
 - [Board and connectivity commands](automation/board-commands.md)
 - [Generate fabrication files and review a ZIP](manufacturing/fabrication-mcp.md)
+- [Check a fabrication package's connectivity against the schematic](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic)
 - [Generate BOM and placement files](manufacturing/bom-and-placement.md)
 
 `pcb.add_drawing` and `pcb.set_drawing` accept `arcs`, an optional array of

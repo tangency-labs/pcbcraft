@@ -122,6 +122,79 @@ fn refused(s: &mut Session, params: &Value) -> String {
     error.to_string()
 }
 
+/// A contact-preserving group move of 4,096 selected and 4,096 stationary tracks, with one
+/// selected via holding a stationary track end: the plan's preview indexes the stationary
+/// tracks once for every pointer step, and the canvas preview captures its neighbours once
+/// and then answers each offset from them without an index query or a board scan.
+#[test]
+fn contact_previews_index_once_per_gesture() {
+    const SELECTED: usize = 4_096;
+    let (s, layer) = fixture();
+    let target = view(&s).target;
+    let mut project = s.snapshot().unwrap_or_else(|| panic!("missing fixture project"));
+    let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+    let origin = |i: usize| p(30_000_000 + (i % 64) as i64 * 2_000_000, 30_000_000 + (i / 64) as i64 * 2_000_000);
+    let id = |i: usize| Uuid::from_u128(i as u128 + 1);
+    let track = |i, start, end| Track { id: id(i), locked: false, layer, width_nm: 100_000, start, end };
+    board.tracks.extend((0..SELECTED).map(|i| track(i, origin(i), p(origin(i).x_nm + 500_000, origin(i).y_nm))));
+    board.tracks.extend((0..SELECTED).map(|i| track(i + SELECTED, origin(i), p(origin(i).x_nm, origin(i).y_nm - 500_000))));
+    let via_at = p(origin(0).x_nm - 1_000_000, origin(0).y_nm - 500_000);
+    let via = crate::board::track::Via {
+        id: id(2 * SELECTED),
+        net_assignment: None,
+        locked: false,
+        protection: None,
+        at: via_at,
+        diameter_nm: DEFAULT_VIA_DIAMETER_NM,
+        drill_nm: DEFAULT_VIA_DRILL_NM,
+        test_points: Default::default(),
+    };
+    board.vias.push(via.clone());
+    let attached = track(2 * SELECTED + 1, via_at, p(via_at.x_nm - 500_000, via_at.y_nm));
+    board.tracks.push(attached.clone());
+    let tracks = board.tracks.clone();
+    let selected: BTreeSet<Uuid> = (0..SELECTED).map(id).chain([via.id]).collect();
+    let items = super::super::BoardSelection { tracks: (0..SELECTED).map(id).collect(), vias: BTreeSet::from([via.id]), ..Default::default() };
+    let plan = MovePlan::new(project.clone(), target, items.clone()).unwrap_or_else(|error| panic!("move plan: {error}"));
+    INDEX_WORK.set(Some(IndexWork::default()));
+    for step in 1..=8 {
+        plan.connected_at(p(0, step * 254_000)).unwrap_or_else(|error| panic!("preview {step}: {error}"));
+    }
+    let work = INDEX_WORK.replace(None).unwrap();
+    assert_eq!((work.builds, work.indexed), (1, SELECTED + 1), "one index for every pointer step");
+    assert_eq!(work.candidates, 8 * SELECTED, "each selected track meets one local neighbour");
+
+    INDEX_WORK.set(Some(IndexWork::default()));
+    let preview = ContactPreview::capture(&tracks, std::slice::from_ref(&via), &selected).unwrap().unwrap();
+    assert_eq!(
+        INDEX_WORK.replace(Some(IndexWork::default())),
+        Some(IndexWork { builds: 1, indexed: SELECTED + 1, queries: SELECTED, candidates: SELECTED })
+    );
+    for step in 1..=8 {
+        let offset = (0, step * 254_000);
+        let ends = preview.ends(offset);
+        assert_eq!(ends.len(), 2 * SELECTED + 1, "every leg, its follower and the via's track move");
+        assert_eq!(ends[&attached.id][0], p(via_at.x_nm, via_at.y_nm + offset.1), "the via's track end follows it");
+    }
+    assert_eq!(INDEX_WORK.replace(None), Some(IndexWork::default()), "offsets reuse the captured neighbours");
+
+    // The release commits the same move once; it succeeds at this scale and matches the preview.
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let offset = (0, 254_000);
+    let params =
+        json!({"board":target.board,"items":items,"dx_nm":offset.0,"dy_nm":offset.1,"preserve_contacts":true,"expected_revision":session.revision()});
+    let started = std::time::Instant::now();
+    session.apply(super::super::MOVE_ITEMS, &params).unwrap_or_else(|error| panic!("release: {error}"));
+    eprintln!("contact-preserving release of {} tracks: {:?}", tracks.len(), started.elapsed());
+    let ends = preview.ends(offset);
+    for track in &session.project().unwrap().board.tracks {
+        if let Some(drawn) = ends.get(&track.id) {
+            assert_eq!(*drawn, [track.start, track.end], "preview and commit agree for {}", track.id);
+        }
+    }
+}
+
 /// Exercise the real nudge reshape on 1,000 selected and 9,000 stationary tracks. Each selected
 /// track has one local follower; the shared packed lookup passes 1,000 candidates (not 9 million)
 /// to the unchanged D geometry. This measures work, not elapsed time or contact validation.
@@ -279,6 +352,81 @@ fn refusing_to_detach_fixed_pad_or_via_is_atomic() {
     let mv = params(&s, json!({"tracks":[track]}), 0, -2_540_000);
     let message = refused(&mut s, &mv);
     assert!(message.contains("detach"), "{message}");
+}
+
+/// A contact-preserving move of tracks and vias only is prepared like other copper edits, so the
+/// canvas can validate it off the input path. The synchronous command, a drained prepared job
+/// and `apply` publish byte-identical documents with one undo entry each, and refuse a short
+/// with the same message, no revision and no history. Footprint or rigid moves stay synchronous.
+#[test]
+fn prepared_contact_move_matches_the_synchronous_command() {
+    use super::super::{MOVE_ITEMS, is_copper_contact_move};
+    use crate::board::track::preparation::can_prepare_copper_edit;
+    use crate::persistence::encode_documents;
+    let (mut s, _) = fixture();
+    let (a, b, layer) = {
+        let footprint = view(&s)
+            .footprints()
+            .find(|f| f.pads.len() == 2 && f.pads.iter().all(|pad| pad.net.is_some()) && f.pads[0].net != f.pads[1].net)
+            .unwrap_or_else(|| panic!("fixture footprint with two nets missing"));
+        let Some(crate::board::view::CopperLayers::Resolved { layers, .. }) = &footprint.pads[0].copper_layers else {
+            panic!("fixture pad unresolved")
+        };
+        (footprint.pads[0].center, footprint.pads[1].center, layers[0])
+    };
+    let down = |c: Point| p(c.x_nm, c.y_nm + 10_000_000);
+    edit(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":100_000,"points":[a, down(a)]}));
+    edit(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":100_000,"points":[b, down(b)]}));
+    edit(&mut s, ADD_VIA, json!({"at":down(a),"via_diameter_nm":DEFAULT_VIA_DIAMETER_NM,"via_drill_nm":DEFAULT_VIA_DRILL_NM}));
+    let via = view(&s).vias()[0].id;
+    let footprint = view(&s).footprints().next().unwrap_or_else(|| panic!("fixture footprint missing")).id.clone();
+    let mv = params(&s, json!({"vias":[via]}), 0, 2_540_000);
+    assert!(is_copper_contact_move(MOVE_ITEMS, &mv) && can_prepare_copper_edit(MOVE_ITEMS, &mv));
+    let mut rigid = mv.clone();
+    rigid["preserve_contacts"] = json!(false);
+    let mixed = params(&s, json!({"vias":[via],"footprints":[footprint]}), 0, 2_540_000);
+    assert!(!can_prepare_copper_edit(MOVE_ITEMS, &rigid) && !can_prepare_copper_edit(MOVE_ITEMS, &mixed));
+
+    let base = s.snapshot().unwrap_or_else(|| panic!("missing project"));
+    let original = encode_documents(base.clone()).unwrap_or_else(|e| panic!("{e}"));
+    let gap = (down(b).x_nm - down(a).x_nm, down(b).y_nm - down(a).y_nm);
+    for (dx, dy) in [(0, 2_540_000), gap] {
+        let outcomes: Vec<_> = (0..3)
+            .map(|path| {
+                // Each path starts from the same snapshot and revision in its own session.
+                let mut s = Session::default();
+                s.open_snapshot(base.clone());
+                let (revision, undo) = (s.revision(), s.undo.len());
+                let mv = params(&s, json!({"vias":[via]}), dx, dy);
+                let result = match path {
+                    0 => s.move_board_items(&mv),
+                    1 => s.prepare_copper_edit(MOVE_ITEMS, &mv).and_then(|mut job| {
+                        while !job.step(64) {}
+                        let prepared = job.take_result()?.unwrap_or_else(|| panic!("no prepared move"));
+                        s.commit_copper_edit(prepared).map(|_| ())
+                    }),
+                    _ => s.apply(MOVE_ITEMS, &mv).map(|_| ()),
+                };
+                let documents = encode_documents(s.snapshot().unwrap_or_else(|| panic!("missing project"))).unwrap_or_else(|e| panic!("{e}"));
+                (result.map_err(|error| error.to_string()), s.revision() - revision, s.undo.len() - undo, documents)
+            })
+            .collect();
+        assert!(
+            outcomes.iter().all(|outcome| *outcome == outcomes[0]),
+            "paths disagree for ({dx}, {dy}): {:?}",
+            outcomes.iter().map(|o| (&o.0, o.1, o.2)).collect::<Vec<_>>()
+        );
+        let (result, revisions, undo, documents) = &outcomes[0];
+        if (dx, dy) == gap {
+            assert!(result.as_ref().is_err_and(|message| message.contains("connect nets")), "{result:?}");
+            assert_eq!((*revisions, *undo), (0, 0), "a refused move publishes nothing");
+            assert_eq!(*documents, original);
+        } else {
+            assert_eq!(*result, Ok(()));
+            assert_eq!((*revisions, *undo), (1, 1), "one move is one edit and one undo entry");
+            assert_ne!(*documents, original);
+        }
+    }
 }
 
 /// Each remaining refusal of the reshape leaves the project untouched. A junction asked to follow

@@ -315,7 +315,8 @@ Saves use the [current board format](../formats/native-project-storage.md#curren
 for all supported stackups, including those with materials, copper roles,
 thickness qualifiers, and thermal or insulation reports. A stackup with a solder
 mask entry saves as `pcbcraft-board/72` (`pcbcraft-board/79` with a copper zone
-on several layers, `pcbcraft-board/76` when a board drawing also has circular-arc
+on several layers, `pcbcraft-board/75` when a zone also sets a fill minimum
+width, `pcbcraft-board/76` when a board drawing also has circular-arc
 edges), so an older build reports the board as
 saved by a newer release instead of failing on an unknown field. After both
 entries are cleared, the remaining board content selects the format: a board
