@@ -1015,6 +1015,7 @@ pub fn browser_row(ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, handle: Option<
     if let (Some(icon), Some(label)) = (row.icon, out.label_left) {
         paint_tree_icon(ui.painter(), icon, pos2(label - 13.0, rect.center().y), TREE_ICON, t);
     }
+    browser_pointer_focus(ui, &response, out.clicked);
     response.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), row.selected, row.accessibility_label.unwrap_or(row.label)));
     // The toolkit row paints no keyboard focus; outline it as panel header controls do.
     if response.has_focus() {
@@ -1025,6 +1026,7 @@ pub fn browser_row(ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, handle: Option<
         let label = format!("{} {}", if open { "Collapse" } else { "Expand" }, row.label);
         let target = Rect::from_center_size(at, vec2(19.0, rect.height()));
         let disclosure = ui.interact(target, id.with("fold"), Sense::click());
+        browser_pointer_focus(ui, &disclosure, disclosure.clicked());
         if disclosure.has_focus() {
             ui.painter().add(solidcraft_ui_kit::native_button_focus(ui, &disclosure, target.shrink(1.0)));
         }
@@ -1041,14 +1043,32 @@ pub fn browser_row(ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, handle: Option<
         }
         crate::automation::publish(ui, &row_target, handle);
     }
-    let mut fold = disclosure.is_some_and(|disclosure| disclosure.clicked());
+    let mut fold = disclosure.as_ref().is_some_and(|disclosure| disclosure.clicked());
     if let Some(open) = row.fold {
         ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(open));
-        if response.has_focus() {
-            fold |= ui.input(|i| i.key_pressed(if open { egui::Key::ArrowLeft } else { egui::Key::ArrowRight }));
+        let focused = std::iter::once(&response).chain(disclosure.as_ref()).find(|target| target.has_focus());
+        if let Some(focused) = focused {
+            let filter = egui::EventFilter { horizontal_arrows: true, ..Default::default() };
+            ui.memory_mut(|memory| memory.set_focus_lock_filter(focused.id, filter));
+            let key = if open { egui::Key::ArrowLeft } else { egui::Key::ArrowRight };
+            fold |= ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, key));
         }
     }
     TreeResponse { clicked: out.clicked && !fold, icon: None, icon_clicked: false, fold, response }
+}
+
+/// Focus on the pass after a click so the remainder of the pointer pass cannot clear it.
+/// A new pointer press takes precedence over a pending focus request.
+fn browser_pointer_focus(ui: &Ui, response: &Response, clicked: bool) {
+    let pending = response.id.with("browser_pointer_focus");
+    let pass = ui.ctx().cumulative_pass_nr();
+    if ui.data_mut(|data| data.remove_temp::<u64>(pending)) == Some(pass) && !ui.input(|input| input.pointer.any_pressed()) {
+        response.request_focus();
+    }
+    if clicked {
+        ui.data_mut(|data| data.insert_temp(pending, pass.saturating_add(1)));
+        ui.ctx().request_repaint();
+    }
 }
 
 /// Lay out one line of text no wider than `width`, ending in an ellipsis when it is cut short.

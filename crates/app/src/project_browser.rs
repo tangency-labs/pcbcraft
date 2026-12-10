@@ -917,19 +917,18 @@ mod tests {
         assert_eq!(harness.state().session.revision(), 4);
     }
 
-    /// A focused branch row folds with Left and unfolds with Right, without editing the project.
+    /// Clicking a branch gives it keyboard focus. It folds with Left and unfolds with Right, without editing the project.
     #[test]
     fn focused_browser_rows_fold_with_the_arrow_keys() {
         let mut harness = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app| app.frame(ui), wired_app());
         harness.run();
         harness.get_by_label("Symbols");
-        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Main").focus();
+        let row = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Main");
+        row.click();
         harness.run();
         harness.key_press(egui::Key::ArrowLeft);
         harness.run();
         assert!(harness.query_by_label("Symbols").is_none());
-        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Main").focus();
-        harness.run();
         harness.key_press(egui::Key::ArrowRight);
         harness.run();
         harness.get_by_label("Symbols");
