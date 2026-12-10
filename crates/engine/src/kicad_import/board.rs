@@ -155,6 +155,12 @@ fn resolve_models(
 /// schematic import followed by the same board and model files gives the same project,
 /// while changed model bytes (a different SHA-256) change the imported footprint library pin.
 /// `resolve_model` is called once per distinct path, in source order.
+///
+/// A footprint's printed silkscreen reference keeps its source position on the board. A visible
+/// one also becomes the definition's default print ("Generate silkscreen reference"), with a
+/// default offset that centres the library preview (default print settings) on the source ink;
+/// the placement keeps the rest of the displacement and the source size, rotation and alignment.
+/// A hidden one leaves the definition without a default print and its offset stays on the placement.
 fn convert(
     mut imported: Imported,
     text: &str,
@@ -652,17 +658,47 @@ fn convert(
                 return Ok(());
             }
             // A visible source Reference is the footprint's default print, so a library fork keeps
-            // "Generate silkscreen reference" and its offset. Each placement gets its own
-            // definition here, so the default and the instance agree; a hidden one stays per placement.
+            // "Generate silkscreen reference". Its offset centres the default-style preview on the
+            // source ink, and the placement keeps the rest so the board ink stays; a hidden one stays
+            // per placement.
             let mut placed_reference_offset = None;
             if let Some((text, offset)) = &printed_reference {
-                let offset = (*offset != board::DEFAULT_REFERENCE_OFFSET).then_some(*offset);
+                let mut placed = *offset;
                 if text.visible == Some(true) {
+                    let paths = definition.reference_paths_with(
+                        &footprint.reference,
+                        board.silkscreen.unwrap_or_default(),
+                        *offset,
+                        Some(text),
+                        definition.pads.iter(),
+                    );
+                    let ink = paths.iter().flatten().fold(None, |bounds: Option<(Point, Point)>, point| {
+                        Some(bounds.map_or((*point, *point), |(low, high)| {
+                            (
+                                Point { x_nm: low.x_nm.min(point.x_nm), y_nm: low.y_nm.min(point.y_nm) },
+                                Point { x_nm: high.x_nm.max(point.x_nm), y_nm: high.y_nm.max(point.y_nm) },
+                            )
+                        }))
+                    });
+                    let library = ink.and_then(|(low, high)| {
+                        let centre = Point { x_nm: (low.x_nm + high.x_nm) / 2, y_nm: (low.y_nm + high.y_nm) / 2 };
+                        let preview = board::reference::Text { visible: Some(true), ..Default::default() };
+                        definition.reference_offset_for_ink(
+                            &footprint.reference,
+                            Default::default(),
+                            &preview,
+                            centre,
+                            board::drawing::VerticalAlign::Middle,
+                        )
+                    });
+                    let remainder = library.map(|library| Point { x_nm: offset.x_nm - library.x_nm, y_nm: offset.y_nm - library.y_nm });
+                    if let Some((library, remainder)) = library.zip(remainder).filter(|(_, remainder)| board::valid_reference_offset(*remainder)) {
+                        definition.reference_offset = (library != board::DEFAULT_REFERENCE_OFFSET).then_some(library);
+                        placed = remainder;
+                    }
                     definition.reference = Some("pcbcraft-technical-1".into());
-                    definition.reference_offset = offset;
-                } else {
-                    placed_reference_offset = offset;
                 }
+                placed_reference_offset = (placed != board::DEFAULT_REFERENCE_OFFSET).then_some(placed);
             }
             definition.validate().map_err(error)?;
             let mapping = mapping.into_iter().map(|(pin, pads)| (pin, PadIds::from(pads))).collect();
@@ -3108,6 +3144,47 @@ mod tests {
         let top = ink.iter().map(|point| point.y_nm).min().unwrap();
         let bottom = ink.iter().map(|point| point.y_nm).max().unwrap();
         assert!((top + bottom) / 2 - 7_500_000 < 300_000 && 7_500_000 - (top + bottom) / 2 < 300_000, "ink centred near the source anchor");
+    }
+
+    /// A library fork previews its reference with the default print settings, so a larger source
+    /// reference calibrates the definition default to centre that preview on the source ink, and
+    /// the placement keeps the rest of the displacement so the board ink does not move.
+    #[test]
+    fn larger_printed_reference_calibrates_the_definition_default_for_the_library_preview() {
+        // Original fixture shaped like a three-lead SMD package, written for this test.
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts"))
+          (footprint "Original:Three_Lead" (layer "F.Cu") (at 10 10)
+            (property "Reference" "Q1" (at 0 -3 0) (layer "F.SilkS") (effects (font (size 2 2) (thickness 0.3))))
+            (pad "1" smd rect (at -1 1 0) (size 0.9 0.8) (layers "F.Cu"))
+            (pad "2" smd rect (at 1 1 0) (size 0.9 0.8) (layers "F.Cu"))
+            (pad "3" smd rect (at 0 -1 0) (size 0.9 0.8) (layers "F.Cu"))))"#;
+        let imported = import_standalone("Library reference preview", source, &mut |_| None).unwrap();
+        let project = imported.project;
+        let placed = project.board.footprints().iter().find(|f| f.board_reference.as_deref() == Some("Q1")).unwrap();
+        let definition = project.board.definition_for(placed).unwrap();
+        let centre = |points: Vec<(i64, i64)>| {
+            let (xs, ys): (Vec<_>, Vec<_>) = points.into_iter().unzip();
+            ((xs.iter().min().unwrap() + xs.iter().max().unwrap()) / 2, (ys.iter().min().unwrap() + ys.iter().max().unwrap()) / 2)
+        };
+        let (preview, _) = definition.reference_preview("REF", Default::default(), board::DEFAULT_REFERENCE_OFFSET);
+        let (x, y) = centre(preview.iter().flatten().map(|point| (point.x_nm, point.y_nm)).collect());
+        assert!(x.abs() < 100_000 && (y + 3_000_000).abs() < 100_000, "library preview centred on the source anchor, got ({x}, {y})");
+
+        let mut session = crate::Session::default();
+        session.open_snapshot(project.clone());
+        let view = session.project().unwrap().boards().next().unwrap();
+        let footprint = view.footprints().find(|footprint| footprint.reference == "Q1").unwrap();
+        let (x, y) = centre(
+            footprint
+                .graphics
+                .iter()
+                .filter(|graphic| graphic.reference)
+                .flat_map(|graphic| &graphic.points)
+                .map(|point| (point.x_nm, point.y_nm))
+                .collect(),
+        );
+        assert!((x - 10_000_000).abs() < 100_000 && (y - 7_000_000).abs() < 100_000, "board ink stays on the source anchor, got ({x}, {y})");
     }
 
     #[test]
