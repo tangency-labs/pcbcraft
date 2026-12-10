@@ -1260,6 +1260,75 @@ mod reply_size_tests {
         assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
     }
 
+    /// Two capacitors with joined top pins and a VCC label on the free end of a wire to them,
+    /// built through the session's own commands. Returns the session and the label ID.
+    fn labelled_supply() -> (Session, String) {
+        use pcbcraft_engine::{CONNECT_PINS, DRAW_WIRE, PLACE_SYMBOL, net_labels};
+        let g = pcbcraft_engine::schematic::GRID_NM;
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Net changes"})).unwrap();
+        let run = |session: &mut Session, id: &str, mut params: Value| {
+            params["expected_revision"] = json!(session.revision());
+            session.apply(id, &params).unwrap();
+        };
+        let mut caps = Vec::new();
+        for x in [0, 8 * g] {
+            run(&mut session, PLACE_SYMBOL, json!({"definition":"capacitor","x_nm":x,"y_nm":0,"rotation":0}));
+            caps.push(session.project().unwrap().symbols().last().unwrap().id());
+        }
+        let top = |session: &Session, id: &str| {
+            let symbol = session.project().unwrap().symbol(id).unwrap();
+            symbol
+                .terminals()
+                .into_iter()
+                .zip(symbol.pins())
+                .min_by_key(|(_, at)| (at.y_nm, at.x_nm))
+                .map(|(t, at)| (t.number().to_owned(), at))
+                .unwrap()
+        };
+        let ((first, at), (second, _)) = (top(&session, &caps[0]), top(&session, &caps[1]));
+        run(&mut session, CONNECT_PINS, json!({"from":{"symbol":caps[0],"terminal":first},"to":{"symbol":caps[1],"terminal":second}}));
+        let end = json!({"x_nm": at.x_nm - 8 * g, "y_nm": at.y_nm});
+        run(&mut session, DRAW_WIRE, json!({"from":end,"to":{"symbol":caps[0],"terminal":first},"bends":[]}));
+        run(&mut session, net_labels::ADD, json!({"name":"VCC","style":"local","x_nm":at.x_nm - 8 * g,"y_nm":at.y_nm}));
+        let label = session.project().unwrap().net_labels().last().unwrap().object_id();
+        (session, label)
+    }
+
+    /// A schematic move answers the same `net_changes` report, with and without inspection and
+    /// as a dry run, through the headless dispatcher and the live editor. Fresh persistent IDs
+    /// differ between the two projects, so ID rows are compared by change and net name. Neither
+    /// dry run changes its project.
+    #[test]
+    fn schematic_move_reports_the_same_net_changes_headless_and_live() {
+        let ids = |reply: &Value| -> Vec<(Value, Value)> {
+            reply["net_changes"]["net_ids"]["changes"].as_array().unwrap().iter().map(|row| (row["change"].clone(), row["name"].clone())).collect()
+        };
+        let (mut headless, label) = labelled_supply();
+        let (live, live_label) = labelled_supply();
+        assert_eq!(label, live_label);
+        let mut editor = TestEditor(live);
+        for (dry_run, inspect) in [(true, true), (true, false), (false, false)] {
+            let request = |revision: u64| {
+                json!({"method":"engine.execute","params":{"command":pcbcraft_engine::MOVE_ITEMS,"inspect":inspect,"params":{
+                    "items":{"net_labels":[label]},"dx_nm":-4 * pcbcraft_engine::schematic::GRID_NM,"dy_nm":0,
+                    "dry_run":dry_run,"expected_revision":revision}}})
+            };
+            let (headless_before, live_before) = (headless.snapshot().unwrap(), editor.0.snapshot().unwrap());
+            let request_headless = request(headless.revision());
+            let answer = call_session(&mut headless, "engine.execute", &request_headless["params"]).unwrap();
+            let live_answer = call_editor(&mut editor, &request(editor.0.revision())).unwrap();
+            assert_eq!(answer["net_changes"]["connectivity"], live_answer["net_changes"]["connectivity"], "{answer} {live_answer}");
+            assert!(answer["net_changes"]["connectivity"]["count"].as_u64().unwrap() > 0, "{answer}");
+            assert_eq!(ids(&answer), ids(&live_answer));
+            assert_eq!(answer["revision"], live_answer["revision"]);
+            assert_eq!(answer.get("dry_run"), live_answer.get("dry_run"));
+            assert_eq!(answer.get("project").is_some(), live_answer.get("project").is_some());
+            assert_eq!(Arc::ptr_eq(&headless_before, &headless.snapshot().unwrap()), dry_run);
+            assert_eq!(Arc::ptr_eq(&live_before, &editor.0.snapshot().unwrap()), dry_run);
+        }
+    }
+
     /// A footprint move whose complete reply, inspection plus `dragged_tracks` and
     /// `courtyard_overlaps`, would not fit the live frame is refused before publication: project,
     /// revision and Undo/Redo stay as they were. The same move fits at exactly its size,

@@ -201,6 +201,10 @@ takes) across `axis` as one revision-checked undo step. The pivot is the center 
 the selected symbol origins, net-label anchors and wire vertices, snapped so grid
 points stay on the grid; mirroring twice on the same axis restores the group. An
 empty selection, an unknown ID or an item on another sheet is refused unchanged.
+`schematic.move_symbol`, `schematic.rotate_symbol`, `schematic.mirror_symbol`,
+`schematic.move_items` and `schematic.mirror_items` add a `net_changes` report of
+the nets they split, join or rename and the persistent net IDs they retire or add. `dry_run: true` returns that report without changing the project.
+See [net changes from schematic moves](automation/headless-mcp.md#net-changes-from-schematic-moves).
 `schematic.align_symbols` lines `symbols` up on one coordinate (`anchor` or `at_nm`) and
 `schematic.distribute_symbols` spaces them along `axis` by `pitch_nm` or `span_nm`, in one
 undo step. Targets are on the grid (`grid_nm`, default 1.27 mm; the editor's menu sends

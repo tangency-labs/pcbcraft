@@ -554,7 +554,9 @@ counterclockwise degrees, defaulting to 0.
 edits as the editor. Both accept `items: {"symbols": ["symbol-2"], "wires": []}`
 and `expected_revision`; moving also takes `dx_nm` and `dy_nm`. Obtain IDs from
 inspection. Missing IDs, stale revisions and invalid geometry reject the complete
-operation. Selecting a group and the live rectangle remain window state.
+operation. Selecting a group and the live rectangle remain window state. Moves
+report the nets they split, join or rename; see
+[net changes from schematic moves](#net-changes-from-schematic-moves).
 
 `schematic.align_symbols` and `schematic.distribute_symbols` move `symbols` along one
 `axis` so their origins line up or are evenly spaced, with attached wiring kept
@@ -581,6 +583,47 @@ use integer-nanometre `Point` objects; copies allocate unused terminal/pad
 numbers. `app.library_view` can set a distinct `selected_objects` ID array instead
 of scalar `selected`; per-pane inspection reports `selection`. These are live
 editor contracts; headless project sessions do not host authoring documents.
+
+### Net changes from schematic moves
+
+`schematic.move_items`, `schematic.mirror_items`, `schematic.move_symbol`,
+`schematic.rotate_symbol` and `schematic.mirror_symbol` add `net_changes` to their
+result, also with `inspect: false`. A move keeps its connections by default, but some
+contacts do not follow: a net label dragged off a wire end leaves it, and a symbol
+moved onto another pin joins that net. The report compares the project before and
+after the edit:
+
+```json
+{"net_changes": {
+  "connectivity": {"count": 1, "truncated": false, "changes": [
+    {"change": "split", "net": "VCC", "into": ["VCC", "C1 pin 1"]}
+  ]},
+  "net_ids": {"count": 1, "truncated": false, "changes": [
+    {"id": "<net UUID>", "name": "Net-0003", "change": "added"}
+  ]}
+}}
+```
+
+`connectivity` lists the pins and named anchors of the addressed sheet that were
+`joined` (`net` and `from`), `split` (`net` and `into`) or kept together under
+another name (`renamed`, `from` and `to`), in the form that
+`schematic.align_symbols` reports as `connectivity_changes`. An unnamed group is
+named after its first pin. `net_ids` lists persistent net IDs that stopped being
+active, as `retired` (with `reason` and `successors`), `ambiguous` (with
+`branches`) or `removed`, then IDs that became active, as `added`. Each row carries
+the net `name` it had, or `null`. Each list holds at most 256 rows, with the full
+`count` and `truncated`. Both lists are empty when the move changes no connection.
+
+With `dry_run: true` these commands plan and validate the move exactly as the edit
+would, refuse what it would refuse, and answer `revision`, `"dry_run": true` and
+`net_changes` without the project inspection. The project, revision and Undo/Redo
+stay unchanged. A dry run allocates IDs only for its plan, so an `added` ID (and a
+`successors` entry naming it) differs from the one the edit later allocates. The
+live editor answers the same report.
+
+In `items` for `schematic.move_items` and `schematic.mirror_items`, every list is
+optional and defaults to empty, so `{"net_labels": ["net-label-4"]}` moves one label.
+Other commands that take `items` still require `symbols` and `wires`.
 
 ### Placing an accepted footprint group
 

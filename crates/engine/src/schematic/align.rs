@@ -668,7 +668,7 @@ fn membership(project: &Project) -> (BTreeMap<WireEndpoint, usize>, Vec<String>)
 
 /// How electrical membership changes from `before` to `after`: groups of pins and named
 /// anchors that were joined, split, or kept together under another name.
-fn connectivity_changes(before: &Project, after: &Project) -> Vec<Value> {
+pub(crate) fn connectivity_changes(before: &Project, after: &Project) -> Vec<Value> {
     let (old_of, old_names) = membership(before);
     let (new_of, new_names) = membership(after);
     let mut sources: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();

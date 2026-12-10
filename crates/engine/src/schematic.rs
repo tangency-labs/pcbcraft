@@ -8,6 +8,7 @@ pub(crate) mod wiring;
 
 pub mod align;
 pub mod fields;
+pub mod net_changes;
 pub mod overlaps;
 pub mod pins;
 pub use pins::{PinAppearance, PinOrientation, PinStyle};

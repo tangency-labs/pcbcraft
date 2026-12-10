@@ -263,6 +263,8 @@ enum ParamKind {
     /// A displacement between any two bounded points in nanometers.
     DisplacementPoint,
     Selection,
+    /// A schematic selection for moves and transforms, whose lists all default to empty.
+    TransformSelection,
     BoardSetup,
     SilkscreenSettings,
     ZoneOptions,
@@ -766,6 +768,13 @@ impl ParamKind {
                 "texts": {"type":"array", "maxItems":sheet_text::MAX_TEXTS, "uniqueItems":true, "items":Self::SheetTextId.schema()},
                 "no_connects": {"type":"array", "maxItems":no_connect::MAX_MARKERS, "uniqueItems":true, "items":Self::PartTerminal.schema()}
             }, "required":["symbols","wires"], "additionalProperties":false}),
+            Self::TransformSelection => {
+                let mut schema = Self::Selection.schema();
+                if let Some(fields) = schema.as_object_mut() {
+                    fields.remove("required");
+                }
+                schema
+            }
             Self::NetLabelStyle => json!({"type":"string","enum":["local","global","bus"]}),
             Self::PasteLabelStyle => json!({"type":"string","enum":["local","global"]}),
             Self::NetLabelId => json!({"type":"string","pattern":"^net-label-[1-9][0-9]*$"}),
@@ -1497,6 +1506,7 @@ impl ParamKind {
                 Ok(())
             }
             Self::Selection if selection::Selection::parse(value).is_some() => Ok(()),
+            Self::TransformSelection if selection::Selection::parse_partial(value).is_some() => Ok(()),
             Self::FootprintDefinition
                 if value.as_str().is_some_and(|id| id == FOOTPRINT_DEFINITION || board::definition::BASIC_COMPONENT_IDS.contains(&id)) =>
             {
@@ -1576,6 +1586,7 @@ impl ParamKind {
             Self::MirrorAxis if value.as_str().and_then(schematic::MirrorAxis::parse).is_some() => Ok(()),
             Self::Terminal if Terminal::parse(value).is_some() => Ok(()),
             Self::Selection => Err("must contain bounded unique symbol and wire ID lists"),
+            Self::TransformSelection => Err("must contain bounded unique symbol, wire, net label, text and no-connect ID lists"),
             Self::HierarchyId => Err("must identify a sheet symbol or hierarchical label"),
             Self::SheetPinId if value.as_str().and_then(|s| schematic::wiring::parse_id(s, "label-")).is_some() => Ok(()),
             Self::SheetPinId => Err("must identify a sheet pin by its label ID"),
@@ -1945,6 +1956,19 @@ pub const MIRROR_ITEMS: &str = "schematic.mirror_items";
 /// Delete a group and its incident connections as one revision and undo step.
 pub const DELETE_ITEMS: &str = "schematic.delete_items";
 const ITEMS: Param = Param { required: true, name: "items", summary: "Symbol and wire IDs from project inspection", kind: ParamKind::Selection };
+const TRANSFORMED_ITEMS: Param = Param {
+    required: true,
+    name: "items",
+    summary: "Symbol, wire, net label, text and no-connect IDs from project inspection; omitted lists are empty",
+    kind: ParamKind::TransformSelection,
+};
+/// `dry_run` of the schematic moves and transforms that report `net_changes`.
+const SCHEMATIC_MOVE_DRY_RUN: Param = Param {
+    required: false,
+    name: "dry_run",
+    summary: "Plan and report the move and the nets it would split, join or rename, without changing the project or history",
+    kind: ParamKind::Flag,
+};
 const ARRANGED_SYMBOLS: Param =
     Param { required: true, name: "symbols", summary: "Unique symbol IDs on the addressed sheet, in request order", kind: ParamKind::SymbolIds };
 const ARRANGE_AXIS: Param = Param {
@@ -2817,7 +2841,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: MOVE_SYMBOL,
         title: "Move Symbol",
-        summary: "Move and optionally rotate a symbol, retaining attached wires by default. With disconnect, leave its wiring in place. Exact destination contacts still connect. One undo step.",
+        summary: "Move and optionally rotate a symbol, retaining attached wires by default. With disconnect, leave its wiring in place. Exact destination contacts still connect. Nets the move splits, joins or renames are reported. One undo step.",
         params: &[
             Param { required: true, name: "symbol", summary: "Placed symbol ID from project inspection", kind: ParamKind::SymbolId },
             SYMBOL_X,
@@ -2836,19 +2860,20 @@ const CATALOG: &[Command] = &[
                 summary: "Leave the old wires in place with free ends before moving the symbol",
                 kind: ParamKind::Disconnect,
             },
+            SCHEMATIC_MOVE_DRY_RUN,
         ],
     },
     Command {
         id: ROTATE_SYMBOL,
         title: "Rotate Symbol",
-        summary: "Turn a symbol 90 degrees counterclockwise. Its wires follow its pins. Undoable.",
-        params: &[SYMBOL, EXPECTED_REVISION],
+        summary: "Turn a symbol 90 degrees counterclockwise. Its wires follow its pins. Nets the turn splits, joins or renames are reported. Undoable.",
+        params: &[SYMBOL, EXPECTED_REVISION, SCHEMATIC_MOVE_DRY_RUN],
     },
     Command {
         id: MIRROR_SYMBOL,
         title: "Mirror Symbol",
-        summary: "Mirror a symbol about its center across the screen's horizontal or vertical axis, after its quarter-turn rotation. Attached wires follow its pins. Undoable.",
-        params: &[SYMBOL, MIRROR_AXIS, EXPECTED_REVISION],
+        summary: "Mirror a symbol about its center across the screen's horizontal or vertical axis, after its quarter-turn rotation. Attached wires follow its pins. Nets the mirror splits, joins or renames are reported. Undoable.",
+        params: &[SYMBOL, MIRROR_AXIS, EXPECTED_REVISION, SCHEMATIC_MOVE_DRY_RUN],
     },
     Command {
         id: DELETE_SYMBOL,
@@ -3223,9 +3248,9 @@ const CATALOG: &[Command] = &[
     Command {
         id: MOVE_ITEMS,
         title: "Move Selected Items",
-        summary: "Translate symbols, named-net anchors and wire routes together. Retain connections by default; disconnect cuts contacts outside the selection and leaves unselected routes fixed. One undoable edit.",
+        summary: "Translate symbols, named-net anchors and wire routes together. Retain connections by default; disconnect cuts contacts outside the selection and leaves unselected routes fixed. Nets the move splits, joins or renames are reported. One undoable edit.",
         params: &[
-            ITEMS,
+            TRANSFORMED_ITEMS,
             Param { required: true, name: "dx_nm", summary: "Horizontal displacement in nanometers", kind: ParamKind::Displacement },
             Param { required: true, name: "dy_nm", summary: "Vertical displacement in nanometers", kind: ParamKind::Displacement },
             Param {
@@ -3236,13 +3261,14 @@ const CATALOG: &[Command] = &[
             },
             EXPECTED_REVISION,
             AUTO_HEAL,
+            SCHEMATIC_MOVE_DRY_RUN,
         ],
     },
     Command {
         id: MIRROR_ITEMS,
         title: "Mirror Selected Items",
-        summary: "Mirror the selection across a horizontal or vertical axis. Reflects symbols, named-net anchors and wire routes about the selection center and snaps the axis so grid points stay on the grid. Symbols compose the reflection with their rotation; attached wires follow their pins. One undoable edit.",
-        params: &[ITEMS, MIRROR_AXIS, EXPECTED_REVISION],
+        summary: "Mirror the selection across a horizontal or vertical axis. Reflects symbols, named-net anchors and wire routes about the selection center and snaps the axis so grid points stay on the grid. Symbols compose the reflection with their rotation; attached wires follow their pins. Nets the mirror splits, joins or renames are reported. One undoable edit.",
+        params: &[TRANSFORMED_ITEMS, MIRROR_AXIS, EXPECTED_REVISION, SCHEMATIC_MOVE_DRY_RUN],
     },
     Command {
         id: schematic::align::ALIGN_SYMBOLS,
@@ -6321,7 +6347,9 @@ impl Session {
 
     /// Run a shared command. Document edits normally answer [`Self::inspect`]; footprint moves
     /// add bounded `dragged_tracks` and `courtyard_overlaps` reports to it, and their dry runs
-    /// answer the revision and those reports alone. Wire drawing adds `wire_changes` (see
+    /// answer the revision and those reports alone. Schematic moves and transforms add a bounded
+    /// `net_changes` report (see [`schematic::net_changes`]); their dry runs answer the
+    /// revision, `dry_run: true` and that report alone. Wire drawing adds `wire_changes` (see
     /// [`wire::WireChanges`]), and creating board commands add the IDs they created. Circular
     /// record replacement and track merging return their full authored diff. `pcb.transform_arc_tracks`
     /// returns `arc_tracks.before` and `arc_tracks.after`; a dry run returns that diff without publishing an edit.
@@ -6646,6 +6674,15 @@ impl Session {
         if id == PREVIEW_BOARD_SETUP {
             return self.preview_board_setup_with_commit(params, || Ok(()));
         }
+        if schematic::net_changes::reports_net_changes(id) {
+            let net_changes = self.move_reporting_net_changes(id, params)?;
+            let mut result =
+                if schematic::net_changes::is_dry_run(id, params) { json!({"revision":self.revision,"dry_run":true}) } else { inspect(self) };
+            if let Some(fields) = result.as_object_mut() {
+                fields.insert("net_changes".into(), net_changes);
+            }
+            return Ok(result);
+        }
         if reports_dragged_tracks(id, params) {
             return self.move_footprints_with_inspection(id, params, |_| Ok::<(), CommandError>(()), inspect);
         }
@@ -6709,7 +6746,9 @@ impl Session {
     /// clients that asked for none. Creating a differential pair returns the stored record in
     /// `pair`. Footprint moves (see [`reports_dragged_tracks`]) return `dragged_tracks` and
     /// `courtyard_overlaps`, `pcb.place_near_pad` also returns `placement`, and a footprint-move
-    /// dry run adds `"dry_run": true`. `schematic.draw_wire` adds `wire_changes`. Creating board
+    /// dry run adds `"dry_run": true`. `schematic.draw_wire` adds `wire_changes`. Schematic moves
+    /// and transforms (see [`schematic::net_changes::reports_net_changes`]) add `net_changes`, and
+    /// their dry runs add `"dry_run": true` without publishing. Creating board
     /// commands include the identities they created (see [`Self::create_with_ids`]). Wire cleanup
     /// also returns `wire_cleanup.obstructed`. `schematic.place_part` adds `placed_part` (see
     /// [`Self::placed_part`]). Every other command returns the revision from [`Self::apply`].
@@ -6739,6 +6778,15 @@ impl Session {
         if id == wire::cleanup::CLEAN_UP {
             let revision = self.apply(id, params)?;
             return Ok(json!({"revision":revision,"wire_cleanup":self.wire_cleanup_reply(params)?}));
+        }
+        if schematic::net_changes::reports_net_changes(id) {
+            let net_changes = self.move_reporting_net_changes(id, params)?;
+            let mut reply = json!({"revision":self.revision});
+            if schematic::net_changes::is_dry_run(id, params) {
+                reply["dry_run"] = Value::Bool(true);
+            }
+            reply["net_changes"] = net_changes;
+            return Ok(reply);
         }
         if !reports_dragged_tracks(id, params) {
             return self.apply(id, params).map(|revision| json!({"revision":revision}));
