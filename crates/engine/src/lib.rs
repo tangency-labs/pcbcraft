@@ -4095,7 +4095,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: SET_VIA_STITCH_GROUP,
         title: "Set Via Stitch Group",
-        summary: "Put selected vias into one stitch group, or take them out with clear, in one undo step. The group is saved with the vias so it can be removed together; copies leave it behind. Locked vias refuse the change.",
+        summary: "Put vias into a stitch group or clear them from it. Either change is one undo step, and clear takes the vias out of any group. The group is saved with the vias so it can be removed together; copies leave it behind. Locked vias refuse the change.",
         params: &[
             Param { required: true, ..BOARD },
             EXPECTED_REVISION,
@@ -4117,7 +4117,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: REMOVE_STITCH_GROUP,
         title: "Remove Stitch Group",
-        summary: "Delete every via of one stitch group in one undo step, leaving other vias, tracks and footprints unchanged. An unknown group is not found; a locked via in the group refuses the whole removal.",
+        summary: "Delete every via of one stitch group. The removal is one undo step and leaves other vias, tracks and footprints unchanged. An unknown group is not found; a locked via in the group refuses the whole removal.",
         params: &[
             Param { required: true, ..BOARD },
             EXPECTED_REVISION,
