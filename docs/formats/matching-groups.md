@@ -166,6 +166,10 @@ empty list. One request shares the board's copper geometry and schematic-to-boar
 net correspondence across groups. It measures each distinct member net once,
 including a scan for zones on that net.
 
+To bring a short member to the target, give the group and member to
+[`pcb.tune_track_length`](../pcb/length-tuning.md#tuning-to-a-matching-group); it
+reads the target from this same evaluation.
+
 The reply carries `revision` and `matching_group_report` with `version` 1,
 `board`, `groups` and `conventions`. Each entry of `groups` has:
 
