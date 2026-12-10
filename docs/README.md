@@ -56,6 +56,7 @@ before treating an older plan as implemented behavior.
 | Remove one routed arm | [Unroute one connection](pcb/unroute.md#unroute-one-connection) |
 | Space footprints or protect placed copper | [Set-pitch distribution](pcb/set-pitch-distribution.md) · [PCB locks](pcb/locks.md) |
 | Align footprints to one that stays fixed | [Align to a reference footprint](pcb/align-to-reference-footprint.md) |
+| Place a footprint by a dimension's value | [Placement dimensions](pcb/placement-dimensions.md) |
 | Move reference text off neighbouring pads | [Tidy reference text](pcb/tidy-reference-text.md) |
 | Check retained reference copper under a track | [Reference copper check](pcb/reference-copper-check.md) |
 | Copper-zone outline authoring | [Zone drawing, editing and storage](pcb/copper-zone-outlines.md) |

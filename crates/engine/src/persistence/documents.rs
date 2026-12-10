@@ -142,6 +142,10 @@ pub(crate) const MATCHING_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/71";
 /// boards without one keep their earlier format. Formats 59 through 71 still read the entries
 /// written before this format.
 pub(crate) const SOLDER_MASK_BOARD_FORMAT: &str = "pcbcraft-board/72";
+/// Format 72 vocabulary (with solder mask entries optional) plus driving board relations. Written
+/// only when a relation is driving, so boards with reference relations only keep their earlier
+/// format.
+pub(crate) const DRIVING_RELATION_BOARD_FORMAT: &str = "pcbcraft-board/73";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
@@ -579,6 +583,8 @@ pub fn is_document_path(path: &str) -> bool {
 /// Board format 72 accepts every format 71 record, with matching groups optional, and requires
 /// a front or back solder mask entry; formats 59 through 68 and 71 also accept the entries, as
 /// saved before format 72 existed.
+/// Board format 73 accepts every format 72 record, with solder mask entries optional, and
+/// requires a driving relation; earlier headers refuse driving relations.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
@@ -1255,15 +1261,19 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // particular records, while all versions share the record and geometry validators.
     // Format 72 adds only solder mask entries, checked once the setup is decoded below; it
     // accepts every format 71 record, including matching groups, without requiring one.
+    // Format 73 adds only driving relations, checked once the relations are decoded below; it
+    // accepts every format 72 record without requiring a solder mask entry.
+    let driving_format = board.format == DRIVING_RELATION_BOARD_FORMAT;
     let solder_mask_format = board.format == SOLDER_MASK_BOARD_FORMAT;
+    let solder_mask_vocabulary = solder_mask_format || driving_format;
     let matching_group_format = board.format == MATCHING_GROUP_BOARD_FORMAT;
     if (matching_group_format && board.matching_groups.is_none())
-        || (!matching_group_format && !solder_mask_format && board.matching_groups.is_some())
+        || (!matching_group_format && !solder_mask_vocabulary && board.matching_groups.is_some())
     {
         return Err("board.json: matching_groups require board format 71 or later, and format 71 requires matching_groups".into());
     }
     let via_protection_format = board.format == VIA_PROTECTION_BOARD_FORMAT;
-    let supports_via_protection = solder_mask_format || matching_group_format || via_protection_format;
+    let supports_via_protection = solder_mask_vocabulary || matching_group_format || via_protection_format;
     let has_via_protection =
         board.via_protection.is_some() || board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.protection.is_some()));
     if (via_protection_format && !has_via_protection) || (!supports_via_protection && has_via_protection) {
@@ -1623,7 +1633,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            SOLDER_MASK_BOARD_FORMAT
+            DRIVING_RELATION_BOARD_FORMAT
+            | SOLDER_MASK_BOARD_FORMAT
             | MATCHING_GROUP_BOARD_FORMAT
             | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
@@ -1641,7 +1652,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            SOLDER_MASK_BOARD_FORMAT
+            DRIVING_RELATION_BOARD_FORMAT
+            | SOLDER_MASK_BOARD_FORMAT
             | MATCHING_GROUP_BOARD_FORMAT
             | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
@@ -1735,6 +1747,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Ok::<_, String>(Arc::new(record))
         })
         .transpose()?;
+    if driving_format != relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving) {
+        return Err("board.json: driving relations require board format 73, and format 73 requires a driving relation".into());
+    }
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
     if !current && grouped != has_groups {
         return Err("board.json: named layer groups require board format 41, which requires at least one group.".into());
@@ -2183,7 +2198,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = SOLDER_MASK_BOARD_FORMAT;
+    const NEWEST: &'static str = DRIVING_RELATION_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3964,13 +3979,16 @@ impl BoardPlacementFormat {
 }
 
 /// Select the native writer's generation, newest first, so a board without the records a
-/// header needs keeps its earlier format and bytes. A solder mask entry needs format 72, which
-/// also carries matching groups; otherwise matching groups need format 71, via protection
+/// header needs keeps its earlier format and bytes. A driving relation needs format 73, which
+/// carries every format 72 record. A solder mask entry needs format 72, which also carries
+/// matching groups; otherwise matching groups need format 71, via protection
 /// format 68 and a windowed pad override format 67, so placement facts are always read; metered
 /// writers supply them from their existing footprint pass.
 fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
     let placements = placement_format();
-    if board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask) {
+    if board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving) {
+        DRIVING_RELATION_BOARD_FORMAT
+    } else if board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask) {
         SOLDER_MASK_BOARD_FORMAT
     } else if !board.matching_groups.is_empty() {
         MATCHING_GROUP_BOARD_FORMAT

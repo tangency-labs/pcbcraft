@@ -7312,9 +7312,15 @@
             "format": "uuid",
             "type": "string"
           },
+          "dry_run": {
+            "type": "boolean"
+          },
           "edit": {
             "additionalProperties": false,
             "properties": {
+              "driving": {
+                "type": "boolean"
+              },
               "label": {
                 "anyOf": [
                   {
@@ -7789,6 +7795,11 @@
               },
               "suppressed": {
                 "type": "boolean"
+              },
+              "value_nm": {
+                "maximum": 2774600000,
+                "minimum": 1,
+                "type": "integer"
               }
             },
             "required": [],

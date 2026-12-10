@@ -691,6 +691,15 @@ Readers without relation support reject the unknown field rather than dropping
 it. The single-document diagnostic encoder also refuses relations. As with other
 non-teardrop board edits, relation edits are refused while teardrops exist.
 
+Board format `pcbcraft-board/73` accepts every format 72 record, with solder
+mask entries optional, and adds driving relations: rows with `driving: true`.
+It is written only when at least one relation is driving, and it requires one.
+Earlier headers refuse a driving row. Only `horizontal` and `vertical` rows can
+be driving, each placement axis takes at most one driving row as its second
+pick, and the driving rows of an axis must not form a loop. Making the last
+driving row a reference returns the board to its earlier header. See
+[Placement dimensions](../pcb/placement-dimensions.md).
+
 ### Test-point records
 
 Board format `pcbcraft-board/43` introduced an optional `test_points` array

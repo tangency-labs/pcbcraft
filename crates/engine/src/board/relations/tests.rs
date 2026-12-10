@@ -362,7 +362,7 @@ fn a_format_p1_clipboard_and_driving_row_reader() {
     let mut doc = docs.clone();
     doc.insert(path.clone(), serde_json::to_vec(&changed).unwrap());
     let untouched = doc.clone();
-    assert!(decode_documents(&doc).unwrap_err().contains("reference-only reader"));
+    assert!(decode_documents(&doc).unwrap_err().contains("format 73"));
     assert_eq!(doc, untouched);
     s.open_snapshot(decode_documents(&docs).unwrap());
     run(&mut s, EDIT, json!({"id":id,"edit":{"suppressed":true}})).unwrap();
