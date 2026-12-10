@@ -414,6 +414,8 @@ mod tests {
         assert_eq!(available[5], (LanguageChoice::Portuguese, "Português do Brasil".into()));
     }
 
+    /// Portuguese aliases select the installed catalog, and shared labels retain the English
+    /// catalog’s keys and placeholders.
     #[test]
     fn portuguese_platform_tags_select_the_installed_shared_catalog() {
         crate::install_text();
