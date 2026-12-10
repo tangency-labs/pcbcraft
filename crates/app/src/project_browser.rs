@@ -317,7 +317,7 @@ pub(crate) struct ProjectBrowser {
     toggled: HashMap<Node, bool>,
     lists: Option<Lists>,
     /// Whether the card is folded to its header.
-    collapsed: bool,
+    pub(super) collapsed: bool,
     rect: Rect,
 }
 

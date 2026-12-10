@@ -10,6 +10,19 @@ pub const DEFERRED_PREVIEW_OPACITY: f32 = 0.32;
 /// take solder-mask colours from the canvas scheme.
 pub const SOLDER_MASK_GREEN: Color32 = Color32::from_rgb(20, 103, 55);
 
+/// The least contrast between selected and unselected copper that still reads as a selection.
+const MIN_SELECTION_CHANGE: f64 = 1.25;
+
+/// Selected copper: `color` lightened, or `selection` when lightening cannot be seen, as with
+/// copper that is already pure yellow or near white. The selection colour is used only when it
+/// differs from `color` more than the lightened colour does, so a layer drawn in the selection
+/// colour itself keeps the lightened stroke.
+pub fn selected_copper(color: Color32, selection: Color32) -> Color32 {
+    let change = |candidate| solidcraft_theme::contrast_ratio(candidate, color);
+    let lighter = copper_emphasis(color, Some(true));
+    if change(lighter) < MIN_SELECTION_CHANGE && change(selection) > change(lighter) { selection } else { lighter }
+}
+
 /// Preserve layer hues when lightening selections or dimming copper during a net highlight.
 pub fn copper_emphasis(color: Color32, emphasized: Option<bool>) -> Color32 {
     match emphasized {
@@ -117,10 +130,12 @@ pub fn vertex_handles(p: &Painter, points: impl IntoIterator<Item = Pos2>, color
 }
 
 /// Paint one copper track segment at its physical width with round ends, never thinner than a
-/// hairline. Selection and previews lighten the supplied layer color without adding an outline.
+/// hairline. Selection and previews lighten the supplied layer color without adding an outline;
+/// a selected track whose copper is already too light to change visibly, such as SolidCraft 95's
+/// yellow, takes the canvas scheme's selection colour instead.
 pub fn track(p: &Painter, ends: [Pos2; 2], width: f32, color: Color32, selected: bool, preview: bool) {
     let width = width.max(1.);
-    let fill = copper_emphasis(color, (selected || preview).then_some(true));
+    let fill = if selected { selected_copper(color, canvas_scheme::active().selection) } else { copper_emphasis(color, preview.then_some(true)) };
     p.line_segment(ends, Stroke::new(width, fill));
     for end in ends {
         p.circle_filled(end, width / 2., fill);
@@ -720,14 +735,8 @@ pub fn footprint_in_bounds(
     let (offset, align) = if extent.height() > extent.width() { (vec2(9., 0.), Align2::LEFT_CENTER) } else { (vec2(0., 9.), Align2::CENTER_TOP) };
     for pad in pads {
         let color = copper_emphasis(pad.color.unwrap_or(copper), (!copper_focused && (selected || highlighted)).then_some(true));
-        if let Some(points) = pad.copper {
-            paint_pad_copper(p, pad, color);
-            match slots.as_deref_mut() {
-                Some(slots) if pad.plated_slot.is_some() => {
-                    slots.push(SlotOpening { pad: pad.clone(), corners: points, color, dimmed: copper_focused });
-                }
-                _ => land_opening(p, &context, pad, points, color),
-            }
+        if pad.copper.is_some() {
+            footprint_land(p, &context, pad, color, slots.as_deref_mut(), copper_focused);
         } else {
             if !plated_opening(p, &context, pad) {
                 p.circle_stroke(pad.center, 5., Stroke::new(1.5, color));
@@ -744,6 +753,29 @@ pub fn footprint_in_bounds(
         FontId::proportional(reference.size),
         copper_emphasis(s.text, (selected || highlighted).then_some(true)),
     );
+}
+
+/// Paint footprint pads that carry copper lands in an earlier pass than their footprint, such
+/// as lands on inactive layers that must stay beneath active-layer tracks. Each land and its
+/// label look as [`footprint_in_bounds`] would paint them, including the selection tint when
+/// `emphasized`; pads without copper are skipped because their markers belong to the footprint.
+pub fn footprint_lands(p: &Painter, pads: &[PadDrawing], copper: Color32, emphasized: bool, copper_focused: bool) {
+    let context = context_painter(p, copper_focused);
+    for pad in pads.iter().filter(|pad| pad.copper.is_some()) {
+        let color = copper_emphasis(pad.color.unwrap_or(copper), (!copper_focused && emphasized).then_some(true));
+        footprint_land(p, &context, pad, color, None, copper_focused);
+    }
+}
+
+/// Paint one copper land and its opening and label. With `slots`, a plated slot's opening and
+/// label are deferred to [`slot_opening`]; pads without copper paint nothing.
+fn footprint_land(p: &Painter, context: &Painter, pad: &PadDrawing, color: Color32, slots: Option<&mut Vec<SlotOpening>>, dimmed: bool) {
+    let Some(points) = pad.copper else { return };
+    paint_pad_copper(p, pad, color);
+    match slots {
+        Some(slots) if pad.plated_slot.is_some() => slots.push(SlotOpening { pad: pad.clone(), corners: points, color, dimmed }),
+        _ => land_opening(p, context, pad, points, color),
+    }
 }
 
 /// Use the supplied triangulation for a simple concave pad and the rounded convex path otherwise.
@@ -1132,3 +1164,30 @@ fn zone_hatch_segments_with_holes(points: &[Pos2], holes: &[Vec<Pos2>], clip: Re
 
 #[cfg(test)]
 mod zone_hatch_tests;
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    /// Copper that lightening visibly changes keeps its hue; SolidCraft 95's yellow and lime,
+    /// which lightening leaves almost as they are, take the scheme's selection colour.
+    #[test]
+    fn selected_copper_falls_back_to_the_selection_colour_when_lightening_cannot_show() {
+        let white = Color32::WHITE;
+        let red = Color32::from_rgb(200, 52, 52);
+        assert_eq!(selected_copper(red, white), copper_emphasis(red, Some(true)));
+        for copper in [Color32::from_rgb(255, 255, 0), Color32::from_rgb(0, 255, 0)] {
+            assert_eq!(selected_copper(copper, white), white);
+        }
+        let scheme = canvas_scheme::follow_theme(Some("solidcraft-95"), false);
+        assert_eq!(selected_copper(scheme.copper_front, scheme.selection), Color32::WHITE);
+    }
+
+    /// A layer drawn in the scheme's own selection colour, such as Green Phosphor's inner
+    /// copper, keeps the lightened stroke instead of taking a selection colour identical to it.
+    #[test]
+    fn selected_copper_keeps_lightening_when_the_layer_is_the_selection_colour() {
+        let phosphor = Color32::from_rgb(0x4d, 0xff, 0x79);
+        assert_eq!(selected_copper(phosphor, phosphor), copper_emphasis(phosphor, Some(true)));
+    }
+}

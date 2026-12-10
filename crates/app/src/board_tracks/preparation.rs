@@ -45,9 +45,15 @@ pub(super) struct Preparation {
     generation: u64,
     notice: Option<String>,
     pub(super) collisions: BTreeSet<String>,
+    /// The refused via command and the nets of the zones that contain its point.
+    pub(super) zone_choices: Option<(Value, Vec<pcbcraft_engine::board::via_nets::ZoneNetChoice>)>,
     failed: bool,
     retryable_failure: bool,
     pub stale: u64,
+    /// New edits handed to the copper worker, so tests can tell a prepared commit from a
+    /// synchronous one even when the worker finishes within the same frame.
+    #[cfg(test)]
+    pub(super) requests: usize,
 }
 impl std::fmt::Debug for Preparation {
     /// Diagnostics expose lifecycle state, without formatting captured project contents.
@@ -103,11 +109,16 @@ impl Preparation {
             return Err("A copper edit is still preparing; wait for it to finish");
         }
         self.generation = self.generation.wrapping_add(1);
+        #[cfg(test)]
+        {
+            self.requests += 1;
+        }
         self.queue.cancel();
         self.ready = None;
         self.wanted = Some(Wanted { key, generation: self.generation, commit });
         self.notice = None;
         self.collisions.clear();
+        self.zone_choices = None;
         self.failed = false;
         self.retryable_failure = false;
         Ok(())
@@ -156,6 +167,7 @@ impl Preparation {
         self.queue.cancel();
         self.notice = None;
         self.collisions.clear();
+        self.zone_choices = None;
         self.failed = false;
         self.retryable_failure = false;
     }
@@ -231,6 +243,9 @@ impl Preparation {
                 let result = completion.report.and_then(|edit| {
                     edit.transpose().map_err(|error| {
                         let message = error.to_string();
+                        if let CommandError::ChooseViaNet { choices, .. } = &error {
+                            self.zone_choices = Some((wanted.key.params.clone(), choices.clone()));
+                        }
                         if let CommandError::CopperCollision { blockers } = error {
                             self.collisions = blockers;
                         }
@@ -353,6 +368,7 @@ impl PcbApp {
     /// Polling never waits on a worker, and a source change invalidates other views' pending edits.
     pub(crate) fn poll_copper_preparations(&mut self, ctx: &egui::Context) {
         let mut changed = false;
+        let mut zone_menu = None;
         let blocked = self.close_allowed
             || !matches!(self.dialog, crate::Dialog::None)
             || self.files.busy()
@@ -437,7 +453,14 @@ impl PcbApp {
                         if let Some(draft) = tracks.retry_route.take().filter(|d| Some(d.source) == source) {
                             tracks.draft = Some(draft);
                         }
-                        self.message = Some(error);
+                        // A Via tool click inside zones of several nets asks for the net at that point.
+                        match (tracks.preparation.zone_choices.take(), source) {
+                            (Some((params, choices)), Some(source)) if tracks.via_tool => {
+                                self.message = None;
+                                zone_menu = Some((source, params, choices, tracks.via_canvas));
+                            }
+                            _ => self.message = Some(error),
+                        }
                     }
                 }
                 ctx.request_repaint();
@@ -449,6 +472,11 @@ impl PcbApp {
             {
                 ctx.request_repaint();
             }
+        }
+        if let Some((source, params, choices, canvas)) = zone_menu {
+            // The menu belongs to the window that shows the clicked view.
+            let host = self.views.owner(source.view()).unwrap_or(self.views.host);
+            self.dialog = crate::Dialog::ViaZoneNet(Box::new(crate::board_net_choice::ZoneChoice::new(source, host, params, choices, canvas)));
         }
         if changed {
             self.views.sync(&self.session);

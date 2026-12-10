@@ -60,8 +60,9 @@
 - MCP can place [linear and circular arrays of standalone plated vias](../pcb-layout-workflow.md#place-a-via-array)
   in one edit. Footprint arrays are not supported.
 - [Explicit via net assignments](../pcb/via-net-assignments.md) use searchable placement and
-  Properties choosers with bounded result pages, automatic contact inheritance, unresolved-target
-  diagnostics and same-board clipboard preservation.
+  Properties choosers with bounded result pages, automatic contact inheritance, a net menu at the
+  click point when zones of several nets overlap, unresolved-target diagnostics and same-board
+  clipboard preservation.
 - [Via protection](../pcb/via-protection.md) marks vias open, tented on one or both faces,
   plugged, filled, or filled and capped (IPC-4761 types), per via in Properties or as a board
   default through `pcb.set_via_protection`. Mask openings and a fabrication schedule follow it.
@@ -72,7 +73,13 @@
   board grid, support fine/coarse steps and undo a held key as one action. They carry track
   neighbors where possible and refuse to break direct pad, track or via contacts or move locked
   objects. Connections made only through zone fills are left to refill and DRC.
-- M and group drags move the selected copper rigidly. The
+- M and group drags move the selected copper rigidly. When an unselected track ends exactly at
+  a moved via's centre, the move keeps that end on the via, as an arrow nudge does
+  (`pcb.move_items` with `preserve_contacts`), and refuses a move that would detach direct pad,
+  track or via contacts or join nets. Connections made only through zone fills are not
+  checked; refill and inspect them after moving copper. In such a move, a selected track whose end meets the middle of an unselected
+  track keeps that end there and pivots, so it does not move rigidly, unless an end of that
+  unselected track also touches the selected one; then that unselected end follows instead. The
   [dockable Router Settings](../pcb/route-planning.md#track-shove) apply Walkaround, Shove and
   Highlight collisions to new routes, D and held drags on a single track with its neighbors
   attached (`pcb.reshape_tracks`). Properties edits track width and via size. Footprint moves,
@@ -109,6 +116,10 @@
   per layer pair, and the routed path between two of its pads with stubs listed separately.
   Parallel routes and pour-joined pads are `ambiguous`, never guessed; track inspection
   carries `length_nm`. See [Route length](../pcb/route-length.md).
+- `pcb.measure_signal_path` measures one path from a pad to a pad across nets through two-pad
+  series parts: each segment, each part's pad-centre span and the total. Two candidate chains of any length,
+  a branching `through` list or a part with more than two pads are statuses with reasons. See
+  [Signal paths](../pcb/route-length.md#signal-paths-through-series-parts).
 - `pcb.tune_track_length` replaces one straight segment with a 45° meander that adds a length
   or reaches a net or pad-to-pad target, in one undo step, refusing bumps that would break
   clearance. No canvas tool or differential-pair tuning yet. See [Length tuning](../pcb/length-tuning.md).

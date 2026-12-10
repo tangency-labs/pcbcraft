@@ -1963,6 +1963,11 @@ fn a_eco_compat_exact_base_command_contracts() {
                 let shape = json!({"enum": ["input", "output", "bidirectional", "tri_state", "passive", null]});
                 assert_eq!(props.remove("shape"), Some(shape), "{name}");
             }
+            // Optional part-instance scope (#45): a unique list of part IDs; nothing else changes.
+            crate::annotation::PREVIEW => {
+                let parts = json!({"type":"array","minItems":1,"maxItems":4096,"uniqueItems":true,"items":{"type":"string","pattern":"^component-[1-9][0-9]*$"}});
+                assert_eq!(props.remove("part_instances"), Some(parts), "{name}");
+            }
             // Optional percent text for the standard tolerance requirement (#889).
             crate::part_instances::SET_FIELDS => {
                 let row = props["edits"]["items"]["properties"].as_object_mut().unwrap();
@@ -1971,10 +1976,11 @@ fn a_eco_compat_exact_base_command_contracts() {
             // Optional copper layer list of a zone on several layers (#1062). Creation takes
             // exactly one of `layer` or `layers`, so `layer` is no longer required there; editing
             // takes at most one. These selectors are the command API version 3 break; nothing
-            // else changed. The shared zone options also add the optional unconnected-island area
-            // limit (#1108).
+            // else changed. The shared zone options also add the optional minimum width (#855) and
+            // unconnected-island area limit (#1108).
             board::zones::ADD_ZONE | board::zones::SET_ZONE => {
                 let options = props["options"]["properties"].as_object_mut().unwrap();
+                assert!(options.remove("min_width_nm").is_some());
                 let limit = json!({"type": "integer", "minimum": 0, "maximum": board::zones::MAX_ISLAND_AREA_NM2});
                 assert_eq!(options.remove("min_unconnected_island_area_nm2"), Some(limit), "{name}");
                 let layers = json!({"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":crate::non_nil_uuid_schema()});

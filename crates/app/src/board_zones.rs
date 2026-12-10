@@ -250,7 +250,36 @@ pub(super) fn edit_options(ui: &mut egui::Ui, options: &mut Options, handle: &st
         }
         pending |= waiting;
     }
+    pending |= minimum_width(ui, handle, &mut options.min_width_nm, unit, source);
+    // Valid but probably unintended settings, such as a width that removes every spoke.
+    for warning in options.warnings() {
+        controls::warning(ui, &format!("{handle}:minimum_width_warning"), warning.message());
+    }
     pending || waiting
+}
+
+/// The optional fill minimum width: a checkbox enables it with a 0.1 mm starting value, and
+/// the length field then edits it within the shared dimension bounds. Clearing the checkbox
+/// stores 0, which turns the option off and discards any draft text. Returns whether the
+/// length field holds text that is not yet committed.
+fn minimum_width(ui: &mut egui::Ui, handle: &str, width_nm: &mut i64, unit: pcbcraft_chrome::units::Unit, source: (u64, bool)) -> bool {
+    use crate::board_panels::properties::{discard_zone_length, zone_length};
+    let key = format!("{handle}:minimum_width");
+    let mut enabled = *width_nm != 0;
+    let toggle = controls::checkbox(ui, &mut enabled, "Minimum width");
+    automation::publish(ui, &toggle, format!("{handle}:minimum_width_enabled"));
+    if !enabled {
+        if *width_nm != 0 {
+            discard_zone_length(ui, ("Minimum width", &key));
+        }
+        *width_nm = 0;
+        return false;
+    }
+    let current = if *width_nm == 0 { 100_000 } else { *width_nm };
+    ui.label("Minimum width");
+    let (next, waiting) = zone_length(ui, ("Minimum width", &key), current, unit, source);
+    *width_nm = next.unwrap_or(current);
+    waiting
 }
 
 /// Scalars commit on focus loss; stale revisions and Escape discard text without a transaction.
