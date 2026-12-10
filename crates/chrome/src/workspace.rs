@@ -1022,10 +1022,13 @@ pub fn browser_row(ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, handle: Option<
         disclosure.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(label)
     });
     if let Some(handle) = handle {
+        let mut row_target = response.clone();
         if let Some(disclosure) = &disclosure {
             crate::automation::publish(ui, disclosure, format!("{handle}:fold"));
+            // Named clicks aim at the centre, so the row's handle starts right of its arrow.
+            row_target.interact_rect.min.x = row_target.interact_rect.min.x.max(disclosure.rect.max.x);
         }
-        crate::automation::publish(ui, &response, handle);
+        crate::automation::publish(ui, &row_target, handle);
     }
     let mut fold = disclosure.is_some_and(|disclosure| disclosure.clicked());
     if let Some(open) = row.fold {
@@ -2256,6 +2259,31 @@ mod browser_row_tests {
             assert!(marks(rows[1]) > 0, "{theme:?} dark={dark}: the selected row is shown only by its label");
         }
         crate::theme::apply(&ctx, true);
+    }
+
+    /// A named click aims at a handle's centre, so a folding row's handle must not reach over
+    /// its disclosure: otherwise a deep row in a narrow Browser folds instead of activating.
+    #[test]
+    fn browser_row_handles_leave_the_disclosure_to_its_own_handle() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let draw = |ctx: &egui::Context| {
+            crate::automation::begin(ctx, true);
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_max_width(120.0);
+                let row = TreeRow { depth: 4, fold: Some(true), icon: None, label: "Pins", accessibility_label: None, tip: "", selected: false };
+                browser_row(ui, ui.make_persistent_id("row"), &row, Some("browser:sheet:pins".into()));
+            })
+            .textures_delta
+            .clear();
+            crate::automation::targets(ctx)
+        };
+        draw(&ctx);
+        let targets = draw(&ctx);
+        let rect = |name: &str| targets.iter().find(|target| target.name == name).map(|target| target.rect).unwrap_or_else(|| panic!("no {name}"));
+        let (row, fold) = (rect("browser:sheet:pins"), rect("browser:sheet:pins:fold"));
+        assert!(!fold.contains(row.center()), "the row's click point {:?} lands on its disclosure {fold:?}", row.center());
+        assert!(row.min.x >= fold.max.x, "the row handle {row:?} overlaps its disclosure {fold:?}");
     }
 
     /// Keyboard focus on a Browser row or its disclosure is drawn as an outline spanning the
