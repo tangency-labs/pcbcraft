@@ -677,6 +677,50 @@ fn clipboard_copies_leave_the_group_behind() {
     assert_eq!(copy.stitch_group, None);
 }
 
+/// Cut of a selection holding a grouped via is refused, on both entry points and alone or mixed
+/// with ungrouped copper, leaving the project, history and clipboard untouched; Move keeps the group.
+#[test]
+fn cut_refuses_grouped_vias_and_move_keeps_the_group() {
+    use crate::board::{clipboard::CUT, movement::MOVE_ITEMS};
+    let mut s = routed_fixture();
+    let group = Uuid::from_u128(0x5717_0c07);
+    let grouped = place_vias(&mut s, 2, 0);
+    let loose = place_vias(&mut s, 1, 1);
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": grouped, "group": group})).unwrap();
+    let board = view(&s).target.board;
+    let before = s.snapshot().unwrap();
+    let saved = encode_documents(&before).unwrap();
+    let (revision, undo, redo) = (s.revision(), s.undo.len(), s.redo.len());
+    for vias in [vec![grouped[0]], vec![grouped[0], grouped[1], loose[0]]] {
+        let request = json!({"board": board, "items": {"vias": vias}, "expected_revision": revision});
+        for error in [s.execute(CUT, &request).unwrap_err(), s.apply(CUT, &request).unwrap_err()] {
+            assert!(
+                matches!(&error, CommandError::InvalidParams(message) if message.contains("stitch-group membership") && message.contains("Use Move")),
+                "{error}"
+            );
+        }
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert_eq!((s.revision(), s.undo.len(), s.redo.len()), (revision, undo, redo));
+        assert_eq!(encode_documents(&s.snapshot().unwrap()).unwrap(), saved);
+    }
+    let selection = BoardSelection { vias: BTreeSet::from([grouped[0]]), ..Default::default() };
+    assert!(BoardFragment::capture(s.project().unwrap(), &selection, true).is_err());
+    assert!(BoardFragment::capture(s.project().unwrap(), &selection, false).is_ok());
+
+    // An ungrouped via still cuts.
+    let cut = s.execute(CUT, &json!({"board": board, "items": {"vias": [loose[0]]}, "expected_revision": revision})).unwrap();
+    assert!(cut["clipboard"].as_str().is_some());
+    assert!(!ids(&s).contains(&loose[0]));
+
+    // Move relocates the grouped vias with their identities and group intact.
+    let at = view(&s).vias().iter().find(|v| v.id == grouped[0]).unwrap().at;
+    run(&mut s, MOVE_ITEMS, json!({"items": {"vias": grouped}, "dx_nm": 500_000, "dy_nm": 0})).unwrap();
+    assert_eq!(view(&s).vias().iter().find(|v| v.id == grouped[0]).unwrap().at.x_nm, at.x_nm + 500_000);
+    assert!(view(&s).vias().iter().filter(|v| grouped.contains(&v.id)).all(|v| v.stitch_group == Some(group)));
+    run(&mut s, REMOVE_STITCH_GROUP, json!({"group": group})).unwrap();
+    assert!(ids(&s).is_empty());
+}
+
 /// Board diff reports stitch group additions, changes, clears and group removals cleanly.
 #[test]
 fn board_diff_reports_stitch_group_changes() {

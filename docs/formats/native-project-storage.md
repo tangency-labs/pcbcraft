@@ -511,7 +511,9 @@ openings, format 68 via protection, format 71 length-matching groups and
 format 72 solder mask stackup entries; removing or clearing the last stitch
 group returns to format 72 when a solder mask entry remains, otherwise to
 format 71 when a length-matching group remains, otherwise to format 68, 67,
-66, 65, 64, 63, 62, 61, 60 or 59 according to the remaining records. Clipboard text never carries or accepts it. See
+66, 65, 64, 63, 62, 61, 60 or 59 according to the remaining records. Clipboard
+text never carries or accepts it, and Cut refuses grouped vias rather than drop
+the member. See
 [via stitch groups](../pcb/stitch-groups.md) for the edit commands.
 
 ### Straight-via teardrop intents

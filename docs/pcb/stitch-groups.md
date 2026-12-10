@@ -9,6 +9,7 @@ A board that never had a stitch group keeps its existing format. When the last
 group of a format 77 board is cleared or removed, the next save writes the lowest
 format that still holds the remaining records, such as 72 for solder mask entries
 or 71 for length-matching groups. Copies and pastes leave
-it behind, and locked vias refuse group changes. While the board stores circular
-copper or teardrops, both commands are unavailable, as other via edits are. There
+it behind. **Cut** refuses a selection with a grouped via, because the cut would
+lose its group; use **Move** to relocate grouped vias. Locked vias refuse group
+changes. While the board stores circular copper or teardrops, both commands are unavailable, as other via edits are. There
 is no editor control for stitch groups yet; use the commands.

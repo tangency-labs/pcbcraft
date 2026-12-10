@@ -424,9 +424,8 @@ impl BoardFragment {
     /// component scope. Circuit fragments retain source sheet identities; no flattening is implicit.
     /// Selections containing zones and boards with unsupported copper are refused in full.
     /// Cut also refuses marked test points and vias with their own protection, which no board
-    /// clipboard format carries; Copy drops via protection instead. Via stitch-group membership is
-    /// not carried by the clipboard format and is cleared for both Copy and Cut, so Cut loses
-    /// stitch-group membership.
+    /// clipboard format carries; Copy drops via protection instead. Likewise Cut refuses vias in a
+    /// stitch group, whose membership no clipboard format carries; Copy leaves the group behind.
     pub fn capture(project: &Project, selection: &BoardSelection, cut: bool) -> Result<Self, CommandError> {
         if !selection.zones.is_empty() {
             return Err(invalid("Zone clipboard copying is not supported yet. Deselect zones before copying or cutting."));
@@ -454,6 +453,9 @@ impl BoardFragment {
         }
         if cut && vias.iter().any(|via| via.protection.is_some()) {
             return Err(invalid("Cut would discard via protection. Use Move to relocate protected vias."));
+        }
+        if cut && vias.iter().any(|via| via.stitch_group.is_some()) {
+            return Err(invalid("Cut would discard stitch-group membership. Use Move to relocate grouped vias."));
         }
         // No board clipboard format carries stitch groups or via protection yet: copies start
         // outside any group and follow the destination's board default rather than writing fields
