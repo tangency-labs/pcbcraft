@@ -372,16 +372,21 @@ pub(super) fn input(
         && let Some(label) = project.net_labels().iter().find(|label| label.id == id && filters.allows_net_label(label.style))
         && let Some(menu) =
             pcbcraft_chrome::menu::named_context_with_click(response, format!("canvas_menu:{}:schematic:net_label:{id}", view.0), routed, |ui| {
-                if MenuItem::new("Edit text…").show(ui) {
+                use pcbcraft_chrome::workspace::ToolIcon;
+                if MenuItem::new("Edit text…").tool_icon(ToolIcon::Text).show(ui) {
                     return Some(Click::NetLabelAction(label.clone(), Action::EditText));
                 }
-                if MenuItem::new("Move to New Sheet…").show(ui) {
+                if MenuItem::new("Move to New Sheet…").tool_icon(ToolIcon::Sheet).show(ui) {
                     return Some(Click::SplitNetLabel(label.id));
                 }
-                for (name, action) in
-                    [("Properties…", Action::Properties), ("Move", Action::Move), ("Rotate", Action::Rotate), ("Delete Net Label", Action::Delete)]
-                {
-                    if MenuItem::new(name).show(ui) {
+                for (name, icon, action) in [
+                    ("Properties…", ToolIcon::Settings, Action::Properties),
+                    ("Move", ToolIcon::Move, Action::Move),
+                    ("Rotate", ToolIcon::Rotate, Action::Rotate),
+                    ("Delete Net Label", ToolIcon::Delete, Action::Delete),
+                ] {
+                    let row = MenuItem::new(name).tool_icon(icon);
+                    if if matches!(action, Action::Delete) { row.danger() } else { row }.show(ui) {
                         return Some(Click::NetLabelAction(label.clone(), action));
                     }
                 }

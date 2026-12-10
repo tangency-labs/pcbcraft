@@ -286,15 +286,22 @@ pub(super) fn input(
         && let Some(text) = project.texts().iter().find(|text| text.id == id && filters.text)
         && let Some(menu) =
             pcbcraft_chrome::menu::named_context_with_click(response, format!("canvas_menu:{}:schematic:text:{id}", view.0), routed, |ui| {
-                for (name, key, action) in [
-                    ("Properties…", keymap.display_or_empty(crate::keymap::SCHEMATIC_EDIT), Action::Properties),
-                    ("Move", keymap.display_or_empty(crate::keymap::SCHEMATIC_MOVE), Action::Move),
-                    ("Rotate", keymap.display_or_empty(crate::keymap::SCHEMATIC_ROTATE), Action::Rotate),
-                    ("Mirror X", keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_X), Action::Mirror(MirrorAxis::Horizontal)),
-                    ("Mirror Y", keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_Y), Action::Mirror(MirrorAxis::Vertical)),
-                    ("Delete Text", "Del".to_owned(), Action::Delete),
+                use pcbcraft_chrome::workspace::ToolIcon;
+                for (name, icon, key, action) in [
+                    ("Properties…", ToolIcon::Settings, keymap.display_or_empty(crate::keymap::SCHEMATIC_EDIT), Action::Properties),
+                    ("Move", ToolIcon::Move, keymap.display_or_empty(crate::keymap::SCHEMATIC_MOVE), Action::Move),
+                    ("Rotate", ToolIcon::Rotate, keymap.display_or_empty(crate::keymap::SCHEMATIC_ROTATE), Action::Rotate),
+                    (
+                        "Mirror X",
+                        ToolIcon::Mirror,
+                        keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_X),
+                        Action::Mirror(MirrorAxis::Horizontal),
+                    ),
+                    ("Mirror Y", ToolIcon::Mirror, keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_Y), Action::Mirror(MirrorAxis::Vertical)),
+                    ("Delete Text", ToolIcon::Delete, "Del".to_owned(), Action::Delete),
                 ] {
-                    if MenuItem::new(name).shortcut(&key).show(ui) {
+                    let row = MenuItem::new(name).tool_icon(icon).shortcut(&key);
+                    if if matches!(action, Action::Delete) { row.danger() } else { row }.show(ui) {
                         return Some(Click::TextAction(text.clone(), action));
                     }
                 }

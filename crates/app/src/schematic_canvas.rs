@@ -27,7 +27,7 @@ pub(crate) use wires::{Draft, JoinTarget, LegTarget, PreviewCache, ReshapeDrag};
 
 use crate::{canvas_camera::pointer_release, preferences::Navigation};
 use egui::{Align2, FontId, Key, Painter, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, pos2, vec2};
-use pcbcraft_chrome::{MenuItem, Tokens, grid as canvas_grid, menu, theme};
+use pcbcraft_chrome::{MenuItem, Tokens, grid as canvas_grid, menu, theme, workspace::ToolIcon};
 use pcbcraft_engine::wire::Anchor;
 use pcbcraft_engine::{
     Project,
@@ -1024,11 +1024,12 @@ pub(crate) fn show(
         let picked = menu::named_context_with_click(&response, scope.clone(), routed, |ui| {
             if let Some((_, _, target, marked)) = &pin {
                 let no_connect_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_NO_CONNECT);
-                if (!marked || !group)
-                    && MenuItem::new(if *marked { "Delete" } else { "Mark no connect" })
-                        .shortcut(if *marked { "Del" } else { no_connect_key.as_str() })
-                        .show(ui)
-                {
+                let row = if *marked {
+                    MenuItem::new("Delete").tool_icon(ToolIcon::Delete).shortcut("Del").danger()
+                } else {
+                    MenuItem::new("Mark no connect").tool_icon(ToolIcon::NoConnect).shortcut(no_connect_key.as_str())
+                };
+                if (!marked || !group) && row.show(ui) {
                     return Some(Click::NoConnect(target.clone(), !marked));
                 }
                 if *marked && !group {
@@ -1038,6 +1039,7 @@ pub(crate) fn show(
             }
             if target.is_some() && choices.len() > 1 {
                 if let Some(chosen) = MenuItem::new("Select symbol")
+                    .tool_icon(ToolIcon::Select)
                     .submenu(ui, |ui| {
                         let tokens = Tokens::get();
                         let height = tokens.control_height + tokens.space_2;
@@ -1078,7 +1080,12 @@ pub(crate) fn show(
                 {
                     return Some(click);
                 }
-                return MenuItem::new("Delete selected items").shortcut("Del").show(ui).then_some(Click::DeleteItems);
+                return MenuItem::new("Delete selected items")
+                    .tool_icon(ToolIcon::Delete)
+                    .shortcut("Del")
+                    .danger()
+                    .show(ui)
+                    .then_some(Click::DeleteItems);
             }
             if let Some(leg) = leg.clone() {
                 return wire_menu(ui, &painter, rect, camera, leg, grab, keymap);
@@ -1093,21 +1100,31 @@ pub(crate) fn show(
             let mirror_y_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_Y);
             let edit_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_EDIT);
             let rows = [
-                ("Grab (keep connected)", grab_key.as_str(), SymbolAction::Grab),
-                ("Disconnect and Move", move_key.as_str(), SymbolAction::DisconnectMove),
-                ("Rotate", rotate_key.as_str(), SymbolAction::Rotate),
-                ("Mirror Horizontally", mirror_x_key.as_str(), SymbolAction::Mirror(pcbcraft_engine::schematic::MirrorAxis::Horizontal)),
-                ("Mirror Vertically", mirror_y_key.as_str(), SymbolAction::Mirror(pcbcraft_engine::schematic::MirrorAxis::Vertical)),
-                ("Edit Fields…", edit_key.as_str(), SymbolAction::EditFields),
-                ("Assign Footprint…", "", SymbolAction::AssignFootprint),
-                ("Delete", "Del", SymbolAction::Delete),
+                ("Grab (keep connected)", ToolIcon::Move, grab_key.as_str(), SymbolAction::Grab),
+                ("Disconnect and Move", ToolIcon::Move, move_key.as_str(), SymbolAction::DisconnectMove),
+                ("Rotate", ToolIcon::Rotate, rotate_key.as_str(), SymbolAction::Rotate),
+                (
+                    "Mirror Horizontally",
+                    ToolIcon::Mirror,
+                    mirror_x_key.as_str(),
+                    SymbolAction::Mirror(pcbcraft_engine::schematic::MirrorAxis::Horizontal),
+                ),
+                (
+                    "Mirror Vertically",
+                    ToolIcon::Mirror,
+                    mirror_y_key.as_str(),
+                    SymbolAction::Mirror(pcbcraft_engine::schematic::MirrorAxis::Vertical),
+                ),
+                ("Edit Fields…", ToolIcon::Settings, edit_key.as_str(), SymbolAction::EditFields),
+                ("Assign Footprint…", ToolIcon::Footprint, "", SymbolAction::AssignFootprint),
+                ("Delete", ToolIcon::Delete, "Del", SymbolAction::Delete),
             ];
-            rows.into_iter().find_map(|(label, key, action)| {
-                MenuItem::new(label)
+            rows.into_iter().find_map(|(label, icon, key, action)| {
+                let row = MenuItem::new(label)
+                    .tool_icon(icon)
                     .shortcut(key)
-                    .enabled(action != SymbolAction::AssignFootprint || project.board_target().is_some())
-                    .show(ui)
-                    .then(|| Click::Edit(action, id.clone()))
+                    .enabled(action != SymbolAction::AssignFootprint || project.board_target().is_some());
+                if action == SymbolAction::Delete { row.danger() } else { row }.show(ui).then(|| Click::Edit(action, id.clone()))
             })
         });
         if let Some(click) = picked.and_then(|shown| shown.inner) {
@@ -1348,17 +1365,17 @@ fn wire_menu(
     keymap: &crate::keymap::Keymap,
 ) -> Option<Click> {
     let grab_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_GRAB);
-    if MenuItem::new("Grab").shortcut(&grab_key).enabled(grab.is_some()).show(ui) {
+    if MenuItem::new("Grab").tool_icon(ToolIcon::Move).shortcut(&grab_key).enabled(grab.is_some()).show(ui) {
         return grab.map(Click::GrabReshape);
     }
     let rows = [
-        (MenuItem::new("Slice").enabled(leg.split.is_some()), WireAction::Slice),
-        (MenuItem::new("Break").enabled(leg.breakable), WireAction::Break),
-        (MenuItem::new("Heal Wire"), WireAction::Heal),
-        (MenuItem::new("Clean Up Wire…"), WireAction::CleanUp),
-        (MenuItem::new("Delete Segment").shortcut("Del"), WireAction::DeleteSegment),
-        (MenuItem::new("Delete Wire"), WireAction::Delete),
-        (MenuItem::new("Select Wire"), WireAction::SelectWire),
+        (MenuItem::new("Slice").tool_icon(ToolIcon::Slice).enabled(leg.split.is_some()), WireAction::Slice),
+        (MenuItem::new("Break").tool_icon(ToolIcon::Break).enabled(leg.breakable), WireAction::Break),
+        (MenuItem::new("Heal Wire").tool_icon(ToolIcon::Heal), WireAction::Heal),
+        (MenuItem::new("Clean Up Wire…").tool_icon(ToolIcon::Heal), WireAction::CleanUp),
+        (MenuItem::new("Delete Segment").tool_icon(ToolIcon::Delete).shortcut("Del").danger(), WireAction::DeleteSegment),
+        (MenuItem::new("Delete Wire").tool_icon(ToolIcon::Delete).danger(), WireAction::Delete),
+        (MenuItem::new("Select Wire").tool_icon(ToolIcon::Select), WireAction::SelectWire),
     ];
     let mut hovered = None;
     let mut picked = None;

@@ -747,7 +747,13 @@ impl Tree<'_> {
                     if MenuItem::new("Rename Sheet…").named(&format!("{menu}:rename_sheet")).show(ui) {
                         self.picked = Some(Action::ManageSheet { command: pcbcraft_engine::sheets::RENAME_SHEET, sheet: Some(sheet) });
                     }
-                    if MenuItem::new("Delete Sheet…").named(&format!("{menu}:delete_sheet")).enabled(self.sheet_count > 1).show(ui) {
+                    if MenuItem::new("Delete Sheet…")
+                        .named(&format!("{menu}:delete_sheet"))
+                        .tool_icon(ToolIcon::Delete)
+                        .danger()
+                        .enabled(self.sheet_count > 1)
+                        .show(ui)
+                    {
                         self.picked = Some(Action::ManageSheet { command: pcbcraft_engine::sheets::DELETE_SHEET, sheet: Some(sheet) });
                     }
                     if let Some(page) = self.sheets.iter().find(|row| row.target == sheet).and_then(|row| row.page) {

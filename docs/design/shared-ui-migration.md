@@ -149,6 +149,9 @@ The chrome menu adapter uses the kit's popup frame and menu row widget in
 File, Help, context menus, submenus and ribbon dropdowns. The kit measures rows,
 paints labels, shortcuts and check marks, and reports their accessible state.
 PCBcraft supplies its command glyphs, popup placement and action handlers.
+Canvas context menu rows show the same glyph as the ribbon command they repeat.
+Rows that remove work, such as Delete, use the kit's danger row style
+(`MenuItem::danger`): the label, shortcut and glyph take the error ink.
 The application clears the shared widget geometry registry at the start of
 each frame before drawing the primary and detached views.
 

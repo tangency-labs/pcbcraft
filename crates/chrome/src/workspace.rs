@@ -1378,8 +1378,18 @@ pub fn ribbon_separator(ui: &mut Ui) {
 }
 
 /// Paint a ribbon glyph in a menu row's leading column.
-pub(crate) fn paint_menu_glyph(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: f32) {
-    paint_icon(p, icon, center, size, Tokens::get(), true);
+/// With `danger`, every line and accent role is drawn in that ink, and a pinned Craft master
+/// uses the toolkit's own danger finish, so a destructive row's glyph matches its label.
+pub(crate) fn paint_menu_glyph(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: f32, danger: Option<Color32>) {
+    match (icon, danger) {
+        (_, None) => paint_icon(p, icon, center, size, Tokens::get(), true),
+        (ToolIcon::Shared(name), Some(_)) => solidcraft_ui_kit::icons::paint_danger(p, Rect::from_center_size(center, vec2(size, size)), name, 1.0),
+        (_, Some(ink)) => {
+            let t = Tokens::get();
+            let t = Tokens { icon_ink: ink, icon_line: ink, icon_active_1: ink, icon_active_2: ink, icon_active_3: ink, ..t };
+            paint_icon(p, icon, center, size, t, true);
+        }
+    }
 }
 
 /// Paint the sheet path beside the visible Browser, or at the canvas's left inset when the

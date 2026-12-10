@@ -81,15 +81,15 @@ impl VertexMenu {
         {
             return None;
         }
-        use pcbcraft_chrome::menu::MenuItem;
+        use pcbcraft_chrome::{menu::MenuItem, workspace::ToolIcon};
         if let Some(vertex) = self.action.vertex() {
-            if MenuItem::new("Chamfer corner…").show(ui) {
+            if MenuItem::new("Chamfer corner…").tool_icon(ToolIcon::Chamfer).show(ui) {
                 return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: Some(vec![vertex]) });
             }
-            if MenuItem::new("Chamfer all corners…").show(ui) {
+            if MenuItem::new("Chamfer all corners…").tool_icon(ToolIcon::Chamfer).show(ui) {
                 return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: None });
             }
-        } else if MenuItem::new("Chamfer corners…").show(ui) {
+        } else if MenuItem::new("Chamfer corners…").tool_icon(ToolIcon::Chamfer).show(ui) {
             return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: None });
         }
         None

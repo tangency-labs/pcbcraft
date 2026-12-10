@@ -452,6 +452,8 @@ pub struct RowMenuItem<'a> {
     pub shortcut: &'a str,
     /// Draw a divider above this item.
     pub separated: bool,
+    /// Mark an item that removes work, such as Delete pin, with the shared menu's danger ink.
+    pub danger: bool,
 }
 
 /// What an [`edit_table`] reports after a frame.
@@ -569,7 +571,8 @@ fn row_context_menu(ui: &Ui, row: &egui::Response, handle: &str, key: &str, item
                     crate::menu::separator(ui);
                 }
                 let handle = format!("{scope}:{}", item.key);
-                if crate::MenuItem::new(item.label).shortcut(item.shortcut).named(&handle).show(ui) {
+                let row = crate::MenuItem::new(item.label).shortcut(item.shortcut).named(&handle);
+                if if item.danger { row.danger() } else { row }.show(ui) {
                     picked = Some(index);
                 }
             }
