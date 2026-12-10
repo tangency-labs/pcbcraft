@@ -134,7 +134,7 @@ impl<'a> RetainContext<'a> {
     /// a wholly absorbed unnamed network (not split into another result) without authored net
     /// intent, class bindings, appearance overrides or external references (pairs, ambiguity
     /// branches, working-voltage references, zones, explicit vias or matching groups). Joins
-    /// between two named nets, two unnamed nets, any splitting parent, or any unnamed net with
+    /// between two named nets, two unnamed nets, any splitting unnamed parent, or any unnamed net with
     /// authored state or external references remain real merges and receive a fresh ID with
     /// lineage to all sources.
     fn source(&mut self, after_index: usize, parents: &[usize]) -> Option<&'a Record> {
