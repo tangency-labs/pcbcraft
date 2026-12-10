@@ -3700,7 +3700,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "mode",
                 required: false,
-                summary: "Use highlight, walkaround, shove or shove_vias for a connected drag of up to 256 segments. Track shove and collision-warning drags can run with pours enabled.",
+                summary: "Use highlight, walkaround, shove or shove_vias for a connected drag of up to 256 segments. Every mode runs with pours enabled; a via touching a pour of its own net stays fixed.",
                 kind: ParamKind::DragMode,
             },
             Param {
@@ -4255,7 +4255,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "mode",
                 required: false,
-                summary: "walkaround (default) detours, highlight shows a blocked path at collisions, shove moves eligible tracks, and shove_vias also moves eligible through vias when pours are removed or the board has no zones",
+                summary: "walkaround (default) detours, highlight shows a blocked path at collisions, shove moves eligible tracks, and shove_vias also moves eligible through vias, except a via touching current filled copper of its own net",
                 kind: ParamKind::RouteMode,
             },
             Param {
