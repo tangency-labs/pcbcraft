@@ -94,17 +94,20 @@ pub fn is_read_command(id: &str) -> bool {
             | netlist::EXPORT_BOARD_NETLIST
             | PREVIEW_UPDATE
             | CANCEL_UPDATE
+            | board::back_annotation::PREVIEW_REFERENCE_RENAME
             | PREVIEW_BOARD_SETUP
             | CANCEL_BOARD_SETUP_PREVIEW
             | INSPECT_LAYER_GROUPS
             | PREVIEW_ASSEMBLY_PROFILE
             | board::class_rules::ROUTE_RULES
+            | board::replication::MATCH_BLOCK_TARGETS
             | board::region::INSPECT_REGION
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_report::PLACEMENT_REPORT
             | board::route_length::MEASURE_ROUTES
+            | board::route_length::MEASURE_SIGNAL_PATH
             | board::route::PLAN_ROUTE
             | board::route_quality::ROUTE_QUALITY
             | board::fill::INSPECT_FILL
@@ -139,6 +142,7 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::PARSE_QUANTITY
             | sources::PREVIEW_PIN_REMAP
             | sources::PREVIEW_PIN_TABLE
+            | sources::CHECK_LAND_PATTERN_DEVIATION
             | sources::PREVIEW_FOOTPRINT_REVISION
             | sources::PREPARE_PART_PUBLICATION
             | sources::PREPARE_PUBLICATION

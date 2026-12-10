@@ -1043,11 +1043,51 @@ loaded libraries, part names/IDs and manufacturer/MPN metadata. The number of na
 sources is not capped; each source keeps its bounds of 8,192 files and 32 MiB,
 with the existing 1 MiB per-file limit, within the 1 GiB total described above.
 
-Expanded Parts Catalog results use a dense table with Part, Default value and
-Library source columns, with the selected symbol and package details on the
-right. The four tile-size buttons remain confined to the compact panel. The
-preview divider is draggable and its width is saved independently of the dialog
-size; the initial preview is narrower so additional results fit beside it.
+The Parts Catalog is one list with one row per reusable part. Expanded results
+use a dense table with Part, Default value and Library source columns, with the
+selected symbol and package details on the right. A part's orderable
+manufacturer parts are its options in the details pane's **Manufacturer part**
+dropdown; parts and symbols without one stay listed and place as before. Search
+also matches the MPN, manufacturer, name, package and specification text of a
+part's options. When the search is exactly one option's MPN, ignoring case,
+that part is selected with the option and its package chosen, and Place binds
+both, as the Package and Manufacturer part dropdowns do. No column gets narrower
+than its heading: when the side panel or the preview takes the room, the results
+table scrolls sideways. In the details on the right, a specification value too
+long for one line wraps inside the panel, and the labels keep one column.
+
+**Filters…** opens a menu in both presentations. **Sort by library** (the
+default) groups the list by library and keeps each library's order; **Sort by
+part name** orders it by name. **Has manufacturer parts**
+narrows it to parts with at least one orderable option; the category counts and
+the categories shown follow the same rule. **P** (Power) clears it, because power
+symbols have no orderable option, and keeps the saved placement filters. Below them, **Use
+placement filters**, **Require manufacturer and MPN** and **Require footprint
+and pin map** are the saved Preferences → Libraries placement filters above;
+changing one there saves it. **Library preferences…** opens that page for the
+category and typed parameter filters. A row stays listed while at least one of
+its placement choices meets the active filters, and only the orderable options
+that meet them are listed, searched or selected by an exact MPN, so a search
+cannot bypass them. When manufacturer and MPN are required, Place stays disabled
+until an eligible orderable option is chosen.
+
+A **Categories** list above **Libraries** shows **All categories**, every loaded
+category name that has rows, with its row count, and, when some rows have no
+category, **Uncategorized**. The list, and the **Category** dropdown of compact
+and narrow catalogs, appear only when at least one loaded library has a category
+record; libraries with none, such as the bundled starter symbols, show no
+category choice. A category with no rows, Uncategorized included, is hidden
+unless it is the current choice, and the header counts the categories shown. The
+current choice stays chosen with a zero count when its rows go, also when the last
+library that defines it is removed. Categories with the
+same name in different libraries merge into one row. Each category and library
+row stays on one line: a long name ends in an ellipsis and the count stays
+beside it. The category and library choices combine. Compact and narrow
+catalogs show the categories as a **Category** dropdown. The four tile-size
+buttons remain confined to the compact panel. The side panel's right edge and
+the preview divider are draggable, and both widths are saved independently of
+the dialog size; the side panel is 180 to 640 points wide, and the initial
+preview is narrower so additional results fit beside it.
 
 Live MCP uses `app.set_preferences` for the same discovery settings:
 `builtin_basic_components`, `builtin_power` and an optional complete

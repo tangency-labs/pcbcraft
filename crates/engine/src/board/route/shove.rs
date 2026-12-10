@@ -421,20 +421,22 @@ pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize
         ..request.clone()
     };
     let mut picker = super::walkaround::Walker::new(query, &start, budget, progress.clone())?;
-    let rejected = match picker.displacement_anchor(point).await {
-        Ok(true) => None,
-        Ok(false) => Some((Outcome::Blocked { last_legal: request.head }, true)),
-        Err(super::walkaround::Stop::Exhausted) => Some((Outcome::Incomplete, false)),
+    let rejected = match picker.displacement_pickup(point).await {
+        Ok((true, _)) => None,
+        Ok((false, blocker)) => Some((Outcome::Blocked { last_legal: request.head }, true, blocker)),
+        Err(super::walkaround::Stop::Exhausted) => Some((Outcome::Incomplete, false, None)),
         Err(super::walkaround::Stop::Failed(error)) => return Err(error),
     };
-    if let Some((outcome, start_blocked)) = rejected {
+    if let Some((outcome, start_blocked, start_blocker)) = rejected {
         return Ok(Plan {
             adjusted_target: None,
             start_blocked,
+            start_blocker,
             via_moves: Vec::new(),
             replacements: Vec::new(),
             shove: Some(ShoveStats::default()),
             points: vec![request.head],
+            narrowed: None,
             outcome,
             blocker: None,
             collisions: Default::default(),
@@ -447,10 +449,12 @@ pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize
             return Ok(Plan {
                 adjusted_target: None,
                 start_blocked: false,
+                start_blocker: None,
                 via_moves: Vec::new(),
                 replacements: Vec::new(),
                 shove: Some(ShoveStats::default()),
                 points: vec![request.head],
+                narrowed: None,
                 outcome: Outcome::Incomplete,
                 blocker: None,
                 collisions: Default::default(),
@@ -461,7 +465,6 @@ pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize
     };
     let pickup = pickup(query, request)?;
     if request.mode == Mode::ShoveVias
-        && !query.authority().view().is_some_and(crate::board::route::has_enabled_zone_pours)
         && let Some(plan) = joints::Motion::route(query, &chains, request, &pickup, budget, progress.clone()).await?
     {
         return Ok(plan);
@@ -628,9 +631,11 @@ impl<'a> Search<'a> {
                 }
                 Approach::Drag(points) => Plan {
                     points,
+                    narrowed: None,
                     outcome: Outcome::Reached,
                     adjusted_target: None,
                     start_blocked: false,
+                    start_blocker: None,
                     replacements: Vec::new(),
                     via_moves: Vec::new(),
                     shove: None,
@@ -732,10 +737,12 @@ impl<'a> Search<'a> {
         Ok(Plan {
             adjusted_target: None,
             start_blocked: false,
+            start_blocker: None,
             via_moves: Vec::new(),
             replacements: Vec::new(),
             shove: Some(stats),
             points: vec![request.head],
+            narrowed: None,
             outcome: if incomplete { Outcome::Incomplete } else { Outcome::Blocked { last_legal: request.head } },
             blocker: if incomplete { None } else { blocker },
             collisions: Default::default(),
@@ -773,10 +780,12 @@ impl<'a> Search<'a> {
                     return Ok(Plan {
                         adjusted_target: None,
                         start_blocked: false,
+                        start_blocker: None,
                         via_moves: Vec::new(),
                         replacements: Vec::new(),
                         shove: None,
                         points: vec![request.head],
+                        narrowed: None,
                         outcome: Outcome::Incomplete,
                         blocker: None,
                         collisions: Default::default(),
@@ -794,10 +803,12 @@ impl<'a> Search<'a> {
             Err(super::walkaround::Stop::Exhausted) => Ok(Plan {
                 adjusted_target: None,
                 start_blocked: false,
+                start_blocker: None,
                 via_moves: Vec::new(),
                 replacements: Vec::new(),
                 shove: None,
                 points: vec![request.head],
+                narrowed: None,
                 outcome: Outcome::Incomplete,
                 blocker: None,
                 collisions: Default::default(),

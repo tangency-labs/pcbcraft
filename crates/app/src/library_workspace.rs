@@ -240,7 +240,7 @@ impl PcbApp {
         // Assistant focus only withholds editing keys, so Ctrl+, below stays available.
         #[cfg(not(target_arch = "wasm32"))]
         if main {
-            self.assistant_shortcuts(&ctx);
+            self.assistant_shortcuts(&ctx, &crate::keymap::inactive_outside_editors());
         }
         let had_dialog = !matches!(self.dialog, Dialog::None);
         let enabled = !had_dialog && !self.files.busy() && !self.project_action_pending();
@@ -250,6 +250,8 @@ impl PcbApp {
         let mut picked = crate::Utilities::default();
         let assistant = self.assistant_toolbar();
         let update = self.update_version_owned();
+        let preferences_shortcut = self.keymap.display_or_empty(crate::keymap::FILE_PREFERENCES);
+        let assistant_shortcut = self.keymap.display_or_empty(crate::keymap::ASSISTANT_TOGGLE);
         shell::app_bar(
             ui,
             Some(title),
@@ -260,7 +262,7 @@ impl PcbApp {
                 menu::file(ui, |ui| self.file_menu(ui));
             },
             |_| {},
-            |ui, width| picked = crate::utilities(ui, width, assistant, update.as_deref()),
+            |ui, width| picked = crate::utilities(ui, width, assistant, update.as_deref(), &preferences_shortcut, &assistant_shortcut),
         );
         if home {
             self.show_home();
@@ -270,11 +272,13 @@ impl PcbApp {
         }
         self.apply_utilities(&ctx, picked);
         if enabled && matches!(self.dialog, Dialog::None) && ctx.input(|input| input.focused) && !ctx.egui_wants_keyboard_input() {
+            // No editor runs in the catalog, so editor bindings never block these application chords.
+            let inactive = crate::keymap::inactive_outside_editors();
             #[cfg(not(target_arch = "wasm32"))]
-            if ctx.input_mut(|input| input.consume_shortcut(&crate::COMMAND_SEARCH)) {
+            if self.keymap.consume_ignoring(&ctx, crate::keymap::FILE_COMMAND_SEARCH, &inactive) {
                 self.open_command_search(&ctx);
             }
-            if ctx.input_mut(|input| input.consume_shortcut(&crate::COMMAND_COMMA)) {
+            if self.keymap.consume_ignoring(&ctx, crate::keymap::FILE_PREFERENCES, &inactive) {
                 self.open_preferences();
             } else {
                 self.project_file_shortcuts(&ctx);
@@ -403,12 +407,13 @@ impl PcbApp {
             updates_refusal.unwrap_or("Review library updates"),
             self.session.project().is_some() && updates_refusal.is_none(),
         );
+        let search = self.command_search_shortcut();
         let response = workspace::ribbon(
             ui,
             "Parts Library",
             &["Manage", "View"],
             &mut tab,
-            workspace::Workspaces { entries: &entries, ..crate::WORKSPACES },
+            workspace::Workspaces { entries: &entries, search: search.as_deref(), ..crate::WORKSPACES },
             &[],
             |ui, shown| {
                 let rows = if shown == 0 { &tools[..] } else { &layouts[..] };
