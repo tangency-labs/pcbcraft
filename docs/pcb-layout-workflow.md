@@ -228,15 +228,15 @@ use the open board geometry, including edits before Save.
 | Slice | Stored formats | Stored |
 | --- | --- | --- |
 | 1. Footprint moves carry copper | none | — |
-| 2. Board rules (implemented) | board/59–/68, /76 | Board-scoped rule records |
+| 2. Board rules (implemented) | board/59–/68, /71, /72, /76 | Board-scoped rule records |
 | 2. Net classes (implemented) | project/20 for definitions; project/21 with bindings; instances/3 for board-owned bindings | Project class definitions and assignments to persistent net IDs; consumers add no saved vocabulary |
 | 3. Clearance while routing | none | — |
-| 4. Zones | board/59–/68, /76 | Zone outlines and connection-removal settings; fills are not stored |
+| 4. Zones | board/59–/68, /71, /72, /76 | Zone outlines and connection-removal settings; fills are not stored |
 | 5. Push-and-shove | none | — |
-| Placed-footprint lock metadata | [board/59–/68, /76](formats/native-project-storage.md#placed-footprint-lock-metadata) | Optional placement lock flags |
-| Named layer groups | [board/59–/68, /76](formats/native-project-storage.md#named-layer-groups) | Authored named groups |
+| Placed-footprint lock metadata | [board/59–/68, /71, /72, /76](formats/native-project-storage.md#placed-footprint-lock-metadata) | Optional placement lock flags |
+| Named layer groups | [board/59–/68, /71, /72, /76](formats/native-project-storage.md#named-layer-groups) | Authored named groups |
 
-Current saves use board/59–/68 or /76 according to board features (59 by default, 60 with pad overrides, 61 with board-only footprints, 62 with filled silkscreen polygons, 63 with zone holes, 64 with copper-pour keepouts, 65 with standalone silkscreen text, 66 with local nets, 67 with windowed paste openings, 68 with via protection, or 76 with drawing arcs), even when no zone uses connection-based island removal. Board/43 and earlier supported boards load with the option off and
+Current saves use board/59–/68, /71, /72 or /76 according to board features (59 by default, 60 with pad overrides, 61 with board-only footprints, 62 with filled silkscreen polygons, 63 with zone holes, 64 with copper-pour keepouts, 65 with standalone silkscreen text, 66 with local nets, 67 with windowed paste openings, 68 with via protection, 71 with length-matching groups, 72 with solder mask entries, or 76 with drawing arcs), even when no zone uses connection-based island removal. Board/43 and earlier supported boards load with the option off and
 adopt the current format for their contents on Save. Subsequent no-op saves preserve current bytes. See the
 [native board format](formats/native-project-storage.md#current-board-records).
 
