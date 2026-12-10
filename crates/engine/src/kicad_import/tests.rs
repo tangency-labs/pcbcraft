@@ -1759,7 +1759,8 @@ fn global_label_shapes_import_and_survive_reopen() {
 /// Imports that worked before #1029 still give the same bytes. Each committed fixture, each
 /// committed board with the divider, and a small hierarchy are imported and packed, and the
 /// SHA-256 of each result ("refused" for a refusal) is compared with `fixture_digests.txt`,
-/// recorded from the code before #1029. Run with `PCBCRAFT_BLESS_IMPORT_DIGESTS=1` to rewrite
+/// recorded from the code before #1029, except `notes-kicad10.kicad_sch`, recorded after #897
+/// kept imported notes' line breaks. Run with `PCBCRAFT_BLESS_IMPORT_DIGESTS=1` to rewrite
 /// that record instead; do so only on the code whose output is the reference.
 #[test]
 fn existing_fixtures_import_byte_identical() {
