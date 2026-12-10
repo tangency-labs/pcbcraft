@@ -1755,6 +1755,12 @@ mod live {
                 kind: Kind::Integer { min: 1, max: i64::MAX, step: 1 },
             }],
         },
+        WindowCommand {
+            id: crate::kicad_import_ui::CLOSE_REPORT,
+            title: "Close import report",
+            summary: "Close the completed or failed KiCad import report, as its Close button does, without UI input or window focus. The imported project, revision and history are unchanged. Refused when no import report is open.",
+            params: &[],
+        },
     ];
 
     /// Every window command, described for live discovery.
@@ -2788,6 +2794,7 @@ mod live {
                     self.begin_kicad_import(crate::project_files::KiCadInput::Paths { source: path, board }, ctx)?;
                 }
                 ("file.abandon", _, _) => self.stop_waiting_for_file(params["operation"].as_u64())?,
+                (crate::kicad_import_ui::CLOSE_REPORT, _, _) => self.close_kicad_import_report()?,
                 ("file.open_example", _, _) => {
                     // As with file.open, a live client saves first instead of answering the GUI's question.
                     if self.files.dirty(&self.session) {

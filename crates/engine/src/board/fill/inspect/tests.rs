@@ -115,7 +115,7 @@ fn geometry_matches_the_fill_model_and_is_read_only() {
 fn zone_filter_selects_named_zones_and_refuses_unknown_ones() {
     let mut s = poured(two_zones());
     let [front, back] = copper_layers(&s).try_into().unwrap();
-    let id_on = |layer| view(&s).zones().iter().find(|zone| zone.layer == layer).unwrap().id;
+    let id_on = |layer| view(&s).zones().iter().find(|zone| zone.on_layer(layer)).unwrap().id;
     let (front_zone, back_zone) = (id_on(front), id_on(back));
     let all = s.execute(INSPECT_FILL, &json!({"geometry":true})).unwrap();
     assert_eq!(all["zone_fill"]["result"]["geometry"]["zones"].as_array().unwrap().len(), 2);

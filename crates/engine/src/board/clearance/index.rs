@@ -1,5 +1,7 @@
 //! Immutable local-query acceleration. Shape predicates and layer membership stay outside it.
+use super::routing::RouteBatch;
 use geo_index::rtree::{RTree, RTreeBuilder, RTreeIndex, sort::HilbertSort};
+use std::{collections::BTreeSet, ops::Range};
 
 /// Small boards retain a contiguous scan; larger boards use packed Hilbert ordering.
 /// Copper connectivity shares it to find candidate touching pairs.
@@ -36,6 +38,50 @@ impl Tree {
                     .collect();
                 ids.sort_unstable();
                 ids
+            }
+        }
+    }
+
+    /// Traverse the same packed tree, yielding on visited nodes (including rejected nodes),
+    /// not just on hits. A match and its callback count as part of the same unit.
+    async fn visit(&self, bounds: [f64; 4], clearance: f64, batch: &mut RouteBatch, mut hit: impl FnMut(usize)) {
+        match self {
+            Self::Linear(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    batch.visit().await;
+                    if super::near_bounds(bounds, *item, clearance) {
+                        hit(i);
+                    }
+                }
+            }
+            Self::Packed(tree) => {
+                let boxes = tree.boxes();
+                let indices = tree.indices();
+                let levels = tree.level_bounds();
+                let leaves = tree.num_items() as usize * 4;
+                // The dependency's public layout is bottom-up: the last box is the root;
+                // a branch index points to its first child, a leaf index to the source.
+                let mut stack: Vec<Range<usize>> = std::iter::once(boxes.len() - 4..boxes.len()).collect();
+                while let Some(range) = stack.last_mut() {
+                    if Range::is_empty(range) {
+                        stack.pop();
+                        continue;
+                    }
+                    batch.visit().await;
+                    let pos = range.start;
+                    range.start += 4;
+                    let item = [boxes[pos], boxes[pos + 1], boxes[pos + 2], boxes[pos + 3]];
+                    if !super::near_bounds(bounds, item, clearance) {
+                        continue;
+                    }
+                    let index = indices.get(pos / 4);
+                    if pos < leaves {
+                        hit(index);
+                    } else {
+                        let end = levels[levels.partition_point(|&end| end <= index)];
+                        stack.push(index..end.min(index + usize::from(tree.node_size()) * 4));
+                    }
+                }
             }
         }
     }
@@ -93,6 +139,30 @@ impl Index {
         self.spanning.append(bounds, clearance, &mut ids);
         ids.sort_unstable();
         ids.dedup();
+        ids
+    }
+
+    /// Keep route candidates in the same stable order without an uninterruptible final sort.
+    pub(super) async fn route_candidates(
+        &self,
+        bounds: [f64; 4],
+        clearance: f64,
+        layers: &[uuid::Uuid],
+        batch: &mut RouteBatch,
+        items: &[super::Object],
+    ) -> BTreeSet<usize> {
+        let mut ids = BTreeSet::new();
+        for group in layers.iter().filter_map(|layer| self.single.get(layer)).chain(std::iter::once(&self.spanning)) {
+            group
+                .tree
+                .visit(bounds, clearance, batch, |i| {
+                    let index = group.source[i];
+                    if super::share_layers(layers, &items[index].layers) {
+                        ids.insert(index);
+                    }
+                })
+                .await;
+        }
         ids
     }
 }

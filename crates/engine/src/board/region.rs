@@ -384,11 +384,11 @@ fn select<'v>(
         }
     }
     if request.wants("zones") {
-        for zone in view.zones().iter().filter(|z| layer.is_none_or(|l| z.layer == l)) {
+        for zone in view.zones().iter().filter(|z| layer.is_none_or(|l| z.on_layer(l))) {
             let Some(b) = points_box(zone.points.iter().copied()) else { continue };
             if rect.meets(b) {
                 out.push(Box::new(move || {
-                    let mut value = serde_json::to_value(zone).unwrap_or(Value::Null);
+                    let mut value = zone.inspect();
                     value["kind"] = json!("zone");
                     value["net_state"] = json!(view.zone_net_state(zone.net));
                     value["copper_bounds"] = box_json(b);

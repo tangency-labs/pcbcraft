@@ -69,9 +69,22 @@ pub(crate) struct RoutedGraph {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum NodeKey {
     Pad(String),
-    ViaLayer { via: Uuid, layer: Uuid },
-    Point { layer: Uuid, x: i64, y: i64 },
-    Zone { zone: Uuid, island: usize },
+    ViaLayer {
+        via: Uuid,
+        layer: Uuid,
+    },
+    Point {
+        layer: Uuid,
+        x: i64,
+        y: i64,
+    },
+    /// One retained island of a zone's fill on one layer; a zone on several layers has
+    /// separate islands per layer.
+    Zone {
+        zone: Uuid,
+        layer: Uuid,
+        island: usize,
+    },
 }
 
 /// One interior contact point recorded to split a straight track.
@@ -515,7 +528,7 @@ pub(crate) fn topology(view: BoardView<'_>, membership: usize, persistent_net: O
     // track with no endpoint inside the island crosses it, which the ideal-node
     // model cannot place, so it becomes a named reason.
     for (zone, island, contacts) in zone_joins {
-        let zone_node = builder.node(NodeKey::Zone { zone: zone.id, island });
+        let zone_node = builder.node(NodeKey::Zone { zone: zone.id, layer: zone.layer, island });
         let Some(record) = zone.islands.get(island) else { continue };
         for contact in contacts {
             let item = &geometry.items[contact];

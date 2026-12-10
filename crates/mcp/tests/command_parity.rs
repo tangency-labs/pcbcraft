@@ -663,7 +663,7 @@ fn board_cases(coverage: &mut Coverage) {
                 Payload("back_annotation_preview"),
                 json!({"board":board,"footprint":footprint,"reference":"R50","expected_revision":null}),
             ),
-            // An applied path edit allocates fresh track IDs that both replies and the UUID-sorted
+            // Applied path edits allocate fresh track IDs that both replies and the UUID-sorted
             // track list expose, so compare the dry runs: same validation and report, no edit.
             (
                 "pcb.replace_track_path",
@@ -694,6 +694,13 @@ fn board_cases(coverage: &mut Coverage) {
                 "pcb.set_silkscreen",
                 Edit,
                 json!({"settings":{"text_height_nm":1_100_000,"stroke_width_nm":150_000,"pad_clearance_nm":250_000},"expected_revision":null}),
+            ),
+            // The 5 mm track holds two bumps at 0.25 mm spacing; they rise toward +y, clear of
+            // the board edge and the footprint.
+            (
+                "pcb.tune_track_length",
+                Payload("tune_track_length"),
+                json!({"track":track,"add_length_nm":2_000_000,"amplitude_max_nm":1_500_000,"spacing_nm":250_000,"side":"right","dry_run":true,"expected_revision":null}),
             ),
         ],
     );

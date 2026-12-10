@@ -577,13 +577,32 @@ impl<'a> BoardView<'a> {
     /// includes the placement's stored `locked` flag, not an edit-permission decision.
     /// Accepted terminal membership is indexed once per traversal from this snapshot.
     pub fn footprints(self) -> impl Iterator<Item = FootprintView<'a>> {
-        self.footprints_range(0, usize::MAX)
+        self.resolve_footprints(self.project.board.footprints().iter())
     }
 
     /// Resolve a bounded placement range without constructing skipped footprint graphics.
-    /// A resumable checker retains its stable range under one immutable snapshot.
-    pub(super) fn footprints_range(self, start: usize, count: usize) -> impl Iterator<Item = FootprintView<'a>> {
-        self.resolve_footprints(self.project.board.footprints().iter().skip(start).take(count))
+    /// A resumable job retains its stable range and `index` under one immutable snapshot, so
+    /// the accepted terminal index is built on the first batch and reused by the rest; an
+    /// index built from another baseline is replaced, never consulted.
+    pub(super) fn footprints_batch<'s>(
+        self,
+        index: &'s mut ProjectionIndex,
+        start: usize,
+        count: usize,
+    ) -> impl Iterator<Item = FootprintView<'a>> + 's
+    where
+        'a: 's,
+    {
+        let placements = self.project.board.footprints();
+        let baseline = self.project.board.baseline.as_ref().filter(|_| start < placements.len() && count > 0);
+        if let Some(baseline) = baseline
+            && !index.0.as_ref().is_some_and(|nets| nets.is_for(baseline))
+        {
+            index.0 = Some(Arc::new(baseline.terminal_nets()));
+        }
+        let index: &'s ProjectionIndex = index;
+        let accepted = baseline.zip(index.0.as_deref()).map(|(baseline, nets)| (&**baseline, AcceptedTerminals::Kept(nets)));
+        self.resolve_with(placements.iter().skip(start).take(count), accepted)
     }
 
     /// Resolve only the placements `keep` accepts, in board order, without constructing
@@ -650,7 +669,23 @@ impl<'a> BoardView<'a> {
         'a: 's,
     {
         let mut placements = placements.peekable();
-        let accepted = placements.peek().and(self.project.board.baseline.as_ref()).map(|baseline| (baseline, baseline.terminal_net_index()));
+        let accepted = placements
+            .peek()
+            .and(self.project.board.baseline.as_deref())
+            .map(|baseline| (baseline, AcceptedTerminals::Traversal(baseline.terminal_net_index())));
+        self.resolve_with(placements, accepted)
+    }
+
+    /// Resolve placements against `accepted`, the baseline and its terminal index, or against
+    /// live schematic membership when the board has no accepted baseline.
+    fn resolve_with<'s>(
+        self,
+        placements: impl Iterator<Item = &'a super::Footprint> + 's,
+        accepted: Option<(&'s super::update::Baseline, AcceptedTerminals<'s>)>,
+    ) -> impl Iterator<Item = FootprintView<'a>> + 's
+    where
+        'a: 's,
+    {
         placements.filter_map(move |footprint| {
             #[cfg(test)]
             super::PLACEMENT_GEOMETRY_VISITS.set(super::PLACEMENT_GEOMETRY_VISITS.get() + 1);
@@ -661,7 +696,7 @@ impl<'a> BoardView<'a> {
             let jumpers =
                 definition.filter(|definition| !definition.jumper_groups.is_empty() && self.has_accepted_connectivity()).and_then(|definition| {
                     let (_, index) = accepted.as_ref()?;
-                    Some(super::pad_groups::jumper_sets(&definition.jumper_groups, |pad| index.get(&(footprint.component, *pins.get(pad)?)).copied()))
+                    Some(super::pad_groups::jumper_sets(&definition.jumper_groups, |pad| index.net(footprint.component, pins.get(pad)?)))
                 });
             let live = footprint.schematic_owner().filter(|_| accepted.is_none()).map(|owner| self.project.first_component_terminals(owner));
             #[cfg(test)]
@@ -705,7 +740,7 @@ impl<'a> BoardView<'a> {
                             .get(pad.as_str())
                             .and_then(|&pin| {
                                 if let Some((_, index)) = &accepted {
-                                    index.get(&(footprint.component, pin)).copied()
+                                    index.net(footprint.component, pin)
                                 } else {
                                     graph().net_index_for(*live.as_ref()?.get(pin)?)
                                 }
@@ -1180,6 +1215,28 @@ pub(super) fn rectangle_points(footprint: &super::Footprint, center: Point, widt
     })
 }
 
+/// The accepted terminal index a resumable job keeps between footprint batches, so a bounded
+/// projection builds it once per captured snapshot instead of once per batch.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ProjectionIndex(Option<Arc<super::update::TerminalNets>>);
+
+/// The accepted terminal index one projection reads: built for this traversal, or kept by a
+/// resumable job across batches.
+enum AcceptedTerminals<'s> {
+    Traversal(BTreeMap<(u64, &'s str), usize>),
+    Kept(&'s super::update::TerminalNets),
+}
+
+impl AcceptedTerminals<'_> {
+    /// The accepted net index of one component terminal.
+    fn net(&self, component: u64, terminal: &str) -> Option<usize> {
+        match self {
+            Self::Traversal(index) => index.get(&(component, terminal)).copied(),
+            Self::Kept(nets) => nets.get(component, terminal),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1220,6 +1277,61 @@ mod tests {
             assert_eq!(builds.with(|count| count.get()), 0);
         }
         assert_eq!(encode_documents(project).unwrap(), bytes);
+    }
+
+    /// Batches that keep one index project exactly what one traversal does and build the index
+    /// once; an empty batch builds nothing, and an index kept from another baseline is replaced.
+    #[test]
+    fn footprint_batches_share_one_kept_index() {
+        let session = super::super::track::tests::routed_fixture();
+        let project = session.snapshot().unwrap();
+        let board = project.boards().next().unwrap();
+        let whole: Vec<_> = board.footprints().collect();
+        assert!(whole.len() > 2);
+        let builds = &super::super::update::TERMINAL_NET_INDEX_BUILDS;
+        builds.with(|count| count.set(0));
+        let mut index = ProjectionIndex::default();
+        let batched: Vec<_> = (0..whole.len()).flat_map(|start| board.footprints_batch(&mut index, start, 1).collect::<Vec<_>>()).collect();
+        assert_eq!(builds.with(|count| count.get()), 1);
+        assert_eq!(batched.len(), whole.len());
+        for (actual, expected) in batched.iter().zip(&whole) {
+            assert_eq!(actual.id, expected.id);
+            assert_eq!(actual.pads, expected.pads);
+            assert_eq!(actual.graphics, expected.graphics);
+            assert_eq!(actual.reference, expected.reference);
+        }
+        assert_eq!(board.footprints_batch(&mut index, whole.len(), 32).count(), 0);
+        assert_eq!(builds.with(|count| count.get()), 1);
+        // An equal baseline in another allocation is another snapshot: its index is rebuilt.
+        let mut other = (*project).clone();
+        let board_mut = Arc::make_mut(&mut other.board);
+        board_mut.baseline = board_mut.baseline.as_deref().cloned().map(Arc::new);
+        let other_board = other.boards().next().unwrap();
+        assert_eq!(other_board.footprints_batch(&mut index, 0, 1).count(), 1);
+        assert_eq!(builds.with(|count| count.get()), 2);
+    }
+
+    /// A design check that projects one footprint per step builds the accepted terminal index
+    /// as often as one that projects the whole board in a single step, and reports the same (#1173).
+    #[test]
+    fn batched_projection_builds_the_terminal_index_once() {
+        let session = super::super::track::tests::routed_fixture();
+        assert!(session.snapshot().unwrap().board.footprints.len() > 2);
+        let builds = &super::super::update::TERMINAL_NET_INDEX_BUILDS;
+        let run = |budget: usize| {
+            let mut job = session.design_check_job(&json!({})).unwrap();
+            builds.with(|count| count.set(0));
+            for _ in 0..100_000 {
+                if job.step(budget) {
+                    return (builds.with(|count| count.get()), serde_json::to_value(job.take_report().unwrap()).unwrap());
+                }
+            }
+            panic!("bounded small fixture did not complete");
+        };
+        let (single, whole) = run(100_000);
+        let (batched, report) = run(1);
+        assert_eq!(batched, single);
+        assert_eq!(report, whole);
     }
 
     /// Compare warm presentation against the uncached generator and prove that cache reads do

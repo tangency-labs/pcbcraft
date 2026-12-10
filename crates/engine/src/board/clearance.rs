@@ -20,7 +20,9 @@ use uuid::Uuid;
 pub(super) mod index;
 mod overlay;
 mod routing;
-pub(super) use routing::{RouteFragments, RouteObstacles};
+#[cfg(test)]
+pub(super) use routing::ROUTE_VISITS;
+pub(super) use routing::{RouteBatch, RouteFragments, RouteObstacles};
 pub(crate) mod preparation;
 pub use overlay::{ObstacleId, Overlay, OverlayDecision, OverlayResults};
 
@@ -295,6 +297,19 @@ impl Session {
 }
 
 impl ClearanceQuery {
+    /// Capture a complete clearance query over the snapshot and saved rules a background job
+    /// already holds, as [`Session::clearance_query_with_rules`] does with no overrides, so the
+    /// job's worker can query copper without the session. Boards with teardrops, unsupported pad
+    /// groups or post-machining are refused as there; the geometry is built here, not cached.
+    pub(crate) fn for_source(source: &super::work::Source) -> Result<Self, CommandError> {
+        let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::NotFound("unknown board target".into()))?;
+        view.require_no_teardrops().map_err(CommandError::Unavailable)?;
+        view.require_pad_group_drc_support().map_err(CommandError::Unavailable)?;
+        view.require_post_machining_support().map_err(CommandError::Unavailable)?;
+        let geometry = Arc::new(BoardGeometry::try_with_arcs(view).map_err(CommandError::Unavailable)?);
+        Self::from_geometry(source, geometry, Coverage::Complete)
+    }
+
     /// Resolve policy over prepared contacts, preserving source authority and geometry coverage.
     fn from_geometry(source: &super::work::Source, geometry: Arc<BoardGeometry>, coverage: Coverage) -> Result<Self, CommandError> {
         let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable".into()))?;
@@ -495,8 +510,14 @@ impl ClearanceQuery {
     /// Enumerate conservative obstacle indices for a contour on explicit copper layers.
     /// Equality is retained so tangency participates in zero-clearance contact checks.
     pub fn candidates(&self, contour: &Contour, layers: &[Uuid]) -> Result<Vec<usize>, CommandError> {
+        self.candidates_within(contour, layers, self.authority.clearance_nm as f64)
+    }
+    /// Like [`Self::candidates`], but reaching `margin_nm` around the contour's bounds instead
+    /// of the authority clearance, for callers whose own spacing can exceed that clearance.
+    /// Refuses absent or foreign layers like [`Self::candidates`].
+    pub(in crate::board) fn candidates_within(&self, contour: &Contour, layers: &[Uuid], margin_nm: f64) -> Result<Vec<usize>, CommandError> {
         self.validate_layers(layers)?;
-        let mut ids = self.geometry.index().candidates(contour.bounds(), self.authority.clearance_nm as f64, layers);
+        let mut ids = self.geometry.index().candidates(contour.bounds(), margin_nm, layers);
         ids.retain(|i| share_layers(layers, &self.geometry.items[*i].layers));
         Ok(ids)
     }
@@ -598,15 +619,12 @@ impl ClearanceQuery {
                 (*item, unchanged && independent)
             }),
         );
+        let probe = ProbeContext { contour, connected: &connected, bridge_net, incoming_pad };
         let decisions = gaps
             .into_iter()
             .map(|(index, item, gap)| {
                 let required = self.obstacle_clearance(&connected, item);
-                let gap = contour.clearance_gap(&item.contour, gap, required as f64);
-                let mut decision = decision(None, index, gap, &connected, self.probe_contact_nets(item), false, required);
-                let unchanged = self.geometry.tie_probe_source && self.objects().get(index).is_some_and(|source| std::ptr::eq(source, item));
-                policy.apply_probe(&mut decision, item, bridge_net, incoming_pad, unchanged);
-                if item.mechanical { decision.mechanical_clearance() } else { decision }
+                self.probe_decision(&probe, index, item, gap, required)
             })
             .collect();
         Ok(Results { authority: self.authority.clone(), decisions, probe_rules: self.probe_policy(&connected)? })
@@ -1399,6 +1417,25 @@ impl Decision {
         self.clearance_violation |= self.touches;
         self.conflicting_nets = false;
         self
+    }
+}
+
+/// Shared inputs for finalizing each disposable probe decision against captured tie rules.
+struct ProbeContext<'a> {
+    contour: &'a Contour,
+    connected: &'a [usize],
+    bridge_net: Option<usize>,
+    incoming_pad: Option<&'a Object>,
+}
+
+impl ClearanceQuery {
+    /// Finalize one disposable probe decision for either a synchronous or resumable caller.
+    fn probe_decision(&self, probe: &ProbeContext<'_>, index: usize, item: &Object, gap: f64, required: i64) -> Decision {
+        let gap = probe.contour.clearance_gap(&item.contour, gap, required as f64);
+        let mut result = decision(None, index, gap, probe.connected, self.probe_contact_nets(item), false, required);
+        let unchanged = self.geometry.tie_probe_source && self.objects().get(index).is_some_and(|source| std::ptr::eq(source, item));
+        self.geometry.tie_clearance.apply_probe(&mut result, item, probe.bridge_net, probe.incoming_pad, unchanged);
+        if item.mechanical { result.mechanical_clearance() } else { result }
     }
 }
 

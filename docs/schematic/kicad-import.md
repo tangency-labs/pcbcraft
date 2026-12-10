@@ -216,6 +216,9 @@ Standard footprint reference text on the mounting-side silkscreen imports as
 an editable printed reference. It follows the footprint and appears in Layout,
 3D, and Gerber export. It uses the PCBcraft Technical font and retains the
 source anchor, height, stroke width, justification, and whole-degree rotation.
+A visible reference is also the imported footprint's default reference, so a
+library copy of it keeps Generate silkscreen reference on, with its preview
+centred where the source reference was printed.
 Hidden references stay hidden in print. The report identifies reference styles
 or faces the native printed reference cannot represent.
 

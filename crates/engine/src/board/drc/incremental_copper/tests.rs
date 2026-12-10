@@ -218,7 +218,7 @@ fn zone_board_cannot_start_or_replace_copper_report() {
     assert_eq!(session.revision(), revision + 1);
     let zones = view(&session).zones();
     assert_eq!(zones.len(), 1);
-    assert_eq!(zones[0].layer, layer);
+    assert_eq!(zones[0].layers, vec![layer]);
     assert_eq!(view(&session).zone_net_state(zones[0].net), "active");
     // Leave a meaningful Redo entry as well as the committed zone's Undo entry.
     add_track(&mut session, layer, 90_000_000);

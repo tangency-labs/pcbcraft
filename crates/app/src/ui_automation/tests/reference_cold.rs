@@ -108,8 +108,8 @@ fn cold_reference_reveal_repairs_wrong_net_zone_through_properties() {
     let view = source.project().unwrap().board_view(target).unwrap();
     let front = view.setup().unwrap().copper_stack().next().unwrap().layer;
     let plane_a: uuid::Uuid = serde_json::from_value(json!(plane_a)).unwrap();
-    let ground = view.zones().iter().find(|zone| zone.layer == plane_a).unwrap().clone();
-    let reference = json!({"layer": ground.layer, "net": ground.net});
+    let ground = view.zones().iter().find(|zone| zone.layers.contains(&plane_a)).unwrap().clone();
+    let reference = json!({"layer": plane_a, "net": ground.net});
     let edit = |s: &mut Session, id, mut params: Value| {
         params["expected_revision"] = json!(s.revision());
         s.execute(id, &params).unwrap();

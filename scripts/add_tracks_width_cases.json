@@ -1,0 +1,15 @@
+[
+  {"points": 2, "valid": true},
+  {"points": 2, "widths": 1, "valid": true},
+  {"points": 2, "widths": 2, "valid": false},
+  {"points": 2, "widths": 0, "valid": false},
+  {"points": 3, "widths": 1, "valid": false},
+  {"points": 3, "widths": 2, "valid": true},
+  {"points": 3, "widths": 3, "valid": false},
+  {"points": 256, "widths": 255, "valid": true},
+  {"points": 256, "widths": 254, "valid": false},
+  {"points": 257, "widths": 256, "valid": false},
+  {"points": 2, "widths": 1, "width": 200000.0, "valid": true},
+  {"points": 2, "widths": 1, "width": 200000.5, "valid": false},
+  {"points": 2, "widths": 1, "omit_revision": true, "valid": false}
+]

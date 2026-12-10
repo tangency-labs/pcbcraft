@@ -40,7 +40,7 @@ impl Location {
         if self.marker == Marker::Finding
             && let Some(id) = self.zone
             && let Ok(index) = zones.binary_search_by_key(&id, |zone| zone.id)
-            && zones[index].layer == self.layer
+            && zones[index].layers.contains(&self.layer)
         {
             for point in &zones[index].points {
                 let (x, y) = (point.x_nm as f64, point.y_nm as f64);

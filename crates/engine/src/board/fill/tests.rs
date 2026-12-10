@@ -163,7 +163,7 @@ fn higher_priority_foreign_fill_reserves_the_larger_zone_clearance() {
     let mut s = fixture(Connection::Solid, 0);
     let (net, layer) = {
         let v = view(&s);
-        (v.zones()[0].net, v.zones()[0].layer)
+        (v.zones()[0].net, v.zones()[0].layers[0])
     };
     let geometry = BoardGeometry::new(view(&s));
     let other = obstacles(view(&s), &geometry).unwrap().into_iter().find(|o| o.pad && o.net.is_some() && o.net != Some(net)).unwrap();
@@ -229,7 +229,7 @@ fn pad_process_precedence_controls_solid_zone_contacts() {
     let source = fixture(Connection::Solid, 0);
     let board_view = view(&source);
     let net = board_view.zones()[0].net;
-    let zone_layer = board_view.zones()[0].layer;
+    let zone_layer = board_view.zones()[0].layers[0];
     let first = obstacles(board_view, &BoardGeometry::new(board_view))
         .unwrap()
         .into_iter()
@@ -834,7 +834,7 @@ fn late_native_check_keeps_newer_authored_fill_current() {
 #[test]
 fn stricter_diagnostics_detect_foreign_zone_island_clearance() {
     let mut s = fixture(Connection::Solid, 0);
-    let (net, layer) = (view(&s).zones()[0].net, view(&s).zones()[0].layer);
+    let (net, layer) = (view(&s).zones()[0].net, view(&s).zones()[0].layers[0]);
     let geometry = BoardGeometry::new(view(&s));
     let other = obstacles(view(&s), &geometry).unwrap().into_iter().find(|o| o.pad && o.net.is_some() && o.net != Some(net)).unwrap();
     let target = view(&s).net_class_target_for_copper(&other.object.name).unwrap().unwrap();
@@ -871,7 +871,7 @@ fn assigned_via_only_net_joins_its_zone_and_survives_report_worker_transport() {
     let target =
         json!({"kind":"derived","anchor":registry["nets"].as_array().unwrap().iter().find(|n|n["name"]=="Via only fill").unwrap()["anchor"]});
     s.apply(crate::ADD_VIA, &json!({"at":{"x_nm":12_000_000,"y_nm":20_000_000},"target":target,"expected_revision":s.revision()})).unwrap();
-    s.apply(ADD_ZONE,&json!({"layer":zone.layer,"target":target,"points":zone.points,"options":Options{connection:Connection::Solid,..Options::default()},"expected_revision":s.revision()})).unwrap();
+    s.apply(ADD_ZONE,&json!({"layer":zone.layers[0],"target":target,"points":zone.points,"options":Options{connection:Connection::Solid,..Options::default()},"expected_revision":s.revision()})).unwrap();
     let via = view(&s).vias().last().unwrap().clone();
     let mut setup = serde_json::to_value(view(&s).setup().unwrap()).unwrap();
     let mut material = serde_json::to_value(super::super::materials::Material::new("Worker reports".into()).unwrap()).unwrap();
@@ -895,6 +895,167 @@ fn assigned_via_only_net_joins_its_zone_and_survives_report_worker_transport() {
     assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
 }
 
+/// Each of the three pads of one accepted net gets a front track up to a via explicitly
+/// assigned to that net. One back-copper zone of the net, with the given cutouts
+/// and minimum island area, is the only copper that can join the vias. Returns the session
+/// and the via IDs from left to right.
+fn assigned_vias_under_a_zone(holes: &[[[i64; 2]; 4]], min_island_area_nm2: u64) -> (Session, Vec<Uuid>) {
+    let mut s = routed_fixture();
+    super::super::drc::tests::outline(&mut s);
+    let [front, back] = copper_layers(&s).try_into().unwrap();
+    let line = view(&s).ratsnest().unwrap().lines[0].clone();
+    let net = view(&s)
+        .footprints()
+        .find(|f| f.id == line.from.footprint)
+        .unwrap()
+        .pads
+        .into_iter()
+        .find(|p| p.number == line.from.pad.number.as_str())
+        .unwrap()
+        .net;
+    let mut pads: Vec<_> = view(&s).footprints().flat_map(|f| f.pads).filter(|p| p.net == net).map(|p| p.center).collect();
+    pads.sort_by_key(|p| p.x_nm);
+    assert_eq!(pads.len(), 3);
+    let target = view(&s).net_class_target_for_copper(&format!("{}:{}", line.from.footprint, line.from.pad.number.as_str())).unwrap().unwrap();
+    for pad in pads {
+        let at = Point { x_nm: pad.x_nm, y_nm: 6_000_000 };
+        super::super::track::tests::route(&mut s, front, &[pad, at]).unwrap();
+        s.apply(crate::ADD_VIA, &json!({"at":at,"target":target,"expected_revision":s.revision()})).unwrap();
+    }
+    let p = |[x_nm, y_nm]: [i64; 2]| Point { x_nm, y_nm };
+    let points = [[-10_000_000, -10_000_000], [30_000_000, -10_000_000], [30_000_000, 40_000_000], [-10_000_000, 40_000_000]].map(p);
+    let holes: Vec<_> = holes.iter().map(|hole| hole.map(p)).collect();
+    let options = Options { connection: Connection::Solid, min_island_area_nm2, ..Options::default() };
+    s.apply(ADD_ZONE, &json!({"layer":back,"target":target,"points":points,"holes":holes,"options":options,"expected_revision":s.revision()}))
+        .unwrap();
+    let mut vias: Vec<_> = view(&s).vias().to_vec();
+    vias.sort_by_key(|via| via.at.x_nm);
+    (s, vias.into_iter().map(|via| via.id).collect())
+}
+
+/// The fill index of a via, as used by island contacts.
+fn via_node(v: BoardView<'_>, via: Uuid) -> usize {
+    super::super::track::lands(v).len() + v.tracks().len() + v.vias().iter().position(|other| other.id == via).unwrap()
+}
+
+/// The via keeps its explicit net in the document, in fill membership and in copper nets. The
+/// expected copper-net name is the registry's display name for the zone's net.
+fn assert_via_keeps_its_net(s: &Session, via: Uuid, zone_net: Uuid) {
+    let v = view(s);
+    let rows = s.project().unwrap().inspect_net_registry().unwrap();
+    let name = rows["nets"].as_array().unwrap().iter().find(|row| row["id"] == json!(zone_net)).unwrap()["name"].as_str().unwrap().to_owned();
+    let assigned = v.vias().iter().find(|other| other.id == via).unwrap().net_assignment.unwrap().net;
+    assert_eq!(assigned, zone_net);
+    let membership = obstacles(v, &BoardGeometry::new(v)).unwrap().into_iter().find(|o| o.object.name == via.to_string()).unwrap().net;
+    assert_eq!(membership, Some(zone_net));
+    assert_eq!(v.copper_nets().unwrap().get(&via), Some(&name));
+}
+
+/// An explicitly assigned same-net via in a zone cutout keeps its net but gets no copper from
+/// the pour, so the airwire to its pad stays. Without the cutout the same pour joins all three.
+#[test]
+fn a_zone_cutout_isolates_an_assigned_same_net_via_and_keeps_its_airwire() {
+    let (joined, _) = assigned_vias_under_a_zone(&[], 0);
+    let v = view(&joined);
+    assert_eq!(v.ratsnest().unwrap().lines.len(), 3);
+    let fill = compute(v).unwrap();
+    assert_eq!(v.ratsnest_with_copper(&fill.copper).unwrap().lines.len(), 1, "the pour joins the three accepted pads");
+
+    // A 4 mm square cutout around the rightmost via, which sits above its pad at x = 16.525 mm.
+    let x = 16_525_000;
+    let (s, vias) = assigned_vias_under_a_zone(
+        &[[[x - 2_000_000, 4_000_000], [x + 2_000_000, 4_000_000], [x + 2_000_000, 8_000_000], [x - 2_000_000, 8_000_000]]],
+        0,
+    );
+    let v = view(&s);
+    let zone_net = v.zones()[0].net;
+    let fill = compute(v).unwrap();
+    assert!(fill.problems.is_empty(), "{:?}", fill.problems);
+    let isolated = vias[2];
+    assert!(fill.zones[0].islands.iter().all(|island| !island.contacts.contains(&via_node(v, isolated))));
+    assert!(fill.zones[0].islands.iter().any(|island| island.contacts.contains(&via_node(v, vias[0]))));
+    assert_eq!(fill.copper.vias[&vias[0]], fill.copper.vias[&vias[1]]);
+    assert_ne!(fill.copper.vias[&isolated], fill.copper.vias[&vias[0]]);
+    assert_eq!(v.ratsnest_with_copper(&fill.copper).unwrap().lines.len(), 2, "the isolated via's airwire stays");
+    assert_via_keeps_its_net(&s, isolated, zone_net);
+}
+
+/// A cutout strip splits the zone into a lower island under all three vias and an upper island.
+/// Minimum-area removal of the lower island gives the vias no connection through the retained
+/// upper island, and every airwire stays. With the lower island kept, it joins the vias.
+#[test]
+fn removing_the_island_under_assigned_same_net_vias_keeps_their_airwires() {
+    let strip = [[[-8_000_000, 9_000_000], [28_000_000, 9_000_000], [28_000_000, 10_000_000], [-8_000_000, 10_000_000]]];
+    let (kept, _) = assigned_vias_under_a_zone(&strip, 0);
+    let v = view(&kept);
+    let fill = compute(v).unwrap();
+    assert_eq!(fill.zones[0].islands.len(), 2);
+    assert_eq!(v.ratsnest_with_copper(&fill.copper).unwrap().lines.len(), 1, "the lower island joins the three accepted pads");
+
+    // The lower island is about 29.4 mm x 13.4 mm and the upper about 29.4 mm x 24.4 mm.
+    let (s, vias) = assigned_vias_under_a_zone(&strip, 500_000_000_000_000);
+    let v = view(&s);
+    let zone_net = v.zones()[0].net;
+    let fill = compute(v).unwrap();
+    let zone = &fill.zones[0];
+    assert_eq!(zone.islands.len(), 1, "the upper island is retained");
+    assert!(zone.islands[0].region.bounds_nm().unwrap()[1] >= 10_000_000.0, "{:?}", zone.islands[0].region.bounds_nm());
+    let [removed] = zone.removed.as_slice() else { panic!("{:?}", zone.removed) };
+    assert_eq!(removed.reason, RemovalReason::MinimumArea);
+    assert!(removed.bounds_nm[3] <= 9_000_000.0, "{removed:?}");
+    for &via in &vias {
+        assert!(zone.islands[0].contacts.iter().all(|&node| node != via_node(v, via)));
+        assert_via_keeps_its_net(&s, via, zone_net);
+    }
+    assert_ne!(fill.copper.vias[&vias[0]], fill.copper.vias[&vias[1]]);
+    assert_ne!(fill.copper.vias[&vias[1]], fill.copper.vias[&vias[2]]);
+    assert_eq!(v.ratsnest_with_copper(&fill.copper).unwrap().lines.len(), 3, "no airwire is cleared");
+}
+
+/// Add a via explicitly assigned to the other accepted net inside the front zone, give that net
+/// a class with a 600 um clearance, three times the board's, and set the zone's own minimum.
+/// Returns the session and the via ID.
+fn foreign_via_in_a_zone(zone_clearance_nm: Option<i64>) -> (Session, Uuid) {
+    let mut s = fixture(Connection::Solid, 0);
+    let zone = view(&s).zones()[0].id;
+    let zone_net = view(&s).zones()[0].net;
+    let foreign_pad = {
+        let v = view(&s);
+        obstacles(v, &BoardGeometry::new(v)).unwrap().into_iter().find(|o| o.pad && o.net.is_some() && o.net != Some(zone_net)).unwrap().object.name
+    };
+    let foreign = view(&s).net_class_target_for_copper(&foreign_pad).unwrap().unwrap();
+    s.apply(crate::ADD_VIA, &json!({"at":{"x_nm":12_000_000,"y_nm":20_000_000},"target":foreign,"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::net_classes::CREATE, &json!({"name":"Wide","rules":{"clearance_nm":600_000},"expected_revision":s.revision()})).unwrap();
+    let class = s.project().unwrap().net_classes().definitions.iter().find(|class| class.name == "Wide").unwrap().id;
+    s.apply(crate::nets::SET_CLASSES, &json!({"target":foreign,"classes":[class],"expected_revision":s.revision()})).unwrap();
+    let options = Options { connection: Connection::Solid, clearance_nm: zone_clearance_nm, ..Options::default() };
+    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone,"options":options,"expected_revision":s.revision()})).unwrap();
+    let via = view(&s).vias()[0].id;
+    (s, via)
+}
+
+/// An explicitly assigned via of another net gets the effective clearance from the zone's fill
+/// on the zone layer: the larger of the board clearance, the via net's class and the zone's own
+/// minimum. The fill has no copper inside that gap and has copper within 50 um beyond it.
+#[test]
+fn a_foreign_assigned_via_gets_the_effective_clearance_from_the_fill() {
+    for (zone_clearance_nm, effective_nm) in [(None, 600_000), (Some(400_000), 600_000), (Some(800_000), 800_000)] {
+        let (s, via) = foreign_via_in_a_zone(zone_clearance_nm);
+        let v = view(&s);
+        assert_eq!(v.effective_rules().values.clearance_nm, 200_000);
+        let fill = compute(v).unwrap();
+        assert!(fill.problems.is_empty(), "{:?}", fill.problems);
+        let via = obstacles(v, &BoardGeometry::new(v)).unwrap().into_iter().find(|o| o.object.name == via.to_string()).unwrap();
+        assert_eq!(via.clearance_nm, 600_000);
+        assert!(via.net.is_some() && via.net != Some(fill.zones[0].net));
+        assert!(via.object.layers.contains(&fill.zones[0].layer));
+        let islands = &fill.zones[0].islands;
+        let within = |gap| islands.iter().any(|island| intersects_copper(&island.region, &via.object.contour, gap).unwrap());
+        assert!(!within(effective_nm), "fill inside {effective_nm} nm of the via, zone minimum {zone_clearance_nm:?}");
+        assert!(within(effective_nm + 50_000), "fill stays near the via, zone minimum {zone_clearance_nm:?}");
+    }
+}
+
 /// The shared route command replaces tracks atomically. Refill uses the resulting copper
 /// and keeps an explicitly assigned plane via connected throughout the authored history.
 #[test]
@@ -914,7 +1075,7 @@ fn shove_through_a_pour_rebuilds_its_clearance_and_keeps_the_plane_connection() 
     s.apply(crate::ADD_VIA, &json!({"at":via_at,"target":via_target,"expected_revision":s.revision()})).unwrap();
     s.apply(
         crate::ADD_TRACKS,
-        &json!({"layer":zone.layer,"width_nm":500_000,"points":[at(0,20_000_000),at(10_000_000,20_000_000)],"expected_revision":s.revision()}),
+        &json!({"layer":zone.layers[0],"width_nm":500_000,"points":[at(0,20_000_000),at(10_000_000,20_000_000)],"expected_revision":s.revision()}),
     )
     .unwrap();
     let original_track = view(&s).tracks()[0].id;
@@ -938,7 +1099,7 @@ fn shove_through_a_pour_rebuilds_its_clearance_and_keeps_the_plane_connection() 
         head: at(2_000_000, 22_000_000),
         target: at(8_000_000, 20_100_000),
         origin: None,
-        layer: zone.layer,
+        layer: zone.layers[0],
         width_nm: 250_000,
         posture: Default::default(),
         flipped: false,
@@ -956,7 +1117,7 @@ fn shove_through_a_pour_rebuilds_its_clearance_and_keeps_the_plane_connection() 
     let revision = s.revision();
     s.apply(
         crate::ADD_TRACKS,
-        &json!({"layer":zone.layer,"width_nm":request.width_nm,"points":plan.points,"replacements":plan.replacements,"expected_revision":revision}),
+        &json!({"layer":zone.layers[0],"width_nm":request.width_nm,"points":plan.points,"replacements":plan.replacements,"expected_revision":revision}),
     )
     .unwrap();
     assert_eq!(s.revision(), revision + 1);
@@ -1309,7 +1470,7 @@ fn stricter_zone_clearance_reports_curved_copper_in_native_and_worker_checks() {
     let point = |x_nm, y_nm| Point { x_nm, y_nm };
     let arc = ArcTrack {
         id: Uuid::from_u128(1),
-        layer: zone.layer,
+        layer: zone.layers[0],
         width_nm: 200_000,
         center: point(8_000_000, 14_000_000),
         start: point(8_000_000, 12_000_000),
@@ -1339,6 +1500,55 @@ fn stricter_zone_clearance_reports_curved_copper_in_native_and_worker_checks() {
     let report = &stricter["design_check"];
     assert!(arc_zone_clearance(report), "{report:#}");
     assert_eq!(json!(job.take_report().unwrap()), *report);
+}
+
+/// A zone on both copper layers fills each layer from its one outline (#1062): one entry per
+/// layer with the zone's UUID and net, foreign clearance kept on each layer, and the worker
+/// transport accepting both entries but refusing a reply that omits one. DRC finds no
+/// unavailable fill.
+#[test]
+fn multi_layer_zone_fills_each_copper_layer_independently() {
+    let mut s = fixture(Connection::Solid, 0);
+    let mut layers = copper_layers(&s);
+    layers.sort();
+    let zone = view(&s).zones()[0].clone();
+    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone.id,"layers":layers,"expected_revision":s.revision()})).unwrap();
+    let v = view(&s);
+    let result = compute(v).unwrap();
+    assert!(result.problems.is_empty(), "{:?}", result.problems);
+    let mut filled: Vec<_> = result.zones.iter().map(|entry| (entry.id, entry.net, entry.layer)).collect();
+    filled.sort();
+    assert_eq!(filled, layers.iter().map(|layer| (zone.id, zone.net, *layer)).collect::<Vec<_>>());
+    let geometry = BoardGeometry::new(v);
+    let objects = obstacles(v, &geometry).unwrap();
+    for entry in &result.zones {
+        assert!(!entry.islands.is_empty(), "layer {}", entry.layer);
+        for island in &entry.islands {
+            for other in objects.iter().filter(|o| o.net != Some(entry.net) && o.object.layers.contains(&entry.layer)) {
+                let grown = region(&other.object.contour, v.effective_rules().values.clearance_nm).unwrap();
+                assert!(
+                    clip(&island.region, &grown, Operation::Intersection).unwrap().is_empty(),
+                    "clearance to {} on {}",
+                    other.object.name,
+                    entry.layer
+                );
+            }
+        }
+    }
+    let report = v.check_design(v.effective_rules().values);
+    assert_eq!(report.counts.get(&super::super::drc::Kind::ZoneFillUnavailable).copied().unwrap_or(0), 0, "{report:#?}");
+
+    let mut job = s.prepare_zone_fill(v.target, true).unwrap();
+    let request = job.worker_request().unwrap();
+    let response = super::worker::execute(&request);
+    let transported = job.accept_worker_response(&response).unwrap().unwrap();
+    assert_eq!(transported.zones.len(), 2);
+    // A response missing one layer's entry is refused rather than read as an empty layer.
+    let mut short: serde_json::Value = serde_json::from_str(&response).unwrap();
+    short["result"]["Ok"]["zones"].as_array_mut().unwrap().pop();
+    let mut job = s.prepare_zone_fill(v.target, true).unwrap();
+    let _ = job.worker_request().unwrap();
+    assert!(job.accept_worker_response(&short.to_string()).is_err());
 }
 
 /// Track segments that block the north and south spokes of the first same-net pad.
