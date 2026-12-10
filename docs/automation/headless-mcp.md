@@ -540,6 +540,21 @@ and `expected_revision`; moving also takes `dx_nm` and `dy_nm`. Obtain IDs from
 inspection. Missing IDs, stale revisions and invalid geometry reject the complete
 operation. Selecting a group and the live rectangle remain window state.
 
+`schematic.align_symbols` and `schematic.distribute_symbols` move `symbols` along one
+`axis` so their origins line up or are evenly spaced, with attached wiring kept
+orthogonal and connected, as one undo step. Targets snap to `grid_nm` when given, as the
+editor passes its active schematic grid, and otherwise to the 1.27 mm grid. `dry_run: true` reports the planned
+positions, pins landing on other pins, wires or labels, and nets that would be joined,
+split or renamed; a move that changes connectivity is refused unless
+`allow_connectivity_change` is true. Before committing, check both `refusal` and
+`connectivity_changes`: a plan can list joined, split or renamed nets without a
+`refusal`, and the commit still needs the flag. A stretched wire crossing another
+net's label reports `refusal` and no `connectivity_changes`; repeat the dry run with
+`allow_connectivity_change: true` to see the nets it would change. Other refusals,
+such as a pin leaving the sheet or wire healing failing, do not depend on the flag:
+change the arrangement instead. See
+[align and distribute symbols](../schematic/align-distribute.md#through-mcp).
+
 Library authoring actions now include atomic `replace_many`, `resize_rectangle`
 (resize one rectangle; attached symbol pins follow unless `shape_only`), `edit_pins` (symbol
 pins of any unit changed, added and deleted in one step, numbers unchanged), group `transform`,

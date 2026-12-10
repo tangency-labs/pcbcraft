@@ -184,12 +184,17 @@ impl PcbApp {
         workspace::ribbon_separator(ui);
         let idle = enabled && !crate::board_clipboard::busy(&self.views.active.board);
         let selected_items = self.session.project().is_some_and(|p| !crate::board_clipboard::selection(&self.views.active.board, p).is_empty());
+        let copy_shortcut = self.keymap.display_or_empty(crate::keymap::EDIT_COPY);
+        let paste_shortcut = self.keymap.display_or_empty(crate::keymap::EDIT_PASTE);
+        let cut_shortcut = self.keymap.display_or_empty(crate::keymap::EDIT_CUT);
+        let paste_options_shortcut = self.keymap.display_or_empty(crate::keymap::EDIT_PASTE_OPTIONS);
+        let duplicate_shortcut = self.keymap.display_or_empty(crate::keymap::EDIT_DUPLICATE);
         let clipboard_tools: Vec<_> = [
-            ("Copy", "Copy selected PCB items", "Ctrl+C", idle && selected_items),
-            ("Paste", "Paste from system clipboard", "Ctrl+V", enabled),
-            ("Cut", "Cut selected PCB items", "Ctrl+X", idle && selected_items),
-            ("Paste Options…", "Choose PCB paste options", "Ctrl+Shift+V", enabled),
-            ("Duplicate", "Duplicate selected PCB items", "Ctrl+D", idle && selected_items),
+            ("Copy", "Copy selected PCB items", copy_shortcut.as_str(), idle && selected_items),
+            ("Paste", "Paste from system clipboard", paste_shortcut.as_str(), enabled),
+            ("Cut", "Cut selected PCB items", cut_shortcut.as_str(), idle && selected_items),
+            ("Paste Options…", "Choose PCB paste options", paste_options_shortcut.as_str(), enabled),
+            ("Duplicate", "Duplicate selected PCB items", duplicate_shortcut.as_str(), idle && selected_items),
         ]
         .into_iter()
         .map(|(label, description, shortcut, enabled)| RibbonTool {
@@ -217,12 +222,16 @@ impl PcbApp {
         let reference = enabled && self.views.active.board.reference.selected.is_some();
         // Move also starts a copper move when tracks or vias are selected and no footprint is.
         let copper = enabled && self.views.active.board.selection.is_empty() && !self.views.active.board.tracks.selected.is_empty();
+        let move_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_MOVE);
+        let rotate_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_ROTATE_CCW);
+        let flip_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_FLIP);
+        let delete_shortcut = self.keymap.display_or_empty(crate::keymap::EDIT_DELETE);
         let modify = [
             RibbonTool {
                 icon: ToolIcon::Move,
                 label: "Move",
                 description: "Move selected PCB items or text",
-                shortcut: "M",
+                shortcut: &move_shortcut,
                 enabled: enabled && (selected_items || reference || copper) && !editing,
                 active: editing,
                 menu_check: None,
@@ -231,7 +240,7 @@ impl PcbApp {
                 icon: ToolIcon::Rotate,
                 label: "Rotate",
                 description: "Rotate selected footprint or text counterclockwise",
-                shortcut: "R",
+                shortcut: &rotate_shortcut,
                 enabled: !group_moving && (selected || reference || editing),
                 active: false,
                 menu_check: None,
@@ -240,7 +249,7 @@ impl PcbApp {
                 icon: ToolIcon::Mirror,
                 label: "Flip",
                 description: "Flip footprint to the other side",
-                shortcut: "F",
+                shortcut: &flip_shortcut,
                 enabled: !group_moving && (selected || self.views.active.board.draft.is_some()),
                 active: false,
                 menu_check: None,
@@ -250,7 +259,7 @@ impl PcbApp {
             icon: ToolIcon::Delete,
             label: "Delete",
             description: "Delete selected PCB items",
-            shortcut: "Delete",
+            shortcut: &delete_shortcut,
             enabled: idle && (selected_items || reference),
             active: false,
             menu_check: None,
@@ -305,8 +314,8 @@ impl PcbApp {
         let enabled = project.and_then(|project| project.board_target()).is_some();
         let board = project.and_then(|project| self.views.active.board.target.and_then(|target| project.board_view(target)));
         let can_pour = !self.views.active.board.editing_footprint() && board.is_some_and(|board| !board.zones().is_empty());
-        let fill_shortcut = ui.ctx().format_shortcut(&crate::POUR_COPPER);
-        let unfill_shortcut = ui.ctx().format_shortcut(&crate::REMOVE_POURS);
+        let fill_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_POUR_COPPER);
+        let unfill_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_REMOVE_POURS);
         let tools = [
             RibbonTool {
                 icon: ToolIcon::Sync,
@@ -363,13 +372,14 @@ impl PcbApp {
         let editing = self.views.active.board.editing_footprint();
         let planned =
             |icon, label, description| RibbonTool { icon, label, description, shortcut: "", enabled: false, active: false, menu_check: None };
-        let via_shortcut = ui.ctx().format_shortcut(&crate::PLACE_VIA);
+        let route_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_ROUTE);
+        let via_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_VIA);
         let tools = [
             RibbonTool {
                 icon: ToolIcon::Track,
                 label: "Track",
                 description: "Route tracks on the active copper layer",
-                shortcut: "X",
+                shortcut: &route_shortcut,
                 enabled: enabled && self.can_route() && !editing,
                 active: self.views.active.board.tracks.tool,
                 menu_check: None,
@@ -652,11 +662,12 @@ impl PcbApp {
             _ => {}
         }
         workspace::ribbon_separator(ui);
+        let measure_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_MEASURE);
         let measure = [RibbonTool {
             icon: ToolIcon::Measure,
             label: "Measure",
             description: "Measure distance",
-            shortcut: "Ctrl+Shift+M",
+            shortcut: &measure_shortcut,
             enabled,
             active: self.views.active.board.measure.tool,
             menu_check: None,
@@ -1018,6 +1029,7 @@ impl PcbApp {
                         &view.inspection,
                         overlays,
                         self.preferences.units,
+                        &self.keymap,
                         outline_preview.as_ref(),
                     )
                 })
