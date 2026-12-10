@@ -160,7 +160,8 @@ fn pair_preview_tracks_match_the_command_dry_run() {
         click_board(&mut h, p(x, y));
     }
     let right = footprint_at(&h, PITCH);
-    hover_until_previewed(&mut h, pad_center(&h, &right, "2"));
+    let at = pad_center(&h, &right, "2");
+    hover_until_previewed(&mut h, at);
     let pair = &h.state().views.active.board.tracks.pair;
     let request = pair.requested().unwrap().clone();
     let [positive, negative] = pair.preview_tracks().unwrap().map(<[Point]>::to_vec);
@@ -257,7 +258,8 @@ fn a_pad_outside_every_pair_reports_a_status_message() {
     h.key_press(Key::Num6);
     h.run();
     let left = footprint_at(&h, 0);
-    click_board(&mut h, pad_center(&h, &left, "2"));
+    let at = pad_center(&h, &left, "2");
+    click_board(&mut h, at);
     let message = h.state().message.clone().unwrap_or_default();
     assert!(message.contains("is not in a saved differential pair"), "{message}");
     assert!(matches!(h.state().dialog, crate::Dialog::None), "no dialog opens");
