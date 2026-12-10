@@ -18,6 +18,7 @@ use super::{
     view::{BoardView, CopperLayers},
 };
 use crate::{CommandError, Project, Session, schematic::Point};
+pub(crate) use net_join::{NetJoin, RouteIndex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,6 +28,8 @@ use uuid::Uuid;
 pub const ADD_TRACKS: &str = "pcb.add_tracks";
 /// Place one standalone through via, for stitching or to start a route, in one undo step.
 pub const ADD_VIA: &str = "pcb.add_via";
+/// Place a linear or circular array of standalone through vias in one undo step.
+pub const ADD_VIA_ARRAY: &str = "pcb.add_via_array";
 /// Move addressed tracks and vias by one displacement, keeping their sizes and layers.
 pub const MOVE_TRACKS: &str = "pcb.move_tracks";
 /// Set new ends for addressed track segments at once, keeping their layers and widths.
@@ -74,9 +77,11 @@ impl DraggedTracks {
     }
 }
 
+mod arrays;
 pub(crate) mod chains;
 mod locks;
 mod merge;
+mod net_join;
 pub mod preparation;
 mod replace_path;
 pub use replace_path::REPLACE_TRACK_PATH;
@@ -390,6 +395,16 @@ impl NetGap {
     }
 }
 
+/// Unambiguous net presentation derived from already-resolved copper contacts.
+pub(super) struct NetPresentation {
+    pub(super) names: BTreeMap<Uuid, String>,
+    pub(super) net_memberships: Vec<Option<usize>>,
+    pub(super) net_ids: Vec<Option<Uuid>>,
+    pub(super) net_gaps: BTreeMap<Uuid, NetGap>,
+    pub(super) routed_members: BTreeMap<Uuid, usize>,
+    pub(super) accepted_intent: Option<super::via_nets::Memberships>,
+}
+
 /// Resolved pad geometry and net membership used by connectivity, DRC and footprint edits.
 #[derive(Clone)]
 pub(crate) struct Land {
@@ -519,9 +534,25 @@ impl<'a> BoardView<'a> {
         let join_pads = vias.iter().any(|v| v.net_assignment.is_some());
         let physical_representatives = join_pads.then(|| members.iter().map(|nodes| nodes.first().copied()).collect::<Vec<_>>());
         let members = if join_pads { with_logical_pad_contacts(&lands, &copper, members, &DirectPadTies::capture(self)) } else { members };
+        let NetPresentation { names, net_memberships, net_ids, net_gaps, routed_members, accepted_intent } =
+            self.net_presentation_from_contacts(&lands, &members, include_ids, physical_representatives);
+        Ok(CopperPresentation { copper, names, net_memberships, net_ids, net_gaps, routed_members, accepted_intent })
+    }
+
+    /// Resolve display names, physical island net memberships and optional persistent IDs from
+    /// prepared contacts without repeating the geometry traversal.
+    pub(super) fn net_presentation_from_contacts(
+        self,
+        lands: &[Land],
+        members: &[Vec<usize>],
+        include_ids: bool,
+        physical_representatives: Option<Vec<Option<usize>>>,
+    ) -> NetPresentation {
+        let (tracks, vias, arcs) = (self.tracks(), self.vias(), self.arc_tracks());
+        let items = CopperItems { lands, tracks, vias, arcs };
         let intent_is_accepted = include_ids || self.project().board_intent_is_accepted();
         let intent = if include_ids { self.project().accepted_net_memberships() } else { self.project().board_intent_memberships() };
-        let (island_net, gaps) = island_memberships(self.project(), items, &members, &intent);
+        let (island_net, gaps) = island_memberships(self.project(), items, members, &intent);
         let mut nets = BTreeMap::new();
         let mut net_gaps = BTreeMap::new();
         let mut routed_members = BTreeMap::new();
@@ -558,7 +589,7 @@ impl<'a> BoardView<'a> {
             Vec::new()
         };
         let accepted_intent = intent_is_accepted.then_some(intent);
-        Ok(CopperPresentation { copper, names: nets, net_memberships, net_ids, net_gaps, routed_members, accepted_intent })
+        NetPresentation { names: nets, net_memberships, net_ids, net_gaps, routed_members, accepted_intent }
     }
 
     /// Resolve query memberships from authored copper, including circular arcs and direct pad
@@ -814,6 +845,17 @@ fn join(parent: &mut [usize], a: usize, b: usize) {
     }
 }
 
+#[cfg(feature = "copper-test-diagnostics")]
+std::thread_local! {
+    static SYNCHRONOUS_CONTACT_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Return and reset the current thread's synchronous full contact builds for editor tests.
+#[cfg(feature = "copper-test-diagnostics")]
+pub fn take_synchronous_contact_builds() -> usize {
+    SYNCHRONOUS_CONTACT_BUILDS.with(|count| count.replace(0))
+}
+
 /// Build islands from copper contours and arcs. Footprint edit validation also joins direct pad pairs.
 fn build_islands(items: CopperItems<'_>, pad_contacts: Option<&DirectPadTies>) -> Result<(Copper, Vec<Vec<usize>>), String> {
     let arc_geoms = items.arcs.iter().map(ArcGeometry::from_track).collect::<Result<Vec<_>, _>>()?;
@@ -822,6 +864,8 @@ fn build_islands(items: CopperItems<'_>, pad_contacts: Option<&DirectPadTies>) -
 
 /// Build islands from pre-validated arc geometries, reusing pad contours when sweeping pad pairs.
 fn build_islands_with_geoms(items: CopperItems<'_>, arc_geoms: &[ArcGeometry], pad_contacts: Option<&DirectPadTies>) -> (Copper, Vec<Vec<usize>>) {
+    #[cfg(feature = "copper-test-diagnostics")]
+    SYNCHRONOUS_CONTACT_BUILDS.with(|count| count.set(count.get().saturating_add(1)));
     #[cfg(test)]
     WHOLE_BOARD_ISLANDS.set(WHOLE_BOARD_ISLANDS.get() + 1);
     let pad_contours: Vec<_> = items.lands.iter().map(Land::contour).collect();
@@ -1215,11 +1259,7 @@ impl IslandBuilder {
     /// Test one pair in node order (`i > j`). Through vias span all copper layers. The
     /// caller selects whether to enumerate pad-only pairs apart from the routed walk.
     fn routed_contact(&self, i: usize, j: usize) -> bool {
-        let layers = match (self.layers.get(i).and_then(Option::as_ref), self.layers.get(j).and_then(Option::as_ref)) {
-            (Some(a), Some(b)) => a.iter().any(|layer| b.contains(layer)),
-            (None, Some(b)) | (Some(b), None) => !b.is_empty(),
-            (None, None) => true,
-        };
+        let layers = shares_layer(self.layers.get(i).and_then(Option::as_ref), self.layers.get(j).and_then(Option::as_ref));
         let (a, b) = (self.bounds[i], self.bounds[j]);
         layers && a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3] && self.shapes[i].touches(&self.shapes[j])
     }
@@ -1305,6 +1345,16 @@ impl IslandBuilder {
     }
 }
 
+/// Whether two objects can touch on some copper layer: layered objects need a common layer,
+/// and a through via (`None`) reaches any object that has a layer.
+fn shares_layer(a: Option<&Vec<Uuid>>, b: Option<&Vec<Uuid>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.iter().any(|layer| b.contains(layer)),
+        (None, Some(b)) | (Some(b), None) => !b.is_empty(),
+        (None, None) => true,
+    }
+}
+
 /// Test a routed pair in descending node order. Via nodes follow all explicitly layered nodes.
 fn routed_contact(layers: &[Vec<Uuid>], bounds: &[[f64; 4]], contours: &[PadContour], i: usize, j: usize) -> bool {
     let shares_layer = match (layers.get(i), layers.get(j)) {
@@ -1362,7 +1412,7 @@ fn for_each_logical_pad_contact(
 /// do not block unrelated routes.
 #[cfg(test)]
 fn short(project: &Project, added: &BTreeSet<Uuid>) -> Option<(String, String)> {
-    short_for_copper_edit(project, added, &BTreeSet::new()).unwrap()
+    short_for_copper_edit(project, added, &BTreeSet::new()).unwrap().map(|join| join.nets)
 }
 
 /// Skip bridge validation on ordinary boards and boards with only unused tie definitions.
@@ -1401,15 +1451,23 @@ pub(super) fn validate_tie_contacts(
     Ok(())
 }
 
-/// Check the islands touching edited tracks, vias, circular arcs or footprint lands for shorts.
+/// Check the islands touching edited tracks, vias, circular arcs or footprint lands for shorts,
+/// returning the first two nets joined and where, for the refusal.
 /// Footprint edits use pad contours and include direct pad contacts on a shared layer.
 /// Unrelated pre-existing islands remain outside the check. Fails closed if any circular arc
 /// fails geometric validation.
-pub(crate) fn short_for_copper_edit(
-    project: &Project,
-    added: &BTreeSet<Uuid>,
-    footprints: &BTreeSet<String>,
-) -> Result<Option<(String, String)>, String> {
+pub(crate) fn short_for_copper_edit(project: &Project, added: &BTreeSet<Uuid>, footprints: &BTreeSet<String>) -> Result<Option<NetJoin>, String> {
+    short_for_edit(project, added, footprints, None)
+}
+
+/// Check footprint `footprint` for shorts after an edit of its pad `number` alone. The whole
+/// footprint stays in the validation scope; only that pad is named as edited in the refusal.
+pub(crate) fn short_for_pad_edit(project: &Project, footprint: &str, number: &str) -> Result<Option<NetJoin>, String> {
+    short_for_edit(project, &BTreeSet::new(), &BTreeSet::from([footprint.to_owned()]), Some(number))
+}
+
+/// [`short_for_copper_edit`], naming only pad `pad` of the edited footprints as edited when given.
+fn short_for_edit(project: &Project, added: &BTreeSet<Uuid>, footprints: &BTreeSet<String>, pad: Option<&str>) -> Result<Option<NetJoin>, String> {
     let Some(target) = project.board_target() else {
         return Ok(None);
     };
@@ -1420,31 +1478,27 @@ pub(crate) fn short_for_copper_edit(
     let items = CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
     let ties = (!footprints.is_empty() || items.vias.iter().any(|v| v.net_assignment.is_some())).then(|| DirectPadTies::capture(view));
     let (_, members) = build_islands(items, ties.as_ref())?;
-    Ok(short_from_members_with_arcs(project, items, &members, added, footprints))
+    Ok(short_from_members(project, items, &members, added, footprints, pad, ties.as_ref(), &RouteIndex::new()))
 }
 
-/// Apply the existing short policy to completed contact groups, without recomputing islands.
+/// Apply the short policy to completed contact groups across pads, tracks, vias and circular
+/// arcs, without recomputing islands. Of the shorted islands holding edited copper, the one
+/// whose located join comes first along `route` is kept (see [`NetJoin::first_reported`]), so
+/// an island that was already shorted does not hide the edit's own contact; when none can be
+/// located, the first one names its first two nets. `pad` narrows the edited lands of
+/// `footprints` to that pad number for the refusal. `pad_ties` is the direct pad policy the
+/// groups were built with, `None` when they include no direct pad contacts.
+#[allow(clippy::too_many_arguments)] // the edit's scope, tie policy and route order each narrow the check
 fn short_from_members(
-    project: &Project,
-    lands: &[Land],
-    tracks: &[Track],
-    vias: &[Via],
-    members: &[Vec<usize>],
-    added: &BTreeSet<Uuid>,
-    footprints: &BTreeSet<String>,
-) -> Option<(String, String)> {
-    let items = CopperItems { lands, tracks, vias, arcs: &[] };
-    short_from_members_with_arcs(project, items, members, added, footprints)
-}
-
-/// Apply the short policy across pads, tracks, vias and circular arcs.
-fn short_from_members_with_arcs(
     project: &Project,
     items: CopperItems<'_>,
     members: &[Vec<usize>],
     added: &BTreeSet<Uuid>,
     footprints: &BTreeSet<String>,
-) -> Option<(String, String)> {
+    pad: Option<&str>,
+    pad_ties: Option<&DirectPadTies>,
+    route: &RouteIndex,
+) -> Option<NetJoin> {
     let (lands, tracks, vias, arcs) = (items.lands, items.tracks, items.vias, items.arcs);
     let is_added = |node: usize| {
         if let Some(land) = lands.get(node) {
@@ -1458,10 +1512,23 @@ fn short_from_members_with_arcs(
     };
     let intent = project.board_intent_memberships();
     let intrinsic = super::via_nets::node_membership_with_arcs(project, items, &intent);
-    members
-        .iter()
-        .filter(|island| island.iter().any(|node| is_added(*node)))
-        .find_map(|island| intrinsic_short(island, lands, &intent, |node| intrinsic[node]))
+    let shorted = members.iter().filter(|island| island.iter().any(|node| is_added(*node))).filter_map(|island| {
+        let mut nets = island.iter().filter_map(|node| intrinsic[*node]);
+        let first = nets.next()?;
+        let second = nets.find(|net| *net != first)?;
+        // Each net's first land name in the island, in one pass.
+        let mut land_names = BTreeMap::new();
+        for &node in island {
+            if let (Some(id), Some(net)) = (intrinsic[node], lands.get(node).and_then(|land| land.net.as_ref())) {
+                land_names.entry(id).or_insert(net);
+            }
+        }
+        let name = |id: usize| intent.names.get(&id).or_else(|| land_names.get(&id).copied()).cloned().unwrap_or_else(|| format!("net {}", id + 1));
+        let names = island.iter().filter_map(|node| intrinsic[*node]).collect::<BTreeSet<_>>().into_iter().map(|id| (id, name(id))).collect();
+        let is_edited = |node: usize| is_added(node) && pad.is_none_or(|pad| lands.get(node).is_none_or(|land| land.key.1 == pad));
+        Some(NetJoin::locate((name(first), name(second)), names, items, island, is_edited, &intrinsic, pad_ties))
+    });
+    NetJoin::first_reported(shorted, route)
 }
 
 /// Name two different intrinsic nets on the same already-selected physical island.
@@ -1777,8 +1844,8 @@ pub(super) fn carried_ends(view: BoardView<'_>, moved: &BTreeSet<String>) -> BTr
 pub(super) fn carry_copper(before: &Project, next: &mut Project, moved: &BTreeSet<String>) -> Result<DraggedTracks, CommandError> {
     let dragged = install_carried_tracks(before, next, moved)?;
     let added: BTreeSet<Uuid> = dragged.tracks.iter().map(|track| track.id).collect();
-    if let Some((a, b)) = short_for_copper_edit(next, &added, moved).map_err(CommandError::InvalidParams)? {
-        return Err(CommandError::InvalidParams(format!("this move would connect nets {a} and {b}")));
+    if let Some(join) = short_for_copper_edit(next, &added, moved).map_err(CommandError::InvalidParams)? {
+        return Err(join.refuse(|a, b| format!("this move would connect nets {a} and {b}"), &RouteIndex::new()));
     }
     Ok(dragged)
 }
@@ -1833,7 +1900,7 @@ fn ids(params: &Value, name: &str, existing: impl Fn(&Uuid) -> bool) -> Result<B
 }
 
 impl Session {
-    /// Add one routed path, place one standalone via, move, reshape or resize addressed tracks and
+    /// Add one routed path, place standalone vias, move, reshape or resize addressed tracks and
     /// vias, or delete them, atomically. Reshaping sets explicit ends and refuses a segment whose
     /// ends would meet. A standalone via may not sit exactly on another via. Moved
     /// and resized items count as new copper for the short check, so an edit that makes them
@@ -1893,6 +1960,8 @@ impl CreatedCopper {
 struct CandidateEdit {
     candidate: Option<Project>,
     added: BTreeSet<Uuid>,
+    /// Where each added track and via sits on a requested `pcb.add_tracks` route.
+    route: RouteIndex,
     replacements: Option<BTreeMap<Uuid, Uuid>>,
     /// The command's own reply, for commands that answer with one instead of the inspection.
     report: Option<Value>,
@@ -2024,6 +2093,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     let mut bent_drags = BTreeSet::new();
     let mut created = matches!(command, ADD_TRACKS | ADD_VIA)
         .then(|| CreatedCopper { command: if command == ADD_VIA { ADD_VIA } else { ADD_TRACKS }, ..CreatedCopper::default() });
+    let mut route_index = RouteIndex::new();
     if let Some(RouteAddition { mut layer, points, changes }) = route {
         let explicit_width = params.get("width_nm").map(|_| param(params, "width_nm")).transpose()?;
         let width_nm = match &policy {
@@ -2057,6 +2127,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                 let id = crate::fresh_id()?;
                 added.insert(id);
                 created.iter_mut().for_each(|c| c.vias.push(id));
+                route_index.insert(id, ("vertex", index));
                 vias.push(Via {
                     id,
                     net_assignment: None,
@@ -2071,6 +2142,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             let id = crate::fresh_id()?;
             added.insert(id);
             created.iter_mut().for_each(|c| c.tracks.push(id));
+            route_index.insert(id, ("segment", index));
             tracks.push(Track { id, locked: false, layer, width_nm, start: pair[0], end: pair[1] });
         }
         // A change at the final vertex ends the route on a via, ready to continue on that layer.
@@ -2078,6 +2150,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             let id = crate::fresh_id()?;
             added.insert(id);
             created.iter_mut().for_each(|c| c.vias.push(id));
+            route_index.insert(id, ("vertex", change.at));
             vias.push(Via {
                 id,
                 net_assignment: None,
@@ -2109,6 +2182,8 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             drill_nm,
             test_points: Default::default(),
         });
+    } else if command == ADD_VIA_ARRAY {
+        arrays::add(params, &mut vias, &mut added)?;
     } else if command == super::via_nets::SET_VIA_NET {
         let changed = ids(params, "vias", |id| vias.binary_search_by_key(id, |v| v.id).is_ok())?;
         if changed.is_empty()
@@ -2129,12 +2204,28 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             assigned.insert(via.id);
         }
         if assigned.is_empty() {
-            return Ok(CandidateEdit { candidate: None, added: assigned, replacements: None, report: None, contact_check: None, created: None });
+            return Ok(CandidateEdit {
+                candidate: None,
+                added: assigned,
+                route: RouteIndex::new(),
+                replacements: None,
+                report: None,
+                contact_check: None,
+                created: None,
+            });
         }
         let mut next = next;
         std::sync::Arc::make_mut(&mut next.board).vias = vias;
         protect_locked(original, &next)?;
-        return Ok(CandidateEdit { candidate: Some(next), added: assigned, replacements: None, report: None, contact_check: None, created: None });
+        return Ok(CandidateEdit {
+            candidate: Some(next),
+            added: assigned,
+            route: RouteIndex::new(),
+            replacements: None,
+            report: None,
+            contact_check: None,
+            created: None,
+        });
     } else if command == MOVE_TRACKS {
         let moved_tracks = ids(params, "tracks", |id| tracks.binary_search_by_key(id, |track| track.id).is_ok())?;
         let moved_vias = ids(params, "vias", |id| vias.binary_search_by_key(id, |via| via.id).is_ok())?;
@@ -2229,7 +2320,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     };
     validate(project, &mut tracks, &mut vias).map_err(CommandError::InvalidParams)?;
     if tracks == project.board.tracks && vias == project.board.vias {
-        return Ok(CandidateEdit { candidate: None, added, replacements, report, contact_check, created: None });
+        return Ok(CandidateEdit { candidate: None, added, route: route_index, replacements, report, contact_check, created: None });
     }
     let mut next = project.clone();
     let board = std::sync::Arc::make_mut(&mut next.board);
@@ -2249,7 +2340,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         size_from_zone_net(&mut next, via, address, params)?;
     }
     protect_locked(project, &next)?;
-    Ok(CandidateEdit { candidate: Some(next), added, replacements, report, contact_check, created })
+    Ok(CandidateEdit { candidate: Some(next), added, route: route_index, replacements, report, contact_check, created })
 }
 
 /// Give a via that took a zone's net the default dimensions of that net's class policy, as an

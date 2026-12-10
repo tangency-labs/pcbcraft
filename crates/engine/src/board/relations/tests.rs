@@ -1850,15 +1850,14 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
     }
 }
 
-/// Compare the complete retained v1 base and require the only changes to existing engine
-/// contracts to be optional ECO, dry-run, design-check paging and drill-spacing inputs,
-/// optional solder-mask stackup entries and circular arc selection lists, and the ignored
-/// inspection-only arc record fields. The fixture is the exact main snapshot at `076617f63e8d`.
+/// Check that existing contracts differ from the retained base only in the compatibility
+/// cases below. The fixture starts at the `076617f63e8d` pre-relations snapshot and includes
+/// the API version 2 update and `annotate.preview.options`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
     use sha2::{Digest, Sha256};
     let frozen = include_bytes!("base-command-contracts.json");
-    assert_eq!(format!("{:x}", Sha256::digest(frozen)), "f7777bc639423be298bc4de8facc46a8496a9e0e4af71284570953ec1c509f12");
+    assert_eq!(format!("{:x}", Sha256::digest(frozen)), "eb8b26560c267d3c5222ed95972591961326061b0836bac70dc807ee39a9b8a4");
     let base: Value = serde_json::from_slice(frozen).unwrap();
     let current: Value = serde_json::from_str(include_str!("../../../../../docs/schemas/command-contracts.json")).unwrap();
     let described: Vec<_> = crate::CATALOG.iter().map(crate::Command::to_json).collect();
@@ -1882,6 +1881,12 @@ fn a_eco_compat_exact_base_command_contracts() {
         let mut now = current["commands"][name].clone();
         let props = now["params"]["properties"].as_object_mut().unwrap();
         match name.as_str() {
+            crate::library::check::CHECK => {
+                // The optional mixed-contact warning (#968) adds one severity override. Only that
+                // rule is removed, so any other change to the check's contract still shows as drift.
+                let severity = props["severity"]["properties"].as_object_mut().unwrap();
+                assert!(severity.remove("symbol.contact.mixed").is_some());
+            }
             update::PREVIEW_UPDATE => {
                 assert!(props.remove("remap_choices").is_some());
             }
@@ -1905,6 +1910,12 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::board::rules::SET_RULES => {
                 assert!(props.remove("hole_spacing").is_some());
             }
+            board::fabrication::EXPORT_FABRICATION => {
+                assert!(props.remove("recipe").is_some());
+                let params = now["params"].as_object_mut().unwrap();
+                assert_eq!(params.remove("if"), Some(json!({"required": ["recipe"]})));
+                assert_eq!(params.remove("then"), Some(json!({"properties": {"configuration": {"type": "null"}}})));
+            }
             // Optional solder mask entries added to the shared stackup schema (#907).
             board::identity::CREATE_BOARD | crate::INITIALIZE_BOARD_SETUP | crate::PREVIEW_BOARD_SETUP | crate::SET_BOARD_SETUP => {
                 let stackup = props["setup"]["properties"]["stackup"]["properties"].as_object_mut().unwrap();
@@ -1918,6 +1929,12 @@ fn a_eco_compat_exact_base_command_contracts() {
                 let item = props["arcs"]["items"]["properties"].as_object_mut().unwrap();
                 for field in ["net", "net_id", "net_status", "connected_to_pad", "geometry_error"] {
                     assert_eq!(item.remove(field), Some(json!({})), "{field}");
+                }
+            }
+            // Optional multi-unit placement (#917): which units, columns and the gap between them.
+            crate::part_instances::PLACE_PART => {
+                for field in ["units", "columns", "spacing_nm"] {
+                    assert!(props.remove(field).is_some(), "{field}");
                 }
             }
             crate::no_connect::SET => {
@@ -1937,6 +1954,11 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::net_labels::ADD | crate::net_labels::SET => {
                 let shape = json!({"enum": ["input", "output", "bidirectional", "tri_state", "passive", null]});
                 assert_eq!(props.remove("shape"), Some(shape), "{name}");
+            }
+            // Optional percent text for the standard tolerance requirement (#889).
+            crate::part_instances::SET_FIELDS => {
+                let row = props["edits"]["items"]["properties"].as_object_mut().unwrap();
+                assert_eq!(row.remove("tolerance"), Some(json!({"type": "string", "maxLength": 2048})));
             }
             _ => {}
         }

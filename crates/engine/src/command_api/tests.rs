@@ -424,6 +424,8 @@ fn every_rule_holds_in_the_listed_schema_positions() {
         ("uniqueItems false made true", json!({"uniqueItems": false}), json!({"uniqueItems": true}), true),
         ("additionalProperties loosened", closed(json!({})), open(json!({})), false),
         ("items loosened", json!({"items": {"maximum": 3}}), json!({"items": {"maximum": 4}}), false),
+        ("propertyNames loosened", json!({"propertyNames": {"minLength": 3}}), json!({"propertyNames": {"minLength": 2}}), false),
+        ("propertyNames tightened", json!({"propertyNames": {"minLength": 2}}), json!({"propertyNames": {"minLength": 3}}), true),
         ("anyOf alternative appended", json!({"anyOf": [{"type": "string"}]}), json!({"anyOf": [{"type": "string"}, {"type": "null"}]}), false),
         ("prefixItems child loosened", json!({"prefixItems": [{"maximum": 3}]}), json!({"prefixItems": [{"maximum": 4}]}), false),
         ("prefixItems child tightened", json!({"prefixItems": [{"maximum": 4}]}), json!({"prefixItems": [{"maximum": 3}]}), true),
@@ -770,6 +772,25 @@ fn empty_reference_targets_cannot_disappear_without_a_diagnostic() {
     }
 }
 
+/// A UUID key constraint is independent of the permitted values in a sheet-override map.
+#[test]
+fn property_names_comparison_tracks_sheet_key_constraints() {
+    let sheets = |key_schema: Option<Value>| {
+        let mut map = json!({"type": "object", "additionalProperties": {"type": "object"}});
+        if let Some(key_schema) = key_schema {
+            map["propertyNames"] = key_schema;
+        }
+        json!({"type": "object", "properties": {"sheets": map}, "additionalProperties": false})
+    };
+    let uuid = || Some(json!({"format": "uuid"}));
+    let path = "`schematic.synthetic` params.properties.sheets.propertyNames";
+    assert_eq!(differences(sheets(None), sheets(uuid())), [format!("breaking: {path}: changed from absent to {{\"format\":\"uuid\"}}")]);
+    assert_eq!(differences(sheets(uuid()), sheets(None)), [format!("compatible: {path}: changed from {{\"format\":\"uuid\"}} to absent")]);
+    let date = Some(json!({"format": "date"}));
+    assert_eq!(differences(sheets(uuid()), sheets(date)), [format!("breaking: {path}.format: changed from \"uuid\" to \"date\"")]);
+    assert!(differences(sheets(uuid()), sheets(uuid())).is_empty());
+}
+
 /// Every keyword the real catalog uses has its own rule in `compare`; any other keyword falls to
 /// "unknown, so breaking". This keeps the list in `compare`'s documentation true of the catalog.
 #[test]
@@ -1041,6 +1062,32 @@ fn reshape_shove_limit_is_compatible_with_plain_reshape() {
     old["params"]["patternProperties"] = json!({"^mode$":true});
     for allows_mode in [open, old] {
         let changes = compare(crate::RESHAPE_TRACKS, &allows_mode, &current);
+        assert!(changes.iter().any(|change| change.breaking && change.what.contains("params.if")), "{changes:?}");
+    }
+}
+
+/// The conditional exclusion of `configuration` when `recipe` is supplied accepts the whole
+/// older `pcb.export_fabrication` contract, whose closed schema excluded `recipe`.
+#[test]
+fn export_fabrication_recipe_exclusion_is_compatible_with_base() {
+    let current = contract_of(&crate::command(crate::EXPORT_FABRICATION).unwrap().to_json());
+    let params = &current["params"];
+    assert_eq!(params["if"], json!({"required": ["recipe"]}));
+    assert_eq!(params["then"], json!({"properties": {"configuration": {"type": "null"}}}));
+
+    let mut old = current.clone();
+    let params = old["params"].as_object_mut().unwrap();
+    params.remove("if");
+    params.remove("then");
+    assert!(params.get_mut("properties").unwrap().as_object_mut().unwrap().remove("recipe").is_some());
+    let changes = compare(crate::EXPORT_FABRICATION, &old, &current);
+    assert!(!changes.is_empty() && changes.iter().all(|change| !change.breaking), "{changes:?}");
+
+    let mut open = old.clone();
+    open["params"]["additionalProperties"] = json!(true);
+    old["params"]["patternProperties"] = json!({"^recipe$": true});
+    for allows_recipe in [open, old] {
+        let changes = compare(crate::EXPORT_FABRICATION, &allows_recipe, &current);
         assert!(changes.iter().any(|change| change.breaking && change.what.contains("params.if")), "{changes:?}");
     }
 }

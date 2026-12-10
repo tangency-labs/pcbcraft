@@ -91,6 +91,8 @@ enum Mode {
     Edit,
     /// Request a full result for an authored edit that attaches named report fields to inspection.
     EditWith(&'static [&'static str]),
+    /// An authored edit that returns a named report field alongside the revision without inspection.
+    EditReport(&'static str),
     /// A project parameter edit whose stored values are only visible through `parameter.list`.
     ParameterEdit,
     /// A variant edit whose authored choices are visible through `project.inspect_variants`.
@@ -113,7 +115,8 @@ enum Mode {
     AllocateWith(&'static str, &'static [&'static [&'static str]]),
 }
 use Mode::{
-    Allocate, AllocateWith, CaptureEdit, CaptureRevision, Cut, Edit, EditWith, ParameterEdit, Payload, PreparedClipboard, Read, Revision, VariantEdit,
+    Allocate, AllocateWith, CaptureEdit, CaptureRevision, Cut, Edit, EditReport, EditWith, ParameterEdit, Payload, PreparedClipboard, Read, Revision,
+    VariantEdit,
 };
 
 /// Paths within a group are aliases of one fresh UUID. Different groups may not alias.
@@ -350,6 +353,7 @@ impl Coverage {
                     assert_eq!(before, after, "read-only command {id} changed the project or history");
                 }
                 Edit
+                | EditReport(_)
                 | EditWith(_)
                 | ParameterEdit
                 | VariantEdit
@@ -391,6 +395,11 @@ impl Coverage {
                     }
                     assert_eq!(reply, after, "{id} did not return project inspection");
                 }
+                EditReport(field) => {
+                    let extra = reply.as_object_mut().and_then(|object| object.remove(field));
+                    assert!(extra.is_some_and(|value| !value.is_null()), "{id} did not return {field}");
+                    assert_eq!(reply, json!({"revision":after["revision"]}), "{id} did not suppress inspection");
+                }
                 Revision | CaptureRevision | Allocate(_) => {
                     assert_eq!(reply, json!({"revision":after["revision"]}), "{id} did not suppress inspection");
                 }
@@ -424,10 +433,27 @@ fn schematic_cases(coverage: &mut Coverage) {
     let part = project.part_instance_addresses().next().unwrap();
     let unused_pin = project.no_connect_target(project.symbols()[0].terminals()[0]).unwrap();
     let symbols = json!({"symbols":[isolated],"wires":[]});
+    let land_pattern_check = json!({
+        "library": "basic-components",
+        "definition": "resistor-0603",
+        "definition_revision": 4,
+        "input": {
+            "family": "chip",
+            "density": "b",
+            "nominal_length_nm": 1_600_000,
+            "lead_span": {"min_nm": 1_500_000, "max_nm": 1_700_000},
+            "terminal_length": {"min_nm": 200_000, "max_nm": 500_000},
+            "terminal_width": {"min_nm": 700_000, "max_nm": 900_000},
+            "fabrication_tolerance_nm": 100_000,
+            "placement_tolerance_nm": 50_000
+        },
+        "tolerance_nm": 200_000
+    });
     coverage.run(
         &s,
         &[
             ("library.available_revisions", Read, json!({})),
+            ("library.check_land_pattern_deviation", Payload("report"), land_pattern_check),
             ("library.list_sources", Read, json!({})),
             ("library.parse_quantity", Read, json!({"quantity":"resistance","value":"100 mΩ"})),
             ("library.search", Read, json!({"kind":"symbol","query":"resistor"})),
@@ -615,6 +641,11 @@ fn board_cases(coverage: &mut Coverage) {
             ("pcb.delete_drawing", Edit, json!({"drawing":drawing,"expected_revision":null})),
             ("pcb.delete_footprints", Edit, json!({"footprints":[footprint],"expected_revision":null})),
             ("pcb.delete_items", Edit, json!({"items":items,"expected_revision":null})),
+            (
+                "pcb.edit_outline_corners",
+                EditReport("outline_corners"),
+                json!({"drawing":drawing,"style":"chamfer","size_nm":2_000_000,"corners":[0],"expected_revision":null}),
+            ),
             ("pcb.export_fabrication", Payload("fabrication"), json!({})),
             ("pcb.move_items", Revision, json!({"items":items,"dx_nm":2_000_000,"dy_nm":0,"expected_revision":null})),
             (
@@ -626,6 +657,11 @@ fn board_cases(coverage: &mut Coverage) {
                 "pcb.prepare_coordinate_paste",
                 PreparedClipboard { board: true },
                 json!({"text":"0,0\n10,0\n10,5","units":"mm","closed":true,"expected_revision":null}),
+            ),
+            (
+                "pcb.preview_reference_rename",
+                Payload("back_annotation_preview"),
+                json!({"board":board,"footprint":footprint,"reference":"R50","expected_revision":null}),
             ),
             // Applied path edits allocate fresh track IDs that both replies and the UUID-sorted
             // track list expose, so compare the dry runs: same validation and report, no edit.
@@ -755,6 +791,42 @@ fn assembly_cases(coverage: &mut Coverage) {
     );
 }
 
+/// Match one wired two-resistor source block against an identical accepted copy on the board.
+fn replication_cases(coverage: &mut Coverage) {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({"create_board":true})).unwrap();
+    let mut symbols = Vec::new();
+    let mut components = Vec::new();
+    for (index, (x_nm, y_nm)) in [(0, 0), (12_700_000, 0), (0, 10_160_000), (12_700_000, 10_160_000)].into_iter().enumerate() {
+        let state = seed(&mut s, "schematic.place_resistor", json!({"x_nm":x_nm,"y_nm":y_nm}));
+        symbols.push(state["project"]["schematic"]["symbols"][index]["id"].clone());
+        components.push(state["project"]["components"][index]["id"].clone());
+    }
+    seed(&mut s, "schematic.connect_pins", json!({"from":{"symbol":symbols[0],"terminal":"2"},"to":{"symbol":symbols[1],"terminal":"1"}}));
+    seed(&mut s, "schematic.connect_pins", json!({"from":{"symbol":symbols[2],"terminal":"2"},"to":{"symbol":symbols[3],"terminal":"1"}}));
+    let package = s.inspect()["footprint_catalog"].as_array().unwrap().iter().find(|package| package["id"] == "resistor-0402").unwrap().clone();
+    let mut footprints = Vec::new();
+    for (component, x_nm) in components.iter().zip([0_i64, 5_000_000, 10_000_000, 15_000_000]) {
+        let assign = json!({
+            "component":component,
+            "library":package["library"],
+            "definition":package["id"],
+            "definition_revision":package["revision"],
+            "mapping":{"1":"1","2":"2"},
+        });
+        seed(&mut s, "pcb.assign_footprint", assign);
+        let state = seed(&mut s, "pcb.place_assigned_footprint", json!({"component":component,"x_nm":x_nm,"y_nm":0}));
+        let placed = state["project"]["board"]["footprints"].as_array().unwrap();
+        footprints.push(placed.iter().find(|fp| fp["component"] == *component).unwrap()["id"].clone());
+    }
+    seed(&mut s, "pcb.initialize_update_baseline", json!({}));
+    let params = json!({"footprints":[footprints[0], footprints[1]]});
+    let expected = s.execute("pcb.match_block_targets", &params).unwrap();
+    assert_eq!(expected["block"]["targets"].as_array().unwrap().len(), 1);
+    assert_eq!(expected["block"]["targets"][0]["parts"].as_array().unwrap().len(), 2);
+    coverage.run(&s, &[("pcb.match_block_targets", Payload("block"), params)]);
+}
+
 /// Compare circular arc transforms on a seeded arc board without affecting straight-copper cases.
 fn arc_cases(coverage: &mut Coverage) {
     let mut s = Session::default();
@@ -819,7 +891,9 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
         &[
             "pcb.add_tracks",
             "pcb.add_via",
+            "pcb.add_via_array",
             "pcb.check_design",
+            "pcb.check_reference_copper",
             "pcb.delete_tracks",
             "pcb.move_tracks",
             "pcb.reshape_tracks",
@@ -996,6 +1070,7 @@ fn command_parity_catalog_and_successful_cases() {
     arc_cases(&mut coverage);
     placement_cases(&mut coverage);
     assembly_cases(&mut coverage);
+    replication_cases(&mut coverage);
     for id in coverage.0 {
         assert!(uncovered.remove(id), "successful case {id} is not in the catalog");
     }

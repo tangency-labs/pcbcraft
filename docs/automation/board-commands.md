@@ -18,6 +18,13 @@ on it and an ID read before initializing still addresses the same layer. A
 complete `setup` supplied by the caller is adopted as given: keep those layer IDs
 in it to preserve them. Only the board document changes.
 
+## Board reference rename preview
+
+[`pcb.preview_reference_rename`](../pcb/single-board-update.md#preview-a-reference-rename-from-the-board)
+returns one proposed shared part-reference change (or no rows) by explicit board
+and placed footprint ID. `inspect: false` still returns the report. The command
+never edits the project or issues an Apply token.
+
 ## Placement origin
 
 `pcb.set_placement_origin` requires an explicit `board`, `expected_revision` and
@@ -86,9 +93,10 @@ identity. Limits are 64 identities including retired and watermark-only ones, 12
 and 4096 corrections across retained revisions. Cleanup on edits releases only
 unadopted superseded or retired payloads; adopted revisions survive retirement,
 offline save/reopen and Undo/Redo. Undo shares immutable payloads. Profiles change
-no board geometry or fabrication output. The Base
-[placement file](../manufacturing/bom-and-placement.md) does not apply them yet. No import/export
-wrapper or profile-management UI is provided here.
+no board geometry or fabrication output. `pcb.export_assembly` applies an adopted
+profile to the [placement file](../manufacturing/bom-and-placement.md#assembly-profiles)
+only when its `assembly_profile` names it. No import/export wrapper or
+profile-management UI is provided here.
 
 ## Assembly orientation check
 
@@ -307,6 +315,14 @@ Standalone via net intent uses `pcb.add_via` with optional `target`, or
 `pcb.set_via_net` with `vias` and either `target` or `automatic: true`. Both share
 revision-checked GUI transactions. See [via net assignments](../pcb/via-net-assignments.md)
 for target qualification, inspection and unresolved-state behavior.
+
+`pcb.add_via_array` places 2 to 16,384 standalone plated vias in one edit, within
+remaining board capacity, in either a headless session or the open editor. Set
+`origin` to the first linear center and supply a nonzero signed `step` vector,
+or set `origin` to the circle center and supply `radius_nm`.
+Supply `count`, `via_diameter_nm`, `via_drill_nm` and `expected_revision` in both
+cases. The new vias have independent IDs and no explicit net assignment; they
+follow contacted copper. See [via arrays](../pcb-layout-workflow.md#place-a-via-array).
 
 ## Resolved nets of routed copper
 
@@ -550,3 +566,25 @@ that layer. A footprint's `copper_bounds` is the union of its pads' boxes.
 Net names are the snapshot-local connectivity labels that project inspection
 reports. Like the other copper reads, the command refuses a board with active
 teardrops with `unavailable` before listing anything.
+
+## Outline corners
+
+`pcb.edit_outline_corners` modifies corners of a closed board outline drawing
+(outer contour, inner cut-out, or other closed non-text polyline drawing) using
+ordinary straight segments with no file-format change. It takes `drawing` (UUID),
+`style` (`"chamfer"`), `size_nm` (positive integer nanometres), and
+`expected_revision`, plus optional `board` (UUID), `corners` (array of 0-based
+vertex indices; omit to target every straight corner of the closed outline), and
+`dry_run` (`true` previews the edit without changing project data, revision, or
+undo history).
+
+Both `dry_run: true` and applied edits return `revision` and `outline_corners`
+(`drawing`, `style`, `size_nm`, `corners`, `dry_run`, `changed`, `before`,
+`after`), including when `inspect: false` is set. Applied edits commit as one
+undo step and are immediately visible to DRC closure, cut-outs, edge clearance,
+3D board substrate, and Gerber profile export. The command refuses atomically
+and identifies the offending corner when the outline is not a closed chain, a
+selected corner is not between two straight edges, the distance does not fit an
+adjoining edge, two chamfers on the same edge would overlap, the edit would
+self-intersect or collide with another outline contour, or `expected_revision` is
+stale.

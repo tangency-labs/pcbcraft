@@ -54,6 +54,19 @@ impl PcbApp {
         self.views.active.board.tracks.selected.iter().filter(move |id| tracks.binary_search_by_key(*id, |t| t.id).is_ok()).copied()
     }
 
+    /// Only one current straight track can authorize an analysis card or its paint-only range.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn reference_check_selection(
+        view: &crate::editor_view::EditorView,
+        board: pcbcraft_engine::board::view::BoardView<'_>,
+    ) -> Option<crate::board_reference_check::Selection> {
+        if !view.board.reference_check.open || crate::board_clipboard::busy(&view.board) {
+            return None;
+        }
+        let track = crate::board_clipboard::selected_visible_track(view, board)?;
+        Some(crate::board_reference_check::Selection::Track { id: track.id, layer: track.layer })
+    }
+
     /// Merge the focused view's selected track segments through the shared `pcb.merge_tracks`
     /// command. Like other canvas copper edits, it is validated by background copper preparation
     /// and published as one undo step; refusals appear in the status bar.
@@ -527,6 +540,30 @@ impl PcbApp {
             self.views.active.board.measure.cancel();
             self.views.active.board.drawing.start(tool, layer);
         }
+        let chamfer_target = self
+            .session
+            .project()
+            .and_then(|project| self.views.active.board.target.and_then(|target| project.board_view(target)))
+            .and_then(|board| crate::board_outline_corners::default_target_drawing(board, self.views.active.board.drawing.selected.as_deref()));
+        let corners = [RibbonTool {
+            icon: ToolIcon::Chamfer,
+            label: "Chamfer",
+            description: "Chamfer corners of a board outline",
+            shortcut: "",
+            enabled: enabled && !editing && chamfer_target.is_some(),
+            active: matches!(self.dialog, Dialog::OutlineCorners(_)),
+            menu_check: None,
+        }];
+        if workspace::ribbon_group(ui, "Corners", &corners) == Some(0)
+            && let Some(drawing) = chamfer_target
+            && let Some(source) = self.views.active.input(&self.session)
+        {
+            self.views.active.board.tracks.cancel();
+            self.views.active.board.measure.cancel();
+            self.views.active.board.drawing.cancel();
+            self.views.active.board.drawing.select(Some(drawing.id.to_string()));
+            self.begin_outline_corners(crate::board_outline_corners::OpenRequest { source, drawing: drawing.id, corners: None });
+        }
     }
 
     /// Persistent layer and dimension fields follow the focused board across every PCB tab.
@@ -591,11 +628,27 @@ impl PcbApp {
                 active: self.views.active.board.voltage_drop.open,
                 menu_check: None,
             },
+            #[cfg(not(target_arch = "wasm32"))]
+            RibbonTool {
+                icon: ToolIcon::Drc,
+                label: "Reference copper",
+                description: "Check retained zone copper below or above one straight track",
+                shortcut: "",
+                enabled,
+                active: self.views.active.board.reference_check.open,
+                menu_check: None,
+            },
         ];
         match workspace::ribbon_group(ui, "Checks", &checks) {
             Some(0) => self.run_drc(),
             Some(1) => self.begin_rules(),
             Some(2) => self.begin_voltage_drop(view),
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(3) => {
+                self.views.active.board.drc.cancel();
+                self.views.active.board.drc.open = false;
+                self.views.active.board.reference_check.open = true;
+            }
             _ => {}
         }
         workspace::ribbon_separator(ui);
@@ -632,8 +685,32 @@ impl PcbApp {
         }
     }
 
-    /// Expose setup and package review from the PCB Layout workspace.
+    /// Expose setup, package review and saved output recipes from the PCB Layout workspace.
     fn board_manufacture_tab(&mut self, ui: &mut Ui) {
+        let board = self.views.active.board.target.map(|target| target.board);
+        let setup_tool = self.output_setup_tool();
+        let busy = self.fabrication_exports.busy();
+        let recipe_enabled = setup_tool.enabled;
+        let recipes: Vec<(uuid::Uuid, String, String, String)> = self
+            .session
+            .project()
+            .zip(board)
+            .map(|(project, board)| {
+                project
+                    .output_recipes()
+                    .iter()
+                    .filter(|recipe| recipe.content.board == board)
+                    .map(|recipe| {
+                        (
+                            recipe.id,
+                            format!("recipe:{}", recipe.id),
+                            recipe.content.name.clone(),
+                            format!("Generate output recipe {}", recipe.content.name),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let review = RibbonTool {
             icon: ToolIcon::Factory,
             label: "Manufacturing",
@@ -643,11 +720,63 @@ impl PcbApp {
             active: false,
             menu_check: None,
         };
-        match workspace::ribbon_group(ui, "Fabrication", &[self.output_setup_tool(), review]) {
+        let recipe_tools: Vec<(&str, RibbonTool<'_>)> = recipes
+            .iter()
+            .map(|(_, key, name, description)| {
+                (
+                    key.as_str(),
+                    RibbonTool {
+                        icon: ToolIcon::Outputs,
+                        label: name.as_str(),
+                        description: description.as_str(),
+                        shortcut: "",
+                        enabled: recipe_enabled,
+                        active: busy,
+                        menu_check: None,
+                    },
+                )
+            })
+            .collect();
+        match workspace::ribbon_group_with_named_menu(ui, "Fabrication", &[setup_tool, review], &recipe_tools) {
             Some(0) => self.begin_output_setup(),
             Some(1) => self.message = self.enter_workspace(ui.ctx(), "manufacturing", Placement::Here).err(),
-            _ => {}
+            Some(index) => {
+                if let Some((recipe, _, _, _)) = recipes.get(index - 2) {
+                    self.export_fabrication_recipe(ui.ctx(), *recipe);
+                }
+            }
+            None => {}
         }
+    }
+
+    /// Capture and export one saved output recipe for the focused board as a ZIP archive
+    /// without editing the project.
+    pub(super) fn export_fabrication_recipe(&mut self, ctx: &egui::Context, recipe: uuid::Uuid) {
+        if !matches!(self.dialog, Dialog::None) || self.fabrication_exports.busy() || self.files.busy() || self.project_action_pending() {
+            return;
+        }
+        let Some(target) = self.views.active.board.target else { return };
+        self.file_notice = None;
+        let stem = self
+            .session
+            .project()
+            .and_then(|project| project.output_recipes().iter().find(|saved| saved.id == recipe))
+            .map_or("board", |saved| saved.content.file_stem.as_str());
+        let name = pcbcraft_engine::board::fabrication::archive_name(stem);
+        let result = self
+            .session
+            .export_fabrication_archive(&serde_json::json!({"board": target.board, "recipe": recipe}))
+            .map_err(|error| error.to_string())
+            .and_then(|archive| {
+                let source = crate::board_outputs::Source {
+                    board: target,
+                    opening: self.session.history_root_revision(),
+                    kind: crate::board_outputs::Kind::Fabrication,
+                };
+                let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
+                self.fabrication_exports.start(ctx, source, name, archive, directory)
+            });
+        self.message = result.err();
     }
 
     /// The ribbon's active-layer chooser, sharing the Layers card's view-local handler. Hidden
@@ -714,18 +843,29 @@ impl PcbApp {
     /// Run the design rules check for the focused board view with the default rules, opening its
     /// results card. The check reads the current board and never edits it.
     pub(super) fn run_drc(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.views.active.board.reference_check.close();
         if let Some(target) = self.views.active.board.target {
+            let had_deferred = self.views.active.board.drc.has_deferred_frame_hint();
             self.message = self.views.active.board.drc.run(&self.session, target).err();
+            if had_deferred && !self.views.active.board.drc.has_deferred_frame_hint() {
+                self.views.active.cancel_board_pending_frame();
+            }
         }
     }
 
     /// List another page of the focused board view's displayed DRC result, the one after the
     /// last cursor of `trail` (the first page when it is empty), by rerunning the same read-only
     /// check job for that page. An out-of-date result is refused with a status message and its
-    /// page stays as it is.
+    /// page stays as it is. A queued page clears the focused finding, so a deferred frame it
+    /// owned is canceled like on Run again.
     pub(super) fn page_drc(&mut self, trail: Vec<pcbcraft_engine::board::drc::Cursor>) {
         if let Some(target) = self.views.active.board.target {
+            let had_deferred = self.views.active.board.drc.has_deferred_frame_hint();
             self.message = self.views.active.board.drc.turn_page(&self.session, target, trail).err();
+            if had_deferred && !self.views.active.board.drc.has_deferred_frame_hint() {
+                self.views.active.cancel_board_pending_frame();
+            }
         }
     }
 
@@ -771,6 +911,29 @@ impl PcbApp {
         self.views.active.board.tracks.start();
     }
 
+    /// Return the live outline-corner canvas preview for `id` only while `id` is the dialog's
+    /// originating view and its current `control_input` still matches the dialog's captured source.
+    fn outline_corners_preview<'a>(
+        dialog: &'a Dialog,
+        views: &crate::EditorViews,
+        session: &pcbcraft_engine::Session,
+        id: ViewId,
+    ) -> Option<crate::board_outline_corners::CanvasPreview<'a>> {
+        match dialog {
+            Dialog::OutlineCorners(edit)
+                if edit.source.view() == id && views.view(id).is_some_and(|view| view.control_input(session) == Some(edit.source)) =>
+            {
+                edit.canvas_preview()
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn outline_corners_preview_for(&self, id: ViewId) -> Option<crate::board_outline_corners::CanvasPreview<'_>> {
+        Self::outline_corners_preview(&self.dialog, &self.views, &self.session, id)
+    }
+
     /// Paint any addressed board pane, with input granted only to its focused view; pan and zoom
     /// follow the pointer into either pane without focusing it. The renderer
     /// returns selection and transform intent; validation and dispatch follow after its borrow ends.
@@ -795,6 +958,7 @@ impl PcbApp {
         }
         let highlighted = self.views.board_paint_highlight(id, &self.session);
         let highlighted_net = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.board_membership);
+        let navigation = self.group_pan_navigation();
         let label = if self.views.is_split() { format!("PCB canvas {}", id.0 + 1) } else { "PCB canvas".to_owned() };
         if self.board_move_ready(ui.ctx(), id, enabled)
             && let Some(widget) = self.views.view(id).map(|v| v.widget_id())
@@ -808,6 +972,7 @@ impl PcbApp {
             ui.push_id(widget, |ui| shell::canvas(ui, |ui| self.board_clipboard_canvas(ui, id, &label)));
             return;
         }
+        let outline_preview = Self::outline_corners_preview(&self.dialog, &self.views, &self.session, id);
         let Some(project) = self.session.project() else {
             return;
         };
@@ -819,6 +984,15 @@ impl PcbApp {
             return;
         };
         let markers = view.board.drc.markers(view.board.target);
+        let overlays = crate::board_canvas::Overlays {
+            drc: &markers,
+            #[cfg(not(target_arch = "wasm32"))]
+            reference: view
+                .board
+                .reference_check
+                .location(&self.session, project.target, Self::reference_check_selection(view, project))
+                .filter(|location| !view.board.hidden_layers.contains(&location.layer.to_string())),
+        };
         let pick = ui
             .push_id(view.widget_id(), |ui| {
                 shell::canvas(ui, |ui| {
@@ -837,13 +1011,14 @@ impl PcbApp {
                         &self.board_appearance,
                         owner_enabled,
                         navigation_enabled,
-                        self.preferences.navigation,
+                        navigation,
                         self.preferences.grid_opacity(true),
                         self.preferences.board_grid_style,
                         &label,
                         &view.inspection,
-                        &markers,
+                        overlays,
                         self.preferences.units,
+                        outline_preview.as_ref(),
                     )
                 })
             })
@@ -866,16 +1041,26 @@ impl PcbApp {
             || pick.reference_pick.is_some()
             || pick.zone_edit.is_some()
             || pick.drawing_edit.is_some()
+            || pick.outline_corners.is_some()
             || pick.track_edit.is_some()
             || pick.placement.is_some())
             && (enabled
-                || owner_enabled && (pick.properties.is_some() || pick.clipboard.is_some() || pick.track_edit.is_some() || pick.vertex_menu_edit))
+                || owner_enabled
+                    && (pick.properties.is_some()
+                        || pick.clipboard.is_some()
+                        || pick.track_edit.is_some()
+                        || pick.error.is_some()
+                        || pick.vertex_menu_edit))
             && source.is_some_and(|source| self.views.active.accepts(source, &self.session))
         {
             if let Some((source, error)) = pick.error
                 && self.views.active.accepts(source, &self.session)
             {
                 self.message = Some(error);
+            }
+            if let Some(request) = pick.outline_corners {
+                self.begin_outline_corners(request);
+                self.repaint_editors(ui.ctx());
             }
             if let Some(target) = pick.properties {
                 self.open_board_properties(target);

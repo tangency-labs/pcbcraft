@@ -1,5 +1,5 @@
 //! Part instance metadata and per-placement field appearance are independent of pin geometry.
-use super::{MAX_CENTER_NM, Point, TextAlign};
+use super::{GRID_NM, MAX_CENTER_NM, Point, Shape, SymbolPlacement, TextAlign, place};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -88,6 +88,59 @@ pub struct Layout {
 impl Default for Layout {
     fn default() -> Self {
         Self { offset: None, visible: true, show_name: false, rotation: 0, align: TextAlign::Middle, height_nm: 1_270_000 }
+    }
+}
+
+/// Drawing bounds for automatic field layout, in oriented nanometers relative to the symbol.
+/// The layout uses the body, not pins or other field labels. A degenerate drawing uses a grid
+/// square on either side of the center, just as a symbol with no drawing does.
+pub fn field_body_bounds(symbol: &SymbolPlacement) -> [Point; 2] {
+    let mut lo = Point { x_nm: i64::MAX, y_nm: i64::MAX };
+    let mut hi = Point { x_nm: i64::MIN, y_nm: i64::MIN };
+    let mut include = |point: Point| {
+        let Point { x_nm, y_nm } = oriented_offset(symbol, point);
+        lo.x_nm = lo.x_nm.min(x_nm);
+        lo.y_nm = lo.y_nm.min(y_nm);
+        hi.x_nm = hi.x_nm.max(x_nm);
+        hi.y_nm = hi.y_nm.max(y_nm);
+    };
+    for shape in &symbol.unit_definition().drawing {
+        match shape {
+            Shape::Graphic(graphic) => graphic.paths().into_iter().flatten().for_each(&mut include),
+            Shape::Line(from, to) | Shape::Rect(from, to) => {
+                include(*from);
+                include(*to);
+            }
+            Shape::Polyline(points) => points.iter().copied().for_each(&mut include),
+            Shape::Circle(center, radius) => {
+                include(Point { x_nm: center.x_nm - radius, y_nm: center.y_nm - radius });
+                include(Point { x_nm: center.x_nm + radius, y_nm: center.y_nm + radius });
+            }
+            Shape::Text(at, _, _) => include(*at),
+        }
+    }
+    if lo.x_nm < hi.x_nm && lo.y_nm < hi.y_nm { [lo, hi] } else { [Point { x_nm: -GRID_NM, y_nm: -GRID_NM }, Point { x_nm: GRID_NM, y_nm: GRID_NM }] }
+}
+
+/// Apply the placement's mirror and quarter turns to a local field offset.
+fn oriented_offset(symbol: &SymbolPlacement, point: Point) -> Point {
+    let (x_nm, y_nm) = place(point.x_nm, point.y_nm, symbol.turns(), symbol.is_mirrored());
+    Point { x_nm, y_nm }
+}
+
+/// Physical reference text anchor relative to the symbol center, independent of zoom. Explicit
+/// offsets mirror and rotate with the body. Automatic text sits above a horizontal body or to
+/// the right of a vertical body; `bounds` is evaluated only for automatic layout.
+pub fn reference_offset(symbol: &SymbolPlacement, bounds: impl FnOnce() -> [Point; 2]) -> Point {
+    if let Some(offset) = symbol.field_layout.get("reference").and_then(|layout| layout.offset) {
+        return oriented_offset(symbol, offset);
+    }
+    let [lo, hi] = bounds();
+    let gap = GRID_NM * 2 / 5;
+    if symbol.turns() % 2 == 1 {
+        Point { x_nm: (hi.x_nm + gap).max(gap), y_nm: (lo.y_nm + hi.y_nm) / 2 - GRID_NM / 4 }
+    } else {
+        Point { x_nm: 0, y_nm: (lo.y_nm - gap).min(-gap) }
     }
 }
 
