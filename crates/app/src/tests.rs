@@ -2130,7 +2130,8 @@ mod live_mcp {
         click(&mut harness, "Close");
 
         let connection = (port, token);
-        // Keep a size regression guard for the whole compact live catalog with room for new commands.
+        // Give the full compact catalog room to grow during development. The 50,000-character
+        // client cutoff described in #636 is a separate compatibility concern.
         let listed = tool(&mut harness, connection, "list_commands", json!({"detail": false}));
         let size: usize = listed["content"].as_array().unwrap().iter().map(|part| part["text"].as_str().unwrap().chars().count()).sum();
         assert!(size < 70_000, "compact list_commands without a filter returned {size} characters");
