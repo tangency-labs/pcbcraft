@@ -340,7 +340,8 @@ impl Preferences {
     }
 
     /// Resolve canvas and paper colours from the current palette, including System theme changes.
-    /// Missing overrides follow the theme. Uniform mode uses the canvas for the whole drawing area.
+    /// Missing overrides follow the theme. Uniform mode fills the paper with the canvas colour;
+    /// the surround is the theme's backdrop, which differs from the canvas under a shared theme.
     pub(crate) fn paper(&self) -> pcbcraft_chrome::paper::Appearance {
         let t = pcbcraft_chrome::Tokens::get();
         let dark = pcbcraft_chrome::theme::is_dark();
@@ -1934,7 +1935,7 @@ mod tests {
         assert_eq!(preferences.theme_id(), "bench", "Cancel after Apply keeps the applied theme");
         let bench = apply(&preferences);
         assert_eq!(bench.panel, egui::Color32::from_rgb(0xf4, 0xef, 0xe2));
-        assert_eq!(bench.canvas, bench.backdrop, "the schematic canvas takes the theme's backdrop");
+        assert_ne!(bench.canvas, bench.backdrop, "the schematic draws on an opaque sheet apart from the theme's backdrop");
         pcbcraft_chrome::theme::apply(&ctx, true);
     }
 

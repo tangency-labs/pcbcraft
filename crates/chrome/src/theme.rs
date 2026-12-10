@@ -112,10 +112,14 @@ pub struct Tokens {
     pub hover: Color32,
     pub field: Color32,
     pub error: Color32,
+    /// The schematic and symbol drawing surface: PCBcraft's canvas colour in its own palettes and
+    /// the opaque sheet paper of a shared theme (see [`Self::themed`]).
     pub canvas: Color32,
     /// The workspace behind the panels and around a schematic sheet, where nothing is drawn: the
     /// canvas colour in PCBcraft's own palettes and the 3D viewport colour of a shared theme,
-    /// as in SolidCraft. Drawing surfaces, including the sheet itself, keep [`Self::canvas`].
+    /// as in SolidCraft, moved off the sheet's paper until its edge shows
+    /// ([`crate::paper::stage_and_paper`]). Drawing surfaces, including the sheet itself, keep
+    /// [`Self::canvas`].
     pub backdrop: Color32,
     pub canvas_ink: Color32,
     pub canvas_grid: Color32,
@@ -490,8 +494,7 @@ impl Tokens {
         let surfaces = [themed.canvas, themed.schematic_paper];
         // Selected symbol artwork draws in the accent over the body fill as well.
         d.accent = legible_on(themed.accent, &[themed.canvas, themed.schematic_paper, themed.symbol_body], 3.0);
-        // Body text sits on the paper; around it, on a saturated backdrop such as SolidCraft 95's
-        // teal, neither black nor white reaches 4.5:1, so the backdrop gets the 3:1 floor.
+        // Body text reads at 4.5:1 on the shaded paper and at least 3:1 on the sheet's canvas.
         d.text = legible_on(themed.text, &[themed.schematic_paper], 4.5);
         if solidcraft_theme::contrast_ratio(d.text, themed.canvas) < 3.0 {
             d.text = legible_on(d.text, &surfaces, 3.0);
@@ -541,7 +544,7 @@ impl Tokens {
         t.form_primary = theme.form_primary;
         t.form_dim = theme.form_dim;
         t.backdrop = mix(theme.viewport_top, theme.viewport_bottom, 0.5);
-        t.with_themed_drawing(theme)
+        t.with_themed_drawing(dark, theme)
     }
 
     /// The theme file's icon palette, as the shared icon renderer draws with it, applied to
@@ -572,14 +575,19 @@ impl Tokens {
         self
     }
 
-    /// The schematic and symbol drawing colours for a shared theme. The canvas is the theme's
-    /// viewport, the same colour as the backdrop, and the optional shaded paper its field colour.
-    /// Lines and marks read at 3:1 at least, as in PCBcraft's own palettes.
-    /// Each ink keeps the meaning of PCBcraft's own (green wires, blue no-connects, a warm
-    /// highlight and symbol body) through the theme colour with that role, mixed toward black or
-    /// white until it reads on the canvas, the paper and, for symbol ink, the body fill.
-    fn with_themed_drawing(mut self, theme: &solidcraft_theme::Tokens) -> Self {
-        let canvas = self.backdrop;
+    /// The schematic and symbol drawing colours for a shared theme on the base `dark`. The canvas
+    /// is the theme's opaque sheet paper for that base (`paper_white` or `paper_dark`, as
+    /// SolidCraft's sheet that follows the theme), and the backdrop around it the theme's
+    /// viewport, moved until the two stand apart ([`crate::paper::stage_and_paper`]). The
+    /// optional shaded paper is the theme's field colour. Lines and marks read at 3:1 at least,
+    /// as in PCBcraft's own palettes. Symbol and frame ink is the sheet's own ink; the other inks
+    /// keep the meaning of PCBcraft's own (green wires, blue no-connects, a warm highlight and
+    /// symbol body) through the theme colour with that role. Each is mixed toward black or white
+    /// until it reads on the canvas, the paper and, for symbol ink, the body fill.
+    fn with_themed_drawing(mut self, dark: bool, theme: &solidcraft_theme::Tokens) -> Self {
+        let (sheet, sheet_ink) = if dark { (theme.paper_dark, theme.paper_dark_ink) } else { (theme.paper_white, theme.paper_ink) };
+        let (stage, canvas) = crate::paper::stage_and_paper(sheet, self.backdrop);
+        self.backdrop = stage;
         // The optional shaded paper is the theme's field colour, nudged off the canvas when the
         // two are the same.
         let mut paper = theme.field;
@@ -595,11 +603,11 @@ impl Tokens {
         self.canvas = canvas;
         self.schematic_paper = paper;
         self.symbol_body = body;
-        self.canvas_ink = legible_on(theme.text_dim, &[canvas, paper, body], 3.0);
+        self.canvas_ink = legible_on(sheet_ink, &[canvas, paper, body], 3.0);
         self.canvas_grid = legible_on(theme.grid_major, &[canvas], 1.6);
         self.schematic_wire = legible_on(theme.axis_y, &surfaces, 3.0);
         self.schematic_no_connect = legible_on(theme.axis_z, &surfaces, 3.0);
-        // A highlight is a mark, not text: 3:1, which SolidCraft 95's teal and white both allow.
+        // A highlight is a mark, not text: 3:1.
         self.schematic_highlight = legible_on(theme.warning, &surfaces, 3.0);
         // Unresolved references are drawn on the canvas (Uniform) or the paper (Shaded).
         self.schematic_unresolved = legible_on(theme.error, &surfaces, 3.0);
@@ -884,8 +892,15 @@ mod tests {
             let kept = |t: &Tokens| [t.stack_copper, t.stack_dielectric, t.icon_ink, t.icon_line];
             assert_eq!(kept(&t), kept(&base), "{}", theme.id);
             let id = theme.id.as_str();
-            assert_eq!(t.canvas, t.backdrop, "{id}: the drawing canvas is the backdrop");
-            assert_eq!(t.backdrop, mix(resolved.viewport_top, resolved.viewport_bottom, 0.5), "{id}: backdrop is the viewport");
+            let sheet = if dark { resolved.paper_dark } else { resolved.paper_white };
+            let viewport = mix(resolved.viewport_top, resolved.viewport_bottom, 0.5);
+            assert_eq!(
+                (t.backdrop, t.canvas),
+                crate::paper::stage_and_paper(sheet, viewport),
+                "{id}: the drawing canvas is the theme's opaque sheet on its viewport"
+            );
+            assert_ne!(t.canvas, t.backdrop, "{id}: the sheet stands off the backdrop");
+            assert!(contrast(t.canvas_ink, t.canvas) >= 3.0, "{id}: sheet ink on the sheet");
             assert_ne!(t.schematic_paper, t.canvas, "{id}: shaded paper stays distinct");
             for surface in [t.panel, t.panel_header, t.field, t.dialog_body] {
                 assert!(contrast(t.text, surface) >= 3.0, "{id}: text {:?} on {surface:?}", t.text);
@@ -916,6 +931,19 @@ mod tests {
                 assert_eq!(bar, t, "{}: a bar without its own ink draws in the body palette", theme.id);
             }
         }
+    }
+
+    /// SolidCraft 95's schematic and symbol drawings sit on its white sheet paper over the teal
+    /// backdrop, which already stands apart from the paper and so keeps its colour.
+    #[test]
+    fn solidcraft_95_draws_on_an_opaque_sheet_over_its_teal() {
+        install_themes();
+        let sc95 = theme_files::find("solidcraft-95", &[]).expect("SolidCraft 95 is built in");
+        let resolved = theme_files::resolve(sc95);
+        let t = Tokens::themed(sc95.base.is_dark(), &resolved);
+        assert_eq!(t.canvas, resolved.paper_white, "the opaque sheet");
+        assert_eq!(t.backdrop, mix(resolved.viewport_top, resolved.viewport_bottom, 0.5), "the teal around it");
+        assert_ne!(t.canvas, t.backdrop);
     }
 
     /// SolidCraft 95's black body text does not read on its navy bar, so the bar keeps the navy

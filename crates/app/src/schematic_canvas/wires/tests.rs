@@ -904,8 +904,8 @@ fn wire_crossing_canvas_and_matching_custom_paper_keeps_a_cue() {
     let paper = app.preferences.paper();
     assert_eq!(pcbcraft_chrome::Tokens::get().text, color);
     assert_ne!(paper.canvas, color);
-    assert_eq!(super::super::surface_at(project, *from, paper), paper.canvas);
-    assert_eq!(super::super::surface_at(project, midpoint, paper), paper.canvas);
+    assert_eq!(super::super::surface_at(project, *from, paper), paper.surround);
+    assert_eq!(super::super::surface_at(project, midpoint, paper), paper.surround);
     assert_eq!(super::super::surface_at(project, *to, paper), color);
     let points: Vec<_> = route.iter().map(|point| screen(&h, *point)).collect();
     let width = f32::from(pcbcraft_engine::nets::MAX_WIDTH_CP) / 100.0 * h.state().views.active.camera.zoom();

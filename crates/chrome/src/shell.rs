@@ -225,10 +225,10 @@ pub fn status_bar(ui: &mut Ui, left: impl FnOnce(&mut Ui), right: impl FnOnce(&m
         });
 }
 
-/// The space left for the document, with the canvas colour.
+/// The space left for the document, with the workspace backdrop behind it.
 pub fn canvas<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let t = Tokens::get();
-    egui::CentralPanel::default().frame(Frame::new().fill(t.canvas)).show(ui, add).inner
+    egui::CentralPanel::default().frame(Frame::new().fill(t.backdrop)).show(ui, add).inner
 }
 
 /// A modal dialog with a title. True when it should close: Escape, or a click outside.

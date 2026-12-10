@@ -6,7 +6,7 @@
 
 - Up to 64 flat or hierarchical sheets with create/rename/delete and A4–A0 landscape/portrait paper
   (sheet Properties, Browser **Paper** menu or `sheet.set_page`), drawn on a uniform theme-following
-  canvas by default with a frame (sheet Properties, Browser **Frame** menu or `sheet.set_template`):
+  canvas by default (under a shared Craft theme, an opaque sheet with a shadow over the theme's backdrop) with a frame (sheet Properties, Browser **Frame** menu or `sheet.set_template`):
   the Default border, zone markers and parameter-filled title block, or a plain border.
 - Appearance preferences offer optional paper shading and per-theme sheet/canvas colours, while the
   canvas around it stays editable and keeps its grid unless **Show grid outside paper** is off.
