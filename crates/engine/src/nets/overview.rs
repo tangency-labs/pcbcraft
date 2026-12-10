@@ -62,6 +62,15 @@ pub struct SheetReach {
     pub via: Vec<Via>,
     /// Logical part terminals on this net drawn on this sheet, not counting power symbols.
     pub terminals: usize,
+    /// The net's endpoints drawn on this sheet, sorted: part and power-symbol terminals, labels
+    /// and sheet pins, in the shared command form, so a viewer can reveal them there.
+    #[serde(serialize_with = "endpoint_list")]
+    pub endpoints: Vec<WireEndpoint>,
+}
+
+/// Write endpoints in the shared command and inspection representation.
+fn endpoint_list<S: serde::Serializer>(endpoints: &[WireEndpoint], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(endpoints.iter().map(|end| end.inspect()))
 }
 
 /// One net that reaches more than one sheet.
@@ -306,6 +315,7 @@ impl SheetOverviewBasis {
                     page: info.page,
                     via: reach.via.iter().copied().collect(),
                     terminals: reach.terminals.len(),
+                    endpoints: net.endpoints.iter().filter(|(sheet, _, _)| sheet == id).map(|&(_, end, _)| end).collect(),
                 });
             }
             sheets.sort_by_key(|reach| reach.page);

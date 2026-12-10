@@ -1756,12 +1756,19 @@ impl PcbApp {
         let mut properties_rect = Rect::NOTHING;
         if project_focus && !board {
             let inspector_area = properties_area;
-            if let Some(endpoint) = self.net_inspector.show(ui, self.views.active.snapshot(&self.session), inspector_area)
+            if let Some((sheet, endpoint)) = self.net_inspector.show(ui, self.views.active.snapshot(&self.session), inspector_area)
                 && !self.home
                 && !self.project_action_pending()
                 && matches!(self.dialog, Dialog::None)
             {
-                let view = self.views.active.id();
+                // A net picked on another sheet shows that sheet in the same pane first.
+                let target = crate::editor_view::DocumentTarget::Sheet(sheet);
+                let active = self.views.active.id();
+                let view = if self.views.active.target() == Some(target) {
+                    active
+                } else {
+                    self.views.open_document(active, target, &self.session).unwrap_or(active)
+                };
                 self.message = self
                     .views
                     .set_net_probe(view, &self.session, Some(crate::net_highlight::Source::Schematic(endpoint)), self.preferences.selection_follow)

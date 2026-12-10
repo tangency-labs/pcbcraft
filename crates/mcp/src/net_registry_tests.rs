@@ -180,6 +180,10 @@ fn sheet_overview_mcp_reports_only_crossing_via_links() {
     let sheets = &unmatched["sheet_overview"]["nets"][0]["sheets"];
     assert_eq!(sheets[0]["via"], json!(["sheet_pin"]));
     assert_eq!(sheets[1]["via"], json!(["hierarchical_label"]));
+    // Each sheet names the net's endpoints drawn there, so a client can reveal them.
+    let listed = |sheet: &Value, end: WireEndpoint| sheet["endpoints"].as_array().is_some_and(|ends| ends.contains(&end.inspect()));
+    assert!(listed(&sheets[0], WireEndpoint::SheetPin(id)) && listed(&sheets[0], WireEndpoint::Terminal(terminals[0])), "{sheets}");
+    assert!(listed(&sheets[1], WireEndpoint::Label(id)) && listed(&sheets[1], WireEndpoint::Terminal(terminals[1])), "{sheets}");
 
     let child_at = setup.project().unwrap().for_sheet(child).unwrap().terminal_position(terminals[1]).unwrap();
     apply(&mut setup, net_labels::ADD, json!({"sheet":child.id(),"name":"PARENT_ONLY","style":"global","x_nm":child_at.x_nm,"y_nm":child_at.y_nm}));

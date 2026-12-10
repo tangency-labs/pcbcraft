@@ -363,3 +363,41 @@ fn moves_keep_the_basis_and_connection_changes_replace_it() {
     assert_eq!(pages(&report, "CAN_H"), [1, 2]);
     assert_eq!(report["nets"][0]["sheets"][0]["terminals"], json!(2));
 }
+
+/// A root with three plain child-sheet boxes whose circuits share global labels: from the root,
+/// the overview lists each shared net with the child sheets it joins, reached by a global label,
+/// and names that net's endpoints on each child, so a viewer can reveal them without opening
+/// every child. The root itself is not listed, and a name used on one child only stays off.
+#[test]
+fn root_with_three_children_lists_shared_global_nets_and_their_endpoints() {
+    let mut s = session();
+    let root = s.project().unwrap().sheet_target();
+    for (index, name) in ["Sensor", "Logic", "Radio"].into_iter().enumerate() {
+        apply(&mut s, hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":name,"x_nm":index as i64 * 40 * G,"y_nm":0}));
+    }
+    let children: Vec<SheetTarget> = s.project().unwrap().sheets().map(|sheet| sheet.target).filter(|sheet| *sheet != root).collect();
+    let mut sda = Vec::new();
+    for (index, child) in children.iter().enumerate() {
+        let pin = resistor(&mut s, *child, 0);
+        let name = if index == 1 { "ALONE" } else { "SDA" };
+        label(&mut s, *child, pin, name, "global");
+        let projection = s.project().unwrap().for_sheet(*child).unwrap();
+        let label = projection.net_labels().last().unwrap().id;
+        if name == "SDA" {
+            sda.push((*child, vec![WireEndpoint::Terminal(pin).inspect(), WireEndpoint::NetLabel(label).inspect()]));
+        }
+    }
+    let report = overview(&mut s, json!({}));
+    assert_eq!(names(&report), ["SDA"], "{report}");
+    let sheets = report["nets"][0]["sheets"].as_array().unwrap();
+    assert_eq!(sheets.len(), 2);
+    for (sheet, (target, endpoints)) in sheets.iter().zip(&sda) {
+        assert_eq!(sheet["sheet"], json!(target.id()));
+        assert_eq!(sheet["via"], json!(["global_label"]));
+        let listed = sheet["endpoints"].as_array().unwrap_or_else(|| panic!("no endpoints on {sheet}"));
+        for endpoint in endpoints {
+            assert!(listed.contains(endpoint), "{endpoint} missing from {sheet}");
+        }
+    }
+    assert!(sheets.iter().all(|sheet| sheet["sheet"] != json!(root.id())));
+}
