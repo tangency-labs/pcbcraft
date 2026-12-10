@@ -278,11 +278,12 @@ conservative candidates and an exhaustive reference.
 revision-checked replacement, dry-run diffs, native save and reopen, exact
 integer transforms (`pcb.transform_arc_tracks`, `pcb.move_items`) and board
 clipboard (`pcbcraft-clipboard/14`). Their geometry contributes to
-connectivity, ratsnest, via inspection, clearance and DRC. PCB Layout renders
-arc boards view-only for viewing and navigation (unless teardrops are also
-present). Canvas picking and editing, copper preparation, route planning and
-other straight-only PCB edits still refuse boards containing arcs, as do
-default fabrication exports and recipes that select copper layers.
+connectivity, ratsnest, via inspection, clearance, DRC, zone refill and
+[native Gerber fabrication export](../pcb/circular-copper-records.md#gerber-export).
+PCB Layout renders arc boards view-only for viewing and navigation (unless
+teardrops are also present). Canvas picking and editing, copper preparation,
+route planning and other straight-only PCB edits still refuse boards containing
+arcs.
 [Straight via teardrop intents](../pcb/teardrop-records.md) use a shared
 revision-checked add/remove command with dry-run, per-site rule reports, one
 undo step and native save/reopen. Shared native track and via edits regenerate or

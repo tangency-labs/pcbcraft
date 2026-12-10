@@ -310,6 +310,17 @@ fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
 /// cannot be canonicalized, such as a broken symlink or unreadable parent) returns `None`
 /// instead of folding lexically across unverified filesystem links.
 fn resolve_path(path: &Path) -> Option<PathBuf> {
+    // Windows can collapse parent components before the filesystem checks the directory.
+    // Verify each parent traversal against the caller's path before any normalization.
+    for ancestor in path.ancestors() {
+        if ancestor.components().next_back() == Some(std::path::Component::ParentDir) {
+            let parent = ancestor.parent()?;
+            let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+            if !std::fs::canonicalize(parent).ok()?.is_dir() {
+                return None;
+            }
+        }
+    }
     let absolute = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().ok()?.join(path) };
     let (existing, mut resolved) =
         absolute.ancestors().find_map(|ancestor| std::fs::canonicalize(ancestor).ok().map(|canonical| (ancestor, canonical)))?;
@@ -636,7 +647,17 @@ mod tests {
         std::fs::create_dir(&store).unwrap();
         std::fs::create_dir(&other).unwrap();
 
-        let traversal_store = root.join("missing").join("..").join("store");
+        // PathBuf::join can erase the traversal on a canonical Windows verbatim path.
+        let raw_traversal = |tail: &[&str]| {
+            let separator = std::path::MAIN_SEPARATOR_STR;
+            let mut raw = dir.path().as_os_str().to_os_string();
+            raw.push(separator);
+            raw.push(["missing", ".."].iter().chain(tail).copied().collect::<Vec<_>>().join(separator));
+            let path = PathBuf::from(raw);
+            assert!(path.components().any(|component| component == std::path::Component::ParentDir));
+            path
+        };
+        let traversal_store = raw_traversal(&["store"]);
         let mut session = Headless::with_project(Arc::clone(&project)).with_save_as(recovery_save_as(traversal_store));
         let refused = save_as(&mut session, &store.join("copy"), "folder");
         assert_eq!(refused["isError"], true, "{refused}");
@@ -644,7 +665,7 @@ mod tests {
         assert!(!root.join("missing").exists(), "refused save must not create missing parent");
 
         let mut session = Headless::with_project(Arc::clone(&project)).with_save_as(recovery_save_as(store.clone()));
-        let traversal_dest = root.join("missing").join("..").join("other").join("copy");
+        let traversal_dest = raw_traversal(&["other", "copy"]);
         let refused_dest = save_as(&mut session, &traversal_dest, "folder");
         assert_eq!(refused_dest["isError"], true, "{refused_dest}");
         assert!(!other.join("copy").exists(), "refused save must write nothing");

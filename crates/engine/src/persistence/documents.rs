@@ -139,11 +139,16 @@ pub(crate) const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
 /// an intent-aware reader. Written only when intent is present, so boards without reference
 /// records keep the format their other features require. Format 71 stays exactly as #978
 /// shipped it and carries no reference records.
-pub(crate) const REFERENCE_INTENT_BOARD_FORMAT: &str = "pcbcraft-board/72";
+pub(crate) const REFERENCE_INTENT_BOARD_FORMAT: &str = "pcbcraft-board/73";
 /// Branch-specific review authority must not be accepted by a count-only reader.
-pub(super) const EXACT_REFERENCE_REVIEW_BOARD_FORMAT: &str = "pcbcraft-board/73";
+pub(super) const EXACT_REFERENCE_REVIEW_BOARD_FORMAT: &str = "pcbcraft-board/74";
 /// Format 68 vocabulary plus authored length-matching groups.
 pub(crate) const MATCHING_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/71";
+/// Format 71 vocabulary (with matching groups optional) plus `front_solder_mask` or
+/// `back_solder_mask` in `setup.stackup`. Written only when the stackup records either entry, so
+/// boards without one keep their earlier format. Formats 59 through 71 still read the entries
+/// written before this format.
+pub(crate) const SOLDER_MASK_BOARD_FORMAT: &str = "pcbcraft-board/72";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
@@ -475,7 +480,7 @@ struct BoardDocument {
     #[serde(default, deserialize_with = "present")]
     reference_intent: Option<crate::board::reference_intent::StoredReferenceIntent>,
     /// The sticky pad-override compatibility marker, hidden by higher headers that choose
-    /// their own format number. Only the reference formats 72 and 73 write it explicitly;
+    /// their own format number. Only the reference formats 73 and 74 write it explicitly;
     /// every older header keeps restoring it from the format number or the override records.
     /// Presence-aware: the field itself is out of vocabulary for older headers even when false.
     #[serde(default, deserialize_with = "present")]
@@ -586,8 +591,11 @@ pub fn is_document_path(path: &str) -> bool {
 /// and assembly profile adoptions. Earlier headers refuse via intent.
 /// Board format 25 requires a thermal/insulation material report and accepts assigned vias,
 /// assembly profiles and extended stack fields optionally. Earlier headers refuse the reports.
-/// Board formats 68 and 69 require nonempty reference intent and validate it against the board's
-/// copper stack and net registry. Only format 69 permits (and requires) an exact lineage review.
+/// Board format 72 accepts every format 71 record, with matching groups optional, and requires
+/// a front or back solder mask entry; formats 59 through 68 and 71 also accept the entries, as
+/// saved before format 72 existed.
+/// Board formats 73 and 74 require nonempty reference intent and validate it against the board's
+/// copper stack and net registry. Only format 74 permits (and requires) an exact lineage review.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
@@ -1264,39 +1272,41 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
+    // Format 72 adds only solder mask entries, checked once the setup is decoded below; it
+    // accepts every format 71 record, including matching groups, without requiring one.
+    let solder_mask_format = board.format == SOLDER_MASK_BOARD_FORMAT;
     let matching_group_format = board.format == MATCHING_GROUP_BOARD_FORMAT;
-    // Format 71 exists for matching groups and requires them; the reference formats 72 and 73
-    // carry the group vocabulary with the groups themselves optional.
+    // Format 71 exists for matching groups and requires them; the solder-mask format 72 and
+    // the reference formats 73 and 74 carry the group vocabulary with the groups optional.
     let reference_format = board.format == REFERENCE_INTENT_BOARD_FORMAT || board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
-    if board.matching_groups.is_some() && !(matching_group_format || reference_format) {
-        return Err("board.json: matching_groups require board format 71, 72 or 73".into());
-    }
-    if matching_group_format && board.matching_groups.is_none() {
-        return Err("board.json: board format 71 requires matching_groups".into());
+    if (matching_group_format && board.matching_groups.is_none())
+        || (!matching_group_format && !solder_mask_format && !reference_format && board.matching_groups.is_some())
+    {
+        return Err("board.json: matching_groups require board format 71 or later, and format 71 requires matching_groups".into());
     }
     let exact_reference_review = board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
     let intent_format = board.format == REFERENCE_INTENT_BOARD_FORMAT;
-    // Formats 72 and 73 require a nonempty reference intent and carry the whole ladder below
-    // them, matching groups included, so a board with both feature kinds reopens on one
-    // header. Format 71 stays exactly as #978 shipped it: it accepts no reference records.
+    // Formats 73 and 74 require a nonempty reference intent and carry the whole ladder below
+    // them, matching groups and solder mask included, so a board with several feature kinds
+    // reopens on one header. Formats 71 and 72 stay exactly as shipped: no reference records.
     if (exact_reference_review || intent_format) != board.reference_intent.is_some()
         || board.reference_intent.as_ref().is_some_and(|intent| intent.is_empty())
     {
-        return Err("board.json: reference_intent requires board format 72 or 73 and must be nonempty; those formats require it, and they carry matching groups".into());
+        return Err("board.json: reference_intent requires board format 73 or 74 and must be nonempty; those formats require it, and they carry matching groups and solder mask".into());
     }
     if let Some(marker) = board.pad_override_format {
         if !reference_format {
-            return Err("board.json: pad_override_format is a board format 72 or 73 record".into());
+            return Err("board.json: pad_override_format is a board format 73 or 74 record".into());
         }
         if !marker {
             return Err("board.json: pad_override_format must be true when present".into());
         }
     }
     if exact_reference_review != board.reference_intent.as_ref().is_some_and(|intent| intent.has_exact_lineage()) {
-        return Err("board.json: exact reference review requires board format 73; format 73 requires at least one exact review".into());
+        return Err("board.json: exact reference review requires board format 74; format 74 requires at least one exact review".into());
     }
     let via_protection_format = board.format == VIA_PROTECTION_BOARD_FORMAT;
-    let supports_via_protection = exact_reference_review || intent_format || matching_group_format || via_protection_format;
+    let supports_via_protection = exact_reference_review || intent_format || solder_mask_format || matching_group_format || via_protection_format;
     let has_via_protection =
         board.via_protection.is_some() || board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.protection.is_some()));
     if (via_protection_format && !has_via_protection) || (!supports_via_protection && has_via_protection) {
@@ -1658,6 +1668,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (
             EXACT_REFERENCE_REVIEW_BOARD_FORMAT
             | REFERENCE_INTENT_BOARD_FORMAT
+            | SOLDER_MASK_BOARD_FORMAT
             | MATCHING_GROUP_BOARD_FORMAT
             | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
@@ -1677,6 +1688,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (
             EXACT_REFERENCE_REVIEW_BOARD_FORMAT
             | REFERENCE_INTENT_BOARD_FORMAT
+            | SOLDER_MASK_BOARD_FORMAT
             | MATCHING_GROUP_BOARD_FORMAT
             | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
@@ -1752,8 +1764,14 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (MATERIAL_BOARD_FORMAT, Some(value)) => Some(decode_setup(&value, false)?),
         _ => return Err(format!("board.json: unsupported board format or incompatible setup: {}", board.format)),
     };
-    if !has_island_policy && setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask) {
-        return Err(format!("board.json: solder mask stackup entries require board format {CURRENT_BOARD_FORMAT} or later"));
+    // Formats 59 through 68 and 71 keep reading the solder mask entries saved before format 72 existed;
+    // the next save moves such a board to format 72 or newer. Formats 72 through 74 accept the
+    // entries without requiring one; only format 72 itself requires an entry.
+    let has_solder_mask = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
+    if !has_island_policy && has_solder_mask || solder_mask_format && !has_solder_mask {
+        return Err(format!(
+            "board.json: solder mask stackup entries require board format {CURRENT_BOARD_FORMAT} or later, and format 72 requires a front or back solder mask entry"
+        ));
     }
     let relations = board
         .relations
@@ -4009,16 +4027,18 @@ impl BoardPlacementFormat {
 }
 
 /// Select the native writer's generation, newest first, so a board without the records a
-/// header needs keeps its earlier format and bytes. Matching groups need the newest header,
-/// exact lineage the one below it, reference intent the one below that and via protection the
-/// one below that, so placement facts are always read; metered writers supply them from their
-/// existing footprint pass.
+/// header needs keeps its earlier format and bytes. Exact lineage needs the newest header,
+/// reference intent the one below it, a solder mask entry the one below that, matching groups
+/// the one below that and via protection the one below that, so placement facts are always
+/// read; metered writers supply them from their existing footprint pass.
 fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
     let placements = placement_format();
     if board.reference_intent.has_exact_lineage() {
         EXACT_REFERENCE_REVIEW_BOARD_FORMAT
     } else if !board.reference_intent.is_empty() {
         REFERENCE_INTENT_BOARD_FORMAT
+    } else if board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask) {
+        SOLDER_MASK_BOARD_FORMAT
     } else if !board.matching_groups.is_empty() {
         MATCHING_GROUP_BOARD_FORMAT
     } else if board.via_protection.is_some() || board.vias.iter().any(|via| via.protection.is_some()) {

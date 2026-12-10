@@ -1755,3 +1755,5 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
     assert_eq!(super::documents::check_board_document_size(&bad_override).unwrap_err(), override_err);
     assert_eq!(take_padstack_scan_visits(), expected_mixed_visits);
 }
+
+mod solder_mask_format;

@@ -62,6 +62,38 @@ impl VertexMenu {
     pub(super) fn zone(&self) -> bool {
         self.zone
     }
+
+    /// Append corner-chamfer menu entries for a non-zone outline drawing when its selection is current.
+    pub(super) fn show_chamfer(
+        &self,
+        ui: &mut Ui,
+        source: ViewInput,
+        state: &State,
+        hidden: &BTreeSet<String>,
+        selectable: bool,
+    ) -> Option<crate::board_outline_corners::OpenRequest> {
+        if self.zone
+            || self.source != source
+            || !selectable
+            || self.drawing.text.is_some()
+            || state.selected.as_deref() != Some(self.drawing.id.to_string().as_str())
+            || hidden.contains(&self.drawing.layer.to_string())
+        {
+            return None;
+        }
+        use pcbcraft_chrome::menu::MenuItem;
+        if let Some(vertex) = self.action.vertex() {
+            if MenuItem::new("Chamfer corner…").show(ui) {
+                return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: Some(vec![vertex]) });
+            }
+            if MenuItem::new("Chamfer all corners…").show(ui) {
+                return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: None });
+            }
+        } else if MenuItem::new("Chamfer corners…").show(ui) {
+            return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: None });
+        }
+        None
+    }
 }
 
 /// Independent selection/tool/gesture state for one board view, never stored in project files.
@@ -572,11 +604,11 @@ pub(super) fn paint(
             layers
                 .iter()
                 .find(|layer| layer.id == drawing.layer)
-                .map_or(pcbcraft_chrome::Tokens::get().board_ink, |layer| appearance.color(view, layer))
+                .map_or(pcbcraft_chrome::canvas_scheme::active().text, |layer| appearance.color(view, layer))
         });
         if let Some(width) = drawing.stroke_nm.filter(|_| drawing.text.is_some()) {
             let width = width as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
-            let color = if selected { pcbcraft_chrome::Tokens::plain().accent } else { color };
+            let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
             for path in drawing.text_paths() {
                 let mut screen = path.into_iter().map(|point| camera.screen(point, rect));
                 if let Some(mut previous) = screen.next() {
@@ -667,7 +699,7 @@ pub(super) fn paint(
             view.layers()
                 .iter()
                 .find(|layer| layer.id.to_string() == draft.layer)
-                .map_or(pcbcraft_chrome::Tokens::get().board_ink, |layer| appearance.color(view, layer)),
+                .map_or(pcbcraft_chrome::canvas_scheme::active().text, |layer| appearance.color(view, layer)),
         );
         (Canvas { camera, rect }).paint_guides(painter, snap);
         pcbcraft_chrome::board::drawing_target(painter, camera.screen(at, rect));
