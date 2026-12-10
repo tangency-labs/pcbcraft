@@ -4222,6 +4222,117 @@ fn outputs_export_one_archive_of_fabrication_files() {
     assert!(h.query_by_label(writes_notice).is_none());
 }
 
+/// A routed board with a closed outline and one saved recipe for its top copper, outline and drills.
+fn recipe_harness<'a>() -> Harness<'a, PcbApp> {
+    let mut h = routable();
+    let outline = layer_named(&h, "Board Outline");
+    let top = layer_named(&h, "Top");
+    let board = h.state().session.project().unwrap().board_target().unwrap().board;
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_DRAWING,
+        &json!({"layer":outline,"points":[p(-5_000_000,-5_000_000),p(15_000_000,-5_000_000),p(15_000_000,5_000_000),p(-5_000_000,5_000_000)],"closed":true,"expected_revision":revision}),
+    );
+    let recipe = uuid::Uuid::from_u128(0x0102_0304_0506_4708_890a_0b0c_0d0e_0f10);
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::SET_OUTPUT_RECIPE,
+        &json!({
+            "recipe": recipe,
+            "expected_revision": revision,
+            "content": {
+                "name": "Prototype",
+                "board": board,
+                "units": "mm",
+                "file_stem": "proto",
+                "gerber_layers": [top, outline],
+                "drill": true
+            }
+        }),
+    );
+    h.run();
+    assert_eq!(h.state().message, None);
+    h
+}
+
+/// The Manufacture → Fabrication menu lists saved output recipes and exports a recipe ZIP
+/// through the captured fabrication path without editing the project.
+#[test]
+fn manufacture_menu_exports_saved_output_recipe_archive() {
+    let mut h = recipe_harness();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    click(&mut h, "Manufacture");
+    click(&mut h, "Fabrication menu");
+    click(&mut h, "Prototype");
+    assert_eq!(h.state().message, None);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "exporting a recipe edits nothing");
+    let (name, archive) = h.state().fabrication_exports.captured.clone().expect("a recipe archive was handed to the save worker");
+    assert_eq!(name, "proto-fabrication.zip");
+    assert!(archive.bytes().starts_with(b"PK\x03\x04"), "captured recipe export is a ZIP archive");
+    let package = pcbcraft_engine::board::fabrication::review::Package::read(archive.bytes()).unwrap();
+    assert!(package.selected_outputs);
+    assert!(package.findings.is_empty(), "{:?}", package.findings);
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive.bytes())).unwrap();
+    let mut members = std::collections::BTreeMap::new();
+    for index in 0..zip.len() {
+        let mut entry = zip.by_index(index).unwrap();
+        let member_name = entry.name().unwrap().into_owned();
+        let mut contents = String::new();
+        std::io::Read::read_to_string(&mut entry, &mut contents).unwrap();
+        members.insert(member_name, contents);
+    }
+    let gerber_names: Vec<&str> = members.keys().filter(|name| name.ends_with(".gbr")).map(String::as_str).collect();
+    assert_eq!(gerber_names, ["proto-Outline.gbr", "proto-Top.gbr"]);
+    for gerber in gerber_names {
+        let contents = &members[gerber];
+        assert!(contents.contains("%TF.CreationDate,"), "{gerber} missing CreationDate header");
+        assert!(contents.contains("%TF.ProjectId,"), "{gerber} missing ProjectId header");
+    }
+    assert!(members.contains_key("proto-PTH.drl"));
+    assert!(h.state().fabrication_exports.busy());
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
+    h.run();
+    assert!(!h.state().fabrication_exports.busy());
+}
+
+/// A saved recipe ZIP, whose Gerbers carry creation date and project ID attributes, opens in
+/// the Manufacturing pane with its copper, outline and drill layers and no read error.
+#[test]
+fn manufacturing_pane_opens_a_saved_recipe_archive() {
+    let mut h = recipe_harness();
+    click(&mut h, "Manufacture");
+    click(&mut h, "Fabrication menu");
+    click(&mut h, "Prototype");
+    let (_, archive) = h.state().fabrication_exports.captured.clone().expect("a recipe archive was handed to the save worker");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("proto-fabrication.zip");
+    std::fs::write(&path, archive.bytes()).unwrap();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path))).unwrap();
+    h.run();
+
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open Manufacturing beside current view");
+    let view = h.state().views.active.id();
+    click(&mut h, "Open the last saved fabrication ZIP");
+    let inspect = |app: &PcbApp| app.views.view(view).unwrap().manufacturing.as_ref().unwrap().inspect(&app.manufacturing_files, view);
+    for _ in 0..120 {
+        h.run();
+        let state = inspect(h.state());
+        if !state["package"].is_null() || !state["error"].is_null() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let state = inspect(h.state());
+    assert!(state["error"].is_null(), "{state:#}");
+    assert_eq!(state["package"]["filename"], "proto-fabrication.zip", "{state:#}");
+    let roles: Vec<&str> = state["package"]["layers"].as_array().unwrap().iter().filter_map(|layer| layer["role"].as_str()).collect();
+    for role in ["top_copper", "plated_drill"] {
+        assert!(roles.contains(&role), "{role} missing: {state:#}");
+    }
+}
+
 /// Right-click cancels a copper move without editing, and the ribbon's Move starts one when only
 /// copper is selected, anchoring on the selection.
 #[test]
