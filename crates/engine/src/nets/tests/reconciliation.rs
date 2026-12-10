@@ -506,3 +506,201 @@ fn board_zone_and_named_merge_boundaries_hold_for_anonymous_joins() {
     ));
     round_trip(&local_s);
 }
+
+/// Inspect an electrical intent requirement report for `target` through the command path.
+fn inspect_intent_requirement(session: &mut Session, target: &Value) -> Value {
+    session.execute(crate::nets::intent::INSPECT, &json!({"version": 1, "target": target})).unwrap()["requirement"].clone()
+}
+
+/// Splitting an unnamed net with a disconnected symbol move onto a named net must not drop split
+/// lineage: a voltage requirement referencing the unnamed net (from either a net or a net class)
+/// must still report `reference_split`, and splitting an unreferenced unnamed net onto a named net
+/// must likewise force a fresh merged ID with lineage to both parents.
+#[test]
+fn disconnected_move_from_unnamed_net_onto_named_net_preserves_split_lineage() {
+    // 1. Disconnected move splitting an unnamed net P that is referenced by working voltages on
+    //    both a named net Q and a net class C must preserve split lineage so both report reference_split.
+    let (mut session, sheet1, sheet2, r1_pin1, gnd_id, _) = two_sheet_gnd_fixture();
+    for x in [0_i64, 25_400_000, 50_800_000] {
+        apply(&mut session, crate::PLACE_RESISTOR, json!({"sheet": sheet2.id(), "x_nm": x, "y_nm": 0}));
+    }
+    let syms = session.project().unwrap().for_sheet(sheet2).unwrap().symbols().to_vec();
+    let p_pin0 = json!({"symbol": syms[0].id(), "terminal": "1"});
+    let p_pin1 = json!({"symbol": syms[1].id(), "terminal": "1"});
+    let p_pin2 = json!({"symbol": syms[2].id(), "terminal": "1"});
+    apply(&mut session, crate::CONNECT_PINS, json!({"sheet": sheet2.id(), "from": p_pin0, "to": p_pin1}));
+    apply(&mut session, crate::CONNECT_PINS, json!({"sheet": sheet2.id(), "from": p_pin1, "to": p_pin2}));
+
+    // Name P briefly so working voltages can select it as a reference, then remove the label so P
+    // becomes an unnamed 3-pin network that keeps its persistent ID and external voltage references.
+    let p0_at = session.project().unwrap().for_sheet(sheet2).unwrap().terminal_position(syms[0].terminals()[0]).unwrap();
+    apply(
+        &mut session,
+        crate::net_labels::ADD,
+        json!({"sheet": sheet2.id(), "name": "REF_P", "style": "local", "x_nm": p0_at.x_nm, "y_nm": p0_at.y_nm}),
+    );
+    let ref_label_id = session.project().unwrap().for_sheet(sheet2).unwrap().net_labels().last().unwrap().id;
+    let p_id = id_on_sheet(&session, sheet2, &p_pin0);
+
+    apply(&mut session, crate::net_labels::ADD, json!({"sheet": sheet2.id(), "name": "HV_Q", "style": "local", "x_nm": 0, "y_nm": 50_800_000}));
+    let q_label_id = session.project().unwrap().for_sheet(sheet2).unwrap().net_labels().last().unwrap().id;
+    let q_id = id_on_sheet(&session, sheet2, &json!({"net_label": format!("net-label-{q_label_id}")}));
+
+    apply(&mut session, crate::net_classes::CREATE, json!({"name": "HVClass", "rules": {}}));
+    let class_id = session.project().unwrap().net_classes().definitions[0].id;
+
+    let project_id = session.project().unwrap().id();
+    let scope = session.project().unwrap().net_scope();
+    let ref_addr = NetAddress { project: project_id, scope, net: p_id };
+    let q_target = json!({"kind": "net", "address": NetAddress { project: project_id, scope, net: q_id }});
+    let class_target = json!({"kind": "net_class", "project": project_id, "class": class_id});
+    let voltage_intent = json!({
+        "working_voltage": {
+            "magnitude": {"value": "48", "unit": "V"},
+            "basis": "dc",
+            "reference": {"kind": "net", "address": ref_addr}
+        }
+    });
+    apply(&mut session, crate::nets::intent::SET, json!({"version": 1, "target": q_target, "intent": voltage_intent}));
+    apply(&mut session, crate::nets::intent::SET, json!({"version": 1, "target": class_target, "intent": voltage_intent}));
+
+    // Delete REF_P so P is now an unnamed 3-pin network keeping p_id.
+    apply(&mut session, crate::net_labels::DELETE, json!({"sheet": sheet2.id(), "id": format!("net-label-{ref_label_id}")}));
+    assert_eq!(id_on_sheet(&session, sheet2, &p_pin0), p_id);
+    assert_eq!(inspect_intent_requirement(&mut session, &q_target)["review"], json!("current"));
+    assert_eq!(inspect_intent_requirement(&mut session, &class_target)["review"], json!("current"));
+
+    // Place a GND symbol on sheet 2 well clear of P, then move syms[2] with disconnect:true so its
+    // pin 1 lands directly on GND's terminal, splitting P into {p_pin0, p_pin1} and {GND + p_pin2}.
+    let _gnd2 = place_gnd(&mut session, sheet2, 101_600_000, 50_800_000);
+    let view = session.project().unwrap().for_sheet(sheet2).unwrap();
+    let gnd2_sym = view.symbols().last().unwrap();
+    let gnd2_at = view.terminal_position(gnd2_sym.terminals()[0]).unwrap();
+    let r3_sym = &syms[2];
+    let r3_pin1_at = view.terminal_position(r3_sym.terminals()[0]).unwrap();
+    let move_x = r3_sym.position.x_nm + (gnd2_at.x_nm - r3_pin1_at.x_nm);
+    let move_y = r3_sym.position.y_nm + (gnd2_at.y_nm - r3_pin1_at.y_nm);
+    apply(&mut session, crate::MOVE_SYMBOL, json!({"sheet": sheet2.id(), "symbol": r3_sym.id(), "x_nm": move_x, "y_nm": move_y, "disconnect": true}));
+
+    assert_eq!(id_on_sheet(&session, sheet2, &p_pin0), p_id, "stationary remainder keeps P's ID");
+    let joined = id_on_sheet(&session, sheet1, &r1_pin1);
+    assert_eq!(id_on_sheet(&session, sheet2, &p_pin2), joined);
+    assert_ne!(joined, gnd_id, "splitting parent P into GND must produce a fresh merged record with lineage");
+    assert_ne!(joined, p_id);
+    let q_req = inspect_intent_requirement(&mut session, &q_target);
+    assert_eq!(q_req["review"], json!("needs_review"), "net voltage reference to split P must flag needs_review: {q_req}");
+    assert_eq!(q_req["reasons"], json!(["reference_split"]), "net voltage reference must report reference_split: {q_req}");
+    let class_req = inspect_intent_requirement(&mut session, &class_target);
+    assert_eq!(class_req["review"], json!("needs_review"), "class voltage reference to split P must flag needs_review: {class_req}");
+    assert_eq!(class_req["reasons"], json!(["reference_split"]), "class voltage reference must report reference_split: {class_req}");
+    round_trip(&session);
+
+    // 2. Even without any voltage reference, splitting an unreferenced unnamed net onto GND via a
+    //    disconnected move must not drop split lineage.
+    let (mut s2, sheet1_b, sheet2_b, r1_b, gnd_b, _) = two_sheet_gnd_fixture();
+    for x in [0_i64, 25_400_000, 50_800_000] {
+        apply(&mut s2, crate::PLACE_RESISTOR, json!({"sheet": sheet2_b.id(), "x_nm": x, "y_nm": 0}));
+    }
+    let syms_b = s2.project().unwrap().for_sheet(sheet2_b).unwrap().symbols().to_vec();
+    let u0 = json!({"symbol": syms_b[0].id(), "terminal": "1"});
+    let u1 = json!({"symbol": syms_b[1].id(), "terminal": "1"});
+    let u2 = json!({"symbol": syms_b[2].id(), "terminal": "1"});
+    apply(&mut s2, crate::CONNECT_PINS, json!({"sheet": sheet2_b.id(), "from": u0, "to": u1}));
+    apply(&mut s2, crate::CONNECT_PINS, json!({"sheet": sheet2_b.id(), "from": u1, "to": u2}));
+    let u_id = id_on_sheet(&s2, sheet2_b, &u0);
+    let _gnd2_b = place_gnd(&mut s2, sheet2_b, 101_600_000, 50_800_000);
+    let view_b = s2.project().unwrap().for_sheet(sheet2_b).unwrap();
+    let gnd2_b_at = view_b.terminal_position(view_b.symbols().last().unwrap().terminals()[0]).unwrap();
+    let u2_at = view_b.terminal_position(syms_b[2].terminals()[0]).unwrap();
+    apply(
+        &mut s2,
+        crate::MOVE_SYMBOL,
+        json!({
+            "sheet": sheet2_b.id(),
+            "symbol": syms_b[2].id(),
+            "x_nm": syms_b[2].position.x_nm + (gnd2_b_at.x_nm - u2_at.x_nm),
+            "y_nm": syms_b[2].position.y_nm + (gnd2_b_at.y_nm - u2_at.y_nm),
+            "disconnect": true
+        }),
+    );
+    assert_eq!(id_on_sheet(&s2, sheet2_b, &u0), u_id);
+    let joined_b = id_on_sheet(&s2, sheet1_b, &r1_b);
+    assert_eq!(id_on_sheet(&s2, sheet2_b, &u2), joined_b);
+    assert_ne!(joined_b, gnd_b, "splitting an unnamed net onto GND must preserve split lineage");
+    assert!(
+        s2.project().unwrap().net_registry.record(joined_b).unwrap().lineage.iter().any(|entry| entry.net == Some(u_id)),
+        "joined record must record split lineage back to unnamed parent U"
+    );
+    round_trip(&s2);
+
+    // 3. Wholly joining an unnamed net referenced by a working voltage into GND forces a real merge,
+    //    whereas a working voltage referencing GND itself does not stop an unreferenced anonymous net
+    //    from joining GND while keeping GND's ID.
+    let (mut s3, sheet1_c, sheet2_c, r1_c, gnd_c, _) = two_sheet_gnd_fixture();
+    apply(&mut s3, crate::PLACE_RESISTOR, json!({"sheet": sheet2_c.id(), "x_nm": 0, "y_nm": 0}));
+    apply(&mut s3, crate::PLACE_RESISTOR, json!({"sheet": sheet2_c.id(), "x_nm": 25_400_000, "y_nm": 0}));
+    let syms_c = s3.project().unwrap().for_sheet(sheet2_c).unwrap().symbols().to_vec();
+    let c0 = json!({"symbol": syms_c[0].id(), "terminal": "1"});
+    let c1 = json!({"symbol": syms_c[1].id(), "terminal": "1"});
+    apply(&mut s3, crate::CONNECT_PINS, json!({"sheet": sheet2_c.id(), "from": c0, "to": c1}));
+    let c0_at = s3.project().unwrap().for_sheet(sheet2_c).unwrap().terminal_position(syms_c[0].terminals()[0]).unwrap();
+    apply(
+        &mut s3,
+        crate::net_labels::ADD,
+        json!({"sheet": sheet2_c.id(), "name": "REF_C", "style": "local", "x_nm": c0_at.x_nm, "y_nm": c0_at.y_nm}),
+    );
+    let ref_c_label = s3.project().unwrap().for_sheet(sheet2_c).unwrap().net_labels().last().unwrap().id;
+    let c_id = id_on_sheet(&s3, sheet2_c, &c0);
+    apply(&mut s3, crate::net_labels::ADD, json!({"sheet": sheet2_c.id(), "name": "SIG_C", "style": "local", "x_nm": 0, "y_nm": 50_800_000}));
+    let sig_c_label = s3.project().unwrap().for_sheet(sheet2_c).unwrap().net_labels().last().unwrap().id;
+    let sig_c_id = id_on_sheet(&s3, sheet2_c, &json!({"net_label": format!("net-label-{sig_c_label}")}));
+    let p3 = s3.project().unwrap().id();
+    let sc3 = s3.project().unwrap().net_scope();
+    let sig_c_target = json!({"kind": "net", "address": NetAddress { project: p3, scope: sc3, net: sig_c_id }});
+    apply(
+        &mut s3,
+        crate::nets::intent::SET,
+        json!({
+            "version": 1,
+            "target": sig_c_target,
+            "intent": {"working_voltage": {"magnitude": {"value": "24", "unit": "V"}, "basis": "dc", "reference": {"kind": "net", "address": NetAddress { project: p3, scope: sc3, net: c_id }}}}
+        }),
+    );
+    apply(&mut s3, crate::net_labels::DELETE, json!({"sheet": sheet2_c.id(), "id": format!("net-label-{ref_c_label}")}));
+    let gnd2_c = place_gnd(&mut s3, sheet2_c, c0_at.x_nm, c0_at.y_nm + 25_400_000);
+    apply(&mut s3, crate::DRAW_WIRE, json!({"sheet": sheet2_c.id(), "from": c0, "to": gnd2_c, "bends": []}));
+    let merged_c = id_on_sheet(&s3, sheet1_c, &r1_c);
+    assert_ne!(merged_c, gnd_c, "unnamed net referenced by working voltage must force a real merge");
+    assert_eq!(inspect_intent_requirement(&mut s3, &sig_c_target)["reasons"], json!(["reference_merged"]));
+    round_trip(&s3);
+
+    // Conversely, a working voltage referencing GND itself still lets an unreferenced anonymous net join GND.
+    let (mut s4, sheet1_d, sheet2_d, r1_d, gnd_d, _) = two_sheet_gnd_fixture();
+    apply(&mut s4, crate::net_labels::ADD, json!({"sheet": sheet2_d.id(), "name": "VCC_D", "style": "local", "x_nm": 0, "y_nm": 50_800_000}));
+    let vcc_d_label = s4.project().unwrap().for_sheet(sheet2_d).unwrap().net_labels().last().unwrap().id;
+    let vcc_d_id = id_on_sheet(&s4, sheet2_d, &json!({"net_label": format!("net-label-{vcc_d_label}")}));
+    let p4 = s4.project().unwrap().id();
+    let sc4 = s4.project().unwrap().net_scope();
+    let vcc_d_target = json!({"kind": "net", "address": NetAddress { project: p4, scope: sc4, net: vcc_d_id }});
+    apply(
+        &mut s4,
+        crate::nets::intent::SET,
+        json!({
+            "version": 1,
+            "target": vcc_d_target,
+            "intent": {"working_voltage": {"magnitude": {"value": "5", "unit": "V"}, "basis": "dc", "reference": {"kind": "net", "address": NetAddress { project: p4, scope: sc4, net: gnd_d }}}}
+        }),
+    );
+    apply(&mut s4, crate::PLACE_RESISTOR, json!({"sheet": sheet2_d.id(), "x_nm": 0, "y_nm": 0}));
+    apply(&mut s4, crate::PLACE_RESISTOR, json!({"sheet": sheet2_d.id(), "x_nm": 25_400_000, "y_nm": 0}));
+    let syms_d = s4.project().unwrap().for_sheet(sheet2_d).unwrap().symbols().to_vec();
+    let d0 = json!({"symbol": syms_d[0].id(), "terminal": "1"});
+    let d1 = json!({"symbol": syms_d[1].id(), "terminal": "1"});
+    apply(&mut s4, crate::CONNECT_PINS, json!({"sheet": sheet2_d.id(), "from": d0, "to": d1}));
+    let d0_at = s4.project().unwrap().for_sheet(sheet2_d).unwrap().terminal_position(syms_d[0].terminals()[0]).unwrap();
+    let gnd2_d = place_gnd(&mut s4, sheet2_d, d0_at.x_nm, d0_at.y_nm + 25_400_000);
+    apply(&mut s4, crate::DRAW_WIRE, json!({"sheet": sheet2_d.id(), "from": d0, "to": gnd2_d, "bends": []}));
+    assert_eq!(id_on_sheet(&s4, sheet1_d, &r1_d), gnd_d, "voltage reference on GND itself must not block anonymous join");
+    assert_eq!(inspect_intent_requirement(&mut s4, &vcc_d_target)["review"], json!("current"));
+    round_trip(&s4);
+}
