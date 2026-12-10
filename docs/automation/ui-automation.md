@@ -32,7 +32,8 @@ window to close the dialog without applying it, or locate the dialog's own contr
 with `ui.handles`, then retry the command. Every dialog has a dismiss target except
 the Add library action menu, which Escape (`ui.key` in its window) closes, and a KiCad
 import while it loads: UI input waits for the file job, so stop it with `file.abandon`
-and the reported `abandon_operation`. Simple dialogs scope their buttons
+and the reported `abandon_operation`. A finished import report also gives `close_command`
+(`file.close_import_report`), which closes it without UI input when the window lacks focus. Simple dialogs scope their buttons
 by kind, such as `dialog:rename_project:ok` and `dialog:rename_project:cancel`, so
 `ui.handles` with prefix `dialog:<kind>:` lists them; dialogs bound to a view or
 document name their Cancel from that identity. See
@@ -50,7 +51,8 @@ center coordinates and clipped rectangles. Responses identify the contract as
 published geometry or input destination changes. An optional matching `layout`
 on an input call rejects coordinates obtained from an older layout.
 
-Names currently cover ribbon actions (`toolbar:Connect:Wire`), ribbon group
+Names currently cover ribbon actions (`toolbar:Connect:Wire`,
+`toolbar:Connect:Bus`, `toolbar:Connect:Bus entry`), ribbon group
 menus (`toolbar:Connect:menu`), ribbon tabs
 (`tab:View`), menu triggers/rows (`menu:File`), common button and checkbox adapters
 (`button:OK`, `checkbox:…`), named search/property fields (`field:…`) and the
@@ -61,6 +63,37 @@ specialized controls do not yet publish names; use the returned list rather than
 assuming every visible widget has one. Closed popups and scrolled-out controls
 are absent. Fully covered targets are excluded, and disabled targets remain
 inspectable but cannot be selected by name.
+
+### Folded ribbon commands
+
+The ribbon fits its commands to the window's width. On a narrow window a group
+can show fewer buttons, collapse to a single button, or move into the **»**
+menu at the end of the row. A command keeps its name, such as
+`toolbar:Board:Pour copper`, in every layout. While it has no button on the
+row, `ui.handles` lists it under `folded` rather than `handles`, with its
+enabled state and the visible control that reveals it:
+
+```json
+{"handles":[…],"folded":[{"name":"toolbar:Board:Pour copper","enabled":true,"reveal":"toolbar:Board:menu"}]}
+```
+
+`reveal` is the group's caption (`toolbar:GROUP:menu`) or, for a group in the
+**»** menu, `toolbar:more`. A collapsed group's button is
+`toolbar:GROUP:collapsed`; it opens the same drop-down as the caption.
+
+`ui.click` on a folded name reveals and clicks it in one operation: the editor
+opens the group's drop-down (for a group in **»**, the drop-down opens at the
+**»** button) and then clicks the command's row once a paint shows it. The
+operation completes like any other click: poll `ui.inspect` until its ticket
+reports `completed` or `cancelled` before sending the next input. A folded
+command that is disabled is refused, as a disabled button is. `ui.at` and the
+other input commands do not reveal; their error names the control to open
+first. While a drop-down or the **»** flyout is open, each command row is
+`toolbar:GROUP:menu:ACTION`; a folded command's row also carries the command's
+own name. A command whose button is still on the ribbon keeps that name on the
+button, so select its row by the menu name. A group with an inline control, such
+as a grid field, is one row in **»** named `toolbar:GROUP:menu` (labelled
+`GROUP…`); clicking it opens that group's drop-down with the control.
 
 `ui.at` takes `window` and `handle`, returning the enabled target's `x`, `y` and
 `layout`. Missing or duplicate names produce errors. Identical names in separate
@@ -84,7 +117,7 @@ In PCB Layout, `board_layer:VIEW_ID:LAYER_ID:activate` sets the active layer,
 Use the physical layer ID from board inspection, including when two layers
 have similar display names. The Layers card also publishes
 `board_layers:VIEW_ID:setup`, `net_names`, `net_colors`, `show_all`,
-`isolate_active`, and `ratsnest` when accepted connectivity is available.
+`isolate_active`, `dim_inactive`, and `ratsnest` when accepted connectivity is available.
 Groups expose `board_layers:VIEW_ID:group:KEY`, for example `group:copper`.
 
 In Board Setup, use `board_setup:page:KEY` to open a page. Open
@@ -146,16 +179,24 @@ A net key is its saved UUID or its JSON derived target. Choose
 New Zone exposes `new_zone:net` with choices under `new_zone:net:NET_KEY`,
 `new_zone:rectangle`, and `button:Draw`. Selected zones use
 `zone_properties:VIEW_ID:ZONE_ID:KEY`. Discover visible fields with
-`ui.handles`. Examples include `priority`, `layer`, `connection`, and
-`clearance_override`. Text edits follow the same commit and cancel rules
+`ui.handles`. Examples include `priority`, `layers`, `connection`, and
+`clearance_override`. The `layers` multi-select lists one checkbox per copper
+layer as `zone_properties:VIEW_ID:ZONE_ID:layers:LAYER_ID`, in stack order; each
+toggle commits one edit while the list stays open. A zone keeps at least one layer:
+clicking its only checked layer changes nothing and does not advance the revision,
+so check the new layer before clearing the old one. Text edits follow the same commit and cancel rules
 as manual input.
 
 For zone refill in PCB Layout, use `toolbar:Board:Pour copper` in the Layout
 tab, or open `toolbar:Board:menu` and choose `toolbar:Board:menu:Pour copper`.
-Ribbon group menus use `toolbar:GROUP:menu:ACTION` for their rows.
+Ribbon group menus use `toolbar:GROUP:menu:ACTION` for their rows. Saved output
+recipes in the Fabrication menu use `toolbar:Fabrication:menu:recipe:RECIPE_ID`
+so recipe display names stay independent of menu identity; folded, a recipe's
+command name is `toolbar:Fabrication:recipe:RECIPE_ID`.
+On a narrow window, `toolbar:Board:Pour copper` may be
+[folded](#folded-ribbon-commands); clicking that name still runs it.
 Open `toolbar:workspace` to discover workspace rows by workspace ID,
-including beside and window actions where offered. Use `toolbar:commands`
-as the scroll target when a narrow ribbon clips the commands.
+including beside and window actions where offered.
 
 Canvas context menus use `canvas_menu:VIEW_ID:CONTEXT:ACTION`. Open the
 menu with a right click on a projected point or the canvas. Contexts include
@@ -283,15 +324,23 @@ schematic point for the final click. The expanded catalog also exposes
 
 Choose the library filter with `catalog:library:all` or
 `catalog:library:library:LIBRARY_ID`. If the library list is shown as a dropdown,
-open `catalog:library` first. The docked panel exposes `catalog:collapse`,
+open `catalog:library` first. Choose a category with `catalog:category:all`,
+`catalog:category:named:NAME` or `catalog:category:uncategorized`; open
+`catalog:category` first when categories are shown as a dropdown. A category
+with no rows has no handle unless it is the current choice. The docked panel exposes `catalog:collapse`,
 `catalog:expand`, `catalog:close`, and `catalog:position`. After opening
 Position, choose `catalog:position:float`, `left`, or `right` under that
 prefix. When density choices are visible, use `catalog:density:small`,
-`medium`, `large`, or `list`. Use `catalog:filters` for the filter form.
+`medium`, `large`, or `list`. `catalog:filters` opens the Filters menu:
+`catalog:filters:sort:name` and `catalog:filters:sort:library` order the list,
+`catalog:filters:has_manufacturer_parts` keeps parts with an orderable option,
+and `catalog:filters:enabled`, `catalog:filters:manufacturer` and
+`catalog:filters:footprint` change the saved placement filters.
 Where a pinned project part has an unplaced unit, open `catalog:existing_unit` and select
 `catalog:existing_unit:[COMPONENT_ID,UNIT_ID]`.
 
-Open `catalog:filters` to edit placement rules in Preferences. Choose a
+Open `catalog:filters`, then `catalog:filters:preferences`, to edit
+placement rules in Preferences. Choose a
 category and parameter through the `catalog:filter:` handles. Comparison
 controls include the category revision and parameter key in their names.
 Use `preferences:apply` to keep the criteria or `preferences:cancel` to

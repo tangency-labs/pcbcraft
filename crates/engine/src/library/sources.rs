@@ -72,6 +72,8 @@ pub const PREPARE_MODEL_IMPORT: &str = "library.prepare_model_import";
 pub const PREVIEW_PIN_REMAP: &str = "library.preview_pin_remap";
 /// Parse and validate a CSV/TSV pin table without creating pins or changing any document.
 pub const PREVIEW_PIN_TABLE: &str = "library.preview_pin_table";
+/// Compare a footprint's surface pads against IPC-7351 lands computed from package dimensions.
+pub const CHECK_LAND_PATTERN_DEVIATION: &str = "library.check_land_pattern_deviation";
 
 /// Accept missing legacy attribution only when every definition field otherwise matches.
 /// Complete source definitions still compare their full content, including provenance.
@@ -104,7 +106,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 18] = [
+pub(crate) const COMMANDS: [Command; 19] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -357,6 +359,49 @@ pub(crate) const COMMANDS: [Command; 18] = [
                 summary: "Optional complete column mapping replacing header auto-detection: zero-based indices for number, name, electrical_type, unit and side; omitted fields and indices past the last column are unmapped, and the reply echoes the mapping used",
                 required: false,
                 kind: ParamKind::PinTableMapping,
+            },
+        ],
+    },
+    Command {
+        id: CHECK_LAND_PATTERN_DEVIATION,
+        title: "Check land pattern deviation",
+        summary: "Check footprint pads against IPC-7351 lands. Compares each surface pad against lands computed from package dimensions. Read-only; changes no document or project.",
+        params: &[
+            Param {
+                name: "item",
+                summary: "Captured footprint authoring envelope; provide either `item` or `library`, `definition` and `definition_revision`",
+                required: false,
+                kind: ParamKind::AuthoringItem,
+            },
+            Param {
+                name: "library",
+                summary: "Exact library identity of a loaded footprint; requires `definition` and `definition_revision`",
+                required: false,
+                kind: ParamKind::LibrarySource,
+            },
+            Param {
+                name: "definition",
+                summary: "Exact footprint identity in `library`; requires `library` and `definition_revision`",
+                required: false,
+                kind: ParamKind::LibrarySource,
+            },
+            Param {
+                name: "definition_revision",
+                summary: "Exact footprint revision in `library`; requires `library` and `definition`",
+                required: false,
+                kind: ParamKind::DefinitionRevision,
+            },
+            Param {
+                name: "input",
+                summary: "IPC-7351 package family, density level, dimension limits (nm) and fabrication/placement tolerances (nm)",
+                required: true,
+                kind: ParamKind::LandPatternInput,
+            },
+            Param {
+                name: "tolerance_nm",
+                summary: "Optional non-negative maximum allowed deviation (nm) to evaluate `within_tolerance`",
+                required: false,
+                kind: ParamKind::LandPatternTolerance,
             },
         ],
     },
@@ -850,6 +895,8 @@ pub struct ResolvedPart {
     pub symbol: Option<Arc<SymbolDefinition>>,
     pub category: Option<Arc<Category>>,
     pub footprints: BTreeMap<String, Arc<FootprintDefinition>>,
+    /// The model records the packages bind, when loaded. A binding without one stays as authored.
+    pub models: BTreeMap<Reference, Arc<ModelRecord>>,
 }
 impl ResolvedPart {
     /// Schematic placement and pinned electrical instances require an explicitly declared symbol.
@@ -859,7 +906,12 @@ impl ResolvedPart {
     /// Expose exact native documents for shared GUI/MCP inspection without fetching or changing them.
     fn snapshot(&self) -> Value {
         let footprints: BTreeMap<_, _> = self.footprints.iter().map(|(id, definition)| (id, definition.as_ref())).collect();
-        json!({"part":self.definition.as_ref(),"symbol":self.symbol.as_ref().map(|symbol| saved_copy(symbol)),"category":self.category.as_deref(),"footprints":footprints})
+        let mut value = json!({"part":self.definition.as_ref(),"symbol":self.symbol.as_ref().map(|symbol| saved_copy(symbol)),"category":self.category.as_deref(),"footprints":footprints});
+        // Omitted when empty, so digests of parts without a pinned model stay unchanged.
+        if !self.models.is_empty() {
+            value["models"] = json!(self.models.values().map(Arc::as_ref).collect::<Vec<_>>());
+        }
+        value
     }
     /// Return immutable native documents and a digest covering the complete dependency closure.
     pub fn inspect(&self) -> Value {
@@ -973,7 +1025,14 @@ impl Catalog {
             }
             footprints.insert(id.clone(), footprint);
         }
-        super::compatibility::migration::resolved_part(ResolvedPart { definition: part, symbol, category, footprints }, self)
+        // A missing or conflicting record is not an error: the binding stays and pins nothing.
+        let models = part
+            .packages
+            .values()
+            .filter_map(|package| package.model.as_ref()?.definition())
+            .filter_map(|reference| Some((reference.clone(), self.exact(reference, Kind::Model).ok()?.model()?)))
+            .collect();
+        super::compatibility::migration::resolved_part(ResolvedPart { definition: part, symbol, category, footprints, models }, self)
     }
     /// Install read-only embedded registrations through the ordinary validator and conflict index.
     /// Broken bundled manifests remain visible as unavailable registrations rather than hiding
@@ -1414,6 +1473,9 @@ impl Session {
         crate::check_params(command, params)?;
         match id {
             PREVIEW_PIN_TABLE => crate::authoring::pin_table::preview_from_params(params).map_err(CommandError::InvalidParams),
+            CHECK_LAND_PATTERN_DEVIATION => {
+                crate::board::land_pattern::deviation::check_from_params(params, &self.libraries).map_err(CommandError::InvalidParams)
+            }
             PREVIEW_PIN_REMAP => {
                 let fail = CommandError::InvalidParams;
                 let item = crate::authoring::Item::decode(&serde_json::to_vec(&params["item"]).map_err(|e| fail(e.to_string()))?).map_err(fail)?;

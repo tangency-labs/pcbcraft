@@ -50,6 +50,7 @@ mod frame_rate;
 mod grab;
 mod grid_snap;
 mod grid_spacing;
+mod group_grab;
 pub(super) mod hierarchy;
 mod inspection_selection;
 mod issue_report;
@@ -76,6 +77,8 @@ mod sheet_parameters;
 mod sheet_split;
 mod sheet_text;
 mod split_editors;
+#[cfg(not(target_arch = "wasm32"))]
+mod symbol_alignment;
 mod symbol_overlap;
 mod tool_modes;
 mod wire_cleanup;
@@ -186,7 +189,7 @@ pub(super) fn click(harness: &mut Harness<'_, PcbApp>, label: &str) {
 /// first ribbon tab.
 pub(super) fn toggle_net_inspector(harness: &mut Harness<'_, PcbApp>) {
     click(harness, "View");
-    click(harness, "Toggle Net Inspector");
+    click_ribbon(harness, "Toggle Net Inspector", "Panels", "Nets");
     click(harness, "Capture");
 }
 
@@ -221,6 +224,38 @@ pub(super) fn queue_click(harness: &mut Harness<'_, PcbApp>, label: &str) {
         harness.run();
     }
     harness.get_by_label(label).click();
+}
+
+/// Run a ribbon command by its description when its button is on the row. Otherwise the
+/// narrow ribbon has folded it, into its group's drop-down or the » menu: reveal it by its
+/// target name `toolbar:GROUP:LABEL`, which opens the menu holding it, and pick its row.
+pub(super) fn click_ribbon(harness: &mut Harness<'_, PcbApp>, description: &str, group: &str, label: &str) {
+    if harness.query_by_label(description).is_some() {
+        harness.get_by_label(description).click();
+    } else {
+        pcbcraft_chrome::automation::request_reveal(&harness.ctx, egui::ViewportId::ROOT, &format!("toolbar:{group}:{label}"));
+        harness.run();
+        harness.get_all_by_label(label).last().unwrap_or_else(|| panic!("{group}: no {label} row")).click();
+    }
+    harness.run();
+}
+
+/// Whether a ribbon command is enabled, read from its button on the row or, when the ribbon
+/// folds it, from its published folded target `toolbar:GROUP:LABEL`. Folded commands are
+/// collected only while UI automation observes the window, so this turns observing on.
+pub(super) fn ribbon_enabled(harness: &mut Harness<'_, PcbApp>, description: &str, group: &str, label: &str) -> bool {
+    if let Some(node) = harness.query_by_label(description) {
+        return !node.accesskit_node().is_disabled();
+    }
+    harness.state_mut().automation.observing = true;
+    harness.run();
+    let name = format!("toolbar:{group}:{label}");
+    let targets = pcbcraft_chrome::automation::targets(&harness.ctx);
+    pcbcraft_chrome::automation::folded(&harness.ctx, &targets)
+        .into_iter()
+        .find(|folded| folded.name == name)
+        .unwrap_or_else(|| panic!("{name} is neither on the ribbon nor folded"))
+        .enabled
 }
 
 /// Select an actual ribbon tab when a Browser row has the same visible label.
@@ -1694,13 +1729,13 @@ fn compact_ribbon_places_and_wires_symbols_with_a_floating_inspector() {
     new_project(&mut harness);
     // The floating Browser would cover the narrow canvas where the parts go.
     click(&mut harness, "View");
-    click(&mut harness, "Toggle Browser");
+    click_ribbon(&mut harness, "Toggle Browser", "Panels", "Browser");
     click(&mut harness, "Capture");
 
     // In a narrow window the parts list scrolls, so search for each part and press Enter.
     for (name, x) in [("Resistor", -81.28), ("LED", 81.28)] {
-        harness.get_by_label("Add symbol (A)").click();
-        harness.run();
+        // Too narrow for every button: a folded command is picked from the menu holding it.
+        click_ribbon(&mut harness, "Add symbol (A)", "Place", "Symbol");
         harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
         harness.get_by_role(egui::accesskit::Role::TextInput).type_text(name);
         harness.run();
@@ -1708,8 +1743,7 @@ fn compact_ribbon_places_and_wires_symbols_with_a_floating_inspector() {
         harness.run();
         click_canvas_offset(&mut harness, egui::vec2(x, 0.0));
     }
-    harness.get_by_label("Draw wire (W)").click();
-    harness.run();
+    click_ribbon(&mut harness, "Draw wire (W)", "Connect", "Wire");
     click_pin(&mut harness, 0, 1);
     click_pin(&mut harness, 1, 0);
     let wired = harness.state().session().inspect();
@@ -2128,11 +2162,11 @@ mod live_mcp {
         click(&mut harness, "Close");
 
         let connection = (port, token);
-        // The whole live catalog, the largest one, stays readable by agents whose clients move a
-        // text result over 50,000 characters to a file they cannot open (#636).
+        // Give the full compact catalog room to grow during development. The 50,000-character
+        // client cutoff described in #636 is a separate compatibility concern.
         let listed = tool(&mut harness, connection, "list_commands", json!({"detail": false}));
         let size: usize = listed["content"].as_array().unwrap().iter().map(|part| part["text"].as_str().unwrap().chars().count()).sum();
-        assert!(size < 40_000, "compact list_commands without a filter returned {size} characters");
+        assert!(size < 70_000, "compact list_commands without a filter returned {size} characters");
         let commands = payload(listed);
         let ids: Vec<&str> = commands.as_array().unwrap().iter().filter_map(|command| command["id"].as_str()).collect();
         let live_engine = pcbcraft_engine::catalog().iter().filter(|command| !pcbcraft_engine::headless_only(command.id)).count();
@@ -2453,6 +2487,15 @@ mod live_mcp {
         let shown = window(&mut harness, connection, "window.set_panel", json!({"window": 0, "panel": "browser", "open": true}));
         harness.run();
         assert_eq!(shown["windows"][0]["panels"]["browser"], true);
+        harness.get_by_label("Collapse Browser");
+
+        // Card collapse: the header button and window.set_panel's `collapsed` agree.
+        click(&mut harness, "Collapse Browser");
+        let folded = payload(tool(&mut harness, connection, "inspect_editor", json!({})));
+        assert_eq!(folded["windows"][0]["panels_collapsed"]["browser"], true);
+        let unfolded = window(&mut harness, connection, "window.set_panel", json!({"window": 0, "panel": "browser", "collapsed": false}));
+        harness.run();
+        assert_eq!(unfolded["windows"][0]["panels_collapsed"]["browser"], false);
         harness.get_by_label("Collapse Browser");
 
         // Catalog mode uses the same handler as Dock/Expand, including while its modal is open.

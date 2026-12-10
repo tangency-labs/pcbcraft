@@ -534,6 +534,9 @@ highlight follow that choice. The eyes at the right toggle visibility
 independently, and
 a hidden active layer is labeled **(hidden)** in the selector and status bar.
 **Show all** reveals every layer; **Isolate active** reveals only the active layer.
+Copper on the active layer is always drawn above copper on other layers. Turn on
+**Dim inactive layers** to fade the other copper layers' fills, tracks and pads while
+keeping them visible and selectable; vias and through-hole pads stay at full strength.
 Layers groups copper in physical stack order and retains visibility by layer ID.
 Click a layer swatch to change its color; the form supports a picker, **#RRGGBB**,
 Apply, Cancel and Reset to default. The swatch and supported geometry use the
@@ -611,6 +614,11 @@ schematic. **Reset silkscreen** restores inherited text, appearance and position
 select the footprint body and **Edit silkscreen text** to recover hidden text.
 To set a library default position, open the footprint in **Footprint Editor**,
 select **Definition**, and edit the reference offsets in Properties.
+
+To check a reference rename without changing the design, select the placed PCB
+reference, choose **Rename…** in Properties, enter the proposed reference and
+choose **Preview rename**. The report uses the shared part reference, not custom
+printed text. **Cancel rename** leaves the design unchanged.
 
 To forward a captured schematic, choose **Capture → PCB → Update PCB**; from PCB
 layout use **Layout → Board → Update PCB**. **Create board** explicitly adds

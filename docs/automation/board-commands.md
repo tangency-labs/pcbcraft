@@ -18,6 +18,13 @@ on it and an ID read before initializing still addresses the same layer. A
 complete `setup` supplied by the caller is adopted as given: keep those layer IDs
 in it to preserve them. Only the board document changes.
 
+## Board reference rename preview
+
+[`pcb.preview_reference_rename`](../pcb/single-board-update.md#preview-a-reference-rename-from-the-board)
+returns one proposed shared part-reference change (or no rows) by explicit board
+and placed footprint ID. `inspect: false` still returns the report. The command
+never edits the project or issues an Apply token.
+
 ## Placement origin
 
 `pcb.set_placement_origin` requires an explicit `board`, `expected_revision` and
@@ -220,8 +227,13 @@ project data, revision or undo history. A successful run returns `revision`,
 The `erc_report` object contains `project`, the `revision` it ran on,
 `total_findings` and a `rules` array. Each entry has a stable `rule` id,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
-The only rule so far is `no_connect`; its `result.no_connect_check` matches
-what `schematic.check_no_connects` returns under that key. Two runs on one
+The rules are `no_connect`, whose `result.no_connect_check` matches what
+`schematic.check_no_connects` returns under that key, then `bus`, whose
+`result.bus_check` lists bus and bus entry findings with `key`, `rule`,
+`severity`, `sheet`, `object` and `at`. A finding also has `names` when it has
+any: the bus label IDs for `bus_label_conflict`, otherwise the net or member
+names involved (see
+[bus wires and entries](../schematic/net-labels.md#bus-wires-and-entries)). Two runs on one
 revision return identical bytes.
 
 `schematic.erc_report` reads the cached report without running anything.
@@ -308,6 +320,14 @@ Standalone via net intent uses `pcb.add_via` with optional `target`, or
 `pcb.set_via_net` with `vias` and either `target` or `automatic: true`. Both share
 revision-checked GUI transactions. See [via net assignments](../pcb/via-net-assignments.md)
 for target qualification, inspection and unresolved-state behavior.
+
+`pcb.add_via_array` places 2 to 16,384 standalone plated vias in one edit, within
+remaining board capacity, in either a headless session or the open editor. Set
+`origin` to the first linear center and supply a nonzero signed `step` vector,
+or set `origin` to the circle center and supply `radius_nm`.
+Supply `count`, `via_diameter_nm`, `via_drill_nm` and `expected_revision` in both
+cases. The new vias have independent IDs and no explicit net assignment; they
+follow contacted copper. See [via arrays](../pcb-layout-workflow.md#place-a-via-array).
 
 ## Resolved nets of routed copper
 
@@ -492,7 +512,8 @@ Optional parameters:
 - `board`: the board UUID. Omitting it uses the single-board compatibility
   default, and an unknown ID is refused with `not_found`.
 - `layer`: one copper layer UUID of that board. Other layers are refused.
-  Tracks, arcs and zones must be on the layer and pads must have copper on it.
+  Tracks, arcs and zones must be on the layer (a zone on any of its layers) and
+  pads must have copper on it.
   Through vias span every layer and are always included. A footprint is
   included when the box around its pads' copper on that layer meets the
   rectangle, so a region between two of its pads still lists it.
@@ -538,7 +559,8 @@ otherwise `crossing`.
   The record includes authored net assignment, test-point markings and
   protection when present. Full project inspection reports the effective
   protection and pad connectivity.
-- `zone`: the stored zone with `net_state`, as in project inspection.
+- `zone`: the stored zone with `net_state` and its `layers` list, as in project
+  inspection.
 
 Straight tracks and vias are selected only when their round-ended copper
 reaches the rectangle. Footprints, pads, arcs and zones are selected when their

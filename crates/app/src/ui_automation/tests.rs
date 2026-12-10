@@ -8,6 +8,7 @@ mod native;
 mod native_detached;
 #[cfg(not(target_arch = "wasm32"))]
 mod reference_cold;
+mod ribbon_fit;
 mod screenshot;
 mod window_size;
 
@@ -71,7 +72,6 @@ fn named_ribbon_click_and_keyboard_follow_real_editor_tools() {
     assert!(handles["handles"].as_array().unwrap().iter().any(|t| t["name"] == "toolbar:Connect:Wire" && t["enabled"] == true), "{handles}");
     let at = command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Connect:Wire"})).unwrap();
     assert!(at["x"].as_f64().unwrap() > 0.0);
-    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Connect:Bus"})).unwrap_err().contains("disabled"));
     command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"toolbar:Connect:Wire"}})).unwrap();
     assert_eq!(finish(&mut h)["state"], "completed");
     assert!(matches!(h.state().views.active.schematic.tool, Some(crate::Tool::Wire { .. })));
@@ -79,6 +79,73 @@ fn named_ribbon_click_and_keyboard_follow_real_editor_tools() {
     assert_eq!(finish(&mut h)["state"], "completed");
     assert!(h.state().views.active.schematic.tool.is_none());
     assert_eq!(h.state().session.inspect(), before);
+}
+
+/// #43: the Bus and Bus entry tools are live targets. Named clicks draw a bus through the
+/// shared command, a named key turns the next entry and a click places it; Escape leaves the
+/// tool, the Modify ribbon turns and reflects the selected entry, and undo removes those edits
+/// and the entry, leaving the bus.
+#[test]
+fn named_bus_tools_draw_buses_and_place_entries() {
+    let mut h = ready();
+    let view = h.state().views.active.id().0;
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"toolbar:Connect:Bus"})).unwrap();
+    for name in ["toolbar:Connect:Bus", "toolbar:Connect:Bus entry"] {
+        assert!(handles["handles"].as_array().unwrap().iter().any(|t| t["name"] == name && t["enabled"] == true), "{name} {handles}");
+    }
+    let g = pcbcraft_engine::schematic::GRID_NM;
+    let click = |h: &mut Harness<'_, PcbApp>, x: i64, y: i64| {
+        let at = project(h, view, x, y).unwrap();
+        assert_eq!(at["on_canvas"], true, "{at}");
+        command(h, "ui.click", json!({"window":0,"layout":at["layout"],"target":{"x":at["x"],"y":at["y"]}})).unwrap();
+        assert_eq!(finish(h)["state"], "completed");
+    };
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"toolbar:Connect:Bus"}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    assert!(matches!(h.state().views.active.schematic.tool, Some(crate::Tool::Bus { .. })));
+    click(&mut h, -6 * g, -10 * g);
+    click(&mut h, 6 * g, -10 * g);
+    click(&mut h, 6 * g, -10 * g);
+    let buses = h.state().session.project().unwrap().buses().to_vec();
+    assert_eq!(buses.len(), 1);
+    assert_eq!(
+        buses[0].points,
+        [pcbcraft_engine::schematic::Point { x_nm: -6 * g, y_nm: -10 * g }, pcbcraft_engine::schematic::Point { x_nm: 6 * g, y_nm: -10 * g }]
+    );
+    assert!(matches!(&h.state().views.active.schematic.tool, Some(crate::Tool::Bus { points, .. }) if points.is_empty()), "the tool stays armed");
+
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"toolbar:Connect:Bus entry"}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    command(&mut h, "ui.key", json!({"window":0,"key":"R"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    click(&mut h, 2 * g, -10 * g);
+    let entries = h.state().session.project().unwrap().bus_entries().to_vec();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        (entries[0].at, entries[0].direction),
+        (pcbcraft_engine::schematic::Point { x_nm: 2 * g, y_nm: -10 * g }, pcbcraft_engine::buses::Direction::UpLeft)
+    );
+    command(&mut h, "ui.key", json!({"window":0,"key":"Escape"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    assert!(h.state().views.active.schematic.tool.is_none());
+
+    // The Modify ribbon turns and reflects a selected entry through the same command.
+    h.state_mut().views.active.schematic.selected_bus = Some(crate::bus::Item::Entry(entries[0].id));
+    // Repaint so the ribbon publishes Rotate and Mirror as enabled for the selection.
+    h.run();
+    for (handle, direction) in [
+        ("toolbar:Modify:Rotate", pcbcraft_engine::buses::Direction::DownLeft),
+        ("toolbar:Modify:Mirror X", pcbcraft_engine::buses::Direction::DownRight),
+    ] {
+        command(&mut h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap_or_else(|error| panic!("{handle}: {error:?}"));
+        assert_eq!(finish(&mut h)["state"], "completed");
+        assert_eq!(h.state().session.project().unwrap().bus_entries()[0].direction, direction, "{handle}");
+    }
+    for _ in 0..3 {
+        h.state_mut().run("edit.undo", &json!({}));
+    }
+    assert!(h.state().session.project().unwrap().bus_entries().is_empty());
+    assert_eq!(h.state().session.project().unwrap().buses().len(), 1);
 }
 
 /// #1030: the View ribbon's Preferences button is a stable live target that opens the
@@ -1169,6 +1236,11 @@ fn named_board_layers_and_filters_work_at_both_widths_and_themes() {
             assert!(!h.state().views.active.filters.tracks);
             assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(bottom.as_str()));
             assert!(h.state().views.active.board.hidden_layers.contains(&bottom));
+            let accept = format!("board_layer:{view}:{bottom}:side_offer:accept");
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":accept})).is_ok());
+            click_handle(&mut h, &format!("board_layer:{view}:{bottom}:side_offer:dismiss"));
+            assert!(h.state().views.active.board.side_offer.is_none());
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":accept})).is_err());
 
             let copper = format!("board_layers:{view}:group:copper");
             let color = format!("board_layer:{view}:{bottom}:color");
@@ -2452,6 +2524,52 @@ fn named_zone_priority_edits_the_selected_zone() {
     }
 }
 
+/// The zone Layers multi-select publishes one stable target per copper layer. Checking a second
+/// layer through named input fills the zone on both in one undoable edit (#1062).
+#[test]
+fn named_zone_layers_choose_several_copper_layers() {
+    use pcbcraft_engine::{board::setup::LayerPurpose, persistence::encode_documents};
+
+    for (width, theme) in [(1600., crate::ThemeChoice::Dark), (700., crate::ThemeChoice::Light)] {
+        let mut h = crate::tests::fill_harness();
+        h.set_size(egui::vec2(width, 850.));
+        h.state_mut().preferences.theme = theme;
+        let ctx = h.ctx.clone();
+        h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+        h.state_mut().automation.observing = true;
+        h.run();
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        let zone = board.zones()[0].clone();
+        let mut copper: Vec<_> = board.layers().into_iter().filter(|l| l.purpose == LayerPurpose::Copper).map(|l| l.id).collect();
+        copper.sort();
+        assert_eq!((zone.layers.len(), copper.len()), (1, 2));
+        let view = h.state().views.active.id().0;
+        let layers = format!("zone_properties:{view}:{}:layers", zone.id);
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let revision = h.state().session.revision();
+        click_handle(&mut h, "tab:Layout");
+        h.state_mut().views.active.board.zones.selected = Some(zone.id.to_string());
+        h.state_mut().views.active.board.properties_collapsed = false;
+        h.run();
+
+        click_handle(&mut h, &layers);
+        let listed = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{layers}:")})).unwrap();
+        let mut names: Vec<_> = listed["handles"].as_array().unwrap().iter().map(|handle| handle["name"].as_str().unwrap().to_owned()).collect();
+        names.sort();
+        let mut expected: Vec<_> = copper.iter().map(|layer| format!("{layers}:{layer}")).collect();
+        expected.sort();
+        assert_eq!(names, expected);
+        assert_eq!(h.state().session.revision(), revision, "opening the choice edits nothing");
+
+        let other = copper.iter().copied().find(|layer| !zone.on_layer(*layer)).unwrap();
+        click_handle(&mut h, &format!("{layers}:{other}"));
+        assert_eq!(h.state().session.revision(), revision + 1);
+        assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().zones()[0].layers, copper);
+        h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
 /// The footprint modal keeps side edits in its draft until the named Apply action.
 #[test]
 fn named_footprint_properties_apply_one_edit() {
@@ -2639,6 +2757,30 @@ fn named_definition_library_menu_reaches_pin_table_and_publish() {
     assert_eq!(finish(&mut h)["state"], "completed");
     h.run();
     click_handle(&mut h, &format!("{scope}:stage"));
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+}
+
+/// Footprint Editor exposes Check land pattern through the Library menu and publishes live
+/// automation handles for its inputs, presets and close action.
+#[test]
+fn named_definition_library_menu_reaches_land_pattern_checker() {
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"footprint"})).unwrap();
+    h.run();
+    click_handle(&mut h, "menu:Library");
+    click_handle(&mut h, "definition_library:land_pattern");
+    assert!(matches!(h.state().dialog, crate::Dialog::LibraryLandPattern(_)));
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"land_pattern:"})).unwrap();
+    let names: Vec<&str> = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
+    let close = names.iter().copied().find(|name| name.ends_with(":close")).expect("close handle");
+    let scope = close.strip_suffix(":close").unwrap();
+    for suffix in [":preset:chip_0603", ":preset:soic8", ":family", ":density", ":lead_span_min", ":tolerance"] {
+        let expected = format!("{scope}{suffix}");
+        assert!(names.contains(&expected.as_str()), "missing handle {expected} in {names:?}");
+    }
+    click_handle(&mut h, &format!("{scope}:preset:soic8"));
+    click_handle(&mut h, close);
     assert!(matches!(h.state().dialog, crate::Dialog::None));
 }
 
@@ -2976,6 +3118,7 @@ fn named_catalog_filter_edits_are_applied_through_preferences() {
         assert_eq!(finish(&mut h)["state"], "completed");
         h.run();
         click_handle(&mut h, "catalog:filters");
+        click_handle(&mut h, "catalog:filters:preferences");
         assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"preferences:apply"})).unwrap_err().contains("disabled"));
 
         click_handle(&mut h, "catalog:filter:enabled");
@@ -3052,6 +3195,11 @@ fn named_catalog_controls_place_library_parts_through_the_ui() {
             click_handle(&mut h, "catalog:library");
         }
         click_handle(&mut h, library);
+        let category = "catalog:category:named:Resistor";
+        if command(&mut h, "ui.at", json!({"window":0,"handle":category})).is_err() {
+            click_handle(&mut h, "catalog:category");
+        }
+        click_handle(&mut h, category);
         click_handle(&mut h, "catalog:search");
         command(&mut h, "ui.text", json!({"window":0,"text":"Generic resistor"})).unwrap();
         assert_eq!(finish(&mut h)["state"], "completed");
@@ -3398,6 +3546,84 @@ fn named_item_edit_switches_to_the_open_symbol_the_second_time() {
     assert_eq!(h.state().message, None);
 }
 
+/// Saved recipes whose display names duplicate a built-in Fabrication menu action or another
+/// recipe keep distinct UUID-based menu handles while displaying their saved names unchanged.
+#[test]
+fn named_fabrication_menu_keeps_saved_recipe_identities_distinct() {
+    let mut h = ready_board();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
+    let (board, outline, top) = {
+        let project = h.state().session.project().unwrap();
+        let target = project.board_target().unwrap().board;
+        let view = project.boards().next().unwrap();
+        let layer_id = |name: &str| view.layers().into_iter().find(|layer| layer.name == name).unwrap().id.to_string();
+        (target, layer_id("Board Outline"), layer_id("Top"))
+    };
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_DRAWING,
+        &json!({
+            "layer": outline,
+            "points": [p(-5_000_000, -5_000_000), p(15_000_000, -5_000_000), p(15_000_000, 5_000_000), p(-5_000_000, 5_000_000)],
+            "closed": true,
+            "expected_revision": revision,
+        }),
+    );
+    let first = uuid::Uuid::from_u128(0x1111_2222_3333_4444_8555_6666_7777_8888);
+    let second = uuid::Uuid::from_u128(0x9999_aaaa_bbbb_4ccc_8ddd_eeee_ffff_0001);
+    for (recipe, stem) in [(first, "setup-a"), (second, "setup-b")] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::SET_OUTPUT_RECIPE,
+            &json!({
+                "recipe": recipe,
+                "expected_revision": revision,
+                "content": {
+                    "name": "Output Setup",
+                    "board": board,
+                    "units": "mm",
+                    "file_stem": stem,
+                    "gerber_layers": [top, outline],
+                    "drill": true
+                }
+            }),
+        );
+    }
+    h.run();
+    assert_eq!(h.state().message, None);
+
+    click_handle(&mut h, "tab:Manufacture");
+    click_handle(&mut h, "toolbar:Fabrication:menu");
+
+    let first_handle = format!("toolbar:Fabrication:menu:recipe:{first}");
+    let second_handle = format!("toolbar:Fabrication:menu:recipe:{second}");
+    for handle in ["toolbar:Fabrication:menu:Output Setup", "toolbar:Fabrication:menu:Manufacturing", first_handle.as_str(), second_handle.as_str()] {
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":handle})).is_ok(), "{handle} should resolve unambiguously");
+    }
+    assert_eq!(h.query_all_by_label("Output Setup").count(), 3, "built-in action and both recipes keep the visible Output Setup label");
+
+    click_handle(&mut h, &second_handle);
+    let (name, _) = h.state().fabrication_exports.captured.clone().expect("second recipe export started");
+    assert_eq!(name, "setup-b-fabrication.zip");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
+    h.run();
+
+    click_handle(&mut h, "toolbar:Fabrication:menu");
+    click_handle(&mut h, &first_handle);
+    let (name, _) = h.state().fabrication_exports.captured.clone().expect("first recipe export started");
+    assert_eq!(name, "setup-a-fabrication.zip");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
+    h.run();
+
+    click_handle(&mut h, "toolbar:Fabrication:menu");
+    click_handle(&mut h, "toolbar:Fabrication:menu:Output Setup");
+    assert!(matches!(h.state().dialog, crate::Dialog::OutputSetup(_)), "built-in Output Setup action still opens Output Setup");
+    assert_eq!(h.state().message, None);
+}
+
 /// The theme picker publishes a live target for its import button and each theme card. A named
 /// click on a built-in card changes the interface palette but not the canvas colours, Cancel
 /// puts the previous theme back, and Apply keeps a chosen one.
@@ -3432,7 +3658,7 @@ fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
     assert_eq!(h.state().preferences.theme, crate::ThemeChoice::Light);
     let themed = pcbcraft_chrome::Tokens::get();
     assert_ne!(themed.panel, plain.panel);
-    assert_eq!(themed.canvas, pcbcraft_chrome::Tokens::light().canvas, "the schematic keeps PCBCraft's light canvas");
+    assert_eq!(themed.canvas, themed.backdrop, "the schematic canvas takes the theme's backdrop");
     let followed = pcbcraft_chrome::canvas_scheme::follow_theme(Some(h.state().preferences.theme_id()), false);
     assert!(!followed.dark);
     assert_eq!(*pcbcraft_chrome::canvas_scheme::active(), *followed, "a light theme gets its own light board canvas");
@@ -3450,7 +3676,7 @@ fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
     assert_eq!(h.state().preferences.theme, crate::ThemeChoice::Dark);
     let nord = pcbcraft_chrome::Tokens::get();
     assert_ne!(nord.panel, plain.panel);
-    assert_eq!(nord.canvas, plain.canvas);
+    assert_ne!(nord.canvas, plain.canvas, "the schematic canvas follows the theme");
     assert_eq!(
         *pcbcraft_chrome::canvas_scheme::active(),
         *pcbcraft_chrome::canvas_scheme::follow_theme(Some(h.state().preferences.theme_id()), true)
