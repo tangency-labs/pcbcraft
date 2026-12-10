@@ -57,6 +57,8 @@
 - V places a through via with an explicit diameter and drill and switches the routing layer.
   Place › Via (Ctrl+Shift+X, or Command+Shift+X on macOS) places a standalone via, with a native
   physical-X fallback for non-Latin keyboards.
+- MCP can place [linear and circular arrays of standalone plated vias](../pcb-layout-workflow.md#place-a-via-array)
+  in one edit. Footprint arrays are not supported.
 - [Explicit via net assignments](../pcb/via-net-assignments.md) use searchable placement and
   Properties choosers with bounded result pages, automatic contact inheritance, unresolved-target
   diagnostics and same-board clipboard preservation.
@@ -107,6 +109,9 @@
   per layer pair, and the routed path between two of its pads with stubs listed separately.
   Parallel routes and pour-joined pads are `ambiguous`, never guessed; track inspection
   carries `length_nm`. See [Route length](../pcb/route-length.md).
+- `pcb.tune_track_length` replaces one straight segment with a 45° meander that adds a length
+  or reaches a net or pad-to-pad target, in one undo step, refusing bumps that would break
+  clearance. No canvas tool or differential-pair tuning yet. See [Length tuning](../pcb/length-tuning.md).
 - `pcb.route_quality_report` lists, per net, routed length against the pads' minimum spanning
   distance, closed loops, acute and non-45° corners, dangling ends, vias whose tracks stay on one
   layer and via pairs that hop to another layer and back, each with object IDs and a location.
@@ -129,6 +134,10 @@
   editor-only label that grows with zoom up to a fixed size. Modify › Tidy Reference Text and
   `pcb.tidy_footprint_references` move default references clear of pads, other references and
   the board edge ([Tidy reference text](../pcb/tidy-reference-text.md)).
+- [Preview one proposed shared reference from a placed footprint](../pcb/single-board-update.md#preview-a-reference-rename-from-the-board)
+  in PCB Properties or live/headless MCP, without changing the schematic or printed text.
+  Selectable Apply, positional renumbering, other fields and board-driven pin or gate swapping
+  remain outside this preview's scope ([#148](https://github.com/tangency-labs/pcbcraft/issues/148)).
 - Properties accepts exact footprint X, Y, rotation and side. The Modify menu and
   `pcb.align_footprints` align or distribute footprints, with
   [exact origin pitch](../pcb/set-pitch-distribution.md) and

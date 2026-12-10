@@ -224,6 +224,20 @@ use the open board geometry, including edits before Save.
 - <a name="fabrication-drill-files"></a>[Fabrication drill files](manufacturing/drill-files.md)
 - [Circular copper records, transforms and clipboard](pcb/circular-copper-records.md)
 
+## Place a via array
+
+Through headless or live MCP, `pcb.add_via_array` places a row or ring of new
+standalone plated through vias in one undo step. Give the first center and a signed `step` vector
+for a row, or give the circle center and `radius_nm` for a ring. Both use
+`origin`, `count`, `via_diameter_nm`, `via_drill_nm`, and `expected_revision`.
+For a 20 mm diameter ring use `radius_nm: 10000000`. The first circular position
+is on +X and the array advances toward +Y. Non-cardinal coordinates round to the
+nearest integer nanometer, with half ties away from zero.
+
+The array follows the normal copper contact rules. It is refused as a whole for
+out-of-range or coincident centers, a new short, or exceeding the board limit of
+16,384 vias. This command creates vias, not footprints or schematic part instances.
+
 ## Format changes at a glance
 
 | Slice | Stored formats | Stored |
@@ -232,14 +246,14 @@ use the open board geometry, including edits before Save.
 | 2. Board rules (implemented) | board/59 | Board-scoped rule records |
 | 2. Net classes (implemented) | project/20 for definitions; project/21 with bindings; instances/3 for board-owned bindings | Project class definitions and assignments to persistent net IDs; consumers add no saved vocabulary |
 | 3. Clearance while routing | none | — |
-| 4. Zones | board/59; board/73 with an unconnected-island area limit | Zone outlines and island-removal settings; fills are not stored |
+| 4. Zones | board/59; board/70 with a zone on several copper layers; board/73 with an unconnected-island area limit; board/80 with both | Zone outlines and island-removal settings; fills are not stored |
 | 5. Push-and-shove | none | — |
 | Placed-footprint lock metadata | [board/59](formats/native-project-storage.md#placed-footprint-lock-metadata) | Optional placement lock flags |
 | Named layer groups | [board/59](formats/native-project-storage.md#named-layer-groups) | Authored named groups |
 
 Board/59 is the baseline for these records: it is used even when no zone uses
 connection-based island removal, and a zone with a nonzero
-`min_unconnected_island_area_nm2` needs board/73. Board/43 and earlier supported boards load with the option off and
+`min_unconnected_island_area_nm2` needs board/73 (board/80 when the board also has a multi-layer zone). Board/43 and earlier supported boards load with the option off and
 adopt board/59 on Save. Subsequent no-op saves preserve current bytes. See the
 [native board format](formats/native-project-storage.md#current-board-records).
 
