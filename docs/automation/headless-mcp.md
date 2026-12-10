@@ -311,7 +311,7 @@ vias and their attached track ends. Submit the reached plan's `replacements`
 and `via_moves` together with the route and its captured revision. For a
 connected drag, `pcb.reshape_tracks` accepts the same shove modes and computes
 the displacements during preparation. A shove drag accepts up to 256 directly
-dragged segments. With pours enabled, `pcb.plan_route` keeps vias fixed.
+dragged segments. With pours enabled, a via touching a pour of its own net stays fixed.
 Connected drags can shove eligible tracks and vias on the same board. See the
 [route planning and drag contract](../pcb/route-planning.md#through-vias-and-connected-segment-drags).
 

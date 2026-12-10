@@ -452,6 +452,10 @@ enum ParamKind {
     ModelMetadata,
     /// A STEP file as base64, bounded by the MCP frame.
     StepBase64,
+    /// A fabrication ZIP as base64, bounded by the MCP frame.
+    FabricationPackage,
+    /// Fabrication files as `pcb.export_fabrication` returns them, each with a name and text.
+    FabricationFiles,
 }
 
 impl ParamKind {
@@ -550,6 +554,12 @@ impl ParamKind {
             Self::UnitSpacing => json!({"type":"integer","minimum":0,"maximum":part_instances::units::MAX_UNIT_SPACING_NM}),
             Self::ModelMetadata => library::model_import::metadata_schema(),
             Self::StepBase64 => json!({"type":"string","minLength":1,"maxLength":library::model_import::MAX_TRANSPORT_BASE64}),
+            Self::FabricationPackage => {
+                json!({"type":"string","minLength":1,"maxLength":board::fabrication::review::connectivity::MAX_TRANSPORT_BASE64})
+            }
+            Self::FabricationFiles => json!({"type":"array","minItems":1,"maxItems":board::fabrication::review::connectivity::MAX_FILES,"items":{
+                "type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":board::fabrication::review::connectivity::MAX_FILE_NAME},"contents":{"type":"string"}},
+                "required":["name","contents"],"additionalProperties":false}}),
             Self::LibraryQuery => json!({"type":"string","maxLength":128}),
             Self::LibraryKind => json!({"type":"string","enum":["symbol","footprint","category","part","manufacturer_part","model"]}),
             Self::CheckStage => json!({"type":"string","enum":["edit","publish","place"]}),
@@ -1036,6 +1046,32 @@ impl ParamKind {
             Self::StepBase64 => Err(
                 "must be base64 of a STEP file of at most 8 MiB; import a larger file from a path with app.library_import_model in the desktop app",
             ),
+            Self::FabricationPackage
+                if value
+                    .as_str()
+                    .is_some_and(|text| !text.is_empty() && text.len() <= board::fabrication::review::connectivity::MAX_TRANSPORT_BASE64) =>
+            {
+                Ok(())
+            }
+            Self::FabricationPackage => Err("must be base64 of a fabrication ZIP of at most 8 MiB"),
+            Self::FabricationFiles
+                if value.as_array().is_some_and(|files| {
+                    (1..=board::fabrication::review::connectivity::MAX_FILES).contains(&files.len())
+                        && files.iter().all(|file| {
+                            file.as_object().is_some_and(|file| {
+                                file.len() == 2
+                                    && file
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|name| (1..=board::fabrication::review::connectivity::MAX_FILE_NAME).contains(&name.len()))
+                                    && file.get("contents").is_some_and(Value::is_string)
+                            })
+                        })
+                }) =>
+            {
+                Ok(())
+            }
+            Self::FabricationFiles => Err("must list 1 to 79 files, each an object with only name and contents text"),
             Self::AuthoringItem => Err("must contain a valid bounded native authoring item"),
             Self::LibraryQuery => Err("must contain at most 128 UTF-8 bytes"),
             Self::LibraryKind => Err("must be symbol, footprint, category, part, manufacturer_part or model"),
@@ -1696,6 +1732,9 @@ impl Command {
         }
         if self.id == no_connect::SET {
             schema["oneOf"] = json!([{"required":["target"]}, {"required":["targets"]}]);
+        }
+        if self.id == board::fabrication::review::connectivity::CHECK_CONNECTIVITY {
+            schema["oneOf"] = json!([{"required":["package"]}, {"required":["files"]}]);
         }
         if self.id == RESHAPE_TRACKS {
             schema["allOf"] = json!(["allow_copper_collisions", "allow_clearance_violations"].map(|flag| json!({
@@ -3749,7 +3788,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "mode",
                 required: false,
-                summary: "Use highlight, walkaround, shove or shove_vias for a connected drag of up to 256 segments. Track shove and collision-warning drags can run with pours enabled.",
+                summary: "Use highlight, walkaround, shove or shove_vias for a connected drag of up to 256 segments. Every mode runs with pours enabled; a via touching a pour of its own net stays fixed.",
                 kind: ParamKind::DragMode,
             },
             Param {
@@ -4304,7 +4343,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "mode",
                 required: false,
-                summary: "walkaround (default) detours, highlight shows a blocked path at collisions, shove moves eligible tracks, and shove_vias also moves eligible through vias when pours are removed or the board has no zones",
+                summary: "walkaround (default) detours, highlight shows a blocked path at collisions, shove moves eligible tracks, and shove_vias also moves eligible through vias, except a via touching current filled copper of its own net",
                 kind: ParamKind::RouteMode,
             },
             Param {
@@ -4584,6 +4623,26 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Optional saved output recipe UUID for a captured run (cannot be combined with configuration)",
                 kind: ParamKind::OutputRecipeId,
+            },
+        ],
+    },
+    Command {
+        id: board::fabrication::review::connectivity::CHECK_CONNECTIVITY,
+        title: "Check Fabrication Connectivity",
+        summary: "Check that a fabrication package connects the pads the schematic nets require, through the board's accepted footprint-to-pad mapping. Contact is read from the package's Gerber copper, board profile and Excellon drill geometry: plated holes join layers, non-plated holes and profile cut-outs remove copper, and X2 pin attributes only identify pads. Returns verdict match, mismatch or incomplete, with opens, shorts, missing pads and why evidence is incomplete (a missing required file, schematic and board out of sync, or unsupported geometry). Edits nothing.",
+        params: &[
+            BOARD,
+            Param {
+                name: "package",
+                required: false,
+                summary: "The fabrication ZIP as base64, at most 8 MiB decoded; give this or files",
+                kind: ParamKind::FabricationPackage,
+            },
+            Param {
+                name: "files",
+                required: false,
+                summary: "Fabrication files as pcb.export_fabrication returns them, packed with a fresh manifest; give this or package",
+                kind: ParamKind::FabricationFiles,
             },
         ],
     },
@@ -6013,6 +6072,7 @@ impl Session {
             | EXPORT_FABRICATION
             | EXPORT_ASSEMBLY
             | netlist::EXPORT_BOARD_NETLIST
+            | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
             | ADD_TRACKS
             | ADD_VIA
             | ADD_VIA_ARRAY
@@ -6351,6 +6411,10 @@ impl Session {
         if id == netlist::EXPORT_BOARD_NETLIST {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"netlist":self.board_netlist_report(params)?}));
+        }
+        if id == board::fabrication::review::connectivity::CHECK_CONNECTIVITY {
+            self.validate_project_command(id, params)?;
+            return Ok(json!({"revision":self.revision,"connectivity":self.fabrication_connectivity_report(params)?}));
         }
         if id == nets::FIND_CLASS_CANDIDATES {
             self.validate_project_command(id, params)?;
@@ -6901,6 +6965,7 @@ impl Session {
                     | EXPORT_ASSEMBLY
                     | PREVIEW_REFERENCE_RENAME
                     | board::reference_check::CHECK
+                    | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
                     | board::replication::MATCH_BLOCK_TARGETS
             );
         if check_copper_geometry
@@ -7001,6 +7066,7 @@ impl Session {
                 | EXPORT_FABRICATION
                 | EXPORT_ASSEMBLY
                 | netlist::EXPORT_BOARD_NETLIST
+                | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
                 | ADD_TRACKS
                 | ADD_VIA
                 | ADD_VIA_ARRAY
@@ -7524,6 +7590,7 @@ impl Session {
                     self.export_board_netlist(params)?;
                 }
             }
+            board::fabrication::review::connectivity::CHECK_CONNECTIVITY => self.validate_fabrication_connectivity(params)?,
             SET_COPPER_LOCKED => self.set_copper_locked(params)?,
             SET_TEST_POINT => self.set_test_point(params)?,
             SET_VIA_PROTECTION => self.set_via_protection(params)?,
