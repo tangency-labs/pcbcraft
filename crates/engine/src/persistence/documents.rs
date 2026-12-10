@@ -94,11 +94,18 @@ const PAGE_SHEET_FORMAT: &str = "pcbcraft-sheet/9";
 /// Current sheet write format. Raw snapshots may omit paper until opened for editing.
 pub const CURRENT_SHEET_FORMAT: &str = "pcbcraft-sheet/10";
 pub(super) const SHEET_PIN_FORMAT: &str = "pcbcraft-sheet/11";
-/// Sheet format 13: format 11 plus standalone drawings. Written only when a sheet has a
-/// drawing, so sheets without drawings keep their format 10 or 11 bytes and stay readable by
-/// builds that know only those; older builds refuse a drawing by version, not by an unknown
-/// field. (Format 12 is reserved for wire locks, #1055.)
+/// Sheet format 13: sheet format 14's vocabulary (format 11 plus multi-line notes, both
+/// optional) plus standalone drawings. Written whenever a sheet has a drawing, so sheets without
+/// drawings keep format 10, 11 or 14 and stay readable by builds that know only those; older
+/// builds refuse a drawing by version, not by an unknown field. Format 13 requires at least one
+/// drawing. (Format 12 is reserved for wire locks, #1055.)
 pub(super) const DRAWING_SHEET_FORMAT: &str = "pcbcraft-sheet/13";
+/// Sheet format 14: format 11 plus text notes with line breaks. Written only when a sheet has
+/// a multi-line note and no drawing, so sheets with single-line notes keep their format 10 or
+/// 11 bytes and stay readable by builds that know only those; older builds refuse a multi-line
+/// note by version. A sheet that also has a drawing is written as format 13. (Format 12 is
+/// reserved for wire locks, #1055.)
+pub(super) const MULTILINE_SHEET_FORMAT: &str = "pcbcraft-sheet/14";
 const MIRROR_SHEET_FORMAT: &str = "pcbcraft-sheet/6";
 const TEXT_LAYOUT_FORMAT: &str = "pcbcraft-sheet/5";
 const FIELDS_SHEET_FORMAT: &str = "pcbcraft-sheet/4";
@@ -210,7 +217,11 @@ pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> b
         })
         && snapshot.instances_document_path().is_none_or(|path| has_format(&path, CURRENT_INSTANCES_FORMAT))
         && snapshot.sheets.iter().all(|sheet| {
-            let format = sheet_write_format(sheet.labels.iter().any(|label| label.parent_pin.is_some()), !sheet.graphics.is_empty());
+            let format = sheet_write_format(
+                sheet.labels.iter().any(|label| label.parent_pin.is_some()),
+                has_multiline_note(&sheet.texts),
+                !sheet.graphics.is_empty(),
+            );
             has_format(&format!("sheets/{}.json", sheet.sheet_id), format)
         })
 }
@@ -226,15 +237,24 @@ fn variant_path(id: Uuid) -> String {
 }
 
 /// Select the sheet writer generation: format 13 when the sheet has a drawing (it also carries
-/// parent-pin positions), else format 11 when a parent-pin position is authored, else 10.
-fn sheet_write_format(has_parent_pin: bool, has_drawing: bool) -> &'static str {
+/// multi-line notes and parent-pin positions), else format 14 when the sheet has a multi-line
+/// note (it also carries parent-pin positions), else format 11 when a parent-pin position is
+/// authored, else 10.
+fn sheet_write_format(has_parent_pin: bool, has_multiline_note: bool, has_drawing: bool) -> &'static str {
     if has_drawing {
         DRAWING_SHEET_FORMAT
+    } else if has_multiline_note {
+        MULTILINE_SHEET_FORMAT
     } else if has_parent_pin {
         SHEET_PIN_FORMAT
     } else {
         CURRENT_SHEET_FORMAT
     }
+}
+
+/// Whether any note holds a line break, which only sheet formats 13 and 14 may carry.
+fn has_multiline_note(texts: &[crate::sheet_text::Text]) -> bool {
+    texts.iter().any(|text| text.text.contains('\n'))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1023,22 +1043,33 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         let mut sheet: SheetDocument = parse_versioned(documents, &reference.file)?;
         let explicit_pins = sheet.format == SHEET_PIN_FORMAT;
         let drawings = sheet.format == DRAWING_SHEET_FORMAT;
-        let current = explicit_pins || drawings || sheet.format == CURRENT_SHEET_FORMAT;
+        let multiline = sheet.format == MULTILINE_SHEET_FORMAT;
+        let current = explicit_pins || drawings || multiline || sheet.format == CURRENT_SHEET_FORMAT;
         let has_pin_positions = sheet.labels.as_ref().is_some_and(|labels| labels.iter().any(|label| label.parent_pin.is_some()));
         // Drawings have their own format so older builds refuse them by version, not by an
-        // unknown field; format 13 requires at least one drawing, and the writer omits an empty list.
+        // unknown field; format 13 requires at least one drawing, format 14 refuses one, and the
+        // writer omits an empty list.
         if drawings != sheet.graphics.as_ref().is_some_and(|graphics| !graphics.is_empty()) || sheet.graphics.as_ref().is_some_and(Vec::is_empty) {
             return Err(format!("{}: drawings require sheet format 13, and format 13 requires at least one drawing", reference.file));
         }
-        if !drawings && explicit_pins != has_pin_positions {
+        // Notes are an optional record of the current formats; the writer omits an empty one.
+        if sheet.texts.as_ref().is_some_and(|texts| !current || texts.is_empty()) {
+            return Err(format!("{}: text notes require sheet format 10, 11, 13 or 14 and at least one note", reference.file));
+        }
+        // Line breaks have their own format so older builds refuse them by version. Format 13
+        // carries format 14's vocabulary, so it may hold them too, but format 14 requires one.
+        let has_line_break = sheet.texts.as_deref().is_some_and(has_multiline_note);
+        if (has_line_break && !(multiline || drawings)) || (multiline && !has_line_break) {
             return Err(format!(
-                "{}: explicit parent pin positions require sheet format 11 or 13, and format 11 requires a position",
+                "{}: multi-line text notes require sheet format 14 (or 13 with a drawing), and format 14 requires one",
                 reference.file
             ));
         }
-        // Notes are an optional record of the current formats; the writer omits an empty one.
-        if sheet.texts.as_ref().is_some_and(|texts| !current || texts.is_empty()) {
-            return Err(format!("{}: text notes require sheet format 10, 11 or 13 and at least one note", reference.file));
+        if !drawings && !multiline && explicit_pins != has_pin_positions {
+            return Err(format!(
+                "{}: explicit parent pin positions require sheet format 11, 13 or 14, and format 11 requires a position",
+                reference.file
+            ));
         }
         match (sheet.format.as_str(), sheet.labels.is_some(), sheet.subsheets.is_some(), sheet.net_labels.is_some()) {
             (SHEET_FORMAT, false, false, false)
@@ -1049,7 +1080,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             | (MIRROR_SHEET_FORMAT, true, true, true)
             | (GENERATED_SHEET_FORMAT, true, true, true)
             | (WIRE_END_SHEET_FORMAT, true, true, true)
-            | (PAGE_SHEET_FORMAT | CURRENT_SHEET_FORMAT | SHEET_PIN_FORMAT | DRAWING_SHEET_FORMAT, true, true, true) => {}
+            | (PAGE_SHEET_FORMAT | CURRENT_SHEET_FORMAT | SHEET_PIN_FORMAT | DRAWING_SHEET_FORMAT | MULTILINE_SHEET_FORMAT, true, true, true) => {}
             _ => return Err(format!("{}: incompatible sheet format and hierarchy fields", reference.file)),
         }
         if !current
@@ -2244,7 +2275,7 @@ impl Versioned for InstancesDocument {
 }
 
 impl Versioned for SheetDocument {
-    const NEWEST: &'static str = DRAWING_SHEET_FORMAT;
+    const NEWEST: &'static str = MULTILINE_SHEET_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3426,9 +3457,9 @@ impl DocumentsEncoder {
     /// Write the current sheet header and continue with its net labels.
     fn write_sheet_header(&mut self) -> Result<(), String> {
         self.cursor = 0;
-        let drawing = !self.project.sheets[self.sheet_cursor].graphics.is_empty();
-        let format = sheet_write_format(self.sheet_has_parent_pin, drawing);
-        sheet_header(&mut self.bytes, &self.project.sheets[self.sheet_cursor], format)?;
+        let sheet = &self.project.sheets[self.sheet_cursor];
+        let format = sheet_write_format(self.sheet_has_parent_pin, has_multiline_note(&sheet.texts), !sheet.graphics.is_empty());
+        sheet_header(&mut self.bytes, sheet, format)?;
         self.phase = 12;
         Ok(())
     }
