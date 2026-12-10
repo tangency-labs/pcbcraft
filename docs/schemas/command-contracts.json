@@ -11555,6 +11555,35 @@
         "type": "object"
       }
     },
+    "pcb.preview_reference_rename": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "footprint": {
+            "pattern": "^footprint-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "reference": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "board",
+          "footprint",
+          "reference",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.preview_relation": {
       "params": {
         "additionalProperties": false,

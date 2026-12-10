@@ -313,6 +313,37 @@ fn annotation_preview_survives_suppressed_inspection_in_live_and_headless_mcp() 
     assert_eq!(headless.call("project.inspect", json!({})).unwrap()["project"], editor.0.inspect()["project"]);
 }
 
+/// Headless discovery exposes the board rename preview, and inspect:false still returns its row.
+#[test]
+fn board_reference_rename_preview_retains_its_report_in_headless_mcp() {
+    use crate::Backend;
+    use pcbcraft_engine::{PLACE_FOOTPRINT, PREVIEW_REFERENCE_RENAME, SET_SYMBOL_FIELDS};
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let project = session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let symbol = project.symbols()[0].id();
+    session.apply(SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R5","value":"R","expected_revision":session.revision()})).unwrap();
+    session.apply(PLACE_FOOTPRINT, &json!({"board":target.board,"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let snapshot = session.snapshot().unwrap();
+    let footprint = snapshot.board_view(target).unwrap().footprint_ids().next().unwrap();
+    let mut mcp = Headless::with_project(snapshot);
+    let commands = mcp.call("engine.commands", json!({})).unwrap();
+    let preview = commands.as_array().unwrap().iter().find(|command| command["id"] == PREVIEW_REFERENCE_RENAME).unwrap();
+    assert!(preview["params"]["required"].as_array().unwrap().contains(&json!("board")));
+    assert_eq!(preview["params"]["properties"]["board"]["description"], "UUID of the physical board from project inspection");
+    let before = mcp.call("project.inspect", json!({})).unwrap();
+    let request = json!({"command":PREVIEW_REFERENCE_RENAME,"params":{"board":target.board,"footprint":footprint,"reference":"R50","expected_revision":before["revision"]},"inspect":false});
+    let response = mcp.call("engine.execute", request).unwrap();
+    let changes = response["back_annotation_preview"]["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0]["before"], "R5");
+    assert_eq!(changes[0]["after"], "R50");
+    assert_eq!(mcp.call("project.inspect", json!({})).unwrap(), before);
+}
+
 /// The split preview returns the same review data through live and headless dispatch with
 /// inspection omitted, and neither path changes the project or its revision.
 #[cfg(not(target_arch = "wasm32"))]

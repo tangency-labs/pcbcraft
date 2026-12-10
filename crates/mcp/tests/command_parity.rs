@@ -641,6 +641,11 @@ fn board_cases(coverage: &mut Coverage) {
                 PreparedClipboard { board: true },
                 json!({"text":"0,0\n10,0\n10,5","units":"mm","closed":true,"expected_revision":null}),
             ),
+            (
+                "pcb.preview_reference_rename",
+                Payload("back_annotation_preview"),
+                json!({"board":board,"footprint":footprint,"reference":"R50","expected_revision":null}),
+            ),
             // An applied path edit allocates fresh track IDs that both replies and the UUID-sorted
             // track list expose, so compare the dry runs: same validation and report, no edit.
             (

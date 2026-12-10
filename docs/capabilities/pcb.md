@@ -129,6 +129,10 @@
   editor-only label that grows with zoom up to a fixed size. Modify › Tidy Reference Text and
   `pcb.tidy_footprint_references` move default references clear of pads, other references and
   the board edge ([Tidy reference text](../pcb/tidy-reference-text.md)).
+- [Preview one proposed shared reference from a placed footprint](../pcb/single-board-update.md#preview-a-reference-rename-from-the-board)
+  in PCB Properties or live/headless MCP, without changing the schematic or printed text.
+  Selectable Apply, positional renumbering, other fields and board-driven pin or gate swapping
+  remain outside this preview's scope ([#148](https://github.com/tangency-labs/pcbcraft/issues/148)).
 - Properties accepts exact footprint X, Y, rotation and side. The Modify menu and
   `pcb.align_footprints` align or distribute footprints, with
   [exact origin pitch](../pcb/set-pitch-distribution.md) and
