@@ -139,9 +139,8 @@ fn sheet_overview_is_shared_by_live_and_headless_clients() {
     assert!(!editor.session.available("edit.undo"));
 }
 
-/// Over MCP, `nets.sheet_overview` keeps its response shape and reports only links that actually
-/// carry a net across sheets: an unmatched global label on the parent is omitted until a matching
-/// global label appears on the child.
+/// Over MCP, `nets.sheet_overview` omits an unmatched parent label from the crossing links until
+/// a matching global label appears on the child. It also omits the editor's navigation fields.
 #[test]
 fn sheet_overview_mcp_reports_only_crossing_via_links() {
     use pcbcraft_engine::{
@@ -180,6 +179,9 @@ fn sheet_overview_mcp_reports_only_crossing_via_links() {
     let sheets = &unmatched["sheet_overview"]["nets"][0]["sheets"];
     assert_eq!(sheets[0]["via"], json!(["sheet_pin"]));
     assert_eq!(sheets[1]["via"], json!(["hierarchical_label"]));
+    for sheet in sheets.as_array().unwrap() {
+        assert!(sheet.get("endpoints").is_none() && sheet.get("navigation_anchor").is_none(), "{sheet}");
+    }
 
     let child_at = setup.project().unwrap().for_sheet(child).unwrap().terminal_position(terminals[1]).unwrap();
     apply(&mut setup, net_labels::ADD, json!({"sheet":child.id(),"name":"PARENT_ONLY","style":"global","x_nm":child_at.x_nm,"y_nm":child_at.y_nm}));
