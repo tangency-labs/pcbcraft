@@ -1083,6 +1083,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "schematic.place_text",
             "schematic.preview_split_sheet",
             "schematic.preview_wire_cleanup",
+            "schematic.route_wire",
             "schematic.run_erc",
             "schematic.set_text",
             "schematic.split_sheet",

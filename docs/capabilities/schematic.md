@@ -86,6 +86,9 @@
 - Slice, Heal and Delete in the ribbon.
 - Contextual Break releases one or both attached ends, with free movement of detached straight
   pieces, guarded departure and reconnection on return.
+- `schematic.route_wire` (MCP) joins two pins with a wire routed around symbol bodies, labels,
+  other pins and wires, reports each crossing it makes and whether it joins two named nets, and
+  refuses when no clear route exists near the pins; `dry_run` previews the report.
 - **Join at Crossing** on two selected wires connects them at one ordinary crossing with a
   junction, after a preview of the nets that join (`schematic.join_wires`, with `dry_run`).
 - A selected wire’s **Net appearance** in Properties sets the color and width for all wires on

@@ -290,14 +290,16 @@ impl Session {
     /// Execute against an immutable sheet projection in an isolated transaction. A failure or
     /// no-op preserves the exact canonical snapshot and history; success commits once project-wide
     /// and carries a drawn wire's lineage back for its reply.
-    /// `schematic.connect_pins` without `sheet` in a multi-sheet project targets the sheet
-    /// holding both terminals' symbols; every other command keeps [`Project::resolve_sheet`].
+    /// `schematic.connect_pins` and `schematic.route_wire` without `sheet` in a multi-sheet
+    /// project target the sheet holding both terminals' symbols; every other command keeps [`Project::resolve_sheet`].
     pub(super) fn apply_to_sheet(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.into()))?;
         check_params(command, params)?;
         let project = self.open_project()?;
         let target = match params.get("sheet").and_then(Value::as_str) {
-            None if id == CONNECT_PINS && project.sheets.len() > 1 => project.sheet_for_terminals(params, ["from", "to"])?,
+            None if matches!(id, CONNECT_PINS | crate::wire::route::ROUTE_WIRE) && project.sheets.len() > 1 => {
+                project.sheet_for_terminals(params, ["from", "to"])?
+            }
             sheet => project.resolve_sheet(sheet)?,
         };
         let projected = project.for_sheet(target).ok_or_else(|| CommandError::NotFound("unknown sheet ID".into()))?;
