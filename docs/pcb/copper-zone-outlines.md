@@ -131,6 +131,8 @@ tracked in [#304](https://github.com/tangency-labs/pcbcraft/issues/304).
 
 Walkaround and track shove check authored copper and mechanical openings. After
 a route commits, fill is recomputed for the new tracks and any displaced copper.
+A shove or drag keeps a via that touches retained fill of its own net in place;
+see [route planning on filled copper](route-planning.md#filled-copper).
 Repeated pad clearance profiles and unchanged thermal neighborhoods can reuse
 their analytic cuts. A neighborhood includes every interacting pad and the
 foreign copper that can affect its spokes. The fill still checks the resulting

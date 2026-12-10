@@ -616,5 +616,9 @@ pub(crate) fn measure_routes(project: &Project, params: &Value) -> Result<Value,
     }))
 }
 
+mod signal_path;
+
+pub use signal_path::MEASURE_SIGNAL_PATH;
+
 #[cfg(test)]
 mod tests;

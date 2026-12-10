@@ -473,6 +473,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("part_instances.inspect_groups", Read, json!({"part_instance":part})),
             ("project.export_netlist", Payload("netlist"), json!({})),
             ("project.rename", Edit, json!({"name":"Renamed project"})),
+            ("schematic.align_symbols", Edit, json!({"symbols":[a, b, isolated],"axis":"y","at_nm":5_080_000,"expected_revision":null})),
             ("schematic.check_no_connects", Read, json!({})),
             ("schematic.copy", Payload("clipboard"), json!({"items":symbols,"expected_revision":null})),
             ("schematic.cut", Cut, json!({"items":symbols,"expected_revision":null})),
@@ -480,6 +481,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("schematic.delete_net_label", CaptureEdit, json!({"id":label,"expected_revision":null})),
             ("schematic.delete_symbol", CaptureRevision, json!({"symbol":a,"expected_revision":null})),
             ("schematic.delete_wire", CaptureEdit, json!({"wire":wire,"expected_revision":null})),
+            ("schematic.distribute_symbols", Edit, json!({"symbols":[a, b, isolated],"axis":"x","pitch_nm":15_240_000,"expected_revision":null})),
             ("schematic.mirror_symbol", Edit, json!({"symbol":a,"axis":"horizontal","expected_revision":null})),
             ("schematic.move_items", Edit, json!({"items":symbols,"dx_nm":0,"dy_nm":5_080_000,"expected_revision":null})),
             ("schematic.move_symbol", Revision, json!({"symbol":a,"x_nm":0,"y_nm":5_080_000,"expected_revision":null})),
@@ -704,6 +706,29 @@ fn board_cases(coverage: &mut Coverage) {
             ),
         ],
     );
+    // A signal path through a named series resistor: pad 1 of the first resistor shares a net
+    // with pad 1 of the series part, whose pad 2 shares another net with pad 1 of the last one.
+    let mut parts = vec![(symbol.clone(), footprint.clone())];
+    for (index, x_nm) in [12_700_000_i64, 25_400_000].into_iter().enumerate() {
+        let state = seed(&mut s, "schematic.place_resistor", json!({"x_nm":x_nm,"y_nm":0}));
+        let symbols = state["project"]["schematic"]["symbols"].as_array().unwrap();
+        let symbol = symbols.iter().map(|symbol| &symbol["id"]).find(|id| parts.iter().all(|(known, _)| known != *id)).unwrap().clone();
+        let x_nm = 6_000_000 + 5_000_000 * (index as i64 + 1);
+        let state = seed(
+            &mut s,
+            "pcb.place_footprint",
+            json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x_nm,"y_nm":8_000_000}),
+        );
+        let footprints = state["project"]["board"]["footprints"].as_array().unwrap();
+        let placed = footprints.iter().map(|footprint| &footprint["id"]).find(|id| parts.iter().all(|(_, known)| known != *id)).unwrap().clone();
+        parts.push((symbol, placed));
+    }
+    let terminal = |index: usize, pin: &str| json!({"symbol":parts[index].0,"terminal":pin});
+    seed(&mut s, "schematic.connect_pins", json!({"from":terminal(0, "1"),"to":terminal(1, "1")}));
+    seed(&mut s, "schematic.connect_pins", json!({"from":terminal(1, "2"),"to":terminal(2, "1")}));
+    let pad = |index: usize| json!({"footprint":parts[index].1,"pad":"1"});
+    let series = parts[1].1.clone();
+    coverage.run(&s, &[("pcb.measure_signal_path", Payload("signal_path"), json!({"from":pad(0),"to":pad(2),"through":[series]}))]);
 }
 
 /// Fill the assignment and placement cases without relying on any installed library source.
@@ -1004,6 +1029,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.apply_footprint_revision",
             "pcb.apply_relation_preview",
             "pcb.cancel_relation_preview",
+            "pcb.check_fabrication_connectivity",
             "pcb.delete_relations",
             "pcb.edit_relation",
             "pcb.edit_teardrops",
