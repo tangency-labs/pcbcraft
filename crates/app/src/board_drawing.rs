@@ -177,16 +177,7 @@ impl State {
                         .or_else(|| layers.next())
                         .or_else(|| z.layers.first().copied())
                         .unwrap_or_default();
-                    Drawing {
-                        id: z.id,
-                        layer,
-                        points: z.points.clone(),
-                        closed: true,
-                        filled: false,
-                        stroke_nm: None,
-                        arcs: Vec::new(),
-                        text: None,
-                    }
+                    Drawing { id: z.id, layer, points: z.points.clone(), closed: true, filled: false, stroke_nm: None, arcs: Vec::new(), text: None }
                 })
                 .collect()
         } else {

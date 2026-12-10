@@ -1773,7 +1773,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
     if !current && grouped != has_groups {
         return Err(
-            "board.json: named layer groups require board format 41, 42, 43, 59–68, 70, 71, 72, 76 or 79; format 41 requires at least one group.".into()
+            "board.json: named layer groups require board format 41, 42, 43, 59–68, 70, 71, 72, 76 or 79; format 41 requires at least one group."
+                .into(),
         );
     }
     let material_reports = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_report_format);
