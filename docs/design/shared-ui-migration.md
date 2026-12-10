@@ -100,7 +100,28 @@ unmodified font data, preserving portable glyph coverage for project names and
 metadata in headless tests as well as desktop/browser hosts.
 
 PCBcraft's theme facade synchronizes the shared dark/light state while retaining
-its existing schematic, board and material tokens. Control adapters migrate
+its existing schematic and material tokens. It also installs the look's
+built-in theme files (`solidcraft_look::themes::install`) before preferences are
+read, and Preferences › Appearance composes the kit's theme browser parts
+(`theme_toolbar`, `theme_import_button`, `theme_browser`, `theme_card`) in
+`crates/chrome/src/theme_picker.rs`. A chosen theme file is resolved by
+`solidcraft_ui_kit::theme_files` and set as the shared toolkit's custom palette
+(`solidcraft_theme::set_custom`), and PCBcraft's chrome tokens take its
+interface colours (`Tokens::themed`), including the workspace backdrop behind
+the panels and around a schematic sheet, which takes the theme's viewport colour
+(`Tokens::backdrop`). Selected table rows draw their text in an ink that reads on
+the theme's selection (`theme::row_ink`). The PCB canvas, footprint editor and
+board thumbnails draw with a PCBcraft canvas colour scheme
+(`crates/chrome/src/canvas_scheme.rs`), not `Tokens`: under **Follow interface
+theme** it is the scheme made for the theme in use (Nord's for Nord, for
+example, from `canvas_scheme_themes.rs`), else Classic or Light for the theme's
+dark or light base. Schematic, stackup material and icon colours, and the
+schematic sheet itself, stay PCBcraft's own for that base. Imported
+files go through `theme_files::parse` and `theme_files::add` and are saved in
+their `solidcraft-theme/1` form in preferences. Per-tab surfaces keyed by
+SolidCraft tab names are left out, as the toolkit allows. Not adopted yet: the
+Day/Night slots for System, theme options and overlays in the picker, theme
+filters, export, accent colours and colour-vision modes. Control adapters migrate
 inside that facade rather than putting toolkit-specific state in document
 models. Accessibility role/identity APIs and scroll fixtures follow egui 0.37;
 previously unnamed controls receive explicit accessible names.

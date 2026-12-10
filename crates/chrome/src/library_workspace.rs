@@ -294,6 +294,7 @@ pub fn table_with_reveal(ui: &mut Ui, headers: &[&str], rows: &[TableEntry], rev
                 let response = table.row_visible(ui, key, entry.selected, entry.selected && reveal, |row| {
                     for (column, cell) in entry.cells.iter().enumerate() {
                         row.cell(|ui| {
+                            crate::theme::selected_row_text(ui, entry.selected);
                             if column == 0 {
                                 if entry.nested {
                                     ui.add_space(Tokens::get().space_24);
@@ -404,6 +405,7 @@ pub fn sortable_table(
                 let response = table.row_visible(ui, &entry.key, entry.selected, false, |row| {
                     for cell in &entry.cells {
                         row.cell(|ui| {
+                            crate::theme::selected_row_text(ui, entry.selected);
                             ui.add(egui::Label::new(cell.as_str()).selectable(false).truncate().show_tooltip_when_elided(false)).on_hover_text(cell);
                         });
                     }

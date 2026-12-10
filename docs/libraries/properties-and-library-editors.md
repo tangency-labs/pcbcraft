@@ -188,9 +188,10 @@ number; in a multi-unit symbol that is a number no unit uses yet. Selected pin n
 remain unchanged so users can name related signals.
 
 Fields accept explicit mm, mil or inch lengths and store integer nanometres.
-Drawing and movement snap to the editor grid; symbol attachment points retain the
-native 1.27 mm grid and ±12.7 mm limit. Non-electrical symbol drawing may extend to
-±100 mm, or ±500 mm in a version-8 definition. Set origin moves the entire definition relative to one selected anchor,
+Drawing and movement snap to the editor grid. A new symbol keeps attachment
+points on the 1.27 mm grid within ±12.7 mm and drawing within ±100 mm. An edit
+beyond that moves the draft to [version 6 or 8](symbol-schema.md) in the same
+Undo step, so pins may reach ±100 mm, or ±500 mm in a version-8 definition. Set origin moves the entire definition relative to one selected anchor,
 subject to the same validation. The origin remains visible on the canvas.
 M starts a move, R/Shift+R rotates, P places a pin/pad, L draws a line, T places
 text, E/double-click opens expanded properties and Escape cancels a gesture.
@@ -198,6 +199,21 @@ A single selected rectangle or circle shows drag handles: corners and edge
 midpoints resize a rectangle, and four points on a circle set its radius. A drag
 snaps to the grid, previews live and commits one undoable edit on release;
 Escape or a right click cancels it, and a zero width, height or radius is refused.
+Resizing a rectangle also moves the symbol pins attached to each side that moves,
+in the same undo step and in the live preview. A pin is attached when one end of
+its lead lies on that side and the lead points outward. Each side's pins move by
+that side's change, so a corner moves the pins of both its sides. Attachment
+depends only on where the lead ends, so a pin whose lead ends on a resized side
+moves even if it also lies inside another rectangle; pins on sides that do not
+move and pins in other units stay put. A pin that would fall off a shortened side
+stays where it is, and the usual pin checks then apply. Pins without an
+integrated lead never move. A pin on the 1.27 mm grid stays on it: a resize that
+would carry it off the grid is refused. Dragging a handle past the opposite side
+flips the rectangle and moves no pins. Hold Alt while dragging to resize only the
+shape. Over MCP, the `app.library_edit` action `resize_rectangle` with
+`object`, `min` and `max` moves the attached pins the same way by default;
+`shape_only: true` resizes only the shape, and `replace` still swaps one
+primitive alone.
 Courtyard outlines keep their own vertex handles.
 Ctrl/Cmd+A/C/V/D select all, copy, paste and duplicate in the focused canvas.
 Schema validation checks geometry, unique numbers and valid drills/annuli; it does
@@ -246,7 +262,8 @@ in place of what it showed before. The document keeps its pane, history and unsa
 edits. Live clients use `app.library_document_browse` with the editor pane's `view`.
 
 Export Native Definition writes a new standalone file. Exports and new
-published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols and
+published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols, or
+the wider format the draft has moved to or was opened in, and
 [`pcbcraft-footprint/21`](footprint-schema.md) for footprints, including after
 optional records are removed. Older published and project-pinned revisions
 keep their original formats and addresses. Keep the editor item for the symbol's license

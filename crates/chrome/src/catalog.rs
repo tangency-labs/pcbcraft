@@ -335,10 +335,33 @@ pub enum Region {
 
 /// Keep desktop catalogs in three panes. Compact hosts move library selection into the caller's
 /// toolbar, retaining results beside preview or in two tabs when neither pane would remain useful.
-pub fn panes(ui: &mut Ui, preview: &mut crate::library_workspace::ColumnWidth, mut add: impl FnMut(&mut Ui, Region)) {
+/// The side (Libraries) pane and the preview each have a draggable edge.
+pub fn panes(
+    ui: &mut Ui,
+    side: &mut crate::library_workspace::ColumnWidth,
+    preview: &mut crate::library_workspace::ColumnWidth,
+    mut add: impl FnMut(&mut Ui, Region),
+) {
     let t = Tokens::get();
     let area = ui.available_rect_before_wrap();
-    let library = if area.width() >= 900. { 176. } else { 0. };
+    let library = if area.width() >= 900. {
+        // The same 180-640 bound `ColumnWidth::set_width` restores; results keep at least 560.
+        let edge = area.left() + side.width(180.).clamp(180., (area.width() - 560.).min(640.));
+        side.resize(
+            ui,
+            ui.scope_id().with("catalog_side_width"),
+            180.,
+            crate::library_workspace::Sash {
+                bounds: Rect::from_min_max(pos2(edge - t.space_4, area.top()), pos2(edge + t.space_4, area.bottom())),
+                name: "Resize catalog side panel",
+                min: 180.,
+                max: (area.width() - 560.).min(640.),
+                leading: false,
+            },
+        )
+    } else {
+        0.
+    };
     let content = Rect::from_min_max(pos2(area.left() + library, area.top()), area.max);
     if library > 0. {
         let rect = Rect::from_min_max(area.min, pos2(content.left(), area.bottom()));
@@ -475,9 +498,31 @@ pub fn footprint_result(ui: &mut Ui, label: &str, name: &str, detail: &str, sele
 
 /// The expanded chooser uses the toolkit table with visible-row virtualization and fixed headers.
 /// Compact dock density remains independent, and explicit selection reveal scrolls only once.
-pub fn part_list<T>(ui: &mut Ui, items: &[T], reveal: Option<usize>, mut add: impl FnMut(&mut Ui, &mut kit::Table<'_>, &T)) {
-    let columns = [kit::Column::new("Part", 3.).flex(), kit::Column::new("Default value", 1.5).flex(), kit::Column::new("Library source", 2.).flex()];
-    kit::table_custom(ui, "catalog_parts", &columns, "No matching parts", |ui, table| {
+pub fn part_list<T>(ui: &mut Ui, items: &[T], reveal: Option<usize>, add: impl FnMut(&mut Ui, &mut kit::Table<'_>, &T)) {
+    part_table(ui, "catalog_parts", &[("Part", 3.), ("Default value", 1.5), ("Library source", 2.)], items, reveal, add);
+}
+
+/// A virtualized catalog table with caller-named flexible `(header, weight)` columns; `id`
+/// keeps each column layout's remembered widths apart. No column gets narrower than its
+/// heading: a narrow pane scrolls the table sideways instead of eliding every heading.
+pub fn part_table<T>(
+    ui: &mut Ui,
+    id: &str,
+    headers: &[(&str, f32)],
+    items: &[T],
+    reveal: Option<usize>,
+    mut add: impl FnMut(&mut Ui, &mut kit::Table<'_>, &T),
+) {
+    let t = solidcraft_theme::Tokens::get();
+    let font = fonts::semibold(t.font_small);
+    let columns: Vec<_> = headers
+        .iter()
+        .map(|(header, weight)| {
+            let heading = ui.painter().layout_no_wrap((*header).to_owned(), font.clone(), t.form_dim).size().x.ceil();
+            kit::Column::new(header, *weight).flex().min_content_width(heading)
+        })
+        .collect();
+    kit::table_custom(ui, id, &columns, "No matching parts", |ui, table| {
         table.headers(ui, |_, _| false);
         let mut scroll = egui::ScrollArea::vertical().id_salt("catalog_part_rows").auto_shrink([false, false]);
         ui.spacing_mut().scroll.floating = false;
@@ -511,9 +556,16 @@ pub fn part_row(
     selected: bool,
 ) -> egui::Response {
     let accessible = identity.map_or_else(|| name.to_owned(), |identity| format!("{name} · {identity}"));
+    table_row(ui, table, &[name, value, library], &accessible, selected).on_hover_text(format!("{name}\n{value} · {library}"))
+}
+
+/// One selectable table row: the first cell is primary text, the rest are dimmed. The caller
+/// keeps drag, focus, double-click and hover authority.
+pub fn table_row(ui: &mut Ui, table: &mut kit::Table<'_>, cells: &[&str], accessible: &str, selected: bool) -> egui::Response {
     table
-        .row(ui, &accessible, selected, |row| {
-            for (text, primary) in [(name, true), (value, false), (library, false)] {
+        .row(ui, accessible, selected, |row| {
+            for (index, text) in cells.iter().enumerate() {
+                let primary = index == 0;
                 row.cell(|ui| {
                     let t = Tokens::get();
                     kit::paint_text(
@@ -521,14 +573,13 @@ pub fn part_row(
                         ui.max_rect(),
                         text,
                         egui::FontId::proportional(t.font_body),
-                        if primary { t.text } else { t.text_dim },
+                        crate::theme::row_ink(selected, if primary { t.text } else { t.text_dim }),
                         false,
                     );
                 });
             }
         })
         .interact(Sense::click_and_drag())
-        .on_hover_text(format!("{name}\n{value} · {library}"))
 }
 
 #[cfg(test)]

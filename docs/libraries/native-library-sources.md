@@ -448,7 +448,8 @@ module records.
 ## Check library items
 
 `library.check` explains footprint and package-map defects that strict loading,
-the editors and publication refuse. It takes transported `documents` (the same
+the editors and publication refuse. It also warns when terminals that do not
+belong together share a symbol pin position, which loads and publishes. It takes transported `documents` (the same
 relative-path map as `library.load_source`), an optional footprint authoring
 `item` and an optional generic part draft `record`. It needs no open project,
 writes no file, changes no project, source registration or history, and runs in
@@ -457,7 +458,7 @@ and the in-app Assistant do not offer the synchronous command.
 
 In the desktop **Parts Library**, open **Manage**, select a registered native
 folder, and choose **Check library**. The report lists the rule, exact item and
-pad or terminal, measured count and limit. Hover over a clipped row for its
+pad, terminal or symbol contact, measured count and limit. Hover over a clipped row for its
 full text. The desktop reads the folder on a worker and uses the same checker
 with default options. **Cancel check** discards the result and stops between
 bounded operations; an OS file read already in progress must return first. A
@@ -560,9 +561,11 @@ The result has `capture_digest`, the SHA-256 of the canonical capture, the
 number of findings of each rule that ran. A report with no findings, listed or
 omitted, is clean. Findings are sorted by rule and exact
 identity, independent of document or authored order. Each finding has `rule`, its `severity` in this run, a
-`subject` (`kind` is `pad`, `terminal` or `package_pad`, with its exact
-footprint or part reference and a `source` whose `kind` is `document` with its
-`path`, `draft` or `catalog`),
+`subject` (`kind` is `pad`, `terminal`, `package_pad` or `contact`, with its exact
+footprint, part or symbol reference and a `source` whose `kind` is `document` with its
+`path`, `draft` or `catalog`; a `contact` also has the symbol `unit`, the shared
+position `at_nm` and the `terminals` there, each with its pin number `terminal`, its
+`name` (or null) and its `electrical_type`),
 the authored pad `occurrences` it involves (`index` and 1-based `ordinal`), the
 `measured` count, the `limit` and its `basis` in these documents.
 
@@ -573,19 +576,23 @@ the authored pad `occurrences` it involves (`index` and 1-based `ordinal`), the
 | `package.pad.unaccounted` | A package with a symbol has a footprint pad that is neither mapped nor listed as unconnected. |
 | `package.pad.not_in_footprint` | A package names a pad number its footprint does not have. |
 | `package.pad.repeated` | A package assigns the same pad number more than once. |
+| `symbol.contact.mixed` | Terminals share one pin position in a unit of a transported symbol (`pcbcraft-symbol/7` and later) but do not belong together: they have different names or different electrical types, for example a `power_out` with a `power_in`. The measured count is the number of groups the contact joins. Terminals with the same name and electrical type form one group and stay silent whatever their pin numbers, such as GND pins 1, 2 and 3; unnamed terminals of one type form one group of their own. |
 
 Every rule has a severity (`error`, `warning` or `info`), the stages it runs at
-(`edit`, `publish` and `place`) and whether it is required. The five rules above
-are required errors that run at every stage. The optional `stage` parameter
+(`edit`, `publish` and `place`) and whether it is required. Every rule runs at
+every stage. The five footprint and package rules are required errors.
+`symbol.contact.mixed` is an optional warning, because such a symbol loads and
+publishes; symbols resolved only from the loaded catalog are not checked for it. The optional `stage` parameter
 (default `edit`) runs only the rules for that stage. `blocks_publish` is true
 when a finding is an error from a rule that also runs at `publish`.
 
 The optional `severity` parameter maps rule IDs to a severity for this run, for
 example `{"package.pad.repeated": "warning"}`. Discovery lists each registered
 rule and its allowed override values. An unknown rule or `info` for a required
-rule returns `invalid_params`; all five current rules accept `error` or
-`warning`. Overrides change only the report, never the capture digest,
-loading or publication. Rules are registered by ID; user-written rules are not
+rule returns `invalid_params`. The five required rules accept `error` or
+`warning`, and `symbol.contact.mixed` also accepts `info`. Overrides change only the report, never the capture digest,
+loading or publication. An override applies to every finding of the rule in that run;
+a single intentional contact cannot be acknowledged on its own yet. Rules are registered by ID; user-written rules are not
 supported yet.
 
 The check reports defects; it does not relax validation, repair a document or
@@ -1036,11 +1043,51 @@ loaded libraries, part names/IDs and manufacturer/MPN metadata. The number of na
 sources is not capped; each source keeps its bounds of 8,192 files and 32 MiB,
 with the existing 1 MiB per-file limit, within the 1 GiB total described above.
 
-Expanded Parts Catalog results use a dense table with Part, Default value and
-Library source columns, with the selected symbol and package details on the
-right. The four tile-size buttons remain confined to the compact panel. The
-preview divider is draggable and its width is saved independently of the dialog
-size; the initial preview is narrower so additional results fit beside it.
+The Parts Catalog is one list with one row per reusable part. Expanded results
+use a dense table with Part, Default value and Library source columns, with the
+selected symbol and package details on the right. A part's orderable
+manufacturer parts are its options in the details pane's **Manufacturer part**
+dropdown; parts and symbols without one stay listed and place as before. Search
+also matches the MPN, manufacturer, name, package and specification text of a
+part's options. When the search is exactly one option's MPN, ignoring case,
+that part is selected with the option and its package chosen, and Place binds
+both, as the Package and Manufacturer part dropdowns do. No column gets narrower
+than its heading: when the side panel or the preview takes the room, the results
+table scrolls sideways. In the details on the right, a specification value too
+long for one line wraps inside the panel, and the labels keep one column.
+
+**Filters…** opens a menu in both presentations. **Sort by library** (the
+default) groups the list by library and keeps each library's order; **Sort by
+part name** orders it by name. **Has manufacturer parts**
+narrows it to parts with at least one orderable option; the category counts and
+the categories shown follow the same rule. **P** (Power) clears it, because power
+symbols have no orderable option, and keeps the saved placement filters. Below them, **Use
+placement filters**, **Require manufacturer and MPN** and **Require footprint
+and pin map** are the saved Preferences → Libraries placement filters above;
+changing one there saves it. **Library preferences…** opens that page for the
+category and typed parameter filters. A row stays listed while at least one of
+its placement choices meets the active filters, and only the orderable options
+that meet them are listed, searched or selected by an exact MPN, so a search
+cannot bypass them. When manufacturer and MPN are required, Place stays disabled
+until an eligible orderable option is chosen.
+
+A **Categories** list above **Libraries** shows **All categories**, every loaded
+category name that has rows, with its row count, and, when some rows have no
+category, **Uncategorized**. The list, and the **Category** dropdown of compact
+and narrow catalogs, appear only when at least one loaded library has a category
+record; libraries with none, such as the bundled starter symbols, show no
+category choice. A category with no rows, Uncategorized included, is hidden
+unless it is the current choice, and the header counts the categories shown. The
+current choice stays chosen with a zero count when its rows go, also when the last
+library that defines it is removed. Categories with the
+same name in different libraries merge into one row. Each category and library
+row stays on one line: a long name ends in an ellipsis and the count stays
+beside it. The category and library choices combine. Compact and narrow
+catalogs show the categories as a **Category** dropdown. The four tile-size
+buttons remain confined to the compact panel. The side panel's right edge and
+the preview divider are draggable, and both widths are saved independently of
+the dialog size; the side panel is 180 to 640 points wide, and the initial
+preview is narrower so additional results fit beside it.
 
 Live MCP uses `app.set_preferences` for the same discovery settings:
 `builtin_basic_components`, `builtin_power` and an optional complete
