@@ -25,7 +25,7 @@ use std::{
 #[cfg(test)]
 mod tests;
 
-/// A test-only zone-fill observer, given the count of zones filled so far.
+/// Test-only observer of the fan-out's own zone fill.
 #[cfg(test)]
 type FillZoneHook = Option<Box<dyn FnMut(usize)>>;
 

@@ -26,9 +26,9 @@ pub mod layout;
 mod part_group_storage;
 pub use documents::{
     CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, DocumentsEncoder, ENTRY_POINT,
-    MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, OLDEST_READABLE_PROJECT_FORMAT, VARIANT_PROJECT_FORMAT, convert_legacy_documents,
-    decode_documents, document_format, encode_documents, has_current_write_formats, is_document_path, migrate_board_layout, project_board_path,
-    project_instances_path, project_layout_root, project_registered_board_id,
+    MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, MODEL_PROJECT_FORMAT, OLDEST_READABLE_PROJECT_FORMAT, VARIANT_PROJECT_FORMAT,
+    convert_legacy_documents, decode_documents, document_format, encode_documents, has_current_write_formats, is_document_path, migrate_board_layout,
+    project_board_path, project_instances_path, project_layout_root, project_owns_variants, project_registered_board_id,
 };
 mod packed;
 mod power_migration;
@@ -516,8 +516,12 @@ impl Encoder {
     /// Begin incremental single-document encoding after rejecting unsupported document features.
     /// Metadata, text appearance, setup, physical definitions, silkscreen, outlines, layer
     /// drawings, rotation, active footprint and designator locks, test-point marks, board relations,
-    /// occurrence IDs, sheet paper, net classes, and part groups require split documents or an archive; refuse loss.
+    /// occurrence IDs, sheet paper, net classes, part groups, buses and bus entries require split
+    /// documents or an archive; refuse loss.
     pub fn new(project: Arc<Project>) -> Result<Self, String> {
+        if project.sheets.iter().any(|sheet| !sheet.buses.is_empty() || !sheet.bus_entries.is_empty()) {
+            return Err("legacy single-file encoding cannot represent buses or bus entries; use split documents or a packed archive".into());
+        }
         if !project.asset_payloads.is_empty() {
             return Err("Binary project assets require split documents or a packed archive.".into());
         }
@@ -1115,6 +1119,8 @@ fn validate_with_hierarchy(
             page: None,
             parameters: Arc::default(),
             texts: Arc::default(),
+            buses: Arc::default(),
+            bus_entries: Arc::default(),
         }]),
         sheet_index: 0,
         name,

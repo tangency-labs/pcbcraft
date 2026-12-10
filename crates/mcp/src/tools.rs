@@ -97,8 +97,11 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "inspect_project",
             "Inspect the project",
-            "The open project and whether undo and redo can run. `board_view` places board footprints: `compatibility` (default) under `project.board`, `boards` under each `project.boards[]` entry without that copy, or `both`.",
-            json!({"board_view": {"type": "string", "enum": pcbcraft_engine::board::projection::BoardProjection::NAMES, "default": "compatibility"}}),
+            "The open project and whether undo and redo can run. `board_view` places board footprints: `compatibility` (default) under `project.board`, `boards` under each `project.boards[]` entry without that copy, or `both`. `effective_fields: true` adds each schematic symbol's drawn fields with their sheet position, rotation and justification, including fields at the library default.",
+            json!({
+                "board_view": {"type": "string", "enum": pcbcraft_engine::board::projection::BoardProjection::NAMES, "default": "compatibility"},
+                "effective_fields": {"type": "boolean", "default": false}
+            }),
             &[],
             Effect::ReadOnly,
         ),

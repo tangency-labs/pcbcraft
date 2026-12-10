@@ -1,6 +1,6 @@
 //! Paint and pick component fields using the same anchors used by independent text dragging.
 use super::*;
-use pcbcraft_engine::schematic::fields::{Layout, Layouts, field_body_bounds, reference_offset};
+use pcbcraft_engine::schematic::fields::{Layouts, VerticalAlign, drawn};
 
 /// A field hit retains its owner, stable field ID and pointer-to-anchor offset.
 #[derive(Clone, Debug)]
@@ -47,60 +47,54 @@ fn instance_ink(ui: &Ui, project: &Project, symbol: &SymbolPlacement, camera: &C
     )
 }
 
-/// Project the model's reference anchor into the canvas. Other automatic fields keep their
-/// screen spacing, and appearance-only edits retain automatic alignment on both axes.
+/// Paint each field where the engine's shared rule places it (see `fields::drawn`), so the
+/// canvas and project inspection agree. Zoomed far out, automatic text below or beside the body
+/// keeps a minimum screen gap from the symbol center, and a turned body's value clears its
+/// reference by a small screen nudge; neither changes the sheet geometry.
 fn ink(painter: &Painter, symbol: &SymbolPlacement, content: Content<'_>, center: Pos2, step: f32, color: egui::Color32) -> Vec<Ink> {
     if step < theme::SCHEMATIC_MIN_GRID_SPACING {
         return Vec::new();
     }
-    let body = std::cell::LazyCell::new(|| field_body_bounds(symbol));
     let t = Tokens::drawing();
-    let metadata = content.metadata;
+    let vertical = symbol.turns() % 2 == 1;
     let reference = symbol.display_reference(content.reference);
-    let mut content = vec![("reference", "Reference", reference.as_str()), ("value", "Value", content.value)];
-    content.extend(metadata.fields.iter().map(|(id, f)| (id.as_str(), f.name.as_str(), f.value.as_str())));
-    content
+    drawn(symbol, &reference, content.value, content.metadata)
         .into_iter()
-        .enumerate()
-        .filter_map(|(index, (id, name, value))| {
-            let default = Layout { visible: index < 2, ..Layout::default() };
-            let layout = symbol.field_layout.get(id).unwrap_or(&default);
-            if !layout.visible || value.is_empty() {
-                return None;
+        .map(|field| {
+            let mut anchor = center + grid_pos(field.offset).to_vec2() * step;
+            if field.layout.offset.is_none() && field.index == 1 && vertical {
+                anchor.x = anchor.x.max(center.x + t.space_12);
+                anchor.y += t.space_2;
+            } else if field.layout.offset.is_none() && field.index > 0 {
+                anchor.y = anchor.y.max(center.y + t.space_12 + (field.index - 1) as f32 * step * 1.5);
             }
-            let vertical = symbol.turns() % 2 == 1;
-            let (anchor, automatic_align) = if index == 0 {
-                let p = reference_offset(symbol, || *body);
-                let anchor = center + grid_pos(p).to_vec2() * step;
-                (anchor, if vertical { Align2::LEFT_BOTTOM } else { Align2::CENTER_BOTTOM })
-            } else if let Some(p) = layout.offset {
-                let (x, y) = turn(p.x_nm as f32 / GRID_NM as f32, p.y_nm as f32 / GRID_NM as f32, symbol.turns(), symbol.is_mirrored());
-                (center + vec2(x, y) * step, Align2::CENTER_TOP)
-            } else {
-                let [lo, hi] = *body;
-                let bounds = Rect::from_min_max(grid_pos(lo), grid_pos(hi));
-                if index == 1 && vertical {
-                    let side = center + vec2((step * (bounds.max.x + 0.4)).max(t.space_12), step * bounds.center().y);
-                    (side + vec2(0., t.space_2), Align2::LEFT_TOP)
-                } else {
-                    (center + vec2(0., (step * (bounds.max.y + 0.4)).max(t.space_12) + (index - 1) as f32 * step * 1.5), Align2::CENTER_TOP)
-                }
-            };
-            let horizontal = match layout.align {
-                TextAlign::Start => egui::Align::Min,
-                TextAlign::Middle => egui::Align::Center,
-                TextAlign::End => egui::Align::Max,
-            };
-            let align = if layout.offset.is_none() { automatic_align } else { Align2([horizontal, egui::Align::Center]) };
-            let text = if layout.show_name { format!("{name}: {value}") } else { value.to_owned() };
-            let height = (step * layout.height_nm as f32 / GRID_NM as f32).max(1.);
-            let galley = pcbcraft_chrome::canvas_text::layout_no_wrap(painter, text, FontId::proportional(height), color);
+            let align = Align2([horizontal(field.align), vertical_align(field.vertical_align)]);
+            let height = (step * field.layout.height_nm as f32 / GRID_NM as f32).max(1.);
+            let galley = pcbcraft_chrome::canvas_text::layout_no_wrap(painter, field.text, FontId::proportional(height), color);
             let pos = align.anchor_size(anchor, galley.size()).min;
-            let shape = egui::epaint::TextShape::new(pos, galley, color).with_angle_and_anchor(-(layout.rotation as f32).to_radians(), align);
+            let shape = egui::epaint::TextShape::new(pos, galley, color).with_angle_and_anchor(-(field.layout.rotation as f32).to_radians(), align);
             let bounds = shape.visual_bounding_rect();
-            Some(Ink { id: id.to_owned(), anchor, shape, bounds })
+            Ink { id: field.id, anchor, shape, bounds }
         })
         .collect()
+}
+
+/// The canvas alignment of a field's justification along its reading direction.
+fn horizontal(align: TextAlign) -> egui::Align {
+    match align {
+        TextAlign::Start => egui::Align::Min,
+        TextAlign::Middle => egui::Align::Center,
+        TextAlign::End => egui::Align::Max,
+    }
+}
+
+/// The canvas alignment of a field's justification across its reading direction.
+fn vertical_align(align: VerticalAlign) -> egui::Align {
+    match align {
+        VerticalAlign::Top => egui::Align::Min,
+        VerticalAlign::Center => egui::Align::Center,
+        VerticalAlign::Bottom => egui::Align::Max,
+    }
 }
 
 /// Field text draws after bodies and wires, and highlights the exact movable text under the pointer.

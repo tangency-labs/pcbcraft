@@ -972,6 +972,9 @@ fn multi_sheet_tools_preserve_explicit_ownership_and_cross_probe() {
     assert!(before["project"]["schematic"].is_null());
     assert_eq!(before["project"]["sheets"][0]["schematic"]["symbols"], json!([]));
     assert_eq!(before["project"]["sheets"][1]["schematic"]["symbols"][0]["id"], "symbol-3");
+    let with_fields = body(&call(&mut server, "inspect_project", json!({"effective_fields":true})));
+    assert!(with_fields["project"]["schematic"].is_null());
+    assert!(with_fields["project"]["sheets"][1]["schematic"]["symbols"][0]["effective_fields"].is_array());
     let terminal = json!({"symbol":"symbol-3","terminal":"1"});
     let mapping = body(&call(&mut server, "cross_probe", json!({"terminal":terminal})));
     assert_eq!(mapping["pad"]["footprint"], "footprint-4");
@@ -3166,6 +3169,43 @@ fn inspect_project_board_view_moves_footprints_to_the_addressed_board() {
     assert_eq!(refused["structuredContent"]["error"]["code"], "invalid_params");
 }
 
+/// `inspect_project` reports drawn field positions only on request: the default reply and
+/// every edit reply stay without `effective_fields`, and a non-boolean option is refused by
+/// the tool schema and by the backend that live clients call directly.
+#[test]
+fn inspect_project_reports_effective_fields_only_on_request() {
+    use crate::Backend;
+    let mut s = server();
+    call(&mut s, "execute", json!({"command":"project.new","params":{}}));
+    let placed = body(&call(&mut s, "execute", json!({"command":PLACE_RESISTOR,"params":{"x_nm":0,"y_nm":0,"expected_revision":1}})));
+    assert!(placed["project"]["schematic"]["symbols"][0].get("effective_fields").is_none());
+    let default = body(&call(&mut s, "inspect_project", json!({})));
+    assert!(default["project"]["schematic"]["symbols"][0].get("effective_fields").is_none());
+    assert!(default["project"]["sheets"][0]["schematic"]["symbols"][0].get("effective_fields").is_none());
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({"effective_fields":false}))), default);
+
+    let opted = body(&call(&mut s, "inspect_project", json!({"effective_fields":true})));
+    let symbol = &opted["project"]["schematic"]["symbols"][0];
+    let ids = symbol["effective_fields"].as_array().map(|fields| fields.iter().map(|field| field["id"].clone()).collect::<Vec<_>>());
+    assert_eq!(ids, Some(vec![json!("reference"), json!("value")]));
+    assert_eq!(opted["project"]["sheets"][0]["schematic"]["symbols"][0]["effective_fields"], symbol["effective_fields"]);
+    let mut stripped = opted.clone();
+    for path in ["/project/schematic/symbols/0", "/project/sheets/0/schematic/symbols/0"] {
+        stripped.pointer_mut(path).and_then(Value::as_object_mut).map(|symbol| symbol.remove("effective_fields"));
+    }
+    assert_eq!(stripped, default, "the option only adds the key");
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let mut headless = Headless::with_project(session.snapshot().unwrap());
+    for value in [json!("yes"), Value::Null] {
+        let refused = rpc(&mut s, "tools/call", json!({"name":"inspect_project","arguments":{"effective_fields":value}}));
+        assert_eq!(refused["error"]["code"], -32602);
+        let refused = headless.call("project.inspect", json!({"effective_fields":value})).unwrap_err();
+        assert_eq!(refused.code(), "invalid_params");
+    }
+}
+
 /// Headless clients start schematic-only and create the same addressed board as the GUI.
 #[test]
 fn optional_board_creation_is_discoverable_revision_checked_and_undoable() {
@@ -4169,6 +4209,33 @@ fn headless_lean_relation_queries_and_crud_keep_typed_results() {
     let deleted = lean_relation_result(&mut server, "pcb.delete_relations", json!({"ids":[edited["id"]],"expected_revision":edited["revision"]}));
     assert_eq!(deleted.get("id"), Some(&Value::Null));
     assert_eq!(lean_relation_result(&mut server, "pcb.relations", json!({})), json!({"revision":deleted["revision"],"relations":[]}));
+}
+
+/// Headless MCP reaches the driving edit through the same command: the reply names the moved
+/// footprint and the footprint moves by the changed value.
+#[test]
+fn headless_driving_relation_value_moves_the_footprint() {
+    let (snapshot, footprint) = relation_fixture();
+    let mut server = Server::new(Box::new(Headless::with_project(snapshot)));
+    let added = add_lean_relation(&mut server, &footprint);
+    let driving = lean_relation_result(
+        &mut server,
+        "pcb.edit_relation",
+        json!({"id":added["id"],"edit":{"driving":true},"expected_revision":added["revision"]}),
+    );
+    assert_eq!((&driving["driving"], &driving["moved"]), (&json!(true), &json!([])));
+    let row = &lean_relation_result(&mut server, "pcb.relations", json!({}))["relations"][0];
+    assert_eq!(row["status"], "driving");
+    let measured = row["measure"]["signed_nm"].as_i64().unwrap();
+    let x = |server: &mut Server| body(&call(server, "inspect_project", json!({})))["project"]["board"]["footprints"][0]["x_nm"].as_i64().unwrap();
+    let before = x(&mut server);
+    let moved = lean_relation_result(
+        &mut server,
+        "pcb.edit_relation",
+        json!({"id":added["id"],"edit":{"value_nm":measured.abs() + 500_000},"expected_revision":driving["revision"]}),
+    );
+    assert_eq!(moved["moved"], json!([footprint]));
+    assert_eq!(x(&mut server), before + measured.signum() * 500_000);
 }
 
 /// Lean dispatch still requires exactly the disclosed loss and a current one-use capability;

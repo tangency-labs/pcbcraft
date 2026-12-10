@@ -2,11 +2,14 @@
 use egui::{Rect, Ui};
 use pcbcraft_chrome::{properties, shell, workspace};
 use pcbcraft_engine::{
-    Project,
+    Project, SheetTarget,
     nets::{SheetOverview, SheetOverviewBasis, Via},
     schematic::{Terminal, WireEndpoint},
 };
 use std::{collections::BTreeSet, sync::Arc};
+
+mod board;
+pub(crate) use board::BoardAction;
 
 #[derive(Debug)]
 pub(super) struct NetInspector {
@@ -25,6 +28,8 @@ pub(super) struct NetInspector {
     /// What the shown overview was derived from; anchors are resolved again only when it changes.
     overview_basis: Option<SheetOverviewBasis>,
     overview: Option<Result<SheetOverview, String>>,
+    /// Board rows for the PCB Layout form, cached per presentation snapshot.
+    board: board::BoardRows,
 }
 impl Default for NetInspector {
     /// Match the Properties card's initial state without reserving a sidebar in the workspace.
@@ -41,6 +46,7 @@ impl Default for NetInspector {
             overview_project: None,
             overview_basis: None,
             overview: None,
+            board: board::BoardRows::default(),
         }
     }
 }
@@ -150,13 +156,16 @@ impl NetInspector {
     }
 
     /// Float a stable Craft card inside its pane, sharing the Properties inspector
-    /// footprint without resizing the canvas or changing document history.
-    pub(super) fn show(&mut self, ui: &Ui, project: Option<Arc<Project>>, area: Rect) -> Option<WireEndpoint> {
+    /// footprint without resizing the canvas or changing document history. Returns the net a
+    /// row click asks to highlight: an endpoint and the sheet it is drawn on, which is the
+    /// active sheet for a connected net and the clicked sheet for a sheet under Across sheets.
+    pub(super) fn show(&mut self, ui: &Ui, project: Option<Arc<Project>>, area: Rect) -> Option<(SheetTarget, WireEndpoint)> {
         if !self.open {
             self.rect = Rect::NOTHING;
             return None;
         }
-        let active = project.as_ref().map(|project| project.sheet_target().id());
+        let active_target = project.as_ref().map(|project| project.sheet_target());
+        let active = active_target.map(SheetTarget::id);
         if let Some(project) = project {
             if !self.overview_project.as_ref().is_some_and(|p| p.same_sheet_overview(&project)) {
                 self.refresh_overview(&project);
@@ -222,7 +231,7 @@ impl NetInspector {
                         self.folded.insert(index);
                     }
                     if response.clicked {
-                        picked = net.endpoint;
+                        picked = active_target.zip(net.endpoint);
                     }
                     if expanded {
                         for pin in &net.pins {
@@ -261,7 +270,11 @@ impl NetInspector {
                                 for sheet in &net.sheets {
                                     let line = sheet_line(sheet.page, &sheet.name, &sheet.via);
                                     let tip = sheet_tip(sheet.page, &sheet.name, &sheet.via, sheet.terminals);
-                                    tree_row(ui, ("sheet_net_page", index, sheet.sheet), &line, None, 1, None, &tip, active == Some(sheet.sheet));
+                                    if tree_row(ui, ("sheet_net_page", index, sheet.sheet), &line, None, 1, None, &tip, active == Some(sheet.sheet)) {
+                                        let target =
+                                            self.project.as_ref().and_then(|project| project.sheets().find(|info| info.target.id() == sheet.sheet));
+                                        picked = target.map(|info| info.target).zip(sheet.navigation_anchor);
+                                    }
                                 }
                             }
                         }
@@ -586,5 +599,52 @@ mod tests {
         toggle_net_inspector(&mut harness);
         assert!(harness.query_by_label("R1.2").is_none());
         assert_eq!(harness.state().session.revision(), 6);
+    }
+
+    /// A root with three plain child-sheet boxes; SDA global labels on the first and last child.
+    fn root_with_three_children() -> PcbApp {
+        use pcbcraft_engine::{hierarchy, net_labels};
+        let mut app = PcbApp::default();
+        app.session.execute("project.new", &json!({"name": "children"})).unwrap();
+        let root = app.session.project().unwrap().sheet_target();
+        for (index, name) in ["Sensor", "Logic", "Radio"].into_iter().enumerate() {
+            let revision = app.session.revision();
+            let params = json!({"sheet": root.id(), "name": name, "x_nm": index as i64 * 50_800_000, "y_nm": 0, "expected_revision": revision});
+            app.session.execute(hierarchy::CREATE_CHILD, &params).unwrap();
+        }
+        for name in ["Sensor", "Radio"] {
+            let sheet = app.session.project().unwrap().sheets().find(|sheet| sheet.name == name).unwrap().target;
+            let revision = app.session.revision();
+            app.session.execute(PLACE_RESISTOR, &json!({"sheet": sheet.id(), "x_nm": 0, "y_nm": 0, "expected_revision": revision})).unwrap();
+            let projection = app.session.project().unwrap().for_sheet(sheet).unwrap();
+            let at = projection.terminal_position(projection.symbols()[0].terminals()[0]).unwrap();
+            let revision = app.session.revision();
+            let label =
+                json!({"sheet": sheet.id(), "name": "SDA", "style": "global", "x_nm": at.x_nm, "y_nm": at.y_nm, "expected_revision": revision});
+            app.session.execute(net_labels::ADD, &label).unwrap();
+        }
+        app
+    }
+
+    /// From the root, clicking a child sheet under a cross-sheet net shows that child in the
+    /// same pane with the net highlighted there, and edits nothing.
+    #[test]
+    fn across_sheets_row_reveals_the_net_on_that_child() {
+        use crate::editor_view::DocumentTarget;
+        let mut harness = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_ui_state(|ui, app| app.frame(ui), root_with_three_children());
+        harness.run();
+        let root = harness.state().session.project().unwrap().sheet_target();
+        let radio = harness.state().session.project().unwrap().sheets().find(|sheet| sheet.name == "Radio").unwrap().target;
+        assert_eq!(harness.state().views.active.target(), Some(DocumentTarget::Sheet(root)));
+        let revision = harness.state().session.revision();
+        toggle_net_inspector(&mut harness);
+        harness.get_by_label("Cross-sheet net SDA");
+        click(&mut harness, "4 · Radio — global label");
+        harness.run();
+        let app = harness.state();
+        assert_eq!(app.views.active.target(), Some(DocumentTarget::Sheet(radio)));
+        assert_eq!(app.views.net_probe_for(app.views.active.id(), &app.session).map(|probe| probe.name.as_str()), Some("SDA"));
+        assert_eq!(app.session.revision(), revision);
+        harness.get_by_label_contains("Net SDA highlighted");
     }
 }

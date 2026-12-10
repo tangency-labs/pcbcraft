@@ -279,7 +279,14 @@ fn definition_browsers_use_shared_tree_rows_and_selection_safe_folding() {
             let row = h.get_by_label(primitive).rect();
             assert_eq!(root.height(), row_height);
             assert_eq!(row.height(), row_height);
-            assert!(row.left() > root.left());
+            // Rows span the card; the child's label is indented past its parent's.
+            let label_x = |rect: egui::Rect| {
+                h.output().shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if rect.contains(text.pos) => Some(text.pos.x),
+                    _ => None,
+                })
+            };
+            assert!(label_x(row).unwrap() > label_x(root).unwrap());
             assert_eq!(h.get_by_label("Collapse Browser").rect().height(), header_height);
             crate::tests::click(&mut h, primitive);
             crate::tests::click(&mut h, "Collapse Definition");
