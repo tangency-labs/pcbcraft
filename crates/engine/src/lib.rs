@@ -10,6 +10,7 @@ mod allocation_tests;
 pub mod annotation;
 pub mod authoring;
 pub mod board;
+pub mod buses;
 pub mod clipboard;
 pub mod clipboard_text;
 pub mod command_api;
@@ -208,6 +209,14 @@ enum ParamKind {
     NetLabelId,
     /// A free text note on the addressed sheet, `text-N`.
     SheetTextId,
+    /// A bus polyline on the addressed sheet, `bus-N`.
+    BusId,
+    /// A bus entry on the addressed sheet, `bus-entry-N`.
+    BusEntryId,
+    /// A bus polyline's points: 2 to [`buses::MAX_POINTS`] bounded points.
+    BusPoints,
+    /// Which way a bus entry leaves its bus.
+    BusEntryDirection,
     /// Letter height of a free text note, in nanometres.
     TextHeight,
     /// Which part of a free text line sits on its anchor.
@@ -791,6 +800,10 @@ impl ParamKind {
             Self::PasteLabelStyle => json!({"type":"string","enum":["local","global"]}),
             Self::NetLabelId => json!({"type":"string","pattern":"^net-label-[1-9][0-9]*$"}),
             Self::SheetTextId => json!({"type":"string","pattern":"^text-[1-9][0-9]*$"}),
+            Self::BusId => json!({"type":"string","pattern":"^bus-[1-9][0-9]*$"}),
+            Self::BusEntryId => json!({"type":"string","pattern":"^bus-entry-[1-9][0-9]*$"}),
+            Self::BusPoints => json!({"type":"array","minItems":2,"maxItems":buses::MAX_POINTS,"items":point_schema()}),
+            Self::BusEntryDirection => json!({"type":"string","enum":buses::Direction::ALL.map(buses::Direction::as_str)}),
             Self::TextHeight => json!({"type":"integer","minimum":sheet_text::HEIGHT_RANGE_NM.start(),"maximum":sheet_text::HEIGHT_RANGE_NM.end()}),
             Self::TextAlign => json!({"type":"string","enum":["start","middle","end"]}),
             Self::SheetGraphicId => json!({"type":"string","pattern":"^graphic-[1-9][0-9]*$"}),
@@ -1563,6 +1576,19 @@ impl ParamKind {
             Self::PasteLabelStyle if matches!(value.as_str(), Some("local" | "global")) => Ok(()),
             Self::NetLabelId if value.as_str().and_then(|id| schematic::wiring::parse_id(id, "net-label-")).is_some() => Ok(()),
             Self::SheetTextId if value.as_str().and_then(|id| schematic::wiring::parse_id(id, "text-")).is_some() => Ok(()),
+            Self::BusId if value.as_str().and_then(|id| schematic::wiring::parse_id(id, "bus-")).is_some() => Ok(()),
+            Self::BusEntryId if value.as_str().and_then(|id| schematic::wiring::parse_id(id, "bus-entry-")).is_some() => Ok(()),
+            Self::BusPoints
+                if value.as_array().is_some_and(|points| {
+                    (2..=buses::MAX_POINTS).contains(&points.len())
+                        && points
+                            .iter()
+                            .all(|point| serde_json::from_value::<schematic::Point>(point.clone()).is_ok_and(|point| wire::valid_point(&point)))
+                }) =>
+            {
+                Ok(())
+            }
+            Self::BusEntryDirection if value.as_str().and_then(buses::Direction::parse).is_some() => Ok(()),
             Self::TextHeight if value.as_i64().is_some_and(|n| sheet_text::HEIGHT_RANGE_NM.contains(&n)) => Ok(()),
             Self::TextAlign if serde_json::from_value::<schematic::TextAlign>(value.clone()).is_ok() => Ok(()),
             Self::SheetGraphicId if value.as_str().and_then(|id| schematic::wiring::parse_id(id, "graphic-")).is_some() => Ok(()),
@@ -1629,6 +1655,10 @@ impl ParamKind {
             Self::PasteLabelStyle => Err("must be local or global"),
             Self::NetLabelId => Err("must identify a named net label"),
             Self::SheetTextId => Err("must identify a text note"),
+            Self::BusId => Err("must identify a bus"),
+            Self::BusEntryId => Err("must identify a bus entry"),
+            Self::BusPoints => Err("must contain 2 to 66 points with whole-nanometer x_nm and y_nm within the schematic bounds"),
+            Self::BusEntryDirection => Err("must be up_right, down_right, down_left or up_left"),
             Self::TextHeight => Err("must be a letter height from 100000 to 10000000 nanometers"),
             Self::TextAlign => Err("must be start, middle or end"),
             Self::SheetGraphicId => Err("must identify a drawing"),
@@ -2009,6 +2039,22 @@ const HIERARCHY_OBJECT: Param =
 const INTERFACE_NAME: Param = Param { required: true, name: "name", summary: "Interface name, unique within the child sheet", kind: ParamKind::Name };
 const ANCHOR_X: Param = Param { required: true, name: "x_nm", summary: "Anchor X in nanometers, increasing right", kind: ParamKind::Coordinate };
 const ANCHOR_Y: Param = Param { required: true, name: "y_nm", summary: "Anchor Y in nanometers, increasing down", kind: ParamKind::Coordinate };
+const BUS_OBJECT: Param = Param { name: "id", kind: ParamKind::BusId, required: true, summary: "Bus ID from inspection." };
+const BUS_ENTRY_OBJECT: Param = Param { name: "id", kind: ParamKind::BusEntryId, required: true, summary: "Bus entry ID from inspection." };
+const BUS_POINTS: Param =
+    Param { name: "points", kind: ParamKind::BusPoints, required: true, summary: "2 to 66 points joined by horizontal or vertical legs." };
+const BUS_ENTRY_DIRECTION: Param = Param {
+    name: "direction",
+    kind: ParamKind::BusEntryDirection,
+    required: true,
+    summary: "Way from the bus point to the wire end, two grid steps along each axis.",
+};
+const BUS_ENTRY_NEW_DIRECTION: Param = Param {
+    name: "direction",
+    kind: ParamKind::BusEntryDirection,
+    required: false,
+    summary: "Way from the bus point to the wire end; omission keeps the current one.",
+};
 const DIRECTION: Param = Param { required: true, name: "direction", summary: "Hierarchical interface direction", kind: ParamKind::Direction };
 const CLIPBOARD_OBJECTS: Param = Param {
     name: "objects",
@@ -2412,6 +2458,48 @@ const CATALOG: &[Command] = &[
         title: "Delete Drawing",
         summary: "Remove a standalone line or rectangle. Undoable.",
         params: &[GRAPHIC_OBJECT, LABEL_DRY_RUN, EXPECTED_REVISION],
+    },
+    Command {
+        id: buses::DRAW,
+        title: "Draw Bus",
+        summary: "Draw a bus. Touching buses join; a bus label names one. Joins no net. Undoable.",
+        params: &[BUS_POINTS, LABEL_DRY_RUN, EXPECTED_REVISION],
+    },
+    Command {
+        id: buses::SET,
+        title: "Edit Bus",
+        summary: "Move or reshape a bus by its points. Undoable.",
+        params: &[BUS_OBJECT, BUS_POINTS, LABEL_DRY_RUN, EXPECTED_REVISION],
+    },
+    Command {
+        id: buses::DELETE,
+        title: "Delete Bus",
+        summary: "Remove a bus. Its entries stay. Undoable.",
+        params: &[BUS_OBJECT, LABEL_DRY_RUN, EXPECTED_REVISION],
+    },
+    Command {
+        id: buses::PLACE_ENTRY,
+        title: "Place Bus Entry",
+        summary: "Place a bus entry. It is a 45° stub from a bus point to a wire end; the wire's net label picks the member. Undoable.",
+        params: &[ANCHOR_X, ANCHOR_Y, BUS_ENTRY_DIRECTION, LABEL_DRY_RUN, EXPECTED_REVISION],
+    },
+    Command {
+        id: buses::SET_ENTRY,
+        title: "Edit Bus Entry",
+        summary: "Move or turn a bus entry. Undoable.",
+        params: &[BUS_ENTRY_OBJECT, ANCHOR_X, ANCHOR_Y, BUS_ENTRY_NEW_DIRECTION, LABEL_DRY_RUN, EXPECTED_REVISION],
+    },
+    Command {
+        id: buses::DELETE_ENTRY,
+        title: "Delete Bus Entry",
+        summary: "Remove a bus entry. Undoable.",
+        params: &[BUS_ENTRY_OBJECT, LABEL_DRY_RUN, EXPECTED_REVISION],
+    },
+    Command {
+        id: buses::INSPECT,
+        title: "Inspect Buses",
+        summary: "Inspect a sheet's buses. Lists entries, names and members, and what each entry reaches or why not.",
+        params: &[],
     },
     Command {
         id: hierarchy::ADD_LABEL,
@@ -5562,6 +5650,8 @@ impl Project {
             "net_labels": self.net_labels.iter().map(net_labels::Label::inspect).collect::<Vec<_>>(),
             "texts": self.texts.iter().map(|text| text.inspect()).collect::<Vec<_>>(),
             "graphics": self.graphics.iter().map(|graphic| graphic.inspect()).collect::<Vec<_>>(),
+            "buses": self.buses.iter().map(buses::Bus::inspect).collect::<Vec<_>>(),
+            "bus_entries": self.inspect_bus_entries(),
             "netlist": self.connectivity().inspect(),
             "sheet_symbols": self.subsheets.iter().map(|block| json!({"id":format!("sheet-symbol-{}",block.id), "child":block.child,"name":self.child_name(block),"at":block.at,"size":self.sheet_symbol_size(block),"pins":self.sheet_pins(block).map(|pin| json!({"endpoint":WireEndpoint::SheetPin(pin.label.id).inspect(),"name":pin.label.name,"direction":pin.label.direction,"at":pin.at})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
             "hierarchical_labels":self.labels.iter().map(|label|json!({"id":format!("label-{}",label.id),"name":label.name,"direction":label.direction,"at":label.at,"endpoint":WireEndpoint::Label(label.id).inspect()})).collect::<Vec<_>>(),
@@ -5974,6 +6064,13 @@ impl Session {
             | sheet_graphics::ADD
             | sheet_graphics::SET
             | sheet_graphics::DELETE
+            | buses::DRAW
+            | buses::SET
+            | buses::DELETE
+            | buses::PLACE_ENTRY
+            | buses::SET_ENTRY
+            | buses::DELETE_ENTRY
+            | buses::INSPECT
             | hierarchy::CREATE_CHILD
             | hierarchy::PLACE_SHEET
             | hierarchy::RESIZE_SHEET
@@ -6484,6 +6581,10 @@ impl Session {
         if id == net_labels::bus::INSPECT {
             self.validate_project_command(id, params)?;
             return self.inspect_bus_members(params);
+        }
+        if id == buses::INSPECT {
+            self.validate_project_command(id, params)?;
+            return self.inspect_buses(params);
         }
         if id == nets::SHEET_OVERVIEW {
             self.validate_project_command(id, params)?;
@@ -7212,6 +7313,13 @@ impl Session {
                 | nets::intent::INSPECT
                 | nets::SHEET_OVERVIEW
                 | net_labels::bus::INSPECT
+                | buses::DRAW
+                | buses::SET
+                | buses::DELETE
+                | buses::PLACE_ENTRY
+                | buses::SET_ENTRY
+                | buses::DELETE_ENTRY
+                | buses::INSPECT
                 | nets::SET_APPEARANCE
                 | nets::SET_PROPERTIES
                 | nets::INSPECT_APPEARANCE
@@ -7420,6 +7528,10 @@ impl Session {
             net_labels::ADD | net_labels::SET | net_labels::DELETE => self.edit_net_label(id, params)?,
             sheet_text::ADD | sheet_text::SET | sheet_text::DELETE => self.edit_text(id, params)?,
             sheet_graphics::ADD | sheet_graphics::SET | sheet_graphics::DELETE => self.edit_graphic(id, params)?,
+            buses::DRAW | buses::SET | buses::DELETE | buses::PLACE_ENTRY | buses::SET_ENTRY | buses::DELETE_ENTRY => self.edit_bus(id, params)?,
+            buses::INSPECT => {
+                self.inspect_buses(params)?;
+            }
             hierarchy::CREATE_CHILD
             | hierarchy::PLACE_SHEET
             | hierarchy::RESIZE_SHEET
@@ -8726,7 +8838,8 @@ impl Session {
 }
 
 /// Whether this call is an edit's dry run, answered with the proposed native document changes
-/// instead of a new revision: symbol fields, net labels and sheet drawings with `dry_run: true`.
+/// instead of a new revision: symbol fields, net labels, sheet drawings, buses and bus entries
+/// with `dry_run: true`.
 pub fn is_document_preview(id: &str, params: &Value) -> bool {
     matches!(
         id,
@@ -8737,6 +8850,12 @@ pub fn is_document_preview(id: &str, params: &Value) -> bool {
             | sheet_graphics::ADD
             | sheet_graphics::SET
             | sheet_graphics::DELETE
+            | buses::DRAW
+            | buses::SET
+            | buses::DELETE
+            | buses::PLACE_ENTRY
+            | buses::SET_ENTRY
+            | buses::DELETE_ENTRY
     ) && params["dry_run"].as_bool() == Some(true)
 }
 

@@ -729,6 +729,7 @@ fn call_editor_with_commit_limit(
                         pcbcraft_engine::sheet_graphics::ADD | pcbcraft_engine::sheet_graphics::SET | pcbcraft_engine::sheet_graphics::DELETE => {
                             "sheet-drawing"
                         }
+                        _ if id.starts_with("schematic.") && id.contains("bus") => "bus",
                         _ => "net-label",
                     };
                     return Err(Failure::new(

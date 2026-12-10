@@ -54,6 +54,10 @@ pub struct SchematicSheet {
     pub(crate) texts: Arc<Vec<crate::sheet_text::Text>>,
     /// Standalone lines and rectangles in ascending identity order; they carry no electrical meaning.
     pub(crate) graphics: Arc<Vec<crate::sheet_graphics::SheetGraphic>>,
+    /// Bus polylines in ascending identity order; they join no net.
+    pub(crate) buses: Arc<Vec<crate::buses::Bus>>,
+    /// Bus entries in ascending identity order; they join no net.
+    pub(crate) bus_entries: Arc<Vec<crate::buses::BusEntry>>,
 }
 
 impl SchematicSheet {
@@ -78,6 +82,8 @@ impl SchematicSheet {
             parameters: Arc::default(),
             texts: Arc::default(),
             graphics: Arc::default(),
+            buses: Arc::default(),
+            bus_entries: Arc::default(),
         }
     }
 
@@ -243,6 +249,8 @@ impl Project {
                     .chain(sheet.subsheets.iter().map(|s| s.id))
                     .chain(sheet.texts.last().map(|t| t.id))
                     .chain(sheet.graphics.last().map(|g| g.id))
+                    .chain(sheet.buses.last().map(|b| b.id))
+                    .chain(sheet.bus_entries.last().map(|e| e.id))
                     .max()
                     .unwrap_or(0)
                     .max(

@@ -80,7 +80,9 @@ pub(crate) fn install_text() {
     static HEBREW: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("he", "עברית", include_str!("../assets/shared-ui/he.json"));
     static FRENCH: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("fr", "Français", include_str!("../assets/shared-ui/fr.json"));
     static CHINESE: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("zh", "简体中文", include_str!("../assets/shared-ui/zh.json"));
-    static CATALOGS: [&solidcraft_ui_text::Catalog; 4] = [&ENGLISH, &HEBREW, &FRENCH, &CHINESE];
+    static PORTUGUESE: solidcraft_ui_text::Catalog =
+        solidcraft_ui_text::Catalog::new("pt-BR", "Português do Brasil", include_str!("../assets/shared-ui/pt-BR.json"));
+    static CATALOGS: [&solidcraft_ui_text::Catalog; 5] = [&ENGLISH, &HEBREW, &FRENCH, &CHINESE, &PORTUGUESE];
     solidcraft_ui_text::install(&CATALOGS);
 }
 

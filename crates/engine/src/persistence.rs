@@ -516,8 +516,12 @@ impl Encoder {
     /// Begin incremental single-document encoding after rejecting unsupported document features.
     /// Metadata, text appearance, setup, physical definitions, silkscreen, outlines, layer
     /// drawings, rotation, active footprint and designator locks, test-point marks, board relations,
-    /// occurrence IDs, sheet paper, sheet drawings, net classes, and part groups require split documents or an archive; refuse loss.
+    /// occurrence IDs, sheet paper, sheet drawings, net classes, part groups, buses and bus
+    /// entries require split documents or an archive; refuse loss.
     pub fn new(project: Arc<Project>) -> Result<Self, String> {
+        if project.sheets.iter().any(|sheet| !sheet.buses.is_empty() || !sheet.bus_entries.is_empty()) {
+            return Err("legacy single-file encoding cannot represent buses or bus entries; use split documents or a packed archive".into());
+        }
         if !project.asset_payloads.is_empty() {
             return Err("Binary project assets require split documents or a packed archive.".into());
         }
@@ -1119,6 +1123,8 @@ fn validate_with_hierarchy(
             parameters: Arc::default(),
             texts: Arc::default(),
             graphics: Arc::default(),
+            buses: Arc::default(),
+            bus_entries: Arc::default(),
         }]),
         sheet_index: 0,
         name,

@@ -103,7 +103,7 @@ does not confirm a durable write and does not clear the editor's dirty state.
 Opening or inspecting a supported older project leaves its files untouched.
 Folder saves and packed exports write `pcbcraft-project/68` for `project.json`
 (`pcbcraft-project/69` while the project has
-[assembly variants](#assembly-variants)), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/13 or sheet/14 for the
+[assembly variants](#assembly-variants)), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/13, sheet/14, sheet/15 or sheet/18 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
 `pcbcraft-board/59` for `board.json` unless its authored records require one of the
 [other current board write formats](#current-board-records). The instance document uses `pcbcraft-instances/12`.
@@ -786,7 +786,7 @@ so saving a project does not advance the format of an existing pinned footprint.
 | `project.json` | `pcbcraft-project/68` (`/69` with assembly variants) | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
 | `variants/<variant-uuid>.json` | `pcbcraft-variant/1` | One named assembly variant of the project and its fitted choices. See [assembly variants](#assembly-variants). |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/12` | Board UUID, one circuit use and one occurrence per sheet, optional net registry and either membership representation. See [board instance records](#board-instance-records). |
-| `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` (`/11` with explicit parent pin positions, `/14` with multi-line text notes, `/13` with drawings) | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
+| `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` (`/11` with explicit parent pin positions, `/14` with multi-line text notes, `/13` with drawings, `/15` with buses or bus entries, `/18` with drawings and buses or bus entries) | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
 | `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59` (also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy; version 69 adds the zone fill minimum width; version 70 adds copper zones on several layers; version 71 adds length-matching groups; version 72 versions solder mask stackup entries; version 75 adds zone fill minimum widths to version 79, for boards that also have multi-layer zones, length-matching groups or solder mask entries; version 79 carries multi-layer zones with length-matching groups or solder mask entries |
 | `library/symbols/<library>/<symbol>.r<revision>.json` | `pcbcraft-symbol/1` | One full pinned symbol copy, including its library ID |
 | `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance, and any authored assembly orientation statement or assembly label settings |
@@ -908,10 +908,14 @@ encoder retries with compact records.
 The native writer retains the sheet UUID and registered path. It writes sheet/10
 for ordinary sheets, sheet/11 for sheets with explicit parent pin positions and
 sheet/14 for sheets with a [multi-line text note](#sheet-text-records) (which may
-also carry parent pin positions) and sheet/13 for sheets with
-[drawings](#sheet-drawing-records) (which may also carry multi-line notes and
-parent pin positions); each may hold optional [text notes](#sheet-text-records).
-Sheet/12 is reserved for wire locks. Every sheet has `net_labels`, `labels`, `subsheets`,
+also carry parent pin positions), sheet/13 for sheets with
+[drawings](#sheet-drawing-records), sheet/15 for sheets with
+[buses or bus entries](#sheet-bus-records) and sheet/18 for sheets with both
+(each of which may also carry multi-line notes and parent pin positions); each
+may hold optional [text notes](#sheet-text-records). The writer picks the oldest
+format that expresses the sheet's content, and a combined format requires all of
+its features. Sheet/12 is reserved for wire locks, and sheet/16 and sheet/17 for
+wire locks combined with multi-line notes and with buses (#1055). Every sheet has `net_labels`, `labels`, `subsheets`,
 `symbols`, `junctions` and `wires` arrays, including empty arrays when
 appropriate. Optional fields include symbol field layout and mirroring,
 net-name appearance, generated contact legs, no-connect wire ends, paper and
@@ -1252,13 +1256,14 @@ field on the next save while retaining the current versions and the net identity
 
 ### Sheet text records
 
-Text notes are an optional `texts` array, the last member of a sheet/10,
-sheet/11, sheet/13 or sheet/14 document apart from any [drawings](#sheet-drawing-records). It is written only when the sheet has at least one note, so
+Text notes are an optional `texts` array, after the other records of a sheet/10,
+sheet/11, sheet/13, sheet/14, sheet/15 or sheet/18 document and before any
+[drawings](#sheet-drawing-records) and [bus records](#sheet-bus-records). It is written only when the sheet has at least one note, so
 sheets without notes keep their exact bytes. Adding or deleting single-line notes
 keeps the sheet's format; a note containing a line break selects sheet/14, or
-sheet/13 while the sheet has a drawing. The format
+sheet/13, sheet/15 or sheet/18 while the sheet has a drawing, a bus record or both. The format
 follows the current content: once no note holds a line break, the sheet is written
-as sheet/13 if it keeps a drawing, as sheet/11 if it keeps a parent-pin position and as sheet/10 otherwise. Each record has `id` (a project object ID,
+as sheet/18, sheet/15 or sheet/13 if it keeps drawings or bus records, as sheet/11 if it keeps a parent-pin position and as sheet/10 otherwise. Each record has `id` (a project object ID,
 unique among the sheet's objects), `text` (lines separated by `\n`, which JSON
 writes as the two characters `\n`, so a note stays on one line of the file), `at`
 (`x_nm`, `y_nm`), `rotation`
@@ -1266,12 +1271,12 @@ writes as the two characters `\n`, so a note stays on one line of the file), `at
 `middle` or `end`), with no other fields, written in ID order.
 
 The reader refuses a `texts` array in an older sheet format, a line break in a
-format other than sheet/13 or sheet/14, sheet/14 without one, an empty array,
+format other than sheet/13, sheet/14, sheet/15 or sheet/18, sheet/14 without one, an empty array,
 unknown fields, duplicate IDs, more than 256 notes, blank text, a blank first or
 last line, control characters other than `\n` (including `\r`), more than 2048
 characters, 64 lines or 128 characters in a line, a height outside 0.1–10 mm,
 other rotations and lettering outside the schematic area. Multi-line notes use
-the same record; a sheet is written as sheet/14 (or sheet/13 with a drawing) only while one of its notes holds
+the same record; a sheet is written as sheet/14 (or sheet/13, sheet/15 or sheet/18 with drawings or bus records) only while one of its notes holds
 a line break, so sheets with single-line notes keep their format and exact bytes,
 and releases that predate multi-line notes refuse such a sheet by its version. Notes have no electrical meaning and do
 not take part in connectivity, netlists or board updates. Builds that predate
@@ -1279,23 +1284,27 @@ text notes refuse a sheet with a `texts` array as an unknown field. See [text no
 
 ### Sheet drawing records
 
-Standalone lines and rectangles are a `graphics` array, the last member of a
-sheet/13 document, after any `texts`. Sheet/13 is sheet/14's vocabulary (sheet/11
-plus multi-line text notes, both optional) plus drawings. A sheet is written as
-sheet/13 whenever it has at least one drawing, whether or not a note holds a line
-break, so sheets without drawings keep their sheet/10, sheet/11 or sheet/14 format
-and exact bytes, and a build that knows only those formats refuses a sheet with
-drawings by its version. Deleting a sheet's last drawing writes its earlier format
-and bytes again: sheet/14 while a note holds a line break, otherwise sheet/11 or
-sheet/10. Removing the last line break from a sheet with a drawing keeps sheet/13.
+Standalone lines and rectangles are a `graphics` array of a sheet/13 or
+sheet/18 document, after any `texts` and before any [bus records](#sheet-bus-records).
+Sheet/13 is sheet/14's vocabulary (sheet/11 plus multi-line text notes, both
+optional) plus drawings; sheet/18 is sheet/15's vocabulary plus drawings, for a
+sheet that has both a drawing and a bus or bus entry. A sheet is written as
+sheet/13 whenever it has at least one drawing and no bus record, whether or not a
+note holds a line break, so sheets without drawings keep their sheet/10, sheet/11,
+sheet/14 or sheet/15 format and exact bytes, and a build that knows only those
+formats refuses a sheet with drawings by its version. Deleting a sheet's last
+drawing writes its earlier format and bytes again: sheet/15 while it keeps a bus
+or entry, sheet/14 while a note holds a line break, otherwise sheet/11 or
+sheet/10. Removing the last line break from a sheet with a drawing keeps sheet/13
+(or sheet/18).
 Each record has `id` (a project object ID, unique among the sheet's objects),
 `shape`, `stroke_width_nm` and, when it isn't solid, `style` (`dashed` or
 `dotted`), written in ID order. A `shape` is either
 `{"kind":"line","points":[…]}` with 2 to 64 points (`x_nm`, `y_nm`) or
 `{"kind":"rectangle","start":…,"end":…}` with `start` the top-left corner.
 
-The reader refuses a `graphics` array in any other sheet format (sheet/14
-included), sheet/13 without one, an empty array,
+The reader refuses a `graphics` array in any other sheet format (sheet/14 and
+sheet/15 included), sheet/13 or sheet/18 without one, an empty array,
 unknown fields, duplicate IDs, more than 1024 drawings, widths outside
 0.01–2 mm, lines with fewer than 2 or more than 64 points or a zero-length
 segment, rectangles not written top-left first or without width or height, and
@@ -1303,6 +1312,33 @@ points outside the schematic area. Drawings have no electrical meaning and do
 not take part in connectivity, netlists or board updates. Builds that predate
 drawings refuse a sheet with a `graphics` array as an unknown field. See
 [lines and rectangles](../schematic/sheet-graphics.md).
+
+### Sheet bus records
+
+Buses and bus entries are optional `buses` and `bus_entries` arrays, in that
+order, the last members of a sheet/15 or sheet/18 document. Sheet/15 is sheet/14's
+vocabulary (sheet/11 plus multi-line text notes, both optional) plus buses and bus
+entries; sheet/18 adds [drawings](#sheet-drawing-records) and requires both a
+drawing and a bus or entry. Each array is written only when the
+sheet has at least one record, one record per line in ID order, and a sheet is
+written as sheet/15 whenever it holds a bus or an entry and no drawing (sheet/18
+with a drawing), whether or not a note holds a line break, so sheets without
+them keep their sheet/10, sheet/11, sheet/13 or sheet/14 format and exact bytes, deleting the last
+one writes the earlier format again (sheet/13 while it keeps a drawing, sheet/14
+while a note holds a line break, otherwise sheet/11 or sheet/10), removing the
+last line break from a sheet with a bus or entry keeps sheet/15 (or sheet/18),
+and moving one entry changes only its line. A bus has `id` and `points` (2 to 66 `x_nm`/`y_nm` points joined by
+nonzero horizontal or vertical legs). An entry has `id`, `at` (its point on the
+bus) and `direction` (`up_right`, `down_right`, `down_left` or `up_left`); its
+wire end is 2.54 mm from `at` along each axis. IDs are project object IDs,
+unique among the sheet's objects.
+
+The reader refuses either array in any other sheet format (sheet/13 and sheet/14
+included), sheet/15 or sheet/18 without a bus or entry, an empty array,
+unknown fields, duplicate IDs, more than 256 buses or 512 entries, and geometry
+outside the schematic area. Buses and entries take no part in connectivity,
+netlists or board updates. Builds that predate them refuse the sheet by its
+format version. See [bus wires and entries](../schematic/net-labels.md#bus-wires-and-entries).
 
 ### Hierarchical sheet records
 

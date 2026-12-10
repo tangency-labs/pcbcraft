@@ -110,6 +110,8 @@ fn same_sheets(before: &Arc<Vec<crate::sheets::SchematicSheet>>, after: &Arc<Vec
                     parameters: old_parameters,
                     texts: _,
                     graphics: _,
+                    buses: old_buses,
+                    bus_entries: old_bus_entries,
                 } = old;
                 let crate::sheets::SchematicSheet {
                     sheet_id: new_id,
@@ -128,6 +130,8 @@ fn same_sheets(before: &Arc<Vec<crate::sheets::SchematicSheet>>, after: &Arc<Vec
                     parameters: new_parameters,
                     texts: _,
                     graphics: _,
+                    buses: new_buses,
+                    bus_entries: new_bus_entries,
                 } = new;
                 old_id == new_id
                     && old_name == new_name
@@ -141,6 +145,8 @@ fn same_sheets(before: &Arc<Vec<crate::sheets::SchematicSheet>>, after: &Arc<Vec
                     && Arc::ptr_eq(old_generated_legs, new_generated_legs)
                     && Arc::ptr_eq(old_no_connect_ends, new_no_connect_ends)
                     && Arc::ptr_eq(old_parameters, new_parameters)
+                    && Arc::ptr_eq(old_buses, new_buses)
+                    && Arc::ptr_eq(old_bus_entries, new_bus_entries)
             }))
 }
 

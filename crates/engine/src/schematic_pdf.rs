@@ -142,6 +142,7 @@ fn draw_page(
         page.pdf.set_ink(WIRE_INK);
     }
     draw_wires(sheet, &mut page);
+    draw_buses(sheet, &mut page);
     if style == PrintStyle::Color {
         page.pdf.set_ink(SYMBOL_INK);
     }
@@ -154,6 +155,16 @@ fn draw_page(
     draw_labels(sheet, &mut page, nav)?;
     draw_texts(sheet, &mut page)?;
     Ok(page.pdf)
+}
+
+/// Draw buses as heavy lines and bus entries as plain diagonal strokes.
+fn draw_buses(sheet: &Project, page: &mut Drawing) {
+    for bus in sheet.buses() {
+        page.path(bus.points.iter().copied(), 3 * STROKE_NM, false, Fill::None);
+    }
+    for entry in sheet.bus_entries() {
+        page.path([entry.at, entry.wire_end()], STROKE_NM, false, Fill::None);
+    }
 }
 
 /// Draw the sheet's free text notes as searchable text, upright like the canvas, each line of

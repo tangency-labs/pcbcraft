@@ -102,8 +102,9 @@ selection's `graphics` list. A sheet holds at most 1024 drawings.
 
 ## Storage
 
-Drawings are saved as an optional `graphics` array in the sheet's current
-format. A sheet without drawings has no such array and keeps its exact bytes.
+Drawings are saved as an optional `graphics` array. A sheet with drawings is
+saved as sheet format 13, or format 18 when it also has a bus or bus entry. A
+sheet without drawings has no such array and keeps its format and exact bytes.
 See [native project storage](../formats/native-project-storage.md#sheet-drawing-records).
 
 ## Not yet
