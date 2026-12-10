@@ -21,6 +21,9 @@ pub(super) struct Connectivity {
     pub(super) nets: BTreeMap<Uuid, String>,
     pub(super) net_ids: Vec<Option<Uuid>>,
     pub(super) net_memberships: Vec<Option<usize>>,
+    /// Each pad's own accepted persistent net and membership, independent of the copper that
+    /// touches it, so a shorted island does not hide its pads' nets. Empty without IDs.
+    pub(super) pad_nets: BTreeMap<(String, String), (Uuid, usize)>,
 }
 
 impl Connectivity {
@@ -43,6 +46,62 @@ impl Connectivity {
     pub(super) fn pad_net(&self, footprint: &str, number: &str) -> Option<Uuid> {
         self.island_net(self.copper.pads.get(&(footprint.to_owned(), number.to_owned())))
     }
+
+    /// The persistent net and accepted membership of one island, when both resolve.
+    fn island_identity(&self, island: usize) -> Option<(Uuid, usize)> {
+        Some(((*self.net_ids.get(island)?)?, (*self.net_memberships.get(island)?)?))
+    }
+
+    /// The persistent net and accepted membership of a pad, for naming it in menus, listing it
+    /// in the Net Inspector and resolving its airwires. Uses the pad's own accepted logical net
+    /// first, so a pad on copper shorted to another net keeps its identity, then the net of its
+    /// copper island for a pad without an accepted net of its own. Net colors still use
+    /// [`Self::pad_net`], which leaves conflicting copper unidentified.
+    pub(super) fn pad_identity(&self, footprint: &str, number: &str) -> Option<(Uuid, usize)> {
+        let key = (footprint.to_owned(), number.to_owned());
+        self.pad_nets.get(&key).copied().or_else(|| self.island_identity(*self.copper.pads.get(&key)?))
+    }
+
+    /// The persistent net and accepted membership of a routed track, via or arc.
+    pub(super) fn copper_identity(&self, id: &Uuid) -> Option<(Uuid, usize)> {
+        self.island_identity(self.copper.island_for(id)?)
+    }
+
+    /// Resolve an airwire to the persistent net of the pads it joins, never its ratsnest index or
+    /// name. Tries the `from` pad, then the `to` pad, each through [`Self::pad_identity`]; `None`
+    /// when neither pad resolves, which includes a presentation built without IDs.
+    pub(super) fn airwire_identity(&self, line: &pcbcraft_engine::board::ratsnest::Airwire) -> Option<(Uuid, usize)> {
+        [&line.from, &line.to].into_iter().find_map(|end| {
+            let address = end.pad.inspect();
+            self.pad_identity(&end.footprint, address["pad"].as_str()?)
+        })
+    }
+
+    /// The persistent net of an airwire; see [`Self::airwire_identity`].
+    pub(super) fn airwire_net(&self, line: &pcbcraft_engine::board::ratsnest::Airwire) -> Option<Uuid> {
+        self.airwire_identity(line).map(|(net, _)| net)
+    }
+
+    /// Every persistent net with pads on this board, with its accepted membership and pad count.
+    /// Pads come from both the logical pad nets and the copper islands, each counted once, and
+    /// resolve through [`Self::pad_identity`]. A net whose pads sit on shorted copper, or on a
+    /// board without copper setup, is still listed; pads that resolve to no net are skipped, and
+    /// a net split over several islands is listed once.
+    pub(super) fn board_nets(&self) -> BTreeMap<Uuid, (usize, usize)> {
+        let mut nets = BTreeMap::<Uuid, (usize, usize)>::new();
+        let pads: std::collections::BTreeSet<_> = self.pad_nets.keys().chain(self.copper.pads.keys()).collect();
+        for (footprint, number) in pads {
+            if let Some((net, membership)) = self.pad_identity(footprint, number) {
+                nets.entry(net).or_insert((membership, 0)).1 += 1;
+            }
+        }
+        nets
+    }
+}
+
+/// A label for a persistent net whose accepted name is unavailable, from the start of its ID.
+pub(super) fn unnamed_net(net: Uuid) -> String {
+    format!("Unnamed net {}", &net.simple().to_string()[..8])
 }
 
 /// One board palette and the physical membership of its visible copper.
