@@ -8,7 +8,10 @@ use crate::board::{
     view::BoardTarget,
     work::{Progress, Source},
 };
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{
+    Arc, Mutex, TryLockError,
+    atomic::{AtomicBool, Ordering},
+};
 
 mod shove_cursor;
 mod stop_cursor;
@@ -32,6 +35,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | DELETE_TRACKS
             | MERGE_TRACKS
             | unroute::UNROUTE_CONNECTION
+            | fanout::FANOUT_PADS
     )
 }
 
@@ -243,6 +247,7 @@ pub struct CopperEditJob {
     relation_groups: Option<Vec<Vec<usize>>>,
     unroute: Option<unroute::Planner>,
     merge: Option<merge::Planner>,
+    fanout: Option<fanout::Planning>,
     merge_report_budget: usize,
     report: Option<Value>,
     created: Option<CreatedCopper>,
@@ -267,6 +272,9 @@ pub struct CopperEditJob {
     replacement_validation: Option<replacements::Validation>,
     first_segment_width_nm: Option<i64>,
     class_rules: Option<crate::board::class_rules::Context>,
+    /// Host cancellation shared with indivisible work inside a step, such as the zone fill a
+    /// fan-out computes for its plane check. Once set, the job finishes without a result.
+    canceled: Arc<AtomicBool>,
     inspect_vias: bool,
     inspection_copper: Option<Copper>,
     via_inspection: Option<crate::board::via_nets::RoutedInspection>,
@@ -437,6 +445,7 @@ impl Session {
             relation_groups: None,
             unroute: None,
             merge: None,
+            fanout: None,
             merge_report_budget: MERGE_REPORT_MAX_BYTES,
             report: None,
             created: None,
@@ -459,6 +468,7 @@ impl Session {
             replacement_validation: None,
             first_segment_width_nm: None,
             class_rules: None,
+            canceled: Arc::new(AtomicBool::new(false)),
             inspect_vias: false,
             inspection_copper: None,
             via_inspection: None,
@@ -656,6 +666,44 @@ impl CopperEditJob {
         Ok(false)
     }
 
+    /// Prepare the shared clearance query, then plan the fan-out in bounded units (one per
+    /// candidate spot) so the host can cancel between batches. Hand an applied candidate to the
+    /// shared contact and class-rule phases; a preview or an edit with nothing to apply
+    /// finishes here with its report.
+    fn advance_fanout(&mut self, budget: usize) -> Result<bool, CommandError> {
+        if self.fanout.is_none() {
+            let query = match self.context.replacement_source.try_lock() {
+                Ok(mut pending) => pending.step(budget)?,
+                Err(TryLockError::WouldBlock) => return Ok(false),
+                Err(TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("Fan-out obstacle preparation failed.".into())),
+            };
+            let Some(query) = query else { return Ok(false) };
+            let source = &self.context.source;
+            self.fanout = Some(fanout::Planning::new(source.snapshot.clone(), source.target(), query, self.params.clone(), self.canceled.clone()));
+            return Ok(false);
+        }
+        let Some(planning) = self.fanout.as_mut() else { return Ok(false) };
+        let prepared = planning.step(budget);
+        self.work = planning.completed();
+        let Some(prepared) = prepared else { return Ok(false) };
+        self.fanout = None;
+        let source = &self.context.source;
+        let fanout::Prepared { candidate, added, report } = prepared?;
+        self.candidate = candidate.map(Arc::new);
+        self.added = added;
+        self.report = Some(report);
+        if let Some(candidate) = &self.candidate {
+            let view = candidate.board_view(source.target()).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+            crate::board::footprint_rule_area::refuse_added_copper(view, &self.added)?;
+        } else {
+            self.finish_prepared()?;
+            return Ok(true);
+        }
+        self.phase = 1;
+        self.work = 0;
+        Ok(false)
+    }
+
     /// Captured source authority; the host also owns and validates its input generation.
     pub fn source(&self) -> &Source {
         &self.context.source
@@ -664,6 +712,9 @@ impl CopperEditJob {
     pub fn progress(&self) -> Progress {
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return Progress { stage: "Planning track merge", completed: self.work, total: self.work.saturating_add(1) };
+        }
+        if self.command == fanout::FANOUT_PADS && self.phase == 0 {
+            return Progress { stage: "Planning fan-out", completed: self.work, total: self.work.saturating_add(1) };
         }
         if self.command == unroute::UNROUTE_CONNECTION && (self.phase == 0 || self.phase == PHASE_DONE) {
             let done = self.phase == PHASE_DONE;
@@ -717,8 +768,29 @@ impl CopperEditJob {
             total,
         }
     }
+    /// Shared cooperative cancellation. A host sets it to stop the job; work that cannot yield
+    /// mid-step, such as a fan-out's zone fill, samples it too. Once it is set, the next step
+    /// (or the one in progress) finishes the job with no result and no candidate.
+    pub fn cancellation(&self) -> Arc<AtomicBool> {
+        self.canceled.clone()
+    }
+    /// Finish a cancelled job: drop pending work and any result, so `take_result` returns
+    /// `Ok(None)` like other cancelled snapshot jobs.
+    fn finish_canceled(&mut self) -> bool {
+        self.fanout = None;
+        self.regeneration = None;
+        self.finalize = None;
+        self.replacement_validation = None;
+        self.inspection_copper = None;
+        self.via_inspection = None;
+        self.result = None;
+        self.phase = PHASE_DONE;
+        true
+    }
     /// Advance bounded contact/placement batches, yielding between preparation phases. Errors
-    /// terminate the job without a candidate; a zero budget performs no work.
+    /// terminate the job without a candidate; a zero budget performs no work. A set
+    /// [`Self::cancellation`] finishes the job without a result, including when it was set while
+    /// this step ran and the step failed or completed.
     pub fn step(&mut self, budget: usize) -> bool {
         if self.phase == PHASE_DONE {
             return true;
@@ -726,10 +798,17 @@ impl CopperEditJob {
         if budget == 0 {
             return false;
         }
+        if self.canceled.load(Ordering::Acquire) {
+            return self.finish_canceled();
+        }
         if let Some(search) = self.stop.take() {
             return search.step(self, budget);
         }
-        let done = match self.advance(budget) {
+        let advanced = self.advance(budget);
+        if self.canceled.load(Ordering::Acquire) {
+            return self.finish_canceled();
+        }
+        let done = match advanced {
             Ok(done) => done,
             Err(error) => {
                 self.regeneration = None;
@@ -923,6 +1002,9 @@ impl CopperEditJob {
         }
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return self.advance_merge(budget);
+        }
+        if self.command == fanout::FANOUT_PADS && self.phase == 0 {
+            return self.advance_fanout(budget);
         }
         if self.phase == 0 && self.command == RESHAPE_TRACKS && self.params.get("mode").is_some() && self.displacements.is_none() {
             return self.advance_drag(budget);

@@ -8,9 +8,9 @@ use crate::{
     },
     persistence::{
         BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, CURRENT_BOARD_FORMAT, FILLED_DRAWING_BOARD_FORMAT, LOCAL_NETS_BOARD_FORMAT,
-        MATCHING_MULTI_LAYER_BOARD_FORMAT, MULTI_LAYER_ZONE_BOARD_FORMAT, PAD_OVERRIDE_BOARD_FORMAT, POUR_KEEPOUT_BOARD_FORMAT,
-        STITCH_GROUP_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT, decode_documents,
-        encode_documents, has_current_write_formats,
+        MATCHING_MULTI_LAYER_BOARD_FORMAT, MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT, MULTI_LAYER_ZONE_BOARD_FORMAT, PAD_OVERRIDE_BOARD_FORMAT,
+        POUR_KEEPOUT_BOARD_FORMAT, STITCH_GROUP_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT,
+        ZONE_MIN_WIDTH_BOARD_FORMAT, decode_documents, encode_documents, has_current_write_formats,
     },
     schematic::Point,
 };
@@ -376,6 +376,60 @@ fn stitch_groups_and_multi_layer_zones_round_trip_together() {
     run(&mut s, REMOVE_STITCH_GROUP, json!({"group": group})).unwrap();
     let after_remove = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(board_document(&after_remove).1["format"], MULTI_LAYER_ZONE_BOARD_FORMAT);
+}
+
+/// Format 77 also carries zone fill minimum widths: a stitch group added to a format 69 board
+/// (minimum width alone) or a format 75 board (minimum width with a multi-layer zone) saves as 77
+/// with both records, round-trips byte for byte, and steps back to the exact earlier bytes.
+#[test]
+fn stitch_groups_coexist_with_zone_min_widths() {
+    let mut s = routed_fixture();
+    let vias = place_vias(&mut s, 2, 0);
+    let group = Uuid::from_u128(0x6975_77);
+    let zone = add_multi_layer_zone(&mut s);
+    let layers = s.project().unwrap().board.zones.iter().find(|z| z.id == zone).unwrap().layers.clone();
+    let narrowed = crate::board::zones::Options { connection: crate::board::zones::Connection::Solid, min_width_nm: 150_000, ..Default::default() };
+    let stores_min_width = |board: &Value| board["zones"][0]["options"]["min_width_nm"] == json!(150_000);
+
+    // Minimum width on a one-layer zone alone: format 69, then 77 with a group, then back to 69.
+    run(&mut s, crate::board::zones::SET_ZONE, json!({"zone": zone, "layers": [layers[0]], "options": narrowed})).unwrap();
+    let min_width_only = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&min_width_only).1["format"], ZONE_MIN_WIDTH_BOARD_FORMAT);
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group})).unwrap();
+    let combined = encode_documents(s.snapshot().unwrap()).unwrap();
+    let (_, board) = board_document(&combined);
+    assert_eq!(board["format"], STITCH_GROUP_BOARD_FORMAT);
+    assert!(stores_min_width(&board) && stores_stitch_group(&board) && !stores_zone_layers(&board));
+    assert!(has_current_write_formats(&combined, &s.snapshot().unwrap()));
+    let reopened = decode_documents(&combined).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), combined);
+    s.open_snapshot(reopened);
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": true})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), min_width_only);
+
+    // Minimum width with a multi-layer zone: format 75, then 77 with a group, then back to 75.
+    run(&mut s, crate::board::zones::SET_ZONE, json!({"zone": zone, "layers": layers, "options": narrowed})).unwrap();
+    let min_width_layers = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&min_width_layers).1["format"], MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT);
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group})).unwrap();
+    let all_three = encode_documents(s.snapshot().unwrap()).unwrap();
+    let (path, board) = board_document(&all_three);
+    assert_eq!(board["format"], STITCH_GROUP_BOARD_FORMAT);
+    assert!(stores_min_width(&board) && stores_stitch_group(&board) && stores_zone_layers(&board));
+    let reopened = decode_documents(&all_three).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), all_three);
+    // The grouped board under the minimum-width headers is refused: only format 77 carries groups.
+    for format in [ZONE_MIN_WIDTH_BOARD_FORMAT, MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT] {
+        let mut relabeled = all_three.clone();
+        let mut header = board.clone();
+        header["format"] = json!(format);
+        relabeled.insert(path.clone(), serde_json::to_vec(&header).unwrap());
+        assert!(decode_documents(&relabeled).is_err(), "{format}");
+    }
+    s.open_snapshot(reopened);
+    run(&mut s, REMOVE_STITCH_GROUP, json!({"group": group})).unwrap();
+    let after_remove = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&after_remove).1["format"], MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT);
 }
 
 /// Format 77 carries stitch groups together with format 64 copper-pour keepouts, and steps back

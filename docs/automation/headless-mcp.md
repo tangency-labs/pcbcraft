@@ -90,6 +90,14 @@ report without changing copper, revision or undo. A stale revision returns `stal
 [Unroute one connection](../pcb/unroute.md#unroute-one-connection) for the
 behavior and other refusal cases.
 
+`pcb.fanout_pads` takes `board`, `expected_revision`, and either `pads` (pad
+addresses) or `footprint` with optional `nets`. It adds a stub and a through via
+from each pad to its net's inner-layer zone in one undo step. `execute` returns
+`revision` and `fanout` with `fanned` rows (via and stub geometry, plus `via_id`
+and `track_ids` once applied) and `refused` rows with a `reason`, even with
+project inspection disabled. `dry_run` and `all_or_nothing` are supported. See
+[Fan out pads to planes](../pcb/fanout.md#fan-out-pads-to-planes).
+
 `pcb.check_design` checks the addressed board without editing it; `execute` returns
 `design_check` with the `rules` used, `violations` (each with a `kind`, `message`,
 representative `at` point and `items`), `counts` per kind and the `total`. `counts` and
@@ -328,7 +336,7 @@ vias and their attached track ends. Submit the reached plan's `replacements`
 and `via_moves` together with the route and its captured revision. For a
 connected drag, `pcb.reshape_tracks` accepts the same shove modes and computes
 the displacements during preparation. A shove drag accepts up to 256 directly
-dragged segments. With pours enabled, `pcb.plan_route` keeps vias fixed.
+dragged segments. With pours enabled, a via touching a pour of its own net stays fixed.
 Connected drags can shove eligible tracks and vias on the same board. See the
 [route planning and drag contract](../pcb/route-planning.md#through-vias-and-connected-segment-drags).
 
