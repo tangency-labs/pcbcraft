@@ -410,7 +410,7 @@ place, or press **Esc** or right-click to cancel; placement is one undo step.
 
 To line selected symbols up or space them evenly, choose **Align to Left**, **Right**,
 **Top**, **Bottom**, a center line, or **Distribute Horizontally** or **Vertically** from
-the **Modify** menu. Ground stubs and labels hanging off a pin move with the symbol,
+the **Modify** menu, or right-click the selection and open **Align**. Ground stubs and labels hanging off a pin move with the symbol,
 T-junctions slide along their rail, and other wires stretch; a choice that would change
 connectivity is refused. See [align and distribute symbols](schematic/align-distribute.md).
 

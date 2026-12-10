@@ -2689,6 +2689,7 @@ impl PcbApp {
             ToolAction::Fit => self.views.active.camera.request_fit(),
             ToolAction::ZoomToSelection => self.message = self.zoom_to_selection(ctx, self.views.active.id()).err(),
             ToolAction::Grid(spacing) => self.set_view_grid(self.views.active.id(), spacing),
+            ToolAction::Arrange(arrange) => self.arrange_symbols(arrange),
             ToolAction::Repeat(repeat) => self.parts.set_repeat(repeat),
             ToolAction::FlipWire => {
                 self.views.active.schematic.wire_draft.horizontal_first = !self.views.active.schematic.wire_draft.horizontal_first;

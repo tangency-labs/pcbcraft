@@ -1038,6 +1038,10 @@ pub(crate) fn show(
             }
             menu::separator(ui);
             if group {
+                // Two or more selected symbols add the Modify menu's align choices here.
+                if let Some(action) = tool_menu::align(ui, selected.symbols.len()) {
+                    return Some(Click::ToolAction(action, ui.ctx().clone()));
+                }
                 if let Some(join) = join.clone()
                     && let Some(click) = join_row(ui, &painter, rect, camera, join)
                 {
