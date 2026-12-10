@@ -189,6 +189,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | EXPORT_FABRICATION
             | EXPORT_ASSEMBLY
             | crate::INSPECT_VARIANTS
+            | crate::buses::INSPECT
             | crate::BOM => json!({}),
             crate::EXPORT_BOM => json!({"format":"xlsx","grouped":true}),
             clipboard_text::LABELS => json!({"text":"N1","style":"local","spacing_nm":2_540_000,"expected_revision":revision}),
