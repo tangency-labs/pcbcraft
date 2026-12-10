@@ -53,6 +53,13 @@ current name, because registry records keep none, so it is named by its UUID
 alone. A via outside every zone keeps the behavior above. The assignment is
 intent only: an unfilled zone outline makes no copper connection.
 
+On boards with [straight via teardrop records](teardrop-records.md), the editor
+blocks board editing before the Via tool can open the chooser. Remove the saved
+intents with `pcb.edit_teardrops` to resume editing. In automation, if an
+Automatic via touches copper inside a zone on such a board, `pcb.add_via`
+returns `invalid_params` without chooser details because it cannot resolve
+the copper's net. Pass an explicit active `target` to choose the via's net.
+
 An explicit target survives movement and physical disconnection. It does not
 create copper connections: an assigned island without a pad connection remains
 unconnected and is reported by DRC, which names the via's net in the message and in
