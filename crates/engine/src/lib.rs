@@ -4557,6 +4557,12 @@ pub enum CommandError {
         reason: &'static str,
         message: String,
     },
+    /// Zones of several nets contain a via's point, so the caller must choose its net. Reported as
+    /// `invalid_params` with reason `choose_via_net` and the active nets in `choices`.
+    ChooseViaNet {
+        message: String,
+        choices: Vec<board::via_nets::ZoneNetChoice>,
+    },
 }
 
 impl CommandError {
@@ -4565,7 +4571,11 @@ impl CommandError {
         use error_codes::ErrorCode;
         match self {
             Self::Unknown(_) => ErrorCode::UnknownCommand,
-            Self::InvalidParams(_) | Self::CopperCollision { .. } | Self::InvalidValue { .. } | Self::JoinsNets { .. } => ErrorCode::InvalidParams,
+            Self::InvalidParams(_)
+            | Self::CopperCollision { .. }
+            | Self::InvalidValue { .. }
+            | Self::JoinsNets { .. }
+            | Self::ChooseViaNet { .. } => ErrorCode::InvalidParams,
             Self::Unavailable(_) | Self::RelationRefused { .. } => ErrorCode::Unavailable,
             Self::StaleRevision { .. } | Self::StaleAnnotation { .. } => ErrorCode::StaleRevision,
             Self::NotFound(_) => ErrorCode::NotFound,
@@ -4587,6 +4597,7 @@ impl CommandError {
             Self::CopperCollision { blockers } => json!({"blockers": blockers}),
             Self::InvalidValue { reason, .. } => json!({"reason": reason}),
             Self::JoinsNets { details, .. } => details.clone(),
+            Self::ChooseViaNet { choices, .. } => json!({"reason": "choose_via_net", "choices": choices}),
             _ => json!({}),
         }
     }
@@ -4602,7 +4613,8 @@ impl std::fmt::Display for CommandError {
             | Self::NotFound(m)
             | Self::CapExceeded(m)
             | Self::InvalidValue { message: m, .. }
-            | Self::JoinsNets { message: m, .. } => f.write_str(m),
+            | Self::JoinsNets { message: m, .. }
+            | Self::ChooseViaNet { message: m, .. } => f.write_str(m),
             Self::CopperCollision { .. } => f.write_str("The compound route violates copper clearance or intended net membership."),
             Self::StaleRevision { current } => write!(f, "project changed, inspect the current revision ({current}) and retry"),
             Self::RelationRefused { message, .. } => f.write_str(message),

@@ -21,8 +21,26 @@ inherited net class supplies the default diameter and drill, and preset sizes
 must still meet the class limits. Copper the via touches decides
 first: a via on a netted pad stays Automatic. When zones of different nets
 contain the point, or a zone's net is retired, missing or ambiguous, placement
-is refused and nothing changes; choose the via net in the ribbon (or pass
-`target` to `pcb.add_via`) and place it again. The refusal names each net with
+is refused and nothing changes.
+
+In the editor, a Via tool click there opens a menu at the click point. Each row
+names one active net and the copper layers of its zones that contain the point,
+for example `GND (Top zone)` and `VCC (Bottom zone)`. Zones count on every copper
+layer, hidden layers included. Choosing a row places the via on that net as one
+Undo step, through `pcb.add_via` with that net's `target`. Escape or a click
+outside closes the menu and changes nothing. A retired, missing or ambiguous net
+is never offered. If the board changes while the menu is open (an edit, a zone
+change or a net change, also from MCP), the menu closes and nothing is placed:
+the choice keeps the click's `expected_revision`, so it cannot apply to the
+changed board. Choosing a net in the ribbon before the click places the via
+without the menu.
+
+Automation gets the same choices: the refusal is `invalid_params` with
+`details.reason` `choose_via_net` and `details.choices`, one entry per active
+net with its persistent `target`, its `name` (null when it has none) and
+`zones` (each with `zone`, `layer` and `layer_name`). Pass one `target` back
+to `pcb.add_via`. A zone of an inactive net alone has no choices and empty
+details. The refusal message names each net with
 its UUID and shows the persistent `target` form filled in with the project and
 board scope, for example
 `{"kind":"persistent","project":"<project>","scope":{"kind":"board","id":"<board>"},"net":"<net>"}`;
@@ -95,6 +113,5 @@ authored intent, including unresolved historical targets.
 Whether a via is open, tented, plugged or filled is a separate property; see
 [via protection](via-protection.md).
 
-An anchored chooser for overlapping zones and a preview of the zone that will
-be used (#370), filled-zone connections (#232), plane defaults
+A preview of the zone that will be used, filled-zone connections (#232), plane defaults
 (#263), stitching arrays and advanced via constructions remain separate work.

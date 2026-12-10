@@ -535,6 +535,79 @@ fn different_zone_nets_are_refused_until_one_is_chosen() {
     assert_eq!(view(&s).vias().iter().find(|v| v.id == chosen).unwrap().net_assignment.map(|a| a.net), Some(second));
 }
 
+/// The several-nets refusal carries one typed choice per net with its persistent `target`, its
+/// readable name and each containing zone with that zone's copper layer, so a chooser never
+/// reads the message. A choice's `target` places the via on that net.
+#[test]
+fn the_several_nets_refusal_lists_typed_choices() {
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    let first_target = targets(&s).remove(0);
+    let first = zone(&mut s, &first_target, layers[0], &square(-30_000_000, 5_000_000));
+    assert_eq!(zone(&mut s, &first_target, layers[1], &square(-30_000_000, 5_000_000)), first);
+    let second_target = other_target(&s, first);
+    let second = zone(&mut s, &second_target, layers[1], &square(-30_000_000, 5_000_000));
+    let names: BTreeMap<_, _> = view(&s).layers().into_iter().map(|layer| (layer.id, layer.name)).collect();
+    let project = s.project().unwrap();
+    let expected: Vec<_> = BTreeSet::from([first, second])
+        .into_iter()
+        .map(|net| {
+            let zones: Vec<_> = view(&s)
+                .zones()
+                .iter()
+                .filter(|zone| zone.net == net)
+                .map(|zone| json!({"zone":zone.id,"layer":zone.layer,"layer_name":names[&zone.layer]}))
+                .collect();
+            json!({
+                "target":{"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":net},
+                "name":net_name(&s, net),
+                "zones":zones,
+            })
+        })
+        .collect();
+
+    let error = run(&mut s, crate::ADD_VIA, json!({"at":{"x_nm":-30_000_000,"y_nm":-30_000_000}})).unwrap_err();
+    assert_eq!(error.code(), crate::error_codes::ErrorCode::InvalidParams);
+    assert_eq!(error.details(), json!({"reason":"choose_via_net","choices":expected}));
+    assert_eq!(expected[0]["zones"].as_array().map(Vec::len), Some(if first < second { 2 } else { 1 }));
+
+    let at = json!({"x_nm":-30_000_000,"y_nm":-30_000_000});
+    let revision = s.revision();
+    let gone = view(&s).zones()[0].id;
+    run(&mut s, crate::board::zones::DELETE_ZONES, json!({"zones":[gone]})).unwrap();
+    let stale = s.apply(crate::ADD_VIA, &json!({"at":at,"target":expected[1]["target"],"expected_revision":revision}));
+    assert!(matches!(stale, Err(CommandError::StaleRevision { .. })), "{stale:?}");
+    s.apply("edit.undo", &Value::Null).unwrap();
+
+    let chosen = run(&mut s, crate::ADD_VIA, json!({"at":at,"target":expected[1]["target"]}));
+    assert!(chosen.is_ok(), "{chosen:?}");
+    let placed = view(&s).vias()[0].net_assignment.map(|a| a.net);
+    assert_eq!(placed, Some(first.max(second)));
+}
+
+/// A retired zone net is never offered: zones of a retired and an active net offer only the
+/// active one, and a retired net alone offers no choice.
+#[test]
+fn a_retired_zone_net_is_not_offered() {
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    run(&mut s, crate::net_labels::ADD, json!({"name":"GND","style":"global","x_nm":-50_000_000,"y_nm":0})).unwrap();
+    let label = s.project().unwrap().net_labels().iter().find(|l| l.name == "GND").unwrap().id;
+    let rows = s.project().unwrap().inspect_net_registry().unwrap();
+    let ground =
+        rows["nets"].as_array().unwrap().iter().find(|r| r["name"] == "GND").map(|r| json!({"kind":"derived","anchor":r["anchor"]})).unwrap();
+    let retired = zone(&mut s, &ground, layers[0], &square(-30_000_000, 5_000_000));
+    run(&mut s, crate::net_labels::DELETE, json!({"id":format!("net-label-{label}")})).unwrap();
+    let at = json!({"at":{"x_nm":-30_000_000,"y_nm":-30_000_000}});
+    assert_eq!(run(&mut s, crate::ADD_VIA, at.clone()).unwrap_err().details(), json!({}));
+
+    let target = other_target(&s, retired);
+    let active = zone(&mut s, &target, layers[1], &square(-30_000_000, 5_000_000));
+    let details = run(&mut s, crate::ADD_VIA, at).unwrap_err().details();
+    let offered: Vec<_> = details["choices"].as_array().unwrap().iter().map(|choice| choice["target"]["net"].clone()).collect();
+    assert_eq!(offered, vec![json!(active)]);
+}
+
 /// The refusal names the real `pcb.add_via` parameter, `target`, with its persistent shape filled
 /// in for this project and board scope, since `pcb.add_via` has no `net` parameter.
 fn assert_target_hint(s: &Session, error: &str) {
