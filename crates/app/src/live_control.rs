@@ -4297,7 +4297,7 @@ mod timing_tests {
 
         let replies: Vec<Value> = std::str::from_utf8(&untimed_output).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
         assert_eq!(replies.len(), transcript.len());
-        let content = |index: usize| &replies[index]["result"]["structuredContent"];
+        let content = |index: usize| serde_json::from_str::<Value>(replies[index]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         let footprints = content(0)["project"]["board"]["footprints"].clone();
         assert_eq!(footprints.as_array().unwrap().len(), 1, "{}", replies[0]);
         assert!(content(0)["project"]["boards"][0].get("footprints").is_none(), "{}", replies[0]);
@@ -4306,7 +4306,7 @@ mod timing_tests {
         assert_eq!(content(3)["project"]["board"]["footprints"], footprints);
         assert_eq!(content(3)["project"]["boards"][0]["footprints"], footprints);
         assert_eq!(replies[4]["result"]["isError"], true, "{}", replies[4]);
-        assert_eq!(content(4)["error"]["code"], "invalid_params");
+        assert_eq!(replies[4]["result"]["structuredContent"]["error"]["code"], "invalid_params");
 
         let records = mcp_captured.lock().unwrap().clone();
         assert_eq!(records.len(), transcript.len());

@@ -222,7 +222,7 @@ fn headless_inspect_project_board_view_answers_the_same_timed_and_untimed() {
     assert_eq!(timed, untimed, "inspect_project must answer byte-identically for every board_view");
 
     let replies: Vec<Value> = std::str::from_utf8(&untimed).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    let content = |index: usize| &replies[index]["result"]["structuredContent"];
+    let content = |index: usize| serde_json::from_str::<Value>(replies[index]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(content(0)["project"]["board"]["footprints"].as_array().unwrap().len(), 1, "{}", replies[0]);
     assert!(content(0)["project"]["boards"][0].get("footprints").is_none());
     assert!(content(2)["project"]["board"].get("footprints").is_none(), "{}", replies[2]);
@@ -230,7 +230,7 @@ fn headless_inspect_project_board_view_answers_the_same_timed_and_untimed() {
     assert_eq!(content(3)["project"]["board"]["footprints"], content(0)["project"]["board"]["footprints"]);
     assert_eq!(content(3)["project"]["boards"][0]["footprints"], content(0)["project"]["board"]["footprints"]);
     assert_eq!(replies[4]["result"]["isError"], true, "{}", replies[4]);
-    assert_eq!(content(4)["error"]["code"], "invalid_params");
+    assert_eq!(replies[4]["result"]["structuredContent"]["error"]["code"], "invalid_params");
 
     let records = captured.lock().unwrap().clone();
     assert_eq!(records.len(), transcript.len());
