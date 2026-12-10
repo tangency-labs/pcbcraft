@@ -421,7 +421,7 @@ fn split_panes_keep_their_ratsnest_filters_across_multilayer_zone_refreshes() {
     let (mut h, _) = two_nets();
     let nets = ratsnest_nets(&mut h);
     let net = |name: &str| nets.iter().find(|(_, net, _)| net == name).cloned().unwrap();
-    let ((na, _, na_pad), (nb, _, nb_pad)) = (net("NA"), net("NB"));
+    let ((na, _, na_pad), (_, _, nb_pad)) = (net("NA"), net("NB"));
     let ctx = h.ctx.clone();
     click(&mut h, "Choose workspace");
     click(&mut h, "Open PCB Layout beside current view");
