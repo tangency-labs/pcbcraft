@@ -529,6 +529,15 @@ Parallel routes and pads joined through a pour are `ambiguous`, unrouted pads
 `not_connected`. The read-only report is identical headless and live and kept
 with `inspect: false`; see [Route length](pcb/route-length.md).
 
+`pcb.measure_signal_path` measures a path from a `from` pad to a `to` pad on
+another net through two-pad series parts, such as a termination resistor. It
+reports each net's segment as `pcb.measure_routes` reports a path, each series
+part's pad-centre to pad-centre span, and the total. The parts come from
+`through` (footprint IDs) or from the only chain of two-pad parts between the
+end nets; a second chain of any length, or a found chain crossing a net that
+joins other pads (a possible shunt), is `ambiguous`, and a branching `through` list `unsupported`. See
+[Signal paths](pcb/route-length.md#signal-paths-through-series-parts).
+
 `pcb.tune_track_length` replaces one straight track segment with a meander of
 45° corners that adds `add_length_nm`, or brings the net or a pad-to-pad path
 to `target_length_nm`, in one undo step through `pcb.replace_track_path`.
@@ -572,4 +581,5 @@ report with `inspect: false`. See [Placement report](pcb/board-ratsnest.md#place
 - <a name="native-part-definitions-and-quantities"></a>[Native part and quantity commands](automation/part-commands.md)
 - [Board and connectivity commands](automation/board-commands.md)
 - [Generate fabrication files and review a ZIP](manufacturing/fabrication-mcp.md)
+- [Check a fabrication package's connectivity against the schematic](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic)
 - [Generate BOM and placement files](manufacturing/bom-and-placement.md)

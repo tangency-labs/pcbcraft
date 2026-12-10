@@ -272,7 +272,12 @@ track edits.
 `pcb.add_via` places one standalone through via from `at`, with optional `via_diameter_nm` and
 `via_drill_nm`, in one undo step, refusing a second via at the same position, a pad
 that would join two nets, or a via inside a footprint rule area that forbids vias. Its result adds the new via's UUID as `via_id`. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and
-`dy_nm`, keeping sizes and layers. `pcb.reshape_tracks` sets new `start` and `end` points for each listed `track` at once,
+`dy_nm`, keeping sizes and layers. It moves only the addressed copper, so a track ending on a moved
+via is left behind; use `pcb.move_items` with `preserve_contacts: true` to keep it attached, as the
+editor's via drag, M move and arrow nudge do. Such a move of tracks and vias only runs as a
+prepared copper edit, like `pcb.move_tracks`, so an open editor validates it on the background
+copper worker; a `pcb.move_items` with footprints, graphics, zones or arcs, or without
+`preserve_contacts`, runs directly. `pcb.reshape_tracks` sets new `start` and `end` points for each listed `track` at once,
 keeping layers and widths; a collapsed segment is refused. `pcb.set_track_width` gives
 `tracks` one `width_nm`,
 and `pcb.set_via_size` gives `vias` one `via_diameter_nm` and `via_drill_nm`. Each is one

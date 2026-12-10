@@ -111,8 +111,12 @@ const PASTE_STYLE: Param = Param {
 };
 const NET_OBJECT: Param = Param { name: "id", kind: ParamKind::NetLabelId, required: true, summary: "Stable label ID from inspection." };
 const TEXT_OBJECT: Param = Param { name: "id", kind: ParamKind::SheetTextId, required: true, summary: "Stable text ID from inspection." };
-const TEXT_BODY: Param =
-    Param { name: "text", kind: ParamKind::Text, required: true, summary: "One line of 1–128 characters without control characters." };
+const TEXT_BODY: Param = Param {
+    name: "text",
+    kind: ParamKind::Text,
+    required: true,
+    summary: "1–2048 characters in up to 64 lines of up to 128 characters, split by \\n (\\r\\n is read as \\n); blank lines at either end are dropped; no other control characters.",
+};
 const TEXT_ROTATION: Param = Param {
     name: "rotation",
     kind: ParamKind::Rotation,
@@ -439,6 +443,10 @@ enum ParamKind {
     ModelMetadata,
     /// A STEP file as base64, bounded by the MCP frame.
     StepBase64,
+    /// A fabrication ZIP as base64, bounded by the MCP frame.
+    FabricationPackage,
+    /// Fabrication files as `pcb.export_fabrication` returns them, each with a name and text.
+    FabricationFiles,
 }
 
 impl ParamKind {
@@ -537,6 +545,12 @@ impl ParamKind {
             Self::UnitSpacing => json!({"type":"integer","minimum":0,"maximum":part_instances::units::MAX_UNIT_SPACING_NM}),
             Self::ModelMetadata => library::model_import::metadata_schema(),
             Self::StepBase64 => json!({"type":"string","minLength":1,"maxLength":library::model_import::MAX_TRANSPORT_BASE64}),
+            Self::FabricationPackage => {
+                json!({"type":"string","minLength":1,"maxLength":board::fabrication::review::connectivity::MAX_TRANSPORT_BASE64})
+            }
+            Self::FabricationFiles => json!({"type":"array","minItems":1,"maxItems":board::fabrication::review::connectivity::MAX_FILES,"items":{
+                "type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":board::fabrication::review::connectivity::MAX_FILE_NAME},"contents":{"type":"string"}},
+                "required":["name","contents"],"additionalProperties":false}}),
             Self::LibraryQuery => json!({"type":"string","maxLength":128}),
             Self::LibraryKind => json!({"type":"string","enum":["symbol","footprint","category","part","manufacturer_part","model"]}),
             Self::CheckStage => json!({"type":"string","enum":["edit","publish","place"]}),
@@ -1019,6 +1033,32 @@ impl ParamKind {
             Self::StepBase64 => Err(
                 "must be base64 of a STEP file of at most 8 MiB; import a larger file from a path with app.library_import_model in the desktop app",
             ),
+            Self::FabricationPackage
+                if value
+                    .as_str()
+                    .is_some_and(|text| !text.is_empty() && text.len() <= board::fabrication::review::connectivity::MAX_TRANSPORT_BASE64) =>
+            {
+                Ok(())
+            }
+            Self::FabricationPackage => Err("must be base64 of a fabrication ZIP of at most 8 MiB"),
+            Self::FabricationFiles
+                if value.as_array().is_some_and(|files| {
+                    (1..=board::fabrication::review::connectivity::MAX_FILES).contains(&files.len())
+                        && files.iter().all(|file| {
+                            file.as_object().is_some_and(|file| {
+                                file.len() == 2
+                                    && file
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|name| (1..=board::fabrication::review::connectivity::MAX_FILE_NAME).contains(&name.len()))
+                                    && file.get("contents").is_some_and(Value::is_string)
+                            })
+                        })
+                }) =>
+            {
+                Ok(())
+            }
+            Self::FabricationFiles => Err("must list 1 to 79 files, each an object with only name and contents text"),
             Self::AuthoringItem => Err("must contain a valid bounded native authoring item"),
             Self::LibraryQuery => Err("must contain at most 128 UTF-8 bytes"),
             Self::LibraryKind => Err("must be symbol, footprint, category, part, manufacturer_part or model"),
@@ -1663,6 +1703,9 @@ impl Command {
         if self.id == no_connect::SET {
             schema["oneOf"] = json!([{"required":["target"]}, {"required":["targets"]}]);
         }
+        if self.id == board::fabrication::review::connectivity::CHECK_CONNECTIVITY {
+            schema["oneOf"] = json!([{"required":["package"]}, {"required":["files"]}]);
+        }
         if self.id == RESHAPE_TRACKS {
             schema["allOf"] = json!(["allow_copper_collisions", "allow_clearance_violations"].map(|flag| json!({
                 "if": {"required": [flag], "properties": {(flag): {"const": true}}},
@@ -2279,7 +2322,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: sheet_text::ADD,
         title: "Place Text",
-        summary: "Place one line of free text on a sheet. Text has no electrical meaning. Undoable.",
+        summary: "Place a free text note of one or more lines on a sheet. Text has no electrical meaning. Undoable.",
         params: &[TEXT_BODY, ANCHOR_X, ANCHOR_Y, TEXT_ROTATION, TEXT_HEIGHT, TEXT_ALIGN, EXPECTED_REVISION],
     },
     Command {
@@ -4174,6 +4217,22 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::route_length::MEASURE_SIGNAL_PATH,
+        title: "Measure Signal Path",
+        summary: "Report the routed length of one pad-to-pad signal path through series parts, without editing. The path crosses two-terminal series parts on different nets; the reply gives each net's segment with its layers, vias and stubs, each series part's pad-centre span, and the total. Without through, the only shortest chain of two-pad parts is used. Ambiguous, branching or unrouted paths are statuses with reasons naming the segment.",
+        params: &[
+            BOARD,
+            Param { name: "from", required: true, summary: "Pad the signal path starts at", kind: ParamKind::PadAddress },
+            Param { name: "to", required: true, summary: "Pad the signal path ends at, usually on another net", kind: ParamKind::PadAddress },
+            Param {
+                name: "through",
+                required: false,
+                summary: "Placed footprint IDs of the two-pad series parts the path crosses, in any order; omit to find them",
+                kind: ParamKind::FootprintIds,
+            },
+        ],
+    },
+    Command {
         id: board::route::PLAN_ROUTE,
         title: "Plan Route",
         summary: "Plan one route on a copper layer with effective width, clearance and board-edge rules. To commit a fresh reached plan, submit the full route including any fixed prefix and layer changes, replacements, via_moves, merge_same_net and expected_revision to pcb.add_tracks.",
@@ -4477,6 +4536,26 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Optional saved output recipe UUID for a captured run (cannot be combined with configuration)",
                 kind: ParamKind::OutputRecipeId,
+            },
+        ],
+    },
+    Command {
+        id: board::fabrication::review::connectivity::CHECK_CONNECTIVITY,
+        title: "Check Fabrication Connectivity",
+        summary: "Check that a fabrication package connects the pads the schematic nets require, through the board's accepted footprint-to-pad mapping. Contact is read from the package's Gerber copper, board profile and Excellon drill geometry: plated holes join layers, non-plated holes and profile cut-outs remove copper, and X2 pin attributes only identify pads. Returns verdict match, mismatch or incomplete, with opens, shorts, missing pads and why evidence is incomplete (a missing required file, schematic and board out of sync, or unsupported geometry). Edits nothing.",
+        params: &[
+            BOARD,
+            Param {
+                name: "package",
+                required: false,
+                summary: "The fabrication ZIP as base64, at most 8 MiB decoded; give this or files",
+                kind: ParamKind::FabricationPackage,
+            },
+            Param {
+                name: "files",
+                required: false,
+                summary: "Fabrication files as pcb.export_fabrication returns them, packed with a fresh manifest; give this or package",
+                kind: ParamKind::FabricationFiles,
             },
         ],
     },
@@ -5891,12 +5970,14 @@ impl Session {
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_report::PLACEMENT_REPORT
             | board::route_length::MEASURE_ROUTES
+            | board::route_length::MEASURE_SIGNAL_PATH
             | board::route::PLAN_ROUTE
             | board::route_quality::ROUTE_QUALITY
             | EXPORT_FABRICATION
             | EXPORT_ASSEMBLY
             | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
             | netlist::EXPORT_BOARD_NETLIST
+            | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
             | ADD_TRACKS
             | ADD_VIA
             | ADD_VIA_ARRAY
@@ -6240,6 +6321,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"netlist":self.board_netlist_report(params)?}));
         }
+        if id == board::fabrication::review::connectivity::CHECK_CONNECTIVITY {
+            self.validate_project_command(id, params)?;
+            return Ok(json!({"revision":self.revision,"connectivity":self.fabrication_connectivity_report(params)?}));
+        }
         if id == nets::FIND_CLASS_CANDIDATES {
             self.validate_project_command(id, params)?;
             return self.find_net_class_candidates(params);
@@ -6295,6 +6380,10 @@ impl Session {
         if id == board::route_length::MEASURE_ROUTES {
             self.validate_project_command(id, params)?;
             return self.measure_routes_query(params);
+        }
+        if id == board::route_length::MEASURE_SIGNAL_PATH {
+            self.validate_project_command(id, params)?;
+            return self.measure_signal_path_query(params);
         }
         if id == board::route::PLAN_ROUTE {
             self.validate_project_command(id, params)?;
@@ -6782,6 +6871,7 @@ impl Session {
                     | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
                     | PREVIEW_REFERENCE_RENAME
                     | board::reference_check::CHECK
+                    | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
                     | board::replication::MATCH_BLOCK_TARGETS
             );
         if check_copper_geometry
@@ -6804,6 +6894,7 @@ impl Session {
                     | board::placement_report::PLACEMENT_REPORT
                     | board::region::INSPECT_REGION
                     | board::route_length::MEASURE_ROUTES
+                    | board::route_length::MEASURE_SIGNAL_PATH
             )
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
         {
@@ -6875,12 +6966,14 @@ impl Session {
                 | board::power::VOLTAGE_DROP_CONTEXT
                 | board::placement_report::PLACEMENT_REPORT
                 | board::route_length::MEASURE_ROUTES
+                | board::route_length::MEASURE_SIGNAL_PATH
                 | board::route::PLAN_ROUTE
                 | board::route_quality::ROUTE_QUALITY
                 | EXPORT_FABRICATION
                 | EXPORT_ASSEMBLY
                 | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
                 | netlist::EXPORT_BOARD_NETLIST
+                | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
                 | ADD_TRACKS
                 | ADD_VIA
                 | ADD_VIA_ARRAY
@@ -7235,6 +7328,11 @@ impl Session {
             board::clipboard::COPY => {
                 self.copy_board(params)?;
             }
+            // A contact-preserving copper-only move publishes through the same prepared copper
+            // job as the canvas release, so its observer report comes from that commit.
+            board::movement::MOVE_ITEMS if board::track::preparation::can_prepare_copper_edit(id, params) => {
+                self.edit_tracks(id, params)?;
+            }
             board::movement::MOVE_ITEMS => self.move_board_items(params)?,
             board::clipboard::DELETE => self.delete_board_items(params)?,
             board::clipboard::PASTE => self.paste_board(params)?,
@@ -7363,6 +7461,9 @@ impl Session {
             board::route_length::MEASURE_ROUTES => {
                 self.measure_routes_query(params)?;
             }
+            board::route_length::MEASURE_SIGNAL_PATH => {
+                self.measure_signal_path_query(params)?;
+            }
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;
             }
@@ -7388,6 +7489,7 @@ impl Session {
                     self.export_board_netlist(params)?;
                 }
             }
+            board::fabrication::review::connectivity::CHECK_CONNECTIVITY => self.validate_fabrication_connectivity(params)?,
             SET_COPPER_LOCKED => self.set_copper_locked(params)?,
             SET_TEST_POINT => self.set_test_point(params)?,
             SET_VIA_PROTECTION => self.set_via_protection(params)?,

@@ -295,6 +295,7 @@ fn disabled_no_connect_canvas_returns_focus_loss_cancellation() {
             &Draft::default(),
             "Schematic canvas",
             None,
+            &crate::keymap::Keymap::default(),
         );
     });
     output.textures_delta.clear();
