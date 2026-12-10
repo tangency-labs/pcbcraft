@@ -227,8 +227,13 @@ project data, revision or undo history. A successful run returns `revision`,
 The `erc_report` object contains `project`, the `revision` it ran on,
 `total_findings` and a `rules` array. Each entry has a stable `rule` id,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
-The only rule so far is `no_connect`; its `result.no_connect_check` matches
-what `schematic.check_no_connects` returns under that key. Two runs on one
+The rules are `no_connect`, whose `result.no_connect_check` matches what
+`schematic.check_no_connects` returns under that key, then `bus`, whose
+`result.bus_check` lists bus and bus entry findings with `key`, `rule`,
+`severity`, `sheet`, `object` and `at`. A finding also has `names` when it has
+any: the bus label IDs for `bus_label_conflict`, otherwise the net or member
+names involved (see
+[bus wires and entries](../schematic/net-labels.md#bus-wires-and-entries)). Two runs on one
 revision return identical bytes.
 
 `schematic.erc_report` reads the cached report without running anything.

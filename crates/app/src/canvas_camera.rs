@@ -987,7 +987,9 @@ impl Camera {
                 .expand(theme::SCHEMATIC_FIT_MARGIN);
             bounds = bounds.union(symbol_bounds);
         }
-        for point in project.wires().iter().flat_map(|wire| project.wire_path(wire)) {
+        let buses = project.buses().iter().flat_map(|bus| bus.points.iter().copied());
+        let entries = project.bus_entries().iter().flat_map(|entry| [entry.at, entry.wire_end()]);
+        for point in project.wires().iter().flat_map(|wire| project.wire_path(wire)).chain(buses).chain(entries) {
             bounds = bounds.union(Rect::from_pos((self.screen(point, rect) - rect.center()).to_pos2()).expand(theme::SCHEMATIC_FIT_MARGIN));
         }
         for point in project.net_labels().iter().map(|l| l.at).chain(project.hierarchical_labels().iter().map(|l| l.at)).chain(

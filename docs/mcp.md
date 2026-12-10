@@ -529,6 +529,17 @@ Parallel routes and pads joined through a pour are `ambiguous`, unrouted pads
 `not_connected`. The read-only report is identical headless and live and kept
 with `inspect: false`; see [Route length](pcb/route-length.md).
 
+`pcb.matching_group_report` evaluates a board's
+[length-matching groups](formats/matching-groups.md#evaluating-groups), or one
+`group`, against routed lengths: each member net's routed length between its
+two pads, the target (the longest member, or the reference), each member's
+deviation and whether it is within tolerance, and the group's `pass`, `fail` or
+`incomplete` status. Members that cannot be measured keep a status and reasons.
+The read-only report is identical headless and live for the same board and
+zone fill state, and kept with `inspect: false`. Zone contacts come from the
+current fill, so check that `pcb.inspect_zone_fill` reports `ready` first; see
+[Evaluating groups](formats/matching-groups.md#evaluating-groups).
+
 `pcb.measure_signal_path` measures a path from a `from` pad to a `to` pad on
 another net through two-pad series parts, such as a termination resistor. It
 reports each net's segment as `pcb.measure_routes` reports a path, each series

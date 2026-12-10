@@ -281,6 +281,7 @@ fn disabled_no_connect_canvas_returns_focus_loss_cancellation() {
             None,
             false,
             None,
+            None,
             &Selection::default(),
             None,
             &[],
