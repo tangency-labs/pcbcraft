@@ -449,9 +449,9 @@ impl PcbApp {
         let Some(project) = self.session.snapshot() else { return };
         let Some(view) = self.views.view_mut(id) else { return };
         let Some(mut placement) = view.board.clipboard.paste.clone() else { return };
-        let rotation = if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::R)) {
+        let rotation = if self.keymap.consume(ui.ctx(), crate::keymap::BOARD_ROTATE_CW) {
             270
-        } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::R)) {
+        } else if self.keymap.consume(ui.ctx(), crate::keymap::BOARD_ROTATE_CCW) {
             90
         } else {
             0
@@ -507,6 +507,7 @@ impl PcbApp {
             &[],
             Default::default(),
             self.preferences.units,
+            &self.keymap,
             None,
         );
         if pointer.is_some() {

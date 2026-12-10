@@ -258,6 +258,7 @@ pub(super) fn show(
     inspection: &[pcbcraft_engine::board::correspondence::Source],
     overlays: Overlays<'_>,
     unit: pcbcraft_chrome::units::Unit,
+    keymap: &crate::keymap::Keymap,
     outline_preview: Option<&crate::board_outline_corners::CanvasPreview<'_>>,
 ) -> Interaction {
     let circular = !project.arc_tracks().is_empty();
@@ -1095,14 +1096,20 @@ pub(super) fn show(
             }
             let zones = !state.zones.selection().is_empty();
             let portable = !zones && (!state.selection.is_empty() || !state.tracks.selected.is_empty() || !state.drawing.selection().is_empty());
+            let copy_key = keymap.display_or_empty(crate::keymap::EDIT_COPY);
+            let cut_key = keymap.display_or_empty(crate::keymap::EDIT_CUT);
+            let paste_key = keymap.display_or_empty(crate::keymap::EDIT_PASTE);
+            let paste_options_key = keymap.display_or_empty(crate::keymap::EDIT_PASTE_OPTIONS);
+            let duplicate_key = keymap.display_or_empty(crate::keymap::EDIT_DUPLICATE);
+            let select_all_key = keymap.display_or_empty(crate::keymap::EDIT_SELECT_ALL);
             out.clipboard = [
-                ("Copy", "Ctrl+C", Action::Copy, portable),
-                ("Cut", "Ctrl+X", Action::Cut, portable),
-                ("Paste", "Ctrl+V", Action::Paste, true),
-                ("Paste Options…", "Ctrl+Shift+V", Action::Options, true),
-                ("Duplicate", "Ctrl+D", Action::Duplicate, portable),
+                ("Copy", copy_key.as_str(), Action::Copy, portable),
+                ("Cut", cut_key.as_str(), Action::Cut, portable),
+                ("Paste", paste_key.as_str(), Action::Paste, true),
+                ("Paste Options…", paste_options_key.as_str(), Action::Options, true),
+                ("Duplicate", duplicate_key.as_str(), Action::Duplicate, portable),
                 ("Delete", "Del", Action::Delete, portable || zones),
-                ("Select all", "Ctrl+A", Action::SelectAll, true),
+                ("Select all", select_all_key.as_str(), Action::SelectAll, true),
             ]
             .into_iter()
             .find_map(|(label, key, action, available)| MenuItem::new(label).shortcut(key).enabled(available).show(ui).then_some(action));
@@ -2615,6 +2622,7 @@ mod tests {
                     &[],
                     Overlays::default(),
                     pcbcraft_chrome::units::Unit::Mm,
+                    &crate::keymap::Keymap::default(),
                     None,
                 );
                 projected = hole_circle(&opening, &camera, rect);
@@ -2701,6 +2709,7 @@ mod tests {
                     &[],
                     Overlays::default(),
                     pcbcraft_chrome::units::Unit::Mm,
+                    &crate::keymap::Keymap::default(),
                     None,
                 );
                 center = camera.screen(opening, rect);
@@ -2840,6 +2849,7 @@ mod tests {
                 &[],
                 Overlays::default(),
                 pcbcraft_chrome::units::Unit::Mm,
+                &crate::keymap::Keymap::default(),
                 None,
             );
             let moved = |point: Point| {

@@ -296,7 +296,7 @@ pub(crate) fn paint_command_search_closed(ui: &Ui, rect: egui::Rect, shortcut: &
     let ink = if hovered { t.form_primary } else { t.control_border };
     painter.rect(rect, kit::CommandSearch::field_radius(0.0, false), t.input_fill(), t.control_border_stroke(ink), egui::StrokeKind::Inside);
     let icon = vec2(t.space_16, t.space_16);
-    if rect.width() + 0.5 < kit::CommandSearch::closed_width(ui.ctx(), Some(shortcut)) {
+    if rect.width() + 0.5 < kit::CommandSearch::closed_width(ui.ctx(), (!shortcut.is_empty()).then_some(shortcut)) {
         kit::icons::paint_icon(painter, Rect::from_center_size(rect.center(), icon), "zoom", 1.0);
         return;
     }
@@ -304,11 +304,13 @@ pub(crate) fn paint_command_search_closed(ui: &Ui, rect: egui::Rect, shortcut: &
     kit::icons::paint_icon(painter, Rect::from_min_size(pos2(left, rect.center().y - icon.y / 2.0), icon), "zoom", 1.0);
     let hint = painter.layout_no_wrap(solidcraft_ui_text::tr_label("Search commands").to_owned(), FontId::proportional(t.font_button), t.form_dim);
     painter.galley(pos2(left + icon.x + t.space_4, rect.center().y - hint.size().y / 2.0), hint, t.form_dim);
-    let cap = painter.layout_no_wrap(shortcut.to_owned(), FontId::monospace(t.font_small), t.form_dim);
-    let size = cap.size() + vec2(t.space_4, t.space_4);
-    let key = Rect::from_min_size(pos2(rect.right() - t.space_4 - size.x, rect.center().y - size.y / 2.0), size);
-    t.container_rect(painter, key, t.radius_xl.saturating_sub(t.space_6 as u8), t.dialog_footer, t.dialog_rule);
-    painter.galley(key.min + vec2(t.space_2, t.space_2), cap, t.form_dim);
+    if !shortcut.is_empty() {
+        let cap = painter.layout_no_wrap(shortcut.to_owned(), FontId::monospace(t.font_small), t.form_dim);
+        let size = cap.size() + vec2(t.space_4, t.space_4);
+        let key = Rect::from_min_size(pos2(rect.right() - t.space_4 - size.x, rect.center().y - size.y / 2.0), size);
+        t.container_rect(painter, key, t.radius_xl.saturating_sub(t.space_6 as u8), t.dialog_footer, t.dialog_rule);
+        painter.galley(key.min + vec2(t.space_2, t.space_2), cap, t.form_dim);
+    }
 }
 
 /// Open command search, expanded in place from the ribbon's Search commands control: the focused

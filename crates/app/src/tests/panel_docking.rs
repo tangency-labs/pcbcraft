@@ -485,3 +485,51 @@ fn board_cards_receive_pointer_input_beside_3d_render() {
     click_canvas_at(&mut h, render_pane.center());
     assert_eq!(h.state().views.active.id(), render, "the unobstructed 3D canvas must still take focus");
 }
+
+/// Each floating card's header toggle and `window.set_panel`'s `collapsed` reach the same state,
+/// which `inspect_editor` reports per window for the focused view's cards. Neither touches the
+/// document, its revision, dirty state or history.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn live_card_collapse_matches_the_header_toggles_and_leaves_the_document_alone() {
+    for board in [false, true] {
+        let mut h = fixture(board);
+        let before = document(&h);
+        let history = (h.state().session.available("edit.undo"), h.state().session.available("edit.redo"));
+        let ctx = h.ctx.clone();
+        let window = h.state().views.main.0;
+        let cards: &[(&str, &str)] = if board {
+            &[("Browser", "browser"), ("Properties", "properties")]
+        } else {
+            &[("Browser", "browser"), ("Properties", "properties"), ("Net Inspector", "nets")]
+        };
+        for &(title, key) in cards {
+            if key == "nets" {
+                h.state_mut().net_inspector.open = true;
+                h.run();
+            }
+            let collapsed =
+                |h: &Harness<'_, PcbApp>| crate::window_commands::inspect_editor(h.state())["windows"][0]["panels_collapsed"][key].clone();
+            h.state_mut().run_window_command(&ctx, "window.set_panel", &json!({"window":window,"panel":key,"collapsed":true})).unwrap();
+            h.run();
+            assert_eq!(collapsed(&h), true, "{board} {key}");
+            click(&mut h, &format!("Expand {title}"));
+            assert_eq!(collapsed(&h), false, "{board} {key}");
+            click(&mut h, &format!("Collapse {title}"));
+            assert_eq!(collapsed(&h), true, "{board} {key}");
+            h.state_mut().run_window_command(&ctx, "window.set_panel", &json!({"window":window,"panel":key,"collapsed":false})).unwrap();
+            h.run();
+            assert_eq!(collapsed(&h), false, "{board} {key}");
+            h.get_by_label(&format!("Collapse {title}"));
+        }
+        for (params, reason) in [
+            (json!({"window":window,"panel":"parts","collapsed":true}), "Parts Catalog"),
+            (json!({"window":window,"panel":"browser"}), "`open`, `collapsed` or both"),
+        ] {
+            let refused = h.state_mut().run_window_command(&ctx, "window.set_panel", &params).unwrap_err();
+            assert!(refused.contains(reason), "{refused}");
+        }
+        assert_eq!(document(&h), before);
+        assert_eq!((h.state().session.available("edit.undo"), h.state().session.available("edit.redo")), history);
+    }
+}
