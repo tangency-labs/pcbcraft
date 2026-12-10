@@ -362,12 +362,7 @@ fn base_package(project: &Project, assignments: &BTreeMap<u64, Assignment>, part
 /// type, and the alternate function selected on the Base part, which the substitute must declare
 /// with the same type), then the terminal-to-pad map and unconnected pads. None means
 /// mapping-compatible; electrical suitability is not checked.
-pub(crate) fn mismatch(
-    project: &Project,
-    assignments: &BTreeMap<u64, Assignment>,
-    part: &PartInstance,
-    substitute: &Selection,
-) -> Option<String> {
+pub(crate) fn mismatch(project: &Project, assignments: &BTreeMap<u64, Assignment>, part: &PartInstance, substitute: &Selection) -> Option<String> {
     let accepted = match base_package(project, assignments, part) {
         Ok(accepted) => accepted,
         Err(reason) => return Some(reason),

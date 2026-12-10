@@ -1263,11 +1263,7 @@ mod substitution {
         assert_eq!(count(&s) + added, 64);
         apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {id(2): "y", id(3): "z"}}}));
         // Base drops the overridden field 2 and gains two, so the substitute no longer fits.
-        set_base_fields(
-            &mut s,
-            &component,
-            json!({id(2): null, id(0xfe): {"name":"Late 1","value":"x"}, id(0xff): {"name":"Late 2","value":"x"}}),
-        );
+        set_base_fields(&mut s, &component, json!({id(2): null, id(0xfe): {"name":"Late 1","value":"x"}, id(0xff): {"name":"Late 2","value":"x"}}));
         assert_eq!(inspect(&mut s)[0]["overrides"][0]["missing_fields"], json!([id(2)]));
         apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {id(2): null}}}));
         assert_eq!(inspect(&mut s)[0]["overrides"][0]["fields"], json!({id(3): "z"}));

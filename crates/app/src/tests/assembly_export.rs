@@ -290,11 +290,7 @@ fn a_removed_part_override_points_to_its_clear_command() {
     let (component, _) = first_component(&h);
     let id = "00000000-0000-0000-0000-000000000085";
     edit(&mut h, pcbcraft_engine::CREATE_VARIANT, json!({"variant":id,"name":"Lite"}));
-    edit(
-        &mut h,
-        pcbcraft_engine::SET_VARIANT_OVERRIDES,
-        json!({"variant":id,"overrides":{component.as_str():{"description":"Lite build"}}}),
-    );
+    edit(&mut h, pcbcraft_engine::SET_VARIANT_OVERRIDES, json!({"variant":id,"overrides":{component.as_str():{"description":"Lite build"}}}));
     let symbols: Vec<String> = h.state().session.project().unwrap().symbols().iter().map(|symbol| symbol.id().to_string()).collect();
     for symbol in symbols {
         edit(&mut h, pcbcraft_engine::DELETE_SYMBOL, json!({"symbol":symbol}));
