@@ -1,7 +1,7 @@
 //! Read-only routed-length measurement for one addressed net.
 //!
 //! The measurement reuses the voltage-drop copper topology
-//! ([`super::power::voltage_drop::graph::topology`]) without zones, so contacts,
+//! ([`super::power::voltage_drop::graph::topology`]) without joining zones, so contacts,
 //! track splits at junctions, arcs and via barrels resolve exactly as they do for
 //! the drop analysis. It reports the net's routed length per copper layer with
 //! via barrels per layer pair, and optionally the routed path between two pads of
@@ -12,7 +12,7 @@
 use super::{
     power::{
         pad_name, resolve_net_membership,
-        voltage_drop::graph::{self, EdgeKind, Topology},
+        voltage_drop::graph::{self, EdgeKind, Topology, ZoneCopper},
     },
     view::BoardView,
 };
@@ -47,7 +47,7 @@ fn conventions() -> Value {
         "arcs": "arc tracks count their swept centerline length",
         "junctions": "tracks split where another track meets them, so a T-junction counts each side once",
         "via_barrels": "reported separately per contacted layer pair from the stackup distance; null when a stratum between the layers has no thickness; with_vias_nm adds them",
-        "zones": "zone copper is not routed length; a path whose copper touches a filled same-net zone is ambiguous",
+        "zones": "zone copper is not routed length; a path whose copper touches a same-net zone is ambiguous, judged by the zone's current fill or, while no fill is current, by its outline on the zone's layers",
         "stubs": "branches that leave the path at an interior junction; branches at the end pads are other connections and are not listed"
     })
 }
@@ -184,9 +184,11 @@ type PathEdge = (usize, usize, usize);
 /// via barrels weighted by their stackup distance (zero when unknown). It is
 /// `measured` only when it is the only route: any copper outside the path that
 /// joins two of its junctions makes it `ambiguous`, as does any path or stub
-/// copper a filled same-net zone touches. Pads with no copper route are
-/// `not_connected`, unless a filled zone touches the copper on both sides, which
-/// is `ambiguous` because a pour may join them.
+/// copper a same-net zone touches. Pads with no copper route are
+/// `not_connected`, unless a zone touches the copper on both sides, which is
+/// `ambiguous` because a pour may join them. Zone contact comes from
+/// [`Topology::zone_touched`]: the current fill, or zone outlines while no fill is
+/// current, so the status does not wait on a refill.
 /// Model refusals from the topology are `unsupported`. Pads off the net are a
 /// `NotFound` error.
 fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, String)]) -> Result<Value, CommandError> {
@@ -237,7 +239,7 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
     }
     if distance[sink].is_infinite() {
         // A zone pour can still join the pads, but only when the copper on both sides
-        // reaches a filled zone; one side alone in a pour leaves the other unconnected.
+        // reaches a same-net zone; one side alone in a pour leaves the other unconnected.
         let names_of = |start: usize| {
             let mut seen = vec![false; node_count];
             let mut stack = vec![start];
@@ -258,7 +260,8 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
             return Ok(unmeasured(
                 "ambiguous",
                 vec![
-                    "the copper at both pads touches a filled zone, so they may be connected only through a pour, which has no routed length".into(),
+                    "the copper at both pads touches a same-net zone, so they may be connected only through a pour, which has no routed length"
+                        .into(),
                 ],
             ));
         }
@@ -367,7 +370,7 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
     let path_pads = path_nodes.iter().flat_map(|(_, node)| pad_names.get(node).into_iter().flatten().map(|name| (*name).to_owned()));
     let zone_check: Vec<String> = path_objects.iter().map(Uuid::to_string).chain(path_pads).chain(stub_objects).collect();
     if touches_zone(&zone_check) {
-        return Ok(unmeasured("ambiguous", vec!["the path or copper branching from it touches a filled zone, which has no routed length".into()]));
+        return Ok(unmeasured("ambiguous", vec!["the path or copper branching from it touches a same-net zone, which has no routed length".into()]));
     }
 
     // Measured: per-layer lengths and the vias crossed, in walking order.
@@ -454,7 +457,7 @@ pub(crate) fn net_pieces(
     object: Uuid,
 ) -> Result<usize, CommandError> {
     let (membership, persistent) = resolve_net_membership(project, view, target)?;
-    let topology = graph::topology(view, membership, persistent, false)?;
+    let topology = graph::topology(view, membership, persistent, ZoneCopper::Ignore)?;
     if topology.capped {
         return Err(CommandError::Unavailable(topology.refusals().join("; ")));
     }
@@ -502,7 +505,7 @@ pub(crate) fn measure_routes(project: &Project, params: &Value) -> Result<Value,
     };
     let (membership, persistent) = resolve_net_membership(project, view, &target)?;
     let name = view.net_membership_name(membership);
-    let mut topology = graph::topology(view, membership, persistent, false)?;
+    let mut topology = graph::topology(view, membership, persistent, ZoneCopper::TouchedFillOrOutline)?;
     let layers = stackup_layers(view, &topology);
     let net = net_report(&topology, &layers);
     let path = match &ends {

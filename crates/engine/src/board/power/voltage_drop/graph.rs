@@ -16,7 +16,7 @@ use crate::{
         arc::geometry::ArcGeometry,
         arc::{ArcTrack, Direction},
         clearance::{BoardGeometry, ObjectKind},
-        fill::ZoneFill,
+        fill::{self, ZoneFill},
         track::{Track, Via},
         view::BoardView,
     },
@@ -263,8 +263,10 @@ pub(crate) struct Topology {
     /// The net exceeded [`MAX_NET_COPPER`]: no contacts or edges were built and the
     /// one refusal names the cap.
     pub capped: bool,
-    /// Geometry names (`footprint:pad` or object UUID) of the net's items that a
-    /// filled same-net zone island touches, whether or not zones were joined.
+    /// Geometry names (`footprint:pad` or object UUID) of the net's items that same-net zone
+    /// copper touches, whether or not zones were joined: fill islands, or authored outlines
+    /// under [`ZoneCopper::TouchedFillOrOutline`] while no fill is current. Empty under
+    /// [`ZoneCopper::Ignore`].
     pub zone_touched: BTreeSet<String>,
     pub stackup: StackupFacts,
 }
@@ -318,7 +320,7 @@ impl Topology {
 /// thickness and barrels without a stackup distance are left out with a reason;
 /// an infeasible via drill is a refusal.
 pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Option<Uuid>, rise_k: f64) -> Result<RoutedGraph, CommandError> {
-    let mut topology = topology(view, membership, persistent_net, true)?;
+    let mut topology = topology(view, membership, persistent_net, ZoneCopper::JoinFilled)?;
     if topology.capped {
         // Pad membership survives the cap — the request's pads are still on the
         // net — so the cap refusal is reported instead of a pad lookup failure.
@@ -379,16 +381,62 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
     Ok(RoutedGraph { node_count, edges, pads, refusals: topology.builder.refusals, reasons: topology.builder.reasons })
 }
 
+/// Indices of the membership's copper items that an authored outline of a `net` zone touches
+/// on one of that zone's layers, with the fill's own island-contact predicate. Used in place of
+/// fill contacts while no completed fill is current; outlines are built once per zone.
+fn outline_contacts(view: BoardView<'_>, geometry: &BoardGeometry, membership: usize, net: Uuid) -> Result<BTreeSet<usize>, CommandError> {
+    let mut touched = BTreeSet::new();
+    for zone in view.zones().iter().filter(|zone| zone.net == net) {
+        let outline = fill::zone_material(zone).map_err(CommandError::Unavailable)?;
+        for (index, item) in geometry.items.iter().enumerate() {
+            if touched.contains(&index)
+                || item.mechanical
+                || !item.intended_nets.contains(&membership)
+                || !item.layers.iter().any(|layer| zone.layers.contains(layer))
+            {
+                continue;
+            }
+            if fill::island_contacts_copper(&outline, item).map_err(CommandError::Unavailable)? {
+                touched.insert(index);
+            }
+        }
+    }
+    Ok(touched)
+}
+
+/// How [`topology`] treats same-net zone copper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ZoneCopper {
+    /// Completed fill islands join their contacted copper as ideal nodes, and that copper joins
+    /// the net. Without a current fill nothing joins and a reason names the refill: the drop
+    /// analysis needs real copper, and an outline would understate resistance.
+    JoinFilled,
+    /// Zones join nothing; [`Topology::zone_touched`] records the net's copper they touch, so the
+    /// route measurement can refuse a length a pour may shorten. The completed fill's island
+    /// contacts decide when there is one. While the fill is pending, failed or removed, each
+    /// same-net zone's authored outline stands in on its own layers, so a path's status does not
+    /// depend on whether a fill happens to be cached. Retained fill lies inside its outline, so
+    /// the fallback only errs towards `ambiguous`: copper touching the outline where the fill
+    /// left a gap (clearance, thermal relief, a removed island) counts as touched until a fill
+    /// shows otherwise.
+    TouchedFillOrOutline,
+    /// Zones are ignored: no contacts are looked up and `zone_touched` stays empty. For callers
+    /// that only read the routed edges.
+    Ignore,
+}
+
 /// Build the copper topology of one board net membership.
 ///
-/// `persistent_net` names the net's registry identity for zone matching. With
-/// `include_zones`, filled same-net zone islands join their contacted copper as
-/// ideal nodes and that copper joins the net; without it, zones join nothing and
-/// only [`Topology::zone_touched`] records their contacts. A net above
-/// [`MAX_NET_COPPER`] returns its pads, tracks and vias with no contacts.
-pub(crate) fn topology(view: BoardView<'_>, membership: usize, persistent_net: Option<Uuid>, include_zones: bool) -> Result<Topology, CommandError> {
+/// `persistent_net` names the net's registry identity for zone matching; `zones` chooses how
+/// same-net zones take part (see [`ZoneCopper`]). A net above [`MAX_NET_COPPER`] returns its
+/// pads, tracks and vias with no contacts. Outline geometry the kernel refuses is an
+/// `Unavailable` error, never a silent "no contact".
+pub(crate) fn topology(view: BoardView<'_>, membership: usize, persistent_net: Option<Uuid>, zones: ZoneCopper) -> Result<Topology, CommandError> {
     let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
-    let fill = view.filled_zones().and_then(|result| result.ok());
+    let fill = match zones {
+        ZoneCopper::Ignore => None,
+        _ => view.filled_zones().and_then(|result| result.ok()),
+    };
     let project = view.project();
     let mut builder = Builder { nodes: BTreeMap::new(), parent: Vec::new(), splits: BTreeMap::new(), refusals: Vec::new(), reasons: Vec::new() };
 
@@ -413,14 +461,20 @@ pub(crate) fn topology(view: BoardView<'_>, membership: usize, persistent_net: O
             }
         }
     } else if let Some(net) = persistent_net {
-        // Authored zones whose copper is not filled cannot join anything: name the
-        // refill instead of reporting the net's pads as unreachable.
-        if view.zones().iter().any(|zone| zone.net == net) {
-            builder.reason("the net's zones are not filled; refill zones to include their copper");
+        match zones {
+            // Authored zones whose copper is not filled cannot join anything: name the
+            // refill instead of reporting the net's pads as unreachable.
+            ZoneCopper::JoinFilled => {
+                if view.zones().iter().any(|zone| zone.net == net) {
+                    builder.reason("the net's zones are not filled; refill zones to include their copper");
+                }
+            }
+            ZoneCopper::TouchedFillOrOutline => zone_contacted.extend(outline_contacts(view, &geometry, membership, net)?),
+            ZoneCopper::Ignore => {}
         }
     }
     let zone_touched: BTreeSet<String> = zone_contacted.iter().filter_map(|&index| geometry.items.get(index)).map(|item| item.name.clone()).collect();
-    if !include_zones {
+    if zones != ZoneCopper::JoinFilled {
         zone_joins.clear();
         zone_contacted.clear();
     }

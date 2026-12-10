@@ -514,3 +514,93 @@ fn a_pour_at_one_pad_does_not_make_an_unrouted_pad_ambiguous() {
     let path = &reply["route_length"]["path"];
     assert_eq!(path["status"], "not_connected", "{path}");
 }
+
+/// A board outline and one same-net zone, given its `layer` or `layers` selector, as a
+/// 2 mm square centred on `at`, on the routed-path fixture. Zones are left unpoured.
+fn routed_path_with_zone(selector: Value, at: Point) -> (Session, Value, Value, Value) {
+    let (mut session, from, to, target, _) = routed_path();
+    let board = view(&session).target.board;
+    let net: uuid::Uuid = target["net"].as_str().unwrap().parse().unwrap();
+    let edge = view(&session).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+    session
+        .apply(
+            crate::ADD_DRAWING,
+            &json!({"board":board,"layer":edge,"points":[
+                {"x_nm":-20_000_000,"y_nm":-20_000_000},{"x_nm":20_000_000,"y_nm":-20_000_000},
+                {"x_nm":20_000_000,"y_nm":20_000_000},{"x_nm":-20_000_000,"y_nm":20_000_000}],
+                "closed":true,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let mut params = json!({"board":board,"points":[
+        {"x_nm":at.x_nm - 1_000_000,"y_nm":at.y_nm - 1_000_000},{"x_nm":at.x_nm + 1_000_000,"y_nm":at.y_nm - 1_000_000},
+        {"x_nm":at.x_nm + 1_000_000,"y_nm":at.y_nm + 1_000_000},{"x_nm":at.x_nm - 1_000_000,"y_nm":at.y_nm + 1_000_000}],
+        "net":net,"expected_revision":session.revision()});
+    for (key, value) in selector.as_object().unwrap() {
+        params[key] = value.clone();
+    }
+    session.apply(crate::board::zones::ADD_ZONE, &params).unwrap();
+    (session, from, to, target)
+}
+
+/// The middle of the fixture path's bottom segment, which runs 3 mm below the pads.
+fn bottom_middle(session: &Session, from: &Value, to: &Value) -> Point {
+    let (a, b) = (center(session, from), center(session, to));
+    Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: a.y_nm - 3_000_000 }
+}
+
+/// The path report before any fill, after a refill and after Remove pours. Each later
+/// report must equal the first: the status does not wait on, or change with, the fill.
+fn path_across_fill_states(session: &mut Session, from: &Value, to: &Value, target: &Value) -> Value {
+    let board = view(session).target.board;
+    assert!(view(session).filled_zones().is_none(), "the zone starts unpoured");
+    let pending = measure(session, target, Some((from, to))).unwrap()["route_length"]["path"].clone();
+    session.apply(crate::REFILL_ZONES, &json!({"board":board})).unwrap();
+    assert!(view(session).completed_zone_fill().is_some(), "the refill completed");
+    let filled = measure(session, target, Some((from, to))).unwrap()["route_length"]["path"].clone();
+    assert_eq!(filled, pending, "a refill does not change the path report");
+    session.execute(crate::UNFILL_ZONES, &json!({})).unwrap();
+    let removed = measure(session, target, Some((from, to))).unwrap()["route_length"]["path"].clone();
+    assert_eq!(removed, pending, "removing pours does not change the path report");
+    pending
+}
+
+/// #1167: a path through a same-net zone is `ambiguous` before the zone is poured, not
+/// `measured` until a refill happens to run.
+#[test]
+fn zone_contact_is_ambiguous_with_or_without_a_fill() {
+    let (session, from, to, _) = routed_path();
+    let middle = bottom_middle(&session, &from, &to);
+    let layer = copper_layers(&session)[0];
+    let (mut session, from, to, target) = routed_path_with_zone(json!({"layer": layer}), middle);
+    let path = path_across_fill_states(&mut session, &from, &to, &target);
+    assert_eq!(path["status"], "ambiguous", "{path}");
+    assert!(path["reasons"][0].as_str().unwrap().contains("same-net zone"), "{path}");
+}
+
+/// A same-net zone the path does not touch leaves it `measured` in every fill state.
+#[test]
+fn zone_clear_of_the_path_is_measured_with_or_without_a_fill() {
+    let (session, ..) = routed_path();
+    let layer = copper_layers(&session)[0];
+    let (mut session, from, to, target) = routed_path_with_zone(json!({"layer": layer}), Point { x_nm: -18_000_000, y_nm: -18_000_000 });
+    let path = path_across_fill_states(&mut session, &from, &to, &target);
+    assert_eq!(path["status"], "measured", "{path}");
+}
+
+/// An outline stands in only on its zone's layers: a back-only zone over the top-layer path
+/// leaves it `measured`, and the same outline on both layers makes it `ambiguous`.
+#[test]
+fn zone_outline_counts_only_on_its_layers() {
+    let (session, from, to, _) = routed_path();
+    let middle = bottom_middle(&session, &from, &to);
+    let layers = copper_layers(&session);
+    let (front, back) = (layers[0], layers[1]);
+
+    let (mut session, from, to, target) = routed_path_with_zone(json!({"layer": back}), middle);
+    let path = path_across_fill_states(&mut session, &from, &to, &target);
+    assert_eq!(path["status"], "measured", "a back-only zone does not touch top copper: {path}");
+
+    let (mut session, from, to, target) = routed_path_with_zone(json!({"layers": [front, back]}), middle);
+    let path = path_across_fill_states(&mut session, &from, &to, &target);
+    assert_eq!(path["status"], "ambiguous", "a zone on both layers touches the top path: {path}");
+}
