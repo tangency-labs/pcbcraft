@@ -743,10 +743,15 @@ mod tests {
         assert!(erc.iter().take(3).any(|&id| id == "schematic.run_erc"), "erc top hits: {:?}", &erc[..3.min(erc.len())]);
         assert!(erc.iter().take(3).any(|&id| id == "schematic.erc_report"));
 
-        // Gerber / Excellon / CAM -> fabrication export
-        for term in ["gerber", "excellon", "cam"] {
+        // Output queries rank export first, while the connectivity query finds the checker.
+        for (term, expected) in [
+            ("gerber export", "pcb.export_fabrication"),
+            ("excellon export", "pcb.export_fabrication"),
+            ("cam export", "pcb.export_fabrication"),
+            ("gerber connectivity", "pcb.check_fabrication_connectivity"),
+        ] {
             let hits = catalog_ids(term);
-            assert_eq!(hits.first().copied(), Some("pcb.export_fabrication"), "{term} top hits: {:?}", &hits[..5.min(hits.len())]);
+            assert_eq!(hits.first().copied(), Some(expected), "{term} top hits: {:?}", &hits[..5.min(hits.len())]);
         }
 
         // Altium overlay -> silkscreen
