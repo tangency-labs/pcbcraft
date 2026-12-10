@@ -507,7 +507,8 @@ Optional parameters:
 - `board`: the board UUID. Omitting it uses the single-board compatibility
   default, and an unknown ID is refused with `not_found`.
 - `layer`: one copper layer UUID of that board. Other layers are refused.
-  Tracks, arcs and zones must be on the layer and pads must have copper on it.
+  Tracks, arcs and zones must be on the layer (a zone on any of its layers) and
+  pads must have copper on it.
   Through vias span every layer and are always included. A footprint is
   included when the box around its pads' copper on that layer meets the
   rectangle, so a region between two of its pads still lists it.
@@ -553,7 +554,8 @@ otherwise `crossing`.
   The record includes authored net assignment, test-point markings and
   protection when present. Full project inspection reports the effective
   protection and pad connectivity.
-- `zone`: the stored zone with `net_state`, as in project inspection.
+- `zone`: the stored zone with `net_state` and its `layers` list, as in project
+  inspection.
 
 Straight tracks and vias are selected only when their round-ended copper
 reaches the rectangle. Footprints, pads, arcs and zones are selected when their

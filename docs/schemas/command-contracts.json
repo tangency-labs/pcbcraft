@@ -1,5 +1,5 @@
 {
-  "command_api_version": 2,
+  "command_api_version": 3,
   "commands": {
     "annotate.apply": {
       "params": {
@@ -7949,6 +7949,18 @@
     "pcb.add_zone": {
       "params": {
         "additionalProperties": false,
+        "oneOf": [
+          {
+            "required": [
+              "layer"
+            ]
+          },
+          {
+            "required": [
+              "layers"
+            ]
+          }
+        ],
         "properties": {
           "board": {
             "format": "uuid",
@@ -7990,6 +8002,19 @@
           "layer": {
             "format": "uuid",
             "type": "string"
+          },
+          "layers": {
+            "items": {
+              "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              },
+              "type": "string"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
           },
           "net": {
             "format": "uuid",
@@ -8191,7 +8216,6 @@
         },
         "required": [
           "expected_revision",
-          "layer",
           "points"
         ],
         "type": "object"
@@ -20351,6 +20375,12 @@
     "pcb.set_zone": {
       "params": {
         "additionalProperties": false,
+        "not": {
+          "required": [
+            "layer",
+            "layers"
+          ]
+        },
         "properties": {
           "board": {
             "format": "uuid",
@@ -20392,6 +20422,19 @@
           "layer": {
             "format": "uuid",
             "type": "string"
+          },
+          "layers": {
+            "items": {
+              "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              },
+              "type": "string"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
           },
           "net": {
             "format": "uuid",
