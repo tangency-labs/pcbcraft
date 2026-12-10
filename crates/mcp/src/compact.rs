@@ -31,9 +31,10 @@ use crate::{
 ///
 /// Some clients move a tool result over 50,000 characters to a file the agent cannot open
 /// (#636). The text parts are JSON, and a client that counts the result as it arrives counts it
-/// JSON-escaped inside the JSON-RPC reply, where every quote gains a backslash: up to about a
-/// fifth more for compact entries. 40,000 characters keeps even the escaped reply under 50,000,
-/// however large the catalog grows.
+/// JSON-escaped inside the JSON-RPC reply, where every quote gains a backslash: about a tenth
+/// to a fifth more for compact entries of real command IDs, titles and summaries. 40,000
+/// characters leaves that room under 50,000, however large the catalog grows; the tests check
+/// the escaped reply of the live catalog and of a 5,000-command one.
 pub const COMPACT_LIST_BUDGET: usize = 40_000;
 
 /// The compact `list_commands` reply for `catalog`: the commands `scope` admits when
