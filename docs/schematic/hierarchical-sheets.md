@@ -26,8 +26,7 @@ by child sheets without opening each child first. A global label row is derived
 connectivity, listed apart from authored sheet pins; nothing is added or renamed. The list is read-only and follows edits, Undo and
 reopening. Matching local names alone do not join sheets. The overview omits
 nets that stay on one sheet.
-Agents read the same list with `nets.sheet_overview`. Each sheet entry also lists
-the net's `endpoints` drawn on that sheet. Each entry names a sheet
+Agents read the same list with `nets.sheet_overview`. Each entry names a sheet
 occurrence; while repeated instances are refused, every sheet has exactly one. See
 [named nets and power symbols](net-labels.md) for local/global names and supplies.
 

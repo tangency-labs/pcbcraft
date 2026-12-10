@@ -10,7 +10,7 @@ use super::PdfError;
 const CODES: usize = 255;
 const GLYPH_STROKE: f64 = 70.;
 
-pub(super) struct Page {
+pub(crate) struct Page {
     size: [f64; 2],
     ink: String,
     codes: BTreeMap<char, usize>,
@@ -32,7 +32,7 @@ struct Glyph {
 
 impl Page {
     /// Start in PDF points with a paper-sized clip, black ink and round line ends and joins.
-    pub(super) fn new([width, height]: [f64; 2]) -> Self {
+    pub(crate) fn new([width, height]: [f64; 2]) -> Self {
         Self {
             size: [width, height],
             ink: format!("q\n0 0 {width:.5} {height:.5} re W n\n1 J 1 j\n"),
@@ -60,7 +60,7 @@ impl Page {
 
     /// Paint a nonempty polyline. A paper fill changes only nonstroking ink, and only for
     /// this path; it must not change the outline or the colour of subsequent text.
-    pub(super) fn path(&mut self, points: impl IntoIterator<Item = [f64; 2]>, width: f64, closed: bool, fill: Fill) {
+    pub(crate) fn path(&mut self, points: impl IntoIterator<Item = [f64; 2]>, width: f64, closed: bool, fill: Fill) {
         let mut points = points.into_iter().peekable();
         if points.peek().is_none() {
             return;
@@ -107,7 +107,7 @@ impl Page {
     }
 
     /// Measure a single line with the same advances used in the emitted font.
-    pub(super) fn text_width(&mut self, height: f64, text: &str) -> Result<f64, PdfError> {
+    pub(crate) fn text_width(&mut self, height: f64, text: &str) -> Result<f64, PdfError> {
         let mut width = 0.;
         for c in text.chars() {
             let i = self.code(c)?;
@@ -118,7 +118,7 @@ impl Page {
 
     /// Emit real text. The glyph codes only address the drawn face; a ToUnicode map independently
     /// preserves the original scalars for selection and search, including missing-glyph fallbacks.
-    pub(super) fn text(&mut self, at: [f64; 2], height: f64, angle: f64, align: TextAlign, text: &str) -> Result<(), PdfError> {
+    pub(crate) fn text(&mut self, at: [f64; 2], height: f64, angle: f64, align: TextAlign, text: &str) -> Result<(), PdfError> {
         let (sin, cos) = angle.sin_cos();
         for (row, line) in text.lines().enumerate() {
             if line.is_empty() {
@@ -185,12 +185,12 @@ impl Page {
 }
 
 /// An outline entry in page order. A child refers to an earlier parent page index.
-pub(super) struct Bookmark<'a> {
-    pub(super) title: &'a str,
-    pub(super) parent: Option<usize>,
+pub(crate) struct Bookmark<'a> {
+    pub(crate) title: &'a str,
+    pub(crate) parent: Option<usize>,
 }
 
-pub(super) struct Document {
+pub(crate) struct Document {
     objects: Objects,
     pages: Vec<usize>,
     links: Vec<(usize, Vec<Link>)>,
@@ -199,12 +199,12 @@ pub(super) struct Document {
 
 impl Document {
     /// Reserve the catalog and page tree before assigning page and resource references.
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { objects: Objects(vec![String::new(); 2]), pages: Vec::new(), links: Vec::new(), regular_fonts: BTreeMap::new() }
     }
 
     /// Append a distinct page, reusing embedded regular subsets whose PDF codes agree.
-    pub(super) fn add_page(&mut self, mut page: Page) {
+    pub(crate) fn add_page(&mut self, mut page: Page) {
         page.ink.push_str("Q\n");
         let id = self.objects.push(String::new());
         let contents = self.objects.push(stream(&page.ink));
@@ -240,7 +240,7 @@ impl Document {
     }
 
     /// Close the page dictionaries, tree and optional outline, then write the xref table.
-    pub(super) fn finish(mut self, bookmarks: &[Bookmark<'_>]) -> Result<Vec<u8>, PdfError> {
+    pub(crate) fn finish(mut self, bookmarks: &[Bookmark<'_>]) -> Result<Vec<u8>, PdfError> {
         self.add_annotations();
         let mut kids = String::new();
         for (i, page) in self.pages.iter().enumerate() {

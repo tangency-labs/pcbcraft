@@ -180,10 +180,9 @@ fn sheet_overview_mcp_reports_only_crossing_via_links() {
     let sheets = &unmatched["sheet_overview"]["nets"][0]["sheets"];
     assert_eq!(sheets[0]["via"], json!(["sheet_pin"]));
     assert_eq!(sheets[1]["via"], json!(["hierarchical_label"]));
-    // Each sheet names the net's endpoints drawn there, so a client can reveal them.
-    let listed = |sheet: &Value, end: WireEndpoint| sheet["endpoints"].as_array().is_some_and(|ends| ends.contains(&end.inspect()));
-    assert!(listed(&sheets[0], WireEndpoint::SheetPin(id)) && listed(&sheets[0], WireEndpoint::Terminal(terminals[0])), "{sheets}");
-    assert!(listed(&sheets[1], WireEndpoint::Label(id)) && listed(&sheets[1], WireEndpoint::Terminal(terminals[1])), "{sheets}");
+    for sheet in sheets.as_array().unwrap() {
+        assert!(sheet.get("endpoints").is_none() && sheet.get("navigation_anchor").is_none(), "{sheet}");
+    }
 
     let child_at = setup.project().unwrap().for_sheet(child).unwrap().terminal_position(terminals[1]).unwrap();
     apply(&mut setup, net_labels::ADD, json!({"sheet":child.id(),"name":"PARENT_ONLY","style":"global","x_nm":child_at.x_nm,"y_nm":child_at.y_nm}));
@@ -1208,6 +1207,34 @@ fn route_length_shares_live_and_headless_reports() {
     assert_eq!(path["status"], "measured", "reasons: {}", path["reasons"]);
     assert_eq!(path["length_nm"], json!(2 * (above - start.y_nm) + (end.x_nm - start.x_nm)));
     assert_eq!(report["route_length"]["totals"]["tracks"], 3);
+}
+
+/// The signal-path measurement is one engine command on both hosts: live and
+/// headless MCP list it with its required pads and return the same report with
+/// inspection suppressed. Two pads of one net are a path with no series parts.
+#[test]
+fn signal_path_shares_live_and_headless_reports() {
+    use pcbcraft_engine::board::route_length::MEASURE_SIGNAL_PATH;
+    let RoutedPair { project, source, load, start, end, above, .. } = routed_pair();
+    let query = json!({"command":MEASURE_SIGNAL_PATH,"inspect":false,"params":{"from":source,"to":load}});
+    let mut headless = Headless::with_scope(pcbcraft_engine::SessionScope::ReadOnly, Some(project.clone()));
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let mut live = OpenEditor { session, blocked: false };
+    let revision = live.session.revision();
+    for catalog in
+        [headless.call("engine.commands", json!({})).unwrap(), call_editor(&mut live, &json!({"method":"engine.commands","params":{}})).unwrap()]
+    {
+        let command = catalog.as_array().unwrap().iter().find(|entry| entry["id"] == MEASURE_SIGNAL_PATH).expect("the signal path is discoverable");
+        assert_eq!(command["params"]["required"], json!(["from", "to"]));
+    }
+    let report = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
+    assert_eq!(headless.call("engine.execute", query.clone()).unwrap(), report);
+    assert_eq!(live.session.revision(), revision);
+    let path = &report["signal_path"];
+    assert_eq!(path["status"], "measured", "reasons: {}", path["reasons"]);
+    assert_eq!(path["series_parts"], json!([]));
+    assert_eq!(path["length_nm"], json!(2 * (above - start.y_nm) + (end.x_nm - start.x_nm)));
 }
 
 /// A candidate preview returns authored matches on both adapters with project inspection off,

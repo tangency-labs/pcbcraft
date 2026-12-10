@@ -12,7 +12,8 @@ use std::{collections::BTreeSet, sync::Arc};
 pub(super) struct NetInspector {
     pub open: bool,
     pub(super) rect: Rect,
-    collapsed: bool,
+    /// Whether the card is folded to its header.
+    pub(super) collapsed: bool,
     query: String,
     folded: BTreeSet<usize>,
     project: Option<Arc<Project>>,
@@ -266,7 +267,7 @@ impl NetInspector {
                                     if tree_row(ui, ("sheet_net_page", index, sheet.sheet), &line, None, 1, None, &tip, active == Some(sheet.sheet)) {
                                         let target =
                                             self.project.as_ref().and_then(|project| project.sheets().find(|info| info.target.id() == sheet.sheet));
-                                        picked = target.map(|info| info.target).zip(sheet.endpoints.first().copied());
+                                        picked = target.map(|info| info.target).zip(sheet.navigation_anchor);
                                     }
                                 }
                             }

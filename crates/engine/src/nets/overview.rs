@@ -62,15 +62,9 @@ pub struct SheetReach {
     pub via: Vec<Via>,
     /// Logical part terminals on this net drawn on this sheet, not counting power symbols.
     pub terminals: usize,
-    /// The net's endpoints drawn on this sheet, sorted: part and power-symbol terminals, labels
-    /// and sheet pins, in the shared command form, so a viewer can reveal them there.
-    #[serde(serialize_with = "endpoint_list")]
-    pub endpoints: Vec<WireEndpoint>,
-}
-
-/// Write endpoints in the shared command and inspection representation.
-fn endpoint_list<S: serde::Serializer>(endpoints: &[WireEndpoint], serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(endpoints.iter().map(|end| end.inspect()))
+    /// One endpoint the editor can highlight on this sheet. It is omitted from the MCP reply.
+    #[serde(skip)]
+    pub navigation_anchor: Option<WireEndpoint>,
 }
 
 /// One net that reaches more than one sheet.
@@ -101,6 +95,7 @@ pub struct SheetOverview {
 struct Reach {
     via: BTreeSet<Via>,
     terminals: BTreeSet<(u64, String)>,
+    navigation_anchor: Option<WireEndpoint>,
 }
 
 /// A shared value compared by identity: equal only when both hold the same allocation.
@@ -315,7 +310,7 @@ impl SheetOverviewBasis {
                     page: info.page,
                     via: reach.via.iter().copied().collect(),
                     terminals: reach.terminals.len(),
-                    endpoints: net.endpoints.iter().filter(|(sheet, _, _)| sheet == id).map(|&(_, end, _)| end).collect(),
+                    navigation_anchor: reach.navigation_anchor,
                 });
             }
             sheets.sort_by_key(|reach| reach.page);
@@ -339,7 +334,8 @@ impl Rows {
     fn mark(&mut self, electrical: &Connectivity, sheet: SheetTarget, end: WireEndpoint, part: u64) -> Option<usize> {
         let row = electrical.overview_net_index(end)?;
         self.endpoints.entry(row).or_default().insert((sheet.id(), end, part));
-        self.reached.entry(row).or_default().entry(sheet.id()).or_default();
+        let reach = self.reached.entry(row).or_default().entry(sheet.id()).or_default();
+        reach.navigation_anchor = Some(reach.navigation_anchor.map_or(end, |current| current.min(end)));
         Some(row)
     }
 }

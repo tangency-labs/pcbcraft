@@ -16,6 +16,15 @@ pub(super) const RATSNEST_KEY: &str = "ratsnest";
 pub(super) const NET_NAMES_KEY: &str = "net_names";
 /// A view-local switch back to the physical layer palette.
 pub(super) const NET_COLORS_KEY: &str = "net_colors";
+/// Present when this view dims copper off the active layer. Unlike the other keys it records an
+/// enabled setting, so views saved before the option existed keep full-strength copper.
+pub(super) const DIM_INACTIVE_KEY: &str = "dim_inactive";
+
+/// Whether a saved presentation key is a view overlay setting rather than a physical layer ID.
+/// Layer actions and layer-list refreshes keep these keys while replacing layer visibility.
+fn view_overlay(id: &str) -> bool {
+    matches!(id, RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY | DIM_INACTIVE_KEY)
+}
 
 /// Runtime view identity, independent of its document or native window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -186,6 +195,8 @@ pub(super) struct CopperConnectivityCache {
 pub(super) struct SchematicState {
     /// Derived drawing warnings follow this view's lifetime, outside project files and history.
     pub(super) overlap_cache: crate::schematic_canvas::OverlapCache,
+    /// Last drag preview, preserved across sync while a drag tool stays active.
+    pub(super) preview_cache: crate::schematic_canvas::PreviewCache,
     pub(super) clipboard: crate::clipboard::State,
     pub(super) properties: crate::properties::State,
     pub(super) selection: Selection,
@@ -203,6 +214,40 @@ pub(super) struct SchematicState {
     pub(super) move_requested: bool,
     /// Status-bar hint after the last click or box reached only objects the filters exclude.
     pub(super) filter_hint: Option<String>,
+}
+
+/// An offer raised by hiding or showing an outer copper layer in the Layers panel: hide the
+/// other visible layers of that copper's side, or show again the ones an earlier offer hid.
+/// `layers` is the exact set the offer changes, so accepting it never touches other layers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SideOffer {
+    /// The copper layer whose toggle raised the offer.
+    pub(super) copper: String,
+    /// The side shared by the copper layer and `layers`.
+    pub(super) side: pcbcraft_engine::board::setup::Side,
+    /// True to hide `layers`, false to show them again.
+    pub(super) hide: bool,
+    pub(super) layers: std::collections::BTreeSet<String>,
+    /// Set when the offer is raised; the panel scrolls it into view once, then clears it.
+    pub(super) reveal: bool,
+}
+
+/// The other layers on `copper`'s side that a "hide this side" action covers: same side, not
+/// copper and not user layers. Layers without a side, such as the board outline and inner
+/// copper, never belong to a side. Empty when `copper` is not an outer copper layer.
+pub(super) fn side_layers(
+    copper: &pcbcraft_engine::board::setup::Layer,
+    layers: &[pcbcraft_engine::board::setup::Layer],
+) -> std::collections::BTreeSet<String> {
+    use pcbcraft_engine::board::setup::LayerPurpose;
+    let Some(side) = copper.side.filter(|_| copper.purpose == LayerPurpose::Copper) else {
+        return std::collections::BTreeSet::new();
+    };
+    layers
+        .iter()
+        .filter(|layer| layer.side == Some(side) && !matches!(layer.purpose, LayerPurpose::Copper | LayerPurpose::User))
+        .map(|layer| layer.id.to_string())
+        .collect()
 }
 
 /// Board interaction state. Layer visibility and selection are local, never authored edits.
@@ -251,6 +296,14 @@ pub(super) struct BoardState {
     pub(super) copper_connectivity_cache: Option<CopperConnectivityCache>,
     pub(super) selection: std::collections::BTreeSet<String>,
     pub(super) hidden_layers: std::collections::BTreeSet<String>,
+    /// The Layers panel's pending offer to finish hiding or showing one copper layer's side.
+    /// View-local and never saved, like the toggle that raised it.
+    pub(super) side_offer: Option<SideOffer>,
+    /// For each outer copper layer, the other layers of its side that an accepted hide offer
+    /// hid. Showing that copper again offers to restore only these layers. A layer leaves its
+    /// set when it is shown by any means, and a set is forgotten once its restore is accepted
+    /// or the whole visibility set is replaced; a withdrawn or dismissed offer keeps it.
+    pub(super) side_hidden: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     pub(super) layer_defaults_applied: bool,
     pub(super) active_layer: Option<String>,
     /// An outline chosen as the only default before copper is available.
@@ -340,6 +393,13 @@ impl BoardState {
         }
     }
 
+    /// Hidden physical layer IDs, without the view overlay settings stored beside them. Overlay
+    /// toggles such as dimming or net colors change presentation only, so callers that react to
+    /// layer visibility (for example a pending Move) compare this set instead of `hidden_layers`.
+    pub(super) fn physical_hidden_layers(&self) -> std::collections::BTreeSet<String> {
+        self.hidden_layers.iter().filter(|id| !view_overlay(id)).cloned().collect()
+    }
+
     /// Custom net colors are enabled by default, with per-view access to the layer palette.
     pub(super) fn net_colors_visible(&self) -> bool {
         !self.hidden_layers.contains(NET_COLORS_KEY)
@@ -354,6 +414,21 @@ impl BoardState {
         }
     }
 
+    /// Whether copper off the active layer is drawn dimmed in this view. Off by default.
+    pub(super) fn dim_inactive_layers(&self) -> bool {
+        self.hidden_layers.contains(DIM_INACTIVE_KEY)
+    }
+
+    /// Turn inactive-layer dimming on or off for this view only. Dimmed copper stays visible and
+    /// selectable; layer visibility, the document revision and undo history are unchanged.
+    pub(super) fn set_dim_inactive_layers(&mut self, dim: bool) {
+        if dim {
+            self.hidden_layers.insert(DIM_INACTIVE_KEY.into());
+        } else {
+            self.hidden_layers.remove(DIM_INACTIVE_KEY);
+        }
+    }
+
     /// Replace the view's layer visibility in one action; isolation always reveals the active layer.
     /// Ratsnest visibility is independent of physical layer actions. Neither document revision
     /// nor saved files change, and unfinished drawing gestures expire.
@@ -361,14 +436,54 @@ impl BoardState {
         self.drawing.cancel();
         self.zones.cancel();
         self.tracks.cancel();
-        let overlays: Vec<_> =
-            self.hidden_layers.iter().filter(|id| matches!(id.as_str(), RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY)).cloned().collect();
+        let overlays: Vec<_> = self.hidden_layers.iter().filter(|id| view_overlay(id)).cloned().collect();
         self.hidden_layers = layers.into_iter().filter(|id| active_only && self.active_layer.as_ref() != Some(id)).collect();
         self.hidden_layers.extend(overlays);
+        self.side_offer = None;
+        self.side_hidden.clear();
+    }
+
+    /// After the Layers panel hides or shows `copper`, offer to finish the job for its side.
+    /// Hiding offers the side's other layers that are still visible; showing offers back only
+    /// the layers an accepted hide offer hid and that are still hidden, keeping that record
+    /// until the restore is accepted. Anything else, including a toggle on a technical or inner
+    /// layer, leaves no offer.
+    pub(super) fn offer_side(&mut self, copper: &pcbcraft_engine::board::setup::Layer, layers: &[pcbcraft_engine::board::setup::Layer]) {
+        self.side_offer = None;
+        let Some(side) = copper.side else { return };
+        let id = copper.id.to_string();
+        let candidates = side_layers(copper, layers);
+        let hide = self.hidden_layers.contains(&id);
+        let offered: std::collections::BTreeSet<String> = if hide {
+            candidates.into_iter().filter(|layer| !self.hidden_layers.contains(layer)).collect()
+        } else {
+            let hid = self.side_hidden.get(&id).cloned().unwrap_or_default();
+            hid.into_iter().filter(|layer| candidates.contains(layer) && self.hidden_layers.contains(layer)).collect()
+        };
+        if !offered.is_empty() {
+            self.side_offer = Some(SideOffer { copper: id, side, hide, layers: offered, reveal: true });
+        }
+    }
+
+    /// Apply the pending side offer through the ordinary visibility handler, then clear it.
+    /// An accepted hide adds its exact set to the copper's record so showing the copper can
+    /// offer it back; an accepted restore forgets that record.
+    pub(super) fn accept_side_offer(&mut self) {
+        let Some(offer) = self.side_offer.take() else { return };
+        for layer in &offer.layers {
+            self.set_layer(layer, false, Some(!offer.hide));
+        }
+        if offer.hide {
+            self.side_hidden.entry(offer.copper).or_default().extend(offer.layers);
+        } else {
+            self.side_hidden.remove(&offer.copper);
+        }
     }
 
     /// Apply view-local layer choices through the same handler for Layers and live control.
-    /// Changing the active layer or hiding it cancels disposable drawing gestures.
+    /// Changing the active layer or hiding it cancels disposable drawing gestures. Any
+    /// visibility change withdraws a pending side offer, whose set may no longer be accurate,
+    /// and a shown layer is no longer one that a side offer hid.
     pub(super) fn set_layer(&mut self, id: &str, active: bool, visible: Option<bool>) {
         if active {
             self.default_outline_active = false;
@@ -379,8 +494,13 @@ impl BoardState {
             self.active_layer = Some(id.to_owned());
         }
         if let Some(visible) = visible {
+            self.side_offer = None;
             if visible {
                 self.hidden_layers.remove(id);
+                self.side_hidden.retain(|_, hid| {
+                    hid.remove(id);
+                    !hid.is_empty()
+                });
             } else {
                 self.drawing.cancel();
                 self.zones.cancel();
@@ -740,6 +860,7 @@ impl EditorView {
                 router_settings_open: self.board.router_settings_open,
                 router_settings_collapsed: self.board.router_settings_collapsed,
                 hidden_layers: self.board.hidden_layers.clone(),
+                side_hidden: self.board.side_hidden.clone(),
                 layer_defaults_applied: self.board.layer_defaults_applied,
                 active_layer: self.board.active_layer.clone(),
                 default_outline_active: self.board.default_outline_active,
@@ -916,6 +1037,7 @@ impl EditorView {
         self.board.net_highlight_requested = false;
         self.schematic.tool = None;
         self.schematic.wire_draft = Draft::default();
+        self.schematic.preview_cache.clear();
         self.schematic.rotate_requested = false;
         self.schematic.mirror_requested = None;
         self.schematic.edit_requested = false;
@@ -1049,6 +1171,9 @@ impl EditorView {
         if !matches!(self.schematic.tool, Some(Tool::Wire { .. })) {
             self.schematic.wire_draft = Draft::default();
         }
+        if !matches!(self.schematic.tool, Some(Tool::Move { .. } | Tool::MoveItems { .. } | Tool::Reshape { .. })) {
+            self.schematic.preview_cache.clear();
+        }
         if let Some(project) = session.project() {
             if let Some(sheet) = &self.sheet_snapshot {
                 self.schematic.selection.retain(sheet);
@@ -1096,7 +1221,7 @@ impl EditorView {
                 );
                 self.board.layer_defaults_applied = true;
             }
-            self.board.hidden_layers.retain(|id| matches!(id.as_str(), RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY) || layers.contains(id));
+            self.board.hidden_layers.retain(|id| view_overlay(id) || layers.contains(id));
             // Setup now preserves the outline ID. Release the temporary default when copper
             // becomes available, while retaining an outline the user explicitly activated.
             if (self.board.default_outline_active && setup.is_some()) || self.board.active_layer.as_ref().is_none_or(|id| !layers.contains(id)) {
