@@ -112,8 +112,19 @@ that joins those nets), then retry package completion.
 `part.set_fields` edits several physical components as one revision-checked undo
 step, for a component table or an agent. `edits` holds one row per
 `component-…` ID, so a multi-unit part is one row and all its units show the
-result. Each row takes optional `reference`, `value`, `fields` and `footprint`;
-what a row omits is kept. `fields` maps a field ID (`datasheet`, `description`,
+result. Each row takes optional `reference`, `value`, `tolerance`, `fields` and
+`footprint`; what a row omits is kept. `tolerance` is percent text such as
+`1%`, `0.1 %` or `±5%` for a library part whose category declares
+[`pcbcraft:tolerance`](../libraries/part-schema.md#standard-tolerance-field).
+It is stored as an at-most requirement (`1%` as the ratio `0.01`), so an
+orderable with a tighter tolerance still meets it. The text must end in `%` and
+be above 0% and at most 100%. An empty string removes the instance requirement;
+the removal is listed as a `pcbcraft:tolerance` change even when the selected
+orderable states the same tolerance, so `old` and `new` can match. Text equal to
+the current tolerance, or any spelling of a tolerance the part fixes (such as
+`±1%` for a fixed `1%`), changes nothing. A part without the field, or one whose
+part fixes a different tolerance, refuses the row. Percent text in
+`value`, as in `11k 1%`, is refused, and the message names `pcbcraft:tolerance`. `fields` maps a field ID (`datasheet`, `description`,
 `manufacturer`, `manufacturer_part_number` or a UUID) to `{name, value}`, or to
 `null` to remove that field and its saved appearance on every placed unit.
 Fields a row does not name keep their content.
@@ -124,8 +135,8 @@ value and field text follow `schematic.set_symbol_fields`. References must be
 unique in the complete result, so two parts can swap references in one edit. A
 refused row refuses the whole edit; its message starts with the row's component
 ID. The reply is `{revision, changes}`: each change names `component`, its
-`reference` before the edit, `field` (`reference`, `value`, a field ID or
-`footprint`) and `old` and `new`, null when absent. `dry_run: true` validates the
+`reference` before the edit, `field` (`reference`, `value`,
+`pcbcraft:tolerance` with percent text, a field ID or `footprint`) and `old` and `new`, null when absent. `dry_run: true` validates the
 same edit and returns the same list without changing the revision, history or
 saved files. Both modes check the native save limits. If the change report would
 exceed the 16 MiB live reply limit, the editor refuses the request before
@@ -137,7 +148,7 @@ references per repeated sheet occurrence are not part of this command.
 `part.inspect_fields` reads the same rows without changing anything, also in a
 read-only session. The reply is `{revision, components}` in project order, one entry
 per physical component: `component`, `reference`, `value` (as the symbol inspector
-shows it), `units` (placed schematic units), `fields` (field ID to `{name, value}`)
+shows it), `tolerance` (percent text, only when the part states one), `units` (placed schematic units), `fields` (field ID to `{name, value}`)
 and `footprint` (`library`, `definition`, `definition_revision` and the definition's
 `name`, or null when no package is assigned). The editor's component table shows these
 rows.

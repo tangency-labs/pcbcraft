@@ -345,7 +345,7 @@ fn pour_contours_equal_the_current_fill_at_the_file_resolution() {
                 }
             }
         }
-        let top_zone = v.zones().iter().find(|zone| zone.layer == copper_layers(&s)[0] && zone.options.priority == 0).unwrap().id;
+        let top_zone = v.zones().iter().find(|zone| zone.on_layer(copper_layers(&s)[0]) && zone.options.priority == 0).unwrap().id;
         let top_accepted = fill.zones.iter().find(|zone| zone.id == top_zone).unwrap();
         assert!(top_accepted.islands.len() >= 2, "the edge-to-edge track splits the top pour into islands");
         assert!(holes >= 5, "clearance holes around pads, the via and the priority zone: {holes}");
@@ -612,7 +612,7 @@ fn the_design_check_reports_a_pour_export_would_refuse() {
     let (s, front, edge) = strip_board(500);
     let findings = fabrication_findings(&s);
     assert_eq!(findings.len(), 1, "{findings:#?}");
-    let zone = view(&s).zones().iter().find(|zone| zone.layer == front && zone.options.priority == 0).unwrap().id;
+    let zone = view(&s).zones().iter().find(|zone| zone.on_layer(front) && zone.options.priority == 0).unwrap().id;
     assert_eq!(findings[0].items, [zone.to_string()]);
     let at = findings[0].at;
     assert!((at.x_nm - edge).abs() < 10_000 && (-100_000..=10_100_000).contains(&at.y_nm), "{at:?} is not at the strip by x = {edge}");
@@ -649,7 +649,7 @@ fn pours_that_cannot_be_written_safely_are_refused_naming_the_zone() {
     let error = s.export_fabrication(&json!({})).unwrap_err().to_string();
     let v = view(&s);
     let layer = v.layers().into_iter().find(|layer| layer.id == front).unwrap().name;
-    let zone = v.zones().iter().find(|zone| zone.layer == front && zone.options.priority == 0).unwrap().id.to_string();
+    let zone = v.zones().iter().find(|zone| zone.on_layer(front) && zone.options.priority == 0).unwrap().id.to_string();
     let findings = fabrication_findings(&s);
     let finding = &findings[0];
     let location = finding.message.split(" at ").nth(1).and_then(|rest| rest.split(": ").next()).unwrap();
@@ -885,6 +885,48 @@ fn read_only_export_pours_a_missing_fill_in_memory() {
     assert_eq!(encode_documents(reader.snapshot().unwrap()).unwrap(), documents);
 }
 
+/// A saved output recipe takes the same read-only command path: the command pours a missing fill
+/// in memory before it captures the run, so the captured run writes the pour. The archive entry
+/// interactive hosts call still refuses the pending fill and starts no pour.
+#[test]
+fn read_only_recipe_export_pours_a_missing_fill_in_memory() {
+    use crate::{SessionScope, board::output_recipe::SET_OUTPUT_RECIPE, persistence::encode_documents};
+    use std::sync::Arc;
+    const RECIPE: Uuid = Uuid::from_u128(0x525a);
+
+    let mut author = notched_board();
+    add_pours(&mut author, Connection::Solid, false);
+    let content = full_recipe(&author, "kit");
+    author.apply(SET_OUTPUT_RECIPE, &json!({"recipe": RECIPE, "expected_revision": author.revision(), "content": content})).unwrap();
+    let project = author.snapshot().unwrap();
+    let documents = encode_documents(project.clone()).unwrap();
+    let mut reader = Session::with_scope(SessionScope::ReadOnly);
+    reader.open_snapshot(project.clone());
+    let (revision, root) = (reader.revision(), reader.history_root_revision());
+    let params = json!({"recipe": RECIPE});
+    let state = |reader: &mut Session| reader.execute(INSPECT_FILL, &json!({})).unwrap()["zone_fill"]["result"]["state"].clone();
+    assert_eq!(state(&mut reader), "pending");
+
+    let refused = reader.export_fabrication_archive(&params).map(|_| ()).unwrap_err().to_string();
+    assert!(refused.contains("Copper zones are not poured for the current board yet."), "{refused}");
+    assert_eq!(state(&mut reader), "pending");
+
+    let report = reader.execute(EXPORT_FABRICATION, &params).unwrap_or_else(|error| panic!("{error}"));
+    let top = report["fabrication"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|output| output["name"].as_str().is_some_and(|name| name.ends_with("-Top.gbr")))
+        .expect("top copper");
+    assert!(top["contents"].as_str().unwrap().contains("G36*"), "the pour is written");
+    assert_eq!(report["fabrication"]["run"]["revision"], json!(revision));
+    assert_eq!(state(&mut reader), "ready");
+
+    assert_eq!((reader.revision(), reader.history_root_revision()), (revision, root));
+    assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
+    assert_eq!(encode_documents(reader.snapshot().unwrap()).unwrap(), documents);
+}
+
 /// The Manufacturing review opens a package with pours and draws their copper: the marks a pour
 /// adds to each copper layer cover the analytic fill area of that layer, within the display
 /// flattening of arcs.
@@ -933,6 +975,69 @@ fn manufacturing_review_draws_pour_copper() {
             .sum();
         assert!(drawn > 0. && (drawn - exact).abs() <= exact * 1e-4, "layer {index}: drawn {drawn} against {exact}");
     }
+}
+
+/// Each object a read-back Gerber file draws, as its aperture function and attributes with
+/// its geometry in command order, sorted so that object order does not matter but vertex
+/// order and the attribute-to-geometry association do. Aperture codes are replaced by the
+/// apertures they select, so two files that number their apertures differently still match.
+fn gerber_objects(read: &ReadGerber) -> Vec<String> {
+    let mut regions = read.regions.iter();
+    let mut objects: Vec<String> = read
+        .objects
+        .iter()
+        .zip(&read.drawn)
+        .map(|(attributes, drawn)| {
+            let geometry = match *drawn {
+                Drawn::Flash(at, code) => match read.apertures.get(&code) {
+                    Some(aperture) => format!("flash {at:?} {aperture:?}"),
+                    None => format!("flash {at:?} {:?}", read.rounded[&code]),
+                },
+                Drawn::Stroke(from, to, code) => format!("stroke {from:?} {to:?} {:?}", read.apertures[&code]),
+                Drawn::Region => format!("region {:?}", regions.next().unwrap()),
+                // The read-back keeps no arc geometry; this comparison has no circular tracks.
+                Drawn::Arc => "arc".to_owned(),
+                Drawn::Pour(index) => format!("pour {:?}", read.pours[index]),
+            };
+            format!("{attributes:?} {geometry}")
+        })
+        .collect();
+    objects.sort();
+    objects
+}
+
+/// One ACCEPTED zone on both copper layers writes the same copper files as the two identical
+/// one-layer zones it replaces: each layer's pour comes from that layer's own fill (#1062).
+#[test]
+fn a_zone_on_both_layers_writes_the_copper_of_one_zone_per_layer() {
+    let separate = pour_board(Connection::Thermal);
+    let mut shared = notched_board();
+    let layers = copper_layers(&shared);
+    let (accepted, other) = (pad_target(&shared, true), pad_target(&shared, false));
+    let around = [(-10, -10), (30, -10), (30, 40), (-10, 40)].map(|(x, y)| at(x * MM, y * MM));
+    let small = [(10, 8), (22, 8), (22, 16), (10, 16)].map(|(x, y)| at(x * MM, y * MM));
+    let options = |priority| Options { connection: Connection::Thermal, priority, ..Options::default() };
+    shared
+        .apply(ADD_ZONE, &json!({"target":accepted,"layers":layers,"points":around,"options":options(0),"expected_revision":shared.revision()}))
+        .unwrap();
+    shared
+        .apply(ADD_ZONE, &json!({"target":other,"layer":layers[0],"points":small,"options":options(1),"expected_revision":shared.revision()}))
+        .unwrap();
+    assert_eq!(shared.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    assert_eq!(view(&shared).zones().len(), 2);
+    let (expected, written) = (view(&separate).fabrication().unwrap(), view(&shared).fabrication().unwrap());
+    // The two boards allocate their objects differently, so the writer can emit the same
+    // objects in another order; compare each file's complete objects as a multiset.
+    for copper in [TOP_COPPER, BOTTOM[0]] {
+        assert_eq!(gerber_objects(&read_gerber(&written.files, copper)), gerber_objects(&read_gerber(&expected.files, copper)), "{}", copper.0);
+    }
+    let fill = view(&shared).filled_zones().unwrap().unwrap();
+    let both = view(&shared).zones().iter().find(|zone| zone.layers.len() == 2).unwrap().id;
+    let mut poured: Vec<_> = fill.zones.iter().filter(|zone| zone.id == both && !zone.islands.is_empty()).map(|zone| zone.layer).collect();
+    poured.sort();
+    let mut sorted = layers;
+    sorted.sort();
+    assert_eq!(poured, sorted);
 }
 
 /// Adding circular tracks invalidates the cached zone fill until Pour copper runs again; drill-only

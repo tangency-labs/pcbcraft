@@ -7,9 +7,52 @@ use crate::{
     schematic::{Point, Wire, WireEndpoint},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeSet, HashMap},
     sync::Arc,
 };
+
+/// Ends looked up one by one before the whole incidence index is built once.
+const SINGLE_LOOKUPS: usize = 16;
+
+/// The wires at each endpoint, in index order, found only for the ends a walk reaches.
+struct Incident<'a> {
+    wires: &'a [Wire],
+    found: HashMap<WireEndpoint, Vec<usize>>,
+    all: Option<HashMap<WireEndpoint, Vec<usize>>>,
+}
+
+impl<'a> Incident<'a> {
+    fn new(wires: &'a [Wire]) -> Self {
+        Self { wires, found: HashMap::new(), all: None }
+    }
+
+    /// Indices of the wires ending at `end`, in wire-list order; a wire with both ends there
+    /// (a self-loop) appears twice. The first `SINGLE_LOOKUPS` distinct ends are each found by
+    /// one scan and remembered; the next new end builds the complete index once, which then
+    /// answers every later lookup. The wire list must not change while this is in use.
+    fn at(&mut self, end: WireEndpoint) -> Vec<usize> {
+        if let Some(all) = &self.all {
+            return all.get(&end).cloned().unwrap_or_default();
+        }
+        if let Some(found) = self.found.get(&end) {
+            return found.clone();
+        }
+        if self.found.len() < SINGLE_LOOKUPS {
+            let found: Vec<_> = self.wires.iter().enumerate().flat_map(|(i, w)| w.endpoints.map(|e| (e == end).then_some(i))).flatten().collect();
+            self.found.insert(end, found.clone());
+            return found;
+        }
+        let mut all = HashMap::<WireEndpoint, Vec<usize>>::with_capacity(2 * self.wires.len());
+        for (index, wire) in self.wires.iter().enumerate() {
+            for end in wire.endpoints {
+                all.entry(end).or_default().push(index);
+            }
+        }
+        let found = all.get(&end).cloned().unwrap_or_default();
+        self.all = Some(all);
+        found
+    }
+}
 
 /// Find the first intersection along the later orthogonal leg, including a collinear return.
 fn intersection(a: Point, b: Point, c: Point, d: Point) -> Option<Point> {
@@ -65,18 +108,13 @@ impl Edit {
     /// Geometry alone never joins nets.
     pub(super) fn remove_redundant_loop(&mut self) -> Result<bool, CommandError> {
         let wires = self.project.wires.clone();
-        let mut adjacent = BTreeMap::<WireEndpoint, Vec<usize>>::new();
-        for (index, wire) in wires.iter().enumerate() {
-            for end in wire.endpoints {
-                adjacent.entry(end).or_default().push(index);
-            }
-        }
+        let mut adjacent = Incident::new(&wires);
         for (index, wire) in wires.iter().enumerate() {
             if !self.touched.contains(&wire.ordinal) {
                 continue;
             }
             let [from, to] = wire.endpoints;
-            let Some(starts) = adjacent.get(&from) else { continue };
+            let starts = adjacent.at(from);
             for &start in starts.iter().filter(|&&i| i != index) {
                 let mut visited = BTreeSet::from([from]);
                 let mut at = from;
@@ -110,7 +148,10 @@ impl Edit {
                     if !matches!(at, WireEndpoint::Junction(_)) || self.protected.contains(&at) || !visited.insert(at) {
                         break;
                     }
-                    let Some(edges) = adjacent.get(&at).filter(|edges| edges.len() == 2) else { break };
+                    let edges = adjacent.at(at);
+                    if edges.len() != 2 {
+                        break;
+                    }
                     next = if edges[0] == next { edges[1] } else { edges[0] };
                 }
             }
