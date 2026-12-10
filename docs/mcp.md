@@ -581,4 +581,5 @@ report with `inspect: false`. See [Placement report](pcb/board-ratsnest.md#place
 - <a name="native-part-definitions-and-quantities"></a>[Native part and quantity commands](automation/part-commands.md)
 - [Board and connectivity commands](automation/board-commands.md)
 - [Generate fabrication files and review a ZIP](manufacturing/fabrication-mcp.md)
+- [Check a fabrication package's connectivity against the schematic](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic)
 - [Generate BOM and placement files](manufacturing/bom-and-placement.md)
