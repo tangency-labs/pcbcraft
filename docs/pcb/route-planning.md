@@ -536,6 +536,20 @@ route, and the command turns it into two coupled tracks and checks them.
   leg and a straight one, ordered so the fan turns least into the coupled run. With
   `end_positive` and `end_negative` (both or neither) the tracks fan out to those pads the same
   way; without them the tracks end at the centerline's last point.
+- **Layer changes.** `layer_changes` lists centerline vertices, after the first and in
+  increasing order, where both tracks change copper layer, in the same `{"at", "layer"}` form
+  as [`pcb.add_tracks`](#command): the route starts on `layer` and continues on each change's
+  layer. At each change a through via pair sits on the vertex, one via per member, symmetric
+  about the centerline and on its perpendicular. Each track steps out at 45° to its via, so the
+  vias are at least a via diameter plus the clearance between the nets apart centre to centre,
+  and the run on the new layer starts the same distance past the vertex with the tracks stepping
+  back in. The centerline must run straight on through a via pair; turn after it. A change at
+  the last vertex ends both tracks on their vias, ready to continue on that layer, and cannot be
+  combined with end pads. Start pads need copper on `layer`, end pads on the last change's
+  layer. `via_diameter_nm` and `via_drill_nm` set the via size; omitted, they come from the net
+  class at the start pads (the larger of the two members'), else the board's preferred via.
+  The board models through vias only, which span every copper layer; blind, buried and micro
+  vias are not offered yet.
 
 The command refuses, with the board, revision and history unchanged:
 
@@ -545,22 +559,33 @@ The command refuses, with the board, revision and history unchanged:
   rules and net classes;
 - a centerline segment off the 45° grid, a turn sharper than 90°, a centerline that crosses
   itself, or a bend too tight for the pitch (the segment and the centerline length it needs);
-- a fan that would turn back into the coupled run, or tracks of the pair that come within their
-  clearance of each other;
-- either track coming within clearance of other copper or the board edge (its net class's edge
-  clearance when one applies), naming the obstacle as `pcb.tune_track_length` does, and copper
-  that would join two nets.
+- a misplaced layer change, a change to a layer no via spans (not a copper layer of the board,
+  or the layer the route is already on), a change where the centerline turns, a change at the
+  last vertex together with end pads, and a via pair without enough straight centerline either
+  side for its via pitch (the vertex, segment, pitch and via size are named);
+- a fan that would turn back into the coupled run, or tracks and vias of the two members that
+  come within their clearance of each other;
+- any track or via coming within clearance of other copper or the board edge (its net class's
+  edge clearance when one applies), naming the obstacle as `pcb.tune_track_length` does, and
+  copper that would join two nets.
 
-The tracks are then validated together with the same copper job as `pcb.add_tracks`: contacts,
-shorts, net-class track widths and footprint rule areas. The reply's `route_pair` report gives
-each member's `points`, total `length_nm`, `coupled_nm`, `fan_in_nm` at the start and end, the
-new `track_ids` (empty on a dry run) and `routed`: the net's routed length and, with end pads,
-the pad-to-pad path as [`pcb.measure_routes`](route-length.md) measures it on the routed board.
-`coupled.gap_nm` is the measured edge-to-edge gap of the coupled run and `skew_nm` the positive
-minus the negative track length. `dry_run` runs every check and changes nothing.
+The tracks and vias are then validated together with the same copper job as `pcb.add_tracks`:
+contacts, shorts, net-class track widths and footprint rule areas. The reply's `route_pair`
+report gives each member's `points` (the whole path through the via centres), its `sections`
+(`layer` and `points` per run), total `length_nm`, `barrel_nm` (the via barrels between the
+layers each via joins, from the stackup, `null` where a stratum has no thickness),
+`with_vias_nm`, `coupled_nm`, `fan_in_nm` at the start and end, the new `track_ids` and
+`via_ids` (empty on a dry run) and `routed`: the net's routed length with and without barrels
+and, with end pads, the pad-to-pad path as [`pcb.measure_routes`](route-length.md) measures it
+on the routed board. `vias` lists each via pair: its vertex `at`, `from_layer` and `to_layer`,
+its `span` (`kind: "through"` and the first and last copper layer), `pitch_nm`, `barrel_nm`
+and each member's via centre and ID. `coupled.gap_nm` is the measured edge-to-edge gap of the
+coupled runs and `skew_nm` the positive minus the negative length, counting via barrels as
+`pcb.measure_routes` does when the stackup gives them. `end_layer` is the layer the route ends
+on. `dry_run` runs every check and changes nothing.
 
 Live MCP calls plan and validate on the copper worker, like `pcb.tune_track_length`.
-Not yet covered: layer changes and vias within the pair, routing around obstacles, and length
+Not yet covered: blind and buried via pairs, routing around obstacles, and length
 matching between the members (tune each net with [Length tuning](length-tuning.md)).
 
 ### Interactive pair routing
@@ -583,22 +608,30 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    the same rule): the centerline ends at their midpoint and both tracks fan out to the pads.
    **Enter**, **End** or a double-click finishes at the fixed vertices without end pads.
    **Esc** drops the unfinished route without editing; a second **Esc** disarms the tool.
+4. To change layers, press **V** (or **PgUp**/**PgDn** for the front or back copper, as for a
+   single track), as in KiCad's pair router: the pointer's centerline point becomes a fixed
+   vertex with a via pair on it, the view's active layer follows and the route continues on the
+   other layer. **V** again at the same point takes the pair back. **Backspace** removes the
+   last vertex together with any via pair on it. Keep the centerline straight through the via
+   pair; turning right after it is refused with a status message, so click once straight ahead
+   first.
 
-The preview draws both tracks, their clearance halo, the centerline and markers on the pads.
+The preview draws both tracks in their layers' colours, the via pairs, their clearance halo,
+the centerline and markers on the pads.
 When the command refuses the current centerline, its reason is shown in the status bar and the
 last accepted preview stays dimmed; the pointer is never blocked. A result for an older
 pointer position or revision is not drawn as current, and an edit from another client drops the
-draft. The right-click menu offers **Finish pair**, **Remove last vertex**, **Flip pair posture**
-and **Cancel**.
+draft. The right-click menu offers **Finish pair**, **Remove last vertex**, **Switch layer**
+(the via pair at the menu's opening point), **Flip pair posture** and **Cancel**.
 
 **Pair width** and **Pair gap** appear in the ribbon while the tool is armed. At each start they
 take the wider class track width and the larger class clearance of the two start pads, otherwise
 the board's preferred track width and clearance; a typed value is kept for this view until the
 board or its rules change. There is no pair width or gap rule yet (#302).
 
-This slice routes on the active layer only. Changing the active layer drops an unfinished pair
-route with a message; vias and layer changes within a pair are a later slice. The tool and both
-fields are live MCP targets: `toolbar:Route:menu:Pair`, `routing_size:{view}:pair_width`,
+Changing the active layer any other way drops an unfinished pair route with a message. Via
+sizes come from the command's defaults (net class at the start pads, else the board's preferred
+via); there is no pair via-size field yet. The tool and both fields are live MCP targets: `toolbar:Route:menu:Pair`, `routing_size:{view}:pair_width`,
 `routing_size:{view}:pair_gap` and the `canvas_menu:{view}:route_pair:…` rows.
 
 ## Measurement

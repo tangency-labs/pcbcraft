@@ -191,6 +191,47 @@ pub(crate) fn offset(points: &[Point], side: Side, half_pitch_nm: f64) -> Offset
     )
 }
 
+/// Whether the centerline runs straight on through `b`, from `a` to `c`.
+pub(crate) fn runs_straight(a: Point, b: Point, c: Point) -> bool {
+    dot(direction(a, b), direction(b, c)) > 1. - 1e-9
+}
+
+/// `point` moved along the octilinear unit direction `d` by at least `length_nm`, staying on
+/// the 45° grid: an axis step moves `length_nm`, a diagonal step moves the same whole number of
+/// nanometres on both axes, rounded up. `point` itself for a length of zero or less.
+pub(crate) fn along(point: Point, d: Vector, length_nm: i64) -> Point {
+    if length_nm <= 0 {
+        return point;
+    }
+    let diagonal = d.0.abs() > 1e-9 && d.1.abs() > 1e-9;
+    let step = if diagonal { (length_nm as f64 / std::f64::consts::SQRT_2 - 1e-6).ceil() as i64 } else { length_nm };
+    let axis = |component: f64| {
+        if component > 1e-9 {
+            step
+        } else if component < -1e-9 {
+            -step
+        } else {
+            0
+        }
+    };
+    Point { x_nm: point.x_nm + axis(d.0), y_nm: point.y_nm + axis(d.1) }
+}
+
+/// Where one member's via sits in a via pair: from `track_end`, the member's coupled track end
+/// before the pair, one 45° step forward along `d` (the incoming centerline direction) and
+/// outward to `side`, moving `spread_nm` both forward and away from the centerline. Components
+/// round away from zero, so the two vias are never nearer each other than asked. `track_end`
+/// itself when `spread_nm` is zero or less.
+pub(crate) fn via_at(track_end: Point, d: Vector, side: Side, spread_nm: i64) -> Point {
+    if spread_nm <= 0 {
+        return track_end;
+    }
+    let n = left_normal(d);
+    let sign = side.sign();
+    let (x, y) = ((d.0 + sign * n.0) * spread_nm as f64, (d.1 + sign * n.1) * spread_nm as f64);
+    Point { x_nm: track_end.x_nm + away(x), y_nm: track_end.y_nm + away(y) }
+}
+
 /// The points from `pad` to `join` in at most two segments at multiples of 45°, ending in the
 /// direction closest to `onward`, the unit direction of the track the fan joins. A diagonal and
 /// a straight leg can be taken in either order; the order whose last leg turns least into

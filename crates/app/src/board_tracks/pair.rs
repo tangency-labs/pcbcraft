@@ -14,7 +14,13 @@
 //! with the single-track route's posture: one straight leg and one 45° leg, swapped with `/`.
 //! Clicking fixes the vertices up to the pointer; clicking a pad of the pair finishes on that
 //! pad and its partner, at their midpoint. Enter, End or a double-click finishes at the fixed
-//! vertices without end pads. Only the active copper layer is routed in this slice.
+//! vertices without end pads.
+//!
+//! **Layer changes.** V (or PgUp/PgDn for front/back copper, as for a single track) places a via
+//! pair at the pointer's centerline point and continues on the other layer, as KiCad's pair
+//! router does: the point becomes a fixed vertex with a `layer_changes` entry, and the view's
+//! active layer follows. The command places and checks the vias, so the canvas and MCP agree.
+//! Backspace removes the last vertex together with any via pair on it.
 use super::*;
 use pcbcraft_engine::board::track::{BoardPair, MAX_WIDTH_NM, MIN_WIDTH_NM, PairRole, ROUTE_PAIR, pair_for_membership};
 use serde_json::Value;
@@ -60,17 +66,57 @@ struct Hit {
     membership: Option<usize>,
 }
 
-/// An unfinished pair route captured with its input authority and layer.
+/// An unfinished pair route captured with its input authority and starting layer.
 #[derive(Clone, Debug)]
 struct Draft {
     source: ViewInput,
+    /// The copper layer the pair starts on, the command's `layer`.
     layer: String,
+    /// Via pairs so far: the fixed vertex each sits at and the layer the route continues on,
+    /// in increasing vertex order.
+    changes: Vec<(usize, String)>,
     pair: BoardPair,
     start: Ends,
     /// Fixed centerline vertices; the first is the midpoint of the start pads.
     points: Vec<Point>,
     /// The larger class clearance of the two start pads, for the clearance halo.
     clearance_nm: i64,
+}
+
+impl Draft {
+    /// The layer the route is on after its last via pair; the starting layer without one.
+    fn current_layer(&self) -> &str {
+        self.changes.last().map_or(self.layer.as_str(), |(_, layer)| layer.as_str())
+    }
+
+    /// Remove the last fixed vertex and any via pair on it. Returns whether a via pair was
+    /// removed, so the view can return to the layer before it.
+    fn back_vertex(&mut self) -> bool {
+        self.points.pop();
+        let count = self.points.len();
+        let before = self.changes.len();
+        self.changes.retain(|(at, _)| *at < count);
+        self.changes.len() != before
+    }
+
+    /// Place a via pair at the last fixed vertex taking the route to `layer`. A via pair already
+    /// there is replaced, and one that would return to the layer before it is removed. Refused
+    /// at the start point, where the pair has no centerline to arrive along.
+    fn switch_layer(&mut self, layer: String) -> Result<(), String> {
+        let vertex = self
+            .points
+            .len()
+            .checked_sub(1)
+            .filter(|vertex| *vertex > 0)
+            .ok_or("Move the pointer away from the start pads before switching layer; a via pair needs centerline before it.")?;
+        if self.changes.last().is_some_and(|(at, _)| *at == vertex) {
+            self.changes.pop();
+        }
+        if self.current_layer() != layer {
+            self.changes.push((vertex, layer));
+        }
+        Ok(())
+    }
 }
 
 /// Where the centerline goes after its fixed vertices: a free point, or the pads it ends on.
@@ -96,7 +142,42 @@ struct Shown {
     params: Value,
     positive: Vec<Point>,
     negative: Vec<Point>,
+    /// Both members' `(layer, polyline)` sections, for painting each on its layer's colour.
+    sections: Vec<(String, Vec<Point>)>,
+    /// Via centres of every via pair, both members.
+    vias: Vec<Point>,
     width_nm: i64,
+    via_diameter_nm: i64,
+    via_drill_nm: i64,
+}
+
+impl Shown {
+    /// Read a `route_pair` dry-run report answering `params`; `None` when it lacks a field.
+    fn from_report(params: Value, report: &Value) -> Option<Self> {
+        let points = |value: &Value| serde_json::from_value::<Vec<Point>>(value.clone()).ok();
+        let mut sections = Vec::new();
+        for member in ["positive", "negative"] {
+            for section in report[member]["sections"].as_array()? {
+                sections.push((section["layer"].as_str()?.to_owned(), points(&section["points"])?));
+            }
+        }
+        let mut vias = Vec::new();
+        for via in report["vias"].as_array()? {
+            for member in ["positive", "negative"] {
+                vias.push(serde_json::from_value::<Point>(via[member]["at"].clone()).ok()?);
+            }
+        }
+        Some(Shown {
+            params,
+            positive: points(&report["positive"]["points"])?,
+            negative: points(&report["negative"]["points"])?,
+            sections,
+            vias,
+            width_nm: report["width_nm"].as_i64()?,
+            via_diameter_nm: report["via_diameter_nm"].as_i64().unwrap_or_default(),
+            via_drill_nm: report["via_drill_nm"].as_i64().unwrap_or_default(),
+        })
+    }
 }
 
 /// Which pair dimension a ribbon field edits.
@@ -260,6 +341,18 @@ impl PairTool {
     pub(crate) fn fixed_centerline(&self) -> Option<&[Point]> {
         self.draft.as_ref().map(|draft| draft.points.as_slice())
     }
+
+    /// The draft's via pairs: the fixed vertex each sits at and the layer after it.
+    #[cfg(test)]
+    pub(crate) fn layer_changes(&self) -> Option<&[(usize, String)]> {
+        self.draft.as_ref().map(|draft| draft.changes.as_slice())
+    }
+
+    /// Via centres of the preview validated for the latest request.
+    #[cfg(test)]
+    pub(crate) fn preview_vias(&self) -> Option<&[Point]> {
+        self.shown.as_ref().filter(|shown| Some(&shown.params) == self.requested.as_ref()).map(|shown| shown.vias.as_slice())
+    }
 }
 
 /// The squared distance between two board points, exact for any board coordinates.
@@ -338,12 +431,13 @@ fn start_ends(view: BoardView<'_>, layer: Uuid, hit: Hit) -> Result<(BoardPair, 
     Ok((pair, ends(role, hit.pad, other)))
 }
 
-/// The target under the pointer: a pad of the pair other than the start pads ends the route on
-/// it and its partner; anything else is a grid point (Ctrl bypasses the grid). The error explains
+/// The target under the pointer: a pad of the pair with copper on the route's current layer,
+/// other than the start pads, ends the route on it and its partner; anything else is a grid
+/// point (Ctrl bypasses the grid). The error explains
 /// a pair pad whose partner cannot be found, for a click to report.
 fn target_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, draft: &Draft, snap_to_grid: bool) -> (Target, Option<String>) {
     let free = Target::Free(grid_target(pointer, camera, rect, snap_to_grid));
-    let Ok(layer) = Uuid::parse_str(&draft.layer) else { return (free, None) };
+    let Ok(layer) = Uuid::parse_str(draft.current_layer()) else { return (free, None) };
     let Some(hit) = pad_at(pointer, camera, rect, view, layer) else { return (free, None) };
     if draft.start.contains(&hit.pad.footprint, &hit.pad.number) {
         return (free, None);
@@ -356,8 +450,9 @@ fn target_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, dr
 }
 
 /// The `pcb.route_pair` parameters for the fixed centerline extended to `target` in the chosen
-/// posture, with end pads when the target is a pad pair. `None` while the centerline has a
-/// single point.
+/// posture, with the draft's via pairs as `layer_changes` and end pads when the target is a pad
+/// pair. Via sizes are left to the command (net class, else board preference), as for MCP.
+/// `None` while the centerline has a single point.
 fn params(draft: &Draft, target: &Target, diagonal_first: bool, (width_nm, gap_nm): (i64, i64), board: Uuid, dry_run: bool) -> Option<Value> {
     let centerline = extended(&draft.points, target.point(), diagonal_first);
     if centerline.len() < 2 {
@@ -369,6 +464,9 @@ fn params(draft: &Draft, target: &Target, diagonal_first: bool, (width_nm, gap_n
         "start_positive": draft.start.positive.address(), "start_negative": draft.start.negative.address(),
         "expected_revision": draft.source.revision,
     });
+    if !draft.changes.is_empty() {
+        params["layer_changes"] = json!(draft.changes.iter().map(|(at, layer)| json!({"at": at, "layer": layer})).collect::<Vec<_>>());
+    }
     if let Target::Pads(end) = target {
         params["end_positive"] = end.positive.address();
         params["end_negative"] = end.negative.address();
@@ -395,13 +493,15 @@ fn commit(state: &State, board: Uuid, target: Option<Target>) -> Result<Command,
 enum PairAction {
     Finish,
     Back,
+    SwitchLayer,
     Posture,
     Cancel,
 }
 
 /// Present the pair tool's commands in the shared canvas menu. Escape cancels the same step as
-/// the canvas shortcut.
-fn pair_menu(ui: &mut Ui, routing: bool) -> Option<PairAction> {
+/// the canvas shortcut. Switch layer is enabled while routing when another visible copper layer
+/// exists (`switch`).
+fn pair_menu(ui: &mut Ui, routing: bool, switch: bool) -> Option<PairAction> {
     if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         ui.close();
         return Some(PairAction::Cancel);
@@ -411,6 +511,9 @@ fn pair_menu(ui: &mut Ui, routing: bool) -> Option<PairAction> {
     }
     if MenuItem::new("Remove last vertex").icon(MenuIcon::Undo).shortcut("Backspace").enabled(routing).show(ui) {
         return Some(PairAction::Back);
+    }
+    if MenuItem::new("Switch layer").tool_icon(ToolIcon::Via).shortcut("V").enabled(routing && switch).show(ui) {
+        return Some(PairAction::SwitchLayer);
     }
     if MenuItem::new("Flip pair posture").tool_icon(ToolIcon::Pair).shortcut("/").show(ui) {
         return Some(PairAction::Posture);
@@ -422,9 +525,13 @@ fn pair_menu(ui: &mut Ui, routing: bool) -> Option<PairAction> {
 /// Pair-tool input on the active copper layer. The first click on a pad of a saved pair starts
 /// a route; later clicks fix centerline vertices, and a click on a pad of the pair finishes on
 /// it. Enter or End (`finish`), a double-click or the menu's Finish submits the fixed vertices,
-/// Backspace removes the last one and `/` flips the posture. A changed revision, view or layer,
-/// or disabled input, drops the draft without editing; a pending commit owns input until it is
-/// published or refused. Refusals come back in `error` for the status bar.
+/// Backspace removes the last one with any via pair on it and `/` flips the posture. V, the
+/// menu's Switch layer, or PgUp/PgDn (`via_side`) fixes the pointer's centerline point and puts
+/// a via pair there to the other (or the chosen side's) visible copper layer, reported through
+/// `switch_layer` so the view follows. A changed revision or view, an active layer other than
+/// the route's current one, or disabled input drops the draft without editing; a pending commit
+/// owns input until it is published or refused. Refusals come back in `error` for the status
+/// bar.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn interact(
     ui: &mut Ui,
@@ -450,11 +557,12 @@ pub(super) fn interact(
         egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(response));
     }
     if let Some(draft) = &state.pair.draft
-        && (!enabled || Some(draft.source) != source || draft.layer != layer)
+        && (!enabled || Some(draft.source) != source || draft.current_layer() != layer)
         && !state.preparation.committing()
     {
-        if enabled && draft.layer != layer {
-            out.error = Some("The active layer changed, so the pair route was dropped. Pair routes stay on one layer for now.".into());
+        if enabled && draft.current_layer() != layer {
+            out.error =
+                Some("The active layer changed, so the pair route was dropped. Press V while routing to change layers through a via pair.".into());
         }
         state.preparation.cancel();
         state.pair.drop_draft();
@@ -467,9 +575,11 @@ pub(super) fn interact(
     }
     let Some(source) = source.filter(|_| enabled) else { return out };
     let menu_open = response.context_menu_opened();
+    let anchor = menu_anchor(response);
     let routing = state.pair.draft.is_some();
-    let action =
-        menu::named_context(response, format!("canvas_menu:{}:route_pair", source.view().0), |ui| pair_menu(ui, routing)).and_then(|menu| menu.inner);
+    let switch = state.pair.draft.as_ref().is_some_and(|draft| paired_layer(view, draft.current_layer(), hidden).is_some());
+    let action = menu::named_context(response, format!("canvas_menu:{}:route_pair", source.view().0), |ui| pair_menu(ui, routing, switch))
+        .and_then(|menu| menu.inner);
     if action == Some(PairAction::Cancel) {
         state.escape();
         return out;
@@ -484,9 +594,32 @@ pub(super) fn interact(
         && let Some(draft) = &mut state.pair.draft
     {
         state.preparation.cancel();
-        draft.points.pop();
+        if draft.back_vertex() {
+            out.switch_layer = Some(draft.current_layer().to_owned());
+        }
         if draft.points.is_empty() {
             state.pair.drop_draft();
+        }
+        return out;
+    }
+    if (keys.via || keys.via_side.is_some() || action == Some(PairAction::SwitchLayer))
+        && let Some(draft) = &state.pair.draft
+    {
+        let current = draft.current_layer().to_owned();
+        let next = keys.via_side.map_or_else(|| paired_layer(view, &current, hidden), |side| side_layer(view, side, hidden));
+        let pointer = if action == Some(PairAction::SwitchLayer) { anchor } else { response.hover_pos() };
+        let (Some(next), Some(pointer)) = (next.filter(|next| *next != current), pointer.filter(|point| rect.contains(*point))) else {
+            return out;
+        };
+        let at = grid_target(pointer, camera, rect, !ui.input(|input| input.modifiers.ctrl));
+        let diagonal_first = state.pair.diagonal_first;
+        state.preparation.cancel();
+        if let Some(draft) = &mut state.pair.draft {
+            draft.points = extended(&draft.points, at, diagonal_first);
+            match draft.switch_layer(next) {
+                Ok(()) => out.switch_layer = Some(draft.current_layer().to_owned()),
+                Err(error) => out.error = Some(error),
+            }
         }
         return out;
     }
@@ -525,7 +658,7 @@ pub(super) fn interact(
             Ok((pair, start, clearance_nm)) => {
                 let points = vec![start.midpoint()];
                 state.pair.drop_draft();
-                state.pair.draft = Some(Draft { source, layer: layer.to_owned(), pair, start, points, clearance_nm });
+                state.pair.draft = Some(Draft { source, layer: layer.to_owned(), changes: Vec::new(), pair, start, points, clearance_nm });
             }
             Err(error) => out.error = Some(error),
         }
@@ -567,7 +700,7 @@ pub(super) fn interact(
 pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardView<'_>, state: &mut State, active: Option<&str>) {
     let rect = response.rect;
     let Some(draft) = &state.pair.draft else { return };
-    if state.preparation.committing() || Some(draft.layer.as_str()) != active {
+    if state.preparation.committing() || Some(draft.current_layer()) != active {
         return;
     }
     if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point)) {
@@ -586,11 +719,7 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     if state.preparation.request(command, active.map(str::to_owned), (state.width_nm, state.via_diameter_nm, state.via_drill_nm), false).is_err() {
         return;
     }
-    let shown = state.preparation.ready_report().and_then(|report| {
-        let report = &report["route_pair"];
-        let points = |member: &str| serde_json::from_value::<Vec<Point>>(report[member]["points"].clone()).ok();
-        Some(Shown { params: params.clone(), positive: points("positive")?, negative: points("negative")?, width_nm: report["width_nm"].as_i64()? })
-    });
+    let shown = state.preparation.ready_report().and_then(|report| Shown::from_report(params.clone(), &report["route_pair"]));
     let pair = &mut state.pair;
     pair.requested = Some(params);
     if shown.is_some() {
@@ -598,24 +727,23 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     }
 }
 
-/// Paint the draft: both tracks of the latest validated preview with their clearance halo
-/// (dimmed while a newer request is pending or was refused), the centerline guide, markers on
-/// the start and end pads, and the routing crosshair at the target. Before a route starts, only
-/// the crosshair follows the pointer.
+/// Paint the draft: both tracks of the latest validated preview with their clearance halo, each
+/// section in its layer's colour, and its via pairs (all dimmed while a newer request is pending
+/// or was refused), the centerline guide, markers on the start and end pads, and the routing
+/// crosshair at the target. Before a route starts, only the crosshair follows the pointer.
 pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camera, view: BoardView<'_>, state: &State, appearance: &Appearance) {
     let rect = response.rect;
     let anchor = menu_anchor(response);
     let pointer = anchor.or_else(|| response.hover_pos()).filter(|point| rect.contains(*point));
     let pair = &state.pair;
     if let Some(draft) = &pair.draft {
-        let color = layer_color(view, appearance, &draft.layer);
         if let Some(shown) = &pair.shown {
             let current = Some(&shown.params) == pair.requested.as_ref() && state.preparation.refusal().is_none();
             let dimmed = pcbcraft_chrome::board::deferred_preview_painter(painter);
             let p = if current { painter } else { &dimmed };
             let width = width_px(camera, rect, shown.width_nm);
             let clearance = width_px(camera, rect, draft.clearance_nm);
-            for track in [&shown.positive, &shown.negative] {
+            for (_, track) in &shown.sections {
                 for segment in track.windows(2) {
                     pcbcraft_chrome::board::routing_clearance(
                         p,
@@ -625,10 +753,22 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
                     );
                 }
             }
-            for track in [&shown.positive, &shown.negative] {
+            for (layer, track) in &shown.sections {
+                let color = layer_color(view, appearance, layer);
                 for segment in track.windows(2) {
                     pcbcraft_chrome::board::track(p, [camera.screen(segment[0], rect), camera.screen(segment[1], rect)], width, color, false, true);
                 }
+            }
+            for at in &shown.vias {
+                pcbcraft_chrome::board::via(
+                    p,
+                    camera.screen(*at, rect),
+                    width_px(camera, rect, shown.via_diameter_nm) / 2.,
+                    width_px(camera, rect, shown.via_drill_nm) / 2.,
+                    false,
+                    true,
+                    None,
+                );
             }
         }
         let target = pair.target.as_ref().map_or_else(|| Target::Free(*draft.points.last().unwrap_or(&draft.start.midpoint())), Clone::clone);

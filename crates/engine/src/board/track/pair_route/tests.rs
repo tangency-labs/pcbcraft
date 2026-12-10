@@ -309,3 +309,180 @@ fn refuses_a_track_inside_its_net_class_edge_clearance() {
     assert!(error.contains("positive track") && error.contains("6000000 nm edge clearance"), "{error}");
     assert_eq!(f.s.revision(), revision);
 }
+
+/// A centerline vertex as a `layer_changes` row: the via pair at `at` takes both tracks to `layer`.
+fn change(at: usize, layer: Uuid) -> Value {
+    json!({"at": at, "layer": layer})
+}
+
+/// The request without `layer_changes`, the shape before layer changes existed, still routes
+/// on one layer: no vias, one section per member on `layer`, and lengths with no barrels.
+#[test]
+fn a_request_without_layer_changes_places_no_vias() {
+    let mut f = fixture();
+    let reply = route(&mut f.s, request(&f, &[p(7 * MM, 6 * MM), p(23 * MM, 6 * MM)])).unwrap();
+    let report = &reply["route_pair"];
+    assert_eq!(report["vias"], json!([]));
+    assert_eq!(report["end_layer"], json!(f.layer));
+    assert!(report["via_diameter_nm"].is_null());
+    for member in ["positive", "negative"] {
+        let row = &report[member];
+        assert_eq!(row["via_ids"], json!([]), "{member}");
+        assert_eq!(row["sections"].as_array().unwrap().len(), 1, "{member}");
+        assert_eq!(row["sections"][0]["layer"], json!(f.layer), "{member}");
+        assert_eq!(row["sections"][0]["points"], row["points"], "{member}");
+        assert_eq!(row["barrel_nm"], 0, "{member}");
+        assert_eq!(row["with_vias_nm"], row["length_nm"], "{member}");
+    }
+    assert!(f.s.project().unwrap().board.vias.is_empty());
+}
+
+/// Front to back and back to front through two through-via pairs (#85): each pair sits on its
+/// centerline vertex, symmetric about the centerline and perpendicular to it, a via diameter
+/// plus the clearance between the nets apart. The tracks step out to the vias at 45° and run on
+/// the back between the pairs. Each member's length counts both barrels as `pcb.measure_routes`
+/// does, the symmetric route has no skew, and one Undo removes tracks and vias alike.
+#[test]
+fn routes_through_a_via_pair_to_the_back_layer_and_back() {
+    let mut f = fixture();
+    let board = view(&f.s).target.board;
+    crate::board::power::tests::command::drop_command::known_thickness(&mut f.s, board);
+    let [front, back] = [copper_layers(&f.s)[0], copper_layers(&f.s)[1]];
+    assert_eq!(front, f.layer);
+    let before = f.s.snapshot().unwrap();
+    let revision = f.s.revision();
+    let mut params = request(&f, &[p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(18 * MM, 6 * MM), p(23 * MM, 6 * MM)]);
+    params["end_positive"] = f.end[0].clone();
+    params["end_negative"] = f.end[1].clone();
+    params["layer_changes"] = json!([change(1, back), change(2, front)]);
+    let reply = route(&mut f.s, params).unwrap();
+    assert_eq!(f.s.revision(), revision + 1, "tracks and vias are one edit");
+    let report = &reply["route_pair"];
+    assert_eq!(report["end_layer"], json!(front));
+    assert_eq!(report["via_diameter_nm"], DEFAULT_VIA_DIAMETER_NM, "the board's preferred via size");
+    assert_eq!(report["via_drill_nm"], DEFAULT_VIA_DRILL_NM);
+    let clearance = report["clearance_nm"].as_i64().unwrap();
+    let vias = report["vias"].as_array().unwrap();
+    assert_eq!(vias.len(), 2);
+    for (via, x_mm, from, to) in [(&vias[0], 12, front, back), (&vias[1], 18, back, front)] {
+        let positive: Point = serde_json::from_value(via["positive"]["at"].clone()).unwrap();
+        let negative: Point = serde_json::from_value(via["negative"]["at"].clone()).unwrap();
+        // Symmetric about the centerline y = 6 mm, on the perpendicular through its vertex.
+        assert_eq!((positive.x_nm, negative.x_nm), (x_mm * MM, x_mm * MM), "{via}");
+        assert_eq!(positive.y_nm + negative.y_nm, 12 * MM, "{via}");
+        assert!(positive.y_nm < 6 * MM, "the positive via is on the positive track's side");
+        let pitch = via["pitch_nm"].as_i64().unwrap();
+        assert_eq!(pitch, negative.y_nm - positive.y_nm);
+        assert!(pitch - DEFAULT_VIA_DIAMETER_NM >= clearance, "vias {pitch} nm apart keep the {clearance} nm clearance");
+        assert_eq!((via["from_layer"].clone(), via["to_layer"].clone()), (json!(from), json!(to)));
+        assert_eq!(via["span"]["kind"], "through");
+        let mut span = [via["span"]["from"].as_str().unwrap().to_owned(), via["span"]["to"].as_str().unwrap().to_owned()];
+        span.sort();
+        let mut copper = [front.to_string(), back.to_string()];
+        copper.sort();
+        assert_eq!(span, copper, "a through via spans both copper layers");
+        assert_eq!(via["barrel_nm"], 1_550_000);
+        for member in ["positive", "negative"] {
+            assert!(via[member]["id"].is_string(), "{via}");
+        }
+    }
+    for member in ["positive", "negative"] {
+        let row = &report[member];
+        let layers: Vec<Value> = row["sections"].as_array().unwrap().iter().map(|section| section["layer"].clone()).collect();
+        assert_eq!(layers, [json!(front), json!(back), json!(front)], "{member}");
+        assert_eq!(row["via_ids"].as_array().unwrap().len(), 2, "{member}");
+        assert_eq!(row["barrel_nm"], 3_100_000, "{member}: two barrels");
+        let length = row["length_nm"].as_i64().unwrap();
+        assert_eq!(row["with_vias_nm"], length + 3_100_000, "{member}");
+        let path = &row["routed"]["path"];
+        assert_eq!(path["status"], "measured", "{member}: {path}");
+        assert!((path["with_vias_nm"].as_i64().unwrap() - (length + 3_100_000)).abs() <= 4, "{member}: {path}");
+    }
+    assert_eq!(report["skew_nm"], 0, "the symmetric route has no skew");
+    let gap = &report["coupled"]["gap_nm"];
+    assert!(gap["min"].as_i64() >= Some(200_000) && gap["max"].as_i64() <= Some(200_002), "{gap}");
+    let project = f.s.project().unwrap();
+    assert_eq!(project.board.vias.len(), 4);
+    assert!(project.board.vias.iter().all(|via| via.diameter_nm == DEFAULT_VIA_DIAMETER_NM && via.drill_nm == DEFAULT_VIA_DRILL_NM));
+    assert!(project.board.tracks.iter().any(|track| track.layer == back));
+
+    f.s.apply("edit.undo", &Value::Null).unwrap();
+    let project = f.s.project().unwrap();
+    assert_eq!(project.board.tracks, before.board.tracks, "one Undo removes every track");
+    assert_eq!(project.board.vias, before.board.vias, "and every via");
+}
+
+/// A via pair needs straight centerline on each side to step the tracks out to its pitch:
+/// a segment too short for a 1 mm via is refused, naming the vertex and the segment.
+#[test]
+fn refuses_a_via_pair_without_room_for_its_pitch() {
+    let mut f = fixture();
+    let back = copper_layers(&f.s)[1];
+    let revision = f.s.revision();
+    let mut params = request(&f, &[p(7 * MM, 6 * MM), p(7_300_000, 6 * MM), p(23 * MM, 6 * MM)]);
+    params["layer_changes"] = json!([change(1, back)]);
+    params["via_diameter_nm"] = json!(MM);
+    params["via_drill_nm"] = json!(500_000);
+    let error = route(&mut f.s, params).unwrap_err();
+    assert!(error.contains("via pair at centerline point 1") && error.contains("1200000 nm via pitch") && error.contains("segment 0"), "{error}");
+    assert_eq!(f.s.revision(), revision);
+}
+
+/// The request for `centerline` with `layer_changes`, and with the end pads when `end` is set.
+fn with_changes(f: &Fixture, centerline: &[Point], changes: Value, end: bool) -> Value {
+    let mut params = request(f, centerline);
+    params["layer_changes"] = changes;
+    if end {
+        params["end_positive"] = f.end[0].clone();
+        params["end_negative"] = f.end[1].clone();
+    }
+    params
+}
+
+/// No via spans a layer that is not copper, a change must leave the current layer, a via
+/// pair needs the centerline to run straight on through it, and a change at the last point
+/// cannot also fan out to end pads. Each is refused by name with the board unchanged.
+#[test]
+fn refuses_layer_changes_no_via_pair_can_make() {
+    let mut f = fixture();
+    let [front, back] = [copper_layers(&f.s)[0], copper_layers(&f.s)[1]];
+    let silk = view(&f.s).setup().unwrap().layers().iter().find(|layer| layer.purpose != crate::board::setup::LayerPurpose::Copper).unwrap().id;
+    let before = f.s.snapshot().unwrap();
+    let straight = [p(7 * MM, 6 * MM), p(15 * MM, 6 * MM), p(23 * MM, 6 * MM)];
+    let bend = [p(7 * MM, 6 * MM), p(15 * MM, 6 * MM), p(15 * MM, 12 * MM)];
+    let cases = [
+        (with_changes(&f, &straight, json!([change(1, silk)]), false), "no via spans"),
+        (with_changes(&f, &straight, json!([change(1, front)]), false), "layer change 1 must move to a copper layer other than"),
+        (with_changes(&f, &bend, json!([change(1, back)]), false), "the centerline turns there"),
+        (with_changes(&f, &straight, json!([change(2, back)]), true), "cannot also fan out to end pads"),
+        (with_changes(&f, &straight, json!([change(2, back), change(1, front)]), false), "layer change 2 is at vertex 1"),
+    ];
+    for (params, expected) in cases {
+        let error = route(&mut f.s, params).unwrap_err();
+        assert!(error.contains(expected), "expected {expected:?}: {error}");
+    }
+    assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+}
+
+/// A change at the last centerline point ends both tracks on their vias on the new layer, ready
+/// to continue there; the dry run reports the vias without IDs and edits nothing.
+#[test]
+fn a_change_at_the_last_point_ends_on_the_via_pair() {
+    let mut f = fixture();
+    let back = copper_layers(&f.s)[1];
+    let before = f.s.snapshot().unwrap();
+    let mut params = request(&f, &[p(7 * MM, 6 * MM), p(15 * MM, 6 * MM)]);
+    params["layer_changes"] = json!([change(1, back)]);
+    params["dry_run"] = json!(true);
+    let reply = route(&mut f.s, params).unwrap();
+    let report = &reply["route_pair"];
+    assert_eq!(report["end_layer"], json!(back));
+    let via = &report["vias"][0];
+    assert!(via["positive"]["id"].is_null() && via["negative"]["id"].is_null(), "a dry run lists no IDs");
+    for member in ["positive", "negative"] {
+        let end = *points(&reply, member).last().unwrap();
+        assert_eq!(json!(end), via[member]["at"], "{member} ends on its via");
+        assert_eq!(report[member]["sections"].as_array().unwrap().len(), 1);
+    }
+    assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+}
