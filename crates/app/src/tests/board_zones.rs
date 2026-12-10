@@ -814,3 +814,53 @@ fn zone_unconnected_island_checkbox_commits_once_and_undoes() {
     h.run();
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
+
+/// The minimum width checkbox enables the option at 0.1 mm and its length field edits it. A
+/// width above the spoke width shows the spoke warning beside the field, and Undo restores the
+/// exact bytes, which never carry the option while it is off.
+#[test]
+fn zone_minimum_width_enables_edits_and_undoes() {
+    let mut h = fixture();
+    draw(&mut h, true);
+    let edge = at(&h, 5_080_000, 0);
+    click_canvas_at(&mut h, edge);
+    h.state_mut().views.active.board.properties_collapsed = false;
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    let width = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().boards().next().unwrap().zones()[0].options.min_width_nm;
+    assert_eq!(width(&h), 0);
+    h.get_by_role_and_label(Role::CheckBox, "Minimum width").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(Role::CheckBox, "Minimum width").click();
+    h.run();
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(width(&h), 100_000);
+    h.get_by_role_and_label(Role::TextInput, "Minimum width").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, "Minimum width").click();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, "Minimum width").type_text("0.15 mm");
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert_eq!(width(&h), 150_000);
+    assert_eq!(h.state().session.revision(), revision + 2);
+    let warning = pcbcraft_engine::board::zones::SettingWarning::MinWidthExceedsSpokeWidth.message();
+    assert!(h.query_by_label(warning).is_none(), "0.15 mm keeps the 0.3 mm spokes");
+    h.get_by_role_and_label(Role::TextInput, "Minimum width").click();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, "Minimum width").type_text("0.4 mm");
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(width(&h), 400_000);
+    assert!(h.query_by_label(warning).is_some(), "0.4 mm removes the 0.3 mm spokes");
+    for _ in 0..3 {
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run();
+    }
+    assert_eq!(width(&h), 0);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
