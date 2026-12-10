@@ -1317,7 +1317,8 @@ fn list_commands_search_ranks_synonyms_and_expands_top_k_schemas() {
         ("ratnest", "pcb.placement_report"),
         ("airwire", "pcb.placement_report"),
         ("drc", "pcb.check_design"),
-        ("gerber", "pcb.export_fabrication"),
+        ("gerber export", "pcb.export_fabrication"),
+        ("gerber connectivity", "pcb.check_fabrication_connectivity"),
         ("ripup", "pcb.unroute_connection"),
     ] {
         let reply = call(&mut s, "list_commands", json!({"filter": query, "detail": false}));
