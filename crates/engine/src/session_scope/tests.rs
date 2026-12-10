@@ -268,6 +268,17 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 }
                 continue;
             }
+            board::route_length::MEASURE_SIGNAL_PATH => {
+                // A read: both hosts give the same lookup refusal, never a scope refusal;
+                // the measured runs are in board::route_length::signal_path::tests.
+                let params = json!({"from":{"footprint":"footprint-2","pad":"1"},"to":{"footprint":"footprint-3","pad":"2"}});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             board::power::VOLTAGE_DROP_CONTEXT => {
                 let params = json!({"board":board,"track":uuid::Uuid::from_u128(42)});
                 let expected = control.execute(id, &params).unwrap_err();
