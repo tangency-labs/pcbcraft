@@ -143,6 +143,7 @@ fn contact_previews_index_once_per_gesture() {
         id: id(2 * SELECTED),
         net_assignment: None,
         locked: false,
+        stitch_group: None,
         protection: None,
         at: via_at,
         diameter_nm: DEFAULT_VIA_DIAMETER_NM,
