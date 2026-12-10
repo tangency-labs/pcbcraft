@@ -91,16 +91,29 @@ review budget, is refused the same way. Manufacturing lists the layers as
 **Top assembly** and
 **Bottom assembly** and draws them with the bare-board files.
 
+Pass a saved output recipe UUID as `recipe` instead of `configuration` (the two
+cannot be combined) to select the files and capture the current project without
+editing it. `execute` then also returns `fabrication.run` with capture
+provenance. Each Gerber in the run (including Gerber X3 assembly layers when
+`assembly_layers` is true) includes `.CreationDate` and `.ProjectId`; a recipe
+with Gerber layers or assembly layers requires an RFC 4122 version 1 or 4
+project UUID, while drill-only recipes without assembly layers do not have this
+requirement. When `assembly_layers` is true, the saved recipe package is read
+back through the Manufacturing reader the same way as an inline configuration
+before anything is returned. In a `--read-only` session a missing zone fill is
+poured in memory before the capture, as for an inline configuration. See
+[captured recipe runs](../design/multiboard-assembly-and-outputs.md#captured-fabrication-recipe-runs).
 The manifest matches the `manifest.json` embedded in the fabrication ZIP for the
 same capture: `generator_version` and ordered `files` records with `name`,
 `size_bytes` and lowercase hexadecimal `sha256` of the uncompressed UTF-8 bytes.
-It lists the generated files. An explicit configuration also sets
-`selected_outputs: true`, so Manufacturing checks the included files without
+It lists the generated files. An explicit `configuration` or saved `recipe` also
+sets `selected_outputs: true`, so Manufacturing checks the included files without
 requiring all files in the default set. Clients that used
 `fabrication.manifest.archive` must adapt: the outer ZIP name, size and digest are
 no longer reported. Member records are independent of the ZIP filename. They
-support byte checks. Source identity and design-check freshness are unavailable. See
-[desktop/browser publication limits](../editor-guide.md).
+support byte checks. Source identity and design-check freshness are reported in
+`fabrication.run` for saved `recipe` runs and remain unavailable on default or
+inline-`configuration` runs. See [desktop/browser publication limits](../editor-guide.md).
 
 ## Review a fabrication ZIP
 
