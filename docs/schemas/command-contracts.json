@@ -8013,6 +8013,11 @@
     "pcb.export_fabrication": {
       "params": {
         "additionalProperties": false,
+        "if": {
+          "required": [
+            "recipe"
+          ]
+        },
         "properties": {
           "board": {
             "format": "uuid",
@@ -8199,9 +8204,23 @@
                 "type": "object"
               }
             ]
+          },
+          "recipe": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
           }
         },
         "required": [],
+        "then": {
+          "properties": {
+            "configuration": {
+              "type": "null"
+            }
+          }
+        },
         "type": "object"
       }
     },
@@ -9470,6 +9489,31 @@
           }
         },
         "required": [],
+        "type": "object"
+      }
+    },
+    "pcb.match_block_targets": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "footprints": {
+            "items": {
+              "pattern": "^footprint-[1-9][0-9]*$",
+              "type": "string"
+            },
+            "maxItems": 256,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "footprints"
+        ],
         "type": "object"
       }
     },
