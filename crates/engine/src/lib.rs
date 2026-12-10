@@ -219,6 +219,7 @@ enum ParamKind {
     FootprintMapping,
     FootprintId,
     FootprintIds,
+    BlockFootprintIds,
     PartIds,
     ResolveExistingFootprints,
     BoardRotation,
@@ -705,6 +706,13 @@ impl ParamKind {
                 json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":{"type":"string","pattern":"^component-[1-9][0-9]*$"}})
             }
             Self::FootprintIds => json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":Self::FootprintId.schema()}),
+            Self::BlockFootprintIds => json!({
+                "type":"array",
+                "minItems":1,
+                "maxItems":board::replication::MAX_SOURCE_PARTS,
+                "uniqueItems":true,
+                "items":Self::FootprintId.schema()
+            }),
             Self::ResolveExistingFootprints => json!({"type":"boolean"}),
             Self::SymbolId => json!({"type": "string", "pattern": "^symbol-[1-9][0-9]*$"}),
             Self::FootprintDefinition => {
@@ -1336,6 +1344,16 @@ impl ParamKind {
             {
                 Ok(())
             }
+            Self::BlockFootprintIds
+                if value.as_array().is_some_and(|ids| {
+                    !ids.is_empty()
+                        && ids.len() <= board::replication::MAX_SOURCE_PARTS
+                        && ids.iter().all(|id| Self::FootprintId.validate(id).is_ok())
+                        && ids.iter().filter_map(Value::as_str).collect::<std::collections::BTreeSet<_>>().len() == ids.len()
+                }) =>
+            {
+                Ok(())
+            }
             Self::PartIds if board::assignment::component_ids(value).is_some() => Ok(()),
             Self::ResolveExistingFootprints if value.is_boolean() => Ok(()),
             Self::PadNumber if matches!(value.as_u64(), Some(1 | 2)) => Ok(()),
@@ -1391,6 +1409,7 @@ impl ParamKind {
             Self::FootprintId => Err("must identify a placed footprint"),
             Self::PartIds => Err("must contain unique component IDs within the symbol limit"),
             Self::FootprintIds => Err("must contain unique placed footprint IDs within the symbol limit"),
+            Self::BlockFootprintIds => Err("must contain 1 to 256 unique placed footprint IDs"),
             Self::ResolveExistingFootprints => Err("must be a boolean"),
             Self::PadNumber => Err("must be physical pad 1 or 2"),
             Self::PadAddress => Err("must give a footprint ID and a pad number on the addressed board"),
@@ -3590,6 +3609,20 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::replication::MATCH_BLOCK_TARGETS,
+        title: "Match Block Targets",
+        summary: "Find other copies of a source block of placed footprints by accepted parts and connectivity, without editing. Each target grows from one anchored group and lists its decided part pairs, any remaining source parts (unconnected or tied only by shared nets) as undecided, and pairs the connectivity could exchange.",
+        params: &[
+            BOARD,
+            Param {
+                required: true,
+                name: "footprints",
+                summary: "Unique placed footprint IDs of the source block, at most 256",
+                kind: ParamKind::BlockFootprintIds,
+            },
+        ],
+    },
+    Command {
         id: board::class_rules::ROUTE_RULES,
         title: "Inspect Routing Rules",
         summary: "Inspect scoped net-class routing defaults, hard limits, origins and conflicts at a current copper contact.",
@@ -5456,6 +5489,7 @@ impl Session {
             | REFILL_ZONES
             | UNFILL_ZONES
             | board::fill::INSPECT_FILL
+            | board::replication::MATCH_BLOCK_TARGETS
             | board::class_rules::ROUTE_RULES
             | board::region::INSPECT_REGION
             | board::power::TRACK_CAPACITY
@@ -5815,6 +5849,10 @@ impl Session {
         if id == board::class_rules::ROUTE_RULES {
             self.validate_project_command(id, params)?;
             return self.route_rule_query(params);
+        }
+        if id == board::replication::MATCH_BLOCK_TARGETS {
+            self.validate_project_command(id, params)?;
+            return self.match_block_targets(params);
         }
         if id == board::region::INSPECT_REGION {
             self.validate_project_command(id, params)?;
@@ -6294,18 +6332,18 @@ impl Session {
     }
 
     /// Check catalog parameters, board identity and availability without generating query data
-    /// or changing the session. Layer-group inspection, output-recipe edits and reference-rename
-    /// previews read or store only metadata and identity, and the assembly check does not
-    /// interpret stored copper arcs or teardrops (it reads package definitions with their
-    /// orientation statements, the board's silkscreen settings, and placements with their
-    /// references and positions), so they can run regardless of copper geometry. Track capacity
-    /// reads the arc-aware copper presentation, which accounts for circular arcs, so it also
-    /// runs on arc boards; design checking, zone refill, removal and status, arc transforms,
-    /// explicit item moves and board clipboard support circular tracks the same way. All still
-    /// refuse active teardrops. Track merge and unroute refuse active teardrops at admission for
-    /// both preview and apply. Fabrication checks its copper support in the writer because a
-    /// configured run can leave copper out. State-specific setup diagnostics remain with
-    /// handlers.
+    /// or changing the session. Layer-group inspection, output-recipe edits and reference-rename previews
+    /// read or store only metadata and identity, the assembly check does not interpret stored copper arcs or teardrops (it
+    /// reads package definitions with their orientation statements, the board's silkscreen
+    /// settings, and placements with their references and positions), and block matching reads
+    /// only accepted parts, pins, nets and baseline references, so they can run regardless
+    /// of copper geometry. Track capacity reads the arc-aware copper presentation, which accounts
+    /// for circular arcs, so it also runs on arc boards; design checking, zone refill, removal
+    /// and status, arc transforms, explicit item moves and board clipboard support circular tracks
+    /// the same way. All still refuse active teardrops. Track merge and unroute refuse active
+    /// teardrops at admission for both preview and apply. Fabrication checks its copper support in
+    /// the writer because a configured run can leave copper out. State-specific setup diagnostics
+    /// remain with handlers.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
@@ -6319,6 +6357,7 @@ impl Session {
                     | EXPORT_ASSEMBLY
                     | PREVIEW_REFERENCE_RENAME
                     | board::reference_check::CHECK
+                    | board::replication::MATCH_BLOCK_TARGETS
             );
         if check_copper_geometry
             && !matches!(
@@ -6403,6 +6442,7 @@ impl Session {
                 | REFILL_ZONES
                 | UNFILL_ZONES
                 | board::fill::INSPECT_FILL
+                | board::replication::MATCH_BLOCK_TARGETS
                 | board::class_rules::ROUTE_RULES
                 | board::region::INSPECT_REGION
                 | board::power::TRACK_CAPACITY
@@ -6867,6 +6907,9 @@ impl Session {
             }
             board::class_rules::ROUTE_RULES => {
                 self.route_rule_query(params)?;
+            }
+            board::replication::MATCH_BLOCK_TARGETS => {
+                self.match_block_targets(params)?;
             }
             board::power::TRACK_CAPACITY => {
                 self.track_capacity_query(params)?;
