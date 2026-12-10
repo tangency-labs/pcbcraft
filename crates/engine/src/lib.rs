@@ -3972,6 +3972,12 @@ const CATALOG: &[Command] = &[
                 summary: "Assembly variant UUID from project.inspect_variants; absent or null exports Base",
                 kind: ParamKind::VariantSelection,
             },
+            Param {
+                name: "assembly_profile",
+                required: false,
+                summary: "UUID of a profile the board adopts; the placement file uses its adopted revision's corrections, as pcb.preview_assembly_profile shows them; absent writes generic rows",
+                kind: ParamKind::AssemblyProfileId,
+            },
         ],
     },
     Command {
