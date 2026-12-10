@@ -385,7 +385,7 @@ fn stitch_groups_and_multi_layer_zones_round_trip_together() {
 fn stitch_groups_coexist_with_zone_min_widths() {
     let mut s = routed_fixture();
     let vias = place_vias(&mut s, 2, 0);
-    let group = Uuid::from_u128(0x6975_77);
+    let group = Uuid::from_u128(0x0069_7577);
     let zone = add_multi_layer_zone(&mut s);
     let layers = s.project().unwrap().board.zones.iter().find(|z| z.id == zone).unwrap().layers.clone();
     let narrowed = crate::board::zones::Options { connection: crate::board::zones::Connection::Solid, min_width_nm: 150_000, ..Default::default() };
