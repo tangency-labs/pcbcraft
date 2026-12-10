@@ -162,7 +162,9 @@ impl Plot {
                 }
                 self.copper = copper_number(r);
             }
-            r if ["%TF.GenerationSoftware,", "%TA.", "%TO.", "%TD"].iter().any(|prefix| r.starts_with(prefix))
+            r if ["%TF.GenerationSoftware,", "%TF.CreationDate,", "%TF.ProjectId,", "%TA.", "%TO.", "%TD"]
+                .iter()
+                .any(|prefix| r.starts_with(prefix))
                 && r[1..].strip_suffix("*%").is_some_and(|attribute| !attribute.contains(['*', '%'])) =>
             {
                 if r.starts_with("%TA.AperFunction,") || r == "%TD.AperFunction*%" || r == "%TD*%" {

@@ -8,6 +8,14 @@ use std::sync::{
 
 pub(super) type Slot = Arc<OnceLock<Result<Arc<Fill>, String>>>;
 
+/// Derived copper-pour state frozen at one instant so a captured run cannot observe
+/// subsequent live repours, completions or removals on the shared session cache.
+#[derive(Clone, Debug)]
+pub(crate) enum CapturedZoneFill {
+    Disabled,
+    Enabled(Option<Result<Arc<Fill>, String>>),
+}
+
 /// Identity of captured fill work, without retaining material or an obsolete slot.
 #[derive(Clone, Debug)]
 pub(crate) struct SlotStamp {
@@ -125,6 +133,16 @@ impl BoardView<'_> {
     pub fn filled_zones(self) -> Option<Result<Arc<Fill>, String>> {
         let cache = self.project().board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.current_result(self.project()).cloned()
+    }
+
+    /// Snapshot derived pour state under one lock acquisition for immutable consumers.
+    pub(crate) fn capture_zone_fill(self) -> CapturedZoneFill {
+        let cache = self.project().board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.suppressed {
+            CapturedZoneFill::Disabled
+        } else {
+            CapturedZoneFill::Enabled(cache.matches(self.project()).then(|| cache.slot.get().cloned()).flatten())
+        }
     }
 
     /// Observe explicit pour/unfill authority and current fill together, without starting work
