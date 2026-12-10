@@ -504,6 +504,65 @@ Filled copper does not yet act as a pickup target, and routing does not predict
 islands that a new route would cut below the zone's minimum area or thermal
 spokes it would remove; the design check reports those after placement.
 
+## Differential pairs
+
+`pcb.route_pair` routes both tracks of a saved
+[differential pair](../formats/net-registry-storage.md#differential-pair-records) along one
+centerline you give, in one undo step. It does not search for a path: the centerline is the
+route, and the command turns it into two coupled tracks and checks them.
+
+```json
+{"command": "pcb.route_pair", "params": {
+  "pair": "<pair UUID>", "layer": "<copper layer UUID>",
+  "centerline": [{"x_nm": 7000000, "y_nm": 6000000}, {"x_nm": 23000000, "y_nm": 6000000}],
+  "width_nm": 200000, "gap_nm": 200000,
+  "start_positive": {"footprint": "footprint-1", "pad": "2"},
+  "start_negative": {"footprint": "footprint-2", "pad": "2"},
+  "end_positive": {"footprint": "footprint-3", "pad": "1"},
+  "end_negative": {"footprint": "footprint-4", "pad": "1"},
+  "dry_run": true, "expected_revision": 12
+}}
+```
+
+- **Coupled run.** The centerline runs between the two tracks, horizontally, vertically or at
+  45°, and turns by 45° or 90° at a vertex. Each track is offset half a pitch
+  (`width_nm + gap_nm`, centre to centre) to one side. At a bend the track vertex is the mitre
+  point of its two offset lines, so both the inner and the outer track stay exactly one pitch
+  apart on every segment; a 90° bend made of two 45° corners keeps the gap constant. Offset
+  vertices round to whole nanometres away from the centerline, never closer.
+- **Sides.** The positive track takes the side that keeps both fans shortest;
+  `positive_side` reports it, looking along the centerline from its first point on screen.
+- **Fan-in and fan-out.** Each track joins its start pad centre in at most two segments, a 45°
+  leg and a straight one, ordered so the fan turns least into the coupled run. With
+  `end_positive` and `end_negative` (both or neither) the tracks fan out to those pads the same
+  way; without them the tracks end at the centerline's last point.
+
+The command refuses, with the board, revision and history unchanged:
+
+- a pad that is missing, has no copper on `layer`, or is not on its member's net (the
+  parameter, pad, part reference and both nets are named);
+- `gap_nm` below the clearance between the pair's two nets, as DRC resolves it from the board
+  rules and net classes;
+- a centerline segment off the 45° grid, a turn sharper than 90°, a centerline that crosses
+  itself, or a bend too tight for the pitch (the segment and the centerline length it needs);
+- a fan that would turn back into the coupled run, or tracks of the pair that come within their
+  clearance of each other;
+- either track coming within clearance of other copper or the board edge, naming the obstacle
+  as `pcb.tune_track_length` does, and copper that would join two nets.
+
+The tracks are then validated together with the same copper job as `pcb.add_tracks`: contacts,
+shorts, net-class track widths and footprint rule areas. The reply's `route_pair` report gives
+each member's `points`, total `length_nm`, `coupled_nm`, `fan_in_nm` at the start and end, the
+new `track_ids` (empty on a dry run) and `routed`: the net's routed length and, with end pads,
+the pad-to-pad path as [`pcb.measure_routes`](route-length.md) measures it on the routed board.
+`coupled.gap_nm` is the measured edge-to-edge gap of the coupled run and `skew_nm` the positive
+minus the negative track length. `dry_run` runs every check and changes nothing.
+
+Live MCP calls plan and validate on the copper worker, like `pcb.tune_track_length`.
+Not yet covered: a canvas tool, layer changes and vias within the pair, routing around
+obstacles, and length matching between the members (tune each net with
+[Length tuning](length-tuning.md)).
+
 ## Measurement
 
 `board_perf walkaround ARTIFACT ENVIRONMENT_JSON ITERATIONS REPORT` times complete

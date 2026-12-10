@@ -281,6 +281,8 @@ per-file or project byte budget returns `cap_exceeded`. Each applied change has
 one Undo step, and none alters
 connectivity or copper. See the
 [native relationship contract](../formats/net-registry-storage.md#differential-pair-records).
+To route both tracks of a saved pair, pass its UUID to `pcb.route_pair`; see
+[Differential pairs](../pcb/route-planning.md#differential-pairs).
 
 ## Explicit net-class rules
 

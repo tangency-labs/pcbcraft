@@ -88,6 +88,8 @@ pub use replace_path::REPLACE_TRACK_PATH;
 pub mod meander;
 mod tune;
 pub use tune::TUNE_TRACK_LENGTH;
+mod pair_route;
+pub use pair_route::ROUTE_PAIR;
 pub mod replacements;
 /// A directly dragged segment retains its source UUID, layer and width.
 #[derive(Clone, Debug, Serialize, Deserialize)]

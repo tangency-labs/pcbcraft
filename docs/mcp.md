@@ -550,6 +550,16 @@ lists each refusal and what it reports. A segment or range too short and a lengt
 limits are refused with a reason too. The reply reports the bumps, the
 length added and the error; see [Length tuning](pcb/length-tuning.md).
 
+`pcb.route_pair` routes both tracks of a saved differential pair along one
+centerline at multiples of 45°, `width_nm` wide and `gap_nm` apart edge to edge,
+fanning each in from `start_positive`/`start_negative` and optionally out to
+`end_positive`/`end_negative`, in one undo step. Bends are mitred so the gap
+stays constant. Pads off the pair's nets, a gap below the clearance between the
+nets, a bend too tight for the pitch and copper or board edge within clearance
+are refused, naming the cause. The reply reports both paths, coupled and fan-in
+lengths and each net's routed length; see
+[Differential pairs](pcb/route-planning.md#differential-pairs).
+
 ## Board regions
 
 `pcb.inspect_region` lists the footprints, pads, tracks, arcs, vias and zones of
