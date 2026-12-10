@@ -65,7 +65,7 @@ pub use board::rules::SET_RULES;
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
     ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS, SET_COPPER_LOCKED,
-    SET_TRACK_WIDTH, SET_VIA_SIZE, UNROUTE_CONNECTION,
+    SET_TRACK_WIDTH, SET_VIA_SIZE, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use board::via_protection::SET_VIA_PROTECTION;
@@ -250,6 +250,8 @@ enum ParamKind {
     ZonePoints,
     ZoneHoles,
     ZoneIds,
+    /// One to 64 unique copper layer UUIDs of one zone.
+    ZoneLayers,
     /// A board rectangle `{min, max}` of bounded points with min no greater than max.
     RegionBounds,
     /// Unique object kinds of a region inspection.
@@ -278,6 +280,7 @@ enum ParamKind {
     TrackPath,
     PreviousRoute,
     TrackWidth,
+    TrackSegmentWidths,
     TrackId,
     TrackIds,
     LayerChanges,
@@ -294,7 +297,25 @@ enum ParamKind {
     TrackReplacements,
     ViaMoves,
     AlignMode,
+    /// Side of a tuned segment its meander bumps rise on.
+    MeanderSide,
+    /// How a tuned segment's meander bumps are chosen and placed.
+    MeanderLayout,
     FootprintPitch,
+    /// Unique symbol IDs on the addressed sheet, at least one.
+    SymbolIds,
+    /// The coordinate a symbol arrangement changes: x or y.
+    SymbolAxis,
+    /// Which coordinate `schematic.align_symbols` lines symbols up on.
+    SymbolAlignAnchor,
+    /// Which part of the row `schematic.distribute_symbols` keeps in place.
+    SymbolDistributeAnchor,
+    /// Positive spacing between symbol origins; the command requires a whole grid multiple.
+    SymbolPitch,
+    /// Distance from the first to the last symbol origin.
+    SymbolSpan,
+    /// Schematic snap spacing for arranging symbols, within the editor's grid range.
+    SchematicGrid,
     BoardSide,
     RuleLength,
     /// A design-check page start in the canonical finding order, from 0.
@@ -550,6 +571,9 @@ impl ParamKind {
             Self::ZoneIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::zones::MAX_ZONES,"uniqueItems":true,"items":Self::DrawingId.schema()})
             }
+            Self::ZoneLayers => {
+                json!({"type":"array","minItems":1,"maxItems":board::zones::MAX_LAYERS,"uniqueItems":true,"items":non_nil_uuid_schema()})
+            }
             Self::FillRegion => {
                 let coordinate = Self::Coordinate.schema();
                 json!({"type":"object","properties":{"min_x_nm":coordinate,"min_y_nm":coordinate,"max_x_nm":coordinate,"max_y_nm":coordinate},"required":["min_x_nm","min_y_nm","max_x_nm","max_y_nm"],"additionalProperties":false})
@@ -604,8 +628,17 @@ impl ParamKind {
                 json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"items":{"type":"object","properties":{"track":{"type":"string","format":"uuid"},"start":point_schema(),"end":point_schema(),"bends":{"type":"array","maxItems":board::track::MAX_PATH_POINTS-2,"items":point_schema()}},"required":["track","start","end"],"additionalProperties":false}})
             }
             Self::AlignMode => json!({"type":"string","enum":ALIGN_MODES}),
+            Self::MeanderSide => json!({"type":"string","enum":board::track::meander::Side::ALL}),
+            Self::MeanderLayout => json!({"type":"string","enum":board::track::meander::Layout::ALL}),
             Self::PlacementDirection => json!({"type":"string","enum":board::near::DIRECTIONS}),
             Self::FootprintPitch => json!({"type":"integer","minimum":1,"maximum":board::transform::MAX_FOOTPRINT_PITCH_NM}),
+            Self::SymbolIds => json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":Self::SymbolId.schema()}),
+            Self::SymbolAxis => json!({"type":"string","enum":schematic::align::AXES}),
+            Self::SymbolAlignAnchor => json!({"type":"string","enum":schematic::align::ALIGN_ANCHORS}),
+            Self::SymbolDistributeAnchor => json!({"type":"string","enum":schematic::align::DISTRIBUTE_ANCHORS}),
+            Self::SymbolPitch => json!({"type":"integer","minimum":1,"maximum":2 * MAX_CENTER_NM}),
+            Self::SymbolSpan => json!({"type":"integer","minimum":0,"maximum":2 * MAX_CENTER_NM}),
+            Self::SchematicGrid => json!({"type":"integer","minimum":schematic::align::MIN_GRID_NM,"maximum":schematic::align::MAX_GRID_NM}),
             Self::BoardSide => json!({"type":"string","enum":["front","back"]}),
             Self::BoardRules => board::rules::schema(),
             Self::HoleSpacing => board::rules::hole_spacing_schema(),
@@ -667,6 +700,9 @@ impl ParamKind {
             Self::ViaArrayCount => json!({"type":"integer","minimum":2,"maximum":board::track::MAX_VIAS}),
             Self::ViaArrayRadius => json!({"type":"integer","minimum":1,"maximum":MAX_CENTER_NM}),
             Self::TrackWidth => json!({"type":"integer","minimum":board::track::MIN_WIDTH_NM,"maximum":board::track::MAX_WIDTH_NM}),
+            Self::TrackSegmentWidths => {
+                json!({"type":"array","minItems":1,"maxItems":board::track::MAX_PATH_POINTS - 1,"items":Self::TrackWidth.schema()})
+            }
             Self::TrackIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})
             }
@@ -1052,6 +1088,14 @@ impl ParamKind {
                 Ok(())
             }
             Self::TrackWidth if value.as_i64().is_some_and(|n| (board::track::MIN_WIDTH_NM..=board::track::MAX_WIDTH_NM).contains(&n)) => Ok(()),
+            Self::TrackSegmentWidths
+                if value.as_array().is_some_and(|values| {
+                    (1..board::track::MAX_PATH_POINTS).contains(&values.len())
+                        && values.iter().all(|width| board::track::segment_width(width).is_some())
+                }) =>
+            {
+                Ok(())
+            }
             Self::TrackIds
                 if value.as_array().is_some_and(|ids| {
                     (1..=board::track::MAX_TRACKS).contains(&ids.len())
@@ -1123,6 +1167,16 @@ impl ParamKind {
                 })
                 .map(|_| ())
                 .ok_or("must contain 1–256 unique non-nil zone UUIDs"),
+            Self::ZoneLayers => value
+                .as_array()
+                .filter(|ids| {
+                    !ids.is_empty()
+                        && ids.len() <= board::zones::MAX_LAYERS
+                        && ids.iter().all(|id| Self::DrawingId.validate(id).is_ok())
+                        && ids.iter().filter_map(Value::as_str).collect::<std::collections::BTreeSet<_>>().len() == ids.len()
+                })
+                .map(|_| ())
+                .ok_or("must contain 1–64 unique non-nil copper layer UUIDs"),
             Self::ArcIds => value
                 .as_array()
                 .filter(|ids| {
@@ -1335,10 +1389,39 @@ impl ParamKind {
             Self::TrackEnds => Err("must list tracks with a UUID and bounded start and end points"),
             Self::AlignMode if value.as_str().and_then(AlignMode::parse).is_some() => Ok(()),
             Self::AlignMode => Err("must be an alignment mode"),
+            Self::MeanderSide if value.as_str().is_some_and(|side| board::track::meander::Side::ALL.contains(&side)) => Ok(()),
+            Self::MeanderSide => Err("must be left, right or both"),
+            Self::MeanderLayout if value.as_str().is_some_and(|layout| board::track::meander::Layout::ALL.contains(&layout)) => Ok(()),
+            Self::MeanderLayout => Err("must be spread or packed"),
             Self::PlacementDirection if value.as_str().is_some_and(|name| board::near::DIRECTIONS.contains(&name)) => Ok(()),
             Self::PlacementDirection => Err("must be auto, left, right, above or below"),
             Self::FootprintPitch if value.as_i64().is_some_and(|n| (1..=board::transform::MAX_FOOTPRINT_PITCH_NM).contains(&n)) => Ok(()),
             Self::FootprintPitch => Err("requires pitch_nm to be a positive whole number of nanometers within the maximum placement span"),
+            Self::SymbolIds
+                if value.as_array().is_some_and(|ids| {
+                    !ids.is_empty()
+                        && ids.len() <= MAX_SYMBOLS
+                        && ids.iter().all(|id| Self::SymbolId.validate(id).is_ok())
+                        && ids.iter().filter_map(Value::as_str).collect::<std::collections::BTreeSet<_>>().len() == ids.len()
+                }) =>
+            {
+                Ok(())
+            }
+            Self::SymbolIds => Err("must list unique placed symbol IDs"),
+            Self::SymbolAxis if value.as_str().and_then(schematic::align::Axis::parse).is_some() => Ok(()),
+            Self::SymbolAxis => Err("must be x or y"),
+            Self::SymbolAlignAnchor if value.as_str().is_some_and(|name| schematic::align::ALIGN_ANCHORS.contains(&name)) => Ok(()),
+            Self::SymbolAlignAnchor => Err("must be first, last, min, max or center"),
+            Self::SymbolDistributeAnchor if value.as_str().is_some_and(|name| schematic::align::DISTRIBUTE_ANCHORS.contains(&name)) => Ok(()),
+            Self::SymbolDistributeAnchor => Err("must be min, max or center"),
+            Self::SymbolPitch if value.as_i64().is_some_and(|n| (1..=2 * MAX_CENTER_NM).contains(&n)) => Ok(()),
+            Self::SymbolPitch => Err("must be a positive whole number of nanometers within twice the schematic coordinate bounds"),
+            Self::SymbolSpan if value.as_i64().is_some_and(|n| (0..=2 * MAX_CENTER_NM).contains(&n)) => Ok(()),
+            Self::SymbolSpan => Err("must be a whole number of nanometers from zero to twice the schematic coordinate bounds"),
+            Self::SchematicGrid if value.as_i64().is_some_and(|n| (schematic::align::MIN_GRID_NM..=schematic::align::MAX_GRID_NM).contains(&n)) => {
+                Ok(())
+            }
+            Self::SchematicGrid => Err("must be a whole number of nanometers from 10,000 to 25,400,000 (1000 mil), the editor's grid range"),
             Self::LayerChanges => Err("must contain layer changes with a vertex index and a copper layer UUID"),
             Self::ViaDiameter => Err("must be a via pad diameter from 50001 to 10000000 nanometers"),
             Self::ViaDrill => Err("must be a via drill from 50000 to 9999999 nanometers"),
@@ -1349,6 +1432,7 @@ impl ParamKind {
             Self::TrackPath => Err("must contain 2–256 bounded vertices"),
             Self::PreviousRoute => Err("must contain at most 256 bounded vertices"),
             Self::TrackWidth => Err("must be a track width from 10000 to 10000000 nanometers"),
+            Self::TrackSegmentWidths => Err("must contain 1–255 track widths from 10000 to 10000000 nanometers"),
             Self::TrackIds if value.as_array().is_some_and(|ids| ids.len() > board::track::MAX_TRACKS) => Err("must list at most 65536 IDs"),
             Self::TrackIds => Err("must contain unique non-nil track UUIDs"),
             Self::DrawingPoints => Err("must contain 1–2048 bounded vertices"),
@@ -1600,6 +1684,10 @@ impl Command {
     /// intents omit the outer revision, but use the same native parameter declarations.
     /// Cross-parameter rules that a `Param` list cannot express (`dependentRequired`, `allOf`,
     /// `if`/`then`, a top-level `oneOf` of exclusive forms) are added here by command ID.
+    /// Zone commands add their whole-object layer selector: exactly one of `layer` or `layers`
+    /// when adding, at most one when editing.
+    /// `pcb.tune_track_length` takes either `add_length_nm` alone or `target_length_nm` with
+    /// `target` (and optional `from`/`to`).
     fn parameter_schema(&self, omit: Option<&str>) -> Value {
         let included = || self.params.iter().filter(|p| Some(p.name) != omit);
         let mut params: Map<String, Value> = included()
@@ -1632,6 +1720,12 @@ impl Command {
             schema["if"] = json!({"required": ["recipe"]});
             schema["then"] = json!({"properties": {"configuration": {"type": "null"}}});
         }
+        if self.id == board::zones::ADD_ZONE {
+            schema["oneOf"] = board::zones::add_layer_selector();
+        }
+        if self.id == board::zones::SET_ZONE {
+            schema["not"] = board::zones::set_layer_selector();
+        }
         if self.id == no_connect::SET {
             schema["oneOf"] = json!([{"required":["target"]}, {"required":["targets"]}]);
         }
@@ -1642,6 +1736,20 @@ impl Command {
             })));
             schema["if"] = json!({"required":["mode"]});
             schema["then"] = json!({"properties":{"tracks":{"maxItems":board::track::MAX_PATH_POINTS}}});
+        }
+        if self.id == ADD_TRACKS {
+            schema["if"] = json!({"required":["segment_widths_nm"]});
+            schema["then"] = board::track::segment_width_arity_schema();
+        }
+        if self.id == TUNE_TRACK_LENGTH {
+            // An added length alone, or a target length with the net (and optional pads) it measures.
+            let measurement = ["target_length_nm", "target", "from", "to"].map(|key| json!({"required": [key]}));
+            schema["oneOf"] = json!([
+                {"required": ["add_length_nm"], "not": {"anyOf": measurement}},
+                {"required": ["target_length_nm", "target"], "not": {"required": ["add_length_nm"]}}
+            ]);
+            // A measured span names both pads or neither.
+            schema["dependentRequired"] = json!({"from": ["to"], "to": ["from"]});
         }
         schema
     }
@@ -1814,6 +1922,32 @@ pub const MIRROR_ITEMS: &str = "schematic.mirror_items";
 /// Delete a group and its incident connections as one revision and undo step.
 pub const DELETE_ITEMS: &str = "schematic.delete_items";
 const ITEMS: Param = Param { required: true, name: "items", summary: "Symbol and wire IDs from project inspection", kind: ParamKind::Selection };
+const ARRANGED_SYMBOLS: Param =
+    Param { required: true, name: "symbols", summary: "Unique symbol IDs on the addressed sheet, in request order", kind: ParamKind::SymbolIds };
+const ARRANGE_AXIS: Param = Param {
+    required: true,
+    name: "axis",
+    summary: "The coordinate that changes: x moves symbols horizontally, y vertically. Align on x makes a column; distribute on x makes a row.",
+    kind: ParamKind::SymbolAxis,
+};
+const ARRANGE_GRID: Param = Param {
+    required: false,
+    name: "grid_nm",
+    summary: "Snap spacing for the arrangement, as the editor's active schematic grid; default the 1.27 mm (50 mil) schematic grid",
+    kind: ParamKind::SchematicGrid,
+};
+const ARRANGE_DRY_RUN: Param = Param {
+    required: false,
+    name: "dry_run",
+    summary: "Report the planned positions, following objects, pins landing on another pin, wire or label, and connectivity changes, without changing the project or history",
+    kind: ParamKind::Flag,
+};
+const ALLOW_CONNECTIVITY_CHANGE: Param = Param {
+    required: false,
+    name: "allow_connectivity_change",
+    summary: "Commit even when the move joins, splits or renames a net; default false refuses such a move",
+    kind: ParamKind::Flag,
+};
 const MIRROR_AXIS: Param =
     Param { required: true, name: "axis", summary: "horizontal flips left and right; vertical flips top and bottom", kind: ParamKind::MirrorAxis };
 
@@ -3024,6 +3158,69 @@ const CATALOG: &[Command] = &[
         params: &[ITEMS, MIRROR_AXIS, EXPECTED_REVISION],
     },
     Command {
+        id: schematic::align::ALIGN_SYMBOLS,
+        title: "Align Symbols",
+        summary: "Line symbol origins up on one grid coordinate, moving each symbol only along the given axis. Attached wiring stays orthogonal and connected: ground stubs and labels hanging off a pin move with it, a straight pin wire to a T-junction slides the junction along its rail, and other wires stretch. A move that joins, splits or renames a net is refused unless allow_connectivity_change is true. One undo step.",
+        params: &[
+            ARRANGED_SYMBOLS,
+            ARRANGE_AXIS,
+            Param {
+                required: false,
+                name: "anchor",
+                summary: "first or last listed symbol, min or max coordinate, or center (the grid line nearest the middle); default first. Omit when giving at_nm.",
+                kind: ParamKind::SymbolAlignAnchor,
+            },
+            Param {
+                required: false,
+                name: "at_nm",
+                summary: "Explicit target coordinate on the arrangement grid (grid_nm), instead of an anchor",
+                kind: ParamKind::Coordinate,
+            },
+            ARRANGE_GRID,
+            EXPECTED_REVISION,
+            AUTO_HEAL,
+            ARRANGE_DRY_RUN,
+            ALLOW_CONNECTIVITY_CHANGE,
+        ],
+    },
+    Command {
+        id: schematic::align::DISTRIBUTE_SYMBOLS,
+        title: "Distribute Symbols",
+        summary: "Space symbol origins along one axis on the schematic grid, keeping their order. Give pitch_nm for a fixed spacing or span_nm for the first-to-last distance; omit both to spread them evenly over their current extent. Attached wiring follows as for schematic.align_symbols, and a move that changes connectivity is refused unless allow_connectivity_change is true. One undo step.",
+        params: &[
+            Param {
+                required: true,
+                name: "symbols",
+                summary: "Two or more unique symbol IDs on the addressed sheet; ties in position keep this order",
+                kind: ParamKind::SymbolIds,
+            },
+            ARRANGE_AXIS,
+            Param {
+                required: false,
+                name: "pitch_nm",
+                summary: "Spacing between neighbouring symbol origins, a positive multiple of the arrangement grid (grid_nm, default 1.27 mm)",
+                kind: ParamKind::SymbolPitch,
+            },
+            Param {
+                required: false,
+                name: "span_nm",
+                summary: "Distance from the first to the last symbol origin; positions round to the grid. Omit both pitch_nm and span_nm to keep the current extent.",
+                kind: ParamKind::SymbolSpan,
+            },
+            Param {
+                required: false,
+                name: "anchor",
+                summary: "Which end stays in place: min (default) keeps the symbol with the smallest coordinate, max the largest, center the grid line nearest the middle",
+                kind: ParamKind::SymbolDistributeAnchor,
+            },
+            ARRANGE_GRID,
+            EXPECTED_REVISION,
+            AUTO_HEAL,
+            ARRANGE_DRY_RUN,
+            ALLOW_CONNECTIVITY_CHANGE,
+        ],
+    },
+    Command {
         id: DELETE_ITEMS,
         title: "Delete Selected Items",
         summary: "Remove selected no-connect markers (keeping their owners), or symbols, named-net anchors, selected and incident wires and unused components. With an accepted baseline, retain their footprints pending review; otherwise remove them. One undoable edit.",
@@ -3163,11 +3360,17 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::zones::ADD_ZONE,
         title: "Add Zone",
-        summary: "Add an authored copper-zone outline without fill; derived net promotion shares one undo step. Returns the new zone ID as `zone_id`.",
+        summary: "Add an authored copper-zone outline without fill on one copper layer (`layer`) or several (`layers`); derived net promotion shares one undo step. Returns the new zone ID as `zone_id`.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
-            Param { name: "layer", required: true, summary: "Copper layer UUID", kind: ParamKind::DrawingId },
+            Param { name: "layer", required: false, summary: "Copper layer UUID; give layer or layers", kind: ParamKind::DrawingId },
+            Param {
+                name: "layers",
+                required: false,
+                summary: "Copper layer UUIDs to fill the one outline on; give layer or layers",
+                kind: ParamKind::ZoneLayers,
+            },
             Param { name: "points", required: true, summary: "3–256 simple polygon vertices; closure is implicit", kind: ParamKind::ZonePoints },
             Param { name: "holes", required: false, summary: "Separate enclosed polygons to leave free of zone copper", kind: ParamKind::ZoneHoles },
             Param { name: "net", required: false, summary: "Registered net UUID; choose net or target", kind: ParamKind::DrawingId },
@@ -3178,12 +3381,23 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::zones::SET_ZONE,
         title: "Edit Zone",
-        summary: "Edit one zone's authored outline, layer, net or complete settings. No fill is created.",
+        summary: "Edit one zone's authored outline, copper layers, net or complete settings. No fill is created.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
             Param { name: "zone", required: true, summary: "Zone UUID from inspection", kind: ParamKind::DrawingId },
-            Param { name: "layer", required: false, summary: "Copper layer UUID", kind: ParamKind::DrawingId },
+            Param {
+                name: "layer",
+                required: false,
+                summary: "Replace the zone's layers with this one copper layer UUID",
+                kind: ParamKind::DrawingId,
+            },
+            Param {
+                name: "layers",
+                required: false,
+                summary: "Replace the zone's layers with these copper layer UUIDs",
+                kind: ParamKind::ZoneLayers,
+            },
             Param { name: "points", required: false, summary: "Replacement simple polygon vertices", kind: ParamKind::ZonePoints },
             Param { name: "holes", required: false, summary: "Separate enclosed polygons to leave free of zone copper", kind: ParamKind::ZoneHoles },
             Param { name: "net", required: false, summary: "Registered net UUID", kind: ParamKind::DrawingId },
@@ -3379,6 +3593,12 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::TrackPath,
             },
             Param {
+                name: "segment_widths_nm",
+                required: false,
+                summary: "Exactly one width per consecutive point pair when present, overriding the uniform width",
+                kind: ParamKind::TrackSegmentWidths,
+            },
+            Param {
                 name: "merge_same_net",
                 required: false,
                 summary: "Allow displaced tracks to merge with their original net or copper island; defaults to preserving spacing",
@@ -3555,6 +3775,85 @@ const CATALOG: &[Command] = &[
                 name: "dry_run",
                 required: false,
                 summary: "Validate and report the replacement without changing revision or history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
+        id: TUNE_TRACK_LENGTH,
+        title: "Tune Track Length",
+        summary: "Replace one straight track segment with a meander of 45-degree corners that adds a set length, or brings a net or a pad-to-pad path (measured as pcb.measure_routes does) to a target length, in one undo step through pcb.replace_track_path. Refused with the board unchanged if the segment is too short, the length falls outside the amplitude limits, or a bump would come within clearance of other copper or the board edge. Reports the bumps, the length added and the remaining error; dry_run changes nothing.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "track", required: true, summary: "UUID of the straight track segment to tune", kind: ParamKind::TrackId },
+            Param {
+                name: "add_length_nm",
+                required: false,
+                summary: "Centerline length to add in integer nanometers; give this or target_length_nm",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "target_length_nm",
+                required: false,
+                summary: "Routed length to reach in integer nanometers, for the net in target or between from and to; give this or add_length_nm",
+                kind: ParamKind::RuleLength,
+            },
+            Param { name: "target", required: false, summary: "Scoped net target whose length target_length_nm sets", kind: ParamKind::ClassTarget },
+            Param { name: "from", required: false, summary: "Pad the measured path starts at; give with to", kind: ParamKind::PadAddress },
+            Param { name: "to", required: false, summary: "Pad the measured path ends at; give with from", kind: ParamKind::PadAddress },
+            Param {
+                name: "amplitude_max_nm",
+                required: true,
+                summary: "Largest bump height, segment centerline to bump centerline, in integer nanometers; a cap for the spread layout",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "amplitude_min_nm",
+                required: false,
+                summary: "Smallest bump height; omitted, and never less than, width plus spacing plus one corner cut",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "from_nm",
+                required: false,
+                summary: "Distance along the segment from its start point before which no bump begins; omitted is 0",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "to_nm",
+                required: false,
+                summary: "Distance along the segment from its start point after which no bump ends, above from_nm; omitted is the segment's end",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "spacing_nm",
+                required: false,
+                summary: "Edge-to-edge gap between parallel parts of the meander; omitted uses the larger of the clearance rule between the track's net and itself and three track widths",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "chamfer_nm",
+                required: false,
+                summary: "Length of each 45-degree corner cut along its legs, 1 nm to half of width plus spacing; omitted uses half",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "side",
+                required: false,
+                summary: "Side bumps rise on, looking along the segment from its start point to its end point on screen (y down): left (default), right or both alternating, starting left. A segment drawn left to right has left above it",
+                kind: ParamKind::MeanderSide,
+            },
+            Param {
+                name: "layout",
+                required: false,
+                summary: "spread (default): the lowest amplitude that reaches the length, bumps spread along the segment; packed: the fewest bumps up to amplitude_max_nm, packed in the middle",
+                kind: ParamKind::MeanderLayout,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Plan, check and report the meander without changing revision or history",
                 kind: ParamKind::Flag,
             },
         ],
@@ -5707,6 +6006,7 @@ impl Session {
             | MOVE_TRACKS
             | RESHAPE_TRACKS
             | REPLACE_TRACK_PATH
+            | TUNE_TRACK_LENGTH
             | MERGE_TRACKS
             | SET_TRACK_WIDTH
             | SET_VIA_NET
@@ -5729,6 +6029,8 @@ impl Session {
             | HEAL_WIRES
             | MOVE_ITEMS
             | MIRROR_ITEMS
+            | schematic::align::ALIGN_SYMBOLS
+            | schematic::align::DISTRIBUTE_SYMBOLS
             | clipboard::COPY
             | clipboard::CUT
             | clipboard::PASTE
@@ -5919,6 +6221,10 @@ impl Session {
         }
         if is_document_preview(id, params) {
             return self.preview_edit(id, params);
+        }
+        if schematic::align::is_preview(id, params) {
+            self.validate_project_command(id, params)?;
+            return self.preview_symbol_arrangement(id, params);
         }
         if id == part_instances::SET_FIELDS {
             return self.set_part_fields(params);
@@ -6165,6 +6471,10 @@ impl Session {
         if id == REPLACE_TRACK_PATH {
             return self.replace_track_path(params);
         }
+        if id == TUNE_TRACK_LENGTH {
+            self.validate_project_command(id, params)?;
+            return self.tune_track_length(params);
+        }
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
         }
@@ -6379,7 +6689,8 @@ impl Session {
     /// validation, except for `pcb.plan_route`.
     /// A command that advances the revision is reported to the edit observer once it has
     /// been adopted; failures, no-ops and queries are not reported. Copper commands report
-    /// from their prepared publication path, which also serves direct prepared commits.
+    /// from their prepared publication path, which also serves direct prepared commits;
+    /// `pcb.tune_track_length` is reported once, as the `pcb.replace_track_path` it commits.
     /// Board cut checks the encoded clipboard limit even though only the revision is returned.
     pub fn apply(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
         if id == SET_BOARD_SETUP {
@@ -6423,6 +6734,7 @@ impl Session {
         }
         let before = self.revision;
         let revision = self.apply_command(id, params)?;
+        // Copper edits, a length tuning included, report from their prepared publication path.
         if revision != before && !board::track::preparation::can_prepare_copper_edit(id, params) {
             self.report_committed(id, params);
         }
@@ -6681,6 +6993,7 @@ impl Session {
                 | MOVE_TRACKS
                 | RESHAPE_TRACKS
                 | REPLACE_TRACK_PATH
+                | TUNE_TRACK_LENGTH
                 | MERGE_TRACKS
                 | SET_TRACK_WIDTH
                 | SET_VIA_NET
@@ -6821,6 +7134,8 @@ impl Session {
                 | HEAL_WIRES
                 | MOVE_ITEMS
                 | MIRROR_ITEMS
+                | schematic::align::ALIGN_SYMBOLS
+                | schematic::align::DISTRIBUTE_SYMBOLS
                 | DELETE_ITEMS
                 | INITIALIZE_BOARD_SETUP
                 | SET_BOARD_SETUP
@@ -7033,6 +7348,7 @@ impl Session {
             clipboard::PASTE => self.paste_schematic(params)?,
             MOVE_ITEMS => self.move_items(params)?,
             MIRROR_ITEMS => self.mirror_items(params)?,
+            schematic::align::ALIGN_SYMBOLS | schematic::align::DISTRIBUTE_SYMBOLS => self.arrange_symbols(id, params)?,
             DELETE_ITEMS => self.delete_items(params)?,
             ROTATE_SYMBOL => self.rotate_symbol(params)?,
             MIRROR_SYMBOL => self.mirror_symbol(params)?,
@@ -7182,6 +7498,10 @@ impl Session {
             }
             REPLACE_TRACK_PATH => {
                 self.replace_track_path(params)?;
+            }
+            TUNE_TRACK_LENGTH => {
+                self.validate_project_command(id, params)?;
+                self.tune_track_length(params)?;
             }
             UNROUTE_CONNECTION => {
                 self.unroute_connection(params)?;

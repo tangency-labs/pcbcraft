@@ -473,6 +473,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("part_instances.inspect_groups", Read, json!({"part_instance":part})),
             ("project.export_netlist", Payload("netlist"), json!({})),
             ("project.rename", Edit, json!({"name":"Renamed project"})),
+            ("schematic.align_symbols", Edit, json!({"symbols":[a, b, isolated],"axis":"y","at_nm":5_080_000,"expected_revision":null})),
             ("schematic.check_no_connects", Read, json!({})),
             ("schematic.copy", Payload("clipboard"), json!({"items":symbols,"expected_revision":null})),
             ("schematic.cut", Cut, json!({"items":symbols,"expected_revision":null})),
@@ -480,6 +481,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("schematic.delete_net_label", CaptureEdit, json!({"id":label,"expected_revision":null})),
             ("schematic.delete_symbol", CaptureRevision, json!({"symbol":a,"expected_revision":null})),
             ("schematic.delete_wire", CaptureEdit, json!({"wire":wire,"expected_revision":null})),
+            ("schematic.distribute_symbols", Edit, json!({"symbols":[a, b, isolated],"axis":"x","pitch_nm":15_240_000,"expected_revision":null})),
             ("schematic.mirror_symbol", Edit, json!({"symbol":a,"axis":"horizontal","expected_revision":null})),
             ("schematic.move_items", Edit, json!({"items":symbols,"dx_nm":0,"dy_nm":5_080_000,"expected_revision":null})),
             ("schematic.move_symbol", Revision, json!({"symbol":a,"x_nm":0,"y_nm":5_080_000,"expected_revision":null})),
@@ -663,7 +665,7 @@ fn board_cases(coverage: &mut Coverage) {
                 Payload("back_annotation_preview"),
                 json!({"board":board,"footprint":footprint,"reference":"R50","expected_revision":null}),
             ),
-            // An applied path edit allocates fresh track IDs that both replies and the UUID-sorted
+            // Applied path edits allocate fresh track IDs that both replies and the UUID-sorted
             // track list expose, so compare the dry runs: same validation and report, no edit.
             (
                 "pcb.replace_track_path",
@@ -694,6 +696,13 @@ fn board_cases(coverage: &mut Coverage) {
                 "pcb.set_silkscreen",
                 Edit,
                 json!({"settings":{"text_height_nm":1_100_000,"stroke_width_nm":150_000,"pad_clearance_nm":250_000},"expected_revision":null}),
+            ),
+            // The 5 mm track holds two bumps at 0.25 mm spacing; they rise toward +y, clear of
+            // the board edge and the footprint.
+            (
+                "pcb.tune_track_length",
+                Payload("tune_track_length"),
+                json!({"track":track,"add_length_nm":2_000_000,"amplitude_max_nm":1_500_000,"spacing_nm":250_000,"side":"right","dry_run":true,"expected_revision":null}),
             ),
         ],
     );
