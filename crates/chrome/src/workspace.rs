@@ -2263,27 +2263,37 @@ mod browser_row_tests {
 
     /// A named click aims at a handle's centre, so a folding row's handle must not reach over
     /// its disclosure: otherwise a deep row in a narrow Browser folds instead of activating.
+    /// Clicking each handle's centre activates the row or folds it, never both.
     #[test]
     fn browser_row_handles_leave_the_disclosure_to_its_own_handle() {
         let ctx = egui::Context::default();
         crate::install(&ctx);
-        let draw = |ctx: &egui::Context| {
+        let draw = |ctx: &egui::Context, events: Vec<egui::Event>| {
             crate::automation::begin(ctx, true);
-            ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut result = (false, false);
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                 ui.set_max_width(120.0);
                 let row = TreeRow { depth: 4, fold: Some(true), icon: None, label: "Pins", accessibility_label: None, tip: "", selected: false };
-                browser_row(ui, ui.make_persistent_id("row"), &row, Some("browser:sheet:pins".into()));
+                let out = browser_row(ui, ui.make_persistent_id("row"), &row, Some("browser:sheet:pins".into()));
+                result = (out.clicked, out.fold);
             })
             .textures_delta
             .clear();
-            crate::automation::targets(ctx)
+            (crate::automation::targets(ctx), result)
         };
-        draw(&ctx);
-        let targets = draw(&ctx);
+        draw(&ctx, Vec::new());
+        let (targets, _) = draw(&ctx, Vec::new());
         let rect = |name: &str| targets.iter().find(|target| target.name == name).map(|target| target.rect).unwrap_or_else(|| panic!("no {name}"));
         let (row, fold) = (rect("browser:sheet:pins"), rect("browser:sheet:pins:fold"));
         assert!(!fold.contains(row.center()), "the row's click point {:?} lands on its disclosure {fold:?}", row.center());
         assert!(row.min.x >= fold.max.x, "the row handle {row:?} overlaps its disclosure {fold:?}");
+        let click = |pos: Pos2| {
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            draw(&ctx, vec![egui::Event::PointerMoved(pos), button(true)]);
+            draw(&ctx, vec![button(false)]).1
+        };
+        assert_eq!(click(row.center()), (true, false), "a named row click must activate the row");
+        assert_eq!(click(fold.center()), (false, true), "a named fold click must only fold");
     }
 
     /// Keyboard focus on a Browser row or its disclosure is drawn as an outline spanning the
