@@ -257,9 +257,9 @@ moves an arc; it can displace unlocked straight tracks round one, and a push
 that only fits by moving copper into an arc's clearance is blocked with the arc
 as `blocker`. Route contacts (`pcb.route_rules`) and the `pcb.add_tracks`
 transaction, including shove `replacements` and `via_moves`, check the stored
-arcs too. Preparing a board with arcs builds its obstacle query in one
-input-sized step rather than in bounded batches. The PCB canvas does not yet
-route on arc boards, because picking circular copper is follow-up work in
+arcs too. Obstacle preparation projects footprints in batches, validates the
+arc geometry, and builds the mixed copper islands across successive work steps.
+The PCB canvas does not yet route on arc boards, because picking circular copper is follow-up work in
 [#779](https://github.com/tangency-labs/pcbcraft/issues/779). Routes are still
 made of straight legs; numeric-radius route creation is tracked in
 [#261](https://github.com/tangency-labs/pcbcraft/issues/261).

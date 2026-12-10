@@ -138,7 +138,7 @@ pub struct Preferences {
     /// setting.
     #[serde(with = "scheme_list")]
     pub custom_canvas_schemes: Vec<CanvasScheme>,
-    /// Interface language preference (`system`, `en`, or `he`).
+    /// Interface language preference (`system`, `en`, `he`, `fr`, or `zh`).
     pub language: LanguageChoice,
     pub scale_percent: u16,
     pub navigation: Navigation,
@@ -2035,7 +2035,7 @@ mod tests {
 
     #[test]
     fn language_preferences_normalize_legacy_iw_and_reject_non_strings() {
-        for choice in [LanguageChoice::System, LanguageChoice::English, LanguageChoice::Hebrew, LanguageChoice::French] {
+        for choice in [LanguageChoice::System, LanguageChoice::English, LanguageChoice::Hebrew, LanguageChoice::French, LanguageChoice::Chinese] {
             let prefs = Preferences { language: choice, ..Preferences::default() };
             assert_eq!(Preferences::parse(&prefs.to_text()).language, choice);
         }
@@ -2043,6 +2043,9 @@ mod tests {
         assert_eq!(Preferences::parse(r#"{"language":"iw"}"#).language, LanguageChoice::Hebrew);
         assert_eq!(Preferences::parse(r#"{"language":"iw-IL"}"#).language, LanguageChoice::Hebrew);
         assert_eq!(Preferences::parse(r#"{"language":"iw_IL.UTF-8"}"#).language, LanguageChoice::Hebrew);
+        assert_eq!(Preferences::parse(r#"{"language":"zh-CN"}"#).language, LanguageChoice::Chinese);
+        assert_eq!(Preferences::parse(r#"{"language":"zh-Hans"}"#).language, LanguageChoice::Chinese);
+        assert_eq!(Preferences::parse(r#"{"language":"zh-TW"}"#).language, LanguageChoice::System);
         assert_eq!(Preferences::parse(r#"{"language":"en-US"}"#).language, LanguageChoice::English);
         assert_eq!(Preferences::parse(r#"{"language":"x-he"}"#).language, LanguageChoice::System);
         assert_eq!(Preferences::parse(r#"{"language":"unknown-lang"}"#).language, LanguageChoice::System);

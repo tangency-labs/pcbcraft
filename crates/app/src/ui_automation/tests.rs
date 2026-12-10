@@ -1169,6 +1169,11 @@ fn named_board_layers_and_filters_work_at_both_widths_and_themes() {
             assert!(!h.state().views.active.filters.tracks);
             assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(bottom.as_str()));
             assert!(h.state().views.active.board.hidden_layers.contains(&bottom));
+            let accept = format!("board_layer:{view}:{bottom}:side_offer:accept");
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":accept})).is_ok());
+            click_handle(&mut h, &format!("board_layer:{view}:{bottom}:side_offer:dismiss"));
+            assert!(h.state().views.active.board.side_offer.is_none());
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":accept})).is_err());
 
             let copper = format!("board_layers:{view}:group:copper");
             let color = format!("board_layer:{view}:{bottom}:color");

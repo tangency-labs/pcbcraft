@@ -648,6 +648,7 @@ fn board_cases(coverage: &mut Coverage) {
                 EditReport("outline_corners"),
                 json!({"drawing":drawing,"style":"chamfer","size_nm":2_000_000,"corners":[0],"expected_revision":null}),
             ),
+            ("pcb.export_assembly_drawing", Payload("file"), json!({})),
             ("pcb.export_fabrication", Payload("fabrication"), json!({})),
             ("pcb.move_items", Revision, json!({"items":items,"dx_nm":2_000_000,"dy_nm":0,"expected_revision":null})),
             (
@@ -1034,6 +1035,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.edit_relation",
             "pcb.edit_teardrops",
             "pcb.export_assembly",
+            "pcb.fanout_pads",
             "pcb.feature_catalog",
             "pcb.inspect_layer_groups",
             "pcb.inspect_region",

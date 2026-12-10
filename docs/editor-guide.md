@@ -786,11 +786,12 @@ selects and centers within its workspace; **Show in…** in its context menu ope
 it explicitly in another workspace. A net row selects one of its wires. With one view open, the document path and count
 sit directly on the canvas beside the Browser, without a tab strip.
 Split views have one closable header above each canvas showing its document path, such as
-**Power controller › Main**. Click the Browser's title to fold it. Browsing never changes the
+**Power controller › Main**. The chevron at the right of the Browser's header folds it.
+With a Browser row focused, the Left and Right arrow keys fold and unfold it. Browsing never changes the
 project, and the canvas keeps its full size; **Fit** keeps the drawing clear of
 the Browser. The ribbon's **View** tab shows or hides the Browser and Net Inspector,
-opens the Parts Catalog, and fits the view. The Net Inspector uses the same
-collapsible card and tree rows as the Browser, with expandable named nets, their
+opens the Parts Catalog, and fits the view. The Net Inspector is also a
+collapsible card of tree rows; click its title to fold it. It has expandable named nets, their
 individual pins and a separate unconnected-pin section. Search filters nets or
 pins; inspecting them does not change the project. Each ribbon group's caption, such as
 **Place ⌄**, opens a menu of the same actions.
@@ -1049,10 +1050,20 @@ Accepted PCB names wait for reviewed Update PCB when the schematic has changed.
 The Layout ribbon's **Active layer** selector and status bar identify the drawing
 layer. Click a row in Layers to activate it, with an arrow and color swatch
 beside its name. The eye at the right toggles visibility independently: a pupil
-means visible, a slash means hidden, and its outline is always shown. Hidden
+means visible, a slash means hidden, and its outline is always shown. Hiding
+**Top** or **Bottom** copper offers, under its row, to hide the other visible
+layers of that side (silkscreen, mask, paste, fabrication, courtyard); Board
+Outline and user layers are never included. Showing the copper again offers to
+restore only the layers that offer hid and that are still hidden; **Keep as is**
+leaves every layer unchanged. Hidden
 active layers carry a **(hidden)** suffix. **Show all**
 and **Isolate active** change only visibility in the focused view, leaving saved
-board data and document undo unchanged. Click a layer color swatch to open the
+board data and document undo unchanged. Active-layer copper is drawn above copper on
+other layers, so a pad on the far side cannot cover a track you are routing.
+**Dim inactive layers** fades fills, tracks and single-layer pads that are not on the
+active layer. They stay visible and selectable, and vias and through-hole pads, which
+reach the active layer, keep full strength. Each view keeps its own choice; silkscreen,
+mask and other technical layers are not dimmed. Click a layer color swatch to open the
 themed color form. Choose a color or enter **#RRGGBB**,
 then **Apply color**; **Cancel** discards the draft, and **Reset to default** removes
 that layer's override. Colors are local settings shared by every view of this
