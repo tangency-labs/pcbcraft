@@ -92,19 +92,6 @@ fn is_simplified_chinese_tag(normalized: &str) -> bool {
     !parts.any(|part| matches!(part, "hant" | "tw" | "hk" | "mo"))
 }
 
-/// Map a normalized language tag to an installed catalog. The shared toolkit's own
-/// `match_system_tags` does the same for system locales; this keeps the POSIX fallback and the
-/// preference parser consistent with it.
-fn catalog_for_tag(tag: &str) -> Option<&'static str> {
-    let normalized = normalize_language_tag(tag);
-    match normalized.split('-').next().unwrap_or_default() {
-        HEBREW => Some(HEBREW),
-        FRENCH => Some(FRENCH),
-        "zh" if is_simplified_chinese_tag(&normalized) => Some(CHINESE),
-        _ => None,
-    }
-}
-
 /// Whether the chrome font setup has a Hebrew fallback it can register for this process.
 pub fn hebrew_font_available() -> bool {
     crate::fonts::hebrew_fallback().is_some()
@@ -189,33 +176,29 @@ fn resolve_choice(choice: LanguageChoice, detected: &'static str, hebrew_availab
     }
 }
 
-/// Detect Hebrew, French or Simplified Chinese from the system locale or legacy POSIX tags after
-/// checking font availability for the scripts that need a fallback.
+/// Resolve the original platform locale tags before the shared toolkit can collapse them to a
+/// base catalog. Tests keep a stable default regardless of the environment.
 fn resolve_system_language() -> &'static str {
     if cfg!(test) {
         return ENGLISH;
     }
-    let detected = solidcraft_ui_text::system_language();
-    if let Some(catalog) = catalog_for_tag(detected) {
-        return catalog;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    if normalize_language_tag(detected).split('-').next() == Some(ENGLISH)
-        && let Some(posix) = resolve_posix_env_tag(|name| std::env::var(name).ok())
-        && let Some(catalog) = catalog_for_tag(&posix)
-    {
-        return catalog;
-    }
-    ENGLISH
+    static SYSTEM_LANGUAGE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    SYSTEM_LANGUAGE.get_or_init(|| resolve_system_tags(sys_locale::get_locales()))
 }
 
-/// Return the normalized value of the highest-priority nonempty POSIX locale variable (`LC_ALL`,
-/// then `LC_MESSAGES`, then `LANG`), so legacy `iw` tags read as `he` and Chinese regions keep
-/// their script/region subtags.
-#[cfg(any(not(target_arch = "wasm32"), test))]
-fn resolve_posix_env_tag(mut get_var: impl FnMut(&str) -> Option<String>) -> Option<String> {
-    let first_nonempty = ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().find_map(|var| get_var(var).filter(|val| !val.trim().is_empty()))?;
-    Some(normalize_language_tag(&first_nonempty)).filter(|tag| !tag.is_empty())
+fn resolve_system_tags<T: AsRef<str>>(tags: impl IntoIterator<Item = T>) -> &'static str {
+    tags.into_iter()
+        .find_map(|tag| {
+            let normalized = normalize_language_tag(tag.as_ref());
+            match normalized.split('-').next().unwrap_or_default() {
+                ENGLISH => Some(ENGLISH),
+                HEBREW => Some(HEBREW),
+                FRENCH => Some(FRENCH),
+                "zh" => Some(if is_simplified_chinese_tag(&normalized) { CHINESE } else { ENGLISH }),
+                _ => None,
+            }
+        })
+        .unwrap_or(ENGLISH)
 }
 
 /// Look up `id` in logical (reading) order for accessibility names, falling back to
@@ -339,30 +322,25 @@ mod tests {
     }
 
     #[test]
-    fn posix_env_precedence_respects_lc_all_override() {
-        fn lookup<'a>(vars: &'a [(&'a str, &'a str)]) -> impl FnMut(&str) -> Option<String> + 'a {
-            move |key: &str| vars.iter().find(|(k, _)| *k == key).map(|(_, v)| (*v).to_owned())
-        }
-        assert_eq!(resolve_posix_env_tag(lookup(&[("LC_ALL", "en_US.UTF-8"), ("LANG", "iw_IL.UTF-8")])), Some("en-us".into()));
-        assert_eq!(resolve_posix_env_tag(lookup(&[("LC_MESSAGES", "C"), ("LANG", "he_IL.UTF-8")])), Some("c".into()));
-        assert_eq!(resolve_posix_env_tag(lookup(&[("LC_ALL", ""), ("LANG", "iw_IL.UTF-8")])), Some("he-il".into()));
-        assert_eq!(resolve_posix_env_tag(lookup(&[("LC_ALL", "iw_IL.UTF-8"), ("LANG", "en_US.UTF-8")])), Some("he-il".into()));
-        assert_eq!(resolve_posix_env_tag(lookup(&[("LC_ALL", "fr_FR.UTF-8"), ("LANG", "en_US.UTF-8")])), Some("fr-fr".into()));
-        assert_eq!(resolve_posix_env_tag(lookup(&[("LC_ALL", "zh_CN.UTF-8"), ("LANG", "en_US.UTF-8")])), Some("zh-cn".into()));
-        assert_eq!(resolve_posix_env_tag(lookup(&[])), None);
+    fn system_tags_respect_order_and_legacy_posix_tags() {
+        assert_eq!(resolve_system_tags(["en_US.UTF-8", "iw_IL.UTF-8"]), ENGLISH);
+        assert_eq!(resolve_system_tags(["iw_IL.UTF-8", "en_US.UTF-8"]), HEBREW);
+        assert_eq!(resolve_system_tags(["de_DE.UTF-8", "fr_FR.UTF-8"]), FRENCH);
+        assert_eq!(resolve_system_tags(["zh_CN.UTF-8", "en_US.UTF-8"]), CHINESE);
+        assert_eq!(resolve_system_tags(["zh-TW", "zh-CN"]), ENGLISH);
     }
 
     /// Chinese tags select Simplified only; Traditional script/region tags stay on System.
     #[test]
     fn chinese_tags_select_the_simplified_catalog_only() {
         for tag in ["zh", "zh-CN", "zh_CN.UTF-8", "zh-Hans", "zh-SG", "zh-MY"] {
-            assert_eq!(catalog_for_tag(tag), Some(CHINESE), "{tag}");
+            assert_eq!(resolve_system_tags([tag]), CHINESE, "{tag}");
         }
         for tag in ["zh-TW", "zh-HK", "zh-MO", "zh-Hant", "zh-Hant-TW", "en", "fr", "he"] {
-            assert_ne!(catalog_for_tag(tag), Some(CHINESE), "{tag}");
+            assert_ne!(resolve_system_tags([tag]), CHINESE, "{tag}");
         }
-        assert_eq!(catalog_for_tag("he"), Some(HEBREW));
-        assert_eq!(catalog_for_tag("fr-CA"), Some(FRENCH));
+        assert_eq!(resolve_system_tags(["he"]), HEBREW);
+        assert_eq!(resolve_system_tags(["fr-CA"]), FRENCH);
     }
 
     #[test]
