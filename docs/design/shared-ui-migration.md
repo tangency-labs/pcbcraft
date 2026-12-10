@@ -211,6 +211,15 @@ search, Type, compact region choices and source-action confirmations retain the
 shared controls. PCBcraft supplies per-pane source navigation, exact native
 previews and background source lifecycle. The old management modal is removed.
 
+The project and definition Browsers use the same pinned tree rows: selected rows
+take the workspace tint and the toolkit's lit-item bar, which keeps them visible
+under 1-bit themes whose tint is the panel colour. PCBcraft paints its glyphs in
+the reserved icon slot and keeps a labelled disclosure target over the toolkit's
+arrow. The Browser card header uses the shared grip, a semibold title and the
+toolkit disclosure; movable panel headers draw their position menu with the
+toolkit's dots icon. Layers and the Net Inspector still use PCBcraft's row
+painter, which provides the separate Layers color swatch target.
+
 ## Shared property dialogs
 
 Symbol Properties and the net label forms use the kit's modal host, window

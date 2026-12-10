@@ -50,6 +50,7 @@ mod frame_rate;
 mod grab;
 mod grid_snap;
 mod grid_spacing;
+mod group_grab;
 pub(super) mod hierarchy;
 mod inspection_selection;
 mod issue_report;
