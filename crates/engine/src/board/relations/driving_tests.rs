@@ -2,6 +2,7 @@
 //! driving row per placement axis, with the rows on each axis forming a tree.
 
 use super::{commands::*, tests::*};
+use crate::board::movement::MOVE_ITEMS;
 use crate::{
     Session,
     persistence::{decode_documents, encode_documents, test_board_path},
@@ -40,6 +41,8 @@ fn footprint_id(s: &Session, index: usize) -> String {
     format!("footprint-{}", s.project().unwrap().board.footprints()[index].id)
 }
 
+/// Switching to driving moves nothing; a new value moves the second pick and every part placed
+/// from it on that axis, as one undo step, and driving rows save as board format 73 and reopen.
 #[test]
 fn editing_a_driving_value_moves_the_second_pick_and_its_followers() {
     let mut s = fixture(false);
@@ -99,6 +102,26 @@ fn editing_a_driving_value_moves_the_second_pick_and_its_followers() {
     }
     assert_eq!(positions(&s), placed);
     assert_eq!(board_format(&s), plain_format);
+}
+
+/// After a native move takes the driven part across its first pick, a new value places it on
+/// the side it is on now, not the side the dimension was authored on.
+#[test]
+fn a_new_value_lands_on_the_current_side_after_a_native_move_across_the_anchor() {
+    let mut s = fixture(false);
+    let a0 = pick(&mut s, 0, "fp.origin", None);
+    let dimension = add(&mut s, "horizontal", origin(), a0);
+    edit(&mut s, &dimension, json!({"driving":true})).unwrap();
+    let authored = measured(&mut s, &dimension);
+    let items = json!({"footprints":[footprint_id(&s, 0)]});
+    let preview = reviewed(&mut s, MOVE_ITEMS, json!({"items":items,"dx_nm":-2 * authored,"dy_nm":0}));
+    run(&mut s, APPLY, decision(&preview)).unwrap();
+    assert_eq!(measured(&mut s, &dimension), -authored);
+
+    let value = authored.abs() + 1_000_000;
+    edit(&mut s, &dimension, json!({"value_nm":value})).unwrap();
+    assert_eq!(measured(&mut s, &dimension), -authored.signum() * value);
+    assert_eq!(row(&mut s, &dimension)["target_nm"], row(&mut s, &dimension)["measure"]["signed_nm"]);
 }
 
 #[test]
@@ -185,4 +208,8 @@ fn driving_rows_need_board_format_73_and_one_driver_per_axis() {
     let mut twice = board.clone();
     twice["relations"]["relations"][1]["driving"] = json!(true);
     assert!(decode(&twice).unwrap_err().contains("one driving"));
+    // A driving row with a lost reference places nothing, so it does not hold the axis.
+    let mut lost = twice.clone();
+    lost["relations"]["relations"][0]["state"] = json!({"kind":"lost","since_revision":1});
+    decode(&lost).unwrap();
 }

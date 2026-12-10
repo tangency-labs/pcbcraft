@@ -695,8 +695,9 @@ Board format `pcbcraft-board/73` accepts every format 72 record, with solder
 mask entries optional, and adds driving relations: rows with `driving: true`.
 It is written only when at least one relation is driving, and it requires one.
 Earlier headers refuse a driving row. Only `horizontal` and `vertical` rows can
-be driving, each placement axis takes at most one driving row as its second
-pick, and the driving rows of an axis must not form a loop. Making the last
+be driving, each placement axis takes at most one live driving row as its
+second pick, and the live driving rows of an axis must not form a loop. A
+driving row in the lost state does not count for either rule. Making the last
 driving row a reference returns the board to its earlier header. See
 [Placement dimensions](../pcb/placement-dimensions.md).
 

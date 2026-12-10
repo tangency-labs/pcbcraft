@@ -137,7 +137,9 @@ pub(super) fn drive(
         return Err(reason("lost_reference", "Re-pick the lost reference before the dimension can place a part.", json!({"id":row.id})));
     };
     let (mut value, side) = if row.driving {
-        (row.value, row.side)
+        // A new value lands on the side the part is on now; at a zero measure the stored side stays.
+        let current = (value_nm.is_some() && measured != 0).then(|| measured.signum() as i8);
+        (row.value, current.or(row.side))
     } else {
         pick_literal(row.kind, Measure::Projection { axis, signed_nm: measured, witnesses: row.last_resolved })?
     };

@@ -37,7 +37,8 @@ origin therefore always moves the footprint.
 Each footprint axis takes at most one driving dimension, the one whose second
 pick is on that footprint. The driving dimensions of an axis form a tree: from
 the board origin, or from a footprint that no dimension places, to the
-footprints placed from it.
+footprints placed from it. A driving dimension with a lost reference places
+nothing, so it does not count for these rules.
 
 - A second driving dimension on an axis that is already set is refused, and
   the refusal names the first dimension (`axis_already_set`).
