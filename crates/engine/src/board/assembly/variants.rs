@@ -324,20 +324,22 @@ fn override_into(part: &mut PartInstance, base: &PartInstance, key: &str, value:
 }
 
 /// The package a substitute of `part` is checked against, given the project's effective package
-/// choices `assignments`. On a board with an accepted update baseline, a board-eligible part is
-/// checked against the package Update PCB accepted for it (the placed one), never a pending
-/// choice; while its package choice differs from the accepted one, no package is returned, so a
-/// verdict on the accepted package is never listed beside another, pending footprint. Without a
-/// baseline, or for a part the board does not hold, it is the part's effective package choice.
+/// choices `assignments`. On a board with an accepted update baseline, a board-eligible part the
+/// baseline holds is checked against the package Update PCB accepted for it (the placed one),
+/// never a pending choice; while its package choice differs from the accepted one, no package is
+/// returned, so a verdict on the accepted package is never listed beside another, pending
+/// footprint. Without a baseline, or for a part the baseline does not hold (one added after it,
+/// before Update PCB adds it to the board), it is the part's effective package choice.
 ///
 /// :raises: a `package:` mismatch when there is no such package or a package change is pending.
 fn base_package(project: &Project, assignments: &BTreeMap<u64, Assignment>, part: &PartInstance) -> Result<Assignment, String> {
     let none = || format!("package: {} has no accepted package in Base to compare the substitute with", part.reference());
     let chosen = assignments.get(&part.ordinal);
-    let Some(baseline) = project.board.baseline.as_ref().filter(|_| project.component_is_board_eligible(part.ordinal)) else {
+    let baseline = project.board.baseline.as_ref().filter(|_| project.component_is_board_eligible(part.ordinal));
+    let Some(state) = baseline.and_then(|baseline| baseline.components.get(&part.ordinal)) else {
         return chosen.cloned().ok_or_else(none);
     };
-    let accepted = baseline.components.get(&part.ordinal).and_then(|state| state.package.as_ref()).ok_or_else(none)?;
+    let accepted = state.package.as_ref().ok_or_else(none)?;
     if chosen.map(crate::board::update::Package::from_assignment).as_ref() != Some(accepted) {
         return Err(format!(
             "package: {} has a package change that Update PCB has not accepted yet; a substitute is checked against the accepted package, so apply or undo the change first",

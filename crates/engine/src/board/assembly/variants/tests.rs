@@ -1244,6 +1244,41 @@ mod substitution {
         assert!(reason.starts_with("package:") && reason.contains("differs in content"), "{reason}");
     }
 
+    /// On a board with an accepted update baseline, a part placed after it (which Update PCB has
+    /// not added to the board yet) is checked against its current package and takes a
+    /// substitute; a part the baseline holds is checked against its accepted package and is
+    /// refused while another package choice waits for Update PCB.
+    #[test]
+    fn a_part_added_after_the_baseline_is_checked_against_its_current_package() {
+        use crate::board::assembly::variants::mismatch;
+        let (mut s, first) = fixture();
+        apply(&mut s, crate::INITIALIZE_UPDATE_BASELINE, json!({}));
+        let mut params = request(&s, "resistor", None);
+        params["x_nm"] = json!(10_000_000);
+        params["y_nm"] = json!(0);
+        apply(&mut s, crate::part_instances::PLACE_PART, params);
+        let project = s.project().unwrap();
+        let added = project.symbols.last().unwrap().component;
+        let baseline = project.board.baseline.clone().unwrap();
+        assert!(!baseline.components.contains_key(&added) && project.component_is_board_eligible(added));
+        assert!(project.effective_package_assignments().contains_key(&added));
+        let added = format!("component-{added}");
+        let other = request(&s, "resistor-alt", None);
+        substitute(&mut s, &added, other.clone()).unwrap();
+        substitute(&mut s, &first, other.clone()).unwrap();
+        let listed = inspect(&mut s)[0]["substitutions"].clone();
+        assert_eq!(listed.as_array().unwrap().len(), 2, "{listed}");
+        assert!(listed.as_array().unwrap().iter().all(|entry| entry["mapping"] == "mapping-compatible"), "{listed}");
+        // A pending package choice of the part the baseline holds is still refused.
+        let project = s.project().unwrap();
+        let part = project.components().find(|part| part.id() == first).unwrap();
+        let mut assignments = project.effective_package_assignments();
+        let pending = assignments.get_mut(&part.ordinal).unwrap();
+        pending.mapping = pending.mapping.iter().map(|(terminal, _)| (terminal.clone(), "9".into())).collect();
+        let reason = mismatch(project, &assignments, part, &part.part.clone().unwrap()).unwrap();
+        assert!(reason.contains("has a package change that Update PCB has not accepted yet"), "{reason}");
+    }
+
     /// A request that only clears overrides is applied while the part's substitute no longer
     /// fits it: the named override goes and the others stay, while setting a value is still
     /// refused and the exports stay refused until the substitute fits again.

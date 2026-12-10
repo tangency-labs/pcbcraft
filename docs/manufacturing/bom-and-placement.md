@@ -175,7 +175,8 @@ the same content as the footprint pinned in the project, not only the same name 
 revision. On a board with reviewed updates, the accepted package is the one Update PCB
 last accepted: while a package change of the part waits for Update PCB, every
 substitute is refused, and a variant that already substitutes the part cannot be
-exported, until the change is applied or undone. A refused
+exported, until the change is applied or undone. A part added after the last update,
+which Update PCB has not yet placed, is compared with its current package. A refused
 substitution names the first difference (package, terminal function or pad) and
 changes nothing, as does choosing the part itself (the same library part and
 manufacturer record). The BOM lists the substitute's manufacturer, MPN and other library
