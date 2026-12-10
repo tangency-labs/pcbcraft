@@ -453,7 +453,7 @@ struct Connection<'a> {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     bends: Option<Vec<Point>>,
     /// Written only when true, so unlocked wires keep their earlier bytes. Valid only in
-    /// sheet/12, which the writer selects while a sheet has a locked wire; other sheet formats
+    /// sheet/12 and sheet/16, which the writer selects while a sheet has a locked wire; other sheet formats
     /// and the legacy single document refuse it. An explicit `false` is refused in every format,
     /// so the member's presence alone marks a lock.
     #[serde(default, deserialize_with = "only_true", skip_serializing_if = "std::ops::Not::not")]
@@ -836,7 +836,7 @@ pub fn decode(bytes: &[u8]) -> Result<Arc<Project>, String> {
         return Err("mirrored symbol placements require split sheet format 6".into());
     }
     if document.sheet.wires.iter().any(|wire| wire.locked) {
-        return Err("wire locks require split sheet format 12".into());
+        return Err("wire locks require split sheet format 12 or 16".into());
     }
     if document.board.as_ref().is_some_and(|b| b.footprints.iter().any(|f| f.locked)) {
         return Err("footprint locks require split board format 34".into());

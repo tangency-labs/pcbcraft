@@ -113,7 +113,7 @@ fn lock_round_trips_and_unlocked_saves_keep_their_bytes() {
     assert_eq!(persistence::encode_documents(s.snapshot().unwrap()).unwrap(), unlocked, "unlocking restores the earlier bytes");
 }
 
-/// The reader accepts a lock only in sheet/12, which requires one, and never an explicit false, so older builds refuse a
+/// The reader accepts a lock only in sheet/12 or sheet/16, which require one, and never an explicit false, so older builds refuse a
 /// locked sheet by its format; the legacy single document cannot save one.
 #[test]
 fn older_formats_refuse_wire_locks() {
@@ -151,16 +151,22 @@ fn older_formats_refuse_wire_locks() {
     assert!(persistence::encode_file(s.snapshot().unwrap(), persistence::Encoding::Json).unwrap_err().contains("wire locks"));
 }
 
-/// Sheet/12 carries sheet/14's vocabulary: a locked wire beside a multi-line note saves as
-/// sheet/12 and reopens to the same bytes, removing the last line break keeps sheet/12, and
-/// unlocking writes sheet/14 again with the bytes of the sheet saved before the lock. Sheet/14
-/// refuses a locked wire.
+/// The writer picks the oldest sheet format that expresses the sheet: a locked wire beside a
+/// multi-line note saves as sheet/16 and reopens to the same bytes, while locks alone keep
+/// sheet/12 and multi-line notes alone keep sheet/14. Removing the last line break returns a
+/// locked sheet to sheet/12, and unlocking writes sheet/14 again with the bytes saved before
+/// the lock. The reader requires both features in sheet/16 and refuses either one in the other
+/// single-feature format, so every sheet has one canonical header.
 #[test]
-fn locks_and_multi_line_notes_save_as_sheet_format_12() {
+fn locks_and_multi_line_notes_save_as_sheet_format_16() {
     let mut s = session();
     let wire = draw(&mut s, p(0, 0), &[], p(10, 0));
     let sheet = s.project().unwrap().sheet_target();
     let path = format!("sheets/{}.json", sheet.id());
+    let header = |docs: &persistence::Documents| {
+        let value: Value = serde_json::from_slice(&docs[&path]).unwrap();
+        value["format"].as_str().unwrap().to_owned()
+    };
     let at = p(0, 4);
     s.apply(
         crate::sheet_text::ADD,
@@ -169,20 +175,43 @@ fn locks_and_multi_line_notes_save_as_sheet_format_12() {
     .unwrap();
     let note = s.project().unwrap().for_sheet(sheet).unwrap().inspect_schematic()["texts"][0]["id"].as_str().unwrap().to_owned();
     let multi_line = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
-    assert!(String::from_utf8(multi_line[&path].clone()).unwrap().contains(r#""format": "pcbcraft-sheet/14""#));
+    assert_eq!(header(&multi_line), "pcbcraft-sheet/14", "multi-line notes alone keep sheet/14");
 
     set_locked(&mut s, &[&wire], true).unwrap();
     let both = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
     let saved = String::from_utf8(both[&path].clone()).unwrap();
-    assert!(saved.contains(r#""format": "pcbcraft-sheet/12""#), "a lock selects sheet/12 beside a line break: {saved}");
-    assert!(saved.contains(r#""text":"First\nsecond""#), "{saved}");
+    assert_eq!(header(&both), "pcbcraft-sheet/16", "a lock beside a line break selects sheet/16: {saved}");
+    assert!(saved.contains(r#""text":"First\nsecond""#) && saved.contains(r#""locked":true"#), "{saved}");
     let reopened = persistence::decode_documents(&both).unwrap();
     assert!(reopened.wires().iter().find(|w| w.id() == wire).unwrap().locked());
-    assert_eq!(persistence::encode_documents(reopened).unwrap(), both, "a no-op save keeps every byte");
+    assert_eq!(persistence::encode_documents(reopened.clone()).unwrap(), both, "a no-op save keeps every byte");
+    let packed = persistence::encode_packed(reopened).unwrap();
+    assert_eq!(persistence::encode_documents(persistence::decode_packed(&packed).unwrap().project).unwrap(), both);
 
-    let mut as_14 = both.clone();
-    as_14.insert(path.clone(), saved.replace("pcbcraft-sheet/12", "pcbcraft-sheet/14").into_bytes());
-    assert!(persistence::decode_documents(&as_14).unwrap_err().contains("wire locks"), "sheet/14 refuses a locked wire");
+    // Neither single-feature format may carry both features.
+    for single in ["pcbcraft-sheet/12", "pcbcraft-sheet/14"] {
+        let mut relabelled = both.clone();
+        relabelled.insert(path.clone(), saved.replace("pcbcraft-sheet/16", single).into_bytes());
+        let error = persistence::decode_documents(&relabelled).unwrap_err();
+        let expected = if single.ends_with("/12") { "multi-line text notes" } else { "wire locks" };
+        assert!(error.contains(expected), "{single} refuses the other feature: {error}");
+    }
+    // Sheet/16 requires both features.
+    let edit = |change: &dyn Fn(&mut Value)| {
+        let mut bad = both.clone();
+        let mut value: Value = serde_json::from_slice(&bad[&path]).unwrap();
+        change(&mut value);
+        bad.insert(path.clone(), serde_json::to_vec(&value).unwrap());
+        persistence::decode_documents(&bad)
+    };
+    let unlocked = |v: &mut Value| {
+        for wire in v["wires"].as_array_mut().unwrap() {
+            wire.as_object_mut().unwrap().remove("locked");
+        }
+    };
+    assert!(edit(&unlocked).unwrap_err().contains("wire locks"), "sheet/16 requires a locked wire");
+    assert!(edit(&|v| v["texts"][0]["text"] = json!("First")).unwrap_err().contains("multi-line text notes"), "sheet/16 requires a line break");
+    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/17")).unwrap_err().contains("saved by a newer PCBCraft"));
 
     s.apply(
         crate::sheet_text::SET,
@@ -190,9 +219,10 @@ fn locks_and_multi_line_notes_save_as_sheet_format_12() {
     )
     .unwrap();
     let single = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
-    assert!(String::from_utf8(single[&path].clone()).unwrap().contains(r#""format": "pcbcraft-sheet/12""#), "the lock keeps sheet/12");
+    assert_eq!(header(&single), "pcbcraft-sheet/12", "locks alone keep sheet/12");
     assert_eq!(persistence::encode_documents(persistence::decode_documents(&single).unwrap()).unwrap(), single);
     s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(persistence::encode_documents(s.snapshot().unwrap()).unwrap(), both, "restoring the line break writes sheet/16 again");
 
     set_locked(&mut s, &[&wire], false).unwrap();
     assert_eq!(persistence::encode_documents(s.snapshot().unwrap()).unwrap(), multi_line, "unlocking writes sheet/14 and its earlier bytes");
