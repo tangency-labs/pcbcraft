@@ -124,6 +124,26 @@ fn a_new_value_lands_on_the_current_side_after_a_native_move_across_the_anchor()
     assert_eq!(row(&mut s, &dimension)["target_nm"], row(&mut s, &dimension)["measure"]["signed_nm"]);
 }
 
+/// At zero projection, a reference can become driving with an explicit value on its stored
+/// side. Switching without a value still refuses and leaves the reference free to measure.
+#[test]
+fn a_zero_measure_reference_can_become_driving_with_an_explicit_value() {
+    let mut s = fixture(false);
+    let a0 = pick(&mut s, 0, "fp.origin", None);
+    let dimension = add(&mut s, "horizontal", origin(), a0);
+    let authored = measured(&mut s, &dimension);
+    let footprint = footprint_id(&s, 0);
+    let preview = reviewed(&mut s, MOVE_ITEMS, json!({"items":{"footprints":[footprint]},"dx_nm":-authored,"dy_nm":0}));
+    run(&mut s, APPLY, decision(&preview)).unwrap();
+    assert_eq!(measured(&mut s, &dimension), 0);
+
+    unchanged(&mut s, |s| edit(s, &dimension, json!({"driving":true})));
+    let value = authored.abs() + 1_000_000;
+    let changed = edit(&mut s, &dimension, json!({"driving":true,"value_nm":value})).unwrap();
+    assert_eq!((&changed["driving"], &changed["moved"]), (&json!(true), &json!([footprint])));
+    assert_eq!(measured(&mut s, &dimension), authored.signum() * value);
+}
+
 #[test]
 fn a_second_driving_dimension_on_a_set_axis_is_refused_or_kept_as_reference() {
     let mut s = fixture(false);

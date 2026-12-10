@@ -17,8 +17,9 @@ second pick along that axis, in closed form, with no solver:
   axis until the measure is `N` on its current side. The first pick never
   moves. Footprints placed from the moved one by other driving dimensions on
   the same axis move with it, so their dimensions keep their values.
-- Both fields can be sent in one edit. `"driving": false` makes the dimension
-  a reference again; nothing moves.
+- Both fields can be sent in one edit. If the picks have the same coordinate
+  along the driving axis, a positive value places the second pick on the stored side.
+  `"driving": false` makes the dimension a reference again without moving the part.
 - A reference dimension only measures: `value_nm` on it is refused.
 - A `repick` makes the dimension a reference again.
 

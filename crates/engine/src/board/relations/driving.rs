@@ -107,6 +107,7 @@ pub(super) struct Motion {
 
 /// Set row `index` driving or reference and its value, and return the closed-form motion.
 /// The second pick moves with everything placed from it on that axis; the first pick stays.
+/// An explicit value uses the live side, or the stored side when the projection is zero.
 /// A second driving row on a set axis is refused naming the first row, or kept as a reference
 /// when the existing rows already imply its current value.
 pub(super) fn drive(
@@ -136,14 +137,14 @@ pub(super) fn drive(
     let Some(Measure::Projection { signed_nm: measured, .. }) = catalog::live_measure(&resolver, row) else {
         return Err(reason("lost_reference", "Re-pick the lost reference before the dimension can place a part.", json!({"id":row.id})));
     };
-    let (mut value, side) = if row.driving {
-        // A new value lands on the side the part is on now; at a zero measure the stored side stays.
-        let current = (value_nm.is_some() && measured != 0).then(|| measured.signum() as i8);
-        (row.value, current.or(row.side))
+    let (value, side) = if let Some(value) = value_nm {
+        let side = (measured != 0).then(|| measured.signum() as i8).or(row.side);
+        (Some(value), side)
+    } else if row.driving {
+        (row.value, row.side)
     } else {
         pick_literal(row.kind, Measure::Projection { axis, signed_nm: measured, witnesses: row.last_resolved })?
     };
-    value = value_nm.or(value);
     let target = value
         .zip(side)
         .map(|(value, side)| value * i64::from(side))
