@@ -77,7 +77,7 @@ pub(crate) enum Blocker {
 impl Blocker {
     /// The refusal for `command`, naming the blocker and how to clear it: the dialog's dismiss
     /// target, `file.abandon` with the operation ID for a loading import, or Escape for the Add
-    /// library menu and command search, which have no target to click.
+    /// library menu, the via net menu and command search, which have no target to click.
     pub(crate) fn message(&self, command: &str) -> String {
         match self {
             Self::Dialog(report) if report.kind == ADD_LIBRARY => format!(
@@ -131,9 +131,9 @@ type Description = (&'static str, Option<&'static str>, Option<Cow<'static, str>
 /// Kind, title and dismiss target of an open dialog, or `None` when no dialog is open.
 /// The match is exhaustive so that a new dialog cannot ship without a stable kind.
 ///
-/// Every dialog reports a dismiss target except `add_library` and `command_search`: an anchored
-/// action menu with no Cancel row and the search expanded from the ribbon, which Escape
-/// (`ui.key`) or a click outside closes. A loading KiCad import
+/// Every dialog reports a dismiss target except `add_library`, `via_zone_net` and
+/// `command_search`: two anchored menus with no Cancel row and the search expanded from the
+/// ribbon, which Escape (`ui.key`) or a click outside closes. A loading KiCad import
 /// has none either: UI input waits for the file job, so its report carries the operation ID
 /// that `file.abandon` takes instead. Some targets do more
 /// than close: `copper_pour` cancels the running pour (derived fill only, no project edit),
