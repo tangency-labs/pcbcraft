@@ -27,7 +27,7 @@ mod templates;
 pub mod worker;
 pub(super) use cache::CheckerFill;
 pub use cache::FillJob;
-pub(crate) use cache::{Cache, Observation as FillObservation, SlotStamp};
+pub(crate) use cache::{Cache, CapturedZoneFill, Observation as FillObservation, SlotStamp};
 use cuts::{Cuts, near};
 use templates::{Keepout, Memo, Thermal};
 

@@ -65,6 +65,7 @@ pub mod reference;
 pub mod reference_check;
 pub mod region;
 pub(crate) mod relations;
+pub mod replication;
 pub mod route;
 pub mod route_length;
 pub mod route_quality;
