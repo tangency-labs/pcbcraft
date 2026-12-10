@@ -294,7 +294,7 @@ impl PcbApp {
                                             .inner
                                             .clicked()
                                     {
-                                        net_color_pick = Some((zone.net, Some(zone.layer)));
+                                        net_color_pick = Some((zone.net, zone.layers.first().copied()));
                                     }
                                     crate::board_zones::properties(ui, target, &mut state.zones, view_id, unit, revision)
                                 })
