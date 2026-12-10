@@ -196,6 +196,16 @@ takes) across `axis` as one revision-checked undo step. The pivot is the center 
 the selected symbol origins, net-label anchors and wire vertices, snapped so grid
 points stay on the grid; mirroring twice on the same axis restores the group. An
 empty selection, an unknown ID or an item on another sheet is refused unchanged.
+`schematic.align_symbols` lines `symbols` up on one coordinate (`anchor` or `at_nm`) and
+`schematic.distribute_symbols` spaces them along `axis` by `pitch_nm` or `span_nm`, in one
+undo step. Targets are on the grid (`grid_nm`, default 1.27 mm; the editor's menu sends
+its active schematic grid), except that an off-grid anchor symbol keeps its
+exact coordinate: alignment to `first`, `last`, `min` or `max` uses it, and distribution
+leaves its `min` or `max` anchor in place. Ground stubs move with their symbols, T-junctions slide
+along their rail and other wires stretch. `dry_run: true` reports planned positions,
+landings and connectivity changes; a move that joins, splits or renames a net needs
+`allow_connectivity_change: true`. See
+[align and distribute symbols](schematic/align-distribute.md).
 
 `schematic.preview_wire_cleanup` and `schematic.clean_up_wires` redraw selected wires
 between their endpoints; see [wire cleanup](schematic/wire-cleanup.md). Cleanup never
