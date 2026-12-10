@@ -715,7 +715,7 @@ const AI: usize = 7;
 #[cfg(not(target_arch = "wasm32"))]
 const UPDATES: usize = 8;
 
-/// The settings a page draws, and the shortcut list the read-only Shortcuts page shows.
+/// The settings a page draws, and the keymap shown on the read-only Shortcuts page.
 pub(crate) struct PageData<'a> {
     pub preferences: &'a mut Preferences,
     /// Set when the theme picker's Import button asks the app to open its file picker.
@@ -727,7 +727,7 @@ pub(crate) struct PageData<'a> {
     /// The ID of a scheme Save as kept, whose colours Cancel then restores to the saved ones.
     saved_scheme: Option<String>,
     libraries: &'a mut crate::placement_filters::Editor,
-    pub shortcuts: &'a [(&'static str, &'static str, String)],
+    pub keymap: &'a crate::keymap::Keymap,
     pending_scale: &'a mut Option<u16>,
     #[cfg(not(target_arch = "wasm32"))]
     saving: &'a mut Option<(u8, u8)>,
@@ -805,14 +805,14 @@ impl PreferencesWindow {
 
     /// Draw the window. OK keeps the changes; Cancel, Esc and × restore the kept settings;
     /// Apply keeps them and stays open; Restore page defaults resets the open page only.
-    /// `shortcuts` lists (section, action, keys) for the Shortcuts page. The AI page saves its
+    /// `keymap` drives the read-only Shortcuts page. The AI page saves its
     /// own settings as they change, so Cancel doesn't undo them, and asking to add an agent
     /// returns [`Outcome::AddAgent`] with this window left as it was.
     pub(crate) fn show(
         &mut self,
         ctx: &egui::Context,
         preferences: &mut Preferences,
-        shortcuts: &[(&'static str, &'static str, String)],
+        keymap: &crate::keymap::Keymap,
         library_preferences: &mut crate::placement_filters::Settings,
         catalog: &pcbcraft_engine::library::sources::Catalog,
         #[cfg(not(target_arch = "wasm32"))] assistant: &mut crate::assistant::Assistant,
@@ -855,7 +855,7 @@ impl PreferencesWindow {
             scheme_error: &mut self.scheme_error,
             saved_scheme: None,
             libraries,
-            shortcuts,
+            keymap,
             pending_scale: &mut self.pending_scale,
             #[cfg(not(target_arch = "wasm32"))]
             saving: &mut self.saving,
@@ -1413,18 +1413,106 @@ fn ai_page(ui: &mut Ui, data: &mut PageData<'_>) {
     data.request = data.assistant.settings_page(ui);
 }
 
-/// The keys PCBCraft answers to, grouped as in the menus. Read-only for now.
+/// Mouse-wheel and pointer gesture hints derived from the current navigation preferences,
+/// shown in the View section of Preferences → Shortcuts.
+pub(crate) fn navigation_shortcut_rows(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::new();
+    let wheel_pans = navigation.scroll == ScrollAction::Pan;
+    let mut pan_keys: Vec<&str> = Vec::new();
+    if wheel_pans {
+        pan_keys.push("mouse wheel");
+    }
+    if !navigation.middle_drag_zoom {
+        pan_keys.push("middle-button drag");
+    }
+    if navigation.right_drag_pan {
+        pan_keys.push("right-button drag");
+    }
+    let zoom_wheel = if wheel_pans {
+        let command = if ctx.os() == egui::os::OperatingSystem::Mac { "Cmd" } else { "Ctrl" };
+        format!("{command}+mouse wheel")
+    } else {
+        "Mouse wheel".to_owned()
+    };
+    let zoom_keys = if navigation.middle_drag_zoom { format!("{zoom_wheel} or middle-button drag") } else { zoom_wheel };
+    rows.push(("Zoom", zoom_keys));
+    if !pan_keys.is_empty() {
+        rows.push(("Pan", pan_keys.join(" or ")));
+    }
+    rows
+}
+
+/// Read-only modal, gesture, and navigation rows shown alongside the keymap-driven entries in
+/// Preferences → Shortcuts so discoverability matches the pre-keymap Shortcuts page.
+pub(crate) fn supplementary_shortcut_rows(
+    ctx: &egui::Context,
+    navigation: Navigation,
+    keymap: &crate::keymap::Keymap,
+    section: &str,
+) -> Vec<(&'static str, String)> {
+    match section {
+        "View" => {
+            let mut rows = navigation_shortcut_rows(ctx, navigation);
+            rows.push(("Back from Home", "Esc".to_owned()));
+            rows
+        }
+        "Schematic" => vec![("Cancel the current tool", "Esc".to_owned()), ("Zoom in", "+".to_owned()), ("Zoom out", "-".to_owned())],
+        "Board" => {
+            let via_layers = match (keymap.display_for(crate::keymap::BOARD_FRONT_LAYER), keymap.display_for(crate::keymap::BOARD_BACK_LAYER)) {
+                (Some(front), Some(back)) => format!("{front} / {back}"),
+                (Some(front), None) => front,
+                (None, Some(back)) => back,
+                (None, None) => "Unassigned".to_owned(),
+            };
+            vec![
+                ("Delete selected items", "Del or Backspace".to_owned()),
+                ("Cancel placement", "Esc or right click".to_owned()),
+                ("Bypass the routing grid", "Hold Ctrl".to_owned()),
+                ("Cycle overlapping items under the pointer", "Shift+Space".to_owned()),
+                ("Nudge selection one grid step", "Arrows or Ctrl+Arrows".to_owned()),
+                ("Nudge selection ten grid steps", "Shift+Arrows or Ctrl+Shift+Arrows".to_owned()),
+                ("Nudge selection one tenth of a grid step", "Alt+Arrows".to_owned()),
+                ("Flip track posture", "/".to_owned()),
+                ("Place next section", "Shift+Click".to_owned()),
+                ("Place via and switch layer while routing", "V".to_owned()),
+                ("Via to front or back copper while routing", via_layers),
+                ("Finish track", "Click a pad, double-click or Enter".to_owned()),
+                ("Remove last track vertex", "Backspace".to_owned()),
+            ]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The keys PCBCraft answers to, driven directly from [`crate::keymap::Keymap`]. Read-only in
+/// Part 1; interactive rebinding lands in Part 2.
 fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
     settings::heading(ui, "Shortcuts", "The keys PCBCraft answers to. They can't be changed yet.");
-    let mut sections: Vec<&str> = Vec::new();
-    for (section, _, _) in data.shortcuts {
-        if !sections.contains(section) {
-            sections.push(section);
+    for &section in crate::keymap::SECTIONS {
+        let entries: Vec<_> = crate::keymap::entries_in_section(section).collect();
+        let extra = supplementary_shortcut_rows(ui.ctx(), data.preferences.navigation, data.keymap, section);
+        if entries.is_empty() && extra.is_empty() {
+            continue;
         }
-    }
-    for section in sections {
         settings::section(ui, section, |ui| {
-            for (_, action, keys) in data.shortcuts.iter().filter(|(s, _, _)| *s == section) {
+            for spec in &entries {
+                let chords = data.keymap.display_all_for(spec.id);
+                let mut keywords: Vec<&str> = Vec::with_capacity(chords.len() + 1);
+                keywords.push(spec.id);
+                for chord in &chords {
+                    keywords.push(chord.as_str());
+                }
+                settings::row_with_keywords(ui, spec.label, &keywords, |ui| {
+                    if chords.is_empty() {
+                        settings::key_chip(ui, "Unassigned");
+                    } else {
+                        for chord in &chords {
+                            settings::key_chip(ui, chord);
+                        }
+                    }
+                });
+            }
+            for (action, keys) in &extra {
                 settings::row_with_keywords(ui, action, &[keys.as_str()], |ui| {
                     settings::key_chip(ui, keys);
                 });

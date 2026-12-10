@@ -2761,7 +2761,20 @@ fn routed_secondary_click_cancels_text_placement() {
     let mut without_routed = None;
     let mut output = ctx.run_ui(Default::default(), |ui| {
         let response = ui.allocate_rect(rect, egui::Sense::click());
-        without_routed = crate::sheet_text::input(ui, &response, view, rect, &camera, &project, Some(&tool), true, &selection, None, filters);
+        without_routed = crate::sheet_text::input(
+            ui,
+            &response,
+            view,
+            rect,
+            &camera,
+            &project,
+            Some(&tool),
+            true,
+            &selection,
+            None,
+            filters,
+            &crate::keymap::Keymap::default(),
+        );
     });
     output.textures_delta.clear();
     assert!(matches!(without_routed, Some(None)), "idle frame keeps text placement active");
@@ -2772,7 +2785,20 @@ fn routed_secondary_click_cancels_text_placement() {
         assert!(!response.secondary_clicked());
         let key = crate::editor_workspace::routed_click_key(ui.ctx());
         ui.data_mut(|data| data.insert_temp(key, rect.center()));
-        with_routed = crate::sheet_text::input(ui, &response, view, rect, &camera, &project, Some(&tool), true, &selection, None, filters);
+        with_routed = crate::sheet_text::input(
+            ui,
+            &response,
+            view,
+            rect,
+            &camera,
+            &project,
+            Some(&tool),
+            true,
+            &selection,
+            None,
+            filters,
+            &crate::keymap::Keymap::default(),
+        );
     });
     output.textures_delta.clear();
     assert!(matches!(with_routed, Some(Some(crate::schematic_canvas::Click::TextCancel))), "routed secondary click cancels Tool::Text placement");
@@ -8241,10 +8267,10 @@ fn place_next_section_handles_single_section_refusals_and_keeps_left_click_uncha
 #[test]
 fn place_next_section_shortcut_is_listed_and_context_menu_works() {
     let mut h = routable();
-    let listed = crate::shortcut_list(&h.ctx, crate::Navigation::default());
+    let listed = crate::preferences::supplementary_shortcut_rows(&h.ctx, crate::Navigation::default(), &h.state().keymap, "Board");
     assert!(
-        listed.iter().any(|(section, action, keys)| *section == "PCB Layout" && *action == "Place next section" && keys == "Shift+Click"),
-        "expected Place next section (Shift+Click) in shortcut_list"
+        listed.iter().any(|(action, keys)| *action == "Place next section" && keys == "Shift+Click"),
+        "expected Place next section (Shift+Click) in the Board shortcut rows"
     );
     let start = Point { x_nm: 1_270_000, y_nm: -5_080_000 };
     let elbow_goal = Point { x_nm: 6_350_000, y_nm: -2_540_000 };

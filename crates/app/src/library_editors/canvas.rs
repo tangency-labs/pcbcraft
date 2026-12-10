@@ -788,7 +788,17 @@ impl Document {
     /// Navigate and edit the focused pane through revision-checked transactions. Directional
     /// boxes, modifier selection, clipboard placement and repeated drawing share stable IDs.
     /// The grid is painted with `grid`'s opacity and style in the colour of [`grid_ink`].
-    pub(super) fn canvas(&mut self, ui: &mut Ui, area: Rect, covered: [Rect; 2], navigation: Navigation, grid: (u8, grid::Style), active: bool) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn canvas(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        covered: [Rect; 2],
+        navigation: Navigation,
+        grid: (u8, grid::Style),
+        active: bool,
+        keymap: &crate::keymap::Keymap,
+    ) {
         let item = self.session.snapshot();
         let reference = self.reference_preview(&item).map(|(paths, _)| paths);
         let revision = self.session.revision();
@@ -1211,115 +1221,13 @@ impl Document {
             self.tool = Tool::Select;
         }
         if keyboard_active && over {
-            if ui.input(|i| {
-                i.focused
-                    && i.events
-                        .iter()
-                        .any(|event| matches!(event, egui::Event::Key { key: egui::Key::A, pressed: true, modifiers, .. } if modifiers.command))
-            }) {
-                let _ = self.select_many(item.objects.iter().filter(|(_, p)| visible(p)).map(|(id, _)| *id).collect());
-            }
-            // Command-only C/X/V arrive as normalized clipboard events on desktop; a raw
-            // key press only appears when another modifier bypasses that translation.
-            // egui-winit emits Paste("") when the OS clipboard read is empty and
-            // PasteImage when it holds only an image — both mean "paste intent" here.
-            let copied = ui.input(|i| {
-                i.focused
-                    && i.events.iter().any(|event| match event {
-                        egui::Event::Copy => true,
-                        egui::Event::Key { key: egui::Key::C, pressed: true, modifiers, .. } => modifiers.command,
-                        _ => false,
-                    })
-            });
-            let cut = ui.input(|i| {
-                i.focused
-                    && i.events.iter().any(|event| match event {
-                        egui::Event::Cut => true,
-                        egui::Event::Key { key: egui::Key::X, pressed: true, modifiers, .. } => modifiers.command,
-                        _ => false,
-                    })
-            });
-            if copied {
-                self.copy(ui.ctx());
-            }
-            if cut {
-                self.cut(ui.ctx());
-            }
-            let keys = ui.input(|i| {
-                i.events
-                    .iter()
-                    .filter_map(|event| match event {
-                        egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
-                        egui::Event::Paste(_) | egui::Event::PasteImage(_) => Some((egui::Key::V, egui::Modifiers::COMMAND)),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-            });
-            if let Some(tool) = tool_before_escape {
-                self.tool = tool;
-            }
-            // A pointer action can finish a tool and leave its selection in place. Backspace
-            // can act on that selection after a keyboard cancellation or transition to Select.
-            let mut backspace_blocked = !selecting_at_start && matches!(self.tool, Tool::Select);
-            for (key, modifiers) in keys {
-                let selecting = matches!(self.tool, Tool::Select);
-                match key {
-                    egui::Key::Escape => {
-                        self.tool = Tool::Select;
-                        backspace_blocked = false;
-                    }
-                    egui::Key::P if !modifiers.command => self.start_tool(if item.kind == Kind::Symbol { Place::Pin } else { Place::Pad }),
-                    egui::Key::L if !modifiers.command => self.start_tool(Place::Line),
-                    egui::Key::T if !modifiers.command => self.start_tool(Place::Text),
-                    egui::Key::C if item.kind == Kind::Footprint && modifiers.is_none() => {
-                        self.start_tool(Place::Courtyard);
-                        if matches!(self.tool, Tool::Draw { kind: Place::Courtyard, .. }) {
-                            self.set_show_courtyard(true);
-                        }
-                    }
-                    egui::Key::M => self.begin_move(),
-                    egui::Key::R => self.rotate_by(if modifiers.shift { 1 } else { -1 }),
-                    egui::Key::V if modifiers.command => self.paste(ui.ctx()),
-                    egui::Key::D if modifiers.command => self.duplicate(),
-                    egui::Key::Delete if selecting => self.delete(),
-                    egui::Key::Backspace
-                        if modifiers.is_none()
-                            && let Tool::Polyline { kind: Place::PolygonPad, points, .. } = &mut self.tool =>
-                    {
-                        points.pop();
-                        self.error = None;
-                    }
-                    egui::Key::Backspace if selecting && !backspace_blocked && modifiers.is_none() => self.backspace_in_select(),
-                    _ => {}
-                }
-                if !selecting && matches!(self.tool, Tool::Select) {
-                    backspace_blocked = false;
-                }
-            }
-            if ui.input(|i| i.key_pressed(egui::Key::E)) && self.selection.len() == 1 {
-                self.details_requested = true;
-            }
-            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                match self.tool.clone() {
-                    Tool::Polyline { kind, points, revision } => match self.finish_polyline(kind, points, false, revision) {
-                        Ok(()) if kind == Place::PolygonPad => self.tool = Tool::Draw { kind, start: None, revision: self.session.revision() },
-                        Ok(()) => (),
-                        Err(error) => self.error = Some(error),
-                    },
-                    Tool::Courtyard { points, revision } => {
-                        match pcbcraft_engine::authoring::courtyard::make_courtyard_polygon(points, self.drawing_stroke_nm)
-                            .and_then(|primitive| self.execute(revision, Action::Insert { primitive }))
-                        {
-                            Ok(()) => {
-                                self.show_courtyard = true;
-                                self.tool = Tool::Select;
-                            }
-                            Err(error) => self.error = Some(error),
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            self.dispatch_canvas_keys(
+                ui,
+                &item,
+                keymap,
+                CanvasKeyContext { show_courtyard, tool_before_escape, selecting_at_start },
+                cfg!(target_os = "windows"),
+            );
         }
         // Resize previews occupy their original slot. Other previews replace hidden objects
         // and paint above committed fills, before any lettering.
@@ -1484,7 +1392,172 @@ impl Document {
             authoring::origin(&painter, origin);
         }
     }
+
+    /// Dispatch focused canvas keyboard shortcuts (platform-parameterized for deterministic
+    /// Windows AltGr testing).
+    fn dispatch_canvas_keys(&mut self, ui: &Ui, item: &Item, keymap: &crate::keymap::Keymap, state: CanvasKeyContext, windows: bool) {
+        let CanvasKeyContext { show_courtyard, tool_before_escape, selecting_at_start } = state;
+        enum CanvasKey {
+            Key(crate::keymap::ChordKey),
+            Paste,
+        }
+        let visible = |p: &Primitive| show_courtyard || !pcbcraft_engine::authoring::courtyard::is_courtyard_primitive(p);
+        // Actions these editors never dispatch (#418) never block a fallback here.
+        let inactive = crate::keymap::inactive_in_definition_editors();
+        let mut select_all_ignore = inactive.clone();
+        select_all_ignore.push(crate::keymap::ASSISTANT_TOGGLE);
+        // Select All runs before the clipboard so a copy in the same frame takes the new
+        // selection; the events it matched are dropped from the per-event chain below so one
+        // press never also starts Move, Duplicate or another modifier-tolerant action.
+        let select_all_hits: Vec<bool> = ui.input(|i| {
+            if !i.focused {
+                return Vec::new();
+            }
+            crate::keymap::chord_keys_on(i, windows)
+                .into_iter()
+                .map(|ev| ev.pressed && keymap.matches_chord_key_ignoring(crate::keymap::EDIT_SELECT_ALL, ev, &select_all_ignore))
+                .collect()
+        });
+        if select_all_hits.contains(&true) {
+            let _ = self.select_many(item.objects.iter().filter(|(_, p)| visible(p)).map(|(id, _)| *id).collect());
+        }
+        // Command-only C/X/V arrive as normalized clipboard events on desktop; a raw
+        // key press only appears when another modifier bypasses that translation.
+        // egui-winit emits Paste("") when the OS clipboard read is empty and
+        // PasteImage when it holds only an image — both mean "paste intent" here.
+        // A raw C/X/V or modified Delete bound exactly to an action active here runs that
+        // action instead, before any clipboard operation can change the selection.
+        let active = crate::keymap::active_in_definition_editors();
+        let raw_clipboard = |i: &egui::InputState, clip: egui::Key| {
+            crate::keymap::chord_keys_on(i, windows)
+                .into_iter()
+                .any(|ev| ev.pressed && ev.key == clip && ev.raw.command && !keymap.any_exact(&active, ev))
+        };
+        let copied = ui.input(|i| i.focused && (i.events.iter().any(|event| matches!(event, egui::Event::Copy)) || raw_clipboard(i, egui::Key::C)));
+        let cut = ui.input(|i| i.focused && (i.events.iter().any(|event| matches!(event, egui::Event::Cut)) || raw_clipboard(i, egui::Key::X)));
+        if copied {
+            self.copy(ui.ctx());
+        }
+        if cut {
+            self.cut(ui.ctx());
+        }
+        let keys = ui.input(|i| {
+            if !i.focused {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            let normalized = crate::keymap::chord_keys_on(i, windows);
+            let mut norm_iter = normalized.into_iter().enumerate();
+            for event in &i.events {
+                match event {
+                    egui::Event::Key { .. } => {
+                        if let Some((index, ev)) = norm_iter.next()
+                            && ev.pressed
+                            && !select_all_hits.get(index).copied().unwrap_or(false)
+                        {
+                            out.push(CanvasKey::Key(ev));
+                        }
+                    }
+                    egui::Event::Paste(_) | egui::Event::PasteImage(_) => out.push(CanvasKey::Paste),
+                    _ => {}
+                }
+            }
+            out
+        });
+        if let Some(tool) = tool_before_escape {
+            self.tool = tool;
+        }
+        // A pointer action can finish a tool and leave its selection in place. Backspace
+        // can act on that selection after a keyboard cancellation or transition to Select.
+        let mut backspace_blocked = !selecting_at_start && matches!(self.tool, Tool::Select);
+        for input_key in keys {
+            let selecting = matches!(self.tool, Tool::Select);
+            match input_key {
+                CanvasKey::Paste => self.paste(ui.ctx()),
+                CanvasKey::Key(ev) if ev.key == egui::Key::V && ev.raw.command && !keymap.any_exact(&active, ev) => self.paste(ui.ctx()),
+                CanvasKey::Key(ev) => {
+                    let key = ev.key;
+                    let modifiers = ev.modifiers;
+                    if key == egui::Key::Escape {
+                        self.tool = Tool::Select;
+                        backspace_blocked = false;
+                    } else if key == egui::Key::Delete && selecting && !keymap.any_exact(&active, ev) {
+                        self.delete();
+                    } else if key == egui::Key::Backspace
+                        && modifiers.is_none()
+                        && let Tool::Polyline { kind: Place::PolygonPad, points, .. } = &mut self.tool
+                    {
+                        points.pop();
+                        self.error = None;
+                    } else if key == egui::Key::Backspace && selecting && !backspace_blocked && modifiers.is_none() {
+                        self.backspace_in_select();
+                    } else if keymap.matches_chord_key_ignoring(crate::keymap::EDIT_DUPLICATE, ev, &inactive) {
+                        self.duplicate();
+                    } else if keymap.matches_chord_key_with_mode(crate::keymap::LIBRARY_ROTATE_CW, ev, crate::keymap::MatchMode::AnyModifier) {
+                        self.rotate_by(1);
+                    } else if keymap.matches_chord_key_with_mode(crate::keymap::LIBRARY_ROTATE_CCW, ev, crate::keymap::MatchMode::AnyModifier) {
+                        self.rotate_by(-1);
+                    } else if keymap.matches_chord_key(crate::keymap::LIBRARY_PLACE_PIN_PAD, ev) {
+                        self.start_tool(if item.kind == Kind::Symbol { Place::Pin } else { Place::Pad });
+                    } else if keymap.matches_chord_key(crate::keymap::LIBRARY_PLACE_LINE, ev) {
+                        self.start_tool(Place::Line);
+                    } else if keymap.matches_chord_key(crate::keymap::LIBRARY_PLACE_TEXT, ev) {
+                        self.start_tool(Place::Text);
+                    } else if item.kind == Kind::Footprint
+                        && keymap.matches_chord_key_with_mode(crate::keymap::LIBRARY_PLACE_COURTYARD, ev, crate::keymap::MatchMode::Exact)
+                    {
+                        self.start_tool(Place::Courtyard);
+                        if matches!(self.tool, Tool::Draw { kind: Place::Courtyard, .. }) {
+                            self.set_show_courtyard(true);
+                        }
+                    } else if keymap.matches_chord_key_with_mode(crate::keymap::LIBRARY_MOVE, ev, crate::keymap::MatchMode::AnyModifier) {
+                        self.begin_move();
+                    } else if self.selection.len() == 1
+                        && keymap.matches_chord_key_with_mode(crate::keymap::LIBRARY_PROPERTIES, ev, crate::keymap::MatchMode::AnyModifier)
+                    {
+                        // One press runs at most one action: Properties only when no earlier
+                        // branch (Move included) took this event.
+                        self.details_requested = true;
+                    }
+                }
+            }
+            if !selecting && matches!(self.tool, Tool::Select) {
+                backspace_blocked = false;
+            }
+        }
+        // Only an unmodified Enter (by the event's own modifiers) commits a draft, so a modified
+        // Enter bound to another action does not also finish the polyline.
+        if ui.input(|i| {
+            i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if modifiers.is_none()))
+        }) {
+            match self.tool.clone() {
+                Tool::Polyline { kind, points, revision } => match self.finish_polyline(kind, points, false, revision) {
+                    Ok(()) if kind == Place::PolygonPad => self.tool = Tool::Draw { kind, start: None, revision: self.session.revision() },
+                    Ok(()) => (),
+                    Err(error) => self.error = Some(error),
+                },
+                Tool::Courtyard { points, revision } => {
+                    match pcbcraft_engine::authoring::courtyard::make_courtyard_polygon(points, self.drawing_stroke_nm)
+                        .and_then(|primitive| self.execute(revision, Action::Insert { primitive }))
+                    {
+                        Ok(()) => {
+                            self.show_courtyard = true;
+                            self.tool = Tool::Select;
+                        }
+                        Err(error) => self.error = Some(error),
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
+struct CanvasKeyContext {
+    show_courtyard: bool,
+    tool_before_escape: Option<Tool>,
+    selecting_at_start: bool,
+}
+
 /// Build the usual artwork draft from the shared polyline gesture.
 fn graphic_object(points: Vec<Point>, closed: bool, kind: Kind, purpose: GraphicPurpose, stroke_nm: i64, drawing_fill: Fill) -> Primitive {
     let graphic = Graphic {
@@ -2936,5 +3009,107 @@ mod tests {
         let item = doc.session.snapshot();
         let (pts, _) = pcbcraft_engine::authoring::courtyard::courtyard_polygon(&item.objects[&cy_id]).unwrap();
         assert_eq!(pts[0], snapped_target);
+    }
+
+    /// Windows AltGr characters (normalized to Ctrl+Alt from raw events lacking Ctrl/Alt) must
+    /// never duplicate, select all, paste, move, rotate, or open properties in the library canvas,
+    /// while explicit Ctrl+Alt bindings and normal Ctrl chords continue to work.
+    #[test]
+    fn windows_altgr_does_not_duplicate_select_all_paste_or_trigger_canvas_tools() {
+        let altgr_raw = |key: egui::Key, shift: bool| egui::RawInput {
+            focused: true,
+            events: vec![
+                egui::Event::Key {
+                    key: egui::Key::AltRight,
+                    physical_key: Some(egui::Key::AltRight),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE },
+                },
+                egui::Event::Key {
+                    key: egui::Key::AltRight,
+                    physical_key: Some(egui::Key::AltRight),
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..egui::RawInput::default()
+        };
+
+        for kind in [Kind::Symbol, Kind::Footprint] {
+            let mut app = crate::PcbApp::default();
+            app.new_library_item(kind);
+            let id = app.library_editors.active.unwrap();
+            let doc = app.library_editors.documents.get_mut(&id).unwrap();
+            let item = doc.session.snapshot();
+            assert!(item.objects.len() >= 2, "{kind:?}: fixture must have multiple objects to detect select-all");
+            let first = *item.objects.keys().next().unwrap();
+            doc.selection = [first].into_iter().collect();
+            doc.selected = Some(first);
+            let ctx = egui::Context::default();
+            doc.copy(&ctx);
+            let rev0 = doc.session.revision();
+            let km = crate::keymap::Keymap::default();
+
+            let key_ctx = || CanvasKeyContext { show_courtyard: true, tool_before_escape: None, selecting_at_start: true };
+            for (key, shift) in [
+                (egui::Key::D, false),
+                (egui::Key::A, false),
+                (egui::Key::A, true),
+                (egui::Key::V, false),
+                (egui::Key::M, false),
+                (egui::Key::E, false),
+                (egui::Key::R, false),
+                (egui::Key::R, true),
+                (egui::Key::L, false),
+                (egui::Key::P, false),
+                (egui::Key::T, false),
+            ] {
+                let mut output = ctx.run_ui(altgr_raw(key, shift), |ui| {
+                    doc.dispatch_canvas_keys(ui, &item, &km, key_ctx(), true);
+                });
+                output.textures_delta.clear();
+                assert!(matches!(doc.tool, Tool::Select), "{kind:?}: AltGr+{key:?} (shift={shift}) must not start a tool or duplicate/paste");
+                assert_eq!(doc.selection.len(), 1, "{kind:?}: AltGr+{key:?} (shift={shift}) must not select all");
+                assert!(!doc.details_requested, "{kind:?}: AltGr+{key:?} (shift={shift}) must not open properties");
+                assert_eq!(doc.session.revision(), rev0, "{kind:?}: AltGr+{key:?} (shift={shift}) must not rotate or edit");
+            }
+
+            // Explicit Ctrl+Alt+D binding still fires on Windows AltGr+D.
+            let mut explicit = crate::keymap::Keymap::default();
+            explicit.bind(crate::keymap::EDIT_DUPLICATE, "Ctrl+Alt+D", false).unwrap();
+            let mut output = ctx.run_ui(altgr_raw(egui::Key::D, false), |ui| {
+                doc.dispatch_canvas_keys(ui, &item, &explicit, key_ctx(), true);
+            });
+            output.textures_delta.clear();
+            assert!(matches!(doc.tool, Tool::Paste { .. }), "{kind:?}: explicit Ctrl+Alt+D binding must match Windows AltGr+D");
+
+            // Normal Ctrl+D (without AltGr) still duplicates under the default keymap.
+            doc.tool = Tool::Select;
+            let ctrl_d = egui::RawInput {
+                focused: true,
+                events: vec![egui::Event::Key {
+                    key: egui::Key::D,
+                    physical_key: Some(egui::Key::D),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                }],
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(ctrl_d, |ui| {
+                doc.dispatch_canvas_keys(ui, &item, &km, key_ctx(), true);
+            });
+            output.textures_delta.clear();
+            assert!(matches!(doc.tool, Tool::Paste { .. }), "{kind:?}: normal Ctrl+D must still duplicate");
+        }
     }
 }

@@ -436,6 +436,22 @@ fn edits_undo_redo_and_reopen_invalidate_derived_material() {
     assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), docs);
 }
 
+/// Renaming the project changes no board geometry, so a completed pour stays ready and
+/// fabrication export does not need another Pour copper.
+#[test]
+fn renaming_the_project_keeps_the_completed_fill() {
+    let mut s = fixture(Connection::Solid, 0);
+    let target = view(&s).target;
+    s.execute(REFILL_ZONES, &json!({})).unwrap();
+    let (generation, fill) = view(&s).completed_zone_fill().unwrap();
+    s.apply("project.rename", &json!({"name":"Renamed board"})).unwrap();
+    let (renamed_generation, renamed_fill) = view(&s).completed_zone_fill().unwrap();
+    assert_eq!(renamed_generation, generation);
+    assert!(Arc::ptr_eq(&renamed_fill, &fill));
+    let status = s.execute(super::INSPECT_FILL, &json!({"board":target.board})).unwrap();
+    assert_eq!(status["zone_fill"]["result"]["state"], "ready");
+}
+
 /// Cancellation, altered worker zone ownership and malformed display indices cannot publish
 /// apparently ready material even if the response repeats the right native-source fingerprint.
 #[test]

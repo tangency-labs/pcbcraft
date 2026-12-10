@@ -280,6 +280,7 @@ pub(super) fn input(
     selection: &pcbcraft_engine::selection::Selection,
     placement: Option<Placement>,
     filters: crate::selection_filters::Filters,
+    keymap: &crate::keymap::Keymap,
 ) -> Option<Option<Click>> {
     if let Some(Tool::NetLabel { label, drag, .. }) = tool {
         if !enabled || ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))) {
@@ -288,7 +289,7 @@ pub(super) fn input(
         if response.secondary_clicked() {
             return Some(Some(Click::NetLabelCancel));
         }
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::R)) {
+        if keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_ROTATE) {
             return Some(Some(Click::NetLabelRotate(placement.map_or(label.rotation, |pose| pose.rotation))));
         }
         if drag.is_some() && ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
@@ -396,16 +397,17 @@ pub(super) fn input(
     let label = hit.or_else(|| {
         selection.single_net_label().and_then(|id| project.net_labels().iter().find(|l| l.id == id && filters.allows_net_label(l.style)).cloned())
     })?;
-    for (key, action) in [
-        (Key::E, Action::Properties),
-        (Key::M, Action::Move),
-        (Key::R, Action::Rotate),
-        (Key::Delete, Action::Delete),
-        (Key::Backspace, Action::Delete),
+    for (action_id, action) in [
+        (crate::keymap::SCHEMATIC_EDIT, Action::Properties),
+        (crate::keymap::SCHEMATIC_MOVE, Action::Move),
+        (crate::keymap::SCHEMATIC_ROTATE, Action::Rotate),
     ] {
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
+        if keymap.consume(ui.ctx(), action_id) {
             return Some(Some(Click::NetLabelAction(label, action)));
         }
+    }
+    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace)) {
+        return Some(Some(Click::NetLabelAction(label, Action::Delete)));
     }
     if hovered && response.double_clicked() {
         return Some(Some(Click::NetLabelAction(label, Action::Properties)));
