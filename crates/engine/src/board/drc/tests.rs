@@ -1331,3 +1331,33 @@ fn invalid_report_pages_are_refused_as_invalid_params() {
     assert_eq!(page["rules"]["clearance_nm"], 300_000);
     assert_eq!(page["violations"].as_array().unwrap().len(), 1);
 }
+
+/// A placed board whose connectivity was never accepted cannot list its unrouted connections.
+/// The check and the resumable job both say so with one `unconnected_unavailable` finding
+/// instead of reporting a board with nothing unrouted. Accepting the connectivity replaces
+/// that finding with one `unconnected` finding per airwire.
+#[test]
+fn unaccepted_connectivity_is_reported_as_not_checked() {
+    let mut s = crate::board::ratsnest::tests::fixture();
+    outline(&mut s);
+    assert_eq!(view(&s).ratsnest().unwrap_err(), "board has no accepted connectivity");
+    let board = view(&s).target;
+    let job = |s: &Session| {
+        let mut job = s.design_check_job(&json!({"board":board.board})).unwrap();
+        while !job.step(7) {}
+        json!(job.take_report().unwrap())
+    };
+    for report in [s.check_design(&json!({})).unwrap(), job(&s)] {
+        assert_eq!(report["counts"]["unconnected_unavailable"], 1, "{}", report["counts"]);
+        assert_eq!(report["counts"]["unconnected"], serde_json::Value::Null);
+        let finding = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "unconnected_unavailable").unwrap();
+        assert_eq!(finding["message"], "Unrouted connections were not checked: board has no accepted connectivity");
+    }
+    s.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+    let airwires = view(&s).ratsnest().unwrap().lines.len();
+    assert!(airwires > 0);
+    for report in [s.check_design(&json!({})).unwrap(), job(&s)] {
+        assert_eq!(report["counts"]["unconnected"], airwires, "{}", report["counts"]);
+        assert_eq!(report["counts"]["unconnected_unavailable"], serde_json::Value::Null);
+    }
+}

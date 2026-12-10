@@ -1,7 +1,9 @@
 //! Board format 72: the header follows the stackup's solder mask entries, and boards saved with
 //! the entries under an earlier header keep opening and move to format 72 on their next save.
 use super::*;
-use crate::persistence::documents::{CURVED_DRAWING_BOARD_FORMAT, SOLDER_MASK_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT};
+use crate::persistence::documents::{
+    CURVED_DRAWING_BOARD_FORMAT, MATCHING_MULTI_LAYER_BOARD_FORMAT, SOLDER_MASK_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT,
+};
 use crate::{INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP, SET_VIA_PROTECTION};
 
 /// A new two-layer board created through the command catalog.
@@ -98,8 +100,8 @@ fn earlier_headers_with_solder_mask_entries_open_and_save_as_format_72() {
     let unmasked = with_board_header(&documents(&board_session()), CURRENT_BOARD_FORMAT, SOLDER_MASK_BOARD_FORMAT);
     assert!(decode_documents(&unmasked).unwrap_err().contains("format 72 requires a front or back solder mask entry"));
     assert!(decode_documents(&with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/43")).unwrap_err().contains("solder mask"));
-    let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/77");
-    assert_eq!(decode_documents(&newer_header).unwrap_err(), newer(&path, "pcbcraft-board/77", CURVED_DRAWING_BOARD_FORMAT));
+    let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/80");
+    assert_eq!(decode_documents(&newer_header).unwrap_err(), newer(&path, "pcbcraft-board/80", MATCHING_MULTI_LAYER_BOARD_FORMAT));
 }
 
 /// Mask entries combine with via protection under format 72 and round-trip both. A board saved
@@ -164,5 +166,60 @@ fn curved_drawings_carry_solder_mask_entries_in_format_76() {
     apply(&mut s, DELETE_DRAWING, json!({"drawing":drawing}));
     let restored = documents(&s);
     assert_eq!(board_format(&restored), SOLDER_MASK_BOARD_FORMAT);
+    assert_round_trip(&s, &restored);
+}
+
+/// A circular-arc drawing edge moves a masked board with a zone on both copper layers from
+/// format 79 to format 76, which keeps the zone's `layers` list with or without the mask
+/// entries; deleting the curved drawing from the unmasked board returns it to format 70.
+#[test]
+fn curved_drawing_keeps_a_multi_layer_zone_in_format_76() {
+    use crate::board::zones::{ADD_ZONE, SET_ZONE};
+    use crate::{ADD_DRAWING, CONNECT_PINS, DELETE_DRAWING, PLACE_RESISTOR, board::setup::LayerPurpose};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    for x in [0, 25_400_000, 50_800_000] {
+        apply(&mut s, PLACE_RESISTOR, json!({"x_nm":x,"y_nm":0}));
+    }
+    apply(&mut s, CONNECT_PINS, json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":{"symbol":"symbol-3","terminal":"1"}}));
+    apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    let (mut copper, outline) = {
+        let board = s.project().unwrap().boards().next().unwrap();
+        let layers = board.layers();
+        let copper: Vec<_> = layers.iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
+        (copper, layers.iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id)
+    };
+    copper.sort();
+    let anchor = s.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":5_000_000,"y_nm":0},{"x_nm":5_000_000,"y_nm":5_000_000},{"x_nm":0,"y_nm":5_000_000}]);
+    apply(&mut s, ADD_ZONE, json!({"layer":copper[0],"points":points,"target":{"kind":"derived","anchor":anchor}}));
+    let zone = s.project().unwrap().board.zones[0].id;
+    apply(&mut s, SET_ZONE, json!({"zone":zone,"layers":copper}));
+    assert_eq!(board_format(&documents(&s)), "pcbcraft-board/70");
+    let (front, back) = masks();
+    set_masks(&mut s, Some(front), Some(back));
+    let layered = documents(&s);
+    assert_eq!(board_format(&layered), MATCHING_MULTI_LAYER_BOARD_FORMAT);
+    assert_round_trip(&s, &layered);
+
+    let arc = json!([{"edge":0,"center":{"x_nm":0,"y_nm":0},"direction":"clockwise"}]);
+    let arc_points = json!([{"x_nm":5_000_000,"y_nm":0},{"x_nm":0,"y_nm":5_000_000}]);
+    apply(&mut s, ADD_DRAWING, json!({"layer":outline,"points":arc_points,"closed":false,"arcs":arc}));
+    let curved = documents(&s);
+    assert_eq!(board_format(&curved), CURVED_DRAWING_BOARD_FORMAT);
+    assert_round_trip(&s, &curved);
+    assert_eq!(decode_documents(&curved).unwrap().board.zones[0].layers, copper);
+
+    set_masks(&mut s, None, None);
+    let unmasked = documents(&s);
+    assert_eq!(board_format(&unmasked), CURVED_DRAWING_BOARD_FORMAT);
+    assert_round_trip(&s, &unmasked);
+    assert_eq!(decode_documents(&unmasked).unwrap().board.zones[0].layers, copper);
+
+    let drawing = s.project().unwrap().board.drawings.as_ref().unwrap().items.iter().find(|item| !item.arcs.is_empty()).unwrap().id;
+    apply(&mut s, DELETE_DRAWING, json!({"drawing":drawing}));
+    let restored = documents(&s);
+    assert_eq!(board_format(&restored), "pcbcraft-board/70");
     assert_round_trip(&s, &restored);
 }

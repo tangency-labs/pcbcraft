@@ -159,20 +159,34 @@ pub(super) struct Interaction {
 }
 
 impl State {
-    /// Project the selected authored category into the shared outline gesture geometry.
-    fn geometry(&self, view: BoardView<'_>) -> Vec<Drawing> {
+    /// Project the selected authored category into the shared outline gesture geometry. A zone
+    /// on several copper layers is drawn, picked and coloured on its first layer in stack order
+    /// that is not in `hidden`, or on its first layer in stack order when every one is hidden, so callers that
+    /// skip hidden layers skip only a zone whose layers are all hidden.
+    fn geometry(&self, view: BoardView<'_>, hidden: &BTreeSet<String>) -> Vec<Drawing> {
         if self.zone {
+            // The layer catalog is in UUID order; the copper stack gives top-to-bottom order.
+            let stack: Vec<_> = view.setup().map(|setup| setup.copper_stack().map(|copper| copper.layer).collect()).unwrap_or_default();
             view.zones()
                 .iter()
-                .map(|z| Drawing {
-                    id: z.id,
-                    layer: z.layer,
-                    points: z.points.clone(),
-                    closed: true,
-                    filled: false,
-                    stroke_nm: None,
-                    arcs: Vec::new(),
-                    text: None,
+                .map(|z| {
+                    let mut layers = stack.iter().copied().filter(|layer| z.on_layer(*layer));
+                    let layer = layers
+                        .clone()
+                        .find(|layer| !hidden.contains(&layer.to_string()))
+                        .or_else(|| layers.next())
+                        .or_else(|| z.layers.first().copied())
+                        .unwrap_or_default();
+                    Drawing {
+                        id: z.id,
+                        layer,
+                        points: z.points.clone(),
+                        closed: true,
+                        filled: false,
+                        stroke_nm: None,
+                        arcs: Vec::new(),
+                        text: None,
+                    }
                 })
                 .collect()
         } else {
@@ -288,7 +302,7 @@ pub(super) fn vertex_menu(
     rect: Rect,
     source: ViewInput,
 ) -> Option<VertexMenu> {
-    let drawing = state.geometry(view).into_iter().find(|drawing| {
+    let drawing = state.geometry(view, hidden).into_iter().find(|drawing| {
         drawing.text.is_none()
             && drawing.arcs.is_empty()
             && state.selected.as_deref() == Some(drawing.id.to_string().as_str())
@@ -318,7 +332,7 @@ pub(super) fn edge_choices(
     rect: Rect,
 ) -> impl Iterator<Item = uuid::Uuid> {
     state
-        .geometry(view)
+        .geometry(view, hidden)
         .into_iter()
         .rev()
         .filter(move |drawing| !hidden.contains(&drawing.layer.to_string()) && hit(pointer, camera, rect, drawing))
@@ -403,7 +417,7 @@ pub(super) fn interact(
     let mut out = Interaction::default();
     state.committed = None;
     let rect = response.rect;
-    let all = state.geometry(view);
+    let all = state.geometry(view, hidden);
     let drawings: Vec<_> = all.into_iter().filter(|drawing| !hidden.contains(&drawing.layer.to_string())).collect();
     if state.selected.as_ref().is_some_and(|id| !drawings.iter().any(|drawing| drawing.id.to_string() == *id)) {
         state.select(None);
@@ -616,7 +630,7 @@ pub(super) fn paint(
 ) {
     let layers = view.layers();
     let mut visible_fills = BTreeSet::new();
-    for mut drawing in state.geometry(view).into_iter().filter(|drawing| !hidden.contains(&drawing.layer.to_string())) {
+    for mut drawing in state.geometry(view, hidden).into_iter().filter(|drawing| !hidden.contains(&drawing.layer.to_string())) {
         if let Some(edit) = state.edit.as_ref().filter(|edit| edit.drawing.id == drawing.id) {
             drawing.points.clone_from(&edit.drag.points);
         } else if let Some(committed) = state.committed.as_ref().filter(|committed| committed.id == drawing.id) {
@@ -706,7 +720,7 @@ pub(super) fn paint(
     if let Some(draft) = &state.draft
         && let Some(pointer) = painter.ctx().input(|input| input.pointer.hover_pos())
     {
-        let visible: Vec<_> = state.geometry(view).into_iter().filter(|drawing| !hidden.contains(&drawing.layer.to_string())).collect();
+        let visible: Vec<_> = state.geometry(view, hidden).into_iter().filter(|drawing| !hidden.contains(&drawing.layer.to_string())).collect();
         let snap = draft_snap(pointer, camera, rect, &visible, state, painter.ctx().input(|input| input.modifiers.alt));
         let at = snap.point;
         let points = if state.tool == Some(Tool::Rectangle) {

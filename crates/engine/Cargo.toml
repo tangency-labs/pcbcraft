@@ -38,5 +38,7 @@ getrandom = { version = "=0.3.4", features = ["wasm_js"] }
 rust_xlsxwriter = { version = "=0.105.0", default-features = false, features = ["wasm"] }
 
 [features]
+# Opt-in diagnostics for editor regression tests; not used by production builds.
+copper-test-diagnostics = []
 # Lets host crates' tests shrink the catalog data budget; never enabled in a normal build.
 test-budget = []
