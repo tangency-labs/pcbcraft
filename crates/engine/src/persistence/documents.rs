@@ -2247,7 +2247,7 @@ fn decode_zone(
     }
     if has_island_policy != policy.options.remove_unconnected_islands.is_some() {
         return Err(format!(
-            "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT}–68, 70, 71, 72, 76 and 79 zone options and forbidden in earlier formats"
+            "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT}–72, 75, 76 and 79 zone options and forbidden in earlier formats"
         ));
     }
     if policy.options.min_width_nm.is_some_and(|width| !supports_min_width || width == 0) {
