@@ -7,7 +7,6 @@
 - The engine and MCP support reference-only dimensions anchored to board and footprint features. Edits that would lose or remap a reference require review. [#506](https://github.com/tangency-labs/pcbcraft/pull/506)
 - **Analyze → ERC** and MCP share one schematic electrical rules report, starting with the no-connect rule. [#529](https://github.com/tangency-labs/pcbcraft/pull/529)
 - The Footprint Editor can set assembly label position, rotation, and size. New exports use footprint format 21, which also supports windowed paste and assembly orientation. Published and pinned revisions retain their bytes. [#583](https://github.com/tangency-labs/pcbcraft/pull/583)
-- Footprints can hold filled silkscreen, such as a pin-1 mark: KiCad import keeps it, the Footprint Editor's **Fill** choice sets it on closed silkscreen shapes, and Layout, 3D, the silkscreen Gerber and DRC show or check it filled. Such footprints use format 23; others keep format 21 and their bytes. [#1194](https://github.com/tangency-labs/pcbcraft/issues/1194)
 - Headless MCP can save an edited project as a new folder or archive with `file.save_as`. [#820](https://github.com/tangency-labs/pcbcraft/pull/820)
 - **Parts Library → New → Library** creates the library directly in the selected empty folder. [#819](https://github.com/tangency-labs/pcbcraft/pull/819)
 - Release packages have stable download names so the README can link to the latest desktop builds. [#1025](https://github.com/tangency-labs/pcbcraft/pull/1025)
