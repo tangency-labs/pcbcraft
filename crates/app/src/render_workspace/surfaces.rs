@@ -101,6 +101,17 @@ pub(super) fn visit(
             for artwork in footprints.iter().flat_map(|footprint| footprint.graphics.iter()).filter(|graphic| {
                 graphic.purpose == GraphicPurpose::Silkscreen && graphic.side == side && (footprint_references || !graphic.reference)
             }) {
+                if !artwork.triangles.is_empty() {
+                    let outline = match artwork.points.as_slice() {
+                        [first, .., last] if first == last => &artwork.points[..artwork.points.len() - 1],
+                        points => points,
+                    };
+                    let ink = SilkInk { stock: &stock, drills: &drills, max_drill, z: silk_z, side, layer: silk.id, chord_nm };
+                    visit_filled_silk(outline, &ink, "footprint", &mut emit)?;
+                    if artwork.stroke_nm.is_some_and(|width| width <= 0) {
+                        continue;
+                    }
+                }
                 for stroke in strokes(&artwork.points, artwork.closed, artwork.stroke_nm.unwrap_or(120_000))? {
                     let ink = clip_ink(stroke, &stock, &drills, max_drill).map_err(|error| explain(error, "clip footprint silkscreen"))?;
                     visit_region(&ink, silk_z, side, Material::Silkscreen, silk.id, chord_nm, &mut emit)
@@ -122,16 +133,8 @@ pub(super) fn visit(
                     continue;
                 }
                 if drawing.filled {
-                    let points: Vec<_> = drawing.points.iter().copied().map(|point| BoardPoint(board1_xy(point))).collect();
-                    if let Some(mesh) = contained_polygon_mesh(&points, &stock, &drills, max_drill)? {
-                        visit_mesh(mesh, silk_z, side, Material::Silkscreen, drawing.layer, &mut emit);
-                    } else {
-                        let path = OutlinePath { points, closed: true };
-                        let ink = clip_ink(planar_outline(&[path])?, &stock, &drills, max_drill)
-                            .map_err(|error| explain(error, "clip filled board silkscreen"))?;
-                        visit_region(&ink, silk_z, side, Material::Silkscreen, drawing.layer, chord_nm, &mut emit)
-                            .map_err(|error| explain(error, "mesh filled board silkscreen"))?;
-                    }
+                    let ink = SilkInk { stock: &stock, drills: &drills, max_drill, z: silk_z, side, layer: drawing.layer, chord_nm };
+                    visit_filled_silk(&drawing.points, &ink, "board", &mut emit)?;
                     if drawing.stroke_nm.is_none() {
                         continue;
                     }
@@ -145,6 +148,34 @@ pub(super) fn visit(
         }
     }
     Ok(())
+}
+
+/// Where filled silkscreen ink lands on one board face: the outline and drills that clip it,
+/// its height and side, and the layer and chord tolerance its triangles carry.
+struct SilkInk<'a> {
+    stock: &'a Regions,
+    drills: &'a BTreeSet<([i64; 2], i64)>,
+    max_drill: i64,
+    z: f64,
+    side: Side,
+    layer: uuid::Uuid,
+    chord_nm: i64,
+}
+
+/// Emit one filled silkscreen polygon of distinct points. A polygon wholly on the board and clear
+/// of drills uses its display triangulation directly; any other is clipped to the board and its
+/// drills first. `owner` names the board drawing or footprint artwork in a geometry error.
+fn visit_filled_silk(points: &[Point], ink: &SilkInk<'_>, owner: &str, emit: &mut impl FnMut(Material, uuid::Uuid, [Vec3; 3])) -> Result<()> {
+    let points: Vec<_> = points.iter().copied().map(|point| BoardPoint(board1_xy(point))).collect();
+    if let Some(mesh) = contained_polygon_mesh(&points, ink.stock, ink.drills, ink.max_drill)? {
+        visit_mesh(mesh, ink.z, ink.side, Material::Silkscreen, ink.layer, emit);
+        return Ok(());
+    }
+    let path = OutlinePath { points, closed: true };
+    let clipped = clip_ink(planar_outline(&[path])?, ink.stock, ink.drills, ink.max_drill)
+        .map_err(|error| explain(error, &format!("clip filled {owner} silkscreen")))?;
+    visit_region(&clipped, ink.z, ink.side, Material::Silkscreen, ink.layer, ink.chord_nm, emit)
+        .map_err(|error| explain(error, &format!("mesh filled {owner} silkscreen")))
 }
 
 /// Identify which visual operation failed while preserving the geometry error code.

@@ -357,7 +357,8 @@ pub(crate) fn copper_outline(shape: &Graphic) -> Option<Vec<Point>> {
     }
 }
 
-fn fill_triangles(points: &[Point]) -> Result<Vec<[u32; 3]>, pcbcraft_geometry::GeometryError> {
+/// Triangulate one closed outline of distinct points; a self-crossing or zero-area outline is an error.
+pub(crate) fn fill_triangles(points: &[Point]) -> Result<Vec<[u32; 3]>, pcbcraft_geometry::GeometryError> {
     polygon_triangles(&points.iter().map(|point| BoardPoint([point.x_nm, point.y_nm])).collect::<Vec<_>>())
 }
 

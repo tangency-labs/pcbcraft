@@ -146,8 +146,17 @@ names, numbers and other lettering use the surface colour where a Solid fill
 is visible (white in PDF). Rectangles clip the lettering at their edges, and
 circles and filled polygons choose the lettering colour at its anchor. Footprint
 artwork carries fabrication, silkscreen or courtyard purpose and physical stroke
-width; footprint fills are not supported. Text retains editable content, size,
-alignment and rotation rather than becoming anonymous line segments.
+width. A selected closed silkscreen rectangle, circle or polyline shows **Fill**
+in Properties, with **None** and **Solid**; Solid fills it, for example as a
+pin-1 mark, and the outline may be any shape that does not cross itself. Other
+purposes and open shapes show no Fill, and a fill sent to them is refused with
+the reason. Live MCP targets the choice as
+`definition_properties:{view}:{unit}:{object}:field:artwork.graphic.fill`, with
+its options at `…:none` and `…:solid`, followed by the form's `…:apply`. A
+filled footprint exports in
+[`pcbcraft-footprint/23`](footprint-schema.md#filled-silkscreen-artwork). Text
+retains editable content, size, alignment and rotation rather than becoming
+anonymous line segments.
 
 Footprint **Definition** properties can enable a generated silkscreen reference
 and set its default X/Y offset. The editor shows the whole `REF` at that position
@@ -265,7 +274,8 @@ Export Native Definition writes a new standalone file. Exports and new
 published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols, or
 the wider format the draft has moved to or was opened in, and
 [`pcbcraft-footprint/21`](footprint-schema.md) for footprints, including after
-optional records are removed. Older published and project-pinned revisions
+optional records are removed, or [`pcbcraft-footprint/23`](footprint-schema.md#filled-silkscreen-artwork)
+for a footprint with filled silkscreen artwork. Older published and project-pinned revisions
 keep their original formats and addresses. Keep the editor item for the symbol's license
 and stable editor primitive IDs. If the license is unknown, record it before
 saving or exporting. Native source registration/search is available through

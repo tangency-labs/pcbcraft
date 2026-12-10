@@ -45,6 +45,8 @@ const USER_ARTWORK_ITEM_FORMAT: &str = "pcbcraft-library-item/10";
 const WINDOWED_PASTE_ITEM_FORMAT: &str = "pcbcraft-library-item/11";
 /// A version-9 symbol draft, which may carry the symbol's own `source` provenance record.
 const SOURCED_SYMBOL_FORMAT: &str = "pcbcraft-library-item/12";
+/// Library item format 11 plus solid fill on closed silkscreen footprint artwork, which it requires.
+const FILLED_SILK_ITEM_FORMAT: &str = "pcbcraft-library-item/14";
 const HISTORY: usize = 64;
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
@@ -865,8 +867,12 @@ impl Item {
 
     /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
     /// Choose the authoring format that can retain the complete definition, including analytic lands and pad groups.
-    /// Separate paste openings select format 11, which keeps every format 10 feature.
+    /// Separate paste openings select format 11, which keeps every format 10 feature; filled
+    /// silkscreen artwork selects format 14, which keeps every format 11 feature.
     fn footprint_format(&self) -> &'static str {
+        if self.objects.values().any(|object| matches!(object, Primitive::Artwork { artwork } if artwork.filled())) {
+            return FILLED_SILK_ITEM_FORMAT;
+        }
         if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.has_paste_openings())) {
             return WINDOWED_PASTE_ITEM_FORMAT;
         }
@@ -1036,8 +1042,9 @@ impl Item {
             }
             let definition = footprint::FootprintDefinition {
                 // Every footprint the editor writes is a new revision in the current format, including
-                // a fork of a footprint saved in an earlier one. Existing files keep their format.
-                format: footprint::CURRENT_FORMAT.into(),
+                // a fork of a footprint saved in an earlier one: format 23 when it has filled
+                // artwork, otherwise format 21. Existing files keep their format.
+                format: footprint::write_format(&artwork).into(),
                 library: self.library.clone(),
                 id: self.id.clone(),
                 revision: self.revision,
@@ -1117,12 +1124,18 @@ impl Item {
                 | USER_ARTWORK_ITEM_FORMAT
                 | SOURCED_SYMBOL_FORMAT
                 | WINDOWED_PASTE_ITEM_FORMAT
+                | FILLED_SILK_ITEM_FORMAT
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
             || (self.kind == Kind::Symbol && self.original_source.is_some() && self.format != SOURCED_SYMBOL_FORMAT)
             || (self.kind == Kind::Symbol
                 && matches!(
                     self.format.as_str(),
-                    NPTH_FORMAT | SLOT_FORMAT | PADSTACK_ITEM_FORMAT | USER_ARTWORK_ITEM_FORMAT | WINDOWED_PASTE_ITEM_FORMAT
+                    NPTH_FORMAT
+                        | SLOT_FORMAT
+                        | PADSTACK_ITEM_FORMAT
+                        | USER_ARTWORK_ITEM_FORMAT
+                        | WINDOWED_PASTE_ITEM_FORMAT
+                        | FILLED_SILK_ITEM_FORMAT
                 ))
             || (self.kind != Kind::Footprint
                 && (!self.user_layers.is_empty()

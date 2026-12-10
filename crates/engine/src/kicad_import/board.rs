@@ -695,6 +695,7 @@ fn convert(
                 }
                 placed_reference_offset = (placed != board::DEFAULT_REFERENCE_OFFSET).then_some(placed);
             }
+            definition.format = definition::write_format(&definition.artwork).into();
             definition.validate().map_err(error)?;
             let mapping = mapping.into_iter().map(|(pin, pads)| (pin, PadIds::from(pads))).collect();
             if let Some((_, part)) = owner {
@@ -920,22 +921,30 @@ fn verify_nets(
 }
 
 /// Copy mounting-side technical art through the same local transform as the pads.
+///
+/// A filled closed silkscreen shape stays filled footprint artwork, which the definition then
+/// writes in format 23; it must pass the footprint fill check, so a self-crossing outline or one
+/// beyond the polyline point limit returns `None`. Filled fabrication art also returns `None`, as
+/// does anything on another layer or face; the caller tries other conversions or reports it.
 fn convert_artwork(source: &source::Artwork, bottom: bool) -> Option<Artwork> {
     let (face, layer) = source.layer.split_once('.')?;
     if face != if bottom { "B" } else { "F" } {
         return None;
     }
     let purpose = match layer {
-        // Footprint artwork holds outlines only; board-only footprints move filled silk to the board.
-        "Fab" | "SilkS" if source.filled => return None,
+        "Fab" if source.filled => return None,
         "SilkS" => GraphicPurpose::Silkscreen,
         "Fab" => GraphicPurpose::Fabrication,
         "CrtYd" => GraphicPurpose::Courtyard,
         _ => return None,
     };
-    let graphic = convert_artwork_shape(source, bottom)?;
-    graphic.validate(definition::MAX_OFFSET_NM).ok()?;
-    Some(Artwork { purpose, graphic })
+    let artwork = Artwork { purpose, graphic: convert_artwork_shape(source, bottom)? };
+    if artwork.filled() {
+        artwork.validate_fill().ok()?;
+    } else {
+        artwork.graphic.validate(definition::MAX_OFFSET_NM).ok()?;
+    }
+    Some(artwork)
 }
 
 /// A filled silkscreen polygon or rectangle of a footprint, as a board silkscreen polygon at its
@@ -2283,24 +2292,51 @@ mod tests {
         }
     }
 
-    /// A standalone import has no schematic owners, but a part footprint's filled silkscreen
-    /// stays with the part rule: it is left out and reported, not moved to the board where it
-    /// would no longer follow the footprint.
+    /// A part footprint keeps a filled silkscreen pin-1 mark as filled footprint artwork, in a
+    /// project or a standalone import: the definition writes format 23, the mark follows the
+    /// placement, and the top silkscreen Gerber plots it as a filled region. Nothing moves to the
+    /// board or is reported as left out.
     #[test]
-    fn standalone_part_filled_silkscreen_is_left_out_not_detached() {
+    fn part_filled_silkscreen_stays_with_its_footprint() {
+        use crate::persistence::{decode_packed, encode_packed};
         let source = ROUTED_BOARD.replace(
             r#"(pad "1" smd circle (at 0 -4) (size 0.8 0.8) (layers "F.Cu"))"#,
             r#"(pad "1" smd circle (at 0 -4) (size 0.8 0.8) (layers "F.Cu"))
-            (fp_poly (pts (xy -1 1) (xy 0 1) (xy -1 2)) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS"))"#,
+            (fp_poly (pts (xy -1 -4) (xy -0.6 -4) (xy -1 -3.6)) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS"))"#,
         );
-        let imported = import_standalone("Board alone", &source, &mut |_| None).unwrap();
-        let notes: Vec<_> = imported.report.notes().collect();
-        assert!(notes.contains(&("footprint \"R1\": artwork on an unsupported layer or outside native drawing limits left out", 1)), "{notes:?}");
-        assert!(!notes.iter().any(|(note, _)| note.contains("imported as board silkscreen")), "{notes:?}");
-        let project = imported.project;
-        let view = project.board_view(project.board_target().unwrap()).unwrap();
-        assert!(view.drawings().iter().all(|drawing| !drawing.filled));
-        assert_eq!(view.footprints().count(), 2);
+        let source = format!(
+            r#"{} (gr_rect (start 0 0) (end 25 25) (stroke (width 0.05) (type default)) (layer "Edge.Cuts")))"#,
+            source.strip_suffix(')').unwrap()
+        );
+        let project = import(super::super::import(SCHEMATIC, "Filled silk").unwrap(), &source).unwrap();
+        let standalone = import_standalone("Board alone", &source, &mut |_| None).unwrap();
+        for imported in [project, standalone] {
+            let notes: Vec<_> = imported.report.notes().collect();
+            assert!(
+                !notes.iter().any(|(note, _)| note.contains("artwork on an unsupported layer") || note.contains("imported as board silkscreen")),
+                "{notes:?}"
+            );
+            let archive = encode_packed(imported.project).unwrap();
+            let project = decode_packed(&archive).unwrap().project;
+            assert_eq!(encode_packed(project.clone()).unwrap(), archive);
+            let definition = project.board.definitions.values().find(|definition| !definition.artwork.is_empty()).unwrap();
+            assert_eq!(definition.format, definition::FILLED_SILK_FORMAT);
+            let [mark] = definition.artwork.as_slice() else { panic!("expected the pin-1 mark alone") };
+            assert_eq!((mark.purpose, mark.graphic.fill, mark.graphic.stroke_nm), (GraphicPurpose::Silkscreen, Fill::Solid, 0));
+            assert!(matches!(&mark.graphic.geometry, Geometry::Polyline { points, closed: true } if points.len() == 3));
+
+            let view = project.board_view(project.board_target().unwrap()).unwrap();
+            assert!(view.drawings().iter().all(|drawing| !drawing.filled), "the mark stays on the footprint");
+            let part = view.footprints().find(|part| part.reference == "R1").unwrap();
+            let placed = part.graphics.iter().find(|graphic| graphic.purpose == GraphicPurpose::Silkscreen && !graphic.reference).unwrap();
+            assert_eq!(placed.triangles.len(), 1);
+            assert!(placed.points.contains(&Point { x_nm: 9_000_000, y_nm: 6_000_000 }), "{:?}", placed.points);
+
+            let outputs = view.fabrication_outputs().unwrap();
+            let silk = &outputs.iter().find(|file| file.name.ends_with("-Silkscreen_Top.gbr")).unwrap().contents;
+            assert_eq!(silk.matches("G36*").count(), 1, "{silk}");
+            assert!(silk.contains("X9000000Y-6000000D02*"), "{silk}");
+        }
     }
 
     /// A non-plated drill with a wildcard copper layer must still preserve or refuse its net.

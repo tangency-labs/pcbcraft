@@ -205,7 +205,7 @@ fn paint_footprint(painter: &egui::Painter, rect: egui::Rect, definition: &Footp
     for artwork in &definition.artwork {
         for points in artwork.graphic.paths() {
             graphics.push(board::GraphicDrawing {
-                triangles: Vec::new(),
+                triangles: artwork.fill_triangles(&points),
                 color: None,
                 points: points.into_iter().map(at).collect(),
                 style: match artwork.purpose {

@@ -215,7 +215,8 @@ New exports and published revisions use `pcbcraft-footprint/21`, which supports
 all of the pad, hole and per-layer pad-stack types below, the extended geometry
 and records of the [format 14 contract](footprint-schema-v14.md), such as
 concave pads, non-plated slots and user-layer artwork, plus optional assembly
-orientation and label settings. Existing files retain their original format
+orientation and label settings. A footprint with filled silkscreen artwork uses
+`pcbcraft-footprint/23` instead. Existing files retain their original format
 (including historical `pcbcraft-footprint/8` for opposite-face lands,
 `pcbcraft-footprint/9` for per-layer copper or process openings,
 `pcbcraft-footprint/10` for convex polygon pads and `pcbcraft-footprint/14` for
@@ -276,6 +277,8 @@ will reject unknown fields/shapes rather than silently dropping them. Later
 authored fields take a new format instead: `pcbcraft-footprint/7` adds the optional
 [assembly orientation](footprint-schema.md#assembly-orientation) statement, and the earlier formats refuse it.
 `pcbcraft-footprint/21` retains orientation and adds optional [assembly label settings](footprint-schema.md#assembly-label).
+`pcbcraft-footprint/23` adds [filled silkscreen artwork](footprint-schema.md#filled-silkscreen-artwork) and is written only
+for a footprint that has it.
 
 Placement supplies the built-in definition ID and an explicit `mapping` object
 from symbol terminal ID to one pad-number string or a nonempty list of pad-number

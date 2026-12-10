@@ -1214,6 +1214,18 @@ impl BoardView<'_> {
             let mut silk = Gerber::new(frame);
             for footprint in self.footprints() {
                 for graphic in footprint.graphics.iter().filter(|graphic| graphic.purpose == GraphicPurpose::Silkscreen && graphic.side == side) {
+                    // Filled artwork is a region, like a filled board drawing, with its outline
+                    // stroked only when it has a width.
+                    if !graphic.triangles.is_empty() {
+                        let outline = match graphic.points.as_slice() {
+                            [first, .., last] if first == last => &graphic.points[..graphic.points.len() - 1],
+                            points => points,
+                        };
+                        silk.region(outline, ApertureFunction::Material);
+                        if graphic.stroke_nm.is_some_and(|width| width <= 0) {
+                            continue;
+                        }
+                    }
                     let mut points = graphic.points.clone();
                     if graphic.closed && points.len() > 2 {
                         points.push(points[0]);

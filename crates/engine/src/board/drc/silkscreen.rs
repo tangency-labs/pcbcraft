@@ -64,7 +64,13 @@ impl Capture {
     pub(super) fn footprint(&mut self, view: BoardView<'_>, footprint: &FootprintView<'_>) {
         let mut strokes = Vec::new();
         for graphic in footprint.graphics.iter().filter(|graphic| graphic.purpose == GraphicPurpose::Silkscreen) {
-            artwork(&mut strokes, &graphic.points, graphic.closed, false, Some(graphic.stroke_nm.unwrap_or(DEFAULT_SILK_NM)));
+            // Filled artwork checks its whole interior, as fabrication plots it.
+            let filled = !graphic.triangles.is_empty();
+            let points = match graphic.points.as_slice() {
+                [first, .., last] if filled && first == last => &graphic.points[..graphic.points.len() - 1],
+                points => points,
+            };
+            artwork(&mut strokes, points, graphic.closed, filled, Some(graphic.stroke_nm.unwrap_or(DEFAULT_SILK_NM)));
         }
         if !strokes.is_empty() {
             self.ink.push(Ink { item: Arc::from(footprint.id.as_str()), side: usize::from(footprint.bottom), strokes });
@@ -368,5 +374,31 @@ mod tests {
         let files = configured["fabrication"]["files"].as_array().unwrap();
         assert_eq!(files.len(), 1);
         assert!(files[0]["name"].as_str().unwrap().ends_with("-Silkscreen_Top.gbr"));
+    }
+
+    /// A filled silkscreen rectangle on a part footprint covers the pad's mask opening inside
+    /// it, so DRC reports it; the same rectangle as an outline stays clear of the opening.
+    #[test]
+    fn filled_footprint_silkscreen_checks_its_interior() {
+        let schematic = r#"(kicad_sch (version 20231120)
+          (lib_symbols (symbol "Test:R" (property "Reference" "R") (property "Value" "R")
+            (symbol "R_1_1" (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
+          (symbol (lib_id "Test:R") (at 20 20 0) (unit 1) (property "Reference" "R1")))"#;
+        let findings = |fill: &str| {
+            let board = format!(
+                r#"(kicad_pcb (version 20260206)
+                  (gr_rect (start 0 0) (end 25 25) (layer "Edge.Cuts"))
+                  (footprint "Test:Mark" (at 10 10) (layer "F.Cu") (property "Reference" "R1")
+                    (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask"))
+                    (fp_rect (start -2 -2) (end 2 2) (stroke (width 0.12) (type solid)) (fill {fill}) (layer "F.SilkS"))))"#
+            );
+            let imported = kicad_import::board::import(kicad_import::import(schematic, "Filled legend").unwrap(), &board).unwrap();
+            let mut session = Session::default();
+            session.open_snapshot(imported.project);
+            let report = session.check_design(&json!({})).unwrap();
+            report["violations"].as_array().unwrap().iter().filter(|v| v["kind"] == "silkscreen_clearance").count()
+        };
+        assert_eq!(findings("none"), 0, "the outline is 1.5 mm from the opening");
+        assert_eq!(findings("solid"), 1, "the filled interior covers the opening");
     }
 }

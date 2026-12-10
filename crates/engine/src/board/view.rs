@@ -356,6 +356,9 @@ pub struct GraphicView {
     pub exact: bool,
     /// This path belongs to the generated reference text rather than fixed footprint artwork.
     pub reference: bool,
+    /// Triangles of a solid fill as indices into `points`, for filled closed silkscreen artwork;
+    /// empty for an outline. A repeated closing point at the end of `points` is never indexed.
+    pub triangles: Vec<[u32; 3]>,
 }
 
 /// One disposable board presentation cache shared by history and sheet projections. Changing
@@ -1064,10 +1067,13 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
             closed: true,
             exact: true,
             reference: false,
+            triangles: Vec::new(),
         })
         .collect();
     for artwork in &definition.artwork {
         for mut points in artwork.graphic.paths() {
+            // Triangulated in the local frame: the placement transform keeps vertex order.
+            let triangles = artwork.fill_triangles(&points);
             if artwork.graphic.closed()
                 && points.first() != points.last()
                 && let Some(first) = points.first().copied()
@@ -1085,6 +1091,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
                     crate::library_graphics::Geometry::Rectangle { .. } | crate::library_graphics::Geometry::Polyline { closed: true, .. }
                 ),
                 reference: false,
+                triangles,
             });
         }
     }
@@ -1096,6 +1103,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
         closed: path.closed,
         exact: false,
         reference: false,
+        triangles: Vec::new(),
     }));
     result.extend(reference_graphics(project, footprint, reference, footprint.reference_offset.unwrap_or(super::DEFAULT_REFERENCE_OFFSET)));
     result
@@ -1124,6 +1132,7 @@ fn reference_graphics(project: &Project, footprint: &super::Footprint, reference
             closed: false,
             exact: false,
             reference: true,
+            triangles: Vec::new(),
         })
         .collect()
 }

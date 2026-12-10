@@ -18,8 +18,9 @@ placement schema below remains frozen and does not accept this newer field.
 Historical board format 15 adds local reference position and print overrides.
 These fields are optional in current boards. New footprint exports and publications use `pcbcraft-footprint/21` for any supported
 mix of pads and holes, with or without an [assembly orientation](#assembly-orientation)
-statement or [assembly label](#assembly-label) settings. Published and project-pinned revisions retain their
-original formats and addresses.
+statement or [assembly label](#assembly-label) settings. A footprint with
+[filled silkscreen artwork](#filled-silkscreen-artwork) uses `pcbcraft-footprint/23` instead.
+Published and project-pinned revisions retain their original formats and addresses.
 
 | Document | Format | Machine-readable schema |
 | --- | --- | --- |
@@ -34,6 +35,7 @@ original formats and addresses.
 | Historical footprint definition with user-layer artwork and other extended records | `pcbcraft-footprint/14` | [Format 14 schema](../schemas/footprint-v14.schema.json) |
 | Historical format 14 definition with windowed paste openings | `pcbcraft-footprint/15` | [Format 15 schema](../schemas/footprint-v15.schema.json) |
 | Current write format for any footprint, including the format 14 records and windowed paste openings, with optional assembly label settings | `pcbcraft-footprint/21` | [Format 21 schema](../schemas/footprint-v21.schema.json) |
+| Current write format for a footprint with filled silkscreen artwork: format 21 plus solid fill on closed silkscreen shapes | `pcbcraft-footprint/23` | [Format 23 schema](../schemas/footprint-v23.schema.json) |
 | Physical placement inside a board | Enclosing `pcbcraft-board/15` | [Placement schema](../schemas/footprint-placement-v15.schema.json) |
 
 The schemas use [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-core).
@@ -107,15 +109,15 @@ also accept `null` for some optional Rust fields as a compatibility input.
 | `revision` | Integer 1…4,294,967,295 | Immutable content revision |
 | `name`, `license` | Nonempty trimmed strings, at most 200 UTF-8 bytes each | Display name and license declaration |
 | `source` | Required `kind`, `reference`, `locator` strings | Provenance, preserved when pinned |
-| `pads` | Up to 1,024 distinct numbered pads. An empty array requires at least one non-plated hole in formats 4 and 6; a non-plated hole or an `artwork` or `silkscreen` entry in format 7; and in formats 14 and 21 any of those or a mechanical slot, outline cutout or segment, rule area, reference image, `layer_artwork` entry or visible field with a layer | Physical lands with optional plated circular or obround holes |
-| `non_plated_holes` | 1…128 entries when present. Required in format 4, optional in formats 5 through 10, 14, 15 and 21, forbidden in format 1 | Circular mechanical holes with a local `center` and positive finished `diameter_nm` |
+| `pads` | Up to 1,024 distinct numbered pads. An empty array requires at least one non-plated hole in formats 4 and 6; a non-plated hole or an `artwork` or `silkscreen` entry in format 7; and in formats 14, 21 and 23 any of those or a mechanical slot, outline cutout or segment, rule area, reference image, `layer_artwork` entry or visible field with a layer | Physical lands with optional plated circular or obround holes |
+| `non_plated_holes` | 1…128 entries when present. Required in format 4, optional in formats 5 through 10, 14, 15, 21 and 23, forbidden in format 1 | Circular mechanical holes with a local `center` and positive finished `diameter_nm` |
 | `graphics` | 0…64 rectangles | Fabrication, silkscreen or courtyard geometry |
-| `artwork` | Optional 1…256 parameterized objects | Lines, rectangles, circles, arcs, polylines or stroke text |
+| `artwork` | Optional 1…256 parameterized objects; required in format 23 | Lines, rectangles, circles, arcs, polylines or stroke text; in format 23 closed silkscreen shapes may be filled |
 | `silkscreen` | Optional 1…64 centerline paths | Physical paths checked against solder-mask openings on the board |
 | `reference` | Optional `pcbcraft-stroke-1` or `pcbcraft-technical-1` | Enable generated reference text using this font |
 | `reference_offset` | Optional nonzero local point | Displace the generated reference from its automatic anchor |
-| `orientation` | Optional in formats 7 through 10, 14, 15 and 21; forbidden in earlier formats | Polarity, pin 1 pad and stated zero orientation for assembly |
-| `assembly_label` | Optional record, format 21 only | Assembly label settings; see [Assembly label](#assembly-label) |
+| `orientation` | Optional in formats 7 through 10, 14, 15, 21 and 23; forbidden in earlier formats | Polarity, pin 1 pad and stated zero orientation for assembly |
+| `assembly_label` | Optional record, formats 21 and 23 only | Assembly label settings; see [Assembly label](#assembly-label) |
 
 Source strings are nonempty, trimmed and free of control characters. Their UTF-8
 byte limits are 64 for `kind`, 2,048 for `reference` and 1,024 for `locator`.
@@ -151,7 +153,37 @@ replacement review still refuses layer-specific pads. Simple pads keep their
 existing formats and bytes.
 
 Parameterized artwork uses the existing shared drawing geometry, with physical
-stroke width and `fill` equal to `none`.
+stroke width and `fill` equal to `none`, except for
+[filled silkscreen artwork](#filled-silkscreen-artwork) in format 23.
+
+### Filled silkscreen artwork
+
+Format 23 is format 21 plus `fill` equal to `solid` on closed silkscreen artwork:
+an `artwork` entry with `purpose` `silkscreen` and a `rectangle`, `circle` or
+closed `polyline` geometry. A typical use is a filled pin-1 mark. A filled shape
+may have a `stroke_nm` of zero, which fills it without an outline; otherwise the
+outline is stroked as well. The filled outline must stay within the definition
+bounds and must not cross itself.
+
+Format 23 requires at least one filled shape, and only format 23 may hold one.
+Writers choose format 23 only for such a definition, so a footprint without a
+fill keeps writing format 21 and its existing bytes. Removing the last fill
+returns the next export to format 21.
+
+Fill is refused on every other purpose, on open shapes, arcs, lines and text,
+and for `background` fill. The refusal names the reason, for example
+`Only closed silkscreen artwork can be filled; this is an open silkscreen polyline`.
+
+A placed filled shape is drawn filled in Layout, 3D, previews and the Footprint
+Editor. The silkscreen Gerber plots it as a region, like a filled board
+silkscreen drawing, and silkscreen DRC checks its whole interior against
+solder-mask openings. KiCad import keeps a filled `F.SilkS` or `B.SilkS`
+rectangle, circle or polygon on a part footprint as filled artwork. Board-only
+footprints still move filled silkscreen to the board, as before.
+
+The editable authoring document uses `pcbcraft-library-item/14` while any
+artwork is filled. That format is `pcbcraft-library-item/11` plus filled
+artwork, which it requires.
 
 Ball-grid footprints may generate pad identifiers via the authoring `array`
 action with `numbering: {"mode": "ball_grid", "skip_jedec": true|false}`.
@@ -458,9 +490,11 @@ other fields or project state.
 - Drawing extents after tessellation stay within definition bounds. Lines have
   distinct endpoints, rectangles have ordered corners, and polyline segments
   have distinct consecutive points. Text is nonblank and control-free.
-- An `orientation` statement appears only in footprint formats 7 through 10, 14, 15 and 21, and its
+- An `orientation` statement appears only in footprint formats 7 through 10, 14, 15, 21 and 23, and its
   `pin_1`, when given, names one of the definition's pads.
-- An `assembly_label` record appears only in footprint format 21, omits empty
+- Only closed silkscreen artwork has a `fill` other than `none`, and only in
+  format 23, whose filled outlines do not cross themselves.
+- An `assembly_label` record appears only in footprint formats 21 and 23, omits empty
   settings, and keeps `stroke_width_nm` at most half `height_nm`.
 - Metadata meets the UTF-8 byte limits and trimming rules. JSON Schema's string
   lengths count Unicode characters, so its bounds alone cannot establish this.
@@ -498,11 +532,14 @@ user-layer artwork and the other extended records, and format 15 is format 14 wi
 [windowed paste openings](footprint-schema-v14.md#windowed-paste-openings) on at least
 one pad. Format 21 carries every format 14 record, optional windowed paste openings,
 polygon geometry, optional per-layer pad stacks, `orientation` and `assembly_label`
-settings in one write format. Only formats 7 through 10, 14, 15 and 21
-accept `orientation`, and only format 21 accepts `assembly_label`. The exporter
-writes format 21 for every new or forked footprint, upgrading any legacy
-opposite-face land into `pad_stack`, even after a slot, non-plated hole or label
-setting is removed. New exports require a reader that supports format 21.
+settings in one write format. Format 23 is format 21 plus
+[filled silkscreen artwork](#filled-silkscreen-artwork), which it requires.
+Only formats 7 through 10, 14, 15, 21 and 23 accept `orientation`, and only
+formats 21 and 23 accept `assembly_label`. The exporter writes format 21 for
+every new or forked footprint without filled artwork, and format 23 for one with
+it, upgrading any legacy opposite-face land into `pad_stack`, even after a slot,
+non-plated hole or label setting is removed. New exports require a reader that
+supports format 21, or format 23 for a footprint with filled silkscreen.
 
 The `reference_offset` extension follows the existing format-1 optional field
 convention. Earlier binaries reject unknown fields and cannot read definitions

@@ -1188,3 +1188,113 @@ fn reference_preview_warns_without_trimming_the_ink() {
     item.reference_offset = Some(Point { x_nm: 0, y_nm: -100_000 });
     assert!(!preview(&item).1, "moving out of the clearance clears the warning");
 }
+
+/// A small original pin-1 triangle beside SOT-23 pad 1, as closed silkscreen artwork.
+fn pin_one_mark(fill: crate::library_graphics::Fill) -> Artwork {
+    use crate::library_graphics::{Geometry, Graphic};
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let points = vec![point(-1_700_000, -1_500_000), point(-1_100_000, -1_500_000), point(-1_700_000, -900_000)];
+    Artwork {
+        purpose: GraphicPurpose::Silkscreen,
+        graphic: Graphic { geometry: Geometry::Polyline { points, closed: true }, stroke_nm: 120_000, fill },
+    }
+}
+
+/// Filled silkscreen needs format 23, which only a footprint with a fill writes: a footprint
+/// without one keeps writing format 21 byte for byte, and the fill reads back exactly.
+#[test]
+fn filled_silkscreen_artwork_needs_and_keeps_format_23() {
+    use crate::library_graphics::{Fill, Geometry, Graphic};
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut outlined = (*basic_components("sot23").unwrap()).clone();
+    outlined.format = CURRENT_FORMAT.into();
+    outlined.artwork.push(pin_one_mark(Fill::None));
+    assert_eq!(write_format(&outlined.artwork), CURRENT_FORMAT);
+    let unfilled = write_saved(&outlined).unwrap();
+    assert_eq!(write_saved(&read_saved(&unfilled).unwrap()).unwrap(), unfilled, "an unfilled format 21 footprint keeps its bytes");
+
+    let mut filled = outlined.clone();
+    filled.artwork[0].graphic.fill = Fill::Solid;
+    assert_eq!(filled.validate().unwrap_err(), format!("filled silkscreen artwork requires footprint format {FILLED_SILK_FORMAT}"));
+    filled.format = write_format(&filled.artwork).into();
+    assert_eq!(filled.format, FILLED_SILK_FORMAT);
+    filled.validate().unwrap();
+    let bytes = write_saved(&filled).unwrap();
+    let reopened = read_saved(&bytes).unwrap();
+    assert_eq!(*reopened, filled);
+    assert_eq!(write_saved(&reopened).unwrap(), bytes);
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!((value["format"].as_str(), value["artwork"][0]["graphic"]["fill"].as_str()), (Some(FILLED_SILK_FORMAT), Some("solid")));
+    let (before, after) = (String::from_utf8(unfilled).unwrap(), String::from_utf8(bytes).unwrap());
+    let changed: Vec<_> = before.lines().zip(after.lines()).filter(|(a, b)| a != b).collect();
+    assert_eq!(changed.len(), 2, "only the format and the fill lines change: {changed:?}");
+
+    let mut stale = outlined.clone();
+    stale.format = FILLED_SILK_FORMAT.into();
+    assert!(write_saved(&stale).unwrap_err().contains("requires filled silkscreen artwork"));
+    for format in [USER_ARTWORK_FORMAT, WINDOWED_PASTE_FORMAT, ORIENTATION_FORMAT] {
+        let mut historical = filled.clone();
+        historical.format = format.into();
+        assert!(read_saved(&serde_json::to_vec(&historical).unwrap()).unwrap_err().contains(FILLED_SILK_FORMAT), "{format}");
+    }
+
+    // A rectangle and a circle fill too, and a zero stroke is a fill without an outline.
+    for geometry in [
+        Geometry::Rectangle { min: point(-500_000, 1_800_000), max: point(500_000, 2_200_000) },
+        Geometry::Circle { center: point(0, -2_000_000), radius_nm: 300_000 },
+    ] {
+        let mut shape = filled.clone();
+        shape.artwork[0].graphic = Graphic { geometry, stroke_nm: 0, fill: Fill::Solid };
+        shape.validate().unwrap();
+        assert!(shape.artwork[0].graphic.paths().iter().all(|path| !shape.artwork[0].fill_triangles(path).is_empty()));
+    }
+}
+
+/// Fill on anything but a closed silkscreen shape is refused with the actual reason, in either
+/// write format, rather than with the generic definition message.
+#[test]
+fn footprint_fill_refusals_name_the_actual_reason() {
+    use crate::library_graphics::{Fill, Geometry};
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut base = (*basic_components("sot23").unwrap()).clone();
+    base.artwork.push(pin_one_mark(Fill::Solid));
+    let cases = [
+        (GraphicPurpose::Fabrication, None, Fill::Solid, format!("{FILL_REFUSAL}; this is a closed fabrication polyline")),
+        (GraphicPurpose::Courtyard, None, Fill::Solid, format!("{FILL_REFUSAL}; this is a closed courtyard polyline")),
+        (
+            GraphicPurpose::Silkscreen,
+            Some(Geometry::Polyline { points: vec![point(0, 0), point(500_000, 0), point(0, 500_000)], closed: false }),
+            Fill::Solid,
+            format!("{FILL_REFUSAL}; this is an open silkscreen polyline"),
+        ),
+        (
+            GraphicPurpose::Silkscreen,
+            Some(Geometry::Line { from: point(0, 0), to: point(500_000, 0) }),
+            Fill::Solid,
+            format!("{FILL_REFUSAL}; this is a silkscreen line"),
+        ),
+        (GraphicPurpose::Silkscreen, None, Fill::Background, format!("{FILL_REFUSAL}, and only with solid fill")),
+        (
+            GraphicPurpose::Silkscreen,
+            Some(Geometry::Polyline {
+                points: vec![point(0, 0), point(1_000_000, 1_000_000), point(1_000_000, 0), point(0, 1_000_000)],
+                closed: true,
+            }),
+            Fill::Solid,
+            "Filled silkscreen artwork needs an outline that does not cross itself".into(),
+        ),
+    ];
+    for (purpose, geometry, fill, expected) in cases {
+        for format in [CURRENT_FORMAT, FILLED_SILK_FORMAT] {
+            let mut definition = base.clone();
+            definition.format = format.into();
+            let artwork = &mut definition.artwork[0];
+            artwork.purpose = purpose;
+            artwork.graphic.fill = fill;
+            if let Some(geometry) = geometry.clone() {
+                artwork.graphic.geometry = geometry;
+            }
+            assert_eq!(definition.validate().unwrap_err(), expected, "{format}");
+        }
+    }
+}
