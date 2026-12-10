@@ -5060,7 +5060,7 @@ fn describe_commands_validates_bounds_and_fetches_catalog_once() {
 
     let mut direct = CountingLiveBackend { fetches: Arc::clone(&fetches), fail: false };
     for bad in [json!({}), json!({"commands": []}), json!({"commands": [1]}), json!({"commands": too_many})] {
-        let refused = crate::call_tool(&mut direct, "describe_commands", &bad);
+        let refused = crate::call_tool(&mut direct, "describe_commands", &bad, None);
         assert_eq!(refused["isError"], true, "{bad} -> {refused}");
         assert_eq!(refused["structuredContent"]["error"]["code"], "invalid_params", "{bad} -> {refused}");
     }
