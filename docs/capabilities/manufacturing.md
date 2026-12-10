@@ -20,6 +20,10 @@
   and coordinate frame of the Gerber X2 and Excellon files, listed in the ZIP manifest, and
   reviewed in Manufacturing as **Top assembly** and **Bottom assembly** next to the bare-board
   files. See [fabrication through MCP](../manufacturing/fabrication-mcp.md#generate-fabrication-files).
+- **Assembly drawings** through [`pcb.export_assembly_drawing`](../manufacturing/assembly-drawings.md):
+  one vector PDF with a page per side with parts, showing the board outline, that side's fabrication
+  outlines, reference designators as searchable text and notes from one chosen User layer. The bottom
+  page is mirrored and titled as the view from below.
 - The embedded manifest records member byte sizes and SHA-256. Desktop saves one ZIP and the browser
   requests one download. [Fabrication through MCP](../manufacturing/fabrication-mcp.md) returns file
   text, the resolved origin and member integrity metadata.
@@ -55,7 +59,7 @@
   non-plated slot whose footprint enables a mask opening is drawn slot-shaped in Gerber solder
   mask; a plated slot gets its pad's mask aperture on each face where the pad opens mask, and that aperture can be smaller than the slot. The Outline (Profile)
   file carries only the board outline, not slot contours. Third-party archives and release
-  comparison are outside this slice. Assembly drawings,
+  comparison are outside this slice. A Manufacture entry for assembly drawings,
   a profile management UI, and variant choices other than fitted or not fitted (such as a
   substituted value or part) remain open.
 

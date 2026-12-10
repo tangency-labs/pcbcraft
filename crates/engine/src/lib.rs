@@ -4028,6 +4028,7 @@ const CATALOG: &[Command] = &[
     },
     board::assembly::bom::BOM_COMMAND,
     board::assembly::bom::EXPORT_COMMAND,
+    board::assembly::drawing::COMMAND,
     Command {
         id: EXPORT_FABRICATION,
         title: "Generate Fabrication Outputs",
@@ -5446,6 +5447,7 @@ impl Session {
             | board::route_quality::ROUTE_QUALITY
             | EXPORT_FABRICATION
             | EXPORT_ASSEMBLY
+            | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
             | netlist::EXPORT_BOARD_NETLIST
             | ADD_TRACKS
             | ADD_VIA
@@ -5737,6 +5739,10 @@ impl Session {
         if id == EXPORT_ASSEMBLY {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"assembly":self.assembly_report(params)?}));
+        }
+        if id == board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING {
+            self.validate_project_command(id, params)?;
+            return self.assembly_drawing_report(params);
         }
         if id == INSPECT_VARIANTS {
             self.validate_project_command(id, params)?;
@@ -6286,7 +6292,13 @@ impl Session {
         let check_copper_geometry = id.starts_with("pcb.")
             && !matches!(
                 id,
-                INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION | EXPORT_ASSEMBLY | board::reference_check::CHECK
+                INSPECT_LAYER_GROUPS
+                    | SET_OUTPUT_RECIPE
+                    | CHECK_ASSEMBLY
+                    | EXPORT_FABRICATION
+                    | EXPORT_ASSEMBLY
+                    | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
+                    | board::reference_check::CHECK
             );
         if check_copper_geometry
             && !matches!(
@@ -6381,6 +6393,7 @@ impl Session {
                 | board::route_quality::ROUTE_QUALITY
                 | EXPORT_FABRICATION
                 | EXPORT_ASSEMBLY
+                | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
                 | netlist::EXPORT_BOARD_NETLIST
                 | ADD_TRACKS
                 | ADD_VIA
@@ -6863,6 +6876,9 @@ impl Session {
             }
             EXPORT_ASSEMBLY => {
                 self.export_assembly(params)?;
+            }
+            board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING => {
+                self.assembly_drawing_report(params)?;
             }
             netlist::EXPORT_BOARD_NETLIST => {
                 if params["dry_run"].as_bool() == Some(true) {

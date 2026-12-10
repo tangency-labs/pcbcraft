@@ -112,6 +112,7 @@ pub fn is_read_command(id: &str) -> bool {
             | CHECK_ASSEMBLY
             | EXPORT_FABRICATION
             | EXPORT_ASSEMBLY
+            | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
             | crate::INSPECT_VARIANTS
             | crate::BOM
             | crate::EXPORT_BOM
