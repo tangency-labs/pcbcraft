@@ -42,7 +42,7 @@ fn footprint_id(s: &Session, index: usize) -> String {
 }
 
 /// Switching to driving moves nothing; a new value moves the second pick and every part placed
-/// from it on that axis, as one undo step, and driving rows save as board format 73 and reopen.
+/// from it on that axis, as one undo step, and driving rows save as board format 80 and reopen.
 #[test]
 fn editing_a_driving_value_moves_the_second_pick_and_its_followers() {
     let mut s = fixture(false);
@@ -87,7 +87,7 @@ fn editing_a_driving_value_moves_the_second_pick_and_its_followers() {
     assert_eq!(positions(&s)[1], (mid[1].0, mid[1].1 + up.signum() * 2_000_000));
 
     // Driving rows save under their own board format and reopen byte for byte.
-    assert_eq!(board_format(&s), "pcbcraft-board/73");
+    assert_eq!(board_format(&s), "pcbcraft-board/80");
     let docs = bytes(&s);
     assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
     let mut reopened = Session::default();
@@ -185,7 +185,7 @@ fn slanted_reference_locked_and_dry_run_edits_move_nothing() {
 }
 
 #[test]
-fn driving_rows_need_board_format_73_and_one_driver_per_axis() {
+fn driving_rows_need_board_format_80_and_one_driver_per_axis() {
     let mut s = fixture(false);
     let (a0, a1) = (pick(&mut s, 0, "fp.origin", None), pick(&mut s, 1, "fp.origin", None));
     let first = add(&mut s, "horizontal", origin(), a0.clone());
@@ -201,10 +201,10 @@ fn driving_rows_need_board_format_73_and_one_driver_per_axis() {
     };
     let mut older = board.clone();
     older["format"] = json!(crate::persistence::CURRENT_BOARD_FORMAT);
-    assert!(decode(&older).unwrap_err().contains("format 73"));
+    assert!(decode(&older).unwrap_err().contains("format 80"));
     let mut without = board.clone();
     without["relations"]["relations"][0]["driving"] = json!(false);
-    assert!(decode(&without).unwrap_err().contains("format 73"));
+    assert!(decode(&without).unwrap_err().contains("format 80"));
     let mut twice = board.clone();
     twice["relations"]["relations"][1]["driving"] = json!(true);
     assert!(decode(&twice).unwrap_err().contains("one driving"));
@@ -212,4 +212,60 @@ fn driving_rows_need_board_format_73_and_one_driver_per_axis() {
     let mut lost = twice.clone();
     lost["relations"]["relations"][0]["state"] = json!({"kind":"lost","since_revision":1});
     decode(&lost).unwrap();
+}
+
+/// Format 80 carries every format 75 and 79 record alongside driving relations, while formats
+/// 75 and 79 themselves refuse driving rows; switching the last driving relation back to a
+/// reference returns the board to its earlier format.
+#[test]
+fn driving_rows_combine_with_format_75_and_79_records() {
+    let mut s = fixture(false);
+    let symbols = s.project().unwrap().symbols().iter().map(|sym| sym.id()).collect::<Vec<_>>();
+    run(&mut s, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"2"},"to":{"symbol":symbols[1],"terminal":"1"}})).unwrap();
+    run(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true})).unwrap();
+    let mut masked = s.inspect()["project"]["board"]["setup"].clone();
+    masked["stackup"]["front_solder_mask"] = json!({"thickness_nm":20_000,"dk_millionths":3_800_000});
+    run(&mut s, crate::SET_BOARD_SETUP, json!({"setup":masked})).unwrap();
+    let mut layers = crate::board::track::tests::copper_layers(&s);
+    layers.sort();
+    let net = s.project().unwrap().net_registry.records[0].id;
+    let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":5_000_000,"y_nm":0},{"x_nm":5_000_000,"y_nm":5_000_000},{"x_nm":0,"y_nm":5_000_000}]);
+    run(&mut s, crate::board::zones::ADD_ZONE, json!({"layers":layers,"net":net,"points":points})).unwrap();
+    let zone = s.project().unwrap().board.zones[0].id;
+    let a0 = pick(&mut s, 0, "fp.origin", None);
+    let relation = add(&mut s, "horizontal", origin(), a0);
+    assert_eq!(board_format(&s), "pcbcraft-board/79");
+
+    // Driving relation on a format-79 board upgrades to format 80, round-trips, and format 79 refuses it.
+    edit(&mut s, &relation, json!({"driving":true})).unwrap();
+    assert_eq!(board_format(&s), "pcbcraft-board/80");
+    let docs_79 = bytes(&s);
+    let reopened = decode_documents(&docs_79).unwrap();
+    assert_eq!(reopened.board.zones[0].layers, layers);
+    assert!(reopened.board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask));
+    assert_eq!(encode_documents(reopened).unwrap(), docs_79);
+    let path = test_board_path(&docs_79);
+    let mut as_79: Value = serde_json::from_slice(&docs_79[&path]).unwrap();
+    as_79["format"] = json!("pcbcraft-board/79");
+    let mut doc_as_79 = docs_79.clone();
+    doc_as_79.insert(path.clone(), serde_json::to_vec(&as_79).unwrap());
+    assert!(decode_documents(&doc_as_79).unwrap_err().contains("format 80"));
+
+    // Adding a zone minimum width (format 75 feature) still writes format 80 and round-trips,
+    // format 75 refuses the driving row, and making the relation reference returns to format 75.
+    let options = crate::board::zones::Options { min_width_nm: 250_000, ..s.project().unwrap().board.zones[0].options.clone() };
+    run(&mut s, crate::board::zones::SET_ZONE, json!({"zone":zone,"options":options})).unwrap();
+    assert_eq!(board_format(&s), "pcbcraft-board/80");
+    let docs_75 = bytes(&s);
+    let reopened = decode_documents(&docs_75).unwrap();
+    assert_eq!(reopened.board.zones[0].options.min_width_nm, 250_000);
+    assert_eq!(encode_documents(reopened).unwrap(), docs_75);
+    let mut as_75: Value = serde_json::from_slice(&docs_75[&path]).unwrap();
+    as_75["format"] = json!("pcbcraft-board/75");
+    let mut doc_as_75 = docs_75.clone();
+    doc_as_75.insert(path, serde_json::to_vec(&as_75).unwrap());
+    assert!(decode_documents(&doc_as_75).unwrap_err().contains("format 80"));
+
+    edit(&mut s, &relation, json!({"driving":false})).unwrap();
+    assert_eq!(board_format(&s), "pcbcraft-board/75");
 }

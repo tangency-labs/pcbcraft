@@ -13,7 +13,7 @@ pub const APPLY: &str = "annotate.apply";
 pub(crate) struct ReviewedPreview {
     pub(super) token: Uuid,
     pub(super) revision: u64,
-    pub(super) scope: Option<SheetTarget>,
+    pub(super) scope: Scope,
     pub(super) options: Options,
     pub(super) project: Arc<Project>,
 }
@@ -112,7 +112,7 @@ impl Session {
                 part_instances: changed_parts(&reviewed.project, project, &reviewed.options),
             });
         }
-        let review = draft(project, reviewed.scope, &reviewed.options);
+        let review = draft(project, &reviewed.scope, &reviewed.options);
         if !review.errors.is_empty() {
             return Err(CommandError::Unavailable("resolve the annotation preview errors before applying".into()));
         }

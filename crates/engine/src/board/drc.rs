@@ -240,6 +240,9 @@ pub enum Kind {
     /// A drilled hole is closer than the optional hole-to-copper rule to copper of another net.
     HoleToCopper,
     Unconnected,
+    /// Unrouted connections could not be listed, most often because the board has no
+    /// accepted connectivity yet; the message gives the reason.
+    UnconnectedUnavailable,
     NoOutline,
     /// Two or more closed Board Outline drawings cross, touch or share an edge, so their
     /// nesting cannot be resolved; they are treated as a union while disjoint contours still
@@ -416,9 +419,30 @@ impl Findings {
 /// display name is resolved once per check and reused for all its edges: an older baseline
 /// without stored names falls back to a scan of the net's terminals, which must not repeat
 /// for each of a large net's N-1 edges.
-fn push_unrouted(baseline: Option<&super::update::Baseline>, lines: &[super::ratsnest::Airwire], found: &mut Findings) {
+///
+/// When the ratsnest could not be resolved on a board with footprints (no accepted
+/// connectivity, say), report one `UnconnectedUnavailable` finding with the reason instead,
+/// so a board whose connections were not checked never looks fully routed. A board without
+/// footprints has nothing to connect.
+fn push_unrouted(view: BoardView<'_>, ratsnest: Result<super::ratsnest::Ratsnest, String>, found: &mut Findings) {
+    let lines = match ratsnest {
+        Ok(ratsnest) => ratsnest.lines,
+        Err(reason) => {
+            if view.footprints().next().is_some() {
+                found.push(Violation {
+                    kind: Kind::UnconnectedUnavailable,
+                    message: format!("Unrouted connections were not checked: {reason}"),
+                    at: Point { x_nm: 0, y_nm: 0 },
+                    items: Vec::new(),
+                    nets: Vec::new(),
+                });
+            }
+            return;
+        }
+    };
+    let baseline = view.project().board.baseline.as_deref();
     let mut names: BTreeMap<usize, Option<String>> = BTreeMap::new();
-    for line in lines {
+    for line in &lines {
         let name = names.entry(line.net).or_insert_with(|| baseline.and_then(|baseline| baseline.net_name(line.net))).clone();
         found.push(unrouted(name, line));
     }
@@ -652,10 +676,7 @@ impl BoardView<'_> {
             }
         }
 
-        if let Ok(ratsnest) = self.ratsnest() {
-            let baseline = self.project().board.baseline.as_deref();
-            push_unrouted(baseline, &ratsnest.lines, &mut found);
-        }
+        push_unrouted(self, self.ratsnest(), &mut found);
 
         let keepouts = CopperKeepouts::new(self);
         match &keepouts {
@@ -1553,7 +1574,7 @@ pub(super) use move_outline::MoveOutline;
 pub(super) use move_outline::{RELEASED as MOVE_OUTLINE_RELEASED, STEPS as MOVE_OUTLINE_STEPS};
 
 mod job;
-pub use job::{CheckJob, CheckProgress, CheckSource};
+pub use job::{CheckJob, CheckProgress, CheckSource, CompletedCheck};
 
 pub mod dirty;
 pub use dirty::{ChangeKind, DirtyRegion, EditDelta, ObjectChange, RegionFootprint};

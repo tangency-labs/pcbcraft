@@ -63,6 +63,6 @@ moves, locks and DRC are unchanged.
 
 ## Storage
 
-A board with a driving dimension saves as board format `pcbcraft-board/73`.
+A board with a driving dimension saves as board format `pcbcraft-board/80`.
 Boards with reference dimensions only keep their earlier format and bytes. See
 [native project storage](../formats/native-project-storage.md#reference-only-board-relations).
