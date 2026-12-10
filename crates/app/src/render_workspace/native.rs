@@ -646,7 +646,8 @@ impl PcbApp {
         self.integrated_titlebar = previous;
         let main = self.views.host == self.views.main;
         if main {
-            self.assistant_shortcuts(&ctx);
+            // Editor actions cannot run here, so their bindings never block the Assistant chords.
+            self.assistant_shortcuts(&ctx, &crate::keymap::inactive_outside_editors());
         }
         let area = ui
             .add_enabled_ui(enabled, |ui| {
@@ -689,11 +690,17 @@ impl PcbApp {
             tool(ToolIcon::Fit, "Fit", "Fit the board", state.mesh.is_some()),
             toggle,
         ];
+        let search = self.command_search_shortcut();
         let mut action = None;
-        let response =
-            workspace::ribbon(ui, "3D render", &["View"], &mut 0, workspace::Workspaces { entries: &entries, ..crate::WORKSPACES }, &[], |ui, _| {
-                action = workspace::ribbon_group(ui, "Board", &tools)
-            });
+        let response = workspace::ribbon(
+            ui,
+            "3D render",
+            &["View"],
+            &mut 0,
+            workspace::Workspaces { entries: &entries, search: search.as_deref(), ..crate::WORKSPACES },
+            &[],
+            |ui, _| action = workspace::ribbon_group(ui, "Board", &tools),
+        );
         if response.search {
             self.open_command_search(ui.ctx());
         }
