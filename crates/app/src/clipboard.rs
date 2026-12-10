@@ -102,7 +102,7 @@ impl PcbApp {
         {
             return false;
         }
-        if self.views.active.workspace == Workspace::Board && ctx.input_mut(|input| input.consume_shortcut(&crate::PLACE_VIA)) {
+        if self.views.active.workspace == Workspace::Board && self.keymap.consume(ctx, crate::keymap::BOARD_VIA) {
             self.start_via();
             return true;
         }
@@ -144,16 +144,22 @@ impl PcbApp {
         if handled {
             return true;
         }
+        // Exact configured Paste Options / Duplicate chords win over the fixed C/X/V fallbacks,
+        // which egui matches with extra Shift/Alt (e.g. Duplicate rebound to Ctrl+Shift+C).
         let action = ctx.input_mut(|i| {
-            if i.consume_key(Modifiers::COMMAND, Key::C) {
+            if self.keymap.consume_exact_in_input(i, crate::keymap::EDIT_PASTE_OPTIONS) {
+                Some(3)
+            } else if self.keymap.consume_exact_in_input(i, crate::keymap::EDIT_DUPLICATE) {
+                Some(4)
+            } else if i.consume_key(Modifiers::COMMAND, Key::C) {
                 Some(0)
             } else if i.consume_key(Modifiers::COMMAND, Key::X) {
                 Some(1)
-            } else if i.consume_key(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::V) {
+            } else if self.keymap.consume_in_input(i, crate::keymap::EDIT_PASTE_OPTIONS) {
                 Some(3)
             } else if i.consume_key(Modifiers::COMMAND, Key::V) {
                 Some(2)
-            } else if i.consume_key(Modifiers::COMMAND, Key::D) {
+            } else if self.keymap.consume_in_input(i, crate::keymap::EDIT_DUPLICATE) {
                 Some(4)
             } else {
                 None
@@ -468,7 +474,7 @@ impl PcbApp {
             self.views.active.schematic.clipboard.paste = None;
             return false;
         }
-        if input_enabled && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::R)) {
+        if input_enabled && self.keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_ROTATE) {
             if placement.fragment.has_hierarchy() {
                 self.message = Some("Hierarchical sheet symbols and interfaces retain their orientation.".into());
             } else {
@@ -513,6 +519,7 @@ impl PcbApp {
             &Default::default(),
             label,
             None,
+            &self.keymap,
         );
         if input_enabled && pointer.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);

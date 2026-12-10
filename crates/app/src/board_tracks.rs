@@ -154,8 +154,9 @@ struct Committed {
     vias: Vec<Point>,
 }
 
-/// A rigid move of the selected tracks and vias, captured with its input authority. A drag
-/// completes on release; an M move completes on the next click.
+/// A move of the selected tracks and vias, captured with its input authority. A drag
+/// completes on release; an M move completes on the next click. Selected copper translates
+/// rigidly; unselected track ends on a moving via follow it (see [`copper_move`]).
 #[derive(Clone, Debug)]
 struct MoveDraft {
     source: ViewInput,
@@ -295,6 +296,9 @@ pub(super) struct State {
     /// U: select every track and via joined by copper to the hovered or selected copper.
     pub(super) connected_requested: bool,
     moving: Option<MoveDraft>,
+    /// Track context captured when the move began, when it keeps track ends attached to a moved
+    /// via; the preview reads it at each offset instead of scanning the board.
+    contact: Option<pcbcraft_engine::board::movement::ContactPreview>,
     /// D over a segment: drag it with its attached neighbors stretching.
     pub(super) drag_segment_requested: bool,
     segment: Option<SegmentDrag>,
@@ -346,6 +350,7 @@ impl Default for State {
             move_requested: false,
             connected_requested: false,
             moving: None,
+            contact: None,
             drag_segment_requested: false,
             segment: None,
             committed_paths: Vec::new(),
@@ -736,6 +741,11 @@ impl State {
     /// Property controls remain read-only until the accepted copper edit is published or canceled.
     pub(super) fn committing(&self) -> bool {
         self.preparation.committing() || self.planning.committing()
+    }
+    /// New copper edits this view has handed to its preparation worker.
+    #[cfg(test)]
+    pub(crate) fn copper_requests(&self) -> usize {
+        self.preparation.requests
     }
     /// Whether either route planning or copper preparation has an active job to advance.
     #[cfg(all(test, feature = "performance-harness"))]
@@ -1820,12 +1830,14 @@ pub(super) fn interact(
                 .unwrap_or(Point { x_nm: 0, y_nm: 0 })
         });
         state.moving = Some(MoveDraft { source, anchor, offset: (0, 0), drag: false });
+        state.contact = contact_preview(tracks, vias, &state.selected);
     }
     if let Some((origin, id)) = held_pick.filter(|_| state.moving.is_none()) {
         if !state.selected.contains(&id) {
             state.selected = BTreeSet::from([id]);
         }
         state.moving = Some(MoveDraft { source, anchor: camera.snap(origin, rect), offset: (0, 0), drag: true });
+        state.contact = contact_preview(tracks, vias, &state.selected);
     }
     if let Some(moving) = &mut state.moving {
         out.consumed = true;
@@ -1839,16 +1851,8 @@ pub(super) fn interact(
         if let Some(moving) = (completed || abandoned).then(|| moving.clone()) {
             state.moving = None;
             if completed && response.contains_pointer() && moving.offset != (0, 0) {
-                let (gone_vias, gone_tracks): (Vec<Uuid>, Vec<Uuid>) = state.selected.iter().partition(|id| vias.iter().any(|via| via.id == **id));
-                let mut params = json!({"dx_nm":moving.offset.0,"dy_nm":moving.offset.1,"expected_revision":moving.source.revision});
-                if !gone_tracks.is_empty() {
-                    params["tracks"] = json!(gone_tracks);
-                }
-                if !gone_vias.is_empty() {
-                    params["vias"] = json!(gone_vias);
-                }
                 state.committed_move = Some(moving.offset);
-                out.command = Some(Command::new(moving.source, pcbcraft_engine::MOVE_TRACKS, params));
+                out.command = Some(copper_move(&state.selected, tracks, vias, moving.source, moving.offset));
             }
         }
         return out;
@@ -1872,6 +1876,53 @@ pub(super) fn interact(
         }
     }
     out
+}
+
+/// Build the engine command for a finished mouse drag or `M` move of selected copper.
+///
+/// When an unselected track ends exactly on a selected via, the move goes through the
+/// contact-preserving `pcb.move_items` (the arrow-nudge path): the attached track ends follow
+/// the via, and a step that would detach copper or join nets is refused without an edit. Any
+/// other selection keeps the rigid `pcb.move_tracks` translation through copper preparation.
+/// The command is checked against the captured source revision either way.
+fn copper_move(selected: &BTreeSet<Uuid>, tracks: &[Track], vias: &[Via], source: ViewInput, offset: (i64, i64)) -> Command {
+    let (moved_vias, moved_tracks): (Vec<Uuid>, Vec<Uuid>) = selected.iter().partition(|id| vias.iter().any(|via| via.id == **id));
+    if holds_track_end(&via_anchors(selected, vias), tracks, selected) {
+        let items = json!({"tracks": moved_tracks, "vias": moved_vias});
+        let params = json!({"items":items,"dx_nm":offset.0,"dy_nm":offset.1,"preserve_contacts":true,"expected_revision":source.revision});
+        return Command::new(source, pcbcraft_engine::board::movement::MOVE_ITEMS, params);
+    }
+    let mut params = json!({"dx_nm":offset.0,"dy_nm":offset.1,"expected_revision":source.revision});
+    if !moved_tracks.is_empty() {
+        params["tracks"] = json!(moved_tracks);
+    }
+    if !moved_vias.is_empty() {
+        params["vias"] = json!(moved_vias);
+    }
+    Command::new(source, pcbcraft_engine::MOVE_TRACKS, params)
+}
+
+/// Original centres of the selected vias. Unselected track ends at these points follow a copper
+/// move, matching the contact-preserving commit chosen by [`copper_move`].
+pub(super) fn via_anchors(selected: &BTreeSet<Uuid>, vias: &[Via]) -> BTreeSet<(i64, i64)> {
+    vias.iter().filter(|via| selected.contains(&via.id)).map(|via| (via.at.x_nm, via.at.y_nm)).collect()
+}
+
+/// The contact-preserving preview context for moving `selected` copper, captured once when the
+/// move begins; `None` for a rigid move or a selection too large to index, which the committed
+/// command still checks.
+fn contact_preview(tracks: &[Track], vias: &[Via], selected: &BTreeSet<Uuid>) -> Option<pcbcraft_engine::board::movement::ContactPreview> {
+    pcbcraft_engine::board::movement::ContactPreview::capture(tracks, vias, selected).ok().flatten()
+}
+
+/// Whether a track outside `moving` has an end exactly on one of the `anchors` (the centres of
+/// moving vias). Only then does a move need the contact-preserving path to keep that end attached.
+pub(super) fn holds_track_end(anchors: &BTreeSet<(i64, i64)>, tracks: &[Track], moving: &BTreeSet<Uuid>) -> bool {
+    !anchors.is_empty()
+        && tracks
+            .iter()
+            .filter(|track| !moving.contains(&track.id))
+            .any(|track| anchors.contains(&(track.start.x_nm, track.start.y_nm)) || anchors.contains(&(track.end.x_nm, track.end.y_nm)))
 }
 
 /// Resolve the layer's personal or default color, falling back to board ink for unknown IDs.
@@ -2026,6 +2077,7 @@ pub(super) fn paint(
         );
     };
     let shift = state.shift();
+    let preserved = shift.zip(state.contact.as_ref()).map(|(offset, contact)| contact.ends(offset)).unwrap_or_default();
     let moved = |point: Point, selected: bool| match shift.filter(|_| selected) {
         Some((dx, dy)) => Point { x_nm: point.x_nm.saturating_add(dx), y_nm: point.y_nm.saturating_add(dy) },
         None => point,
@@ -2071,7 +2123,7 @@ pub(super) fn paint(
             continue;
         }
         let original = carried.iter().find(|t| t.id == track.id).unwrap_or(track);
-        let fallback = [moved(original.start, selected), moved(original.end, selected)];
+        let fallback = preserved.get(&track.id).copied().unwrap_or([moved(original.start, selected), moved(original.end, selected)]);
         let points = attached.map_or(fallback.as_slice(), |path| &path.points);
         let width = width_px(camera, rect, track.width_nm);
         for leg in points.windows(2) {

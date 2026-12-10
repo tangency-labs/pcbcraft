@@ -167,7 +167,7 @@ fn preview(draft: &Draft, pointer: Point) -> Option<SheetGraphic> {
 /// editable points, and the active gesture's preview at the snapped pointer.
 pub(crate) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, tool: Option<&Tool>, pointer: Option<Point>, selected: &Selection) {
     let painter = ui.painter_at(rect);
-    let tokens = Tokens::get();
+    let tokens = Tokens::drawing();
     let editing = match tool {
         Some(Tool::Graphic { draft: Draft::Handle { graphic, .. }, .. }) => Some(graphic.id),
         _ => None,
