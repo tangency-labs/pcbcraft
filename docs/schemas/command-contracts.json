@@ -25382,6 +25382,9 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "collapsed": {
+            "type": "boolean"
+          },
           "open": {
             "type": "boolean"
           },
@@ -25402,8 +25405,7 @@
         },
         "required": [
           "window",
-          "panel",
-          "open"
+          "panel"
         ],
         "type": "object"
       },
