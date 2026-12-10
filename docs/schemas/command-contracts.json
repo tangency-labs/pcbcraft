@@ -22575,6 +22575,60 @@
         "type": "object"
       }
     },
+    "schematic.delete_bus": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "pattern": "^bus-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "schematic.delete_bus_entry": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "pattern": "^bus-entry-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "schematic.delete_hierarchical_label": {
       "params": {
         "additionalProperties": false,
@@ -22915,6 +22969,54 @@
         "required": [
           "symbols",
           "axis",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "schematic.draw_bus": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "points": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "x_nm": {
+                  "maximum": 987300000,
+                  "minimum": -987300000,
+                  "type": "integer"
+                },
+                "y_nm": {
+                  "maximum": 987300000,
+                  "minimum": -987300000,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "x_nm",
+                "y_nm"
+              ],
+              "type": "object"
+            },
+            "maxItems": 66,
+            "minItems": 2,
+            "type": "array"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "points",
           "expected_revision"
         ],
         "type": "object"
@@ -23407,6 +23509,19 @@
         "required": [
           "id"
         ],
+        "type": "object"
+      }
+    },
+    "schematic.inspect_buses": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
         "type": "object"
       }
     },
@@ -24115,6 +24230,50 @@
           "text",
           "x_nm",
           "y_nm",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "schematic.place_bus_entry": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "direction": {
+            "enum": [
+              "up_right",
+              "down_right",
+              "down_left",
+              "up_left"
+            ],
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "x_nm": {
+            "maximum": 987300000,
+            "minimum": -987300000,
+            "type": "integer"
+          },
+          "y_nm": {
+            "maximum": 987300000,
+            "minimum": -987300000,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "x_nm",
+          "y_nm",
+          "direction",
           "expected_revision"
         ],
         "type": "object"
@@ -25165,6 +25324,107 @@
         "type": "object"
       }
     },
+    "schematic.set_bus": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "pattern": "^bus-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "points": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "x_nm": {
+                  "maximum": 987300000,
+                  "minimum": -987300000,
+                  "type": "integer"
+                },
+                "y_nm": {
+                  "maximum": 987300000,
+                  "minimum": -987300000,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "x_nm",
+                "y_nm"
+              ],
+              "type": "object"
+            },
+            "maxItems": 66,
+            "minItems": 2,
+            "type": "array"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "points",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "schematic.set_bus_entry": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "direction": {
+            "enum": [
+              "up_right",
+              "down_right",
+              "down_left",
+              "up_left"
+            ],
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "pattern": "^bus-entry-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "x_nm": {
+            "maximum": 987300000,
+            "minimum": -987300000,
+            "type": "integer"
+          },
+          "y_nm": {
+            "maximum": 987300000,
+            "minimum": -987300000,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "x_nm",
+          "y_nm",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "schematic.set_net_label": {
       "params": {
         "additionalProperties": false,
@@ -26057,22 +26317,6 @@
       },
       "scope": "window"
     },
-    "app.library_document_browse": {
-      "params": {
-        "additionalProperties": false,
-        "properties": {
-          "view": {
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "view"
-        ],
-        "type": "object"
-      },
-      "scope": "window"
-    },
     "app.library_browse": {
       "params": {
         "additionalProperties": false,
@@ -26299,6 +26543,22 @@
             "maxLength": 512,
             "type": "string"
           },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "app.library_document_browse": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
           "view": {
             "minimum": 0,
             "type": "integer"
@@ -27861,104 +28121,6 @@
       },
       "scope": "window"
     },
-    "ui.project": {
-      "params": {
-        "additionalProperties": false,
-        "properties": {
-          "at": {
-            "additionalProperties": false,
-            "properties": {
-              "x_nm": {
-                "maximum": 1000000000,
-                "minimum": -1000000000,
-                "type": "integer"
-              },
-              "y_nm": {
-                "maximum": 1000000000,
-                "minimum": -1000000000,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "x_nm",
-              "y_nm"
-            ],
-            "type": "object"
-          },
-          "view": {
-            "type": "integer"
-          }
-        },
-        "required": [
-          "view",
-          "at"
-        ],
-        "type": "object"
-      },
-      "scope": "window"
-    },
-    "ui.window": {
-      "params": {
-        "additionalProperties": false,
-        "properties": {
-          "window": {
-            "type": "integer"
-          }
-        },
-        "required": [
-          "window"
-        ],
-        "type": "object"
-      },
-      "scope": "window"
-    },
-    "ui.resize": {
-      "params": {
-        "additionalProperties": false,
-        "properties": {
-          "height": {
-            "type": "number"
-          },
-          "width": {
-            "type": "number"
-          },
-          "window": {
-            "type": "integer"
-          }
-        },
-        "required": [
-          "window",
-          "width",
-          "height"
-        ],
-        "type": "object"
-      },
-      "scope": "window"
-    },
-    "ui.screenshot": {
-      "params": {
-        "additionalProperties": false,
-        "properties": {
-          "max_side": {
-            "default": 2048,
-            "maximum": 4096,
-            "minimum": 64,
-            "type": "integer"
-          },
-          "view": {
-            "type": "integer"
-          },
-          "window": {
-            "type": "integer"
-          }
-        },
-        "required": [
-          "window"
-        ],
-        "type": "object"
-      },
-      "scope": "window"
-    },
     "ui.cancel": {
       "params": {
         "additionalProperties": false,
@@ -28281,6 +28443,89 @@
       },
       "scope": "window"
     },
+    "ui.project": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "at": {
+            "additionalProperties": false,
+            "properties": {
+              "x_nm": {
+                "maximum": 1000000000,
+                "minimum": -1000000000,
+                "type": "integer"
+              },
+              "y_nm": {
+                "maximum": 1000000000,
+                "minimum": -1000000000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x_nm",
+              "y_nm"
+            ],
+            "type": "object"
+          },
+          "view": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "at"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "ui.resize": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "height": {
+            "type": "number"
+          },
+          "width": {
+            "type": "number"
+          },
+          "window": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "window",
+          "width",
+          "height"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "ui.screenshot": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "max_side": {
+            "default": 2048,
+            "maximum": 4096,
+            "minimum": 64,
+            "type": "integer"
+          },
+          "view": {
+            "type": "integer"
+          },
+          "window": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "window"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "ui.scroll": {
       "params": {
         "additionalProperties": false,
@@ -28376,6 +28621,21 @@
         },
         "required": [
           "text",
+          "window"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "ui.window": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "window": {
+            "type": "integer"
+          }
+        },
+        "required": [
           "window"
         ],
         "type": "object"
@@ -28519,72 +28779,6 @@
       },
       "scope": "window"
     },
-    "view.locate_track": {
-      "params": {
-        "additionalProperties": false,
-        "properties": {
-          "board": {
-            "format": "uuid",
-            "type": "string"
-          },
-          "expected_revision": {
-            "maximum": 9223372036854775807,
-            "minimum": 0,
-            "multipleOf": 1,
-            "type": "integer"
-          },
-          "history_root_revision": {
-            "maximum": 9223372036854775807,
-            "minimum": 0,
-            "multipleOf": 1,
-            "type": "integer"
-          },
-          "track": {
-            "format": "uuid",
-            "type": "string"
-          },
-          "view": {
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "view",
-          "board",
-          "track",
-          "expected_revision",
-          "history_root_revision"
-        ],
-        "type": "object"
-      },
-      "scope": "window"
-    },
-    "view.navigate_layer": {
-      "params": {
-        "additionalProperties": false,
-        "properties": {
-          "direction": {
-            "enum": [
-              "next",
-              "previous",
-              "front",
-              "back"
-            ],
-            "type": "string"
-          },
-          "view": {
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "view",
-          "direction"
-        ],
-        "type": "object"
-      },
-      "scope": "window"
-    },
     "view.highlight_net": {
       "params": {
         "additionalProperties": false,
@@ -28701,6 +28895,72 @@
           "target",
           "expected_revision",
           "history_root_revision"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.locate_track": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "maximum": 9223372036854775807,
+            "minimum": 0,
+            "multipleOf": 1,
+            "type": "integer"
+          },
+          "history_root_revision": {
+            "maximum": 9223372036854775807,
+            "minimum": 0,
+            "multipleOf": 1,
+            "type": "integer"
+          },
+          "track": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "board",
+          "track",
+          "expected_revision",
+          "history_root_revision"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.navigate_layer": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "direction": {
+            "enum": [
+              "next",
+              "previous",
+              "front",
+              "back"
+            ],
+            "type": "string"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "direction"
         ],
         "type": "object"
       },

@@ -2,7 +2,8 @@
 //!
 //! Cleanup only replaces the bends of selected wires. Endpoints, junctions, wire identities
 //! and every unselected wire stay as they are, and a rerouted wire still runs through exactly
-//! the named-net anchors it ran through before, so the netlist cannot change. The editor and
+//! the named-net anchors and bus entry wire ends it ran through before, so the netlist and every
+//! entry's assignment cannot change. The editor and
 //! MCP share [`Project::wire_cleanup`], which is deterministic for a given project.
 
 use std::collections::BTreeSet;
@@ -292,6 +293,10 @@ struct Scene {
     anchors: Vec<Point>,
     /// The positions of `anchors`, for lookup.
     joined: BTreeSet<(i64, i64)>,
+    /// Bus entry wire ends. An entry reaches the net of any wire through its end, so a wire
+    /// must keep running through exactly the ones it ran through. They join no wires, so
+    /// crossings there still count.
+    tips: Vec<Point>,
 }
 
 impl Scene {
@@ -328,7 +333,8 @@ impl Scene {
             .chain(project.hierarchy_endpoints().map(|(_, at)| at))
             .filter(|at| !joined.contains(&(at.x_nm, at.y_nm)))
             .collect();
-        Self { obstacles, firm, contacts, anchors, joined }
+        let tips = project.bus_entry_wire_ends().collect();
+        Self { obstacles, firm, contacts, anchors, joined, tips }
     }
 
     /// The part of the scene a route inside the box `low..=high` can meet: obstacles reaching
@@ -346,12 +352,13 @@ impl Scene {
             contacts: self.contacts.iter().copied().filter(inside).collect(),
             joined: anchors.iter().map(|at| (at.x_nm, at.y_nm)).collect(),
             anchors,
+            tips: self.tips.iter().copied().filter(inside).collect(),
         }
     }
 
-    /// The named anchors a route runs through, in scene order.
+    /// The named anchors and bus entry wire ends a route runs through, in scene order.
     fn held(&self, path: &[Point]) -> Vec<Point> {
-        self.anchors.iter().copied().filter(|at| path_contains_point(path, *at)).collect()
+        self.anchors.iter().chain(&self.tips).copied().filter(|at| path_contains_point(path, *at)).collect()
     }
 
     /// Score one route of a wire between `a` and `b` against every other wire's route.
@@ -521,7 +528,9 @@ impl Project {
     /// symbols, labels and other wires' contacts first, then the lowest weighted cost of
     /// crossings, bends and length. A route must run through exactly the single-net label and
     /// power terminal anchors the wire already runs through, because those connect every leg
-    /// through them. Bus labels remain drawn obstacles but make no electrical contact. A wire
+    /// through them, and through exactly the bus entry wire ends it already runs through, so no
+    /// entry changes the net it reaches. Bus labels remain drawn obstacles but make no
+    /// electrical contact. A wire
     /// with no better route keeps its drawing. After the rounds of redrawing,
     /// one bounded pass puts back original routes that make the selection's weighted cost
     /// higher, and when the total is still higher and no wire left a drawn shape or pin, every
@@ -589,8 +598,10 @@ impl Project {
                     .sum::<usize>()
                     .saturating_add(local.obstacles.len())
                     .saturating_add(local.contacts.len())
-                    .saturating_add(local.anchors.len());
-                let scanned = scene.obstacles.len().saturating_add(scene.contacts.len()).saturating_add(scene.anchors.len());
+                    .saturating_add(local.anchors.len())
+                    .saturating_add(local.tips.len());
+                let scanned =
+                    scene.obstacles.len().saturating_add(scene.contacts.len()).saturating_add(scene.anchors.len()).saturating_add(scene.tips.len());
                 budget = budget.checked_sub(legs.saturating_mul(around).saturating_add(scanned)).ok_or_else(dense)?;
                 let kept = local.score(current, &others);
                 let held = local.held(current);

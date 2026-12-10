@@ -651,7 +651,7 @@ fn newer_document_formats_are_refused_as_newer() {
         ENTRY_POINT => super::documents::VARIANT_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
         path if path.ends_with("/board.json") => super::documents::DRIVING_RELATION_BOARD_FORMAT,
-        path if path.starts_with("sheets/") => super::documents::MULTILINE_SHEET_FORMAT,
+        path if path.starts_with("sheets/") => super::documents::BUS_SHEET_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V9,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
         path => panic!("unexpected versioned document {path}"),

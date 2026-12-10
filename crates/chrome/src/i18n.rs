@@ -17,8 +17,10 @@ pub const FRENCH: &str = "fr";
 /// Simplified Chinese catalog identifier (`简体中文`, left-to-right). The shared toolkit also
 /// recognizes `zh-TW`; PCBCraft installs only the simplified catalog for now.
 pub const CHINESE: &str = "zh";
+/// Brazilian Portuguese catalog identifier (`Português do Brasil`).
+pub const PORTUGUESE: &str = "pt-BR";
 
-/// Saved interface language preference (`system`, `en`, `he`, `fr`, or `zh`).
+/// Saved interface language preference.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LanguageChoice {
     /// Follow the operating system or browser locale.
@@ -32,10 +34,12 @@ pub enum LanguageChoice {
     French,
     /// Force Simplified Chinese (`zh`, accepting `zh-CN`, `zh-Hans` and other simplified tags on load).
     Chinese,
+    /// Force Brazilian Portuguese (`pt-BR`).
+    Portuguese,
 }
 
 impl LanguageChoice {
-    /// Return the stable serialized tag (`"system"`, `"en"`, `"he"`, `"fr"`, or `"zh"`).
+    /// Return the stable serialized locale tag.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::System => SYSTEM,
@@ -43,6 +47,7 @@ impl LanguageChoice {
             Self::Hebrew => HEBREW,
             Self::French => FRENCH,
             Self::Chinese => CHINESE,
+            Self::Portuguese => PORTUGUESE,
         }
     }
 }
@@ -76,6 +81,7 @@ fn parse_language_choice(raw: &str) -> LanguageChoice {
         ENGLISH => LanguageChoice::English,
         HEBREW => LanguageChoice::Hebrew,
         FRENCH => LanguageChoice::French,
+        "pt" => LanguageChoice::Portuguese,
         "zh" if is_simplified_chinese_tag(&normalized) => LanguageChoice::Chinese,
         _ => LanguageChoice::System,
     }
@@ -155,6 +161,7 @@ fn resolve_choice(choice: LanguageChoice, detected: &'static str, hebrew_availab
     match choice {
         LanguageChoice::English => ENGLISH,
         LanguageChoice::French => FRENCH,
+        LanguageChoice::Portuguese => PORTUGUESE,
         LanguageChoice::Hebrew => {
             if hebrew_available {
                 HEBREW
@@ -201,6 +208,7 @@ fn resolve_system_tags<T: AsRef<str>>(tags: impl IntoIterator<Item = T>, posix: 
             ENGLISH => break,
             HEBREW => return HEBREW,
             FRENCH => return FRENCH,
+            "pt" => return PORTUGUESE,
             "zh" => return if is_simplified_chinese_tag(&normalized) { CHINESE } else { ENGLISH },
             _ => {}
         }
@@ -208,6 +216,7 @@ fn resolve_system_tags<T: AsRef<str>>(tags: impl IntoIterator<Item = T>, posix: 
     match posix.map(parse_language_choice) {
         Some(LanguageChoice::Hebrew) => HEBREW,
         Some(LanguageChoice::French) => FRENCH,
+        Some(LanguageChoice::Portuguese) => PORTUGUESE,
         Some(LanguageChoice::Chinese) => CHINESE,
         _ => ENGLISH,
     }
@@ -254,6 +263,7 @@ fn language_options_with(current: LanguageChoice, hebrew_available: bool, chines
         // Use an English label when Hebrew glyphs are unavailable.
         options.push((LanguageChoice::Hebrew, "Hebrew (font unavailable)".into()));
     }
+    options.push((LanguageChoice::Portuguese, solidcraft_ui_text::Locale::for_language(PORTUGUESE).display_name().into_owned()));
     options
 }
 
@@ -381,7 +391,7 @@ mod tests {
         assert_eq!(de("de-DE"), Ok(LanguageChoice::System));
 
         let unavailable = language_options_with(LanguageChoice::Hebrew, false, false);
-        assert_eq!(unavailable.len(), 4);
+        assert_eq!(unavailable.len(), 5);
         assert_eq!(unavailable[0].0, LanguageChoice::System);
         assert_eq!(unavailable[1].0, LanguageChoice::English);
         assert_eq!(unavailable[2].0, LanguageChoice::French);
@@ -390,17 +400,44 @@ mod tests {
         assert_eq!(unavailable[3].1, "Hebrew (font unavailable)");
 
         let chinese_unavailable = language_options_with(LanguageChoice::Chinese, false, false);
-        assert_eq!(chinese_unavailable.len(), 4);
+        assert_eq!(chinese_unavailable.len(), 5);
         assert_eq!(chinese_unavailable[3].0, LanguageChoice::Chinese);
         assert_eq!(chinese_unavailable[3].1, "Chinese (font unavailable)");
 
         let available = language_options_with(LanguageChoice::System, true, true);
-        assert_eq!(available.len(), 5);
+        assert_eq!(available.len(), 6);
         assert_eq!(available[2].0, LanguageChoice::French);
         assert_eq!(available[3].0, LanguageChoice::Chinese);
         assert_eq!(available[3].1, "简体中文");
         assert_eq!(available[4].0, LanguageChoice::Hebrew);
         assert!(!available[4].1.is_empty());
+        assert_eq!(available[5], (LanguageChoice::Portuguese, "Português do Brasil".into()));
+    }
+
+    /// Portuguese aliases select the installed catalog, and shared labels retain the English
+    /// catalog’s keys and placeholders.
+    #[test]
+    fn portuguese_platform_tags_select_the_installed_shared_catalog() {
+        crate::install_text();
+        for tag in ["pt", "pt-BR", "pt_BR.UTF-8", "pt-Latn-BR", "pt-PT"] {
+            assert_eq!(parse_language_choice(tag), LanguageChoice::Portuguese);
+            assert_eq!(resolve_system_tags([tag], None), PORTUGUESE);
+        }
+        assert_eq!(resolve_system_tags(["en-US"], Some("pt_BR.UTF-8")), PORTUGUESE);
+        assert_eq!(resolve_preference(LanguageChoice::Portuguese), PORTUGUESE);
+        let _guard = solidcraft_ui_text::scope(PORTUGUESE);
+        assert_eq!(solidcraft_ui_text::language(), PORTUGUESE);
+        assert_eq!(logical_tr("ui.copy"), "Copiar");
+        assert!(!is_rtl());
+
+        let english = solidcraft_ui_text::Locale::for_language(ENGLISH).catalog().messages();
+        let portuguese = solidcraft_ui_text::Locale::for_language(PORTUGUESE).catalog().messages();
+        assert_eq!(english.len(), portuguese.len());
+        for (key, original) in english {
+            let translated = portuguese.get(key).unwrap_or_else(|| panic!("missing Portuguese translation for {key}"));
+            assert!(!translated.trim().is_empty(), "{key} has an empty translation");
+            assert_eq!(placeholder_names(original), placeholder_names(translated), "{key}");
+        }
     }
 
     #[test]

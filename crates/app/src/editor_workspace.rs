@@ -680,6 +680,7 @@ impl EditorViews {
         }
         self.active.inspection.clear();
         self.active.schematic.selected_hierarchy = None;
+        self.active.schematic.selected_bus = None;
         self.active.schematic.selection = selection;
         self.selection_changed(session, policy);
     }
@@ -1204,6 +1205,8 @@ impl EditorViews {
 
     /// Switch the originating pane's document, retaining prior navigation privately. Views in
     /// other panes stay independent; switching adds no tab strip or named arrangement.
+    /// The painting host is kept, so a detached window that opens a sheet stays bound and the
+    /// outer host restore still exchanges its panels.
     pub(super) fn open_document(&mut self, source: ViewId, target: DocumentTarget, session: &Session) -> Option<ViewId> {
         if !target.available(session) {
             return None;
@@ -1237,7 +1240,11 @@ impl EditorViews {
         if id != source {
             self.suspend();
         }
-        self.bind_main();
+        // Keep the painting host: a detached window that opens a sheet stays bound, so the
+        // outer host restore still exchanges its panels with the main window.
+        if let Some(host) = self.hosts.get(&self.host) {
+            self.bind(host.focused);
+        }
         Some(id)
     }
 
@@ -1701,6 +1708,8 @@ impl PcbApp {
     }
 
     /// Paint the source before delivering a same-frame click that followed its drop.
+    /// A net picked in the Net Inspector on another sheet opens that sheet in the same pane
+    /// before its net is highlighted.
     pub(super) fn editor_workspace_with_click(&mut self, ui: &mut Ui, workspace: Rect, click: Option<RoutedClick>) {
         let has_auxiliary = self
             .views
@@ -1759,12 +1768,19 @@ impl PcbApp {
         let mut properties_rect = Rect::NOTHING;
         if project_focus && !board {
             let inspector_area = properties_area;
-            if let Some(endpoint) = self.net_inspector.show(ui, self.views.active.snapshot(&self.session), inspector_area)
+            if let Some((sheet, endpoint)) = self.net_inspector.show(ui, self.views.active.snapshot(&self.session), inspector_area)
                 && !self.home
                 && !self.project_action_pending()
                 && matches!(self.dialog, Dialog::None)
             {
-                let view = self.views.active.id();
+                // A net picked on another sheet shows that sheet in the same pane first.
+                let target = crate::editor_view::DocumentTarget::Sheet(sheet);
+                let active = self.views.active.id();
+                let view = if self.views.active.target() == Some(target) {
+                    active
+                } else {
+                    self.views.open_document(active, target, &self.session).unwrap_or(active)
+                };
                 self.message = self
                     .views
                     .set_net_probe(view, &self.session, Some(crate::net_highlight::Source::Schematic(endpoint)), self.preferences.selection_follow)
@@ -2044,6 +2060,7 @@ impl PcbApp {
                                     view.schematic.selected_leg.as_ref(),
                                     view.schematic.whole_wire_drag,
                                     view.schematic.selected_hierarchy,
+                                    view.schematic.selected_bus,
                                     &highlight,
                                     net.as_deref(),
                                     &view.inspection,

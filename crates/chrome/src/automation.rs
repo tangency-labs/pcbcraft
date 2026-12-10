@@ -13,10 +13,36 @@ pub struct Target {
     layer: LayerId,
 }
 
+/// A named control that exists but is folded away: a ribbon command in a collapsed group's
+/// drop-down or in the » menu. `reveal` names the visible control that shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Folded {
+    /// The control's own name, the same one it has when it is visible.
+    pub name: String,
+    /// The visible target that opens the menu holding it, such as `toolbar:Connect:menu`.
+    pub reveal: String,
+    /// The host's action guard, as for a visible [`Target`].
+    pub enabled: bool,
+}
+
 /// Context storage is shared by native viewports; collection ownership must include the host.
 fn collection_key(ctx: &Context) -> egui::Id {
     egui::Id::unique(("pcbcraft.named_targets", ctx.viewport_id()))
 }
+
+/// Folded controls are collected beside the visible targets, under the same ownership.
+fn folded_key(ctx: &Context) -> egui::Id {
+    egui::Id::unique(("pcbcraft.folded_targets", ctx.viewport_id()))
+}
+
+/// A reveal request for `viewport`, addressed by the window rather than the current pass.
+fn reveal_key(viewport: egui::ViewportId) -> egui::Id {
+    egui::Id::unique(("pcbcraft.reveal_request", viewport))
+}
+
+/// Passes of the addressed window after which an unanswered reveal request is dropped, so a
+/// request whose control never drew (another workspace, Home) cannot open a menu later.
+const REVEAL_PASSES: u64 = 8;
 
 /// Mark the provenance of this viewport's current raw-input pass, including retained or cleanup
 /// batches. Only the host's raw-input adapter sets this flag; it is not client-controlled.
@@ -37,17 +63,27 @@ pub fn human_input(ctx: &Context) -> bool {
 pub fn begin(ctx: &Context, enabled: bool) {
     solidcraft_ui_registry::clear_handles();
     let key = collection_key(ctx);
+    let folded = folded_key(ctx);
     ctx.data_mut(|data| {
         data.insert_temp(key, enabled.then(Vec::<Target>::new));
+        data.insert_temp(folded, enabled.then(Vec::<Folded>::new));
     });
 }
 
 /// Draw a background surface whose controls are represented by an active modal.
 pub fn without_targets<R>(ctx: &Context, draw: impl FnOnce() -> R) -> R {
-    let key = collection_key(ctx);
-    let saved = ctx.data_mut(|data| std::mem::take(data.get_temp_mut_or_default::<Option<Vec<Target>>>(key)));
+    let (key, folded) = (collection_key(ctx), folded_key(ctx));
+    let saved = ctx.data_mut(|data| {
+        (
+            std::mem::take(data.get_temp_mut_or_default::<Option<Vec<Target>>>(key)),
+            std::mem::take(data.get_temp_mut_or_default::<Option<Vec<Folded>>>(folded)),
+        )
+    });
     let result = draw();
-    ctx.data_mut(|data| data.insert_temp(key, saved));
+    ctx.data_mut(|data| {
+        data.insert_temp(key, saved.0);
+        data.insert_temp(folded, saved.1);
+    });
     result
 }
 
@@ -74,6 +110,44 @@ pub fn publish_enabled(ui: &Ui, response: &Response, name: impl Into<String>, en
     });
 }
 
+/// Publish a control that keeps its name while folded into a menu that `reveal` opens.
+/// Invisible and sizing passes publish nothing, as for visible targets.
+pub fn publish_folded(ui: &Ui, name: impl Into<String>, reveal: impl Into<String>, enabled: bool) {
+    if ui.is_sizing_pass() || !ui.is_visible() {
+        return;
+    }
+    let key = folded_key(ui.ctx());
+    let folded = Folded { name: name.into(), reveal: reveal.into(), enabled: enabled && ui.is_enabled() };
+    ui.ctx().data_mut(|data| {
+        if let Some(list) = data.get_temp_mut_or_default::<Option<Vec<Folded>>>(key) {
+            list.push(folded);
+        }
+    });
+}
+
+/// Ask `viewport`'s next passes to open the menu holding the folded control `name`. The
+/// control that owns the menu consumes the request ([`take_reveal`]); it lapses unanswered
+/// after a few passes of that window.
+pub fn request_reveal(ctx: &Context, viewport: egui::ViewportId, name: &str) {
+    let pass = ctx.cumulative_pass_nr_for(viewport);
+    ctx.data_mut(|data| data.insert_temp(reveal_key(viewport), (name.to_owned(), pass)));
+}
+
+/// Drop `viewport`'s pending reveal request, so a menu is not opened for input that was
+/// cancelled or stopped before the control owning it consumed the request.
+pub fn withdraw_reveal(ctx: &Context, viewport: egui::ViewportId) {
+    ctx.data_mut(|data| data.remove_temp::<(String, u64)>(reveal_key(viewport)));
+}
+
+/// Take this window's pending reveal request, if it is recent. Only one request is kept per
+/// window; a newer one replaces it.
+pub fn take_reveal(ctx: &Context) -> Option<String> {
+    // Build the key before locking the context: reading the viewport inside `data_mut` deadlocks.
+    let key = reveal_key(ctx.viewport_id());
+    let (name, pass) = ctx.data_mut(|data| data.remove_temp::<(String, u64)>(key))?;
+    (ctx.cumulative_pass_nr().saturating_sub(pass) <= REVEAL_PASSES).then_some(name)
+}
+
 /// Name a host-owned canvas region without adding a widget or changing its input routing.
 pub fn region(ui: &Ui, name: impl Into<String>, rect: Rect, enabled: bool) {
     let rect = rect.intersect(ui.clip_rect());
@@ -96,6 +170,19 @@ pub(crate) fn layer_region(ctx: &Context, layer: LayerId, name: impl Into<String
             targets.push(Target { name, rect, enabled, layer });
         }
     });
+}
+
+/// Folded controls of this host after drawing, given its visible `targets`. A control that is
+/// visible after all (its menu is open) is left out, and so is one whose revealing control is
+/// not visible, such as a ribbon covered by a modal.
+pub fn folded(ctx: &Context, targets: &[Target]) -> Vec<Folded> {
+    let key = folded_key(ctx);
+    ctx.data(|data| data.get_temp::<Option<Vec<Folded>>>(key))
+        .flatten()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|folded| !targets.iter().any(|t| t.name == folded.name) && targets.iter().any(|t| t.name == folded.reveal))
+        .collect()
 }
 
 /// Snapshot this host after drawing. Exclude controls covered by a popup or modal at their
