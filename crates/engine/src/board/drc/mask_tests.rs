@@ -185,7 +185,8 @@ fn fine_pitch_pad_expansion_leaves_a_flagged_dam() {
 }
 
 /// Over the shared command path, `pcb.check_design` takes the request-local minimum and
-/// reports the finding kind, its count and the rule's source.
+/// reports the finding kind, its count and the rule's source inside its `design_check`
+/// envelope.
 #[test]
 fn check_design_command_reports_mask_slivers() {
     let mut s = two_layers();
@@ -193,9 +194,11 @@ fn check_design_command_reports_mask_slivers() {
     via(&mut s, 10 * MM + 650_000, 10 * MM);
     open_vias(&mut s);
     let board = view(&s).target.board;
-    let report = s.execute(CHECK_DESIGN, &json!({"board":board,"min_mask_sliver_nm":100_000})).unwrap();
-    assert_eq!(report["counts"]["mask_sliver"], 2, "{report:#}");
+    let reply = s.execute(CHECK_DESIGN, &json!({"board":board,"min_mask_sliver_nm":100_000})).unwrap();
+    let report = &reply["design_check"];
+    assert_eq!(report["counts"]["mask_sliver"], 2, "{reply:#}");
     assert_eq!(report["solder_mask"], json!({"min_mask_sliver_nm":100_000}));
+    assert_eq!(report["sources"]["min_mask_sliver_nm"], json!({"kind":"request"}));
     assert!(s.execute(CHECK_DESIGN, &json!({"board":board,"min_mask_sliver_nm":-1})).is_err());
 }
 
