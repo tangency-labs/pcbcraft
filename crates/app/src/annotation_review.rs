@@ -15,6 +15,14 @@ const ORDERS: &[(&str, &str)] = &[
 ];
 const ORIGINS: &[(&str, &str)] = &[("part_center", "Part center"), ("designator", "Designator anchor")];
 
+/// Which parts the review previews.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Scope {
+    Project,
+    Sheet,
+    Selection,
+}
+
 #[derive(Debug)]
 struct SheetOptions {
     id: Uuid,
@@ -31,7 +39,9 @@ pub(super) struct Edit {
     opening: u64,
     /// The sheet shown when the review opened, offered as the narrower scope.
     sheet: Option<(SheetTarget, String)>,
-    sheet_scope: bool,
+    /// Part instances of the symbols selected when the review opened, offered as a scope.
+    selected: BTreeSet<String>,
+    scope: Scope,
     order: usize,
     origin: usize,
     renumber: bool,
@@ -66,7 +76,7 @@ impl Edit {
 
     /// Convert form entries into `annotate.preview` parameters; blank starts stay automatic.
     fn query(&self, revision: u64) -> Result<Value, String> {
-        let scope_sheet = self.sheet.as_ref().filter(|_| self.sheet_scope).map(|(target, _)| target.id());
+        let scope_sheet = self.sheet.as_ref().filter(|_| self.scope == Scope::Sheet).map(|(target, _)| target.id());
         let mut sheets = Map::new();
         for sheet in self.sheets.iter().filter(|sheet| scope_sheet.is_none_or(|id| id == sheet.id)) {
             let mut numbering = Map::new();
@@ -99,6 +109,8 @@ impl Edit {
         });
         if let Some(id) = scope_sheet {
             params["sheet"] = json!(id);
+        } else if self.scope == Scope::Selection {
+            params["part_instances"] = json!(self.selected);
         }
         Ok(params)
     }
@@ -137,15 +149,25 @@ impl PcbApp {
             return Err("Finish the current dialog or project operation before annotating.".into());
         }
         let project = self.session.project().ok_or("No project is open.")?;
-        let sheet = match self.views.view(view).and_then(|view| view.target()) {
+        let view = self.views.view(view);
+        let sheet = match view.and_then(|view| view.target()) {
             Some(DocumentTarget::Sheet(target)) => project.sheets().find(|sheet| sheet.target == target).map(|sheet| (target, sheet.name.to_owned())),
             _ => None,
         };
+        // Any selected unit stands for its whole part, so the units of one part stay together.
+        let selected = view
+            .filter(|_| sheet.is_some())
+            .map(|view| {
+                let symbols = &view.schematic.selection.symbols;
+                project.all_symbols().filter(|unit| symbols.contains(&unit.id())).map(|unit| unit.component_id()).collect()
+            })
+            .unwrap_or_default();
         let mut edit = Edit {
             project: project.id(),
             opening: self.session.history_root_revision(),
             sheet,
-            sheet_scope: false,
+            selected,
+            scope: Scope::Project,
             order: 0,
             origin: 0,
             renumber: false,
@@ -224,7 +246,7 @@ impl PcbApp {
             // An edit made outside the dialog changes the status; show it before the next click.
             self.repaint_editors(ctx);
         }
-        let mut sheet_scope = edit.sheet_scope;
+        let mut scope = edit.scope;
         let mut order = edit.order;
         let mut origin = edit.origin;
         let mut renumber = edit.renumber;
@@ -237,17 +259,23 @@ impl PcbApp {
             }
             ui.strong("Scope");
             let sheet_label = edit.sheet.as_ref().map(|(_, name)| format!("Current sheet: {name}"));
-            let mut options = vec![(false, "project", "Entire project")];
+            let count = edit.selected.len();
+            let selection_label = format!("Selection: {count} {}", if count == 1 { "part" } else { "parts" });
+            let mut options = vec![(Scope::Project, "project", "Entire project")];
             if let Some(label) = &sheet_label {
-                options.push((true, "sheet", label.as_str()));
+                options.push((Scope::Sheet, "sheet", label.as_str()));
             }
-            properties::named_tabs(ui, &mut sheet_scope, &options, "annotation_review:scope");
+            // Offered only when the canvas had parts selected as the review opened.
+            if count > 0 {
+                options.push((Scope::Selection, "selection", selection_label.as_str()));
+            }
+            properties::named_tabs(ui, &mut scope, &options, "annotation_review:scope");
             let space = pcbcraft_chrome::Tokens::get().space_8;
             ui.add_space(space);
             choose(ui, "Order", &mut order, ORDERS);
             choose(ui, "Reference point", &mut origin, ORIGINS);
             controls::checkbox(ui, &mut renumber, "Renumber all unlocked part instances");
-            let scope_sheet = edit.sheet.as_ref().filter(|_| sheet_scope).map(|(target, _)| target.id());
+            let scope_sheet = edit.sheet.as_ref().filter(|_| scope == Scope::Sheet).map(|(target, _)| target.id());
             text_changed = controls::collapsing(ui, "annotation_sheet_options", "Sheet numbering", false, None, |ui| {
                 let mut changed = false;
                 for sheet in edit.sheets.iter_mut().filter(|sheet| scope_sheet.is_none_or(|id| id == sheet.id)) {
@@ -291,8 +319,8 @@ impl PcbApp {
             self.repaint_editors(ctx);
             return;
         }
-        if sheet_scope != edit.sheet_scope || order != edit.order || origin != edit.origin || renumber != edit.renumber {
-            edit.sheet_scope = sheet_scope;
+        if scope != edit.scope || order != edit.order || origin != edit.origin || renumber != edit.renumber {
+            edit.scope = scope;
             edit.order = order;
             edit.origin = origin;
             edit.renumber = renumber;

@@ -163,7 +163,7 @@ fn higher_priority_foreign_fill_reserves_the_larger_zone_clearance() {
     let mut s = fixture(Connection::Solid, 0);
     let (net, layer) = {
         let v = view(&s);
-        (v.zones()[0].net, v.zones()[0].layer)
+        (v.zones()[0].net, v.zones()[0].layers[0])
     };
     let geometry = BoardGeometry::new(view(&s));
     let other = obstacles(view(&s), &geometry).unwrap().into_iter().find(|o| o.pad && o.net.is_some() && o.net != Some(net)).unwrap();
@@ -229,7 +229,7 @@ fn pad_process_precedence_controls_solid_zone_contacts() {
     let source = fixture(Connection::Solid, 0);
     let board_view = view(&source);
     let net = board_view.zones()[0].net;
-    let zone_layer = board_view.zones()[0].layer;
+    let zone_layer = board_view.zones()[0].layers[0];
     let first = obstacles(board_view, &BoardGeometry::new(board_view))
         .unwrap()
         .into_iter()
@@ -434,6 +434,22 @@ fn edits_undo_redo_and_reopen_invalidate_derived_material() {
     s.execute(REFILL_ZONES, &json!({"board":target.board})).unwrap();
     assert_eq!(view(&s).ratsnest().unwrap().lines.len(), disconnected);
     assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), docs);
+}
+
+/// Renaming the project changes no board geometry, so a completed pour stays ready and
+/// fabrication export does not need another Pour copper.
+#[test]
+fn renaming_the_project_keeps_the_completed_fill() {
+    let mut s = fixture(Connection::Solid, 0);
+    let target = view(&s).target;
+    s.execute(REFILL_ZONES, &json!({})).unwrap();
+    let (generation, fill) = view(&s).completed_zone_fill().unwrap();
+    s.apply("project.rename", &json!({"name":"Renamed board"})).unwrap();
+    let (renamed_generation, renamed_fill) = view(&s).completed_zone_fill().unwrap();
+    assert_eq!(renamed_generation, generation);
+    assert!(Arc::ptr_eq(&renamed_fill, &fill));
+    let status = s.execute(super::INSPECT_FILL, &json!({"board":target.board})).unwrap();
+    assert_eq!(status["zone_fill"]["result"]["state"], "ready");
 }
 
 /// Cancellation, altered worker zone ownership and malformed display indices cannot publish
@@ -834,7 +850,7 @@ fn late_native_check_keeps_newer_authored_fill_current() {
 #[test]
 fn stricter_diagnostics_detect_foreign_zone_island_clearance() {
     let mut s = fixture(Connection::Solid, 0);
-    let (net, layer) = (view(&s).zones()[0].net, view(&s).zones()[0].layer);
+    let (net, layer) = (view(&s).zones()[0].net, view(&s).zones()[0].layers[0]);
     let geometry = BoardGeometry::new(view(&s));
     let other = obstacles(view(&s), &geometry).unwrap().into_iter().find(|o| o.pad && o.net.is_some() && o.net != Some(net)).unwrap();
     let target = view(&s).net_class_target_for_copper(&other.object.name).unwrap().unwrap();
@@ -871,7 +887,7 @@ fn assigned_via_only_net_joins_its_zone_and_survives_report_worker_transport() {
     let target =
         json!({"kind":"derived","anchor":registry["nets"].as_array().unwrap().iter().find(|n|n["name"]=="Via only fill").unwrap()["anchor"]});
     s.apply(crate::ADD_VIA, &json!({"at":{"x_nm":12_000_000,"y_nm":20_000_000},"target":target,"expected_revision":s.revision()})).unwrap();
-    s.apply(ADD_ZONE,&json!({"layer":zone.layer,"target":target,"points":zone.points,"options":Options{connection:Connection::Solid,..Options::default()},"expected_revision":s.revision()})).unwrap();
+    s.apply(ADD_ZONE,&json!({"layer":zone.layers[0],"target":target,"points":zone.points,"options":Options{connection:Connection::Solid,..Options::default()},"expected_revision":s.revision()})).unwrap();
     let via = view(&s).vias().last().unwrap().clone();
     let mut setup = serde_json::to_value(view(&s).setup().unwrap()).unwrap();
     let mut material = serde_json::to_value(super::super::materials::Material::new("Worker reports".into()).unwrap()).unwrap();
@@ -1075,7 +1091,7 @@ fn shove_through_a_pour_rebuilds_its_clearance_and_keeps_the_plane_connection() 
     s.apply(crate::ADD_VIA, &json!({"at":via_at,"target":via_target,"expected_revision":s.revision()})).unwrap();
     s.apply(
         crate::ADD_TRACKS,
-        &json!({"layer":zone.layer,"width_nm":500_000,"points":[at(0,20_000_000),at(10_000_000,20_000_000)],"expected_revision":s.revision()}),
+        &json!({"layer":zone.layers[0],"width_nm":500_000,"points":[at(0,20_000_000),at(10_000_000,20_000_000)],"expected_revision":s.revision()}),
     )
     .unwrap();
     let original_track = view(&s).tracks()[0].id;
@@ -1099,7 +1115,7 @@ fn shove_through_a_pour_rebuilds_its_clearance_and_keeps_the_plane_connection() 
         head: at(2_000_000, 22_000_000),
         target: at(8_000_000, 20_100_000),
         origin: None,
-        layer: zone.layer,
+        layer: zone.layers[0],
         width_nm: 250_000,
         posture: Default::default(),
         flipped: false,
@@ -1117,7 +1133,7 @@ fn shove_through_a_pour_rebuilds_its_clearance_and_keeps_the_plane_connection() 
     let revision = s.revision();
     s.apply(
         crate::ADD_TRACKS,
-        &json!({"layer":zone.layer,"width_nm":request.width_nm,"points":plan.points,"replacements":plan.replacements,"expected_revision":revision}),
+        &json!({"layer":zone.layers[0],"width_nm":request.width_nm,"points":plan.points,"replacements":plan.replacements,"expected_revision":revision}),
     )
     .unwrap();
     assert_eq!(s.revision(), revision + 1);
@@ -1470,7 +1486,7 @@ fn stricter_zone_clearance_reports_curved_copper_in_native_and_worker_checks() {
     let point = |x_nm, y_nm| Point { x_nm, y_nm };
     let arc = ArcTrack {
         id: Uuid::from_u128(1),
-        layer: zone.layer,
+        layer: zone.layers[0],
         width_nm: 200_000,
         center: point(8_000_000, 14_000_000),
         start: point(8_000_000, 12_000_000),
@@ -1500,6 +1516,55 @@ fn stricter_zone_clearance_reports_curved_copper_in_native_and_worker_checks() {
     let report = &stricter["design_check"];
     assert!(arc_zone_clearance(report), "{report:#}");
     assert_eq!(json!(job.take_report().unwrap()), *report);
+}
+
+/// A zone on both copper layers fills each layer from its one outline (#1062): one entry per
+/// layer with the zone's UUID and net, foreign clearance kept on each layer, and the worker
+/// transport accepting both entries but refusing a reply that omits one. DRC finds no
+/// unavailable fill.
+#[test]
+fn multi_layer_zone_fills_each_copper_layer_independently() {
+    let mut s = fixture(Connection::Solid, 0);
+    let mut layers = copper_layers(&s);
+    layers.sort();
+    let zone = view(&s).zones()[0].clone();
+    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone.id,"layers":layers,"expected_revision":s.revision()})).unwrap();
+    let v = view(&s);
+    let result = compute(v).unwrap();
+    assert!(result.problems.is_empty(), "{:?}", result.problems);
+    let mut filled: Vec<_> = result.zones.iter().map(|entry| (entry.id, entry.net, entry.layer)).collect();
+    filled.sort();
+    assert_eq!(filled, layers.iter().map(|layer| (zone.id, zone.net, *layer)).collect::<Vec<_>>());
+    let geometry = BoardGeometry::new(v);
+    let objects = obstacles(v, &geometry).unwrap();
+    for entry in &result.zones {
+        assert!(!entry.islands.is_empty(), "layer {}", entry.layer);
+        for island in &entry.islands {
+            for other in objects.iter().filter(|o| o.net != Some(entry.net) && o.object.layers.contains(&entry.layer)) {
+                let grown = region(&other.object.contour, v.effective_rules().values.clearance_nm).unwrap();
+                assert!(
+                    clip(&island.region, &grown, Operation::Intersection).unwrap().is_empty(),
+                    "clearance to {} on {}",
+                    other.object.name,
+                    entry.layer
+                );
+            }
+        }
+    }
+    let report = v.check_design(v.effective_rules().values);
+    assert_eq!(report.counts.get(&super::super::drc::Kind::ZoneFillUnavailable).copied().unwrap_or(0), 0, "{report:#?}");
+
+    let mut job = s.prepare_zone_fill(v.target, true).unwrap();
+    let request = job.worker_request().unwrap();
+    let response = super::worker::execute(&request);
+    let transported = job.accept_worker_response(&response).unwrap().unwrap();
+    assert_eq!(transported.zones.len(), 2);
+    // A response missing one layer's entry is refused rather than read as an empty layer.
+    let mut short: serde_json::Value = serde_json::from_str(&response).unwrap();
+    short["result"]["Ok"]["zones"].as_array_mut().unwrap().pop();
+    let mut job = s.prepare_zone_fill(v.target, true).unwrap();
+    let _ = job.worker_request().unwrap();
+    assert!(job.accept_worker_response(&short.to_string()).is_err());
 }
 
 /// Track segments that block the north and south spokes of the first same-net pad.

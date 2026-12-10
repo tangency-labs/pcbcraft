@@ -513,7 +513,8 @@ fn read_command_keeps_result(id: &str) -> bool {
 }
 
 /// Dispatch with the serving backend's version before invoking engine handlers.
-/// Symbol-field, net-label, and pair previews return the engine result even when inspection is disabled.
+/// Symbol-field, net-label, pair and symbol-arrangement previews return the engine result even when
+/// inspection is disabled.
 /// Other commands with `inspect: false` answer the engine's inspection-free result: the revision,
 /// plus `dragged_tracks` and `courtyard_overlaps` for footprint moves. `project.inspect` reads an
 /// optional `board_view` projection and refuses an unknown one as invalid parameters.
@@ -534,6 +535,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
             if params["inspect"].as_bool() == Some(false)
                 && !pair_preview
                 && !pcbcraft_engine::is_document_preview(id, &params["params"])
+                && !pcbcraft_engine::schematic::align::is_preview(id, &params["params"])
                 && !read_command_keeps_result(id)
                 && !pcbcraft_engine::is_relation_command(id)
                 && !matches!(
@@ -550,6 +552,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::board::power::VOLTAGE_DROP
                         | pcbcraft_engine::board::placement_report::PLACEMENT_REPORT
                         | pcbcraft_engine::board::route_length::MEASURE_ROUTES
+                        | pcbcraft_engine::board::route_length::MEASURE_SIGNAL_PATH
                         | pcbcraft_engine::board::route::PLAN_ROUTE
                         | pcbcraft_engine::board::route_quality::ROUTE_QUALITY
                         | pcbcraft_engine::UNROUTE_CONNECTION
@@ -584,6 +587,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::MERGE_TRACKS
                         | pcbcraft_engine::EDIT_OUTLINE_CORNERS
                         | pcbcraft_engine::REPLACE_TRACK_PATH
+                        | pcbcraft_engine::TUNE_TRACK_LENGTH
                         | pcbcraft_engine::board::teardrop::EDIT_TEARDROPS
                         | pcbcraft_engine::netlist::EXPORT_NETLIST
                         | pcbcraft_engine::netlist::EXPORT_BOARD_NETLIST

@@ -26,6 +26,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | MOVE_TRACKS
             | RESHAPE_TRACKS
             | REPLACE_TRACK_PATH
+            | super::tune::TUNE_TRACK_LENGTH
             | SET_TRACK_WIDTH
             | SET_VIA_SIZE
             | DELETE_TRACKS
@@ -71,9 +72,11 @@ fn relation_islands_needed(capturing_review: bool, stage: crate::board::relation
             .any(|relations| relations.names_a_footprint_on(&candidate.board))
 }
 
-/// Whether to capture an immutable copper-edit job for these command parameters.
+/// Whether to capture an immutable copper-edit job for these command parameters: the copper
+/// commands of [`is_copper_edit`], a pitch alignment, or a contact-preserving `pcb.move_items`
+/// of tracks and vias only (`board::movement::is_copper_contact_move`).
 pub fn can_prepare_copper_edit(command: &str, params: &Value) -> bool {
-    is_copper_edit(command) || is_pitch_edit(command, params)
+    is_copper_edit(command) || is_pitch_edit(command, params) || crate::board::movement::is_copper_contact_move(command, params)
 }
 
 #[derive(Default)]
@@ -267,6 +270,9 @@ pub struct CopperEditJob {
     inspect_vias: bool,
     inspection_copper: Option<Copper>,
     via_inspection: Option<crate::board::via_nets::RoutedInspection>,
+    /// A length tuning's report, set once [`super::tune::plan`] has turned the job into its
+    /// path replacement; the replacement's report is wrapped in it when the job finishes.
+    tune: Option<Value>,
 }
 
 /// A cooperative browser job runs on the editor thread. Refuse active intents before
@@ -456,6 +462,7 @@ impl Session {
             inspect_vias: false,
             inspection_copper: None,
             via_inspection: None,
+            tune: None,
         }
     }
     /// Prepare one existing copper command without adopting any authored state. Headless callers
@@ -543,6 +550,16 @@ impl CopperEditJob {
     /// before the result so committing it changes no board, revision or history.
     fn is_replacement_dry_run(&self) -> bool {
         self.command == REPLACE_TRACK_PATH && self.params["dry_run"].as_bool() == Some(true)
+    }
+
+    /// Take the finished report, wrapped in the tune's envelope when this job is a planned
+    /// length tuning (see [`super::tune::wrap_report`]).
+    fn take_report(&mut self) -> Option<Value> {
+        let report = self.report.take();
+        match self.tune.take() {
+            Some(tune) => Some(super::tune::wrap_report(tune, report)),
+            None => report,
+        }
     }
 
     /// The session settings this job was made with, for a follow-up job of the same edit.
@@ -854,7 +871,7 @@ impl CopperEditJob {
             command: self.command,
             params: self.params.clone(),
             class_rules: self.class_rules.take(),
-            report: self.report.take(),
+            report: self.take_report(),
             via_inspection: self.via_inspection.take(),
             created: self.created.take(),
         }));
@@ -889,7 +906,18 @@ impl CopperEditJob {
     }
     /// Shared native/browser phases use exactly the synchronous command's geometry and short policy.
     /// Added tracks and vias are refused first when they enter a footprint rule area forbidding them.
+    /// A contact-preserving `pcb.move_items` builds and checks its candidate in one phase-0 step
+    /// through the synchronous command's `move_candidate`, then needs only relation contacts.
     fn advance(&mut self, budget: usize) -> Result<bool, CommandError> {
+        // A length tuning plans on this worker against the captured snapshot, then continues as
+        // the path replacement it plans, yielding in between.
+        if self.command == super::tune::TUNE_TRACK_LENGTH {
+            let plan = super::tune::plan(&self.context.source, &self.params)?;
+            self.command = REPLACE_TRACK_PATH;
+            self.params = Arc::new(plan.replace);
+            self.tune = Some(plan.report);
+            return Ok(false);
+        }
         if self.command == unroute::UNROUTE_CONNECTION && self.phase == 0 {
             return self.advance_unroute(budget);
         }
@@ -928,6 +956,25 @@ impl CopperEditJob {
                     self.moved_footprints = moved;
                     self.candidate = Some(Arc::new(candidate));
                 }
+            }
+            0 if self.command == crate::board::movement::MOVE_ITEMS => {
+                // The synchronous move's own candidate and checks (locks, detachment, shorts),
+                // computed here on the worker; only relation contacts remain for later phases.
+                let Some((candidate, footprints)) = crate::board::movement::move_candidate(&self.context.source.snapshot, &self.params)? else {
+                    self.finish_prepared()?;
+                    return Ok(true);
+                };
+                if !footprints.is_empty() {
+                    return Err(CommandError::Unavailable("footprint moves are not prepared as copper edits".into()));
+                }
+                let candidate = Arc::new(candidate);
+                let relations = self.needs_relation_islands(&candidate);
+                self.candidate = Some(candidate);
+                if !relations {
+                    self.finish_prepared()?;
+                    return Ok(true);
+                }
+                self.relation_only_contacts = true;
             }
             0 => {
                 if self.command == ADD_TRACKS {
@@ -1485,7 +1532,7 @@ impl CopperEditJob {
                     command: self.command,
                     params: self.params.clone(),
                     class_rules: finalize.class_rules,
-                    report: self.report.take(),
+                    report: self.take_report(),
                     via_inspection,
                     created: self.created.take(),
                 }));
