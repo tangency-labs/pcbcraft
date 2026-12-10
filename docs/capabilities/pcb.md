@@ -108,7 +108,7 @@
   Parallel routes and pour-joined pads are `ambiguous`, never guessed; track inspection
   carries `length_nm`. See [Route length](../pcb/route-length.md).
 - `pcb.measure_signal_path` measures one path from a pad to a pad across nets through two-pad
-  series parts: each segment, each part's pad-centre span and the total. Two candidate chains,
+  series parts: each segment, each part's pad-centre span and the total. Two candidate chains of any length,
   a branching `through` list or a part with more than two pads are statuses with reasons. See
   [Signal paths](../pcb/route-length.md#signal-paths-through-series-parts).
 - `pcb.route_quality_report` lists, per net, routed length against the pads' minimum spanning

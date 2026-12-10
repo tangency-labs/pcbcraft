@@ -319,61 +319,115 @@ fn a_segment_awaiting_a_board_update_is_unsupported() {
     assert_eq!(segments[1]["length_nm"], second);
 }
 
-/// Two shunt capacitors through a shared ground net are a shorter chain (two
-/// parts) than the intended three series resistors, and each has an ordinary
-/// pad on its end net, so copper alone cannot tell them apart. Found
-/// automatically that is `ambiguous`, naming the shunt chain's parts; naming the
-/// series chain in `through` measures it.
+/// A capacitor with the identity mapping.
+fn capacitor() -> PartSpec<'static> {
+    ("capacitor", "capacitor-0603", json!({"1":"1","2":"2"}))
+}
+
+/// The nets a chain of `parts` crosses from `start`: each part's other pad's net.
+fn crossed_nets(session: &Session, start: usize, parts: &[String]) -> Vec<usize> {
+    let mut nets = vec![start];
+    for part in parts {
+        let entry = *nets.last().unwrap();
+        nets.push(pads(session, part).into_iter().filter_map(|(_, net, _)| net).find(|net| *net != entry).unwrap());
+    }
+    nets
+}
+
+/// The pad centres each segment of a chain joins, in order: `from`, then each
+/// part's entry and exit pad, then `to`.
+fn segment_ends(session: &Session, from: Point, to: Point, parts: &[String], nets: &[usize]) -> Vec<Point> {
+    let mut ends = vec![from];
+    for (part, (entry, exit)) in parts.iter().zip(nets.iter().zip(&nets[1..])) {
+        ends.push(pad_on(session, part, *entry).1);
+        ends.push(pad_on(session, part, *exit).1);
+    }
+    ends.push(to);
+    ends
+}
+
+/// The sum of a report's series spans.
+fn spans(report: &Value) -> i64 {
+    report["series_parts"].as_array().unwrap().iter().map(|part| part["span_nm"].as_i64().unwrap()).sum()
+}
+
+/// Two shunt capacitors through a ground net that joins only their two pads are
+/// a shorter chain (two parts) than the intended three series resistors, and
+/// routing them makes them look like a complete path. Because a second chain
+/// joins the end nets, automatic selection is `ambiguous`, naming both chains'
+/// parts; `through` measures either named chain.
 #[test]
-fn a_shorter_shunt_path_is_ambiguous_and_the_named_series_chain_is_measured() {
-    let capacitor = || ("capacitor", "capacitor-0603", json!({"1":"1","2":"2"}));
-    // 0 and 4 carry the end pads, 1 to 3 are the series chain, 5 and 6 shunt the
-    // end nets to ground and 7 is a further load on ground.
-    let parts = [resistor(), resistor(), resistor(), resistor(), resistor(), capacitor(), capacitor(), capacitor()];
+fn a_second_chain_of_any_length_makes_automatic_selection_ambiguous() {
+    // 0 and 6 carry the end pads, 1 and 2 shunt the end nets to ground, and 3
+    // to 5 are the series chain. The order keeps the two routed paths from crossing.
+    let parts = [resistor(), capacitor(), capacitor(), resistor(), resistor(), resistor(), resistor()];
     let connections = [
-        ((0, "2"), (1, "1")),
-        ((1, "2"), (2, "1")),
-        ((2, "2"), (3, "1")),
+        ((0, "2"), (3, "1")),
         ((3, "2"), (4, "1")),
-        ((5, "1"), (0, "2")),
-        ((6, "1"), (4, "1")),
-        ((5, "2"), (6, "2")),
-        ((7, "1"), (5, "2")),
+        ((4, "2"), (5, "1")),
+        ((5, "2"), (6, "1")),
+        ((1, "1"), (0, "2")),
+        ((2, "1"), (6, "1")),
+        ((1, "2"), (2, "2")),
     ];
     let (mut session, footprints) = chain_fixture(&parts, &connections);
     let (from, from_net, from_center) = netted_pad(&session, &footprints[0]);
-    let (to, to_net, to_center) = netted_pad(&session, &footprints[4]);
+    let (to, to_net, to_center) = netted_pad(&session, &footprints[6]);
+    let (shunt, series) = (footprints[1..3].to_vec(), footprints[3..6].to_vec());
+
+    // Route the shunt path: from-net and to-net legs above the row, the ground leg below it.
+    let shunt_nets = crossed_nets(&session, from_net, &shunt);
+    assert_eq!(shunt_nets.last(), Some(&to_net), "the shunt chain reaches the to net");
+    let ends = segment_ends(&session, from_center, to_center, &shunt, &shunt_nets);
+    let mut shunt_routed = route_u(&mut session, ends[0], ends[1], 3_000_000);
+    shunt_routed += route_u(&mut session, ends[2], ends[3], -1_500_000);
+    shunt_routed += route_u(&mut session, ends[4], ends[5], 3_000_000);
 
     let found = measure(&mut session, &from, &to, None);
     assert_eq!(found["status"], "ambiguous", "reasons: {}", found["reasons"]);
-    assert_eq!(found["candidates"], json!([footprints[5], footprints[6]]));
-    assert!(found["reasons"][0].as_str().unwrap().contains("joins 3 pads"), "{}", found["reasons"]);
+    assert_eq!(found["candidates"], json!([shunt[0], shunt[1], series[0], series[1], series[2]]));
+    assert!(found["reasons"][0].as_str().unwrap().contains("more than one chain"), "{}", found["reasons"]);
     assert!(found["length_nm"].is_null());
+    assert_eq!(found["series_parts"], json!([]));
 
-    // Route the series chain: each segment joins one part's exit pad to the next part's entry pad.
-    let mut nets = vec![from_net];
-    for part in &footprints[1..4] {
-        let entry = *nets.last().unwrap();
-        let exit = pads(&session, part).into_iter().filter_map(|(_, net, _)| net).find(|net| *net != entry).unwrap();
-        nets.push(exit);
-    }
-    assert_eq!(nets.last(), Some(&to_net), "the series chain reaches the to net");
-    let mut ends = vec![from_center];
-    for (part, (entry, exit)) in footprints[1..4].iter().zip(nets.iter().zip(&nets[1..])) {
-        ends.push(pad_on(&session, part, *entry).1);
-        ends.push(pad_on(&session, part, *exit).1);
-    }
-    ends.push(to_center);
-    let mut routed = 0;
+    let shunt_ids: Vec<&str> = shunt.iter().map(String::as_str).collect();
+    let named_shunt = measure(&mut session, &from, &to, Some(&shunt_ids));
+    assert_eq!(named_shunt["status"], "measured", "reasons: {}", named_shunt["reasons"]);
+    assert_eq!(named_shunt["length_nm"], shunt_routed + spans(&named_shunt));
+
+    // Route the series chain below the row, around the ground leg.
+    let series_nets = crossed_nets(&session, from_net, &series);
+    assert_eq!(series_nets.last(), Some(&to_net), "the series chain reaches the to net");
+    let ends = segment_ends(&session, from_center, to_center, &series, &series_nets);
+    let mut series_routed = 0;
     for pair in ends.chunks(2) {
-        routed += route_u(&mut session, pair[0], pair[1], -3_000_000);
+        series_routed += route_u(&mut session, pair[0], pair[1], -3_000_000);
     }
-    let through: Vec<&str> = footprints[1..4].iter().map(String::as_str).collect();
-    let named = measure(&mut session, &from, &to, Some(&through));
+    assert_eq!(measure(&mut session, &from, &to, None)["status"], "ambiguous", "routing both chains settles nothing");
+    let series_ids: Vec<&str> = series.iter().map(String::as_str).collect();
+    let named = measure(&mut session, &from, &to, Some(&series_ids));
     assert_eq!(named["status"], "measured", "reasons: {}", named["reasons"]);
-    let spans: i64 = named["series_parts"].as_array().unwrap().iter().map(|part| part["span_nm"].as_i64().unwrap()).sum();
     assert_eq!(named["series_parts"].as_array().unwrap().len(), 3);
-    assert_eq!(named["length_nm"], routed + spans);
+    assert_eq!(named["length_nm"], series_routed + spans(&named));
+}
+
+/// The only chain can still be a shunt: two capacitors to a ground net that
+/// also carries a further load. Found automatically that is `ambiguous`,
+/// naming the chain's parts.
+#[test]
+fn the_only_chain_crossing_a_shared_net_is_ambiguous() {
+    // 0 and 4 carry the end pads, 1 and 2 shunt them to ground, and 3 loads
+    // ground with its other pad on no net, so it is not a series part.
+    let parts = [resistor(), capacitor(), capacitor(), capacitor(), resistor()];
+    let connections = [((0, "2"), (1, "1")), ((1, "2"), (2, "2")), ((2, "1"), (4, "1")), ((3, "1"), (1, "2"))];
+    let (mut session, footprints) = chain_fixture(&parts, &connections);
+    let (from, ..) = netted_pad(&session, &footprints[0]);
+    let (to, ..) = netted_pad(&session, &footprints[4]);
+
+    let found = measure(&mut session, &from, &to, None);
+    assert_eq!(found["status"], "ambiguous", "reasons: {}", found["reasons"]);
+    assert_eq!(found["candidates"], json!([footprints[1], footprints[2]]));
+    assert!(found["reasons"][0].as_str().unwrap().contains("joins 3 pads"), "{}", found["reasons"]);
 }
 
 /// On a larger registered board, a long automatic chain resolves every segment's

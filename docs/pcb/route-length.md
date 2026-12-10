@@ -119,15 +119,17 @@ read-only, works headless and live, and keeps its report with `inspect: false`.
   is refused with `not_found`.
 - Footprints pending removal by a board update are never series parts, whether
   named in `through` or found.
-- Without `through`, the series parts are found: the chain with the fewest
-  two-pad parts between the two nets. A series part is a footprint with exactly
-  two pads, each on a net, the nets different. Parts with more than two pads and
-  the footprints that carry `from` or `to` are never followed, and longer chains,
-  such as a detour through supply nets, are not considered. The fewest parts
-  can still be the wrong path: two shunt capacitors joined through a ground net
-  are shorter than three series parts. So each net the found chain crosses
-  between two of its parts must join only those two pads; otherwise the result
-  is `ambiguous` and the parts must be named in `through`.
+- Without `through`, the series parts are found: the only chain of two-pad
+  parts between the two nets. A series part is a footprint with exactly two
+  pads, each on a net, the nets different. Parts with more than two pads and
+  the footprints that carry `from` or `to` are never followed. The chain must
+  be the only one, whatever the lengths: two shunt capacitors joined through a
+  ground net are a shorter chain than three series parts, and routing them
+  makes them look like a path. So a second chain of any length, including a
+  detour through supply nets, makes the result `ambiguous`, and the parts must
+  be named in `through`. Each net the only chain crosses between two of its
+  parts must also join only those two pads; otherwise it may be a shunt, and
+  the result is `ambiguous` too.
 
 The reply carries `revision` and `signal_path` with `version` 1, `board`,
 `from`, `to`, `series_selection` (`explicit` or `automatic`), `status`,
@@ -154,9 +156,12 @@ pad the path enters and leaves it by) and `span_nm`.
 - `not_connected`: a segment is unrouted. The other segments keep their own
   lengths, so the open segment's share can be read off; the totals are `null`.
 - `ambiguous`: two or more chains with the fewest parts join the nets
-  (`candidates` lists the parts on any of them, up to 16); the found chain
+  (`candidates` lists the parts on any of them, up to 16); one chain has the
+  fewest parts but another chain of any length also joins the nets
+  (`candidates` lists the parts of both, the shorter first); the only chain
   crosses a net that joins other pads too, so it may be a shunt (`candidates`
-  lists the chain's parts); or a segment is ambiguous. For competing chains, name the parts in `through` to choose;
+  lists the chain's parts); or a segment is ambiguous. For competing chains,
+  name the parts in `through` to choose;
   `through` does not choose copper within a segment, so for an ambiguous
   segment read its `reasons` and see [Report](#report).
 - `unsupported`: a `through` part has a number of pads other than two, a pad

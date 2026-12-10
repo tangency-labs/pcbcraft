@@ -5,9 +5,9 @@
 //! segment, measured by the same pad-to-pad walk as `pcb.measure_routes`
 //! ([`super::path_report`]); each series part between two segments adds the
 //! straight distance between its two pad centres. The series parts are either
-//! named in `through` or found as the only shortest chain of two-pad parts
-//! whose intermediate nets join nothing else.
-//! Any choice the board does not settle (two candidate chains, a branching
+//! named in `through` or found as the only chain of two-pad parts between the
+//! end nets, whose intermediate nets join nothing else.
+//! Any choice the board does not settle (two candidate chains of any length, a branching
 //! `through` list, a part with more than two pads) is a status with a reason,
 //! never a guess.
 
@@ -159,13 +159,14 @@ type Reached = (usize, u8, Option<(usize, usize)>);
 
 /// Breadth-first net distances from `start` over the series parts, with the
 /// number of shortest chains to each net (saturating at two) and the part and
-/// net each net was first reached through.
-fn distances(parts: &[SeriesPart], adjacency: &BTreeMap<usize, Vec<usize>>, start: usize) -> BTreeMap<usize, Reached> {
+/// net each net was first reached through. The part `skip`, when given, is
+/// treated as absent, so the search finds chains that avoid it.
+fn distances(parts: &[SeriesPart], adjacency: &BTreeMap<usize, Vec<usize>>, start: usize, skip: Option<usize>) -> BTreeMap<usize, Reached> {
     let mut reached: BTreeMap<usize, Reached> = BTreeMap::from([(start, (0, 1, None))]);
     let mut queue = VecDeque::from([start]);
     while let Some(net) = queue.pop_front() {
         let (distance, count, _) = reached[&net];
-        for &part in adjacency.get(&net).into_iter().flatten() {
+        for &part in adjacency.get(&net).into_iter().flatten().filter(|part| Some(**part) != skip) {
             let entry = parts[part].pad_on(net).unwrap_or_default();
             let other = parts[part].pads[1 - entry].1;
             match reached.get_mut(&other) {
@@ -181,18 +182,51 @@ fn distances(parts: &[SeriesPart], adjacency: &BTreeMap<usize, Vec<usize>>, star
     reached
 }
 
-/// Find the series chain automatically: the chain with the fewest two-pad
-/// series parts from `from_net` to `to_net`.
+/// The chain to `net` recorded by a breadth-first search, in walking order from
+/// its start; empty when `net` is the start. Each net's first-reached part
+/// gives a chain that never crosses a net twice.
+fn walk_back(parts: &[SeriesPart], reached: &BTreeMap<usize, Reached>, mut net: usize) -> Vec<Step> {
+    let mut steps = Vec::new();
+    while let Some((_, _, Some((part, before)))) = reached.get(&net) {
+        steps.push((*part, parts[*part].pad_on(*before).unwrap_or_default()));
+        net = *before;
+    }
+    steps.reverse();
+    steps
+}
+
+/// A second chain from `from_net` to `to_net` besides `chosen`, if one exists.
 ///
-/// No chain is `unsupported`. Two or more chains of that length are
-/// `ambiguous`, naming the parts that lie on any of them. Longer chains are not
-/// considered, so a detour through supply nets never competes with a direct
-/// termination. The fewest parts can still be the wrong path: two shunt parts
-/// joined through a shared reference net are shorter than a series chain of
-/// three. So every net the chosen chain crosses between its parts must join
-/// exactly the two pads of those parts (`pad_counts` holds every placed pad per
-/// net); a crossed net with any other pad makes the result `ambiguous`, naming
-/// the chain's parts, and leaves the choice to `through`.
+/// Another chain that never crosses a net twice must leave out at least one
+/// part of `chosen`, so removing each of its parts in turn and searching again
+/// finds one whenever it exists. The search stops at the first alternative;
+/// it runs at most once per chosen part over the same bounded part list.
+fn alternative_chain(
+    parts: &[SeriesPart],
+    adjacency: &BTreeMap<usize, Vec<usize>>,
+    from_net: usize,
+    to_net: usize,
+    chosen: &[Step],
+) -> Option<Vec<Step>> {
+    chosen.iter().find_map(|&(skip, _)| {
+        let reached = distances(parts, adjacency, from_net, Some(skip));
+        reached.contains_key(&to_net).then(|| walk_back(parts, &reached, to_net))
+    })
+}
+
+/// Find the series chain automatically: the only chain of two-pad series parts
+/// from `from_net` to `to_net`.
+///
+/// No chain is `unsupported`. Two or more chains with the fewest parts are
+/// `ambiguous`, naming the parts that lie on any of them. A unique shortest
+/// chain is still `ambiguous` when any other chain joins the nets, whatever
+/// its length: two shunt parts joined through a shared reference net are
+/// shorter than a series chain of three, so the fewest parts can be the wrong
+/// path. That result names the parts of both chains and leaves the choice to
+/// `through`. Finally, every net the only chain crosses between its parts must
+/// join exactly the two pads of those parts (`pad_counts` holds every placed
+/// pad per net); a crossed net with any other pad may be a shunt through a
+/// shared net, and is `ambiguous` too, naming the chain's parts.
 fn automatic_chain(
     parts: &[SeriesPart],
     from_net: usize,
@@ -206,7 +240,7 @@ fn automatic_chain(
             adjacency.entry(*net).or_default().push(index);
         }
     }
-    let forward = distances(parts, &adjacency, from_net);
+    let forward = distances(parts, &adjacency, from_net, None);
     let Some(&(length, count, _)) = forward.get(&to_net) else {
         return Chain::Refused(
             "unsupported",
@@ -219,7 +253,7 @@ fn automatic_chain(
         );
     };
     if count > 1 {
-        let backward = distances(parts, &adjacency, to_net);
+        let backward = distances(parts, &adjacency, to_net, None);
         let on_shortest = |part: &SeriesPart| {
             let [(_, a, _), (_, b, _)] = &part.pads;
             let joins = |near: &usize, far: &usize| {
@@ -238,13 +272,29 @@ fn automatic_chain(
             candidates,
         );
     }
-    let mut steps = Vec::new();
-    let mut net = to_net;
-    while let Some((_, _, Some((part, before)))) = forward.get(&net) {
-        steps.push((*part, parts[*part].pad_on(*before).unwrap_or_default()));
-        net = *before;
+    let steps = walk_back(parts, &forward, to_net);
+    if let Some(other) = alternative_chain(parts, &adjacency, from_net, to_net, &steps) {
+        let labels = |chain: &[Step]| chain.iter().map(|&(part, _)| parts[part].label()).collect::<Vec<_>>().join(", ");
+        let mut candidates: Vec<String> = Vec::new();
+        for &(part, _) in steps.iter().chain(&other) {
+            let footprint = &parts[part].footprint;
+            if !candidates.contains(footprint) {
+                candidates.push(footprint.clone());
+            }
+        }
+        candidates.truncate(MAX_CANDIDATES);
+        return Chain::Refused(
+            "ambiguous",
+            vec![format!(
+                "more than one chain of series parts joins net {} to net {}: {} and {}; the shorter one may be a shunt through a shared net, so name the parts in through",
+                name(from_net),
+                name(to_net),
+                labels(&steps[..]),
+                labels(&other[..])
+            )],
+            candidates,
+        );
     }
-    steps.reverse();
     let shared: Vec<String> = steps[..steps.len().saturating_sub(1)]
         .iter()
         .filter_map(|&(part, entry)| {
@@ -255,7 +305,7 @@ fn automatic_chain(
         .collect();
     if !shared.is_empty() {
         let mut reasons = shared;
-        reasons.push("the fewest-part chain may be a shunt through a shared net rather than the series path; name the parts in through".into());
+        reasons.push("the only chain may be a shunt through a shared net rather than the series path; name the parts in through".into());
         return Chain::Refused("ambiguous", reasons, steps.iter().map(|&(part, _)| parts[part].footprint.clone()).collect());
     }
     Chain::Found(steps)
@@ -310,9 +360,10 @@ impl Session {
     /// net, and they must differ. Pads on one net give one segment and no series
     /// parts, or `unsupported` when `through` names parts they would leave
     /// unused. With `through`, those footprints are the series parts, ordered by
-    /// walking from `from`; without it, the only shortest chain of two-pad parts
-    /// is used, never passing through the footprints that carry the end pads, and
-    /// only when each net it crosses joins just the two pads of the chain there.
+    /// walking from `from`; without it, the only chain of two-pad parts between
+    /// the end nets is used, never passing through the footprints that carry the
+    /// end pads, and only when each net it crosses joins just the two pads of the
+    /// chain there. A second chain of any length makes the path `ambiguous`.
     /// Footprints pending removal by a board update are never series parts: named
     /// in `through` they make the path `unsupported`. An unknown pad or `through`
     /// footprint is `NotFound`; a chain that cannot be chosen is reported with a
@@ -512,7 +563,7 @@ fn signal_conventions() -> Value {
     conventions["series_span"] = json!("a series part adds the straight distance between its two pad centres; copper inside its pads is not counted");
     conventions["segments"] = json!("each net crossed is one segment, measured between its two pads as pcb.measure_routes measures a path");
     conventions["series_selection"] = json!(
-        "without through, the chain with the fewest two-pad series parts is used; a tie, or a chain crossing a net that joins any pad besides the chain's own two, is ambiguous; parts with more than two pads and the footprints carrying the end pads are never followed"
+        "without through, the only chain of two-pad series parts between the end nets is used; a second chain of any length, or a chain crossing a net that joins any pad besides the chain's own two, is ambiguous; parts with more than two pads and the footprints carrying the end pads are never followed"
     );
     conventions
 }
