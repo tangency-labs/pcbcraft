@@ -418,7 +418,8 @@ fn stitch_groups_coexist_with_zone_min_widths() {
     assert!(stores_min_width(&board) && stores_stitch_group(&board) && stores_zone_layers(&board));
     let reopened = decode_documents(&all_three).unwrap();
     assert_eq!(encode_documents(reopened.clone()).unwrap(), all_three);
-    // The grouped board under the minimum-width headers is refused: only format 77 carries groups.
+    // The grouped board under the minimum-width headers is refused: only formats 77 and 80 carry
+    // groups.
     for format in [ZONE_MIN_WIDTH_BOARD_FORMAT, MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT] {
         let mut relabeled = all_three.clone();
         let mut header = board.clone();
@@ -430,6 +431,68 @@ fn stitch_groups_coexist_with_zone_min_widths() {
     run(&mut s, REMOVE_STITCH_GROUP, json!({"group": group})).unwrap();
     let after_remove = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(board_document(&after_remove).1["format"], MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT);
+}
+
+/// Driving placement dimensions need format 80, which also carries stitch groups: a board with a
+/// driving dimension, a stitch group and a multi-layer zone saves as 80 with every record and
+/// reopens byte for byte. Clearing the group restores the exact driving-only bytes, and switching
+/// the dimension back to reference leaves the grouped board at 77. Format 77 refuses a driving
+/// row and format 80 refuses a board without one.
+#[test]
+fn stitch_groups_coexist_with_driving_relations() {
+    use crate::board::relations::{commands::EDIT, tests as relations};
+    let mut s = routed_fixture();
+    let vias = place_vias(&mut s, 2, 0);
+    let group = Uuid::from_u128(0x7780);
+    add_multi_layer_zone(&mut s);
+    let first = relations::pick(&mut s, 0, "fp.origin", None);
+    let dimension = relations::add(&mut s, "horizontal", relations::origin(), first);
+    let driving = |s: &mut Session, on: bool| relations::run(s, EDIT, json!({"id": dimension, "edit": {"driving": on}})).unwrap();
+    let stores_driving = |saved: &crate::persistence::Documents| {
+        decode_documents(saved).unwrap().board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving)
+    };
+
+    // Driving dimension alone (with the multi-layer zone): format 80 without stitch groups.
+    driving(&mut s, true);
+    let driving_only = encode_documents(s.snapshot().unwrap()).unwrap();
+    let (_, board) = board_document(&driving_only);
+    assert_eq!(board["format"], "pcbcraft-board/80");
+    assert!(stores_driving(&driving_only) && stores_zone_layers(&board) && !stores_stitch_group(&board));
+
+    // Every feature together: format 80 stores the group, the zone layers and the driving row.
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group})).unwrap();
+    let combined = encode_documents(s.snapshot().unwrap()).unwrap();
+    let (path, board) = board_document(&combined);
+    assert_eq!(board["format"], "pcbcraft-board/80");
+    assert!(stores_driving(&combined) && stores_zone_layers(&board) && stores_stitch_group(&board));
+    assert!(has_current_write_formats(&combined, &s.snapshot().unwrap()));
+    let reopened = decode_documents(&combined).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), combined);
+    assert!(vias.iter().all(|id| reopened.board.vias.iter().find(|via| via.id == *id).unwrap().stitch_group == Some(group)));
+    let mut relabeled = combined.clone();
+    let mut header = board.clone();
+    header["format"] = json!(STITCH_GROUP_BOARD_FORMAT);
+    relabeled.insert(path, serde_json::to_vec(&header).unwrap());
+    assert!(matches!(decode_documents(&relabeled), Err(error) if error.contains("driving relations require board format 80")));
+
+    // Clearing the group restores the exact driving-only bytes.
+    s.open_snapshot(reopened);
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": true})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), driving_only);
+
+    // Back to reference with the group kept: format 77, which 80 cannot relabel without a driving row.
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group})).unwrap();
+    driving(&mut s, false);
+    let grouped = encode_documents(s.snapshot().unwrap()).unwrap();
+    let (path, board) = board_document(&grouped);
+    assert_eq!(board["format"], STITCH_GROUP_BOARD_FORMAT);
+    assert!(!stores_driving(&grouped) && stores_zone_layers(&board) && stores_stitch_group(&board));
+    assert_eq!(encode_documents(decode_documents(&grouped).unwrap()).unwrap(), grouped);
+    let mut relabeled = grouped.clone();
+    let mut header = board.clone();
+    header["format"] = json!("pcbcraft-board/80");
+    relabeled.insert(path, serde_json::to_vec(&header).unwrap());
+    assert!(matches!(decode_documents(&relabeled), Err(error) if error.contains("format 80 requires a driving relation")));
 }
 
 /// Format 77 carries stitch groups together with format 64 copper-pour keepouts, and steps back

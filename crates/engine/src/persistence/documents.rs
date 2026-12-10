@@ -174,11 +174,17 @@ pub(crate) const SOLDER_MASK_BOARD_FORMAT: &str = "pcbcraft-board/72";
 /// groups or a solder mask entry, so each feature alone keeps format 70, 71 or 72. Zone minimum
 /// widths are refused; a board that adds one moves to format 75.
 pub(crate) const MATCHING_MULTI_LAYER_BOARD_FORMAT: &str = "pcbcraft-board/79";
+/// Format 75 and 79 vocabulary (zone minimum widths, multi-layer zones, matching groups and
+/// solder mask entries each optional) plus driving board relations and optional via stitch groups.
+/// Written only when a relation is driving, so boards with reference relations only keep their
+/// earlier format.
+pub(crate) const DRIVING_RELATION_BOARD_FORMAT: &str = "pcbcraft-board/80";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 /// Via stitch groups tag vias that belong together so they can be removed as one. Format 75
 /// vocabulary (zone minimum widths, multi-layer zones, matching groups and solder mask entries,
-/// each optional) plus the via `stitch_group` record; written only while a via carries a group.
+/// each optional) plus the via `stitch_group` record; written only while a via carries a group
+/// and no relation is driving (format 80 carries both).
 pub(crate) const STITCH_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/77";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
@@ -652,9 +658,13 @@ pub fn is_document_path(path: &str) -> bool {
 /// Board format 72 accepts every format 71 record, with matching groups optional, and requires
 /// a front or back solder mask entry; formats 59 through 68 and 71 also accept the entries, as
 /// saved before format 72 existed.
-/// Board format 77 accepts every format 79 record, with multi-layer zones, solder mask entries
-/// and matching groups optional, and adds via stitch groups. Only format 77 accepts a via stitch group,
-/// and a board whose vias carry one is refused unless it also has a board setup.
+/// Board format 77 accepts every format 75 and 79 record (zone minimum widths, multi-layer zones,
+/// matching groups and solder mask entries each optional) and adds via stitch groups.
+/// Board format 80 accepts every format 75 and 79 record (zone minimum widths, multi-layer
+/// zones, matching groups and solder mask entries each optional), and requires a driving
+/// relation; earlier headers refuse driving relations. Format 80 also accepts via stitch groups,
+/// optionally; only formats 77 and 80 accept one, and a board whose vias carry one is refused
+/// unless it also has a board setup.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
@@ -1365,13 +1375,16 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    // Format 77 accepts every format 75 record (zone minimum widths, multi-layer zones, solder
-    // mask entries and matching groups, each optional) plus via stitch groups, which only format
-    // 77 carries.
-    let supports_stitch_groups = board.format == STITCH_GROUP_BOARD_FORMAT;
+    // Formats 77 and 80 accept every format 75 record (zone minimum widths, multi-layer zones,
+    // solder mask entries and matching groups, each optional) plus via stitch groups, which only
+    // they carry; format 80 also requires a driving relation, checked with the relations below.
+    let driving_format = board.format == DRIVING_RELATION_BOARD_FORMAT;
+    let supports_stitch_groups = board.format == STITCH_GROUP_BOARD_FORMAT || driving_format;
     let has_stitch_groups = board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.stitch_group.is_some()));
     if !supports_stitch_groups && has_stitch_groups {
-        return Err(format!("board.json: via stitch groups require board format {STITCH_GROUP_BOARD_FORMAT}."));
+        return Err(format!(
+            "board.json: via stitch groups require board format {STITCH_GROUP_BOARD_FORMAT} or {DRIVING_RELATION_BOARD_FORMAT}."
+        ));
     }
     if board.setup.is_none() && has_stitch_groups {
         return Err("board.json: via stitch groups require a board setup.".into());
@@ -1380,8 +1393,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // accepts every format 71 record, including matching groups, without requiring one. Format
     // 75 is the format 79 vocabulary plus zone minimum widths and needs groups, a solder mask
     // entry or a multi-layer zone. Format 79 accepts the format 72 records plus multi-layer zones;
-    // it requires matching groups or a mask entry, checked with the masks below. Format 70 and
-    // older refuse matching groups.
+    // it requires matching groups or a mask entry, checked with the masks below. Format 80 accepts
+    // every format 75 and 79 record (zone minimum widths, multi-layer zones, matching groups and
+    // solder mask entries each optional) and requires a driving relation, checked once the
+    // relations are decoded below. Format 70 and older refuse matching groups.
     let min_width_format = board.format == MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT;
     let matching_multi_layer_format = board.format == MATCHING_MULTI_LAYER_BOARD_FORMAT;
     let both_format = min_width_format || matching_multi_layer_format;
@@ -1391,13 +1406,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if (matching_group_format && board.matching_groups.is_none())
         || (!matching_group_format && !solder_mask_format && !both_format && !supports_stitch_groups && board.matching_groups.is_some())
     {
-        return Err("board.json: matching_groups require board format 71, 72, 75, 77 or 79, and format 71 requires matching_groups".into());
+        return Err("board.json: matching_groups require board format 71, 72, 75, 77, 79 or 80, and format 71 requires matching_groups".into());
     }
-    // Formats 69 and 75 require a zone minimum width; format 77 accepts one without requiring
-    // it, and every other format refuses one.
+    // Formats 69 and 75 require a zone minimum width; formats 77 and 80 accept one without
+    // requiring it, and every other format refuses one.
     let zone_min_width_format = board.format == ZONE_MIN_WIDTH_BOARD_FORMAT || min_width_format;
     let supports_zone_min_width = zone_min_width_format || supports_stitch_groups;
-    // Formats 70 and 79 require a zone on several copper layers; formats 75 and 77 accept one
+    // Formats 70 and 79 require a zone on several copper layers; formats 75, 77 and 80 accept one
     // without requiring it, and earlier formats refuse it.
     let multi_layer_zone_format = matching_multi_layer_format || board.format == MULTI_LAYER_ZONE_BOARD_FORMAT;
     let supports_multi_layer_zones = multi_layer_zone_format || min_width_format || supports_stitch_groups;
@@ -1763,7 +1778,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            STITCH_GROUP_BOARD_FORMAT
+            DRIVING_RELATION_BOARD_FORMAT
+            | STITCH_GROUP_BOARD_FORMAT
             | MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
             | MATCHING_MULTI_LAYER_BOARD_FORMAT
             | SOLDER_MASK_BOARD_FORMAT
@@ -1786,7 +1802,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            STITCH_GROUP_BOARD_FORMAT
+            DRIVING_RELATION_BOARD_FORMAT
+            | STITCH_GROUP_BOARD_FORMAT
             | MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
             | MATCHING_MULTI_LAYER_BOARD_FORMAT
             | SOLDER_MASK_BOARD_FORMAT
@@ -1893,6 +1910,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Ok::<_, String>(Arc::new(record))
         })
         .transpose()?;
+    if driving_format != relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving) {
+        return Err("board.json: driving relations require board format 80, and format 80 requires a driving relation".into());
+    }
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
     if !current && grouped != has_groups {
         return Err("board.json: named layer groups require board format 41, which requires at least one group.".into());
@@ -2225,8 +2245,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
 /// Check the stored field's presence before decoding the shared command/model record,
 /// whose default intentionally accepts omitted options from older boards and commands.
-/// A minimum width needs format 69, 75 or 77 (`supports_min_width`) and is omitted, never
-/// stored as 0, when disabled. A `layers` list needs board format 70, 75, 77 or 79
+/// A minimum width needs format 69, 75, 77 or 80 (`supports_min_width`) and is omitted, never
+/// stored as 0, when disabled. A `layers` list needs board format 70, 75, 77, 79 or 80
 /// (`supports_multi_layer`); the shared record refuses it with fewer than two layers, so a
 /// one-layer zone has the single `layer` encoding only.
 fn decode_zone(
@@ -2256,7 +2276,7 @@ fn decode_zone(
         return Err("board.json: zone holes require board format 63 and must be omitted when empty".into());
     }
     if policy.layers.is_some() && !supports_multi_layer {
-        return Err("board.json: a zone layers list requires board format 70, 75, 77 or 79".into());
+        return Err("board.json: a zone layers list requires board format 70, 75, 77, 79 or 80".into());
     }
     if has_island_policy != policy.options.remove_unconnected_islands.is_some() {
         return Err(format!(
@@ -2264,7 +2284,7 @@ fn decode_zone(
         ));
     }
     if policy.options.min_width_nm.is_some_and(|width| !supports_min_width || width == 0) {
-        return Err("board.json: a zone minimum width requires board format 69, 75 or 77 and must be omitted when 0".into());
+        return Err("board.json: a zone minimum width requires board format 69, 75, 77 or 80 and must be omitted when 0".into());
     }
     serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))
 }
@@ -2375,7 +2395,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = MATCHING_MULTI_LAYER_BOARD_FORMAT;
+    const NEWEST: &'static str = DRIVING_RELATION_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -4212,9 +4232,11 @@ impl BoardPlacementFormat {
 }
 
 /// Select the native writer's generation, newest first, so a board without the records a
-/// header needs keeps its earlier format and bytes. A via stitch group needs format 77, which
-/// also carries every format 75 record (zone minimum widths, multi-layer zones, matching groups
-/// and solder mask entries, each optional). Without one:
+/// header needs keeps its earlier format and bytes. Any driving relation needs format 80, which
+/// carries every format 75 and 79 record and any via stitch groups. Without a driving relation,
+/// a via stitch group needs format 77, which also carries every format 75 and 79 record (zone
+/// minimum widths, multi-layer zones, matching groups and solder mask entries, each optional).
+/// Without either:
 ///
 /// | Zone minimum width | Multi-layer zone | Matching groups | Solder mask entry | Format |
 /// |--------------------|------------------|-----------------|-------------------|--------|
@@ -4237,6 +4259,9 @@ fn board_write_format(
     has_via_protection: bool,
     placement_format: impl FnOnce() -> BoardPlacementFormat,
 ) -> &'static str {
+    if board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving) {
+        return DRIVING_RELATION_BOARD_FORMAT;
+    }
     if has_stitch_groups {
         return STITCH_GROUP_BOARD_FORMAT;
     }

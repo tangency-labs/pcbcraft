@@ -4,7 +4,9 @@ A stitch group records which vias were placed together, so they can be removed
 together later. `pcb.set_via_stitch_group` puts addressed vias into one group (a
 UUID the caller chooses) or takes them out with `clear: true`;
 `pcb.remove_stitch_group` deletes every via of one group in one undo step and leaves
-all other copper alone. The group is saved with each via in `pcbcraft-board/77`.
+all other copper alone. The group is saved with each via in `pcbcraft-board/77`,
+or in `pcbcraft-board/80` when the board also has a driving
+[placement dimension](placement-dimensions.md#storage).
 A board that never had a stitch group keeps its existing format. When the last
 group of a format 77 board is cleared or removed, the next save writes the lowest
 format that still holds the remaining records, such as 72 for solder mask entries,

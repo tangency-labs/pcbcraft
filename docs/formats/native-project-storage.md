@@ -383,7 +383,8 @@ Boards with a zone that sets a fill
 record. A board that also has a zone on several copper layers,
 [length-matching groups](matching-groups.md#storage) or a solder mask entry
 uses `pcbcraft-board/75`, which accepts every format 79 record plus zone
-minimum widths; formats 70, 71, 72 and 79 themselves refuse the field. Format
+minimum widths (format 80 also accepts them alongside driving relations);
+formats 70, 71, 72 and 79 themselves refuse the field. Format
 75 requires a minimum width and at least one multi-layer zone, group or solder
 mask entry. A board that also has [via stitch groups](#via-stitch-groups) uses
 `pcbcraft-board/77`, which accepts the field without requiring it. The field is
@@ -401,8 +402,9 @@ every format 68 record. A board that also has
 [matching groups](#matching-groups) or a solder mask entry uses
 `pcbcraft-board/79`, which accepts every format 72 record and requires such a
 zone plus at least one group or mask entry; with a zone minimum width it uses
-format 75 instead. A board that also has [via stitch groups](#via-stitch-groups)
-uses `pcbcraft-board/77`, which accepts `layers` without requiring it. Every
+format 75 instead, and with a driving relation it uses format 80. A board that
+also has [via stitch groups](#via-stitch-groups) uses `pcbcraft-board/77` (or 80
+with a driving relation), which accepts `layers` without requiring it. Every
 other format, including formats 69, 71 and 72, refuses `layers`. Boards whose
 zones each have one layer keep their earlier format and bytes, and returning the
 last multi-layer zone to one layer returns the board to it. A release that
@@ -482,7 +484,8 @@ placement stores its designator in `board_reference` and omits `component`.
 It pins a footprint definition, has an empty terminal mapping, and lists all
 its physical pads as unconnected. Reviewed schematic updates leave these
 placements on the board.
-Boards with via stitch groups use `pcbcraft-board/77`, retaining zone fill
+Boards with via stitch groups use `pcbcraft-board/77` (`pcbcraft-board/80` when
+a relation is driving), retaining zone fill
 minimum widths (formats 69 and 75), zones on several copper layers (formats 70
 and 79), solder mask
 stackup entries (format 72), length-matching groups (format 71), via protection
@@ -547,8 +550,11 @@ copper-zone holes, format 64 copper-pour keepouts, format 65 standalone
 silkscreen text, format 66 board-owned local nets, format 67 windowed paste
 openings, format 68 via protection, format 69 zone fill minimum widths, format
 70 zones on several copper layers, format 71 length-matching groups and format
-72 solder mask stackup entries. Removing or clearing the last stitch group
-returns to format 75 when a zone minimum width remains with a multi-layer zone,
+72 solder mask stackup entries. Format 80 also accepts the member, so a board
+with a driving relation keeps its stitch groups under format 80, and making the
+last driving row a reference leaves a grouped board at format 77. Removing or
+clearing the last stitch group from a format 80 board keeps format 80; from a
+format 77 board it returns to format 75 when a zone minimum width remains with a multi-layer zone,
 a solder mask entry or a length-matching group, otherwise to format 79 when a
 multi-layer zone remains with a solder mask entry or a length-matching group,
 otherwise to format 72 when a solder mask entry remains, otherwise to format 71
@@ -767,6 +773,18 @@ Readers without relation support reject the unknown field rather than dropping
 it. The single-document diagnostic encoder also refuses relations. As with other
 non-teardrop board edits, relation edits are refused while teardrops exist.
 
+Board format `pcbcraft-board/80` accepts every format 75 and 79 record (zone
+minimum widths, multi-layer zones, matching groups and solder mask entries each
+optional) and adds driving relations: rows with `driving: true`. It also
+accepts [via stitch groups](#via-stitch-groups) without requiring them. It is
+written only when at least one relation is driving, and it requires one.
+Earlier headers, including formats 75, 77 and 79, refuse a driving row. Only `horizontal`
+and `vertical` rows can be driving, each placement axis takes at most one live
+driving row as its second pick, and the live driving rows of an axis must not
+form a loop. A driving row in the lost state does not count for either rule.
+Making the last driving row a reference returns the board to its earlier
+header, or to format 77 while a via stitch group remains. See [Placement dimensions](../pcb/placement-dimensions.md).
+
 ### Test-point records
 
 Board format `pcbcraft-board/43` introduced an optional `test_points` array
@@ -811,7 +829,7 @@ minimum width uses `pcbcraft-board/75`, and a board that also has via stitch
 groups uses `pcbcraft-board/77`. Format 71 also accepts the format 68
 records, including via protection. Earlier headers, including formats 69 and 70,
 refuse `matching_groups`, and format 71 requires at least one group; formats
-72, 75, 77 and 79 accept groups without requiring them. Builds that predate format 71
+72, 75, 77, 79 and 80 accept groups without requiring them. Builds that predate format 71
 identify a grouped board as a newer board format.
 
 ## Document ownership
