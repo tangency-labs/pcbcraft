@@ -48,6 +48,7 @@ impl DragPolicy {
 }
 
 use drag::{ClearanceStop, DragBoundary, DragDrop};
+pub(crate) mod pair;
 mod planning;
 mod preparation;
 
@@ -310,6 +311,8 @@ pub(super) struct State {
     diagonal_first: bool,
     draft: Option<Draft>,
     committed: Option<Committed>,
+    /// Route › Pair (6): the differential-pair tool, sharing this view's copper worker.
+    pub(crate) pair: pair::PairTool,
 }
 
 impl Default for State {
@@ -358,6 +361,7 @@ impl Default for State {
             diagonal_first: false,
             draft: None,
             committed: None,
+            pair: Default::default(),
         }
     }
 }
@@ -593,7 +597,17 @@ impl State {
             self.via_target = None;
             self.via_choices = None;
         }
-        if target_changed || key.1.is_some() || self.rules_source.as_ref().is_some_and(|(_, rules)| rules.is_some()) {
+        let reset = target_changed || key.1.is_some() || self.rules_source.as_ref().is_some_and(|(_, rules)| rules.is_some());
+        if reset || self.rules_source.is_none() {
+            // The pair tool starts from the board's preferred width and clearance until a pickup
+            // reads the pair's class rules or the ribbon chooses explicit values.
+            let values = board.effective_rules().values;
+            if reset {
+                self.pair.reset_sizes();
+            }
+            self.pair.defaults(values.preferred_track_width_nm, values.clearance_nm);
+        }
+        if reset {
             let values = board.effective_rules().values;
             self.width_nm = values.preferred_track_width_nm;
             self.via_diameter_nm = values.preferred_via_diameter_nm;
@@ -617,6 +631,17 @@ impl State {
         self.via_tool = true;
         self.selected.clear();
     }
+    /// Arm Route › Pair with no authored changes; the first click on a pad of a saved pair
+    /// captures revision and layer.
+    pub(super) fn start_pair(&mut self) {
+        self.cancel();
+        self.pair.start();
+        self.selected.clear();
+    }
+    /// Whether the single-track or pair tool is armed, so its canvas menu owns the right click.
+    pub(super) fn route_tool_armed(&self) -> bool {
+        self.tool || self.pair.tool
+    }
     /// Drop the tool, any unfinished route and pending key requests. Selection and sizes remain.
     pub(super) fn cancel(&mut self) {
         self.snap = None;
@@ -631,6 +656,7 @@ impl State {
         self.committed_move = None;
         self.tool = false;
         self.via_tool = false;
+        self.pair.cancel();
         self.via_target = None;
         self.via_choices = None;
         self.draft = None;
@@ -641,6 +667,12 @@ impl State {
     /// Escape drops an unfinished route first, then exits the tool, then clears the selection.
     /// Returns false when there was nothing to escape.
     pub(super) fn escape(&mut self) -> bool {
+        if self.pair.tool {
+            // A pending pair commit is withdrawn first and keeps its draft for another try.
+            let committing = self.preparation.committing();
+            self.preparation.cancel();
+            return committing || self.pair.escape();
+        }
         self.snap = None;
         self.last_preview = None;
         self.next_section_hovered = false;
@@ -722,6 +754,7 @@ impl State {
     pub(super) fn busy(&self) -> bool {
         self.tool
             || self.via_tool
+            || self.pair.tool
             || self.draft.is_some()
             || self.moving.is_some()
             || self.segment.is_some()
@@ -985,7 +1018,6 @@ fn route_target(
 
 /// The KiCad-style two-leg posture from `a` to `b`: one straight run along the major axis and one
 /// 45° diagonal, in either order. Returns the new vertices after `a`, without duplicates.
-#[cfg(test)]
 fn leg(a: Point, b: Point, diagonal_first: bool) -> Vec<Point> {
     let (dx, dy) = (b.x_nm - a.x_nm, b.y_nm - a.y_nm);
     let (adx, ady) = (dx.abs(), dy.abs());
@@ -999,7 +1031,6 @@ fn leg(a: Point, b: Point, diagonal_first: bool) -> Vec<Point> {
 }
 
 /// Extend fixed vertices with a leg, skipping repeated points.
-#[cfg(test)]
 fn extended(points: &[Point], to: Point, diagonal_first: bool) -> Vec<Point> {
     let mut path = points.to_vec();
     if let Some(&last) = points.last() {
@@ -1170,6 +1201,10 @@ pub(super) fn interact(
 ) -> Interaction {
     state.sync_rules(view);
     state.sync_snap_source(source);
+    if state.pair.tool {
+        let keys = state.take_key_requests();
+        return pair::interact(ui, response, camera, view, state, active, hidden, source, enabled, keys);
+    }
     let mut out = Interaction::default();
     if !state.preparation.committing() {
         state.committed = None;
@@ -2227,6 +2262,10 @@ pub(super) fn paint_collisions(painter: &egui::Painter, rect: Rect, camera: &Cam
 /// Resolve requests before copper painting, keeping displaced originals and replacement
 /// paths in the same frame. Cold work stays in the bounded snapshot queue.
 pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardView<'_>, state: &mut State, active: Option<&str>) {
+    if state.pair.tool {
+        pair::prepare_preview(response, camera, view, state, active);
+        return;
+    }
     state.preview_target = None;
     let rect = response.rect;
     let Some(draft) = &state.draft else {
@@ -2410,6 +2449,10 @@ pub(super) fn paint_draft(
     active: Option<&str>,
     appearance: &Appearance,
 ) {
+    if state.pair.tool {
+        pair::paint(painter, response, camera, view, state, appearance);
+        return;
+    }
     let rect = response.rect;
     let menu_anchor = menu_anchor(response);
     let pointer = menu_anchor.or_else(|| response.hover_pos()).filter(|point| rect.contains(*point));

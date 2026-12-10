@@ -1,0 +1,298 @@
+//! Route › Pair drives `pcb.route_pair` through real canvas input: its preview is the command's
+//! dry run and its commit the same command MCP calls, in one undo step.
+use super::board_tracks::{at, tracks};
+use super::*;
+use pcbcraft_engine::{
+    CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_SYMBOL, ROUTE_PAIR,
+    board::{track::Track, update::INITIALIZE_BASELINE},
+    nets,
+    persistence::encode_documents,
+    schematic::Point,
+};
+use std::collections::BTreeSet;
+
+const MM: i64 = 1_000_000;
+/// Centre-to-centre distance of the two 0402 footprints.
+const PITCH: i64 = 10_160_000;
+
+/// A point in whole nanometres.
+fn p(x_nm: i64, y_nm: i64) -> Point {
+    Point { x_nm, y_nm }
+}
+
+/// The persistent net IDs the registry lists.
+fn net_ids(h: &Harness<'_, PcbApp>) -> BTreeSet<String> {
+    let registry = h.state().session.project().unwrap().inspect_net_registry().unwrap();
+    registry["nets"].as_array().unwrap().iter().filter_map(|net| net["id"].as_str().map(str::to_owned)).collect()
+}
+
+/// Promote the net at `anchor` and return its new persistent ID.
+fn promote(h: &mut Harness<'_, PcbApp>, anchor: Value) -> String {
+    let before = net_ids(h);
+    let revision = h.state().session.revision();
+    h.state_mut().run(nets::PROMOTE, &json!({"anchor":anchor,"expected_revision":revision}));
+    assert_eq!(h.state().message, None, "promote {anchor}");
+    let added: Vec<_> = net_ids(h).difference(&before).cloned().collect();
+    assert_eq!(added.len(), 1, "{added:?}");
+    added[0].clone()
+}
+
+/// Two 0402 resistors 10.16 mm apart on Top copper, opened in PCB Layout. Terminal 1 joins pad 2
+/// (the right pad) of the left part, at (0.525, 0) mm, to pad 1 (the left pad) of the right part;
+/// terminal 2 joins the two other pads. With `pair`, terminal 1's net is the positive and
+/// terminal 2's the negative member of the saved pair `USB_D`; otherwise both nets are
+/// promoted but in no pair.
+fn pair_board<'a>(pair: bool) -> Harness<'a, PcbApp> {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let mut symbols = Vec::new();
+    for (index, mapping) in [json!({"1":"2","2":"1"}), json!({"1":"1","2":"2"})].into_iter().enumerate() {
+        let revision = h.state().session.revision();
+        h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":index as i64*10*MM,"y_nm":0,"expected_revision":revision}));
+        let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        symbols.push(symbol.clone());
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":mapping,"x_nm":index as i64*PITCH,"y_nm":0,"expected_revision":revision}),
+        );
+        assert_eq!(h.state().message, None, "place footprint {index}");
+    }
+    for terminal in ["1", "2"] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":symbols[0],"terminal":terminal},"to":{"symbol":symbols[1],"terminal":terminal},"expected_revision":revision}),
+        );
+        assert_eq!(h.state().message, None, "connect terminal {terminal}");
+    }
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BASELINE, &json!({"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    let positive = promote(&mut h, json!({"symbol":symbols[0],"terminal":"1"}));
+    let negative = promote(&mut h, json!({"symbol":symbols[0],"terminal":"2"}));
+    if pair {
+        let revision = h.state().session.revision();
+        let id = nets::new_pair_id().unwrap();
+        h.state_mut().run(nets::CREATE_PAIR, &json!({"pair":id,"name":"USB_D","positive":positive,"negative":negative,"expected_revision":revision}));
+        assert_eq!(h.state().message, None, "create pair");
+    }
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+    click(&mut h, "Activate layer Top");
+    h
+}
+
+/// The footprint ID of the part placed at `x_nm`.
+fn footprint_at(h: &Harness<'_, PcbApp>, x_nm: i64) -> String {
+    let project = h.state().session.project().unwrap();
+    let board = project.board_view(project.board_target().unwrap()).unwrap();
+    board.footprints().find(|footprint| footprint.position == p(x_nm, 0)).unwrap().id
+}
+
+/// The centre of `footprint`'s pad `number`.
+fn pad_center(h: &Harness<'_, PcbApp>, footprint: &str, number: &str) -> Point {
+    let project = h.state().session.project().unwrap();
+    let board = project.board_view(project.board_target().unwrap()).unwrap();
+    board.footprints().find(|candidate| candidate.id == footprint).unwrap().pads.into_iter().find(|pad| pad.number == number).unwrap().center
+}
+
+/// Click at a board point, then let the double-click window lapse.
+fn click_board(h: &mut Harness<'_, PcbApp>, point: Point) {
+    let pos = at(h, point);
+    click_canvas_at(h, pos);
+    h.run_steps(20);
+}
+
+/// Hover a board point and poll until the pair tool shows a validated preview for it.
+fn hover_until_previewed(h: &mut Harness<'_, PcbApp>, point: Point) {
+    let pos = at(h, point);
+    h.hover_at(pos);
+    h.run();
+    for _ in 0..300 {
+        if h.state().views.active.board.tracks.pair.preview_tracks().is_some() {
+            return;
+        }
+        h.step();
+    }
+    panic!("no pair preview: {:?}", h.state().views.active.board.tracks.preparation_status());
+}
+
+/// The board's copper tracks without their IDs, sorted, for comparing two routes.
+fn geometry(tracks: &[Track]) -> Vec<(String, i64, (i64, i64), (i64, i64))> {
+    let mut rows: Vec<_> = tracks
+        .iter()
+        .map(|track| (track.layer.to_string(), track.width_nm, (track.start.x_nm, track.start.y_nm), (track.end.x_nm, track.end.y_nm)))
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// 6 arms the tool; clicking the left part's positive pad starts the pair on it and the
+/// nearest negative pad of the same footprint, and fixes the start midway between them.
+fn start_pair(h: &mut Harness<'_, PcbApp>) {
+    h.key_press(Key::Num6);
+    h.run();
+    assert!(h.state().views.active.board.tracks.pair.tool, "6 arms Route › Pair");
+    let left = footprint_at(h, 0);
+    click_board(h, pad_center(h, &left, "2"));
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline(), Some([p(0, 0)].as_slice()));
+}
+
+/// The U-shaped centerline up from the left part, across and down into the right part.
+const VERTICES: [(i64, i64); 2] = [(0, -2_540_000), (PITCH, -2_540_000)];
+
+/// The preview drawn while hovering the far pads is exactly what the command's dry run reports
+/// for the request the tool made, and that request names both start and both end pads.
+#[test]
+fn pair_preview_tracks_match_the_command_dry_run() {
+    let mut h = pair_board(true);
+    let revision = h.state().session.revision();
+    start_pair(&mut h);
+    for (x, y) in VERTICES {
+        click_board(&mut h, p(x, y));
+    }
+    let right = footprint_at(&h, PITCH);
+    hover_until_previewed(&mut h, pad_center(&h, &right, "2"));
+    let pair = &h.state().views.active.board.tracks.pair;
+    let request = pair.requested().unwrap().clone();
+    let [positive, negative] = pair.preview_tracks().unwrap().map(<[Point]>::to_vec);
+    assert_eq!(request["dry_run"], true);
+    assert_eq!(request["centerline"], json!([p(0, 0), p(0, -2_540_000), p(PITCH, -2_540_000), p(PITCH, 0)]));
+    assert_eq!(request["end_positive"], json!({"footprint":right,"pad":"1"}), "the far partner pad is on the positive net");
+    assert_eq!(request["end_negative"], json!({"footprint":right,"pad":"2"}));
+    let reply = h.state_mut().session.execute(ROUTE_PAIR, &request).unwrap();
+    let points = |member: &str| serde_json::from_value::<Vec<Point>>(reply["route_pair"][member]["points"].clone()).unwrap();
+    assert_eq!((positive, negative), (points("positive"), points("negative")));
+    assert_eq!(h.state().session.revision(), revision, "previews edit nothing");
+}
+
+/// Escape drops an unfinished pair route without editing and keeps the tool armed; a second
+/// Escape disarms it. Backspace removes the last fixed vertex.
+#[test]
+fn escape_drops_the_pair_route_without_editing() {
+    let mut h = pair_board(true);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    start_pair(&mut h);
+    for (x, y) in VERTICES {
+        click_board(&mut h, p(x, y));
+    }
+    h.key_press(Key::Backspace);
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline(), Some([p(0, 0), p(0, -2_540_000)].as_slice()));
+    h.key_press(Key::Escape);
+    h.run();
+    let pair = &h.state().views.active.board.tracks.pair;
+    assert!(pair.tool && !pair.routing(), "Escape drops the route but keeps the tool");
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(!h.state().views.active.board.tracks.pair.tool);
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// GUI/MCP parity (#85): finishing on the far pads publishes exactly the tracks `pcb.route_pair`
+/// adds for the same pair, pads, centerline, width and gap, as one undo step.
+#[test]
+fn pair_commit_equals_the_mcp_route_pair_result() {
+    let mut h = pair_board(true);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    start_pair(&mut h);
+    for (x, y) in VERTICES {
+        click_board(&mut h, p(x, y));
+    }
+    let right = footprint_at(&h, PITCH);
+    let end = pad_center(&h, &right, "1");
+    hover_until_previewed(&mut h, end);
+    click_board(&mut h, end);
+    for _ in 0..300 {
+        if h.state().session.revision() != revision {
+            break;
+        }
+        h.step();
+    }
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1, "both tracks are one edit");
+    let pair = &h.state().views.active.board.tracks.pair;
+    assert!(pair.tool && !pair.routing(), "the tool stays armed for the next pair");
+    let gui = geometry(&tracks(&h));
+    assert!(gui.len() >= 6, "{gui:?}");
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "one Undo removes both tracks");
+
+    let project = h.state().session.project().unwrap();
+    let left = footprint_at(&h, 0);
+    let width = h.state().views.active.board.tracks.pair.size(crate::board_tracks::pair::Size::Width);
+    let gap = h.state().views.active.board.tracks.pair.size(crate::board_tracks::pair::Size::Gap);
+    let params = json!({
+        "pair": project.differential_pairs()[0].id,
+        "layer": h.state().views.active.board.active_layer,
+        "centerline": [p(0, 0), p(0, -2_540_000), p(PITCH, -2_540_000), p(PITCH, 0)],
+        "width_nm": width, "gap_nm": gap,
+        "start_positive": {"footprint":left,"pad":"2"}, "start_negative": {"footprint":left,"pad":"1"},
+        "end_positive": {"footprint":right,"pad":"1"}, "end_negative": {"footprint":right,"pad":"2"},
+        "expected_revision": h.state().session.revision(),
+    });
+    h.state_mut().session.execute(ROUTE_PAIR, &params).unwrap();
+    assert_eq!(geometry(&tracks(&h)), gui, "the canvas and MCP add the same tracks");
+}
+
+/// A pad whose net is in no saved pair explains why in the status bar, starts nothing and
+/// leaves the tool armed and the board unchanged.
+#[test]
+fn a_pad_outside_every_pair_reports_a_status_message() {
+    let mut h = pair_board(false);
+    let revision = h.state().session.revision();
+    h.key_press(Key::Num6);
+    h.run();
+    let left = footprint_at(&h, 0);
+    click_board(&mut h, pad_center(&h, &left, "2"));
+    let message = h.state().message.clone().unwrap_or_default();
+    assert!(message.contains("is not in a saved differential pair"), "{message}");
+    assert!(matches!(h.state().dialog, crate::Dialog::None), "no dialog opens");
+    let pair = &h.state().views.active.board.tracks.pair;
+    assert!(pair.tool && !pair.routing());
+    assert_eq!(h.state().session.revision(), revision);
+}
+
+/// A validated preview belongs to its request: moving the pointer withdraws it until the new
+/// request is answered, and an edit from another client drops the draft and its preview.
+#[test]
+fn a_stale_pair_preview_is_discarded() {
+    let mut h = pair_board(true);
+    start_pair(&mut h);
+    click_board(&mut h, p(0, -2_540_000));
+    hover_until_previewed(&mut h, p(5_080_000, -2_540_000));
+    let first = h.state().views.active.board.tracks.pair.requested().unwrap().clone();
+
+    // Move without letting the worker answer: the older result is not the current preview.
+    let pos = at(&h, p(7_620_000, -2_540_000));
+    h.hover_at(pos);
+    h.step();
+    let pair = &h.state().views.active.board.tracks.pair;
+    assert_ne!(pair.requested(), Some(&first));
+    if let Some([positive, _]) = pair.preview_tracks() {
+        assert_eq!(positive.last().map(|end| end.x_nm), Some(7_620_000), "only a result for the new request is shown: {positive:?}");
+    }
+    hover_until_previewed(&mut h, p(7_620_000, -2_540_000));
+    assert_eq!(h.state().views.active.board.tracks.pair.requested().unwrap()["centerline"][2], json!(p(7_620_000, -2_540_000)));
+
+    // Another client's edit changes the revision the draft was captured at.
+    let revision = h.state().session.revision();
+    h.state_mut().run("project.rename", &json!({"name":"Changed elsewhere"}));
+    h.run();
+    let pair = &h.state().views.active.board.tracks.pair;
+    assert!(!pair.routing() && pair.preview_tracks().is_none(), "the stale draft and its preview are dropped");
+    assert_eq!(h.state().session.revision(), revision + 1);
+}

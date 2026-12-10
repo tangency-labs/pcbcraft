@@ -89,7 +89,7 @@ pub mod meander;
 mod tune;
 pub use tune::TUNE_TRACK_LENGTH;
 mod pair_route;
-pub use pair_route::ROUTE_PAIR;
+pub use pair_route::{BoardPair, PairRole, ROUTE_PAIR, pair_for_membership};
 pub mod replacements;
 /// A directly dragged segment retains its source UUID, layer and width.
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -72,6 +72,7 @@ pub const SCHEMATIC_LEAVE_SHEET: &str = "schematic.leave_sheet";
 
 // Board
 pub const BOARD_ROUTE: &str = "board.route";
+pub const BOARD_ROUTE_PAIR: &str = "board.route_pair";
 pub const BOARD_VIA: &str = "board.via";
 pub const BOARD_MEASURE: &str = "board.measure";
 pub const BOARD_POUR_COPPER: &str = "board.pour_copper";
@@ -334,6 +335,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(SCHEMATIC_LEAVE_SHEET, "Schematic", "Leave sheet", &["Alt+Backspace"], Scope::Schematic),
     // Board
     spec(BOARD_ROUTE, "Board", "Route track", &["X"], Scope::Board),
+    spec(BOARD_ROUTE_PAIR, "Board", "Route differential pair", &["6"], Scope::Board),
     spec(BOARD_VIA, "Board", "Place via", &["Ctrl+Shift+X"], Scope::Board),
     spec(BOARD_MEASURE, "Board", "Measure distance", &["Ctrl+Shift+M"], Scope::Board),
     spec(BOARD_POUR_COPPER, "Board", "Pour copper", &["B"], Scope::Board),

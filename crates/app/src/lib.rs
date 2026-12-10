@@ -2044,6 +2044,13 @@ impl PcbApp {
                             "Route · Click a start point · Esc cancel"
                         }));
                     }
+                    if self.views.active.board.tracks.pair.tool {
+                        ui.label(dim(if self.views.active.board.tracks.pair.routing() {
+                            "Route pair · Click to fix a vertex · Click an end pad of the pair to finish there · / flip · Backspace undo · Enter or End finish · Esc cancel"
+                        } else {
+                            "Route pair · Click a pad of a saved differential pair · Esc cancel"
+                        }));
+                    }
                     if let Some(status) = self.views.active.board.tracks.preparation_status() {
                         ui.label(dim(status));
                     }
@@ -2879,8 +2886,9 @@ impl PcbApp {
             // Backspace deletes like Delete (it is the delete key on Mac keyboards), except while a
             // route or line tool owns it for removing the last vertex below.
             let board = &self.views.active.board;
-            let backspace_deletes =
-                !board.tracks.tool && board.zones.tool != Some(board_drawing::Tool::Lines) && board.drawing.tool != Some(board_drawing::Tool::Lines);
+            let backspace_deletes = !board.tracks.route_tool_armed()
+                && board.zones.tool != Some(board_drawing::Tool::Lines)
+                && board.drawing.tool != Some(board_drawing::Tool::Lines);
             // A Delete/Backspace chord bound to an action that runs here (Shift+Delete, say) stays for
             // that action's own dispatch below.
             let board_actions = keymap::active_in(keymap::Scope::Board);
@@ -2904,6 +2912,9 @@ impl PcbApp {
             if self.keymap.consume(ctx, keymap::BOARD_ROUTE) {
                 self.start_route();
             }
+            if self.keymap.consume(ctx, keymap::BOARD_ROUTE_PAIR) {
+                self.start_route_pair();
+            }
             if !self.views.active.board.editing_footprint() {
                 if self.keymap.consume(ctx, keymap::BOARD_REMOVE_POURS) {
                     self.unfill_zones(ctx);
@@ -2925,6 +2936,12 @@ impl PcbApp {
                 tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Backspace));
                 tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));
                 tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));
+            } else if self.views.active.board.tracks.pair.tool {
+                // The pair tool finishes with Enter or End, as KiCad's does; it places no vias yet.
+                let tracks = &mut self.views.active.board.tracks;
+                tracks.finish_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter) || i.consume_key(Modifiers::NONE, Key::End));
+                tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace));
+                tracks.posture_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Slash));
             }
             if self.views.active.board.zones.tool == Some(board_drawing::Tool::Lines) {
                 self.views.active.board.zones.finish_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));

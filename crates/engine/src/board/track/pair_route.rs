@@ -18,6 +18,78 @@ mod geometry;
 /// their start pads and optional fan-out to end pads, in one undo step.
 pub const ROUTE_PAIR: &str = "pcb.route_pair";
 
+/// Which member of a saved differential pair a board net is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairRole {
+    /// The pair's positive net; its pads go in `start_positive` and `end_positive`.
+    Positive,
+    /// The pair's negative net; its pads go in `start_negative` and `end_negative`.
+    Negative,
+}
+
+/// A saved differential pair as one board resolves it, for an interactive tool that picks the
+/// pair from a pad before it calls [`ROUTE_PAIR`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoardPair {
+    /// The pair record's UUID, the command's `pair` parameter.
+    pub id: Uuid,
+    /// The pair's display name.
+    pub name: String,
+    /// Board net membership index of the positive member, in the index space of
+    /// `PadView::net_membership`.
+    pub positive: usize,
+    /// Board net membership index of the negative member.
+    pub negative: usize,
+}
+
+impl BoardPair {
+    /// The membership of the member other than `role`.
+    pub fn partner(&self, role: PairRole) -> usize {
+        match role {
+            PairRole::Positive => self.negative,
+            PairRole::Negative => self.positive,
+        }
+    }
+
+    /// The role of board net `membership` in this pair, or `None` when it is not a member.
+    pub fn role(&self, membership: usize) -> Option<PairRole> {
+        if membership == self.positive {
+            Some(PairRole::Positive)
+        } else if membership == self.negative {
+            Some(PairRole::Negative)
+        } else {
+            None
+        }
+    }
+}
+
+/// Find the saved differential pair with a member on board net `membership`, resolving members
+/// as `pcb.route_pair` does. Pairs whose members do not resolve on this board are skipped;
+/// `Ok(None)` means no saved pair has a member on that net.
+///
+/// Errors, with a message for the status bar, when the matching pair awaits review (the command
+/// would refuse it) or its two members resolve to the same board net.
+pub fn pair_for_membership(view: BoardView<'_>, membership: usize) -> Result<Option<(BoardPair, PairRole)>, String> {
+    let project = view.project();
+    let resolve = |net: Uuid| {
+        let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net };
+        crate::board::power::resolve_net_membership(project, view, &target).ok().map(|(membership, _)| membership)
+    };
+    for pair in project.differential_pairs() {
+        let (Some(positive), Some(negative)) = (resolve(pair.positive), resolve(pair.negative)) else { continue };
+        let found = BoardPair { id: pair.id, name: pair.name.clone(), positive, negative };
+        let Some(role) = found.role(membership) else { continue };
+        if let PairState::NeedsReview { reason } = &pair.state {
+            return Err(format!("Differential pair {} needs review ({reason}); review it in Rules before routing it.", pair.name));
+        }
+        if positive == negative {
+            return Err(format!("The nets of differential pair {} are connected to each other.", pair.name));
+        }
+        return Ok(Some((found, role)));
+    }
+    Ok(None)
+}
+
 /// One member of the pair as this route resolves it.
 struct Member {
     /// `positive` or `negative`, for refusals and the report.

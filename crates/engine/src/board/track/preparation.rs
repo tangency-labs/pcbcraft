@@ -180,6 +180,12 @@ impl PreparedCopperEdit {
     pub fn command(&self) -> &'static str {
         self.command
     }
+    /// The command's report as prepared, before publication assigns `revision`: for example the
+    /// `route_pair` report of a `pcb.route_pair` dry run, which an editor preview draws. `None`
+    /// for commands that report nothing.
+    pub fn report(&self) -> Option<&Value> {
+        self.report.as_ref()
+    }
     /// Whether publishing this prepared edit mutates the open project.
     pub fn is_effectful(&self) -> bool {
         self.candidate.is_some()

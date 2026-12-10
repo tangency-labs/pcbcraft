@@ -276,7 +276,7 @@ pub(super) fn show(
     let rect = ui.available_rect_before_wrap();
     let response = ui.allocate_rect(rect, Sense::CLICK | Sense::DRAG);
     let enabled = owner_enabled && !egui::Popup::is_any_open(ui.ctx());
-    let route_menu_open = state.tracks.tool && response.context_menu_opened();
+    let route_menu_open = state.tracks.route_tool_armed() && response.context_menu_opened();
     let routed = enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
     if routed.is_some() || secondary_pressed_here(&response) {
         state.context_menu_allowed = idle;

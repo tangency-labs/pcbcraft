@@ -313,6 +313,45 @@ impl PcbApp {
     }
 }
 
+impl PcbApp {
+    /// Route › Pair's width and gap fields, shown while the pair tool is armed. Each field shows
+    /// the value the next preview uses, from the pair's net-class rules at pickup; text entered
+    /// and confirmed with Enter or by leaving the field becomes an explicit choice for this view,
+    /// and a refused value is reported in the status bar with the field restored. Both are live
+    /// targets, `routing_size:{view}:pair_width` and `routing_size:{view}:pair_gap`.
+    pub(super) fn pair_size_controls(&mut self, ui: &mut egui::Ui, compact: bool) {
+        use crate::board_tracks::pair::Size as PairSize;
+        let unit = self.preferences.units;
+        let view = self.views.active.id();
+        let tracks = &mut self.views.active.board.tracks;
+        let enabled = !tracks.committing();
+        let fields = [
+            (PairSize::Width, "Pair width", "Differential pair track width", "pair_width"),
+            (PairSize::Gap, "Pair gap", "Differential pair gap", "pair_gap"),
+        ];
+        for (index, (size, title, name, key)) in fields.into_iter().enumerate() {
+            let pair = &mut tracks.pair;
+            if !pair.editing[index] {
+                pair.text[index] = units::edit_label(pair.size(size), unit);
+            }
+            let response =
+                workspace::ribbon_field(ui, title, compact, |ui| pcbcraft_chrome::rule_form::length_field(ui, &mut pair.text[index], enabled, name));
+            automation::publish(ui, &response, format!("routing_size:{}:{key}", view.0));
+            if response.gained_focus() {
+                pair.editing[index] = true;
+            }
+            if response.lost_focus() {
+                pair.editing[index] = false;
+                if let Err(error) =
+                    units::parse_length(&pair.text[index], unit).map_err(|error| error.to_string()).and_then(|value| pair.select(size, value))
+                {
+                    self.message = Some(format!("{title}: {error}"));
+                }
+            }
+        }
+    }
+}
+
 /// Apply a validated preset without changing the project, undo history or another view's tool.
 fn set_size(tracks: &mut crate::board_tracks::State, value: Size) {
     match value {
