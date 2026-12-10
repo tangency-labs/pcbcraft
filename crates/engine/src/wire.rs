@@ -1,7 +1,7 @@
 //! Authored wire geometry and atomic edits shared by the editor and MCP.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -374,24 +374,41 @@ impl Project {
     /// new one and silently leave the net. Such a wire keeps its old route as bends, and each
     /// moved end joins that route with one orthogonal leg. Anchors at the wire's own ends, and
     /// wires whose ends stayed put or whose bends the edit set itself, are left unchanged.
+    /// Only unchanged wires with an end that may have moved ([`MovedEnds`]) are routed, and
+    /// nothing is routed when no fixed anchor exists, so a drag frame does not visit every wire.
     pub(crate) fn kept_anchor_routes(&self, before: &Project) -> Result<Project, CommandError> {
-        let fixed = |end: WireEndpoint, at: Point| (self.endpoint_position(end) == Some(at)).then_some(at);
+        let ends = MovedEnds::between(before, self);
+        let candidates: Vec<(usize, &Wire)> = self
+            .wires
+            .iter()
+            .enumerate()
+            .filter_map(|(index, wire)| {
+                let old = before.wires.binary_search_by_key(&wire.ordinal(), |wire| wire.ordinal()).ok().map(|index| &before.wires[index])?;
+                (old == wire && wire.endpoints.iter().any(|&end| ends.may_move(end))).then_some((index, old))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(self.clone());
+        }
+        // Label positions are resolved in one pass, and only when one of them may have moved.
+        let labels_now: Option<HashMap<WireEndpoint, Point>> = ends.hierarchy.then(|| self.hierarchy_endpoints().collect());
+        let label_fixed = |id: u64, at: Point| labels_now.as_ref().is_none_or(|now| now.get(&WireEndpoint::NetLabel(id)) == Some(&at));
         let anchors: Vec<Point> = before
             .net_labels()
             .iter()
-            .filter(|label| label.style.contact())
-            .filter_map(|label| fixed(WireEndpoint::NetLabel(label.id), label.at))
-            .chain(before.power_terminals().filter_map(|(end, _, at)| fixed(end, at)))
+            .filter(|label| label.style.contact() && label_fixed(label.id, label.at))
+            .map(|label| label.at)
+            .chain(before.power_terminals().filter(|&(end, _, _)| !ends.may_move(end)).map(|(_, _, at)| at))
             .collect();
+        if anchors.is_empty() {
+            return Ok(self.clone());
+        }
         let mut next = None;
-        for (index, wire) in self.wires.iter().enumerate() {
-            let Ok(old) = before.wires.binary_search_by_key(&wire.ordinal(), |wire| wire.ordinal()).map(|index| &before.wires[index]) else {
-                continue;
-            };
-            let [Some(from), Some(to)] = wire.endpoints().map(|end| self.endpoint_position(end)) else { continue };
+        for (index, old) in candidates {
+            let [Some(from), Some(to)] = old.endpoints().map(|end| self.endpoint_position(end)) else { continue };
             let old_path = before.wire_path(old);
             let (Some(&start), Some(&end)) = (old_path.first(), old_path.last()) else { continue };
-            if old.bends() != wire.bends() || old.endpoints() != wire.endpoints() || (start == from && end == to) {
+            if start == from && end == to {
                 continue;
             }
             if !anchors.iter().any(|&at| at != start && at != end && path_contains_point(&old_path, at)) {
