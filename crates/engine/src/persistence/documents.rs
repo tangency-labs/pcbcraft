@@ -1382,9 +1382,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let supports_stitch_groups = board.format == STITCH_GROUP_BOARD_FORMAT || driving_format;
     let has_stitch_groups = board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.stitch_group.is_some()));
     if !supports_stitch_groups && has_stitch_groups {
-        return Err(format!(
-            "board.json: via stitch groups require board format {STITCH_GROUP_BOARD_FORMAT} or {DRIVING_RELATION_BOARD_FORMAT}."
-        ));
+        return Err(format!("board.json: via stitch groups require board format {STITCH_GROUP_BOARD_FORMAT} or {DRIVING_RELATION_BOARD_FORMAT}."));
     }
     if board.setup.is_none() && has_stitch_groups {
         return Err("board.json: via stitch groups require a board setup.".into());
