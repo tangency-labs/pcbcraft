@@ -30,7 +30,7 @@ pub const EXPORT_ASSEMBLY_DRAWING: &str = "pcb.export_assembly_drawing";
 pub(crate) const COMMAND: Command = Command {
     id: EXPORT_ASSEMBLY_DRAWING,
     title: "Generate Assembly Drawing",
-    summary: "Draw a board's assembly drawing as one vector PDF without editing the project. It has one page per side with placed parts, top first: the closed Board Outline, that side's footprint fabrication outlines, each part's reference designator at its footprint's assembly label position as searchable text, and the paths of an optional User layer as notes. The bottom page is the view from below, mirrored left to right, and its title says so. Refused without a closed Board Outline or without placed parts. Returns the suggested file name, its base64 contents and the sides drawn; the caller writes the file.",
+    summary: "Draw a board's assembly drawing as one vector PDF without editing the project. It has one page per side with placed parts, top first: the closed Board Outline, that side's footprint fabrication outlines, each part's reference designator at its footprint's assembly label position as searchable text (unrotated at the origin for a placement without a pinned definition), and the paths of an optional User layer as notes. The bottom page is the view from below, mirrored left to right, and its title says so. Refused without a closed Board Outline or without placed parts. Returns the suggested file name, its base64 contents and the sides drawn; the caller writes the file.",
     params: &[
         crate::BOARD,
         Param {
@@ -61,6 +61,7 @@ pub struct AssemblyDrawing {
     pub name: String,
     /// The sides drawn, one page each, in page order.
     pub sides: Vec<Side>,
+    /// The PDF document.
     pub bytes: Vec<u8>,
 }
 
@@ -80,20 +81,46 @@ struct Label {
     height_nm: i64,
 }
 
+impl Label {
+    /// Printed text height in points at `scale`, never below [`MIN_TEXT`].
+    fn height(&self, scale: f64) -> f64 {
+        (self.height_nm as f64 * scale).max(MIN_TEXT)
+    }
+
+    /// Board corners of a box around the printed text at `scale`: half its width each way along
+    /// the baseline and its full height on both sides of it, so it holds the text on either page.
+    fn corners(&self, scale: f64, measure: &mut Page) -> Result<[Point; 4], PdfError> {
+        let height = self.height(scale);
+        let [half, rise] = [measure.text_width(height, &self.text)? / 2. / scale, height / scale];
+        // `toward` is one millimetre from `at` along the baseline.
+        let [dx, dy] = [(self.toward.x_nm - self.at.x_nm) as f64 / 1e6, (self.toward.y_nm - self.at.y_nm) as f64 / 1e6];
+        let corner = |a: f64, b: f64| Point {
+            x_nm: (self.at.x_nm as f64 + a * dx - b * dy).round() as i64,
+            y_nm: (self.at.y_nm as f64 + a * dy + b * dx).round() as i64,
+        };
+        Ok([corner(-half, -rise), corner(half, -rise), corner(half, rise), corner(-half, rise)])
+    }
+}
+
 impl Part {
-    /// Resolve the side, fabrication outlines and, for a part with a reference and a pinned
-    /// definition, the reference at the definition's assembly label position and rotation.
-    fn new(view: BoardView<'_>, footprint: &FootprintView<'_>) -> Self {
-        use super::super::definition::GraphicPurpose;
+    /// Resolve the side, the fabrication outlines (definition graphics and layer artwork on the
+    /// part's own Fabrication layer, `fabrication` by side) and, for a part with a reference, the
+    /// reference at the pinned definition's assembly label position and rotation. A legacy
+    /// placement without a pinned definition prints it unrotated at its origin at the default size.
+    fn new(view: BoardView<'_>, footprint: &FootprintView<'_>, fabrication: [Option<Uuid>; 2]) -> Self {
+        use super::super::definition::{AssemblyLabel, GraphicPurpose, ResolvedAssemblyLabel};
+        let side = if footprint.bottom { Side::Back } else { Side::Front };
+        let layer = fabrication[usize::from(footprint.bottom)];
         let outlines = footprint
             .graphics
             .iter()
             .filter(|graphic| graphic.purpose == GraphicPurpose::Fabrication && !graphic.reference)
             .map(|graphic| (graphic.points.clone(), graphic.closed))
+            .chain(footprint.user_graphics.iter().filter(|path| layer == Some(path.layer)).map(|path| (path.points.clone(), path.closed)))
             .collect();
-        let definition = view.footprint_definition(&footprint.id).filter(|_| !footprint.reference.is_empty());
-        let label = definition.map(|definition| {
-            let label = definition.assembly_label();
+        let legacy = ResolvedAssemblyLabel { position: Point { x_nm: 0, y_nm: 0 }, rotation: 0, size: AssemblyLabel::DEFAULT_SIZE };
+        let label = (!footprint.reference.is_empty()).then(|| {
+            let label = view.footprint_definition(&footprint.id).map_or(legacy, |definition| definition.assembly_label());
             let place = |local| placed_point(footprint.position, footprint.rotation, footprint.bottom, local);
             // Counterclockwise on screen; board Y grows downward.
             let (sin, cos) = f64::from(label.rotation).to_radians().sin_cos();
@@ -103,7 +130,7 @@ impl Part {
             };
             Label { text: footprint.reference.to_string(), at: place(label.position), toward: place(along), height_nm: label.size.height_nm }
         });
-        Self { side: if footprint.bottom { Side::Back } else { Side::Front }, outlines, label }
+        Self { side, outlines, label }
     }
 }
 
@@ -153,20 +180,36 @@ impl BoardView<'_> {
         if outline.is_empty() {
             return Err(CommandError::Unavailable("Draw a closed Board Outline before generating an assembly drawing.".into()));
         }
-        let parts: Vec<_> = self.footprints().map(|footprint| Part::new(self, &footprint)).collect();
+        let layers = self.layers();
+        let fabrication = [Side::Front, Side::Back]
+            .map(|side| layers.iter().find(|layer| layer.purpose == LayerPurpose::Fabrication && layer.side == Some(side)).map(|layer| layer.id));
+        let parts: Vec<_> = self.footprints().map(|footprint| Part::new(self, &footprint, fabrication)).collect();
         if parts.is_empty() {
             return Err(CommandError::Unavailable("Place a part on the board before generating an assembly drawing.".into()));
         }
-        let frame = Frame::new(
-            outline
-                .iter()
-                .map(|drawing| &drawing.points)
-                .chain(notes.iter().map(|(points, _)| points))
-                .chain(parts.iter().flat_map(|part| part.outlines.iter().map(|(points, _)| points)))
-                .flatten(),
-        );
-        let name = &self.project().name;
         let pdf = |error: PdfError| CommandError::Unavailable(error.to_string());
+        let fixed: Vec<Point> = outline
+            .iter()
+            .map(|drawing| &drawing.points)
+            .chain(notes.iter().map(|(points, _)| points))
+            .chain(parts.iter().flat_map(|part| part.outlines.iter().map(|(points, _)| points)))
+            .flatten()
+            .copied()
+            .collect();
+        let mut frame = Frame::new(&fixed);
+        // Text keeps a minimum size in points, so its board extent depends on the scale; each
+        // refit changes the scale less, and the margin absorbs what remains after three.
+        let mut measure = Page::new(PAPER);
+        for _ in 0..3 {
+            let boxes = parts
+                .iter()
+                .filter_map(|part| part.label.as_ref())
+                .map(|label| label.corners(frame.scale, &mut measure))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(pdf)?;
+            frame = Frame::new(fixed.iter().chain(boxes.iter().flatten()));
+        }
+        let name = &self.project().name;
         let mut document = Document::new();
         let mut sides = Vec::new();
         let mut titles = Vec::new();
@@ -190,7 +233,7 @@ impl BoardView<'_> {
                 if let Some(label) = &part.label {
                     let [at, toward] = [label.at, label.toward].map(|point| frame.map(point, mirrored));
                     let angle = (toward[1] - at[1]).atan2(toward[0] - at[0]);
-                    let height = (label.height_nm as f64 * frame.scale).max(MIN_TEXT);
+                    let height = label.height(frame.scale);
                     page.text(at, height, angle, TextAlign::Middle, &label.text).map_err(pdf)?;
                 }
             }

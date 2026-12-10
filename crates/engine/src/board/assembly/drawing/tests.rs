@@ -203,3 +203,81 @@ fn a_board_with_a_circular_track_still_gets_its_drawing() {
     let reply = s.execute(EXPORT_ASSEMBLY_DRAWING, &json!({})).unwrap();
     assert_eq!(reply["sides"], json!(["front", "back"]));
 }
+
+/// Replace the pinned definition of the part on the bottom (`bottom`) or top by an edited copy at
+/// the next revision, as a library update would pin it.
+fn edit_definition(s: &mut Session, bottom: bool, edit: impl FnOnce(&mut crate::board::definition::FootprintDefinition)) {
+    use std::sync::Arc;
+    let mut snapshot = s.snapshot().unwrap();
+    let physical = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+    let index = physical.footprints().iter().position(|footprint| footprint.bottom == bottom).unwrap();
+    let key = physical.footprints()[index].key().unwrap();
+    let mut definition = physical.definitions[&key].as_ref().clone();
+    definition.revision += 1;
+    edit(&mut definition);
+    physical.footprints[index].definition_revision = definition.revision;
+    physical.definitions.insert((key.0, key.1, definition.revision), Arc::new(definition));
+    s.open_snapshot(snapshot);
+}
+
+/// A body outline stored as layer artwork on the part's own Fabrication layer prints with the
+/// part; artwork on the opposite Fabrication layer or on a mask layer does not.
+#[test]
+fn fabrication_layer_artwork_prints_with_its_part() {
+    use crate::{
+        board::user_artwork::{Artwork, LayerRef, LocalSide, TechnicalPurpose},
+        library_graphics::{Geometry, Graphic},
+    };
+    let (mut s, _) = fixture();
+    let shape = |purpose, side| Artwork::Shape {
+        layer: LayerRef::Technical { purpose, side },
+        shape: Graphic {
+            geometry: Geometry::Rectangle { min: Point { x_nm: -900_000, y_nm: -500_000 }, max: Point { x_nm: 900_000, y_nm: 500_000 } },
+            stroke_nm: 100_000,
+            fill: Fill::None,
+        },
+    };
+    edit_definition(&mut s, false, |definition| {
+        definition.layer_artwork.push(shape(TechnicalPurpose::Fabrication, LocalSide::Mounting));
+        definition.layer_artwork.push(shape(TechnicalPurpose::Fabrication, LocalSide::Opposite));
+        definition.layer_artwork.push(shape(TechnicalPurpose::Mask, LocalSide::Mounting));
+    });
+    let drawing = view(&s).assembly_drawing(None).unwrap();
+    let objects = objects(&drawing.bytes);
+    let pages = kids(&objects);
+    assert_eq!(path_counts(&objects, pages[0]), (3, 3), "the outline, the rectangle and the artwork outline");
+    assert_eq!(path_counts(&objects, pages[1]), (2, 2), "the bottom page keeps only R2");
+}
+
+/// A reference whose assembly label sits far from every outline still lands on the page.
+#[test]
+fn a_far_assembly_label_stays_on_the_page() {
+    let (mut s, _) = fixture();
+    edit_definition(&mut s, false, |definition| {
+        definition.assembly_label =
+            Some(crate::board::definition::AssemblyLabel { position: Some(Point { x_nm: 100_000_000, y_nm: 0 }), ..Default::default() });
+    });
+    let drawing = view(&s).assembly_drawing(None).unwrap();
+    let objects = objects(&drawing.bytes);
+    let page = kids(&objects)[0];
+    let (_, matrix) = text_runs(&objects, page).into_iter().find(|(text, _)| text == "R1").unwrap();
+    assert!((MARGIN - 1e-6..PAPER[0] - MARGIN).contains(&matrix[4]), "R1 starts inside the page: {matrix:?}");
+}
+
+/// A legacy placement without a pinned definition prints its reference upright at its origin.
+#[test]
+fn a_legacy_placement_prints_its_reference_at_its_origin() {
+    let (mut s, _) = bare_board();
+    outline(&mut s);
+    apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let symbol = s.project().unwrap().symbols[0].id();
+    apply(
+        &mut s,
+        crate::PLACE_FOOTPRINT,
+        json!({"symbol":symbol,"definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":5_000_000,"y_nm":10_000_000}),
+    );
+    let drawing = view(&s).assembly_drawing(None).unwrap();
+    let objects = objects(&drawing.bytes);
+    let text: Vec<_> = text_runs(&objects, kids(&objects)[0]).into_iter().map(|(text, _)| text).collect();
+    assert!(text.iter().any(|line| line == "R1"), "{text:?}");
+}

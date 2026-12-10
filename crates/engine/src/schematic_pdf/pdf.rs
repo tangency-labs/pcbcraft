@@ -107,7 +107,7 @@ impl Page {
     }
 
     /// Measure a single line with the same advances used in the emitted font.
-    pub(super) fn text_width(&mut self, height: f64, text: &str) -> Result<f64, PdfError> {
+    pub(crate) fn text_width(&mut self, height: f64, text: &str) -> Result<f64, PdfError> {
         let mut width = 0.;
         for c in text.chars() {
             let i = self.code(c)?;

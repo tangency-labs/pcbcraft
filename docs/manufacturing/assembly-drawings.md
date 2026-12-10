@@ -12,15 +12,18 @@ The PDF has one A4 landscape page per side with placed parts, top first. A side
 without parts has no page. Each page has a bookmark and carries:
 
 - every closed Board Outline drawing, cut-outs included;
-- the fabrication outlines of that side's footprints;
+- the fabrication outlines of that side's footprints, including layer artwork on
+  that side's Fabrication layer;
 - each part's reference designator as searchable PDF text, centred on the
   footprint's [assembly label](../libraries/footprint-schema.md#assembly-label) position, at its
-  rotation and size. Text is never printed smaller than 4 pt;
+  rotation and size. A placement without a pinned footprint definition prints it
+  unrotated at the footprint origin, 1 mm high. Text is never printed smaller than 4 pt;
 - with `notes_layer`, every drawing on that User layer, as assembly notes.
 
 The bottom page is the view from below: it is mirrored left to right, and its title
 says **Bottom side, viewed from below (mirrored)**. Reference designators on it still
-read normally. Both pages use the same scale, fitted to the paper.
+read normally. Both pages use the same scale, fitted to the paper with every
+reference designator on it.
 
 Ink is black on white with fixed line weights. The editor theme, layer visibility,
 selection and view do not change the document, and the same board gives the same bytes.
