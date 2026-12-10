@@ -1169,6 +1169,11 @@ fn named_board_layers_and_filters_work_at_both_widths_and_themes() {
             assert!(!h.state().views.active.filters.tracks);
             assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(bottom.as_str()));
             assert!(h.state().views.active.board.hidden_layers.contains(&bottom));
+            let accept = format!("board_layer:{view}:{bottom}:side_offer:accept");
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":accept})).is_ok());
+            click_handle(&mut h, &format!("board_layer:{view}:{bottom}:side_offer:dismiss"));
+            assert!(h.state().views.active.board.side_offer.is_none());
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":accept})).is_err());
 
             let copper = format!("board_layers:{view}:group:copper");
             let color = format!("board_layer:{view}:{bottom}:color");
@@ -3586,7 +3591,7 @@ fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
     assert_eq!(h.state().preferences.theme, crate::ThemeChoice::Light);
     let themed = pcbcraft_chrome::Tokens::get();
     assert_ne!(themed.panel, plain.panel);
-    assert_eq!(themed.canvas, pcbcraft_chrome::Tokens::light().canvas, "the schematic keeps PCBCraft's light canvas");
+    assert_eq!(themed.canvas, themed.backdrop, "the schematic canvas takes the theme's backdrop");
     let followed = pcbcraft_chrome::canvas_scheme::follow_theme(Some(h.state().preferences.theme_id()), false);
     assert!(!followed.dark);
     assert_eq!(*pcbcraft_chrome::canvas_scheme::active(), *followed, "a light theme gets its own light board canvas");
@@ -3604,7 +3609,7 @@ fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
     assert_eq!(h.state().preferences.theme, crate::ThemeChoice::Dark);
     let nord = pcbcraft_chrome::Tokens::get();
     assert_ne!(nord.panel, plain.panel);
-    assert_eq!(nord.canvas, plain.canvas);
+    assert_ne!(nord.canvas, plain.canvas, "the schematic canvas follows the theme");
     assert_eq!(
         *pcbcraft_chrome::canvas_scheme::active(),
         *pcbcraft_chrome::canvas_scheme::follow_theme(Some(h.state().preferences.theme_id()), true)

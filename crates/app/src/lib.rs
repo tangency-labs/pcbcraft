@@ -64,6 +64,7 @@ mod home;
 mod inline_text;
 mod inspection_selection;
 mod issue_report;
+pub mod keymap;
 #[cfg(not(target_arch = "wasm32"))]
 mod kicad_import_ui;
 mod library_editors;
@@ -123,7 +124,7 @@ use schematic_canvas::{Click, PartDrag, SymbolAction, Tool};
 use window_commands::Panel;
 
 use eframe::Frame;
-use egui::{Key, KeyboardShortcut, Modifiers, RichText, Ui};
+use egui::{Key, Modifiers, RichText, Ui};
 use pcbcraft_chrome::{
     MenuItem, Tokens, grid,
     menu::{self, MenuIcon},
@@ -157,43 +158,6 @@ const COMPACT_APP_BAR: f32 = 380.0;
 const ASSISTANT_LAYOUT_KEY: &str = "pcbcraft.assistant.layout";
 #[cfg(not(target_arch = "wasm32"))]
 const ASSISTANT_SETTINGS_KEY: &str = "pcbcraft.assistant.settings";
-
-const COMMAND_Z: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
-const COMMAND_Y: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
-const COMMAND_SHIFT_Z: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z);
-const SELECT_ALL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::A);
-const COMMAND_O: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
-const COMMAND_S: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
-const SAVE_AS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S);
-const COMMAND_N: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
-const COMMAND_Q: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Q);
-const ADD_NET_LABEL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::L);
-const ADD_GLOBAL_LABEL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::L);
-const ADD_POWER: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::P);
-const ADD_SYMBOL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::A);
-const ADD_SHEET: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::S);
-const ADD_HIERARCHICAL_LABEL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::H);
-const ADD_TEXT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::T);
-const POUR_COPPER: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::B);
-const REMOVE_POURS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
-const PLACE_VIA: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::X);
-const ADD_WIRE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::W);
-const ROTATE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::R);
-const MIRROR_HORIZONTAL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::X);
-const MIRROR_VERTICAL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::Y);
-/// KiCad's keys for the next and previous grid: N for finer, Shift+N for coarser.
-const FINER_GRID: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::N);
-const COARSER_GRID: KeyboardShortcut = KeyboardShortcut::new(Modifiers::SHIFT, Key::N);
-const ZOOM_IN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::Plus);
-const ZOOM_IN_UNSHIFTED: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::Equals);
-const ZOOM_OUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::Minus);
-const EDIT_FIELDS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::E);
-const COMMAND_COMMA: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
-/// KiCad's key for switching the display units.
-const SWITCH_UNITS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::U);
-/// Opens command search, the key other editors use for finding a command by name.
-#[cfg(not(target_arch = "wasm32"))]
-const COMMAND_SEARCH: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::K);
 
 /// A browser keeps Ctrl+N and Ctrl+Q for itself, and has no window of ours to quit.
 const IN_BROWSER: bool = cfg!(target_arch = "wasm32");
@@ -264,10 +228,17 @@ fn display_version() -> String {
 
 /// Draw the same right-side utilities in every workspace. Wide windows show the version and
 /// issue-report action, and narrow windows keep the update offer accessible as an icon.
-fn utilities(ui: &mut Ui, width: f32, assistant: Option<(bool, bool)>, update: Option<&str>) -> Utilities {
+fn utilities(
+    ui: &mut Ui,
+    width: f32,
+    assistant: Option<(bool, bool)>,
+    update: Option<&str>,
+    preferences_shortcut: &str,
+    assistant_shortcut: &str,
+) -> Utilities {
     let mut picked = Utilities::default();
     if width >= 950.0 {
-        ui.label(dim(format!("v{}", display_version())));
+        ui.label(shell::dim_in(ui, format!("v{}", display_version())));
         ui.add_space(Tokens::get().space_8);
         if menu::labeled_action(ui, MenuIcon::Bug, "Report a bug").clicked() {
             picked.help = Some(Help::Report);
@@ -293,15 +264,13 @@ fn utilities(ui: &mut Ui, width: f32, assistant: Option<(bool, bool)>, update: O
     }
     #[cfg(target_arch = "wasm32")]
     let _ = update;
-    let shortcut = ui.ctx().format_shortcut(&COMMAND_COMMA);
-    picked.preferences = menu::quick_action(ui, MenuIcon::Settings, "Preferences", &shortcut, true).clicked();
+    picked.preferences = menu::quick_action(ui, MenuIcon::Settings, "Preferences", preferences_shortcut, true).clicked();
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((open, ready)) = assistant {
-        let shortcut = ui.ctx().format_shortcut(&assistant::TOGGLE);
-        picked.assistant = pcbcraft_chrome::assistant::toolbar(ui, open, ready, &shortcut);
+        picked.assistant = pcbcraft_chrome::assistant::toolbar(ui, open, ready, assistant_shortcut);
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = assistant;
+    let _ = (assistant, assistant_shortcut);
     picked
 }
 
@@ -405,6 +374,8 @@ enum Dialog {
     Zone(Box<board_zones::Edit>),
     CopperPour(board_fills::PourDialog),
     ViaNet(Box<board_net_choice::Edit>),
+    /// Nets of the overlapping zones at a refused Via tool click, shown at the placement point.
+    ViaZoneNet(Box<board_net_choice::ZoneChoice>),
     /// Custom tool dimensions and optional reusable presets, independent of board setup.
     RoutingSize(board_presets::Edit),
     /// Board outline corner chamfer preview and commit dialog.
@@ -523,6 +494,7 @@ pub struct PcbApp {
     files: project_files::ProjectFiles,
     file_notice: Option<String>,
     preferences: Preferences,
+    keymap: keymap::Keymap,
     board_appearance: board_appearance::Appearance,
     board_profile_files: board_setup::profile_io::Files,
     routing_presets: board_presets::Presets,
@@ -686,9 +658,6 @@ const WORKSPACES: workspace::Workspaces<'static> = workspace::Workspaces {
     ],
     footer: "Symbol and footprint definitions keep their own histories while schematic and PCB views share the project.",
     native_windows: !IN_BROWSER,
-    #[cfg(not(target_arch = "wasm32"))]
-    search: Some(COMMAND_SEARCH),
-    #[cfg(target_arch = "wasm32")]
     search: None,
 };
 
@@ -717,6 +686,7 @@ impl PcbApp {
         // Home uses custom fonts on its first frame; installing during that frame is too late.
         pcbcraft_chrome::install(&cc.egui_ctx);
         let preferences = cc.storage.and_then(|s| s.get_string(PREFERENCES_KEY)).map(|text| Preferences::parse(&text)).unwrap_or_default();
+        let keymap = cc.storage.and_then(|s| s.get_string(keymap::STORAGE_KEY)).map(|text| keymap::Keymap::parse(&text)).unwrap_or_default();
         let mut views = EditorViews::default();
         views.set_grid_defaults(preferences.schematic_grid_nm, preferences.board_grid_nm);
         views.set_snap_defaults(preferences.schematic_grid_snap, preferences.board_grid_snap);
@@ -734,6 +704,7 @@ impl PcbApp {
             properties_open: true,
             arrangements: arrangements::Arrangements::from_storage(cc.storage.and_then(|storage| storage.get_string(arrangements::STORAGE_KEY))),
             preferences,
+            keymap,
             library_preferences: placement_filters::Settings::parse(cc.storage.and_then(|s| s.get_string(placement_filters::STORAGE_KEY))),
             board_appearance: board_appearance::Appearance::from_storage(
                 cc.storage.and_then(|storage| storage.get_string(board_appearance::STORAGE_KEY)),
@@ -805,6 +776,26 @@ impl PcbApp {
 
     pub fn preferences(&self) -> &Preferences {
         &self.preferences
+    }
+
+    pub fn keymap(&self) -> &keymap::Keymap {
+        &self.keymap
+    }
+
+    pub fn keymap_mut(&mut self) -> &mut keymap::Keymap {
+        &mut self.keymap
+    }
+
+    /// Shortcut hint for the ribbon's Search commands control on desktop; `None` in the browser.
+    pub(crate) fn command_search_shortcut(&self) -> Option<String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Some(self.keymap.display_or_empty(keymap::FILE_COMMAND_SEARCH))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
     }
 
     /// Run a command through the shared session, then discard view state invalidated by it.
@@ -1067,12 +1058,12 @@ impl PcbApp {
     /// Download, while desktop Save As opens the encoding chooser. Preferences and Keyboard
     /// Shortcuts sit above Quit, as in SolidCraft.
     fn file_menu(&mut self, ui: &mut Ui) {
-        let new_shortcut = if IN_BROWSER { String::new() } else { ui.ctx().format_shortcut(&COMMAND_N) };
+        let new_shortcut = if IN_BROWSER { String::new() } else { self.keymap.display_or_empty(keymap::FILE_NEW) };
         if self.command_row(ui, "project.new", "", &new_shortcut, MenuIcon::New) {
             self.new_project(ui.ctx());
         }
         let file_ready = !self.files.busy();
-        let open_shortcut = if IN_BROWSER { String::new() } else { ui.ctx().format_shortcut(&COMMAND_O) };
+        let open_shortcut = if IN_BROWSER { String::new() } else { self.keymap.display_or_empty(keymap::FILE_OPEN) };
         if MenuItem::new("Open…").named("file:open").icon(MenuIcon::Open).shortcut(&open_shortcut).enabled(file_ready).show(ui) {
             self.open_project_file(ui.ctx());
         }
@@ -1088,11 +1079,11 @@ impl PcbApp {
                 self.primary_save(ui.ctx());
             }
         } else {
-            let save_shortcut = ui.ctx().format_shortcut(&COMMAND_S);
+            let save_shortcut = self.keymap.display_or_empty(keymap::FILE_SAVE);
             if MenuItem::new("Save").named("file:save").icon(MenuIcon::Save).shortcut(&save_shortcut).enabled(can_save).show(ui) {
                 self.primary_save(ui.ctx());
             }
-            let save_as_shortcut = ui.ctx().format_shortcut(&SAVE_AS);
+            let save_as_shortcut = self.keymap.display_or_empty(keymap::FILE_SAVE_AS);
             if MenuItem::new("Save As…").named("file:save_as").icon(MenuIcon::Save).shortcut(&save_as_shortcut).enabled(can_save).show(ui) {
                 self.dialog = Dialog::SaveEncoding;
             }
@@ -1124,7 +1115,7 @@ impl PcbApp {
 
         // SolidCraft ends File with Preferences and Keyboard Shortcuts, above Quit.
         menu::separator(ui);
-        let preferences_shortcut = ui.ctx().format_shortcut(&COMMAND_COMMA);
+        let preferences_shortcut = self.keymap.display_or_empty(keymap::FILE_PREFERENCES);
         if MenuItem::new("Preferences…").named("file:preferences").icon(MenuIcon::Settings).shortcut(&preferences_shortcut).show(ui) {
             self.open_preferences();
         }
@@ -1133,13 +1124,13 @@ impl PcbApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let search_shortcut = ui.ctx().format_shortcut(&COMMAND_SEARCH);
+            let search_shortcut = self.keymap.display_or_empty(keymap::FILE_COMMAND_SEARCH);
             if MenuItem::new("Search Commands…").icon(MenuIcon::Search).shortcut(&search_shortcut).show(ui) {
                 self.open_command_search(ui.ctx());
             }
         }
         if !IN_BROWSER {
-            let quit_shortcut = ui.ctx().format_shortcut(&COMMAND_Q);
+            let quit_shortcut = self.keymap.display_or_empty(keymap::FILE_QUIT);
             if MenuItem::new("Quit").named("file:quit").icon(MenuIcon::Close).shortcut(&quit_shortcut).show(ui) {
                 self.request_project_close(ui.ctx());
             }
@@ -1439,6 +1430,8 @@ impl PcbApp {
         let mut home = false;
         let assistant = self.assistant_toolbar();
         let update = self.update_version_owned();
+        let preferences_shortcut = self.keymap.display_or_empty(keymap::FILE_PREFERENCES);
+        let assistant_shortcut = self.keymap.display_or_empty(keymap::ASSISTANT_TOGGLE);
         shell::app_bar(
             ui,
             title,
@@ -1450,15 +1443,15 @@ impl PcbApp {
                 let (save_icon, save_label, save_key) = if IN_BROWSER {
                     (MenuIcon::Download, "Download Project", String::new())
                 } else {
-                    (MenuIcon::Save, "Save Project", ui.ctx().format_shortcut(&COMMAND_S))
+                    (MenuIcon::Save, "Save Project", self.keymap.display_or_empty(keymap::FILE_SAVE))
                 };
                 if menu::quick_action(ui, save_icon, save_label, &save_key, self.can_save_project()).clicked() {
                     self.primary_save(ui.ctx());
                 }
-                for (command, icon, label, key) in
-                    [("edit.undo", MenuIcon::Undo, "Undo", COMMAND_Z), ("edit.redo", MenuIcon::Redo, "Redo", COMMAND_Y)]
+                for (command, icon, label, action_id) in
+                    [("edit.undo", MenuIcon::Undo, "Undo", keymap::EDIT_UNDO), ("edit.redo", MenuIcon::Redo, "Redo", keymap::EDIT_REDO)]
                 {
-                    let shortcut = ui.ctx().format_shortcut(&key);
+                    let shortcut = self.keymap.display_or_empty(action_id);
                     if menu::quick_action(ui, icon, label, &shortcut, self.session.available(command)).clicked() {
                         self.run(command, &Value::Null);
                         self.repaint_editors(ui.ctx());
@@ -1466,7 +1459,7 @@ impl PcbApp {
                 }
             },
             |_| {},
-            |ui, width| picked = utilities(ui, width, assistant, update.as_deref()),
+            |ui, width| picked = utilities(ui, width, assistant, update.as_deref(), &preferences_shortcut, &assistant_shortcut),
         );
         self.apply_utilities(ui.ctx(), picked);
         if home {
@@ -1521,7 +1514,7 @@ impl PcbApp {
     /// it asks for. Every workspace calls this, so the toolbar toggle works wherever it shows.
     #[cfg(not(target_arch = "wasm32"))]
     fn host_assistant(&mut self, ctx: &egui::Context, workspace: Option<egui::Rect>, can_edit: bool, has_document: bool) {
-        self.assistant.show(ctx, workspace, &self.session, can_edit, has_document);
+        self.assistant.show(ctx, workspace, &self.session, can_edit, has_document, &self.keymap);
         self.serve_chat(ctx);
         if let Some(request) = self.assistant.take_settings_request() {
             self.open_assistant_settings(request);
@@ -1540,17 +1533,21 @@ impl PcbApp {
         };
     }
 
-    /// Route the Assistant toggle and report whether its chat owns the canvas keys.
+    /// Route the Assistant toggle and report whether its chat owns the canvas keys. Exact
+    /// bindings on the actions in `ignore` (those the current workspace never dispatches) do not
+    /// block modifier-tolerant matching of the Assistant chords.
     #[cfg(not(target_arch = "wasm32"))]
-    fn assistant_shortcuts(&mut self, ctx: &egui::Context) -> bool {
+    fn assistant_shortcuts(&mut self, ctx: &egui::Context, ignore: &[&str]) -> bool {
         if !matches!(self.dialog, Dialog::None) || !self.assistant.enabled() {
             return false;
         }
-        if ctx.input_mut(|input| input.consume_shortcut(&assistant::TOGGLE)) {
+        // A plain-key toggle binding never takes a key from a focused text editor; the default
+        // command chord still toggles while editing.
+        if self.keymap.consume_unless_typing_ignoring(ctx, keymap::ASSISTANT_TOGGLE, ctx.egui_wants_keyboard_input(), ignore) {
             self.toggle_assistant(ctx);
             return true;
         }
-        !self.home && self.assistant.shortcuts(ctx)
+        !self.home && self.assistant.shortcuts(ctx, &self.keymap, ignore)
     }
 
     /// Render task-oriented tabs for the focused workspace, preserving stable saved slots.
@@ -1574,13 +1571,14 @@ impl PcbApp {
             active: false,
             menu_check: None,
         }];
+        let search = self.command_search_shortcut();
         let response = workspace::ribbon_with_controls(
             ui,
             current.title(),
             tabs,
             &mut tab,
             workspace::RibbonLayout {
-                workspaces: workspace::Workspaces { entries: &entries, ..WORKSPACES },
+                workspaces: workspace::Workspaces { entries: &entries, search: search.as_deref(), ..WORKSPACES },
                 quick: &quick,
                 pinned_fields: if board { if self.views.active.board.tracks.via_tool { 4 } else { 3 } } else { 0 },
                 controls_label: "Layer & sizes",
@@ -1956,7 +1954,7 @@ impl PcbApp {
         let mut grid_changed = false;
         let mut unit = self.preferences.units;
         let pointer = self.pointer.filter(|_| grid_view.is_some());
-        let units_shortcut = ui.ctx().format_shortcut(&SWITCH_UNITS);
+        let units_shortcut = self.keymap.display_or_empty(keymap::VIEW_SWITCH_UNITS);
         let mut board_status =
             self.session.project().and_then(|project| self.views.active.board.target.and_then(|target| project.board_view(target))).and_then(
                 |board| {
@@ -2385,6 +2383,7 @@ impl PcbApp {
                             &self.views.active.schematic.wire_draft,
                             &label,
                             edited.as_ref(),
+                            &self.keymap,
                         );
                         self.show_inline_text(ui, project);
                         return click;
@@ -2765,18 +2764,14 @@ impl PcbApp {
             && !ctx.text_edit_focused()
         {
             let routing = self.views.active.board.tracks.routing();
-            let page_keys = Modifiers { ctrl: routing && ctx.input(|i| i.modifiers.ctrl), ..Modifiers::NONE };
             let layer_direction = ctx.input_mut(|input| {
-                if input.consume_key(page_keys, Key::PageUp) {
+                if self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_FRONT_LAYER, routing) {
                     Some("front")
-                } else if input.consume_key(page_keys, Key::PageDown) {
+                } else if self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_BACK_LAYER, routing) {
                     Some("back")
-                } else if input.consume_key(Modifiers::NONE, Key::Plus)
-                    || input.consume_key(Modifiers::SHIFT, Key::Plus)
-                    || input.consume_key(Modifiers::SHIFT, Key::Equals)
-                {
+                } else if self.keymap.consume_in_input(input, keymap::BOARD_NEXT_LAYER) {
                     Some("next")
-                } else if input.consume_key(Modifiers::NONE, Key::Minus) {
+                } else if self.keymap.consume_in_input(input, keymap::BOARD_PREV_LAYER) {
                     Some("previous")
                 } else {
                     None
@@ -2838,12 +2833,18 @@ impl PcbApp {
             self.repaint_editors(ctx);
             return;
         }
-        let pressed = |shortcut: &KeyboardShortcut| ctx.input_mut(|i| i.consume_shortcut(shortcut));
         // + and - step the sheet zoom; on a board they already change the active layer, as in
         // KiCad. = is the unshifted + key on many keyboards.
         let sheet = self.views.active.workspace == Workspace::Schematic && !self.views.active.auxiliary();
         if !self.home && !assistant_keys && sheet && !egui::Popup::is_any_open(ctx) {
-            let steps = i32::from(pressed(&ZOOM_IN) || pressed(&ZOOM_IN_UNSHIFTED)) - i32::from(pressed(&ZOOM_OUT));
+            let steps = ctx.input_mut(|i| {
+                let zoom_in = i.consume_key(Modifiers::NONE, Key::Plus)
+                    || i.consume_key(Modifiers::SHIFT, Key::Plus)
+                    || i.consume_key(Modifiers::NONE, Key::Equals)
+                    || i.consume_key(Modifiers::SHIFT, Key::Equals);
+                let zoom_out = i.consume_key(Modifiers::NONE, Key::Minus);
+                i32::from(zoom_in) - i32::from(zoom_out)
+            });
             if steps != 0 {
                 self.views.active.camera.zoom_step(steps);
             }
@@ -2882,8 +2883,13 @@ impl PcbApp {
             let board = &self.views.active.board;
             let backspace_deletes =
                 !board.tracks.tool && board.zones.tool != Some(board_drawing::Tool::Lines) && board.drawing.tool != Some(board_drawing::Tool::Lines);
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete) || (backspace_deletes && i.consume_key(Modifiers::NONE, Key::Backspace)))
-            {
+            // A Delete/Backspace chord bound to an action that runs here (Shift+Delete, say) stays for
+            // that action's own dispatch below.
+            let board_actions = keymap::active_in(keymap::Scope::Board);
+            if ctx.input_mut(|i| {
+                self.keymap.consume_unbound_key(i, Key::Delete, &board_actions)
+                    || (backspace_deletes && self.keymap.consume_unbound_key(i, Key::Backspace, &board_actions))
+            }) {
                 if !board_clipboard::busy(&self.views.active.board) {
                     self.delete_board_items();
                 } else if !self.views.active.board.tracks.selected.is_empty() {
@@ -2894,27 +2900,27 @@ impl PcbApp {
                     self.views.active.board.drawing.delete_requested = true;
                 }
             }
-            if pressed(&SELECT_ALL) && !board_clipboard::busy(&self.views.active.board) {
+            if !board_clipboard::busy(&self.views.active.board) && self.keymap.consume(ctx, keymap::EDIT_SELECT_ALL) {
                 self.select_all_board();
             }
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::X)) {
+            if self.keymap.consume(ctx, keymap::BOARD_ROUTE) {
                 self.start_route();
             }
             if !self.views.active.board.editing_footprint() {
-                if pressed(&REMOVE_POURS) {
+                if self.keymap.consume(ctx, keymap::BOARD_REMOVE_POURS) {
                     self.unfill_zones(ctx);
-                } else if pressed(&POUR_COPPER) {
+                } else if self.keymap.consume(ctx, keymap::BOARD_POUR_COPPER) {
                     self.refill_zones(ctx);
                 }
             }
-            if pressed(&PLACE_VIA) {
+            if self.keymap.consume(ctx, keymap::BOARD_VIA) {
                 self.start_via();
             }
-            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::M)) {
+            if self.keymap.consume(ctx, keymap::BOARD_MEASURE) {
                 self.start_measure();
             }
-            self.views.active.board.tracks.connected_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::U));
-            self.views.active.board.tracks.drag_segment_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::D));
+            self.views.active.board.tracks.connected_requested = self.keymap.consume(ctx, keymap::BOARD_SELECT_CONNECTED);
+            self.views.active.board.tracks.drag_segment_requested = self.keymap.consume(ctx, keymap::BOARD_DRAG_TRACK);
             if self.views.active.board.tracks.tool {
                 let tracks = &mut self.views.active.board.tracks;
                 tracks.finish_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Enter));
@@ -2930,49 +2936,52 @@ impl PcbApp {
                 self.views.active.board.drawing.finish_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
                 self.views.active.board.drawing.backspace_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace));
             }
-            self.views.active.board.move_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::M));
-            self.views.active.board.flip_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F));
-            self.views.active.board.net_highlight_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backtick));
-            self.views.active.board.rotate_requested = if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::R)) {
+            self.views.active.board.move_requested = self.keymap.consume(ctx, keymap::BOARD_MOVE);
+            self.views.active.board.flip_requested = self.keymap.consume(ctx, keymap::BOARD_FLIP);
+            self.views.active.board.net_highlight_requested = self.keymap.consume(ctx, keymap::VIEW_HIGHLIGHT_NET);
+            self.views.active.board.rotate_requested = if self.keymap.consume(ctx, keymap::BOARD_ROTATE_CW) {
                 270
-            } else if pressed(&ROTATE) {
+            } else if self.keymap.consume(ctx, keymap::BOARD_ROTATE_CCW) {
                 90
             } else {
                 0
             };
-            if pressed(&COARSER_GRID) {
+            if self.keymap.consume(ctx, keymap::VIEW_GRID_COARSER) {
                 self.cycle_grid(false);
-            } else if pressed(&FINER_GRID) {
+            } else if self.keymap.consume(ctx, keymap::VIEW_GRID_FINER) {
                 self.cycle_grid(true);
             }
         } else if !assistant_keys && !egui::Popup::is_any_open(ctx) {
-            if self.views.active.workspace == Workspace::Schematic && self.views.active.schematic.tool.is_none() && pressed(&SELECT_ALL) {
+            if self.views.active.workspace == Workspace::Schematic
+                && self.views.active.schematic.tool.is_none()
+                && self.keymap.consume(ctx, keymap::EDIT_SELECT_ALL)
+            {
                 self.select_all_schematic();
             }
-            if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::Backspace)) {
+            if self.keymap.consume(ctx, keymap::SCHEMATIC_LEAVE_SHEET) {
                 self.leave_sheet();
                 return;
             }
-            if pressed(&ADD_GLOBAL_LABEL) {
+            if self.keymap.consume(ctx, keymap::SCHEMATIC_ADD_GLOBAL_LABEL) {
                 self.begin_net_label(pcbcraft_engine::net_labels::Style::Global);
                 return;
             }
-            if pressed(&ADD_NET_LABEL) {
+            if self.keymap.consume(ctx, keymap::SCHEMATIC_ADD_LOCAL_LABEL) {
                 self.begin_net_label(pcbcraft_engine::net_labels::Style::Local);
                 return;
             }
-            if pressed(&ADD_POWER) {
+            if self.keymap.consume(ctx, keymap::SCHEMATIC_ADD_POWER) {
                 self.parts.focus_power();
                 return;
             }
-            if pressed(&ADD_HIERARCHICAL_LABEL) {
+            if self.keymap.consume(ctx, keymap::SCHEMATIC_ADD_HIERARCHICAL_LABEL) {
                 self.begin_hierarchy(hierarchy::Kind::Label);
             }
-            if pressed(&ADD_TEXT) {
+            if self.keymap.consume(ctx, keymap::SCHEMATIC_ADD_TEXT) {
                 self.begin_text();
                 return;
             }
-            if pressed(&ADD_SHEET) {
+            if self.keymap.consume(ctx, keymap::SCHEMATIC_ADD_SHEET) {
                 self.begin_hierarchy(hierarchy::Kind::Sheet);
             }
             self.consume_inspection_edit_keys(ctx);
@@ -2980,7 +2989,19 @@ impl PcbApp {
                 self.views.active.schematic.selection.single_net_label().is_some() || self.views.active.schematic.selection.single_text().is_some();
             let selected_hierarchy = self.views.active.schematic.selected_hierarchy.is_some();
             let hierarchy_hovered = self.views.active.schematic.selection.len() <= 1
-                && ctx.input(|i| [Key::E, Key::Delete, Key::Backspace, Key::R, Key::M, Key::X, Key::Y].into_iter().any(|key| i.key_pressed(key)))
+                && ctx.input(|i| {
+                    i.key_pressed(Key::Delete)
+                        || i.key_pressed(Key::Backspace)
+                        || [
+                            keymap::SCHEMATIC_EDIT,
+                            keymap::SCHEMATIC_ROTATE,
+                            keymap::SCHEMATIC_MOVE,
+                            keymap::SCHEMATIC_MIRROR_X,
+                            keymap::SCHEMATIC_MIRROR_Y,
+                        ]
+                        .into_iter()
+                        .any(|action| self.keymap.matches(action, i))
+                })
                 && self.views.active.snapshot(&self.session).is_some_and(|project| {
                     selected_net_label
                         || selected_hierarchy
@@ -3019,16 +3040,16 @@ impl PcbApp {
             {
                 self.delete_selection();
             }
-            if !hierarchy_hovered && self.views.active.schematic.tool.is_none() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::M)) {
+            if !hierarchy_hovered && self.views.active.schematic.tool.is_none() && self.keymap.consume(ctx, keymap::SCHEMATIC_MOVE) {
                 self.views.active.schematic.move_requested = true;
             }
-            if self.views.active.schematic.tool.is_none() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::D)) {
+            if self.views.active.schematic.tool.is_none() && self.keymap.consume(ctx, keymap::SCHEMATIC_DATASHEET) {
                 self.views.active.schematic.datasheet_requested = true;
             }
             if !matches!(self.views.active.schematic.tool, Some(Tool::NetLabel { .. } | Tool::Text { .. }))
                 && (!hierarchy_hovered
                     || matches!(self.views.active.schematic.tool, Some(Tool::PlaceSymbol { .. } | Tool::Move { .. } | Tool::Field { .. })))
-                && pressed(&ROTATE)
+                && self.keymap.consume(ctx, keymap::SCHEMATIC_ROTATE)
             {
                 if let Some(Tool::PlaceSymbol { turns, .. }) = &mut self.views.active.schematic.tool {
                     *turns = (*turns + 1) % 4;
@@ -3043,46 +3064,46 @@ impl PcbApp {
             // X/Y reflect the hovered or selected symbol across its center without changing which
             // pins are attached. Placement and move tools own orientation while they are active.
             if !hierarchy_hovered && self.views.active.schematic.tool.is_none() {
-                if pressed(&MIRROR_HORIZONTAL) {
+                if self.keymap.consume(ctx, keymap::SCHEMATIC_MIRROR_X) {
                     self.views.active.schematic.mirror_requested = Some(pcbcraft_engine::schematic::MirrorAxis::Horizontal);
-                } else if pressed(&MIRROR_VERTICAL) {
+                } else if self.keymap.consume(ctx, keymap::SCHEMATIC_MIRROR_Y) {
                     self.views.active.schematic.mirror_requested = Some(pcbcraft_engine::schematic::MirrorAxis::Vertical);
                 }
             }
-            if !hierarchy_hovered && self.views.active.schematic.tool.is_none() && pressed(&EDIT_FIELDS) {
+            if !hierarchy_hovered && self.views.active.schematic.tool.is_none() && self.keymap.consume(ctx, keymap::SCHEMATIC_EDIT) {
                 self.views.active.schematic.edit_requested = true;
             }
             // Shift+N first: an unshifted pattern also matches a shifted key.
-            if pressed(&COARSER_GRID) {
+            if self.keymap.consume(ctx, keymap::VIEW_GRID_COARSER) {
                 self.cycle_grid(false);
-            } else if pressed(&FINER_GRID) {
+            } else if self.keymap.consume(ctx, keymap::VIEW_GRID_FINER) {
                 self.cycle_grid(true);
             }
-            if pressed(&ADD_SYMBOL) && self.session.available(PLACE_SYMBOL) {
+            if self.session.available(PLACE_SYMBOL) && self.keymap.consume(ctx, keymap::SCHEMATIC_ADD_SYMBOL) {
                 self.parts.focus_search();
             }
-            if pressed(&ADD_WIRE) && self.session.available(CONNECT_PINS) {
+            if self.session.available(CONNECT_PINS) && self.keymap.consume(ctx, keymap::SCHEMATIC_DRAW_WIRE) {
                 self.begin_wire();
             }
         }
-        // Ctrl+Shift+Z also redoes. Read it before Undo: an unshifted pattern also matches a shifted key.
-        let redo = pressed(&COMMAND_SHIFT_Z);
-        if pressed(&COMMAND_Z) && self.session.available("edit.undo") {
+        // Check Redo before Undo so a shifted Redo chord (Ctrl+Shift+Z) wins over Undo.
+        let redo = self.keymap.consume(ctx, keymap::EDIT_REDO);
+        if self.keymap.consume(ctx, keymap::EDIT_UNDO) && self.session.available("edit.undo") {
             self.run("edit.undo", &Value::Null);
             self.repaint_editors(ctx);
         }
-        if (redo || pressed(&COMMAND_Y)) && self.session.available("edit.redo") {
+        if (redo || self.keymap.consume(ctx, keymap::EDIT_REDO)) && self.session.available("edit.redo") {
             self.run("edit.redo", &Value::Null);
             self.repaint_editors(ctx);
         }
-        if pressed(&COMMAND_COMMA) {
+        if self.keymap.consume(ctx, keymap::FILE_PREFERENCES) {
             self.open_preferences();
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if pressed(&COMMAND_SEARCH) {
+        if self.keymap.consume(ctx, keymap::FILE_COMMAND_SEARCH) {
             self.open_command_search(ctx);
         }
-        if pressed(&SWITCH_UNITS) {
+        if self.keymap.consume(ctx, keymap::VIEW_SWITCH_UNITS) {
             self.preferences.units = self.preferences.units.toggled();
         }
         self.project_file_shortcuts(ctx);
@@ -3091,24 +3112,23 @@ impl PcbApp {
     /// Handle desktop File menu shortcuts without granting project canvas or history shortcuts.
     /// Callers check focus and modal input ownership before dispatching.
     fn project_file_shortcuts(&mut self, ctx: &egui::Context) {
-        let pressed = |shortcut: &KeyboardShortcut| ctx.input_mut(|i| i.consume_shortcut(shortcut));
         if !IN_BROWSER {
             if !self.files.busy() {
-                if pressed(&COMMAND_O) {
+                if self.keymap.consume(ctx, keymap::FILE_OPEN) {
                     self.open_project_file(ctx);
                 }
                 if self.session.project().is_some() {
-                    if pressed(&SAVE_AS) {
+                    if self.keymap.consume(ctx, keymap::FILE_SAVE_AS) {
                         self.dialog = Dialog::SaveEncoding;
-                    } else if pressed(&COMMAND_S) {
+                    } else if self.keymap.consume(ctx, keymap::FILE_SAVE) {
                         self.save_project_file(None, ctx);
                     }
                 }
             }
-            if pressed(&COMMAND_N) {
+            if self.keymap.consume(ctx, keymap::FILE_NEW) {
                 self.new_project(ctx);
             }
-            if pressed(&COMMAND_Q) {
+            if self.keymap.consume(ctx, keymap::FILE_QUIT) {
                 self.request_project_close(ctx);
             }
         }
@@ -3131,6 +3151,7 @@ impl PcbApp {
             Dialog::Zone(edit) => self.zone_dialog(ctx, *edit),
             Dialog::CopperPour(pour) => self.copper_pour_dialog(ctx, pour),
             Dialog::ViaNet(edit) => self.via_net_dialog(ctx, *edit),
+            Dialog::ViaZoneNet(choice) => self.via_zone_net_menu(ctx, *choice),
             Dialog::None => {}
             Dialog::Arrangement(edit) => self.arrangement_dialog(ctx, edit),
             Dialog::Name { command: id, mut text, mut error, mut focused } => {
@@ -3262,12 +3283,17 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::CommandSearch(search) => self.command_search_dialog(ctx, search),
             Dialog::Preferences(mut window) => {
-                let shortcuts = shortcut_list(ctx, self.preferences.navigation);
                 #[cfg(not(target_arch = "wasm32"))]
-                let outcome =
-                    window.show(ctx, &mut self.preferences, &shortcuts, &mut self.library_preferences, self.session.libraries(), &mut self.assistant);
+                let outcome = window.show(
+                    ctx,
+                    &mut self.preferences,
+                    &self.keymap,
+                    &mut self.library_preferences,
+                    self.session.libraries(),
+                    &mut self.assistant,
+                );
                 #[cfg(target_arch = "wasm32")]
-                let outcome = window.show(ctx, &mut self.preferences, &shortcuts, &mut self.library_preferences, self.session.libraries());
+                let outcome = window.show(ctx, &mut self.preferences, &self.keymap, &mut self.library_preferences, self.session.libraries());
                 if std::mem::take(&mut window.import_theme) {
                     self.start_theme_import(ctx, window.session());
                 }
@@ -3845,7 +3871,7 @@ impl PcbApp {
             && !self.project_action_pending()
             && ctx.input(|input| input.focused)
             && !ctx.egui_wants_keyboard_input()
-            && ctx.input_mut(|input| input.consume_shortcut(&COMMAND_SEARCH))
+            && self.keymap.consume_ignoring(&ctx, keymap::FILE_COMMAND_SEARCH, &keymap::inactive_outside_editors())
         {
             self.open_command_search(&ctx);
         }
@@ -3867,7 +3893,7 @@ impl PcbApp {
         let was_home = self.home;
         self.pointer = self.pointer_next.take();
         #[cfg(not(target_arch = "wasm32"))]
-        let assistant_keys = main && self.assistant_shortcuts(&ctx);
+        let assistant_keys = main && self.assistant_shortcuts(&ctx, &[]);
         #[cfg(target_arch = "wasm32")]
         let assistant_keys = false;
         if main || (!self.home && !had_dialog) {
@@ -3941,108 +3967,6 @@ fn pointer_on_canvas(ui: &Ui, camera: &schematic_canvas::Camera) -> Option<pcbcr
     ui.rect_contains_pointer(rect).then(|| camera.snap(pointer, rect))
 }
 
-/// The keys the window answers to, as (section, action, keys), for the Shortcuts page.
-/// Browser builds leave out the shortcuts the browser keeps for itself. The View rows follow
-/// `navigation`: a panning wheel is listed under Pan with Ctrl/⌘+wheel under Zoom, and the
-/// Pan row is omitted only when no wheel or drag gesture pans.
-fn shortcut_list(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static str, &'static str, String)> {
-    let key = |shortcut: &KeyboardShortcut| ctx.format_shortcut(shortcut);
-    let mut list = Vec::new();
-    if !IN_BROWSER {
-        list.push(("Project", "New project", key(&COMMAND_N)));
-        list.push(("Project", "Open project", key(&COMMAND_O)));
-        list.push(("Project", "Save project", key(&COMMAND_S)));
-        list.push(("Project", "Save project as", key(&SAVE_AS)));
-    }
-    list.push(("Project", "Preferences", key(&COMMAND_COMMA)));
-    #[cfg(not(target_arch = "wasm32"))]
-    list.push(("Project", "Search commands", key(&COMMAND_SEARCH)));
-    if !IN_BROWSER {
-        list.push(("Project", "Quit", key(&COMMAND_Q)));
-    }
-    list.push(("Edit", "Undo", key(&COMMAND_Z)));
-    list.push(("Edit", "Redo", key(&COMMAND_Y)));
-    list.push(("Edit", "Redo", key(&COMMAND_SHIFT_Z)));
-    list.push(("Edit", "Select all", key(&SELECT_ALL)));
-    list.push(("Schematic", "Add symbol", key(&ADD_SYMBOL)));
-    list.push(("Schematic", "Place hierarchical sheet", key(&ADD_SHEET)));
-    list.push(("Schematic", "Place local label", key(&ADD_NET_LABEL)));
-    list.push(("Schematic", "Place global label", key(&ADD_GLOBAL_LABEL)));
-    list.push(("Schematic", "Place power/ground", key(&ADD_POWER)));
-    list.push(("Schematic", "Place hierarchical label", key(&ADD_HIERARCHICAL_LABEL)));
-    list.push(("Schematic", "Place text", key(&ADD_TEXT)));
-    list.push(("Schematic", "Draw wire", key(&ADD_WIRE)));
-    list.push(("Schematic", "Mark pin or wire end no connect", "Q".to_owned()));
-    list.push(("Schematic", "Disconnect and move symbol", "M".to_owned()));
-    list.push(("Schematic", "Grab connected symbol or wire", "G".to_owned()));
-    list.push(("Schematic", "Rotate symbol or hovered field", key(&ROTATE)));
-    list.push(("Schematic", "Open component datasheet", "D".to_owned()));
-    list.push(("Schematic", "Edit the selected symbol's fields", key(&EDIT_FIELDS)));
-    list.push(("Schematic", "Delete selected items or segment", "Del".to_owned()));
-    list.push(("Schematic", "Cancel the current tool", "Esc".to_owned()));
-    list.push(("PCB Layout", "Delete selected items", "Del or Backspace".to_owned()));
-    list.push(("PCB Layout", "Move footprint", "M or left drag".to_owned()));
-    list.push(("PCB Layout", "Move reference designator", "M or left drag over the reference".to_owned()));
-    list.push(("PCB Layout", "Rotate footprint counterclockwise", "R".to_owned()));
-    list.push(("PCB Layout", "Rotate footprint clockwise", "Shift+R".to_owned()));
-    list.push(("PCB Layout", "Flip footprint to the other side", "F".to_owned()));
-    list.push(("PCB Layout", "Cancel placement", "Esc or right click".to_owned()));
-    list.push(("PCB Layout", "Route track", "X".to_owned()));
-    list.push(("PCB Layout", "Bypass the routing grid", "Hold Ctrl".to_owned()));
-    list.push(("PCB Layout", "Pour copper", key(&POUR_COPPER)));
-    list.push(("PCB Layout", "Remove pours", key(&REMOVE_POURS)));
-    list.push(("PCB Layout", "Place via", key(&PLACE_VIA)));
-    list.push(("PCB Layout", "Measure distance", "Ctrl+Shift+M".to_owned()));
-    list.push(("PCB Layout", "Select connected copper", "U".to_owned()));
-    list.push(("PCB Layout", "Cycle overlapping items under the pointer", "Shift+Space".to_owned()));
-    list.push(("PCB Layout", "Drag a track segment, keeping it attached", "D".to_owned()));
-    list.push(("PCB Layout", "Highlight the net under the pointer", "`".to_owned()));
-    list.push(("PCB Layout", "Move selected PCB group", "M".to_owned()));
-    list.push(("PCB Layout", "Nudge selection one grid step", "Arrows or Ctrl+Arrows".to_owned()));
-    list.push(("PCB Layout", "Nudge selection ten grid steps", "Shift+Arrows or Ctrl+Shift+Arrows".to_owned()));
-    list.push(("PCB Layout", "Nudge selection one tenth of a grid step", "Alt+Arrows".to_owned()));
-    list.push(("PCB Layout", "Flip track posture", "/".to_owned()));
-    list.push(("PCB Layout", "Place next section", "Shift+Click".to_owned()));
-    list.push(("PCB Layout", "Place via and switch layer while routing", "V".to_owned()));
-    list.push(("PCB Layout", "Via to front or back copper while routing", "PgUp / PgDn".to_owned()));
-    list.push(("PCB Layout", "Finish track", "Click a pad, double-click or Enter".to_owned()));
-    list.push(("PCB Layout", "Remove last track vertex", "Backspace".to_owned()));
-    list.push(("PCB Layout", "Next layer", "+".to_owned()));
-    list.push(("PCB Layout", "Previous layer", "−".to_owned()));
-    list.push(("PCB Layout", "Front copper layer", "PgUp".to_owned()));
-    list.push(("PCB Layout", "Back copper layer", "PgDn".to_owned()));
-    // In Pan scroll mode the plain wheel pans and only the command-modified wheel zooms.
-    let wheel_pans = navigation.scroll == ScrollAction::Pan;
-    let mut pan_keys: Vec<&str> = Vec::new();
-    if wheel_pans {
-        pan_keys.push("mouse wheel");
-    }
-    if !navigation.middle_drag_zoom {
-        pan_keys.push("middle-button drag");
-    }
-    if navigation.right_drag_pan {
-        pan_keys.push("right-button drag");
-    }
-    let zoom_wheel = if wheel_pans {
-        let command = if ctx.os() == egui::os::OperatingSystem::Mac { "⌘" } else { "Ctrl" };
-        format!("{command}+mouse wheel")
-    } else {
-        "Mouse wheel".to_owned()
-    };
-    let zoom_keys = if navigation.middle_drag_zoom { format!("{zoom_wheel} or middle-button drag") } else { zoom_wheel };
-    list.push(("View", "Zoom", zoom_keys));
-    list.push(("Schematic", "Zoom in", "+".to_owned()));
-    list.push(("Schematic", "Zoom out", "-".to_owned()));
-    if !pan_keys.is_empty() {
-        list.push(("View", "Pan", pan_keys.join(" or ")));
-    }
-    list.push(("View", "Finer grid", key(&FINER_GRID)));
-    list.push(("View", "Coarser grid", key(&COARSER_GRID)));
-    list.push(("View", "Switch units", key(&SWITCH_UNITS)));
-    list.push(("View", "Back from Home", "Esc".to_owned()));
-    list
-}
-
 impl eframe::App for PcbApp {
     /// Deliver authenticated synthetic input before egui builds its pointer/keyboard state.
     #[cfg(not(target_arch = "wasm32"))]
@@ -4064,6 +3988,7 @@ impl eframe::App for PcbApp {
     fn ui(&mut self, ui: &mut Ui, frame: &mut Frame) {
         self.frame_cpu_ms = frame.info().cpu_usage.map_or(0.0, |seconds| f64::from(seconds) * 1000.0);
         let before = self.preferences.clone();
+        let previous_keymap = self.keymap.clone();
         let previous_libraries = self.library_preferences.clone();
         self.frame_inner(ui, !IN_BROWSER);
         #[cfg(not(target_arch = "wasm32"))]
@@ -4072,6 +3997,7 @@ impl eframe::App for PcbApp {
             frame.retire_root_window();
         }
         let changed = self.preferences != before
+            || self.keymap != previous_keymap
             || self.library_preferences != previous_libraries
             || self.board_appearance.dirty
             || self.routing_presets.dirty
@@ -4101,6 +4027,7 @@ impl eframe::App for PcbApp {
             storage.set_string(arrangements::STORAGE_KEY, text);
         }
         storage.set_string(PREFERENCES_KEY, self.preferences.to_text());
+        storage.set_string(keymap::STORAGE_KEY, self.keymap.to_text());
         storage.set_string(placement_filters::STORAGE_KEY, serde_json::to_string(&self.library_preferences).unwrap_or_default());
         if let Some(text) = self.routing_presets.storage_text() {
             storage.set_string(board_presets::STORAGE_KEY, text);

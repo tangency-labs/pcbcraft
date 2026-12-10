@@ -52,6 +52,27 @@ impl PcbApp {
         Ok(())
     }
 
+    /// Collapse or expand the bound window's card for `panel`, as its header toggle does. Browser
+    /// and Properties use the focused view's workspace card; the Net Inspector belongs to the
+    /// window. Definition views and the Parts Catalog fail without changing state.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_panel_collapsed(&mut self, panel: Panel, collapsed: bool) -> Result<(), String> {
+        if self.views.active.auxiliary() {
+            return Err("Card collapse requires a project view".into());
+        }
+        let board = self.views.active.workspace == crate::Workspace::Board;
+        match panel {
+            Panel::Browser if board => self.views.active.board.browser_collapsed = collapsed,
+            Panel::Browser => self.browser.collapsed = collapsed,
+            Panel::Properties if board => self.views.active.board.properties_collapsed = collapsed,
+            Panel::Properties => self.views.active.schematic.properties.collapsed = collapsed,
+            Panel::Nets => self.net_inspector.collapsed = collapsed,
+            Panel::Filters => self.views.active.filters_collapsed = collapsed,
+            Panel::Parts => return Err("The Parts Catalog has no card to collapse; use window.set_catalog_mode".into()),
+        }
+        Ok(())
+    }
+
     /// Whether the bound window shows `panel`; parked filter choices in definition views are hidden.
     pub(super) fn panel_open(&self, panel: Panel) -> bool {
         match panel {
@@ -1343,6 +1364,12 @@ mod live {
             params: &[VIEW, Param { name: "visible", summary: "Use personal net colors", required: true, kind: Kind::Bool }],
         },
         WindowCommand {
+            id: "view.set_dim_inactive_layers",
+            title: "Dim Inactive Layers",
+            summary: "Dim copper that is not on the active layer in one PCB view, as the Layers card does. Dimmed copper stays visible and selectable; project data and undo are unchanged.",
+            params: &[VIEW, Param { name: "dim", summary: "Dim copper off the active layer", required: true, kind: Kind::Bool }],
+        },
+        WindowCommand {
             id: "view.set_net_color",
             title: "Net Color",
             summary: "Set or reset a personal color for an active persistent net's zones and connected copper on a board.",
@@ -1527,11 +1554,12 @@ mod live {
         WindowCommand {
             id: "window.set_panel",
             title: "Show Panel",
-            summary: "Show or hide the Browser, Parts Catalog, Net Inspector, Properties or the focused view’s Selection filters card.",
+            summary: "Show, hide, collapse or expand the Browser, Parts Catalog, Net Inspector, Properties or the focused view’s Selection filters card. Give `open`, `collapsed` or both; the Parts Catalog cannot collapse.",
             params: &[
                 WINDOW,
                 Param { name: "panel", summary: "Which panel", required: true, kind: Kind::Choice(PANELS) },
-                Param { name: "open", summary: "Whether it shows", required: true, kind: Kind::Bool },
+                setting("open", "Whether it shows", Kind::Bool),
+                setting("collapsed", "Whether the focused view's card is folded to its header", Kind::Bool),
             ],
         },
         WindowCommand {
@@ -2018,6 +2046,21 @@ mod live {
         }
     }
 
+    /// The header state of a window's collapsible cards, for its focused view as `window.set_panel`
+    /// addresses them; null while a definition view has focus.
+    fn panels_collapsed(app: &PcbApp, focused: ViewId, panels: &crate::editor_windows::HostPanels) -> Value {
+        let Some(view) = app.views.view(focused).filter(|view| !view.auxiliary()) else {
+            return Value::Null;
+        };
+        let board = view.workspace == Workspace::Board;
+        json!({
+            "browser": if board { view.board.browser_collapsed } else { panels.browser_collapsed },
+            "nets": panels.nets_collapsed,
+            "properties": if board { view.board.properties_collapsed } else { view.schematic.properties.collapsed },
+            "selection_filters": view.filters_collapsed,
+        })
+    }
+
     /// The editor's windows, visible views, panels and settings, with the IDs window commands
     /// take. Parked views of a collapsed split are not listed; they return when it reopens.
     /// Report inline text editing, dialogs and file operations that can hold live commands.
@@ -2049,6 +2092,7 @@ mod live {
                     "split": host.split(),
                     "panels": {"browser": panels.browser, "parts": panels.parts, "nets": panels.nets, "properties":panels.properties,
                         "selection_filters": app.views.view(host.focused).is_some_and(|view| !view.auxiliary() && view.filters_open)},
+                    "panels_collapsed": panels_collapsed(app, host.focused, &panels),
                     "catalog_mode": panels.catalog_mode,
                     "repeat_placement": panels.repeat_placement,
                     "ribbon_tab": app.inspect_library_view(host.focused).map(|v|v["ribbon_tab"].clone()).unwrap_or_else(|| json!(match panels.ribbon {
@@ -2115,6 +2159,9 @@ mod live {
                 });
                 // Added outside the literal above, which is at serde_json's macro recursion limit.
                 entry["grid_snap"] = json!(view.camera.snap_enabled());
+                if let Some(board) = entry["board"].as_object_mut() {
+                    board.insert("dim_inactive_layers".into(), json!(view.board.dim_inactive_layers()));
+                }
                 entry["selected_hierarchy"] = json!(view.schematic.selected_hierarchy.map(|(kind, id)| json!({"kind": kind.name(), "id": kind.object_id(id)})));
                 if view.workspace == Workspace::Board && !view.auxiliary() {
                     entry["board"]["target"] = json!(view.board.target);
@@ -2484,6 +2531,11 @@ mod live {
                         self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
                     state.board.set_net_colors_visible(params["visible"].as_bool() == Some(true));
                 }
+                ("view.set_dim_inactive_layers", Some((view, _)), _) => {
+                    let state =
+                        self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
+                    state.board.set_dim_inactive_layers(params["dim"].as_bool() == Some(true));
+                }
                 ("view.set_net_color", Some((view, _)), _) => {
                     let net = uuid::Uuid::parse_str(params["net"].as_str().unwrap_or_default()).map_err(|_| "Expected a persistent net UUID")?;
                     let rgb = params["color"].as_str().map(crate::board_appearance::parse_color).transpose()?;
@@ -2680,9 +2732,18 @@ mod live {
                         Some("selection_filters") => Panel::Filters,
                         _ => Panel::Nets,
                     };
-                    let open = params["open"].as_bool() == Some(true);
+                    let open = params.get("open").and_then(Value::as_bool);
+                    let collapsed = params.get("collapsed").and_then(Value::as_bool);
+                    if open.is_none() && collapsed.is_none() {
+                        return Err("`window.set_panel` needs `open`, `collapsed` or both".into());
+                    }
                     let mut result = Ok(());
-                    self.in_window(host, |app| result = app.set_panel(ctx, panel, open));
+                    // Collapse first: it refuses every case `set_panel` refuses, so a failed call changes nothing.
+                    self.in_window(host, |app| {
+                        result = collapsed
+                            .map_or(Ok(()), |collapsed| app.set_panel_collapsed(panel, collapsed))
+                            .and_then(|()| open.map_or(Ok(()), |open| app.set_panel(ctx, panel, open)));
+                    });
                     result?;
                 }
                 ("window.set_catalog_mode", _, Some(host)) => {
