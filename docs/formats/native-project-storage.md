@@ -462,6 +462,9 @@ record that selects the header, the next save writes the format the remaining
 content needs, from the list below: removing the last matching group, for
 example, takes a `/71` board whose other records select no format back to
 `/59`, while a board that still holds via protection goes to `/68`.
+Resetting the last pad override is an exception: as described for board-local
+pad overrides above, the board keeps `/60` rather than returning to `/59`, even
+though no override remains.
 
 The first Save, Save As or browser Download of a board at version 43 or an
 earlier supported version writes the current format for its contents to its
