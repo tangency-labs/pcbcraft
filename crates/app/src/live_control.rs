@@ -305,6 +305,7 @@ impl Request {
                 timing.editor.execute_ns = timing.editor.execute_ns.saturating_add(editor_timing.execute_ns);
                 timing.editor.post_edit_inspect_ns = timing.editor.post_edit_inspect_ns.saturating_add(editor_timing.post_edit_inspect_ns);
                 timing.editor.reply_size_check_ns = timing.editor.reply_size_check_ns.saturating_add(editor_timing.reply_size_check_ns);
+                timing.editor.serialize_ns = timing.editor.serialize_ns.saturating_add(editor_timing.serialize_ns);
             });
             return result;
         }
@@ -4433,5 +4434,46 @@ mod timing_tests {
         }
         assert!(records[0].total_ns >= duration_ns(waits.command), "the expired request was held for its wait: {:?}", records[0]);
         assert_record_identity(&records);
+    }
+
+    /// An `engine.commands` request whose `if_none_match` the editor does not hold builds the
+    /// catalog and hashes it on the UI thread; that hashing is response preparation and reaches
+    /// the request's editor timing, while a plain discovery hashes nothing. The reply still
+    /// carries the whole catalog, and the record's phases stay within its total.
+    #[test]
+    fn direct_live_editor_stale_catalog_revalidation_times_its_hashing_as_response_preparation() {
+        let ctx = egui::Context::default();
+        let mut app = PcbApp::default();
+        let (sink, captured) = TimingSink::memory();
+        let endpoint = LiveControl::start_with_timing(&ctx, Some(sink)).unwrap();
+        let editor_serialize = |request: &Request| request.timing.as_ref().unwrap().lock().unwrap().snapshot().serialize_ns;
+
+        let mut replies = Vec::new();
+        for (params, hashes) in [(json!({}), false), (json!({"if_none_match": "stale-revision"}), true)] {
+            let request = json!({"method": "engine.commands", "params": params});
+            let mut client = Connection::connect(endpoint.port, &endpoint.token, request, Duration::from_secs(10)).unwrap();
+            let held = endpoint.requests.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(editor_serialize(&held), 0);
+            let result = held.dispatch(&mut app, &ctx);
+            let dispatched = editor_serialize(&held);
+            if hashes {
+                assert!(dispatched > 0, "a stale if_none_match hashes the built catalog on the editor");
+            } else {
+                assert_eq!(dispatched, 0, "a plain discovery hashes nothing");
+            }
+            held.answer(result);
+            replies.push(client.receive(1 << 24).unwrap().unwrap());
+            let records = wait_for_records(&captured, replies.len());
+            let record = records.last().unwrap();
+            assert_eq!(record.session, SessionKind::LiveEditor);
+            assert_eq!(record.method, "engine.commands");
+            assert!(record.ok, "{record:?}");
+            assert!(record.details.serialize_ns >= dispatched, "the editor's hashing reaches its record: {record:?}");
+            assert!(record.phases.sum() <= record.total_ns, "{record:?}");
+            assert_eq!(record.clamped_ns, 0, "{record:?}");
+        }
+        assert!(replies[1]["result"].is_array(), "a stale revision answers the whole catalog: {}", replies[1]);
+        assert_eq!(replies[0]["result"], replies[1]["result"]);
+        assert_record_identity(&wait_for_records(&captured, 2));
     }
 }
