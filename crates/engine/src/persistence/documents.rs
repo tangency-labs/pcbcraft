@@ -482,8 +482,9 @@ struct BoardDocument {
     /// The sticky pad-override compatibility marker, hidden by higher headers that choose
     /// their own format number. Only the reference formats 73 and 74 write it explicitly;
     /// every older header keeps restoring it from the format number or the override records.
-    #[serde(default)]
-    pad_override_format: bool,
+    /// Presence-aware: the field itself is out of vocabulary for older headers even when false.
+    #[serde(default, deserialize_with = "present")]
+    pad_override_format: Option<bool>,
     #[serde(default, deserialize_with = "present")]
     local_nets: Option<Vec<crate::board::local_nets::Row>>,
     #[serde(default, deserialize_with = "present")]
@@ -1244,7 +1245,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         BoardDocument {
             format: BOARD_FORMAT.into(),
             reference_intent: None,
-            pad_override_format: false,
+            pad_override_format: None,
             relations: None,
             local_nets: None,
             via_protection: None,
@@ -1293,8 +1294,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     {
         return Err("board.json: reference_intent requires board format 73 or 74 and must be nonempty; those formats require it, and they carry matching groups and solder mask".into());
     }
-    if board.pad_override_format && !reference_format {
-        return Err("board.json: pad_override_format is a board format 73 or 74 record".into());
+    if let Some(marker) = board.pad_override_format {
+        if !reference_format {
+            return Err("board.json: pad_override_format is a board format 73 or 74 record".into());
+        }
+        if !marker {
+            return Err("board.json: pad_override_format must be true when present".into());
+        }
     }
     if exact_reference_review != board.reference_intent.as_ref().is_some_and(|intent| intent.has_exact_lineage()) {
         return Err("board.json: exact reference review requires board format 74; format 74 requires at least one exact review".into());
@@ -2005,7 +2011,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     Arc::make_mut(&mut project_data.board).assembly_profiles = board.assembly_profiles.unwrap_or_default();
     Arc::make_mut(&mut project_data.board).outline = board.outline;
     Arc::make_mut(&mut project_data.board).via_protection = board.via_protection;
-    Arc::make_mut(&mut project_data.board).pad_override_format = board.pad_override_format
+    Arc::make_mut(&mut project_data.board).pad_override_format = board.pad_override_format == Some(true)
         || board.format == PAD_OVERRIDE_BOARD_FORMAT
         || (supports_board_only && project_data.board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty()));
     for assignment in board.assignments.into_iter().flatten() {
@@ -4230,11 +4236,21 @@ struct BoardRows {
 
 impl BoardRows {
     /// Lower bound on this pass's steps from list lengths alone: one per graphics layer and item,
-    /// zone, pour keepout, arc, teardrop, track, footprint, via and local-net row plus the delimiters. Each
-    /// test-point mark on a footprint pad adds one more step, found only while stepping.
+    /// zone, pour keepout, arc, teardrop, track, footprint, via and local-net row plus the delimiters,
+    /// and the reference-intent framing with its plane-default, profile and reviewed-lineage rows.
+    /// Each test-point mark on a footprint pad adds one more step, found only while stepping.
     fn steps_lower_bound(board: &crate::board::Board) -> usize {
         let list = |len: usize| if len == 0 { 1 } else { len.saturating_add(2) };
         let graphics = board.drawings.as_ref().map_or(0, |graphics| graphics.layers.len().saturating_add(graphics.items.len()).saturating_add(2));
+        // The intent object frames its three sibling lists; an absent intent consumes no step.
+        let intent = if board.reference_intent.is_empty() {
+            0
+        } else {
+            list(board.reference_intent.intent().plane_defaults().len())
+                .saturating_add(list(board.reference_intent.intent().profiles().len()))
+                .saturating_add(list(board.reference_intent.reviewed_lineage().len()))
+                .saturating_add(2)
+        };
         1usize
             .saturating_add(graphics)
             .saturating_add(list(board.zones.len()))
@@ -4246,6 +4262,7 @@ impl BoardRows {
             .saturating_add(board.footprints().len().saturating_add(1))
             .saturating_add(board.vias.len().saturating_add(1))
             .saturating_add(list(board.local_nets.rows().len()))
+            .saturating_add(intent)
             .saturating_add(1)
     }
 

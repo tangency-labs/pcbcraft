@@ -431,7 +431,8 @@ fn historical_nets_remain_readable_but_are_not_reselectable() {
     assert_eq!(s.project().unwrap().board.reference_intent, renamed.board.reference_intent);
 }
 
-/// Board/67 neither relaxes board/66's required table nor leaks the feature into prior headers.
+/// Adding reference intent to a board/66 local-net document writes board/73 without relaxing
+/// board/66's required table, and no earlier header accepts the reference records.
 #[test]
 fn version_gate_preserves_local_nets_and_refuses_invalid_native_fields() {
     let (mut s, layers, nets) = fixture();
