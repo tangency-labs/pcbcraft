@@ -4883,13 +4883,21 @@ impl Project {
     }
 
     /// Inspect the schematic in the shared command format, without including the board.
-    /// Each symbol reports its stored `value` and the `display_value` drawn on the sheet.
+    /// Each symbol reports its stored `value` and the `display_value` drawn on the sheet, and
+    /// `effective_fields`: each drawn field's sheet anchor, rotation and justification, including
+    /// fields at their automatic default, by the same rule the canvas draws with.
     pub fn inspect_schematic(&self) -> Value {
         json!({
             "symbols": self.symbols.iter().map(|symbol| {
                 let mut value = symbol.inspect(&self.reference(symbol), self.value(symbol), self.pin_functions.owner(symbol.component));
                 value["display_value"] = json!(self.display_value(symbol));
                 value["available_units"] = json!(self.available_units(&symbol.component_id()).iter().map(|unit| unit.unit_id()).collect::<Vec<_>>());
+                value["effective_fields"] = json!(self.component(symbol).map(|part| {
+                    schematic::fields::drawn(symbol, &symbol.display_reference(part.reference()), &part.display_value(), &part.metadata)
+                        .iter()
+                        .map(|field| field.inspect(symbol.position))
+                        .collect::<Vec<_>>()
+                }).unwrap_or_default());
                 value
             }).collect::<Vec<_>>(),
             "wires": self.wires.iter().map(|wire| {
