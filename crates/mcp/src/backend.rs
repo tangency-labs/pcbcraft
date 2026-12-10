@@ -562,6 +562,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::board::matching_groups::REMOVE
                         | pcbcraft_engine::PREVIEW_UPDATE
                         | pcbcraft_engine::annotation::PREVIEW
+                        | pcbcraft_engine::PREVIEW_REFERENCE_RENAME
                         | pcbcraft_engine::sheet_split::PREVIEW
                         | pcbcraft_engine::wire::cleanup::PREVIEW
                         | pcbcraft_engine::PREVIEW_ASSEMBLY_PROFILE
@@ -605,6 +606,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::library::sources::PREPARE_PUBLICATION
                         | pcbcraft_engine::library::sources::PREVIEW_PIN_REMAP
                         | pcbcraft_engine::library::sources::PREVIEW_PIN_TABLE
+                        | pcbcraft_engine::library::sources::CHECK_LAND_PATTERN_DEVIATION
                         | pcbcraft_engine::kicad_import::IMPORT
                         | pcbcraft_engine::library::check::CHECK
                 )

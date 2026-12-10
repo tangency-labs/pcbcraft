@@ -169,18 +169,25 @@ pub(super) struct Validation {
     chain_paths: Vec<Replacement>,
     chain_checked: bool,
 }
+/// Candidate geometry and identities carried from edit preparation into compound validation.
+pub(super) struct CandidateGeometry {
+    pub(super) geometry: Arc<BoardGeometry>,
+    pub(super) origins: BTreeMap<Uuid, Uuid>,
+    pub(super) changed: BTreeSet<Uuid>,
+    pub(super) first_segment_width_nm: Option<i64>,
+}
+
 impl Validation {
     /// Capture the final contact graph and replacement ownership, including each
     /// layer-specific pad projection. No result is accepted yet.
     pub(super) fn new(
         source: Source,
         preparation: Arc<Mutex<clearance::preparation::Preparation>>,
-        final_geometry: Arc<BoardGeometry>,
-        origins: BTreeMap<Uuid, Uuid>,
-        changed: BTreeSet<Uuid>,
+        candidate: CandidateGeometry,
         params: &Value,
         changes: &Changes,
     ) -> Result<Self, CommandError> {
+        let CandidateGeometry { geometry: final_geometry, origins, changed, first_segment_width_nm } = candidate;
         let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Missing board.".into()))?;
         let moves = &changes.vias;
         let dragged: Vec<Ends> = params.get("tracks").map(|_| param(params, "tracks")).transpose()?.unwrap_or_default();
@@ -224,17 +231,7 @@ impl Validation {
         chain_paths.retain(|r| !joints.contains(&r.track));
         let origin = if params.get("points").is_some() {
             let points: Vec<Point> = param(params, "points")?;
-            let width = match params.get("width_nm") {
-                Some(_) => param(params, "width_nm")?,
-                None => final_geometry
-                    .items
-                    .iter()
-                    .find(|item| {
-                        Uuid::parse_str(&item.name).is_ok_and(|id| changed.contains(&id) && !origins.contains_key(&id) && !joints.contains(&id))
-                    })
-                    .map(|item| (item.contour.radius * 2.) as i64)
-                    .ok_or_else(|| CommandError::Unavailable("Missing new route copper.".into()))?,
-            };
+            let width = first_segment_width_nm.ok_or_else(|| CommandError::Unavailable("Missing new route copper.".into()))?;
             Some((points[0], param(params, "layer")?, width))
         } else {
             None
