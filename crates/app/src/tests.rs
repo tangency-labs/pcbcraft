@@ -76,6 +76,8 @@ mod sheet_parameters;
 mod sheet_split;
 mod sheet_text;
 mod split_editors;
+#[cfg(not(target_arch = "wasm32"))]
+mod symbol_alignment;
 mod symbol_overlap;
 mod tool_modes;
 mod wire_cleanup;
@@ -2453,6 +2455,15 @@ mod live_mcp {
         let shown = window(&mut harness, connection, "window.set_panel", json!({"window": 0, "panel": "browser", "open": true}));
         harness.run();
         assert_eq!(shown["windows"][0]["panels"]["browser"], true);
+        harness.get_by_label("Collapse Browser");
+
+        // Card collapse: the header button and window.set_panel's `collapsed` agree.
+        click(&mut harness, "Collapse Browser");
+        let folded = payload(tool(&mut harness, connection, "inspect_editor", json!({})));
+        assert_eq!(folded["windows"][0]["panels_collapsed"]["browser"], true);
+        let unfolded = window(&mut harness, connection, "window.set_panel", json!({"window": 0, "panel": "browser", "collapsed": false}));
+        harness.run();
+        assert_eq!(unfolded["windows"][0]["panels_collapsed"]["browser"], false);
         harness.get_by_label("Collapse Browser");
 
         // Catalog mode uses the same handler as Dock/Expand, including while its modal is open.

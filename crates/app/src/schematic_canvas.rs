@@ -23,7 +23,7 @@ struct SymbolChoices {
 mod tests;
 
 pub(crate) use crate::canvas_camera::Camera;
-pub(crate) use wires::{Draft, JoinTarget, LegTarget, ReshapeDrag};
+pub(crate) use wires::{Draft, JoinTarget, LegTarget, PreviewCache, ReshapeDrag};
 
 use crate::{canvas_camera::pointer_release, preferences::Navigation};
 use egui::{Align2, FontId, Key, Painter, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, pos2, vec2};
@@ -333,6 +333,7 @@ pub(crate) fn show(
     view_id: crate::editor_view::ViewId,
     camera: &mut Camera,
     overlap_cache: &mut OverlapCache,
+    preview_cache: &mut PreviewCache,
     tool: Option<Tool>,
     selected: &Selection,
     selected_leg: Option<&LegTarget>,
@@ -352,6 +353,7 @@ pub(crate) fn show(
     draft: &Draft,
     label: &str,
     editing: Option<&crate::inline_text::Target>,
+    keymap: &crate::keymap::Keymap,
 ) -> Option<Click> {
     let rect = ui.available_rect_before_wrap();
     // Remember the committed snapshot before previews can shadow `project`, so a transient
@@ -409,22 +411,23 @@ pub(crate) fn show(
             .filter(|(_, point)| valid_position(*point)),
         _ => None,
     };
+    // Building a drag candidate runs the engine's drag validation and optional healing, so reuse it while the snapped inputs are unchanged.
     let group_preview = match (&tool, group_delta, reshape_target) {
         (Some(Tool::Move { symbol, turns, disconnect, .. }), _, _) => moved.as_ref().and_then(|(_, point)| {
-            project
-                .transformed_symbol(
-                    &symbol.id(),
-                    *point,
-                    Some((symbol.turns() + turns) % 4),
-                    Some(symbol.is_mirrored()),
-                    *disconnect,
-                    revision,
-                    auto_heal,
-                )
-                .ok()
+            let (id, turns, mirrored) = (symbol.id(), (symbol.turns() + turns) % 4, symbol.is_mirrored());
+            let key = wires::PreviewKey::Symbol { id: id.clone(), to: *point, turns, mirrored, disconnect: *disconnect, auto_heal };
+            preview_cache.get(project, revision, key, || {
+                project.transformed_symbol(&id, *point, Some(turns), Some(mirrored), *disconnect, revision, auto_heal).ok()
+            })
         }),
-        (Some(Tool::MoveItems { items, disconnect, .. }), Some(delta), _) => items.transformed(project, delta, *disconnect, revision, auto_heal).ok(),
-        (Some(Tool::Reshape { drag, .. }), _, Some(to)) => drag.preview(project, to, revision, auto_heal),
+        (Some(Tool::MoveItems { items, disconnect, .. }), Some(delta), _) => {
+            let key = wires::PreviewKey::Items { items: items.clone(), delta, disconnect: *disconnect, auto_heal };
+            preview_cache.get(project, revision, key, || items.transformed(project, delta, *disconnect, revision, auto_heal).ok())
+        }
+        (Some(Tool::Reshape { drag, .. }), _, Some(to)) => {
+            let key = wires::PreviewKey::Reshape { edit: drag.edit.clone(), to, connection_ends: drag.connection_ends(), auto_heal };
+            preview_cache.get(project, revision, key, || drag.preview(project, to, revision, auto_heal))
+        }
         _ => None,
     };
     let hierarchy_preview = if let Some(Tool::Hierarchy { kind, id: Some(id), offset, .. }) = &tool {
@@ -574,7 +577,7 @@ pub(crate) fn show(
         && tool.is_none()
         && !ui.ctx().egui_wants_keyboard_input()
         && let Some(pointer) = response.hover_pos()
-        && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Backtick))
+        && keymap.consume(ui.ctx(), crate::keymap::VIEW_HIGHLIGHT_NET)
     {
         let endpoint = wires::leg_at(project, camera, rect, pointer, revision, &appearances)
             .and_then(|leg| project.wires().iter().find(|wire| wire.id() == leg.wire))
@@ -598,7 +601,7 @@ pub(crate) fn show(
         && (input_enabled || response.context_menu_opened())
         && let Some(popup) = menu::named_context(&response, format!("canvas_menu:{}:schematic_tool", view_id.0), |ui| {
             let anchor = egui::Popup::position_of_id(ui.ctx(), egui::Popup::default_response_id(&response));
-            (anchor, tool_menu::active(ui, tool.as_ref(), repeat))
+            (anchor, tool_menu::active(ui, tool.as_ref(), repeat, keymap))
         })
     {
         let (anchor, action) = popup.inner;
@@ -670,18 +673,29 @@ pub(crate) fn show(
         return (input_enabled && valid_position(point)).then(|| Click::Drop(PartDrag::clone(&drag), point));
     }
 
+    if let Some(click) = crate::net_labels::input(
+        ui,
+        &response,
+        view_id,
+        rect,
+        camera,
+        project,
+        tool.as_ref(),
+        input_enabled,
+        selected,
+        label_placement,
+        filters,
+        keymap,
+    ) {
+        return click;
+    }
     if let Some(click) =
-        crate::net_labels::input(ui, &response, view_id, rect, camera, project, tool.as_ref(), input_enabled, selected, label_placement, filters)
+        crate::sheet_text::input(ui, &response, view_id, rect, camera, project, tool.as_ref(), input_enabled, selected, text_pointer, filters, keymap)
     {
         return click;
     }
     if let Some(click) =
-        crate::sheet_text::input(ui, &response, view_id, rect, camera, project, tool.as_ref(), input_enabled, selected, text_pointer, filters)
-    {
-        return click;
-    }
-    if let Some(click) =
-        crate::hierarchy::input(ui, &response, view_id, project, camera, rect, tool.as_ref(), input_enabled, selected_hierarchy, filters)
+        crate::hierarchy::input(ui, &response, view_id, project, camera, rect, tool.as_ref(), input_enabled, selected_hierarchy, filters, keymap)
     {
         return click;
     }
@@ -974,8 +988,11 @@ pub(crate) fn show(
         };
         let picked = menu::named_context_with_click(&response, scope.clone(), routed, |ui| {
             if let Some((_, _, target, marked)) = &pin {
+                let no_connect_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_NO_CONNECT);
                 if (!marked || !group)
-                    && MenuItem::new(if *marked { "Delete" } else { "Mark no connect" }).shortcut(if *marked { "Del" } else { "Q" }).show(ui)
+                    && MenuItem::new(if *marked { "Delete" } else { "Mark no connect" })
+                        .shortcut(if *marked { "Del" } else { no_connect_key.as_str() })
+                        .show(ui)
                 {
                     return Some(Click::NoConnect(target.clone(), !marked));
                 }
@@ -1008,7 +1025,7 @@ pub(crate) fn show(
                 }
                 menu::separator(ui);
             }
-            if let Some(action) = tool_menu::clipboard(ui, !selected.is_empty() || selected_hierarchy.is_some()) {
+            if let Some(action) = tool_menu::clipboard(ui, !selected.is_empty() || selected_hierarchy.is_some(), keymap) {
                 return Some(Click::ToolAction(action, ui.ctx().clone()));
             }
             menu::separator(ui);
@@ -1029,18 +1046,24 @@ pub(crate) fn show(
                 return MenuItem::new("Delete selected items").shortcut("Del").show(ui).then_some(Click::DeleteItems);
             }
             if let Some(leg) = leg.clone() {
-                return wire_menu(ui, &painter, rect, camera, leg, grab);
+                return wire_menu(ui, &painter, rect, camera, leg, grab, keymap);
             }
             let Some(id) = target.clone() else {
-                return tool_menu::idle(ui, camera.snap_nm(), unit).map(|action| Click::ToolAction(action, ui.ctx().clone()));
+                return tool_menu::idle(ui, camera.snap_nm(), unit, keymap).map(|action| Click::ToolAction(action, ui.ctx().clone()));
             };
+            let grab_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_GRAB);
+            let move_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_MOVE);
+            let rotate_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_ROTATE);
+            let mirror_x_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_X);
+            let mirror_y_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_Y);
+            let edit_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_EDIT);
             let rows = [
-                ("Grab (keep connected)", "G", SymbolAction::Grab),
-                ("Disconnect and Move", "M", SymbolAction::DisconnectMove),
-                ("Rotate", "R", SymbolAction::Rotate),
-                ("Mirror Horizontally", "X", SymbolAction::Mirror(pcbcraft_engine::schematic::MirrorAxis::Horizontal)),
-                ("Mirror Vertically", "Y", SymbolAction::Mirror(pcbcraft_engine::schematic::MirrorAxis::Vertical)),
-                ("Edit Fields…", "E", SymbolAction::EditFields),
+                ("Grab (keep connected)", grab_key.as_str(), SymbolAction::Grab),
+                ("Disconnect and Move", move_key.as_str(), SymbolAction::DisconnectMove),
+                ("Rotate", rotate_key.as_str(), SymbolAction::Rotate),
+                ("Mirror Horizontally", mirror_x_key.as_str(), SymbolAction::Mirror(pcbcraft_engine::schematic::MirrorAxis::Horizontal)),
+                ("Mirror Vertically", mirror_y_key.as_str(), SymbolAction::Mirror(pcbcraft_engine::schematic::MirrorAxis::Vertical)),
+                ("Edit Fields…", edit_key.as_str(), SymbolAction::EditFields),
                 ("Assign Footprint…", "", SymbolAction::AssignFootprint),
                 ("Delete", "Del", SymbolAction::Delete),
             ];
@@ -1091,7 +1114,7 @@ pub(crate) fn show(
     if !ui.ctx().egui_wants_keyboard_input()
         && response.contains_pointer()
         && tool.is_none()
-        && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Q))
+        && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_NO_CONNECT)
     {
         let target =
             response.hover_pos().and_then(|pointer| crate::no_connect::target_at(project, camera, rect, pointer, selected)).map(|pick| pick.target);
@@ -1130,7 +1153,7 @@ pub(crate) fn show(
     if matches!(tool, None | Some(Tool::Wire { start: None, .. }))
         && response.contains_pointer()
         && !ui.ctx().egui_wants_keyboard_input()
-        && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::G))
+        && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_GRAB)
         && let Some(pointer) = response.hover_pos()
     {
         if selected.len() > 1 {
@@ -1277,8 +1300,17 @@ pub(crate) fn show(
 /// has a grid point to split at), Break (when the leg has any attachment), Delete Segment
 /// and Delete Wire, plus Select Wire for whole-route selection. The hovered row previews
 /// its effect on the canvas.
-fn wire_menu(ui: &mut Ui, painter: &Painter, rect: Rect, camera: &Camera, leg: wires::LegTarget, grab: Option<wires::ReshapeDrag>) -> Option<Click> {
-    if MenuItem::new("Grab").shortcut("G").enabled(grab.is_some()).show(ui) {
+fn wire_menu(
+    ui: &mut Ui,
+    painter: &Painter,
+    rect: Rect,
+    camera: &Camera,
+    leg: wires::LegTarget,
+    grab: Option<wires::ReshapeDrag>,
+    keymap: &crate::keymap::Keymap,
+) -> Option<Click> {
+    let grab_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_GRAB);
+    if MenuItem::new("Grab").shortcut(&grab_key).enabled(grab.is_some()).show(ui) {
         return grab.map(Click::GrabReshape);
     }
     let rows = [

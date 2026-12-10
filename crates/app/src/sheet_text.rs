@@ -60,10 +60,12 @@ impl Edit {
         }
     }
 
-    /// Parse the lengths, then apply the engine's own note rules so the form refuses exactly
-    /// what the command would. A new note's position comes from the canvas, not the form.
+    /// Parse the lengths, then tidy the text and apply the engine's own note rules so the form
+    /// refuses exactly what the command would. A new note's position comes from the canvas, not
+    /// the form.
     fn read(&self) -> Result<Text, String> {
         let mut text = self.text.clone();
+        text.text = engine::normalize(&text.text);
         text.height_nm = units::parse_length(&self.height, self.units).map_err(|e| format!("Height: {e}"))?;
         if text.id != 0 {
             text.at = Point {
@@ -89,7 +91,8 @@ impl Edit {
     }
 }
 
-/// A note's lettering in sheet coordinates with its extent and stroke width.
+/// A note's lettering in sheet coordinates, every line together, with its extent and stroke
+/// width.
 struct Lettering {
     paths: Vec<Vec<Point>>,
     min: Point,
@@ -114,10 +117,11 @@ struct Layout;
 
 impl<'a> egui::cache::ComputerMut<LayoutKey<'a>, Arc<Lettering>> for Layout {
     fn compute(&mut self, key: LayoutKey<'a>) -> Arc<Lettering> {
-        let graphic = key.0.graphic();
-        let paths = graphic.paths();
+        let graphics = key.0.graphics();
+        let paths: Vec<_> = graphics.iter().flat_map(|graphic| graphic.paths()).collect();
         let [min, max] = corners(key.0, &paths);
-        Arc::new(Lettering { paths, min, max, stroke_nm: graphic.stroke_nm })
+        let stroke_nm = graphics.first().map_or(1, |graphic| graphic.stroke_nm);
+        Arc::new(Lettering { paths, min, max, stroke_nm })
     }
 }
 
@@ -133,9 +137,11 @@ fn corners(text: &Text, paths: &[Vec<Point>]) -> [Point; 2] {
     }
 }
 
-/// Model corners of a note's lettering without the frame cache, for Fit, which has no context.
+/// Model corners of a note's lettering, every line included, without the frame cache, for
+/// Fit, which has no context.
 pub(crate) fn extent(text: &Text) -> [Point; 2] {
-    corners(text, &text.graphic().paths())
+    let paths: Vec<_> = text.graphics().iter().flat_map(|graphic| graphic.paths()).collect();
+    corners(text, &paths)
 }
 
 /// The cached lettering of one note; entries unused for a frame are dropped by egui.
@@ -211,6 +217,7 @@ pub(super) fn input(
     selection: &Selection,
     pointer: Option<Point>,
     filters: crate::selection_filters::Filters,
+    keymap: &crate::keymap::Keymap,
 ) -> Option<Option<Click>> {
     let routed = enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
     if let Some(Tool::Text { text, .. }) = tool {
@@ -221,7 +228,7 @@ pub(super) fn input(
         {
             return Some(Some(Click::TextCancel));
         }
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::R)) {
+        if keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_ROTATE) {
             return Some(Some(Click::TextRotate));
         }
         if response.clicked()
@@ -280,14 +287,14 @@ pub(super) fn input(
         && let Some(menu) =
             pcbcraft_chrome::menu::named_context_with_click(response, format!("canvas_menu:{}:schematic:text:{id}", view.0), routed, |ui| {
                 for (name, key, action) in [
-                    ("Properties…", "E", Action::Properties),
-                    ("Move", "M", Action::Move),
-                    ("Rotate", "R", Action::Rotate),
-                    ("Mirror X", "X", Action::Mirror(MirrorAxis::Horizontal)),
-                    ("Mirror Y", "Y", Action::Mirror(MirrorAxis::Vertical)),
-                    ("Delete Text", "Del", Action::Delete),
+                    ("Properties…", keymap.display_or_empty(crate::keymap::SCHEMATIC_EDIT), Action::Properties),
+                    ("Move", keymap.display_or_empty(crate::keymap::SCHEMATIC_MOVE), Action::Move),
+                    ("Rotate", keymap.display_or_empty(crate::keymap::SCHEMATIC_ROTATE), Action::Rotate),
+                    ("Mirror X", keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_X), Action::Mirror(MirrorAxis::Horizontal)),
+                    ("Mirror Y", keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_Y), Action::Mirror(MirrorAxis::Vertical)),
+                    ("Delete Text", "Del".to_owned(), Action::Delete),
                 ] {
-                    if MenuItem::new(name).shortcut(key).show(ui) {
+                    if MenuItem::new(name).shortcut(&key).show(ui) {
                         return Some(Click::TextAction(text.clone(), action));
                     }
                 }
@@ -301,18 +308,19 @@ pub(super) fn input(
     }
     let hovered = hit.is_some();
     let text = hit.or_else(|| selection.single_text().and_then(|id| project.texts().iter().find(|t| t.id == id && filters.text).cloned()))?;
-    for (key, action) in [
-        (Key::E, Action::Properties),
-        (Key::M, Action::Move),
-        (Key::R, Action::Rotate),
-        (Key::X, Action::Mirror(MirrorAxis::Horizontal)),
-        (Key::Y, Action::Mirror(MirrorAxis::Vertical)),
-        (Key::Delete, Action::Delete),
-        (Key::Backspace, Action::Delete),
+    for (action_id, action) in [
+        (crate::keymap::SCHEMATIC_EDIT, Action::Properties),
+        (crate::keymap::SCHEMATIC_MOVE, Action::Move),
+        (crate::keymap::SCHEMATIC_ROTATE, Action::Rotate),
+        (crate::keymap::SCHEMATIC_MIRROR_X, Action::Mirror(MirrorAxis::Horizontal)),
+        (crate::keymap::SCHEMATIC_MIRROR_Y, Action::Mirror(MirrorAxis::Vertical)),
     ] {
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
+        if keymap.consume(ui.ctx(), action_id) {
             return Some(Some(Click::TextAction(text, action)));
         }
+    }
+    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace)) {
+        return Some(Some(Click::TextAction(text, Action::Delete)));
     }
     if hovered && response.double_clicked() {
         return Some(Some(Click::TextAction(text, Action::Properties)));
@@ -470,7 +478,7 @@ impl PcbApp {
             width,
             |ui| {
                 pcbcraft_chrome::properties::inspector_body(ui);
-                pcbcraft_chrome::properties::identity(ui, &edit.text.text, "Text");
+                pcbcraft_chrome::properties::identity(ui, &heading(&edit.text.text), "Text");
                 if !enabled {
                     return;
                 }
@@ -529,18 +537,26 @@ impl PcbApp {
     }
 }
 
-/// Text, height, orientation, alignment and, for an existing note, position. Returns whether
-/// Enter was pressed in a text field.
+/// A note's first line with text for the Properties heading, followed by an ellipsis when more
+/// lines follow, so a multi-line note keeps a one-line heading.
+fn heading(text: &str) -> String {
+    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+    let first = lines.next().unwrap_or_default();
+    if lines.next().is_some() { format!("{first} …") } else { first.to_owned() }
+}
+
+/// Text, height, orientation, alignment and, for an existing note, position. The text is a
+/// multi-line field, where Enter starts a new line. Returns whether Enter was pressed in one
+/// of the single-line fields.
 fn text_fields(ui: &mut Ui, edit: &mut Edit, focus: bool) -> bool {
     use pcbcraft_chrome::properties as form;
     let scope = edit.scope();
-    let body = form::named_text(ui, "Text", &mut edit.text.text, format!("{scope}:text"));
+    let body = form::named_text_area(ui, "Text", &mut edit.text.text, format!("{scope}:text"), 3, engine::MAX_CHARS);
     if focus && !edit.focused {
         body.request_focus();
         edit.focused = true;
     }
-    let mut enter = body.lost_focus();
-    enter |= form::named_text(ui, "Height", &mut edit.height, format!("{scope}:height")).lost_focus();
+    let mut enter = form::named_text(ui, "Height", &mut edit.height, format!("{scope}:height")).lost_focus();
     form::named_rotation(ui, &mut edit.text.rotation, &format!("{scope}:rotation"));
     let mut align = match edit.text.align {
         TextAlign::Start => "start",

@@ -43,6 +43,9 @@
 - M moves a selected whole wire or mixed group while disconnecting contacts to unselected objects
   and preserving internal connections/no-connect markers.
 - G and group dragging retain external connections.
+- Modify menu Align and Distribute line up or space selected symbols on the grid in one undo step,
+  moving ground stubs with their symbols, sliding T-junctions along rails and refusing connectivity
+  changes unless MCP allows them. See [align and distribute symbols](../schematic/align-distribute.md).
 - Drawing-bound overlap warnings with compact amber counts, reference tooltips and a right-click
   chooser for hidden symbols; agents read the same groups with
   [`schematic.check_overlaps`](../automation/board-commands.md#overlapping-symbols).
@@ -128,16 +131,16 @@
 ### Available
 
 - [`annotate.preview` and `annotate.apply`](../schematic/annotation.md) in the engine and live/headless MCP, with
-  sheet or project scope, Browser page order, selectable within-sheet traversal and part-center or
+  sheet, project or part-instance scope, Browser page order, selectable within-sheet traversal and part-center or
   designator-anchor ordering, lock-aware gap filling or full renumbering of unlocked parts, per-sheet start numbers
   and literal suffixes, start-collision and duplicate diagnostics, stale-token refusal and one-step undo.
-- **Analyze → Annotate** [review](../schematic/annotation.md#review-in-the-editor) for the project or the current
-  sheet, with ordering, reference point, renumbering and per-sheet numbering controls, listing proposed designators
+- **Analyze → Annotate** [review](../schematic/annotation.md#review-in-the-editor) for the project, the current
+  sheet or the parts selected on the canvas, with ordering, reference point, renumbering and per-sheet numbering controls, listing proposed designators
   and diagnostics and applying them as one undo step.
 
 ### Remaining scope
 
-- Selection and sheet-set scope, duplicate repair, repeated block occurrences, ranges and board-position annotation
+- Sheet-set scope, duplicate repair, repeated block occurrences, ranges and board-position annotation
   remain in [#45](https://github.com/tangency-labs/pcbcraft/issues/45).
 
 ## Sheet split and merge
