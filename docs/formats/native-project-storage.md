@@ -1507,10 +1507,9 @@ engine short detection, shared clearance queries, DRC and zone refill evaluate
 exact circular geometry. Explicit engine and MCP arc transforms, group moves, and
 board clipboard operations also preserve exact records. The board clipboard uses
 `pcbcraft-clipboard/14` for fragments containing arcs. Fabrication emits native
-Gerber strokes. PCB Layout renders arc boards view-only (unless teardrops are
-also present), while canvas picking and editing, copper preparation, route
-planning and straight-only PCB edits still refuse rather than flatten these
-records.
+Gerber strokes. The PCB Layout Track tool can route around the exact arc sweep
+with Walkaround or Shove. Canvas picking and other straight-only PCB editing
+tools still refuse arc boards.
 
 Board format 12 adds a `tracks` array and may carry every earlier field, so routing
 a board never drops its baseline, pending intent, graphics or setup. Each record is

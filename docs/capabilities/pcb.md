@@ -302,10 +302,10 @@ integer transforms (`pcb.transform_arc_tracks`, `pcb.move_items`) and board
 clipboard (`pcbcraft-clipboard/14`). Their geometry contributes to
 connectivity, ratsnest, via inspection, clearance, DRC, zone refill and
 [native Gerber fabrication export](../pcb/circular-copper-records.md#gerber-export).
-PCB Layout renders arc boards view-only for viewing and navigation (unless
-teardrops are also present). `pcb.plan_route` walkaround and shove, route-rule
-contacts and `pcb.add_tracks` treat arcs as fixed obstacles. Canvas picking and
-editing and other straight-only PCB edits still refuse boards containing arcs.
+PCB Layout lets the Track tool route on boards with circular copper.
+Walkaround and Shove treat arcs as fixed obstacles through the same route
+planner and validated track edit available to MCP. Canvas picking and
+other straight-only edits still refuse boards containing arcs.
 [Straight via teardrop intents](../pcb/teardrop-records.md) use a shared
 revision-checked add/remove command with dry-run, per-site rule reports, one
 undo step and native save/reopen. Shared native track and via edits regenerate or

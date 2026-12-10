@@ -111,7 +111,8 @@ foreign and unassigned arcs on their own copper layer and includes same-net
 arc contacts in the derived connectivity. It uses curved geometry and round
 end caps.
 
-Canvas picking and editing remain unavailable while any arc exists. Shared
+The PCB Layout Track tool can route around arcs with Walkaround or Shove.
+Canvas picking and other canvas edits remain unavailable while any arc exists. Shared
 [clearance queries](copper-clearance-query.md) and both DRC paths check arc
 spacing on common copper layers, track width, electrical shorts and spacing
 to straight Board Outline edges. When a current zone fill cannot be computed,
