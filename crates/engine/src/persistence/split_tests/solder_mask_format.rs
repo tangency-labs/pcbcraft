@@ -248,11 +248,12 @@ fn curved_outline_with_a_multi_layer_minimum_width_zone_round_trips_in_format_76
         (copper, layers.iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id)
     };
     copper.sort();
+    let arcs: Vec<Value> = [0, 1].map(|edge| json!({"edge":edge,"center":{"x_nm":10_000_000,"y_nm":0},"direction":"clockwise"})).into();
     let circle = json!({
         "layer":outline,
         "points":[{"x_nm":0,"y_nm":0},{"x_nm":20_000_000,"y_nm":0}],
         "closed":true,
-        "arcs":[0, 1].map(|edge| json!({"edge":edge,"center":{"x_nm":10_000_000,"y_nm":0},"direction":"clockwise"})),
+        "arcs":arcs,
     });
     apply(&mut s, ADD_DRAWING, circle.clone());
     let alone = documents(&s);
