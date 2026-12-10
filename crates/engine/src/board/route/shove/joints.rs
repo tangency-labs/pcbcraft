@@ -686,10 +686,12 @@ fn fixed_drag_plan(replacements: Vec<Replacement>, probes: usize) -> Plan {
     Plan {
         adjusted_target: None,
         start_blocked: false,
+        start_blocker: None,
         replacements,
         via_moves: Vec::new(),
         shove: None,
         points: Vec::new(),
+        narrowed: None,
         outcome: Outcome::Reached,
         blocker: None,
         collisions: Default::default(),
