@@ -92,8 +92,13 @@ pub(super) fn selection_with_vias(state: &BoardState, vias: impl IntoIterator<It
 pub(super) fn any_selected(state: &BoardState) -> bool {
     !state.selection.is_empty() || !state.tracks.selected.is_empty() || state.drawing.any_selected() || state.zones.any_selected()
 }
-/// A single actionable straight track, not a via, mixed editing selection, or pad inspection.
+/// A single actionable straight track for width editing. Its lock is not a read-only constraint.
 pub(super) fn selected_straight_track(view: &EditorView, board: BoardView<'_>) -> Option<Uuid> {
+    selected_visible_track(view, board).filter(|track| !track.locked).map(|track| track.id)
+}
+
+/// One visible, enabled straight track, not a via, mixed editing selection, or pad inspection.
+pub(super) fn selected_visible_track<'a>(view: &EditorView, board: BoardView<'a>) -> Option<&'a Track> {
     let state = &view.board;
     if view.workspace != Workspace::Board
         || state.target != Some(board.target)
@@ -107,7 +112,9 @@ pub(super) fn selected_straight_track(view: &EditorView, board: BoardView<'_>) -
         return None;
     }
     let id = *state.tracks.selected.first()?;
-    editable_straight_track(board, &state.hidden_layers, view.filters.tracks, id).ok().map(|_| id)
+    let index = board.tracks().binary_search_by_key(&id, |track| track.id).ok()?;
+    let track = &board.tracks()[index];
+    (view.filters.tracks && !state.hidden_layers.contains(&track.layer.to_string())).then_some(track)
 }
 
 /// Resolve one editable straight track from the immutable sorted records, without geometry work.
@@ -442,9 +449,9 @@ impl PcbApp {
         let Some(project) = self.session.snapshot() else { return };
         let Some(view) = self.views.view_mut(id) else { return };
         let Some(mut placement) = view.board.clipboard.paste.clone() else { return };
-        let rotation = if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::R)) {
+        let rotation = if self.keymap.consume(ui.ctx(), crate::keymap::BOARD_ROTATE_CW) {
             270
-        } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::R)) {
+        } else if self.keymap.consume(ui.ctx(), crate::keymap::BOARD_ROTATE_CCW) {
             90
         } else {
             0
@@ -496,8 +503,10 @@ impl PcbApp {
             self.preferences.board_grid_style,
             label,
             &[],
-            &[],
+            Default::default(),
             self.preferences.units,
+            &self.keymap,
+            None,
         );
         if pointer.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
@@ -536,8 +545,10 @@ impl PcbApp {
             ..Default::default()
         };
         if let Ok(mapping) = placement.fragment.layer_mapping(self.session.project().ok_or("Project unavailable.")?, &o.layers) {
+            // Reveal through the ordinary handler, so a pasted layer also leaves any side record
+            // and a pending side offer is withdrawn.
             for layer in mapping.values() {
-                self.views.active.board.hidden_layers.remove(&layer.to_string());
+                self.views.active.board.set_layer(&layer.to_string(), false, Some(true));
             }
         }
         self.select_board_items(selected);

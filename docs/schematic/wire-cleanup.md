@@ -46,9 +46,20 @@ The preview returns `wire_cleanup`:
   anchor remain a crossing because a bus label makes no electrical contact.
 - `wires`: each wire that would be redrawn, with its `id` and its `before` and
   `after` routes as point lists. Wires that keep their drawing are not listed.
+- `obstructed`: each selected wire that, after cleanup, still passes through or
+  along a symbol body or over a pin it does not end on, so you know what to fix by
+  hand. An entry has the wire `id`, the `symbol` ID and its `reference`, and `pin`
+  with the pin number when the wire passes over a pin; without `pin` the wire runs
+  through or along the body. A wire that ends inside a body is listed. A leg along
+  the body's outline is listed only when neither end of that leg is an end of the
+  wire, so a wire leaving a pin on the outline is not. A pin on a label or power
+  terminal anchor is a connection and is not listed. Entries follow wire order,
+  then symbol order.
 
+`schematic.clean_up_wires` replies with the same `wire_cleanup.obstructed` list,
+read from the wires as applied, so it matches the preview at that revision.
 Applying a cleanup that would redraw nothing succeeds and leaves the revision and
-undo history unchanged.
+undo history unchanged; its reply still lists the obstructed wires.
 
 ## What stays fixed
 
@@ -71,7 +82,9 @@ another wire. A label's hidden name is not an obstacle; a global label still kee
 its flag and a bus label still keeps its stub. A local or global label or power
 terminal connects every wire leg through its anchor, so a candidate must also run
 through exactly the anchors the wire already runs through; a bus label makes no
-electrical contact, so its anchor neither holds a wire nor joins a crossing. A box
+electrical contact, so its anchor neither holds a wire nor joins a crossing. A bus
+entry reaches the net of a wire through its wire end, so a candidate also runs
+through exactly the bus entry wire ends the wire already runs through. A box
 that already holds one of the wire's own ends is ignored for that wire.
 
 Among the remaining candidates the lowest cost wins, where one crossing counts as
@@ -79,6 +92,28 @@ Among the remaining candidates the lowest cost wins, where one crossing counts a
 chosen only while it stays short. The current route is kept when no candidate is
 better, and equal candidates resolve in a fixed order, so the same project always
 gives the same result in the preview, the command and every client.
+
+## The selection never gets worse
+
+Wires are redrawn one at a time, in up to three rounds. A wire whose current route
+is refused, for example because it runs through a label's name, takes the best
+allowed route even when that costs more, which can make the selection as a whole
+worse. So after the rounds, one more pass weighs every redrawn wire: if putting its
+original route back lowers the selection's total cost (crossings, bends and length,
+weighted as above), it goes back. The wires that raise the cost most go back first.
+A wire is put back only when its original route would not touch or run along
+another redrawn wire. The pass weighs each redrawn wire in at most two rounds, so it stays
+within the same work bound.
+
+A wire that left a symbol, a sheet symbol, a global label's flag, a bus label's stub
+or a pin keeps its new route whatever it costs: getting out of a drawn shape ranks
+ahead of bends and length. Label names are not drawn shapes here, because their
+size is estimated, so a wire is not sent on a detour around a name when that makes
+the selection worse.
+
+If the total is still higher than before after that pass, and no wire left a drawn
+shape or pin, the whole cleanup keeps every wire as drawn. The preview reports
+exactly what applying commits.
 
 ## Limits
 
@@ -91,3 +126,6 @@ gives the same result in the preview, the command and every client.
   are still shown.
 - Crossings that need a symbol to move or a wire to become a label stay; the
   preview's `after.crossings` shows how many remain.
+- A wire that stays in a symbol body or on a pin is listed in `obstructed`, not
+  fixed; cleanup does not move symbols or labels.
+- The editor's review shows the counts and drawings but not the `obstructed` list.

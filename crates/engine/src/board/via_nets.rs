@@ -1,6 +1,6 @@
 //! Authored via intent and transient projection onto accepted physical net memberships.
 use super::{
-    fill::Fill,
+    fill::{FillObservation, SlotStamp},
     track::{Land, Via},
     view::BoardView,
 };
@@ -10,7 +10,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use uuid::Uuid;
 
 /// Assign selected vias to one current scoped net, or return them to automatic mode.
@@ -108,13 +108,42 @@ impl BoardView<'_> {
         if tracks.is_empty() && arcs.is_empty() && vias.is_empty() {
             return RoutedInspection::default();
         }
-        let membership = self.copper_presentation(false);
-        let pad_islands: BTreeSet<_> = membership.as_ref().map(|p| p.copper.pads.values().copied().collect()).unwrap_or_default();
-        let net_ids =
-            membership.as_ref().ok().filter(|p| !p.routed_members.is_empty()).map(|p| persistent_net_ids(self.project(), p)).unwrap_or_default();
+        match self.copper_presentation(false) {
+            Ok(p) => {
+                let net = super::track::NetPresentation {
+                    names: p.names,
+                    net_memberships: p.net_memberships,
+                    net_ids: p.net_ids,
+                    net_gaps: p.net_gaps,
+                    routed_members: p.routed_members,
+                    accepted_intent: p.accepted_intent,
+                };
+                self.inspect_routed_with_contacts(Ok((&p.copper, &net)))
+            }
+            Err(error) => self.inspect_routed_with_contacts(Err(&error)),
+        }
+    }
+
+    /// Project tracks, circular arcs and vias from snapshot-local contacts, or preserve authored
+    /// intent and the geometry error.
+    pub(super) fn inspect_routed_with_contacts(
+        self,
+        membership: Result<(&super::track::Copper, &super::track::NetPresentation), &str>,
+    ) -> RoutedInspection {
+        let (tracks, arcs, vias) = (self.tracks(), self.arc_tracks(), self.vias());
+        if tracks.is_empty() && arcs.is_empty() && vias.is_empty() {
+            return RoutedInspection::default();
+        }
+        let pad_islands: BTreeSet<_> = membership.as_ref().map(|(copper, _)| copper.pads.values().copied().collect()).unwrap_or_default();
+        let net_ids = membership
+            .as_ref()
+            .ok()
+            .filter(|(_, p)| !p.routed_members.is_empty())
+            .map(|(_, p)| persistent_net_ids(self.project(), p.accepted_intent.as_ref()))
+            .unwrap_or_default();
         let resolve = |mut value: Value, id: Uuid| {
             match &membership {
-                Ok(presentation) => {
+                Ok((copper, presentation)) => {
                     let net = presentation.names.get(&id);
                     value["net"] = json!(net);
                     // The ID must name the same net as the display name; otherwise report none.
@@ -130,7 +159,7 @@ impl BoardView<'_> {
                         (None, Some(gap)) => gap.as_str(),
                         (None, None) => "none",
                     });
-                    value["connected_to_pad"] = json!(presentation.copper.island_for(&id).is_some_and(|island| pad_islands.contains(&island)));
+                    value["connected_to_pad"] = json!(copper.island_for(&id).is_some_and(|island| pad_islands.contains(&island)));
                 }
                 Err(error) => {
                     value["net"] = Value::Null;
@@ -142,10 +171,11 @@ impl BoardView<'_> {
             }
             value
         };
-        // Capture the fill slot once for the whole reply: the cache key and the physical
-        // calculation read the same observation, so no row can mix fill states and a report
-        // can never be cached under a state that changed mid-reply.
-        let fill_capture = self.filled_zones();
+        // Derived contact geometry is scoped to the same fill observation for every via in
+        // this reply. The authored channel decides the row when it cannot resolve.
+        let profile_contacts =
+            (!vias.is_empty() && membership.is_ok() && (!self.authored_outline().is_empty() || self.footprint_outline().next().is_some()))
+                .then(|| self.profile_contact_report(&self.observe_zone_fill().1));
         RoutedInspection {
             tracks: tracks.iter().map(|track| resolve(track.inspect(), track.id)).collect(),
             arcs: arcs.iter().map(|arc| resolve(json!(arc), arc.id)).collect(),
@@ -158,25 +188,20 @@ impl BoardView<'_> {
                     value["protection"] = json!(via.protection);
                     value["effective_protection"] = json!(self.via_protection(via));
                     let mut value = resolve(value, via.id);
-                    self.apply_profile_contacts(&mut value, via.id, membership.is_ok(), &fill_capture);
+                    if let Some(contacts) = &profile_contacts {
+                        Self::apply_profile_contacts(&mut value, via.id, contacts);
+                    }
                     value
                 })
                 .collect(),
         }
     }
 
-    /// Answer `connected_to_pad` from copper clipped to the resolved Board Outline whenever the
-    /// board has one, sharing one physical report per board snapshot and fill observation so an
-    /// ordinary repeated inspection never rebuilds the contact graph. The authored channel
-    /// decides the whole row when it cannot resolve; footprint-owned cutouts cannot exist
-    /// without an authored outline, while footprint-owned outline segments can, so both count
-    /// towards the physical gate.
-    fn apply_profile_contacts(self, value: &mut Value, via: Uuid, authored_ok: bool, fill: &Option<Result<Arc<Fill>, String>>) {
-        if !authored_ok || self.authored_outline().is_empty() && self.footprint_outline().next().is_none() {
-            return;
-        }
-        match self.profile_contact_report(fill) {
-            Some(Ok(answers)) => {
+    /// Answer `connected_to_pad` from copper clipped to the resolved Board Outline, preserving
+    /// unknown contact and reporting any geometry failure in the row.
+    fn apply_profile_contacts(value: &mut Value, via: Uuid, contacts: &ContactReport) {
+        match contacts {
+            Ok(answers) => {
                 value["connected_to_pad"] = match answers.get(&via) {
                     Some(Some(true)) => json!(true),
                     Some(Some(false)) => json!(false),
@@ -185,64 +210,61 @@ impl BoardView<'_> {
                     _ => Value::Null,
                 };
             }
-            Some(Err(message)) => {
+            Err(message) => {
                 value["connected_to_pad"] = Value::Null;
                 value["geometry_error"] = json!(message);
             }
-            None => {}
         }
     }
 
-    /// The retained physical via-contact report for this snapshot, keyed by the fill
-    /// observation it was computed from: absent, failed with its message, or the exact fill.
-    /// The slot is set at most once per snapshot, so the fill's identity distinguishes every
-    /// observation, and a refill or edit makes a new snapshot with an empty cache.
-    fn profile_contact_report(self, capture: &Option<Result<Arc<Fill>, String>>) -> Option<ContactReport> {
-        // The cache is shared by every snapshot cloned from the one that filled it, so the key
-        // names the exact board allocation as well as the fill observation: an edit makes a new
-        // board, a refill makes a new fill, and only an unchanged snapshot and observation hits.
-        // The caller captured the slot once for the whole reply, so the key and the calculation
-        // below can never disagree about which fill state they saw.
-        let board = std::sync::Arc::as_ptr(&self.project().board) as usize;
+    /// Reuse a physical via-contact report for the same board, part definitions and captured
+    /// fill slot. Pending and suppressed pours both omit zone copper from the calculation.
+    fn profile_contact_report(self, capture: &FillObservation) -> ContactReport {
+        let project = self.project();
+        let board = Arc::downgrade(&project.board);
+        let components = Arc::downgrade(&project.components);
         let observation = match capture {
-            None => FillObservation::Absent,
-            Some(Err(message)) => FillObservation::Failed(message.clone()),
-            Some(Ok(fill)) => FillObservation::Ready(std::sync::Arc::as_ptr(fill) as usize),
+            FillObservation::Pending | FillObservation::Suppressed => ContactFill::Absent,
+            FillObservation::Failed { stamp, .. } => ContactFill::Failed(stamp.clone()),
+            FillObservation::Ready { stamp, .. } => ContactFill::Ready(stamp.clone()),
         };
-        let mut cache = self.project().via_contacts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cached) = cache.as_ref().filter(|cached| cached.board == board && cached.observation == observation) {
-            return Some(cached.report.clone());
+        let mut cache = project.via_contacts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) =
+            cache.as_ref().filter(|cached| cached.board.ptr_eq(&board) && cached.components.ptr_eq(&components) && cached.observation == observation)
+        {
+            return cached.report.clone();
         }
         let report = match capture {
-            Some(Ok(fill)) => super::track::profile_pad_connections(self, Some(fill), || Ok(())),
-            Some(Err(message)) => Err(message.clone()),
-            None => super::track::profile_pad_connections(self, None, || Ok(())),
+            FillObservation::Ready { fill, .. } => super::track::profile_pad_connections(self, Some(fill), || Ok(())),
+            FillObservation::Failed { message, .. } => Err(message.clone()),
+            FillObservation::Pending | FillObservation::Suppressed => super::track::profile_pad_connections(self, None, || Ok(())),
         }
         .map(Arc::new);
-        *cache = Some(ViaContactCache { board, observation, report: report.clone() });
-        Some(report)
+        *cache = Some(ViaContactCache { board, components, observation, report: report.clone() });
+        report
     }
 }
 
 /// One physical via-contact report: every via's definite, disconnected or unknown pad contact.
 pub(crate) type ContactReport = Result<Arc<BTreeMap<Uuid, Option<bool>>>, String>;
 
-/// Which fill observation a retained physical via-contact report was computed from. A pointer
-/// identifies the exact fill within one snapshot; it is never dereferenced.
+/// Which fill observation a retained physical via-contact report was computed from. Completed
+/// observations retain the slot's identity without retaining the fill itself.
 #[derive(Debug, PartialEq)]
-pub(crate) enum FillObservation {
+enum ContactFill {
     Absent,
-    Failed(String),
-    Ready(usize),
+    Failed(SlotStamp),
+    Ready(SlotStamp),
 }
 
 /// One cached physical via-contact report with the board allocation and fill observation it
 /// was computed from, so only an unchanged snapshot and observation can reuse it.
 #[derive(Debug)]
 pub(crate) struct ViaContactCache {
-    board: usize,
-    observation: FillObservation,
-    report: Result<Arc<BTreeMap<Uuid, Option<bool>>>, String>,
+    board: Weak<crate::Board>,
+    components: Weak<BTreeMap<u64, crate::PartInstance>>,
+    observation: ContactFill,
+    report: ContactReport,
 }
 
 /// Map each naming membership index to its active persistent net and that net's accepted name,
@@ -255,9 +277,9 @@ pub(crate) struct ViaContactCache {
 /// to that same raw index only when the record's terminals resolve to it alone; unaliased
 /// records get indices past every raw net and board-local nets use a separate reserved range,
 /// so neither can match. Callers still require the accepted name to equal the display name.
-fn persistent_net_ids(project: &Project, presentation: &super::track::CopperPresentation) -> BTreeMap<usize, (Uuid, String)> {
+fn persistent_net_ids(project: &Project, accepted_intent: Option<&Memberships>) -> BTreeMap<usize, (Uuid, String)> {
     let recomputed;
-    let intent = match &presentation.accepted_intent {
+    let intent = match accepted_intent {
         Some(intent) => intent,
         None => {
             recomputed = project.accepted_net_memberships();
@@ -289,12 +311,38 @@ pub struct RoutedInspection {
     pub vias: Vec<Value>,
 }
 
+/// One net a caller may choose for a via placed where authored zones of several nets, or a zone
+/// of an inactive net, contain the point. Only active nets are offered.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ZoneNetChoice {
+    /// The persistent `target` that `pcb.add_via` takes to choose this net.
+    pub target: ClassTarget,
+    /// The net's current name, or `None` when it has none.
+    pub name: Option<String>,
+    /// One entry per copper layer of each authored zone of this net containing the point.
+    /// Zones are visited in board order and layers in each zone's stored order. The same
+    /// zone ID appears in multiple entries when the zone spans multiple layers.
+    pub zones: Vec<ChoiceZone>,
+}
+
+/// An authored zone offered by a [`ZoneNetChoice`] and the copper layer it lies on.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ChoiceZone {
+    /// The zone's persistent ID.
+    pub zone: Uuid,
+    /// The zone's copper layer ID.
+    pub layer: Uuid,
+    /// The copper layer's current name.
+    pub layer_name: String,
+}
+
 /// Give a via placed without a chosen net the net of the authored zones containing its centre.
 /// A through via spans every copper layer, so a zone on any copper layer counts. Copper the via
 /// already touches decides first: when it has a net, the via stays automatic. One distinct active
 /// zone net becomes a retained assignment. Different nets, or a zone whose net is not active,
 /// refuse the placement, naming each net with its UUID and showing the `target` form that
-/// chooses one explicitly. On a board with straight via teardrops the touched copper's net
+/// chooses one explicitly. When any active net is among them, the refusal is
+/// [`CommandError::ChooseViaNet`], carrying one typed choice per active net. On a board with straight via teardrops the touched copper's net
 /// cannot be resolved yet, so a via that touches copper inside a zone is refused the same way
 /// rather than saved without a net; a via that touches no copper still takes the zone's net.
 /// Returns the assigned address, or `None` when the via stays automatic.
@@ -329,33 +377,38 @@ pub(super) fn inherit_zone_net(next: &mut Project, via: Uuid) -> Result<Option<N
             return Ok(None);
         }
     }
+    let layers: BTreeMap<Uuid, String> = view.layers().into_iter().map(|layer| (layer.id, layer.name)).collect();
     let rows = next.inspect_net_registry().unwrap_or(Value::Null);
     // Registry records keep no name, so a retired or ambiguous net (no current network row) is
     // identified by its UUID alone; its former name is not recoverable without inference.
-    let name = |net: Uuid| {
+    let registry_name = |net: Uuid| {
         rows["nets"]
             .as_array()
             .and_then(|rows| rows.iter().find(|row| row["id"] == json!(net)))
             .and_then(|row| row["name"].as_str())
             .filter(|name| !name.is_empty())
-            .map_or_else(|| format!("net {net}"), |name| format!("{name} (net {net})"))
+            .map(str::to_owned)
     };
-    if let Some(&net) = nets.iter().find(|&&net| next.zone_net_state(net) != "active") {
-        return Err(CommandError::InvalidParams(format!(
+    let name = |net: Uuid| registry_name(net).map_or_else(|| format!("net {net}"), |name| format!("{name} (net {net})"));
+    let message = if let Some(&net) = nets.iter().find(|&&net| next.zone_net_state(net) != "active") {
+        format!(
             "A zone here has a net that is {}; choose the via net explicitly: {}",
             next.inactive_net_detail(net),
             target_hint(next, "<an active net ID>")
-        )));
-    }
-    let mut nets = nets.into_iter();
-    let (Some(net), None) = (nets.next(), nets.next()) else {
-        let names: Vec<_> =
-            next.board.zones.iter().filter(|zone| zone.contains(at)).map(|zone| name(zone.net)).collect::<BTreeSet<_>>().into_iter().collect();
-        return Err(CommandError::InvalidParams(format!(
+        )
+    } else if nets.len() > 1 {
+        let names: Vec<_> = nets.iter().map(|&net| name(net)).collect::<BTreeSet<_>>().into_iter().collect();
+        format!(
             "Zones of several nets contain this point ({}); choose the via net: {}",
             names.join(", "),
             target_hint(next, "<one of these net IDs>")
-        )));
+        )
+    } else {
+        String::new()
+    };
+    let Some(&net) = nets.first().filter(|_| message.is_empty()) else {
+        let choices = zone_net_choices(next, at, &layers, registry_name);
+        return Err(if choices.is_empty() { CommandError::InvalidParams(message) } else { CommandError::ChooseViaNet { message, choices } });
     };
     let address = NetAddress { project: next.id, scope: next.net_scope(), net };
     let board = std::sync::Arc::make_mut(&mut next.board);
@@ -363,6 +416,31 @@ pub(super) fn inherit_zone_net(next: &mut Project, via: Uuid) -> Result<Option<N
         placed.net_assignment = Some(address);
     }
     Ok(Some(address))
+}
+
+/// The active nets of the authored zones containing `at`, in net ID order, each with its
+/// persistent target, current name and one entry per layer of each containing zone. Retired, missing and ambiguous nets
+/// are never offered, so a stale or unresolved identity cannot be chosen.
+fn zone_net_choices(
+    project: &Project,
+    at: crate::schematic::Point,
+    layers: &BTreeMap<Uuid, String>,
+    name: impl Fn(Uuid) -> Option<String>,
+) -> Vec<ZoneNetChoice> {
+    let mut choices = BTreeMap::<Uuid, ZoneNetChoice>::new();
+    for zone in project.board.zones.iter().filter(|zone| zone.contains(at) && project.zone_net_state(zone.net) == "active") {
+        let choice = choices.entry(zone.net).or_insert_with(|| ZoneNetChoice {
+            target: ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: zone.net },
+            name: name(zone.net),
+            zones: Vec::new(),
+        });
+        choice.zones.extend(zone.layers.iter().copied().map(|layer| ChoiceZone {
+            zone: zone.id,
+            layer,
+            layer_name: layers.get(&layer).cloned().unwrap_or_default(),
+        }));
+    }
+    choices.into_values().collect()
 }
 
 /// Tell a caller refused by [`inherit_zone_net`] how to name the via net: `pcb.add_via` takes it

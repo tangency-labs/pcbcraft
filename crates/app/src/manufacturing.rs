@@ -154,41 +154,46 @@ impl PcbApp {
     }
 
     /// Paint the focused review with the standard shell and pane host, without project edit keys.
-    pub(super) fn manufacturing_frame(&mut self, ui: &mut egui::Ui, integrated: bool) {
+    pub(super) fn manufacturing_frame(&mut self, ui: &mut egui::Ui, integrated: bool) -> egui::Rect {
         let ctx = ui.ctx().clone();
         let enabled = matches!(self.dialog, Dialog::None) && !self.files.busy() && !self.project_action_pending();
         let previous = std::mem::replace(&mut self.integrated_titlebar, integrated);
         self.app_bar(ui, enabled);
         self.integrated_titlebar = previous;
-        ui.add_enabled_ui(enabled, |ui| {
-            if self.home && self.views.host == self.views.main {
-                self.status(ui);
-                self.home_page(ui);
-                return;
-            }
-            self.manufacturing_ribbon(ui);
-            if let Some(error) = &self.message {
-                ui.add(egui::Label::new(pcbcraft_chrome::shell::error(error.as_str())).wrap());
-            } else if let Some(notice) = &self.file_notice {
-                ui.add(egui::Label::new(pcbcraft_chrome::shell::dim(notice.as_str())).wrap());
-            }
-            let area = ui.available_rect_before_wrap();
-            self.editor_workspace(ui, area);
-            #[cfg(not(target_arch = "wasm32"))]
-            if self.views.host == self.views.main {
-                self.host_assistant(&ctx, Some(area), enabled, self.session.project().is_some());
-            }
-        });
-        let dialog_host =
-            self.arrangement_dialog_host().or_else(|| self.rule_dialog_host()).or_else(|| self.window_dialog_host()).unwrap_or(self.views.main);
+        let area = ui
+            .add_enabled_ui(enabled, |ui| {
+                if self.home && self.views.host == self.views.main {
+                    self.status(ui);
+                    let area = ui.available_rect_before_wrap();
+                    self.home_page(ui);
+                    return area;
+                }
+                self.manufacturing_ribbon(ui);
+                if let Some(error) = &self.message {
+                    ui.add(egui::Label::new(pcbcraft_chrome::shell::error(error.as_str())).wrap());
+                } else if let Some(notice) = &self.file_notice {
+                    ui.add(egui::Label::new(pcbcraft_chrome::shell::dim(notice.as_str())).wrap());
+                }
+                let area = ui.available_rect_before_wrap();
+                self.editor_workspace(ui, area);
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.views.host == self.views.main {
+                    self.host_assistant(&ctx, Some(area), enabled, self.session.project().is_some());
+                }
+                area
+            })
+            .inner;
+        let dialog_host = self.dialog_host();
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);
         }
+        area
     }
 
     /// Use the standard picker and layout tools in the read-only workspace ribbon.
     fn manufacturing_ribbon(&mut self, ui: &mut egui::Ui) {
         let entries = self.workspace_entries();
+        let search = self.command_search_shortcut();
         let id = self.views.active.id();
         let setup = self.output_setup_tool();
         let Some(state) = self.views.active.manufacturing.as_mut() else { return };
@@ -221,7 +226,7 @@ impl PcbApp {
             "Manufacturing",
             &["Review", "View"],
             &mut tab,
-            workspace::Workspaces { entries: &entries, ..crate::WORKSPACES },
+            workspace::Workspaces { entries: &entries, search: search.as_deref(), ..crate::WORKSPACES },
             &[],
             |ui, shown| {
                 if shown == 0 {

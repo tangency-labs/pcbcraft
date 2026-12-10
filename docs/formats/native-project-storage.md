@@ -103,7 +103,7 @@ does not confirm a durable write and does not clear the editor's dirty state.
 Opening or inspecting a supported older project leaves its files untouched.
 Folder saves and packed exports write `pcbcraft-project/68` for `project.json`
 (`pcbcraft-project/69` while the project has
-[assembly variants](#assembly-variants)), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11 for the
+[assembly variants](#assembly-variants)), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/14 or sheet/15 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
 `pcbcraft-board/59` for `board.json` unless its authored records require one of the
 [other current board write formats](#current-board-records). The instance document uses `pcbcraft-instances/12`.
@@ -376,6 +376,50 @@ same historical records.
 
 ### Current board records
 
+Boards with a zone that sets a fill
+[minimum width](../pcb/copper-zone-outlines.md#shared-commands) use
+`pcbcraft-board/69` unless another feature needs a newer header, and store
+`min_width_nm` in that zone's options. Format 69 also accepts every format 68
+record. A board that also has a zone on several copper layers,
+[length-matching groups](matching-groups.md#storage) or a solder mask entry
+uses `pcbcraft-board/75`, which accepts every format 79 record plus zone
+minimum widths; formats 70, 71, 72 and 79 themselves refuse the field. Format
+75 requires a minimum width and at least one multi-layer zone, group or solder
+mask entry. The field is omitted when the width is 0, so boards that do not use
+it keep their earlier format and bytes. An older header that carries the field,
+a stored 0, and format 69 or 75 without a minimum width are refused.
+
+Boards with a [copper zone on several layers](../pcb/copper-zone-outlines.md#several-copper-layers)
+use `pcbcraft-board/70` unless another feature needs a newer header. Such a zone
+stores a `layers` array of two or more distinct copper layer UUIDs in ascending
+order instead of `layer`; a zone with one layer keeps the single `layer` field.
+A record with both fields, neither, a one-entry or unordered list, or an
+explicit null is refused. Format 70 requires at least one such zone and accepts
+every format 68 record. A board that also has
+[matching groups](#matching-groups) or a solder mask entry uses
+`pcbcraft-board/79`, which accepts every format 72 record and requires such a
+zone plus at least one group or mask entry; with a zone minimum width it uses
+format 75 instead. Every other format, including formats 69, 71 and 72, refuses
+`layers`. Boards whose zones each have one layer keep their earlier format and
+bytes, and returning the last multi-layer zone to one layer returns the board to
+it. A release that predates format 70 refuses the board as newer rather than
+dropping layers.
+
+Boards whose stackup records a
+[solder mask entry](../pcb/board-materials.md#solder-mask-entries) use
+`pcbcraft-board/72`, `pcbcraft-board/79` with a multi-layer zone, or
+`pcbcraft-board/75` with a zone minimum width. The entries
+are `front_solder_mask` and `back_solder_mask`
+in `setup.stackup`. Format 72 requires at least one of them and accepts all format
+71 records, including via protection and length-matching groups. Boards without an
+entry retain their existing storage format, and clearing both entries returns the
+board to it. Formats 59 through 71 also accept the entries,
+because earlier releases saved them under those headers; such a board opens
+unchanged and its next save writes format 72 (79 with a multi-layer zone, 75
+with a zone minimum width).
+Headers before 59 refuse the entries. Builds that predate format 72
+refuse a format 72 board as saved by a newer release.
+
 Boards with [via protection](../pcb/via-protection.md#storage) use
 `pcbcraft-board/68` unless another feature needs a newer header. A via record may carry `protection`, and the board may
 carry a top-level `via_protection` default; each is one of `open`,
@@ -383,10 +427,10 @@ carry a top-level `via_protection` default; each is one of `open`,
 `filled_capped`. Absence means the board default for a via and an unspecified
 default for the board; explicit null and unknown values are refused. Format 68
 requires at least one of these fields and accepts all format 67 records,
-including windowed paste openings and an optional local net table. Earlier
-formats refuse both fields. Boards without via protection retain their
-existing storage format, and clearing the last protection returns the board to
-it.
+including windowed paste openings and an optional local net table. Formats 71
+and 72 also accept both fields, and earlier formats refuse them. Boards without via
+protection retain their existing storage format, and clearing the last
+protection returns the board to it.
 
 Boards with a board-local pad override that lists
 [windowed paste openings](../libraries/footprint-schema-v14.md#windowed-paste-openings)
@@ -413,12 +457,6 @@ single-line content, nominal height and width in nanometers, counterclockwise
 rotation in millidegrees, horizontal and vertical justification, and a
 mirror flag. Format 65 also accepts keepouts, zone holes, and earlier
 board records.
-
-Formats 59 through 68 accept optional `front_solder_mask` and `back_solder_mask`
-entries in `setup.stackup`, with no board format change: a stackup without them writes
-no field and keeps its bytes, and headers before 59 refuse them. Builds that predate the
-entries refuse a board that has one as an unknown field rather than dropping it. See
-[solder mask entries](../pcb/board-materials.md#solder-mask-entries).
 
 Normal board saves and packed exports use `pcbcraft-board/59`, even when
 no zones are present. Board-local Pad Properties use `pcbcraft-board/60`
@@ -581,8 +619,11 @@ Unknown members and null values inside the record are refused.
 With no recipes, a save omits the field and keeps project/68. Output Setup can
 use this configuration to generate a metric Gerber and drill package, with one
 Gerber X3 [assembly layer](../manufacturing/fabrication-mcp.md#generate-fabrication-files)
-per populated side when `assembly_layers` is true. Export
-paths, generated files and release records are separate from the recipe.
+per populated side when `assembly_layers` is true, and `pcb.export_fabrication`
+runs a saved recipe when given its UUID in the optional `recipe` parameter
+through a [captured recipe run](../design/multiboard-assembly-and-outputs.md#captured-fabrication-recipe-runs).
+Running a recipe does not change this format: export paths, generated files,
+run records and release records are separate from the recipe.
 
 ### Assembly profiles and stack fields
 
@@ -722,9 +763,14 @@ and a `tolerance` of kind `absolute` or `relative_to_reference` with a positive
 ambiguous member keeps its UUID. The array is never stored empty, and removing
 the last group omits it, so a board without groups keeps its exact bytes.
 
-A board with groups uses `pcbcraft-board/71`, which also accepts the format 68
-records, including via protection. Earlier headers refuse `matching_groups`,
-and format 71 requires at least one group. Builds that predate format 71
+A board with groups uses `pcbcraft-board/71`, or `pcbcraft-board/72` when its
+stackup also records a solder mask entry; its zones keep a single `layer`. A
+board with groups and a multi-layer zone uses `pcbcraft-board/79` (the format 72
+records plus the format 70 `layers` record), and a board with groups and a zone
+minimum width uses `pcbcraft-board/75`. Format 71 also accepts the format 68
+records, including via protection. Earlier headers, including formats 69 and 70,
+refuse `matching_groups`, and format 71 requires at least one group; formats
+72, 75 and 79 accept groups without requiring them. Builds that predate format 71
 identify a grouped board as a newer board format.
 
 ## Document ownership
@@ -740,8 +786,8 @@ so saving a project does not advance the format of an existing pinned footprint.
 | `project.json` | `pcbcraft-project/68` (`/69` with assembly variants) | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
 | `variants/<variant-uuid>.json` | `pcbcraft-variant/1` | One named assembly variant of the project and its fitted choices. See [assembly variants](#assembly-variants). |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/12` | Board UUID, one circuit use and one occurrence per sheet, optional net registry and either membership representation. See [board instance records](#board-instance-records). |
-| `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` (`/11` with explicit parent pin positions) | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
-| `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59` (also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy; version 71 adds length-matching groups |
+| `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` (`/11` with explicit parent pin positions, `/14` with multi-line text notes, `/15` with buses or bus entries) | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
+| `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59` (also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy; version 69 adds the zone fill minimum width; version 70 adds copper zones on several layers; version 71 adds length-matching groups; version 72 versions solder mask stackup entries; version 75 adds zone fill minimum widths to version 79, for boards that also have multi-layer zones, length-matching groups or solder mask entries; version 79 carries multi-layer zones with length-matching groups or solder mask entries |
 | `library/symbols/<library>/<symbol>.r<revision>.json` | `pcbcraft-symbol/1` | One full pinned symbol copy, including its library ID |
 | `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance, and any authored assembly orientation statement or assembly label settings |
 | `library/lifecycle.json` | No own `format` field; optional, and accepted only with `project.json` format `pcbcraft-project/68` | Adopted publisher lifecycle assertions (full content) and project lifecycle policies; see the [lifecycle schema](../schemas/lifecycle-v1.schema.json) |
@@ -860,8 +906,12 @@ encoder retries with compact records.
 ### Current sheet records
 
 The native writer retains the sheet UUID and registered path. It writes sheet/10
-for ordinary sheets and sheet/11 for sheets with explicit parent pin positions;
-either may hold optional [text notes](#sheet-text-records). Every sheet has `net_labels`, `labels`, `subsheets`,
+for ordinary sheets, sheet/11 for sheets with explicit parent pin positions and
+sheet/14 for sheets with a [multi-line text note](#sheet-text-records) (which may
+also carry parent pin positions) and sheet/15 for sheets with
+[buses or bus entries](#sheet-bus-records) (which may also carry multi-line notes
+and parent pin positions); each may hold optional [text notes](#sheet-text-records).
+Sheet/12 and sheet/13 are reserved for wire locks and drawings. Every sheet has `net_labels`, `labels`, `subsheets`,
 `symbols`, `junctions` and `wires` arrays, including empty arrays when
 appropriate. Optional fields include symbol field layout and mirroring,
 net-name appearance, generated contact legs, no-connect wire ends, paper and
@@ -890,7 +940,8 @@ the exact bytes. Edits, Undo and Redo retain the header while the presence of
 explicit parent pin positions stays the same. Deleting the last explicit pin
 position writes sheet/10 on the next save, and undoing that deletion restores
 sheet/11 on the next save. Notes work the same way: deleting a sheet's last note
-writes sheet/10 or sheet/11 again with the bytes it had before the note.
+writes sheet/10 or sheet/11 again with the bytes it had before the note, and a
+sheet whose last line break is removed writes its earlier format again.
 
 #### Historical appearance and generated legs
 
@@ -1185,10 +1236,12 @@ or null arrays, unknown fields/types and invalid text or geometry before adoptio
 ### Net wire appearance
 
 An optional `appearance` object on a logical net registry record overrides the
-screen-space color and stroke width of that net's schematic wires. `color` is an
+drawing color and nominal stroke width of that net's schematic wires. `color` is an
 RGB triple of integers from 0 to 255. `width_cp` is an integer from 50 to 800
-hundredths of a point. The object must specify at least one channel. Missing
-channels use the theme default.
+hundredths of a point at 100% drawing zoom. The renderer scales the width with
+zoom, with a minimum visible stroke when zoomed out. The object must specify at least one channel. Missing
+channels use the theme default. The default width is 96 hundredths of a point
+(0.96 pt), matching a standard 120 µm pin lead at the nominal drawing scale.
 
 Schematic-only projects store the registry in `project.json`. Registered boards
 store it in `instances.json`. The current project/68 and instances/12 envelopes
@@ -1199,20 +1252,55 @@ field on the next save while retaining the current versions and the net identity
 
 ### Sheet text records
 
-Text notes are an optional `texts` array, the last member of a sheet/10 or
-sheet/11 document. It is written only when the sheet has at least one note, so
-sheets without notes keep their exact bytes, and adding or deleting notes never
-changes the sheet's format. Each record has `id` (a project object ID,
-unique among the sheet's objects), `text`, `at` (`x_nm`, `y_nm`), `rotation`
+Text notes are an optional `texts` array, after the other records of a sheet/10,
+sheet/11, sheet/14 or sheet/15 document and before any [bus records](#sheet-bus-records). It is written only when the sheet has at least one note, so
+sheets without notes keep their exact bytes. Adding or deleting single-line notes
+keeps the sheet's format; a note containing a line break selects sheet/14, or
+sheet/15 while the sheet has a bus or bus entry. The format
+follows the current content: once no note holds a line break, the sheet is written
+as sheet/15 if it keeps a bus or entry, as sheet/11 if it keeps a parent-pin position and as sheet/10 otherwise. Each record has `id` (a project object ID,
+unique among the sheet's objects), `text` (lines separated by `\n`, which JSON
+writes as the two characters `\n`, so a note stays on one line of the file), `at`
+(`x_nm`, `y_nm`), `rotation`
 (0, 90, 180 or 270, counterclockwise), `height_nm` and `align` (`start`,
 `middle` or `end`), with no other fields, written in ID order.
 
-The reader refuses a `texts` array in an older sheet format, an empty array,
-unknown fields, duplicate IDs, more than 256 notes, blank or multi-line text,
-more than 128 characters, a height outside 0.1–10 mm, other rotations and
-lettering outside the schematic area. Notes have no electrical meaning and do
+The reader refuses a `texts` array in an older sheet format, a line break in a
+format other than sheet/14 or sheet/15, sheet/14 without one, an empty array,
+unknown fields, duplicate IDs, more than 256 notes, blank text, a blank first or
+last line, control characters other than `\n` (including `\r`), more than 2048
+characters, 64 lines or 128 characters in a line, a height outside 0.1–10 mm,
+other rotations and lettering outside the schematic area. Multi-line notes use
+the same record; a sheet is written as sheet/14 (or sheet/15 with a bus or entry) only while one of its notes holds
+a line break, so sheets with single-line notes keep their format and exact bytes,
+and releases that predate multi-line notes refuse such a sheet by its version. Notes have no electrical meaning and do
 not take part in connectivity, netlists or board updates. Builds that predate
 text notes refuse a sheet with a `texts` array as an unknown field. See [text notes](../schematic/sheet-text.md).
+
+### Sheet bus records
+
+Buses and bus entries are optional `buses` and `bus_entries` arrays, in that
+order, the last members of a sheet/15 document. Sheet/15 is sheet/14's
+vocabulary (sheet/11 plus multi-line text notes, both optional) plus buses and bus
+entries. Each array is written only when the
+sheet has at least one record, one record per line in ID order, and a sheet is
+written as sheet/15 whenever it holds a bus or an entry, whether or not a note
+holds a line break, so sheets without
+them keep their sheet/10, sheet/11 or sheet/14 format and exact bytes, deleting the last
+one writes the earlier format again (sheet/14 while a note holds a line break,
+otherwise sheet/11 or sheet/10), removing the last line break from a sheet with a
+bus or entry keeps sheet/15, and moving one entry changes only its line. A bus has `id` and `points` (2 to 66 `x_nm`/`y_nm` points joined by
+nonzero horizontal or vertical legs). An entry has `id`, `at` (its point on the
+bus) and `direction` (`up_right`, `down_right`, `down_left` or `up_left`); its
+wire end is 2.54 mm from `at` along each axis. IDs are project object IDs,
+unique among the sheet's objects.
+
+The reader refuses either array in any other sheet format (sheet/14 included), sheet/15 without a
+bus or entry, an empty array,
+unknown fields, duplicate IDs, more than 256 buses or 512 entries, and geometry
+outside the schematic area. Buses and entries take no part in connectivity,
+netlists or board updates. Builds that predate them refuse the sheet by its
+format version. See [bus wires and entries](../schematic/net-labels.md#bus-wires-and-entries).
 
 ### Hierarchical sheet records
 
@@ -1374,14 +1462,14 @@ copper IDs are rejected with exact integer predicates. Formats 26 and 35 require
 nonempty `arcs`. Formats 41, 42, 43 and 59 support arcs as an optional array.
 Native documents and archives round-trip the exact records; the diagnostic
 single-file writer refuses them. Copper connectivity, ratsnest, via inspection,
-engine short detection, shared clearance queries and DRC evaluate exact circular
-geometry. Explicit engine and MCP arc transforms, group moves, and board
-clipboard operations also preserve exact records. The board clipboard uses
-`pcbcraft-clipboard/14` for fragments containing arcs. PCB Layout renders arc
-boards view-only (unless teardrops are also present), while canvas picking and
-editing, copper preparation, route planning, straight-only PCB edits, and
-default fabrication exports or recipes selecting copper layers still refuse
-rather than flatten these records.
+engine short detection, shared clearance queries, DRC and zone refill evaluate
+exact circular geometry. Explicit engine and MCP arc transforms, group moves, and
+board clipboard operations also preserve exact records. The board clipboard uses
+`pcbcraft-clipboard/14` for fragments containing arcs. Fabrication emits native
+Gerber strokes. PCB Layout renders arc boards view-only (unless teardrops are
+also present), while canvas picking and editing, copper preparation, route
+planning and straight-only PCB edits still refuse rather than flatten these
+records.
 
 Board format 12 adds a `tracks` array and may carry every earlier field, so routing
 a board never drops its baseline, pending intent, graphics or setup. Each record is
@@ -1719,8 +1807,9 @@ as its default. Callers can choose another directory; the API does not check
 whether it is outside a project. Hosts should keep recovery separate from
 project files, the `.pcbcraft-save` transaction and the save lock. The desktop
 attaches a recorder to its open project when Recovery snapshots is on (it is Off
-by default); the CLI and headless MCP do not yet
-attach one. Offering recovery entries on start is not implemented.
+by default); the CLI and headless MCP do not yet attach one. Desktop startup
+looks for abandoned entries in the background; this is separate from recovery of
+interrupted saves.
 The API's default store is `PCBCRAFT_RECOVERY_DIR` when set, else `recovery` under
 `%LOCALAPPDATA%\PCBcraft`, `~/Library/Application Support/PCBcraft` or
 `$XDG_DATA_HOME/pcbcraft` (`~/.local/share/pcbcraft`). The browser has no store.
@@ -1827,16 +1916,41 @@ entries are never touched, at most 16,384 folder entries are examined, and
 folder-gate contention skips the prune without waiting. The desktop keeps 16
 such entries for up to 14 days and attempts to delete its own entry on a clean
 exit (below); cleanup failures are logged. `JournalRecorder::start` records
-every edit and prunes nothing.
+every edit and prunes nothing. An entry left by a crash stays in the store
+until explicitly discarded, pruned by retention, or removed on desktop after its
+recovered session successfully saves.
+
+### Opening abandoned work
+
+On desktop, **Recover unsaved work** appears on startup when the scan finds
+entries, and is available from Home before opening a project. The offer lists
+entry IDs and the latest snapshot or journal modification time, not the
+revision of a saved project. It does not decode projects or list entries whose
+locks are held or missing. **Keep for later** leaves the store alone. **Recover**
+tries to replay only the selected entry, without opening its original file.
+If replay stops early, the editor reports that only the last readable state
+was recovered. An unreadable or newer entry still offers **Discard**; a failed
+replay does not delete it or prevent opening another project.
+
+The recovered project starts unsaved, with no save destination. A successful
+Save As of the current recovered state starts removal of the source entry in
+the background. Cancelling, failing to save, or replacing the recovered session
+leaves its source available for later. **Discard** requires confirmation and
+removes only the selected recovery entry. If cleanup fails, files may remain
+and can be retried. See [headless recovery](../automation/headless-mcp.md#headless-recovery) for CLI and
+MCP access. Desktop startup and the recovery dialog use the same command IDs
+locally (`project.recovery_list`, `project.recover`, and
+`project.recovery_discard`). Connected MCP cannot call them on the desktop.
+The browser does not open recovery entries.
 
 ### Recovery snapshots and timed saves
 
 **Preferences → Saving → Recovery snapshots** (`autosave_minutes`) is Off (0)
-by default until the recovery offer on start exists. Off attaches no recorder
-and writes nothing; turning it Off retires the running recorder and attempts to
-delete its entry. Set to 1, 5 or 10 minutes, the desktop app records its open
-project when a recovery folder is available, journaling committed edits and
-taking a snapshot every interval after the first change since the last one.
+by default. Off attaches no recorder and writes nothing; turning it Off
+retires the running recorder and attempts to delete its entry. Set to 1, 5 or
+10 minutes, the desktop app records its open project when a recovery folder is
+available, journaling committed edits and taking a snapshot every interval
+after the first change since the last one.
 Encoding and I/O failures have the limits described above; the timer does not
 guarantee persistence. A successful recovery snapshot replaces `<id>.pc` with
 the current state and starts an empty journal. A snapshot waits until editing
@@ -1865,7 +1979,6 @@ begins, filesystem calls cannot be cancelled; failures may leave partial files
 and are logged. The folder gate protects lock-path creation and close/unlink on
 Windows. Cleanup never removes an unowned entry and does not wait on gate
 contention. The empty `.entries.lock` gate file contains no project data.
-A crash can leave an entry for a future recovery offer; that offer is not built.
 
 **Save to project** (`save_to_project_minutes`) is Off (0) by default. Set to
 1, 5 or 10 minutes, it runs the ordinary Save on the same timer, once the

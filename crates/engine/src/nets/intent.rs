@@ -217,7 +217,7 @@ fn named_or_null<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -
 
 /// Decode a saved field that is present only when authored; null is refused and the value must be
 /// an object.
-fn present_named<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
+pub(crate) fn present_named<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
     named(de).map(Some)
 }
 
@@ -404,6 +404,14 @@ impl IntentV1 {
     /// A selected reference is not inherited or changed when other intent fields change.
     fn reference(&self) -> Option<Reference> {
         self.voltage.as_ref().map(|voltage| voltage.reference)
+    }
+
+    /// Return the local net UUID referenced by an authored working voltage, if any.
+    pub(super) fn referenced_net(&self) -> Option<Uuid> {
+        match self.reference()? {
+            Reference::Net { net } => Some(net),
+            Reference::Earth {} => None,
+        }
     }
 }
 

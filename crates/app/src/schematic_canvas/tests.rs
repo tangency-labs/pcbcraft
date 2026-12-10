@@ -265,6 +265,7 @@ fn disabled_no_connect_canvas_returns_focus_loss_cancellation() {
     pcbcraft_chrome::fonts::install(&ctx);
     let mut camera = Camera::default();
     let mut overlaps = OverlapCache::default();
+    let mut previews = PreviewCache::default();
     let mut result = None;
     let mut output = ctx.run_ui(egui::RawInput { focused: false, events: vec![egui::Event::WindowFocused(false)], ..Default::default() }, |ui| {
         result = show(
@@ -274,10 +275,12 @@ fn disabled_no_connect_canvas_returns_focus_loss_cancellation() {
             crate::editor_view::ViewId(1),
             &mut camera,
             &mut overlaps,
+            &mut previews,
             Some(Tool::NoConnect { revision: session.revision() }),
             &Selection::default(),
             None,
             false,
+            None,
             None,
             &Selection::default(),
             None,
@@ -293,6 +296,7 @@ fn disabled_no_connect_canvas_returns_focus_loss_cancellation() {
             &Draft::default(),
             "Schematic canvas",
             None,
+            &crate::keymap::Keymap::default(),
         );
     });
     output.textures_delta.clear();

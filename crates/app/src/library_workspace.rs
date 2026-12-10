@@ -233,14 +233,14 @@ impl PcbApp {
     }
     /// Share the project File menu and title while the catalog retains its own canvas input.
     /// Opening Home or a dialog in another window asks that window to take focus.
-    pub(super) fn library_workspace_frame(&mut self, ui: &mut egui::Ui, integrated: bool) {
+    pub(super) fn library_workspace_frame(&mut self, ui: &mut egui::Ui, integrated: bool) -> egui::Rect {
         ui.painter().rect_filled(ui.max_rect(), 0, pcbcraft_chrome::Tokens::get().canvas);
         let ctx = ui.ctx().clone();
         let main = self.views.host == self.views.main;
         // Assistant focus only withholds editing keys, so Ctrl+, below stays available.
         #[cfg(not(target_arch = "wasm32"))]
         if main {
-            self.assistant_shortcuts(&ctx);
+            self.assistant_shortcuts(&ctx, &crate::keymap::inactive_outside_editors());
         }
         let had_dialog = !matches!(self.dialog, Dialog::None);
         let enabled = !had_dialog && !self.files.busy() && !self.project_action_pending();
@@ -250,6 +250,8 @@ impl PcbApp {
         let mut picked = crate::Utilities::default();
         let assistant = self.assistant_toolbar();
         let update = self.update_version_owned();
+        let preferences_shortcut = self.keymap.display_or_empty(crate::keymap::FILE_PREFERENCES);
+        let assistant_shortcut = self.keymap.display_or_empty(crate::keymap::ASSISTANT_TOGGLE);
         shell::app_bar(
             ui,
             Some(title),
@@ -260,7 +262,7 @@ impl PcbApp {
                 menu::file(ui, |ui| self.file_menu(ui));
             },
             |_| {},
-            |ui, width| picked = crate::utilities(ui, width, assistant, update.as_deref()),
+            |ui, width| picked = crate::utilities(ui, width, assistant, update.as_deref(), &preferences_shortcut, &assistant_shortcut),
         );
         if home {
             self.show_home();
@@ -270,50 +272,55 @@ impl PcbApp {
         }
         self.apply_utilities(&ctx, picked);
         if enabled && matches!(self.dialog, Dialog::None) && ctx.input(|input| input.focused) && !ctx.egui_wants_keyboard_input() {
+            // No editor runs in the catalog, so editor bindings never block these application chords.
+            let inactive = crate::keymap::inactive_outside_editors();
             #[cfg(not(target_arch = "wasm32"))]
-            if ctx.input_mut(|input| input.consume_shortcut(&crate::COMMAND_SEARCH)) {
+            if self.keymap.consume_ignoring(&ctx, crate::keymap::FILE_COMMAND_SEARCH, &inactive) {
                 self.open_command_search(&ctx);
             }
-            if ctx.input_mut(|input| input.consume_shortcut(&crate::COMMAND_COMMA)) {
+            if self.keymap.consume_ignoring(&ctx, crate::keymap::FILE_PREFERENCES, &inactive) {
                 self.open_preferences();
             } else {
                 self.project_file_shortcuts(&ctx);
             }
         }
-        ui.add_enabled_ui(enabled, |ui| {
-            self.library_workspace_ribbon(ui);
-            let loaded = self.session.libraries().inspect();
-            let mut sources: BTreeSet<String> =
-                loaded.as_array().into_iter().flatten().filter_map(|s| s["source"].as_str().map(str::to_owned)).collect();
-            sources.extend(self.library_sources.registered.iter().map(|r| r.source.clone()));
-            sources.extend(self.library_sources.statuses.keys().cloned());
-            // Messages live in the painted status bar, as in the schematic and board; the band
-            // under the ribbon has no surface of its own.
-            let (message, notice) = (self.message.as_deref(), self.library_editors.notice());
-            shell::status_bar(
-                ui,
-                |ui| {
-                    ui.label(format!("Libraries · {} {}", sources.len(), if sources.len() == 1 { "library" } else { "libraries" }));
-                    shell::status_message(ui, message, notice);
-                },
-                |_| {},
-            );
-            let area = ui.available_rect_before_wrap();
-            self.editor_workspace(ui, area);
-            #[cfg(not(target_arch = "wasm32"))]
-            if main {
-                // An open part document gives the Assistant a document without a project.
-                let part = self.views.active.library.as_ref().is_some_and(|state| state.part_document.is_some());
-                self.host_assistant(&ctx, Some(area), enabled, part || self.session.project().is_some());
-            }
-        });
-        let dialog_host =
-            self.arrangement_dialog_host().or_else(|| self.rule_dialog_host()).or_else(|| self.window_dialog_host()).unwrap_or(self.views.main);
+        let area = ui
+            .add_enabled_ui(enabled, |ui| {
+                self.library_workspace_ribbon(ui);
+                let loaded = self.session.libraries().inspect();
+                let mut sources: BTreeSet<String> =
+                    loaded.as_array().into_iter().flatten().filter_map(|s| s["source"].as_str().map(str::to_owned)).collect();
+                sources.extend(self.library_sources.registered.iter().map(|r| r.source.clone()));
+                sources.extend(self.library_sources.statuses.keys().cloned());
+                // Messages live in the painted status bar, as in the schematic and board; the band
+                // under the ribbon has no surface of its own.
+                let (message, notice) = (self.message.as_deref(), self.library_editors.notice());
+                shell::status_bar(
+                    ui,
+                    |ui| {
+                        ui.label(format!("Libraries · {} {}", sources.len(), if sources.len() == 1 { "library" } else { "libraries" }));
+                        shell::status_message(ui, message, notice);
+                    },
+                    |_| {},
+                );
+                let area = ui.available_rect_before_wrap();
+                self.editor_workspace(ui, area);
+                #[cfg(not(target_arch = "wasm32"))]
+                if main {
+                    // An open part document gives the Assistant a document without a project.
+                    let part = self.views.active.library.as_ref().is_some_and(|state| state.part_document.is_some());
+                    self.host_assistant(&ctx, Some(area), enabled, part || self.session.project().is_some());
+                }
+                area
+            })
+            .inner;
+        let dialog_host = self.dialog_host();
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);
         } else if !had_dialog && !matches!(self.dialog, Dialog::None) {
             ctx.send_viewport_cmd_to(crate::editor_windows::viewport(dialog_host), egui::ViewportCommand::Focus);
         }
+        area
     }
     /// Shared ribbon metrics and source-qualified availability match the existing workspaces.
     fn library_workspace_ribbon(&mut self, ui: &mut egui::Ui) {
@@ -322,6 +329,9 @@ impl PcbApp {
         let source = self.views.active.library.as_ref().and_then(|s| s.source.as_deref());
         let project = self.views.active.library.as_ref().and_then(|s| s.project);
         let idle = !self.library_sources.busy() && !self.library_mutation_busy();
+        let can_import_model = idle && !crate::IN_BROWSER && !self.writable_libraries().is_empty();
+        // An unconfirmed import turns the tool into its explicit verify action.
+        let verify_model = self.library_editors.publisher.unconfirmed() == Some(0);
         // A source tool that cannot act names why in its tooltip and accessible name.
         let [refresh, relocate, remove, delete] =
             [Action::Refresh, Action::Relocate, Action::Remove, Action::Delete].map(|action| self.source_action_refusal(action, source));
@@ -333,7 +343,7 @@ impl PcbApp {
                 ToolIcon::LibraryFolder(workspace::LibraryFolderAction::Add),
                 "Add library",
                 "Add library",
-                idle && self.library_sources.can_add(&self.session),
+                idle && self.library_sources.can_add(),
             ),
             (
                 Action::Refresh,
@@ -397,12 +407,13 @@ impl PcbApp {
             updates_refusal.unwrap_or("Review library updates"),
             self.session.project().is_some() && updates_refusal.is_none(),
         );
+        let search = self.command_search_shortcut();
         let response = workspace::ribbon(
             ui,
             "Parts Library",
             &["Manage", "View"],
             &mut tab,
-            workspace::Workspaces { entries: &entries, ..crate::WORKSPACES },
+            workspace::Workspaces { entries: &entries, search: search.as_deref(), ..crate::WORKSPACES },
             &[],
             |ui, shown| {
                 let rows = if shown == 0 { &tools[..] } else { &layouts[..] };
@@ -448,6 +459,12 @@ impl PcbApp {
                                 ("Symbol", ToolIcon::Symbol, "New symbol", true),
                                 ("Footprint", ToolIcon::Footprint, "New footprint", true),
                                 ("Generic part", ToolIcon::Bom, "New generic part", true),
+                                (
+                                    "3D model",
+                                    ToolIcon::Shared("box"),
+                                    if verify_model { "Verify unconfirmed 3D model import" } else { "Import 3D model…" },
+                                    can_import_model,
+                                ),
                             ],
                         ),
                         (
@@ -540,6 +557,10 @@ impl PcbApp {
                     pcbcraft_engine::authoring::Kind::Footprint
                 }),
                 (0, 3) => self.message = self.new_part_document(ui.ctx(), None).map(|_| ()).err(),
+                #[cfg(not(target_arch = "wasm32"))]
+                (0, 4) if self.library_editors.publisher.unconfirmed() == Some(0) => self.message = self.verify_model_import(ui.ctx()).err(),
+                #[cfg(not(target_arch = "wasm32"))]
+                (0, 4) => self.message = self.pick_model_import(ui.ctx()).err(),
                 (1, copy @ (0 | 1)) => self.message = self.edit_catalog_selection(ui.ctx(), copy == 1).err(),
                 (1, tool @ (2..=4)) => {
                     // Each tool deletes only its own kind, even if its enabled state were wrong.
@@ -1107,7 +1128,7 @@ impl PcbApp {
                         state.part_document = None;
                     }
                     if open {
-                        for (kind, label) in [(1, "Symbols"), (2, "Footprints"), (3, "Generic parts"), (4, "Orderable parts")] {
+                        for (kind, label) in [(1, "Symbols"), (2, "Footprints"), (3, "Generic parts"), (4, "Orderable parts"), (5, "3D models")] {
                             if counts[kind] == 0 {
                                 continue;
                             }
@@ -1597,7 +1618,8 @@ fn kind_slug(kind: usize) -> (&'static str, ToolIcon) {
         1 => ("symbol", ToolIcon::Symbol),
         2 => ("footprint", ToolIcon::Footprint),
         3 => ("part", ToolIcon::Bom),
-        _ => ("orderable", ToolIcon::Shared("library")),
+        4 => ("orderable", ToolIcon::Shared("library")),
+        _ => ("model", ToolIcon::Shared("box")),
     }
 }
 
@@ -1608,7 +1630,8 @@ fn kind_index(kind: Kind) -> usize {
         Kind::Footprint => 2,
         Kind::Part => 3,
         Kind::ManufacturerPart => 4,
-        Kind::Category | Kind::Model => 0,
+        Kind::Model => 5,
+        Kind::Category => 0,
     }
 }
 /// User-facing names follow #315 without renaming persisted records or commands.
@@ -1636,7 +1659,7 @@ struct TreeRow {
 #[derive(Clone, Debug, Default)]
 struct TreeCache {
     identity: Option<Arc<()>>,
-    counts: BTreeMap<String, [usize; 5]>,
+    counts: BTreeMap<String, [usize; 6]>,
     rows: BTreeMap<(String, usize), Arc<[TreeRow]>>,
 }
 impl TreeCache {
@@ -1648,7 +1671,7 @@ impl TreeCache {
         }
     }
     /// Identity counts per kind for `source`, as [`latest_counts`] computes them.
-    fn counts(&mut self, catalog: &pcbcraft_engine::library::sources::Catalog, source: &str) -> [usize; 5] {
+    fn counts(&mut self, catalog: &pcbcraft_engine::library::sources::Catalog, source: &str) -> [usize; 6] {
         self.sync(catalog);
         *self.counts.entry(source.to_owned()).or_insert_with(|| latest_counts(catalog.source_items(source)))
     }
@@ -1675,9 +1698,9 @@ impl TreeCache {
 const TREE_ITEM_LIMIT: usize = 500;
 
 /// How many identities of each kind `items` holds, counting each identity once whatever its
-/// revisions, indexed like [`kind_index`] (index 0 collects categories and models).
-fn latest_counts(items: &[Item]) -> [usize; 5] {
-    let mut counts = [0; 5];
+/// revisions, indexed like [`kind_index`] (index 0 collects categories).
+fn latest_counts(items: &[Item]) -> [usize; 6] {
+    let mut counts = [0; 6];
     for item in latest_items(items) {
         counts[kind_index(item.key.kind)] += 1;
     }

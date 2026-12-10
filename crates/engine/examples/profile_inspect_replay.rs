@@ -20,6 +20,7 @@ fn edit(session: &mut Session, command: &str, mut params: Value) {
 
 fn main() {
     let count = 120usize;
+    let variant = std::env::var("PROFILE_VARIANT").ok();
     let mut session = Session::default();
     session.apply("project.new", &json!({"name":"Profile inspect replay","create_board":true})).unwrap();
     let board = session.project().unwrap().board_target().unwrap().board;
@@ -52,11 +53,11 @@ fn main() {
         ADD_DRAWING,
         json!({"board":board,"layer":outline,"points":[Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 40_000_000, y_nm: 0 }, Point { x_nm: 40_000_000, y_nm: 40_000_000 }, Point { x_nm: 0, y_nm: 40_000_000 }],"closed":true}),
     );
-    for layer in [top, bottom] {
+    for layer in [top, bottom].into_iter().filter(|_| variant.as_deref() != Some("no-zones")) {
         edit(
             &mut session,
             ADD_ZONE,
-            json!({"board":board,"layer":layer,"net":ground_net,"points":[Point { x_nm: 1_000_000, y_nm: 1_000_000 }, Point { x_nm: 39_000_000, y_nm: 1_000_000 }, Point { x_nm: 39_000_000, y_nm: 39_000_000 }, Point { x_nm: 1_000_000, y_nm: 39_000_000 }],"options":Options { connection: Connection::Solid, priority: 0, clearance_nm: None, thermal_gap_nm: 300_000, spoke_width_nm: 300_000, min_island_area_nm2: 0, remove_unconnected_islands: false }}),
+            json!({"board":board,"layer":layer,"net":ground_net,"points":[Point { x_nm: 1_000_000, y_nm: 1_000_000 }, Point { x_nm: 39_000_000, y_nm: 1_000_000 }, Point { x_nm: 39_000_000, y_nm: 39_000_000 }, Point { x_nm: 1_000_000, y_nm: 39_000_000 }],"options":Options { connection: Connection::Solid, ..Options::default() }}),
         );
     }
     let nets = session.project().unwrap().inspect_net_registry().unwrap();
@@ -75,18 +76,11 @@ fn main() {
         );
     }
     let zones = session.project().unwrap().board_view(session.project().unwrap().board_target().unwrap()).unwrap().zones().len();
-    match std::env::var("PROFILE_VARIANT").as_deref() {
-        Ok("no-zones") => {
-            session.execute("pcb.undo", &Value::Null).unwrap();
-            session.execute("pcb.undo", &Value::Null).unwrap();
-        }
-        Ok("unfilled") => {}
-        _ => {
-            session.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
-        }
+    if !matches!(variant.as_deref(), Some("no-zones" | "unfilled")) {
+        session.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
     }
 
-    println!("board: {count} footprints, {zones} zones, 30 vias, 30 tracks, variant={:?}", std::env::var("PROFILE_VARIANT"));
+    println!("board: {count} footprints, {zones} zones, 30 vias, 30 tracks, variant={variant:?}");
     // The first inspection builds and caches the physical contact report for this snapshot and
     // fill; repeated reads of the same snapshot share it.
     let mut samples = Vec::new();

@@ -59,7 +59,7 @@ fn definition_ribbon_backdrop_matches_the_document_canvas() {
         h.run();
         let pane = h.state().views.hosts[&h.state().views.host].rects[0].1;
         let t = pcbcraft_chrome::Tokens::get();
-        let fill = if kind == Kind::Footprint { t.board_canvas } else { t.canvas };
+        let fill = if kind == Kind::Footprint { pcbcraft_chrome::canvas_scheme::active().background } else { t.canvas };
         assert!(
             h.output().shapes.iter().any(|shape| match &shape.shape {
                 egui::Shape::Vec(shapes) => shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(rect)
@@ -279,7 +279,14 @@ fn definition_browsers_use_shared_tree_rows_and_selection_safe_folding() {
             let row = h.get_by_label(primitive).rect();
             assert_eq!(root.height(), row_height);
             assert_eq!(row.height(), row_height);
-            assert!(row.left() > root.left());
+            // Rows span the card; the child's label is indented past its parent's.
+            let label_x = |rect: egui::Rect| {
+                h.output().shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if rect.contains(text.pos) => Some(text.pos.x),
+                    _ => None,
+                })
+            };
+            assert!(label_x(row).unwrap() > label_x(root).unwrap());
             assert_eq!(h.get_by_label("Collapse Browser").rect().height(), header_height);
             crate::tests::click(&mut h, primitive);
             crate::tests::click(&mut h, "Collapse Definition");
@@ -2688,6 +2695,395 @@ fn saved_symbol_document_blocks_symbol_deletion() {
     assert!(app.item_drafts_open(&key));
     assert!(app.begin_library_item_delete(&ctx, "deletable-symbol", &key).unwrap_err().contains("Symbol Editor"));
     assert!(!app.library_sources.mutating());
+}
+
+/// Preserves #418's Shift+Save Publish alias in Symbol and Footprint editors while honoring
+/// user remaps of `FILE_SAVE` and explicit bindings of other active actions onto `Ctrl+Shift+S`.
+#[test]
+fn library_ctrl_shift_s_preserves_publish_alias_and_respects_remaps() {
+    for kind in [Kind::Symbol, Kind::Footprint] {
+        let mut app = PcbApp::default();
+        app.new_library_item(kind);
+        let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+        h.run();
+
+        h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::S);
+        h.run();
+        assert!(matches!(h.state().dialog, Dialog::LibraryPublish(_)), "{kind:?}: Ctrl+Shift+S must open Publish dialog");
+
+        // Close dialog, remap FILE_SAVE to Ctrl+J: Ctrl+Shift+S stops publishing, Ctrl+Shift+J publishes.
+        h.state_mut().dialog = Dialog::None;
+        h.state_mut().keymap_mut().bind(crate::keymap::FILE_SAVE, "Ctrl+J", false).unwrap();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::S);
+        h.run();
+        assert!(matches!(h.state().dialog, Dialog::None), "{kind:?}: old Ctrl+Shift+S must not publish after remapping FILE_SAVE");
+
+        h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::J);
+        h.run();
+        assert!(matches!(h.state().dialog, Dialog::LibraryPublish(_)), "{kind:?}: Shift+remapped FILE_SAVE still opens Publish dialog");
+
+        // Reset FILE_SAVE and bind FILE_PREFERENCES to Ctrl+Shift+S: Preferences wins over Publish.
+        h.state_mut().dialog = Dialog::None;
+        h.state_mut().keymap_mut().reset_all();
+        h.state_mut().keymap_mut().bind(crate::keymap::FILE_PREFERENCES, "Ctrl+Shift+S", true).unwrap();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::S);
+        h.run();
+        assert!(matches!(h.state().dialog, Dialog::Preferences(_)), "{kind:?}: active action bound to Ctrl+Shift+S must win over FILE_SAVE");
+    }
+}
+
+/// Library canvas keys retain their pre-keymap modifier tolerance: M, E and R/Shift+R fire
+/// regardless of extra held modifiers, P/L/T tolerate Shift/Alt (but not Command), and
+/// Ctrl+Shift+D / Ctrl+Shift+A (when Assistant is not handling Ctrl+Shift+A) still fire.
+#[test]
+fn library_canvas_modifier_tolerant_keys_preserve_m_e_r_p_l_t_and_command_chords() {
+    let shift = egui::Modifiers::SHIFT;
+    let alt = egui::Modifiers::ALT;
+    let ctrl = egui::Modifiers::COMMAND;
+    let ctrl_shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+
+    for kind in [Kind::Symbol, Kind::Footprint] {
+        // M with Shift/Alt/Ctrl starts Move.
+        for mods in [shift, alt, ctrl] {
+            let mut app = PcbApp::default();
+            app.new_library_item(kind);
+            let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+            h.run();
+            let id = h.state().library_editors.active.unwrap();
+            let first = *h.state().library_editors.documents[&id].session.snapshot().objects.keys().next().unwrap();
+            let doc = h.state_mut().library_editors.documents.get_mut(&id).unwrap();
+            doc.selection = [first].into_iter().collect();
+            doc.selected = Some(first);
+            let area = h.get_by_label("Library canvas").rect();
+            h.hover_at(area.center());
+            h.run();
+            h.key_press_modifiers(mods, egui::Key::M);
+            h.run();
+            assert!(matches!(h.state().library_editors.documents[&id].tool, canvas::Tool::Move { .. }), "{kind:?}: M with {mods:?} must start Move");
+        }
+
+        // E with Shift/Alt/Ctrl opens Properties when one object is selected.
+        for mods in [shift, alt, ctrl] {
+            let mut app = PcbApp::default();
+            app.new_library_item(kind);
+            let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+            h.run();
+            let id = h.state().library_editors.active.unwrap();
+            let first = *h.state().library_editors.documents[&id].session.snapshot().objects.keys().next().unwrap();
+            let doc = h.state_mut().library_editors.documents.get_mut(&id).unwrap();
+            doc.selection = [first].into_iter().collect();
+            doc.selected = Some(first);
+            let area = h.get_by_label("Library canvas").rect();
+            h.hover_at(area.center());
+            h.run();
+            h.key_press_modifiers(mods, egui::Key::E);
+            h.run();
+            assert!(matches!(h.state().dialog, Dialog::LibraryProperties(..)), "{kind:?}: E with {mods:?} must open Properties");
+        }
+
+        // P/L/T tolerate Shift/Alt, reject Ctrl; Ctrl+Shift+D duplicates; Ctrl+Shift+A selects
+        // all when Assistant does not intercept it.
+        let mut app = PcbApp::default();
+        app.new_library_item(kind);
+        let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+        h.run();
+        let id = h.state().library_editors.active.unwrap();
+        let area = h.get_by_label("Library canvas").rect();
+        h.hover_at(area.center());
+        h.run();
+
+        for (key, mods, expected_place) in [
+            (egui::Key::P, shift, if kind == Kind::Symbol { canvas::Place::Pin } else { canvas::Place::Pad }),
+            (egui::Key::L, alt, canvas::Place::Line),
+            (egui::Key::T, shift, canvas::Place::Text),
+        ] {
+            h.key_press_modifiers(mods, key);
+            h.run();
+            assert!(
+                matches!(h.state().library_editors.documents[&id].tool, canvas::Tool::Draw { kind: place, .. } if place == expected_place),
+                "{kind:?}: {key:?} with {mods:?} must arm {expected_place:?}"
+            );
+            h.key_press(egui::Key::Escape);
+            h.run();
+        }
+
+        let first = *h.state().library_editors.documents[&id].session.snapshot().objects.keys().next().unwrap();
+        let count = h.state().library_editors.documents[&id].session.snapshot().objects.len();
+        h.state_mut().library_editors.documents.get_mut(&id).unwrap().selection = [first].into_iter().collect();
+        h.run();
+        h.key_press_modifiers(ctrl_shift, egui::Key::D);
+        h.run();
+        assert!(matches!(h.state().library_editors.documents[&id].tool, canvas::Tool::Paste { .. }), "{kind:?}: Ctrl+Shift+D must duplicate");
+        h.key_press(egui::Key::Escape);
+        h.run();
+
+        // With default keymap and Assistant disabled, Ctrl+Shift+A reaches EDIT_SELECT_ALL on
+        // the library canvas instead of being blocked by the inactive ASSISTANT_TOGGLE binding.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            h.state_mut().assistant = crate::assistant::Assistant::from_setting(None, Some(r#"{"show_features":false}"#));
+        }
+        h.key_press_modifiers(ctrl_shift, egui::Key::A);
+        h.run();
+        assert_eq!(
+            h.state().library_editors.documents[&id].selection.len(),
+            count,
+            "{kind:?}: Ctrl+Shift+A must select all when Assistant does not consume it"
+        );
+
+        // Ctrl+R and Ctrl+Shift+R rotate CCW and CW respectively (opposite turns cancel out).
+        let before_rotate = h.state().library_editors.documents[&id].session.snapshot();
+        h.key_press_modifiers(ctrl, egui::Key::R);
+        h.run();
+        let after_ccw = h.state().library_editors.documents[&id].session.snapshot();
+        assert_ne!(after_ccw.objects, before_rotate.objects, "{kind:?}: Ctrl+R must rotate CCW");
+        // An object away from the pivot (the first selected object's anchor) must land where a
+        // counterclockwise quarter turn (`quarter_turns: -1`) puts it, so swapped handlers fail.
+        let pivot = h.state().library_editors.documents[&id]
+            .selection
+            .first()
+            .and_then(|object| before_rotate.objects.get(object))
+            .map(pcbcraft_engine::authoring::Primitive::anchor)
+            .expect("a selected object provides the rotation pivot");
+        let ccw = pcbcraft_engine::library_graphics::Transform {
+            pivot,
+            offset: pcbcraft_engine::schematic::Point { x_nm: 0, y_nm: 0 },
+            quarter_turns: -1,
+            mirror_x: false,
+            mirror_y: false,
+        };
+        let (off_pivot, original) = before_rotate.objects.iter().find(|(_, p)| p.anchor() != pivot).expect("an object away from the rotation pivot");
+        assert_eq!(
+            after_ccw.objects.get(off_pivot),
+            Some(&original.transformed(ccw).expect("quarter turn stays in range")),
+            "{kind:?}: Ctrl+R must turn an off-pivot object counterclockwise"
+        );
+        h.key_press_modifiers(ctrl_shift, egui::Key::R);
+        h.run();
+        let after_cw = h.state().library_editors.documents[&id].session.snapshot();
+        assert_eq!(after_cw.objects, before_rotate.objects, "{kind:?}: Ctrl+Shift+R must reverse Ctrl+R");
+    }
+}
+
+/// One press runs at most one canvas action: with Move rebound to Alt+A, Ctrl+Alt+A selects
+/// all without also starting a group move, while plain Ctrl+A still selects all and plain
+/// Alt+A still moves only the original selection.
+#[test]
+fn library_canvas_select_all_event_does_not_also_start_move() {
+    let ctrl = egui::Modifiers::COMMAND;
+    let alt = egui::Modifiers::ALT;
+    for kind in [Kind::Symbol, Kind::Footprint] {
+        let mut app = PcbApp::default();
+        app.new_library_item(kind);
+        app.keymap_mut().bind(crate::keymap::LIBRARY_MOVE, "Alt+A", false).unwrap();
+        let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+        h.run();
+        let id = h.state().library_editors.active.unwrap();
+        let objects = h.state().library_editors.documents[&id].session.snapshot().objects.len();
+        assert!(objects > 1, "{kind:?}: a new definition holds more than one object");
+        let first = *h.state().library_editors.documents[&id].session.snapshot().objects.keys().next().unwrap();
+        let select_first = |h: &mut Harness<'_, PcbApp>| {
+            let doc = h.state_mut().library_editors.documents.get_mut(&id).unwrap();
+            doc.tool = canvas::Tool::Select;
+            doc.selection = [first].into_iter().collect();
+            doc.selected = Some(first);
+        };
+        let area = h.get_by_label("Library canvas").rect();
+        h.hover_at(area.center());
+        h.run();
+
+        select_first(&mut h);
+        h.run();
+        h.key_press_modifiers(ctrl | alt, egui::Key::A);
+        h.run();
+        let doc = &h.state().library_editors.documents[&id];
+        assert_eq!(doc.selection.len(), objects, "{kind:?}: Ctrl+Alt+A must select all");
+        assert!(matches!(doc.tool, canvas::Tool::Select), "{kind:?}: Ctrl+Alt+A must not also start Move");
+
+        select_first(&mut h);
+        h.run();
+        h.key_press_modifiers(alt, egui::Key::A);
+        h.run();
+        let doc = &h.state().library_editors.documents[&id];
+        assert_eq!(doc.selection.len(), 1, "{kind:?}: Alt+A must keep the original selection");
+        assert!(matches!(doc.tool, canvas::Tool::Move { .. }), "{kind:?}: Alt+A must move the original selection");
+        h.key_press(egui::Key::Escape);
+        h.run();
+
+        select_first(&mut h);
+        h.run();
+        h.key_press_modifiers(ctrl, egui::Key::A);
+        h.run();
+        let doc = &h.state().library_editors.documents[&id];
+        assert_eq!(doc.selection.len(), objects, "{kind:?}: Ctrl+A must select all");
+        assert!(matches!(doc.tool, canvas::Tool::Select), "{kind:?}: Ctrl+A must not start Move");
+    }
+}
+
+/// The definition editors' Publish, Undo and Redo quick actions show the keys of the same keymap
+/// entries their keyboard dispatch consumes, and follow a remap of those entries.
+#[test]
+fn library_quick_actions_show_the_keys_their_dispatch_uses() {
+    fn shows_tooltip(h: &mut Harness<'_, PcbApp>, label: &str, tooltip: &str) -> bool {
+        let at = h.get_by_role_and_label(egui::Role::Button, label).rect().center();
+        h.hover_at(at);
+        h.run_steps(3);
+        h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == tooltip))
+    }
+    let publish = if IN_BROWSER { "Download Library Item" } else { "Publish Library Item" };
+    for kind in [Kind::Symbol, Kind::Footprint] {
+        let mut app = PcbApp::default();
+        app.new_library_item(kind);
+        let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+        h.ctx.global_style_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        h.run();
+        for (label, action) in
+            [(publish, crate::keymap::FILE_SAVE), ("Undo Library Edit", crate::keymap::EDIT_UNDO), ("Redo Library Edit", crate::keymap::EDIT_REDO)]
+        {
+            let key = h.state().keymap.display_or_empty(action);
+            assert!(!key.is_empty(), "{kind:?}: {action} has a default key");
+            let tooltip = format!("{label} ({key})");
+            assert!(shows_tooltip(&mut h, label, &tooltip), "{kind:?}: {label} must show {tooltip}");
+        }
+        h.state_mut().keymap_mut().bind(crate::keymap::EDIT_UNDO, "Ctrl+J", true).unwrap();
+        h.run();
+        let key = h.state().keymap.display_or_empty(crate::keymap::EDIT_UNDO);
+        assert!(shows_tooltip(&mut h, "Undo Library Edit", &format!("Undo Library Edit ({key})")), "{kind:?}: Undo must follow the remap to {key}");
+    }
+}
+
+/// Save, Undo and Redo pressed in a definition editor while a project is open act on the library
+/// document only: the project's revision, undo and redo steps, symbols and save state stay as
+/// they were. The same keys pressed in the project act on the project only.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn save_undo_and_redo_keys_keep_library_and_project_documents_apart() {
+    type ProjectState = (u64, Option<Arc<pcbcraft_engine::Project>>, bool, bool, bool);
+    fn project(h: &Harness<'_, PcbApp>) -> ProjectState {
+        let app = h.state();
+        (
+            app.session.revision(),
+            app.session.snapshot(),
+            app.session.available("edit.undo"),
+            app.session.available("edit.redo"),
+            app.files.stand_in_waiting(),
+        )
+    }
+    fn same_project(a: &ProjectState, b: &ProjectState) -> bool {
+        a.0 == b.0 && a.2 == b.2 && a.3 == b.3 && a.4 == b.4 && matches!((&a.1, &b.1), (Some(x), Some(y)) if Arc::ptr_eq(x, y))
+    }
+    fn symbols(h: &Harness<'_, PcbApp>) -> usize {
+        h.state().session.project().map_or(0, |project| project.symbols().len())
+    }
+    fn press(h: &mut Harness<'_, PcbApp>, modifiers: egui::Modifiers, key: egui::Key) {
+        h.key_press_modifiers(modifiers, key);
+        h.run();
+    }
+
+    let mut h = crate::tests::harness();
+    h.state_mut().files.use_stand_in();
+    crate::tests::resistor_at_origin(&mut h);
+    // Give the project both an undo step and a redo step.
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":25_400_000,"y_nm":0,"expected_revision":revision}));
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(symbols(&h), 1);
+
+    choose_workspace(&mut h, "Footprint Editor");
+    let id = h.state().library_editors.active.unwrap();
+    let original = h.state().library_editors.documents[&id].session.snapshot();
+    assert!(original.objects.contains_key(&3), "the new footprint has object 3");
+    let revision = h.state().library_editors.documents[&id].session.revision();
+    h.state_mut().library_editors.edit(id, revision, Action::Delete { objects: vec![3] }).unwrap();
+    h.run();
+    let edited = h.state().library_editors.documents[&id].session.snapshot();
+    let project_before = project(&h);
+    assert!(project_before.2 && project_before.3, "the project has undo and redo steps");
+
+    press(&mut h, egui::Modifiers::COMMAND, egui::Key::Z);
+    let doc = &h.state().library_editors.documents[&id];
+    assert_eq!(doc.session.snapshot().native().unwrap(), original.native().unwrap(), "Undo reverts the library edit");
+    assert!(doc.session.can_redo());
+    assert!(same_project(&project(&h), &project_before), "library Undo leaves the project alone");
+
+    press(&mut h, egui::Modifiers::COMMAND, egui::Key::Y);
+    let doc = &h.state().library_editors.documents[&id];
+    assert_eq!(doc.session.snapshot().native().unwrap(), edited.native().unwrap(), "Redo reapplies the library edit");
+    assert!(same_project(&project(&h), &project_before), "library Redo leaves the project alone");
+
+    press(&mut h, egui::Modifiers::COMMAND, egui::Key::S);
+    assert!(matches!(h.state().dialog, Dialog::LibraryPublish(_)), "library Save publishes the library item");
+    assert!(same_project(&project(&h), &project_before), "library Save neither saves nor changes the project");
+    assert!(!h.state().files.busy());
+    h.state_mut().dialog = Dialog::None;
+    h.run();
+
+    // The reverse: the same keys in the project leave the library document alone.
+    choose_workspace(&mut h, "Schematic");
+    let library = |h: &Harness<'_, PcbApp>| {
+        let doc = &h.state().library_editors.documents[&id];
+        (doc.session.revision(), doc.session.snapshot(), doc.session.can_undo(), doc.session.can_redo())
+    };
+    let library_before = library(&h);
+    let unchanged = |h: &Harness<'_, PcbApp>| {
+        let now = library(h);
+        now.0 == library_before.0 && Arc::ptr_eq(&now.1, &library_before.1) && now.2 == library_before.2 && now.3 == library_before.3
+    };
+    let revision = h.state().session.revision();
+
+    press(&mut h, egui::Modifiers::COMMAND, egui::Key::Z);
+    assert_eq!(symbols(&h), 0, "project Undo removes the first resistor");
+    assert_ne!(h.state().session.revision(), revision);
+    assert!(unchanged(&h), "project Undo leaves the library document alone");
+
+    press(&mut h, egui::Modifiers::COMMAND, egui::Key::Y);
+    assert_eq!(symbols(&h), 1, "project Redo restores the first resistor");
+    assert!(unchanged(&h), "project Redo leaves the library document alone");
+
+    press(&mut h, egui::Modifiers::COMMAND, egui::Key::S);
+    assert!(h.state().files.stand_in_waiting(), "project Save starts a project save");
+    assert!(!matches!(h.state().dialog, Dialog::LibraryPublish(_)), "project Save does not publish the library item");
+    assert!(unchanged(&h), "project Save leaves the library document alone");
+}
+
+/// The footprint editor draws from the canvas colour scheme: choosing another scheme repaints
+/// its canvas and pads at once.
+#[test]
+fn footprint_editor_repaints_in_the_chosen_canvas_scheme() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Footprint);
+    let mut h = Harness::builder().with_size(egui::vec2(1200., 800.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let scheme = |id: &str| pcbcraft_chrome::canvas_scheme::find(id, &[]).unwrap().clone();
+    let (classic, realistic) = (scheme("classic"), scheme("realistic"));
+    let shows = |h: &Harness<'_, PcbApp>, s: &pcbcraft_chrome::canvas_scheme::CanvasScheme| {
+        let painted = crate::tests::painted_colors(h.output());
+        (painted.contains(&s.background), [s.copper_front, s.through_hole_pad].iter().any(|c| painted.contains(c)))
+    };
+    assert_eq!(shows(&h, &classic), (true, true), "the editor starts in the classic scheme");
+    assert_eq!(shows(&h, &realistic), (false, false));
+    h.state_mut().preferences.select_canvas_scheme("realistic").unwrap();
+    h.run();
+    assert_eq!(shows(&h, &realistic), (true, true), "canvas and pads repaint in the chosen scheme");
+    assert_eq!(shows(&h, &classic), (false, false));
+}
+
+/// Vertex and resize handles take the PCB scheme's selection colour only in the footprint
+/// editor; the symbol editor keeps the plain accent whatever the PCB scheme.
+#[test]
+fn symbol_handles_keep_the_plain_accent_under_any_pcb_scheme() {
+    let mut scheme = pcbcraft_chrome::canvas_scheme::classic().clone();
+    scheme.selection = egui::Color32::from_rgb(0x2e, 0x34, 0x40);
+    pcbcraft_chrome::canvas_scheme::apply(Some(&scheme));
+    assert_eq!(super::canvas::handle_color(Kind::Footprint), scheme.selection);
+    assert_eq!(super::canvas::handle_color(Kind::Symbol), pcbcraft_chrome::Tokens::plain().accent);
+    pcbcraft_chrome::canvas_scheme::apply(None);
 }
 
 /// The views of the main window, in layout order.

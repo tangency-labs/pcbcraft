@@ -16,11 +16,11 @@ const PAIR_BATCH: usize = 2048;
 /// fragments from multiplying that per-query cap by the whole visit budget.
 const MAX_PAIR_WORK: usize = 1 << 28;
 
-/// Debit one candidate pair's worst-case comparison count from the shared work budget.
-/// Saturating multiplication keeps a degenerate count from wrapping into a cheap pass.
-/// Debit a pair's already-computed work, treating zero as one unit.
-fn charge_pair(work: &mut usize, cost: usize) -> Result<(), String> {
-    *work = work.checked_sub(cost.max(1)).ok_or("Profile connectivity exceeded its pair work budget")?;
+/// Debit the product of the candidate pair's boundary counts, charging at least one unit.
+/// Saturation prevents an oversized comparison count from wrapping into a small charge.
+fn charge_pair(work: &mut usize, left: usize, right: usize) -> Result<(), String> {
+    let cost = left.saturating_mul(right).max(1);
+    *work = work.checked_sub(cost).ok_or("Profile connectivity exceeded its pair work budget")?;
     Ok(())
 }
 
@@ -213,13 +213,13 @@ fn connected_vias(
                     return Err("Profile connectivity must use prepared contours".to_owned());
                 };
                 let stored = |contour: &PadContour| 4 * contour.edges().count() + 4;
-                let charge = match (expanded[nodes[i]], expanded[nodes[j]]) {
-                    (Some(left), Some(right)) => left * right,
-                    (Some(left), None) => left * stored(b),
-                    (None, Some(right)) => stored(a) * right,
-                    (None, None) => a.edges().count() * b.edges().count(),
+                let (left, right) = match (expanded[nodes[i]], expanded[nodes[j]]) {
+                    (Some(left), Some(right)) => (left, right),
+                    (Some(left), None) => (left, stored(b)),
+                    (None, Some(right)) => (stored(a), right),
+                    (None, None) => (a.edges().count(), b.edges().count()),
                 };
-                charge_pair(&mut pair_work, charge)?;
+                charge_pair(&mut pair_work, left, right)?;
                 let kind = contact(a, b, &mut overlays)?;
                 if kind != Contact::Separate {
                     join(&mut possible, nodes[i], nodes[j]);
@@ -384,18 +384,13 @@ mod tests {
     #[test]
     fn pair_work_charges_edge_products_and_refuses_on_exhaustion() {
         let mut work = 100;
-        fn charge_work(work: &mut usize, left: usize, right: usize) -> Result<(), String> {
-            let cost = left.saturating_mul(right).max(1);
-            *work = work.checked_sub(cost).ok_or("Profile connectivity exceeded its pair work budget")?;
-            Ok(())
-        }
-        assert!(charge_work(&mut work, 5, 5).is_ok());
+        assert!(charge_pair(&mut work, 5, 5).is_ok());
         assert_eq!(work, 75);
-        assert!(charge_work(&mut work, 0, 9).is_ok());
+        assert!(charge_pair(&mut work, 0, 9).is_ok());
         assert_eq!(work, 74, "an empty complexity still costs one comparison");
-        assert_eq!(charge_work(&mut work, 10, 10).unwrap_err(), "Profile connectivity exceeded its pair work budget");
+        assert_eq!(charge_pair(&mut work, 10, 10).unwrap_err(), "Profile connectivity exceeded its pair work budget");
         assert_eq!(work, 74, "a refused charge must not debit");
-        assert!(charge_work(&mut work, usize::MAX, usize::MAX).is_err(), "saturation must not wrap into a cheap pass");
+        assert!(charge_pair(&mut work, usize::MAX, usize::MAX).is_err(), "saturation must not wrap into a cheap pass");
     }
 
     /// A sweep crossing a plated annulus mid-arc proves contact by area even though neither

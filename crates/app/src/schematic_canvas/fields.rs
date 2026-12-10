@@ -1,6 +1,6 @@
 //! Paint and pick component fields using the same anchors used by independent text dragging.
 use super::*;
-use pcbcraft_engine::schematic::fields::{Layout, Layouts};
+use pcbcraft_engine::schematic::fields::{Layout, Layouts, field_body_bounds, reference_offset};
 
 /// A field hit retains its owner, stable field ID and pointer-to-anchor offset.
 #[derive(Clone, Debug)]
@@ -47,19 +47,14 @@ fn instance_ink(ui: &Ui, project: &Project, symbol: &SymbolPlacement, camera: &C
     )
 }
 
-/// Preserve legacy automatic anchors and alignment until text has an explicit physical offset.
-/// Appearance-only edits retain both automatic alignment axes, including on vertical symbols.
+/// Project the model's reference anchor into the canvas. Other automatic fields keep their
+/// screen spacing, and appearance-only edits retain automatic alignment on both axes.
 fn ink(painter: &Painter, symbol: &SymbolPlacement, content: Content<'_>, center: Pos2, step: f32, color: egui::Color32) -> Vec<Ink> {
     if step < theme::SCHEMATIC_MIN_GRID_SPACING {
         return Vec::new();
     }
-    let drawing = drawing_bounds(symbol.unit_definition());
-    let bounds = if drawing.is_positive() {
-        turn_rect(drawing, symbol.turns(), symbol.is_mirrored())
-    } else {
-        Rect::from_center_size(Pos2::ZERO, vec2(2., 2.))
-    };
-    let t = Tokens::get();
+    let body = std::cell::LazyCell::new(|| field_body_bounds(symbol));
+    let t = Tokens::drawing();
     let metadata = content.metadata;
     let reference = symbol.display_reference(content.reference);
     let mut content = vec![("reference", "Reference", reference.as_str()), ("value", "Value", content.value)];
@@ -73,18 +68,24 @@ fn ink(painter: &Painter, symbol: &SymbolPlacement, content: Content<'_>, center
             if !layout.visible || value.is_empty() {
                 return None;
             }
-            let (automatic, automatic_align) = if index < 2 && symbol.turns() % 2 == 1 {
-                let side = center + vec2((step * (bounds.max.x + 0.4)).max(t.space_12), step * bounds.center().y);
-                if index == 0 { (side - vec2(0., t.space_2), Align2::LEFT_BOTTOM) } else { (side + vec2(0., t.space_2), Align2::LEFT_TOP) }
-            } else if index == 0 {
-                (center - vec2(0., (step * (0.4 - bounds.min.y)).max(t.space_12)), Align2::CENTER_BOTTOM)
-            } else {
-                (center + vec2(0., (step * (bounds.max.y + 0.4)).max(t.space_12) + (index - 1) as f32 * step * 1.5), Align2::CENTER_TOP)
-            };
-            let anchor = layout.offset.map_or(automatic, |p| {
+            let vertical = symbol.turns() % 2 == 1;
+            let (anchor, automatic_align) = if index == 0 {
+                let p = reference_offset(symbol, || *body);
+                let anchor = center + grid_pos(p).to_vec2() * step;
+                (anchor, if vertical { Align2::LEFT_BOTTOM } else { Align2::CENTER_BOTTOM })
+            } else if let Some(p) = layout.offset {
                 let (x, y) = turn(p.x_nm as f32 / GRID_NM as f32, p.y_nm as f32 / GRID_NM as f32, symbol.turns(), symbol.is_mirrored());
-                center + vec2(x, y) * step
-            });
+                (center + vec2(x, y) * step, Align2::CENTER_TOP)
+            } else {
+                let [lo, hi] = *body;
+                let bounds = Rect::from_min_max(grid_pos(lo), grid_pos(hi));
+                if index == 1 && vertical {
+                    let side = center + vec2((step * (bounds.max.x + 0.4)).max(t.space_12), step * bounds.center().y);
+                    (side + vec2(0., t.space_2), Align2::LEFT_TOP)
+                } else {
+                    (center + vec2(0., (step * (bounds.max.y + 0.4)).max(t.space_12) + (index - 1) as f32 * step * 1.5), Align2::CENTER_TOP)
+                }
+            };
             let horizontal = match layout.align {
                 TextAlign::Start => egui::Align::Min,
                 TextAlign::Middle => egui::Align::Center,
@@ -117,11 +118,11 @@ pub(super) fn paint(
 ) {
     for symbol in project.symbols() {
         let color = if selected.symbols.contains(&symbol.id()) {
-            Tokens::get().accent
+            Tokens::drawing().accent
         } else if highlighted.symbols.contains(&symbol.id()) {
-            Tokens::get().schematic_highlight
+            Tokens::drawing().schematic_highlight
         } else {
-            Tokens::get().text
+            Tokens::drawing().text
         };
         for field in instance_ink(ui, project, symbol, camera, rect, color) {
             if matches!(editing,Some(crate::inline_text::Target::Symbol {symbol:owner,field:id}) if *owner==symbol.id() && *id==field.id) {
@@ -132,7 +133,12 @@ pub(super) fn paint(
                 ui.painter_at(rect).add(field.shape);
                 if hovered {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-                    ui.painter_at(rect).rect_stroke(field.bounds.expand(2.), 2., Stroke::new(1., Tokens::get().accent), egui::StrokeKind::Outside);
+                    ui.painter_at(rect).rect_stroke(
+                        field.bounds.expand(2.),
+                        2.,
+                        Stroke::new(1., Tokens::drawing().accent),
+                        egui::StrokeKind::Outside,
+                    );
                 }
             }
         }
@@ -142,7 +148,7 @@ pub(super) fn paint(
 /// Text is picked before bodies, but only in the symbol selection category.
 pub(crate) fn at(ui: &Ui, project: &Project, camera: &Camera, rect: Rect, pointer: Pos2) -> Option<Drag> {
     project.symbols().iter().rev().find_map(|symbol| {
-        instance_ink(ui, project, symbol, camera, rect, Tokens::get().text)
+        instance_ink(ui, project, symbol, camera, rect, Tokens::drawing().text)
             .into_iter()
             .rev()
             .find(|field| field.bounds.contains(pointer))
@@ -185,7 +191,7 @@ pub(crate) fn rotated(project: &Project, drag: &Drag) -> Option<Layouts> {
 /// Locate a saved field independently of hover state, so its inline editor follows its own view.
 pub(crate) fn edit_geometry(ui: &Ui, project: &Project, camera: &Camera, rect: Rect, owner: &str, field: &str) -> Option<(Rect, f32)> {
     let symbol = project.symbols().iter().find(|symbol| symbol.id() == owner)?;
-    let ink = instance_ink(ui, project, symbol, camera, rect, Tokens::get().text).into_iter().find(|ink| ink.id == field)?;
+    let ink = instance_ink(ui, project, symbol, camera, rect, Tokens::drawing().text).into_iter().find(|ink| ink.id == field)?;
     let size = ink.shape.galley.job.sections.first()?.format.font_id.size;
     Some((ink.bounds, size))
 }

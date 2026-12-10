@@ -22,7 +22,7 @@ pub use solder_mask::SolderMask;
 
 /// Resource limits for the first format, not identities or fixed layer-number assignments.
 const MAX_LAYERS: usize = 128;
-const MAX_COPPER: usize = 64;
+pub(crate) const MAX_COPPER: usize = 64;
 const MAX_NAME: usize = 80;
 /// Maximum supported laminate thickness, in nanometers (100 mm).
 const MAX_THICKNESS_NM: i64 = 100_000_000;
@@ -587,8 +587,9 @@ impl BoardSetup {
             })
     }
 
-    /// Whether either surface records a solder mask entry. Board and setup-profile readers accept
-    /// the entries only under their current headers.
+    /// Whether either surface records a solder mask entry. The board writer then uses board format
+    /// 72; board readers accept the entries under format 59 or later, and setup-profile readers
+    /// only under the current profile header.
     pub(crate) fn has_solder_mask(&self) -> bool {
         self.stackup.front_solder_mask.is_some() || self.stackup.back_solder_mask.is_some()
     }

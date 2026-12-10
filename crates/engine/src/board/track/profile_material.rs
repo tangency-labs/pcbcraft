@@ -15,7 +15,10 @@ use pcbcraft_geometry::{
     planar::{Operation, Regions},
     substrate::{BoardPoint, OutlinePath, planar_outline},
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use uuid::Uuid;
 
 const MAX_SOURCES: usize = 32_768;
@@ -47,7 +50,7 @@ pub(super) struct Material {
 /// Prepare physical copper for one immutable board without altering its authored representation.
 /// The caller certifies that `fill`, when supplied, is the Ready result of this exact source;
 /// board and zone records are checked here as a consistency guard, not as a revision check.
-/// A board with authored zones requires that result even if some retained zone fills are empty.
+/// Missing or unavailable zone copper is omitted, which limits what a disconnect can prove.
 /// Unsupported machinery, uncertain plating, cancellation, and geometry errors return no input.
 pub(super) fn prepare(view: BoardView<'_>, fill: Option<&Fill>, check: &mut impl FnMut() -> Result<(), String>) -> Result<Material, String> {
     check()?;
@@ -183,25 +186,30 @@ fn ready_zones<'a>(view: BoardView<'_>, fill: Option<&'a Fill>) -> Result<(Vec<&
     let Some(fill) = fill else {
         return Ok((Vec::new(), !view.zones().is_empty()));
     };
-    if fill.board != view.target || fill.zones.len() != view.zones().len() {
-        return Err("Supplied Ready fill does not cover this board's authored zones.".into());
+    if fill.board != view.target {
+        return Err("Supplied Ready fill belongs to a different board.".into());
     }
-    let unavailable = |zone: Uuid| {
-        fill.problems.iter().any(|problem| problem.zone == zone && matches!(problem.kind, ProblemKind::NetUnavailable | ProblemKind::Unavailable))
-    };
-    let mut authored: BTreeMap<_, _> = view.zones().iter().map(|zone| (zone.id, (zone.layer, zone.net))).collect();
+    let unavailable: BTreeSet<_> = fill
+        .problems
+        .iter()
+        .filter(|problem| matches!(problem.kind, ProblemKind::NetUnavailable | ProblemKind::Unavailable))
+        .map(|problem| problem.zone)
+        .collect();
+    let mut authored: BTreeMap<_, _> =
+        view.zones().iter().flat_map(|zone| zone.layers.iter().map(move |&layer| ((zone.id, layer), zone.net))).collect();
     let mut ready = Vec::new();
-    let mut omitted = false;
     for zone in &fill.zones {
-        if authored.remove(&zone.id) != Some((zone.layer, zone.net)) {
-            return Err(format!("Supplied Ready fill does not match authored zone {}.", zone.id));
+        if authored.remove(&(zone.id, zone.layer)) != Some(zone.net) {
+            return Err(format!("Supplied Ready fill does not match authored zone {} on layer {}.", zone.id, zone.layer));
         }
-        if unavailable(zone.id) {
-            omitted = true;
-            continue;
+        if !unavailable.contains(&zone.id) {
+            ready.push(zone);
         }
-        ready.push(zone);
     }
+    if authored.keys().any(|(id, _)| !unavailable.contains(id)) {
+        return Err("Supplied Ready fill does not cover every authored zone layer.".into());
+    }
+    let omitted = view.zones().iter().any(|zone| unavailable.contains(&zone.id));
     Ok((ready, omitted))
 }
 
@@ -442,8 +450,8 @@ mod tests {
     use crate::{board::fill, board::zones::ADD_ZONE, schematic::Point};
     use serde_json::json;
 
-    /// A zone the pour could not make ready is omitted like an unfilled one, while structural
-    /// mismatches between the supplied fill and the authored zones still refuse.
+    /// Match Ready copper per authored layer. An unavailable zone may omit its layers,
+    /// while an otherwise missing layer or a mismatched net still refuses.
     #[test]
     fn a_not_ready_zone_is_omitted_like_an_unfilled_one() {
         let mut session = crate::board::track::tests::routed_fixture();
@@ -451,6 +459,10 @@ mod tests {
         let line = view.ratsnest().unwrap().lines[0].clone();
         let pad = format!("{}:{}", line.from.footprint, line.from.pad.number.as_str());
         let target = view.net_class_target_for_copper(&pad).unwrap().unwrap();
+        let outline = view.setup().unwrap().layers().iter().find(|layer| layer.name == "Board Outline").unwrap().id;
+        let corners = [(-5_000_000, -5_000_000), (8_000_000, -5_000_000), (8_000_000, 5_000_000), (-5_000_000, 5_000_000)];
+        let points = corners.map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+        session.apply(crate::ADD_DRAWING, &json!({"layer":outline,"points":points,"closed":true,"expected_revision":session.revision()})).unwrap();
         let layers = crate::board::track::tests::copper_layers(&session);
         let ring = |x: i64| {
             vec![
@@ -460,11 +472,11 @@ mod tests {
                 Point { x_nm: x, y_nm: 1_000_000 },
             ]
         };
-        for (index, layer) in layers.iter().enumerate() {
+        for (index, selected_layers) in [layers.as_slice(), &layers[..1]].into_iter().enumerate() {
             session
                 .apply(
                     ADD_ZONE,
-                    &json!({"layer":layer,"target":target,"points":ring(index as i64 * 2_000_000),"expected_revision":session.revision(),"options":{
+                    &json!({"layers":selected_layers,"target":target,"points":ring(index as i64 * 2_000_000),"expected_revision":session.revision(),"options":{
                         "connection":"solid","priority":0,"thermal_gap_nm":300_000,"spoke_width_nm":300_000,
                         "min_island_area_nm2":0,"remove_unconnected_islands":false
                     }}),
@@ -472,37 +484,23 @@ mod tests {
                 .unwrap();
         }
         let view = crate::board::track::tests::view(&session);
-        let target = view.target;
-        let zones: Vec<_> = view.zones().iter().map(|zone| (zone.id, zone.layer, zone.net)).collect();
-        let zone_fill = |(id, layer, net): (Uuid, Uuid, Uuid)| fill::ZoneFill {
-            id,
-            layer,
-            net,
-            islands: Vec::new(),
-            clearance_nm: 0,
-            dropped: 0,
-            removed: Vec::new(),
-        };
-        let complete = fill::Fill {
-            board: target,
-            zones: zones.iter().copied().map(zone_fill).collect(),
-            problems: Vec::new(),
-            copper: Default::default(),
-            members: Default::default(),
-        };
+        let both = view.zones().iter().find(|zone| zone.layers.len() == layers.len()).unwrap().id;
+        let complete = view.fill_for_check().unwrap();
         let (ready, omitted) = ready_zones(view, Some(&complete)).unwrap();
-        assert_eq!((ready.len(), omitted), (2, false));
-        let mut partial = complete.clone();
+        assert_eq!((ready.len(), omitted), (layers.len() + 1, false));
+        let mut partial = (*complete).clone();
+        partial.zones.retain(|zone| zone.id != both);
+        assert!(ready_zones(view, Some(&partial)).unwrap_err().contains("does not cover every authored zone layer"));
         partial.problems.push(fill::Problem {
             kind: fill::ProblemKind::NetUnavailable,
-            zone: zones[0].0,
+            zone: both,
             message: "Zone net is retired.".into(),
             at: Point { x_nm: 0, y_nm: 0 },
             items: Vec::new(),
         });
         let (ready, omitted) = ready_zones(view, Some(&partial)).unwrap();
         assert_eq!((ready.len(), omitted), (1, true), "the not-ready zone is omitted, not refused");
-        let mut foreign = complete.clone();
+        let mut foreign = (*complete).clone();
         foreign.zones[0].net = Uuid::from_u128(1);
         assert!(ready_zones(view, Some(&foreign)).unwrap_err().contains("does not match authored zone"));
     }

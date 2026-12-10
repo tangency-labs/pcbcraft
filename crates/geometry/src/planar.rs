@@ -16,6 +16,7 @@ mod arrangement;
 mod bounds;
 mod bulge;
 mod clearance;
+mod display;
 mod kernel;
 mod land;
 mod material_offset;
@@ -80,8 +81,8 @@ pub struct Boundary {
 
 /// A set of planar regions with holes. No kernel type crosses this boundary.
 ///
-/// Cloning copies profile data and shares a lazily prepared operand. Operations copy that
-/// operand under a short lock into their own kernel; they never edit the cached body.
+/// Cloning copies profile data and shares the preparation cache. Kernel operations copy the
+/// selected operand under a short lock into their own kernel; they never edit the cached body.
 /// The cache follows this derived value's lifetime and is excluded from worker transport.
 #[derive(Clone, Default)]
 pub struct Regions {
@@ -107,6 +108,8 @@ impl PartialEq for Regions {
 }
 
 impl Regions {
+    /// Move out the analytic profiles for the solid kernel’s substrate cutter.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-kernel"))]
     pub(super) fn into_profiles(self) -> Vec<Region2> {
         self.regions
     }
@@ -187,13 +190,22 @@ impl Regions {
         })
     }
 
-    /// Tessellate material and holes with SolidCore's shared display mesher. Missing, lenient
-    /// or over-budget faces are errors rather than a silently partial copper picture.
+    /// Tessellate material and holes for display, keeping every chord within `chord_nm` of its
+    /// line or arc. Regions whose flattened loops do not cross are triangulated directly, loops
+    /// that touch at a point included; anything else uses SolidCore's shared display mesher.
+    /// Missing, lenient or over-budget faces are errors rather than a silently partial copper
+    /// picture, and an operand whose prepared body was interrupted is refused on either path.
     pub fn display_mesh(&self, chord_nm: i64) -> Result<DisplayMesh> {
         if !(1..=1_000_000).contains(&chord_nm) {
             return Err(invalid("display chord tolerance must be 1–1000000 nm"));
         }
-        guard("planar display mesh", || kernel::display_mesh(self, chord_nm))
+        guard("planar display mesh", || {
+            kernel::check_operand_health(self)?;
+            match display::mesh(&self.regions, chord_nm) {
+                Some(mesh) => Ok(mesh),
+                None => kernel::display_mesh(self, chord_nm),
+            }
+        })
     }
     /// Construct an implicitly closed polygon from bounded, distinct integer-nanometre vertices.
     /// Winding is normalized; fewer than three vertices, repeated/zero edges, indeterminate
@@ -568,6 +580,13 @@ impl Regions {
             kernel::check_operand_health(other)?;
             overlay::boolean(self, other, operation)
         })
+    }
+
+    /// Clip two checked analytic profiles, preserving their enclosed-loop preparation mode.
+    /// Kernel fallback uses only bodies built from those profiles, so the result does not
+    /// depend on whether an operand still retains its original pre-readback topology.
+    pub fn boolean_from_profiles(&self, other: &Self, operation: Operation) -> Result<Self> {
+        guard("planar profile Boolean", || overlay::profile_boolean(self, other, operation))
     }
 
     /// Subtract the union of cutters using one analytic boundary arrangement when its

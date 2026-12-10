@@ -2,6 +2,14 @@ use pcbcraft_engine::{SET_SYMBOL_FIELDS, persistence::encode_documents, schemati
 
 use super::*;
 
+/// The desktop launcher builds the app state on the main thread, which Windows limits to 1 MiB,
+/// and an unoptimized build copies that state by value several times before boxing it (#990).
+/// Editor views are boxed so the state stays small: about 14 KiB, where one view is 44 KiB.
+#[test]
+fn app_state_stays_small_enough_for_the_windows_startup_stack() {
+    assert!(std::mem::size_of::<PcbApp>() <= 32 * 1024, "PcbApp is {} bytes inline", std::mem::size_of::<PcbApp>());
+}
+
 /// Real canvas navigation and selection affect one view only, leaving snapshot bytes, dirty
 /// status and undo availability unchanged while another view is bound to the same session.
 #[test]

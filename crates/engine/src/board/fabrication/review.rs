@@ -1,4 +1,5 @@
 //! Read-only inspection of fabrication archives written by PCBcraft.
+pub mod connectivity;
 mod drill;
 mod gerber;
 
@@ -127,8 +128,28 @@ pub struct Tool {
 pub struct Layer {
     pub name: String,
     pub role: LayerRole,
+    /// The X2 copper layer number (`L1` at the top) of a copper plot, so inner layers keep their
+    /// stackup position; `None` for every other layer.
+    pub copper: Option<u8>,
     pub marks: Vec<Mark>,
     pub tools: Vec<Tool>,
+    /// The marks of each component pin the plot named with a Gerber X2 `.P` object attribute
+    /// (Ucamco 2026.05 §5.6.14), in plot order. Any Gerber plot can carry them, outer copper
+    /// and assembly drawings included. The connectivity check reads them only from copper plots;
+    /// on other layers they are kept but do not affect its report.
+    pub pads: Vec<PadMarks>,
+}
+
+/// The marks one plot drew while a `.P` attribute named a component pin. The attribute
+/// identifies the pad; whether it touches other copper comes from the geometry alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PadMarks {
+    /// The component reference, unescaped from the attribute's first field.
+    pub reference: String,
+    /// The pin number, unescaped; empty for a pad the board declares unconnected.
+    pub pin: String,
+    /// The indices of these marks in [`Layer::marks`].
+    pub marks: std::ops::Range<usize>,
 }
 
 /// A package preflight finding. Coordinates, when present, are in the exported frame.
