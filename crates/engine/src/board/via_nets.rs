@@ -102,13 +102,42 @@ impl BoardView<'_> {
         if tracks.is_empty() && arcs.is_empty() && vias.is_empty() {
             return RoutedInspection::default();
         }
-        let membership = self.copper_presentation(false);
-        let pad_islands: BTreeSet<_> = membership.as_ref().map(|p| p.copper.pads.values().copied().collect()).unwrap_or_default();
-        let net_ids =
-            membership.as_ref().ok().filter(|p| !p.routed_members.is_empty()).map(|p| persistent_net_ids(self.project(), p)).unwrap_or_default();
+        match self.copper_presentation(false) {
+            Ok(p) => {
+                let net = super::track::NetPresentation {
+                    names: p.names,
+                    net_memberships: p.net_memberships,
+                    net_ids: p.net_ids,
+                    net_gaps: p.net_gaps,
+                    routed_members: p.routed_members,
+                    accepted_intent: p.accepted_intent,
+                };
+                self.inspect_routed_with_contacts(Ok((&p.copper, &net)))
+            }
+            Err(error) => self.inspect_routed_with_contacts(Err(&error)),
+        }
+    }
+
+    /// Project tracks, circular arcs and vias from snapshot-local contacts, or preserve authored
+    /// intent and the geometry error.
+    pub(super) fn inspect_routed_with_contacts(
+        self,
+        membership: Result<(&super::track::Copper, &super::track::NetPresentation), &str>,
+    ) -> RoutedInspection {
+        let (tracks, arcs, vias) = (self.tracks(), self.arc_tracks(), self.vias());
+        if tracks.is_empty() && arcs.is_empty() && vias.is_empty() {
+            return RoutedInspection::default();
+        }
+        let pad_islands: BTreeSet<_> = membership.as_ref().map(|(copper, _)| copper.pads.values().copied().collect()).unwrap_or_default();
+        let net_ids = membership
+            .as_ref()
+            .ok()
+            .filter(|(_, p)| !p.routed_members.is_empty())
+            .map(|(_, p)| persistent_net_ids(self.project(), p.accepted_intent.as_ref()))
+            .unwrap_or_default();
         let resolve = |mut value: Value, id: Uuid| {
             match &membership {
-                Ok(presentation) => {
+                Ok((copper, presentation)) => {
                     let net = presentation.names.get(&id);
                     value["net"] = json!(net);
                     // The ID must name the same net as the display name; otherwise report none.
@@ -124,7 +153,7 @@ impl BoardView<'_> {
                         (None, Some(gap)) => gap.as_str(),
                         (None, None) => "none",
                     });
-                    value["connected_to_pad"] = json!(presentation.copper.island_for(&id).is_some_and(|island| pad_islands.contains(&island)));
+                    value["connected_to_pad"] = json!(copper.island_for(&id).is_some_and(|island| pad_islands.contains(&island)));
                 }
                 Err(error) => {
                     value["net"] = Value::Null;
@@ -164,9 +193,9 @@ impl BoardView<'_> {
 /// to that same raw index only when the record's terminals resolve to it alone; unaliased
 /// records get indices past every raw net and board-local nets use a separate reserved range,
 /// so neither can match. Callers still require the accepted name to equal the display name.
-fn persistent_net_ids(project: &Project, presentation: &super::track::CopperPresentation) -> BTreeMap<usize, (Uuid, String)> {
+fn persistent_net_ids(project: &Project, accepted_intent: Option<&Memberships>) -> BTreeMap<usize, (Uuid, String)> {
     let recomputed;
-    let intent = match &presentation.accepted_intent {
+    let intent = match accepted_intent {
         Some(intent) => intent,
         None => {
             recomputed = project.accepted_net_memberships();
@@ -304,7 +333,7 @@ pub(super) fn inherit_zone_net(next: &mut Project, via: Uuid) -> Result<Option<N
 }
 
 /// The active nets of the authored zones containing `at`, in net ID order, each with its
-/// persistent target, current name and containing zones. Retired, missing and ambiguous nets
+/// persistent target, current name and one entry per layer of each containing zone. Retired, missing and ambiguous nets
 /// are never offered, so a stale or unresolved identity cannot be chosen.
 fn zone_net_choices(
     project: &Project,
@@ -319,7 +348,11 @@ fn zone_net_choices(
             name: name(zone.net),
             zones: Vec::new(),
         });
-        choice.zones.push(ChoiceZone { zone: zone.id, layer: zone.layer, layer_name: layers.get(&zone.layer).cloned().unwrap_or_default() });
+        choice.zones.extend(zone.layers.iter().copied().map(|layer| ChoiceZone {
+            zone: zone.id,
+            layer,
+            layer_name: layers.get(&layer).cloned().unwrap_or_default(),
+        }));
     }
     choices.into_values().collect()
 }

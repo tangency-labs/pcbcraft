@@ -4,9 +4,20 @@
 
 `list_commands` returns full command descriptors, including titles, summaries
 and parameter schemas, as its first text part. Use `detail: false` for a
-compact list of command IDs, opening summary sentences and window scopes.
+compact list of command IDs, opening summary sentences and window scopes, with
+or without `filter`. Passing a `filter` that is non-empty after trimming runs the
+shared ranked keyword and EDA-synonym search across command IDs, titles and
+summaries and returns the matches in ranked order in both modes. With `detail`
+true or omitted, a filtered search returns full summaries and parameter schemas
+for at most the top 5 matches and compact descriptors without a parameter
+schema for any further matches, so a caller can invoke one of the top 5 in one
+round trip but needs `describe_command` for a later match's parameter schema
+before invoking it. With `detail: false` every match is compact. A whitespace-only `filter` counts as
+absent: the full unfiltered catalog comes back, honoring `detail` (full
+descriptors by default), without the top-5 cap.
 In a headless session, a command its scope refuses also carries
-`"allowed": false`, and `allowed_only: true` leaves those commands out; see
+`"allowed": false`, and `allowed_only: true` leaves those commands out (before
+applying the top-5 detail cap on filtered searches); see
 [read-only sessions](headless-mcp.md).
 The built-in Assistant requests the compact list to stay within its tool
 output limit and uses `describe_commands` in small batches (around 8–10
@@ -15,12 +26,12 @@ one round trip) when inspecting multiple commands, or `describe_command` for an
 individual command's full descriptor. Builds from before the `detail` option was added reject that
 argument, so omit it when requesting full descriptors from those builds. A
 second text part reads
-`{"command_api_version": 2, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`,
+`{"command_api_version": 3, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`,
 plus `scope` in a headless session. The result's `structuredContent` holds the
 same fields and the listed commands under `commands`, so a client that reads
 only `structuredContent` gets the same list as the first text part. Both lists
-honor `filter`, `detail`, and `allowed_only`. The `catalog_revision` covers the
-unfiltered catalog. `describe_commands` uses the same two-part text and
+honor `filter`, `allowed_only` and `detail`. The
+`catalog_revision` covers the unfiltered catalog. `describe_commands` uses the same two-part text and
 `structuredContent` envelope: `commands` holds the requested descriptors in
 order, with the same `"allowed": false` marks when out of scope, and per-entry
 `{"id", "error"}` objects for unknown, headless-only or live-only IDs without
@@ -37,7 +48,8 @@ These are three separate things:
   never falls. Version 2 raised the version for the semantic changes to
   `annotate.preview` (Browser page order, 1.27 mm grid-band sorting, lowest-unit-ID
   multi-unit representative selection) and `annotate.apply` (preserving internal
-  reference numbers when writing display names). There is no version per command.
+  reference numbers when writing display names). Version 3 raised it for the
+  copper-zone layer selectors described [below](#version-3). There is no version per command.
 - `catalog_revision` is the SHA-256 of every command this session describes,
   sorted by id, with object keys sorted and titles, summaries and descriptions
   included. It changes whenever a command is added or removed or a description
@@ -52,9 +64,10 @@ These are three separate things:
   `{"unchanged": true, "catalog_revision": "..."}` (plus `scope` in a
   headless session, so you can confirm your cached list, with its
   `"allowed": false` marks, was read under the same scope), as its one text
-  part and `structuredContent`, whatever `filter`, `detail` or `allowed_only`
-  say. Any other value returns the same full or compact list as a call
-  without it.
+  part and `structuredContent`, whatever `detail` or `allowed_only` say. A
+  call with a non-empty `filter` always returns its search hits, because the
+  revision covers the catalog's descriptors, not search ranking or synonyms.
+  Any other value returns the same full or compact list as a call without it.
   The live MCP bridge keeps the editor's catalog for the connection, keyed by
   this revision: `list_commands`, `describe_command` and `describe_commands`
   ask the editor whether its revision is unchanged (raw live clients do the
@@ -167,10 +180,10 @@ The MCP bridge and raw live clients that need a guarantee across editor versions
 use `engine.execute_versioned` with a required non-null `params.version` beside
 `params.command`. Use the `command_api_version` reported by the serving
 editor's command discovery (`list_commands` over MCP, `engine.commands` on the
-raw live endpoint). For example, if the editor reports version 2:
+raw live endpoint). For example, if the editor reports version 3:
 
 ```json
-{"method":"engine.execute_versioned","params":{"command":"edit.undo","version":2}}
+{"method":"engine.execute_versioned","params":{"command":"edit.undo","version":3}}
 ```
 
 A missing or null pin on that method is `invalid_request`; an older editor
@@ -187,6 +200,25 @@ Outer admission checks still run first, including assistant approval, ordinary
 project/window editor refusal and deferred-job expiry, busy and editor refusal.
 The `ui.` handler's own checks, such as busy or native focus, run only after a
 matching or omitted pin.
+
+### Version 3
+
+Version 3 publishes the copper-zone layer selectors as whole-object schema
+constraints ([#1062](https://github.com/tangency-labs/pcbcraft/issues/1062)):
+`pcb.add_zone` has a top-level `oneOf` requiring exactly one of `layer` or
+`layers`, and `pcb.set_zone` has a top-level `not` refusing both together
+(neither keeps the zone's layers). Version 2 required `layer` on
+`pcb.add_zone`, and the classifier treats an added `oneOf` or `not` as breaking.
+No request valid under version 2 is refused or changes meaning: a
+single-layer `layer` request is still accepted by both commands, and neither
+command accepted `layers` before.
+
+The raise affects only pinned calls. A client that pins `"version": 2`, on
+`execute` or `engine.execute_versioned`, receives `version_mismatch` with
+`"current_version": 3` for a known, routable command that passes the admission
+checks above, and the command does not run.
+Refresh `list_commands` and pin 3; the requests themselves need no change.
+Unpinned calls are unaffected.
 
 ### Deprecated commands and parameters
 

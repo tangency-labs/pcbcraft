@@ -50,6 +50,10 @@ pub(super) struct Preparation {
     failed: bool,
     retryable_failure: bool,
     pub stale: u64,
+    /// New edits handed to the copper worker, so tests can tell a prepared commit from a
+    /// synchronous one even when the worker finishes within the same frame.
+    #[cfg(test)]
+    pub(super) requests: usize,
 }
 impl std::fmt::Debug for Preparation {
     /// Diagnostics expose lifecycle state, without formatting captured project contents.
@@ -105,6 +109,10 @@ impl Preparation {
             return Err("A copper edit is still preparing; wait for it to finish");
         }
         self.generation = self.generation.wrapping_add(1);
+        #[cfg(test)]
+        {
+            self.requests += 1;
+        }
         self.queue.cancel();
         self.ready = None;
         self.wanted = Some(Wanted { key, generation: self.generation, commit });
@@ -342,8 +350,8 @@ impl PcbApp {
                 tracks.planning.cancel();
             } else {
                 tracks.planning.poll_preview(&self.session, source, layer.as_deref(), (tracks.width_nm, tracks.via_diameter_nm, tracks.via_drill_nm));
-                if tracks.release_blocked_pickup() {
-                    self.message = Some("Track start is blocked; choose another point.".into());
+                if let Some(blocker) = tracks.release_blocked_pickup() {
+                    self.message = Some(State::blocked_start_message(&blocker, tracks.width_nm, self.preferences.units));
                 }
             }
         }
@@ -381,9 +389,9 @@ impl PcbApp {
             let validation = tracks.planning.validation_current().then(|| tracks.preparation.validation()).flatten();
             if let Some(result) = tracks.planning.poll(&self.session, source, layer.as_deref(), sizes, validation) {
                 match result {
-                    Ok(planning::Adoption { points, replacements, via_moves, action }) => {
+                    Ok(planning::Adoption { points, narrowed, replacements, via_moves, action }) => {
                         if let Some(mut draft) = tracks.draft.take().filter(|draft| Some(draft.source) == source) {
-                            draft.points = points;
+                            draft.adopt_path(points, sizes.0, narrowed);
                             draft.replacements = replacements;
                             draft.via_moves = via_moves;
                             draft.shove_prefix_dirty = false;
@@ -417,8 +425,8 @@ impl PcbApp {
                 }
                 ctx.request_repaint();
             }
-            if tracks.release_blocked_pickup() {
-                self.message = Some("Track start is blocked; choose another point.".into());
+            if let Some(blocker) = tracks.release_blocked_pickup() {
+                self.message = Some(State::blocked_start_message(&blocker, tracks.width_nm, self.preferences.units));
                 ctx.request_repaint();
             }
             let awaiting_preview = (tracks.segment.is_some() || tracks.planning.validation_current())

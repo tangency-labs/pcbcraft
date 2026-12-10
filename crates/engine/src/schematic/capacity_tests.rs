@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 mod connectivity_timing;
+mod drag_timing;
 
 /// Resistors in one row; each row carries the same number of wires.
 const ROW: usize = 32;
@@ -156,7 +157,7 @@ fn schematic_at_the_symbol_and_wire_limits_saves_and_reloads() {
     );
     assert!(matches!(wire, Err(crate::CommandError::CapExceeded(ref reason)) if reason.contains("wire limit")));
     assert!(
-        matches!(paste(&mut session, &text, sheets[0], ROWS), Err(crate::CommandError::CapExceeded(ref reason)) if reason == "pasted objects exceed project limits")
+        matches!(paste(&mut session, &text, sheets[0], ROWS), Err(crate::CommandError::CapExceeded(ref reason)) if reason.starts_with(&format!("paste exceeds the limit of {MAX_SYMBOLS} symbols per project: the project has {MAX_SYMBOLS} and the paste adds ")))
     );
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!(session.revision(), revision_before);
@@ -210,7 +211,7 @@ fn sheet_at_the_net_label_limit_saves_and_reloads() {
     let refused = session.apply(net_labels::ADD, &extra).unwrap_err();
     assert!(matches!(refused, crate::CommandError::CapExceeded(ref reason) if reason.contains(&format!("{MAX_LABELS} named labels"))), "{refused}");
     assert!(
-        matches!(paste_column(&mut session, MAX_LABELS / COLUMN, "_extra"), Err(crate::CommandError::CapExceeded(ref reason)) if reason == "pasted objects exceed project limits")
+        matches!(paste_column(&mut session, MAX_LABELS / COLUMN, "_extra"), Err(crate::CommandError::CapExceeded(ref reason)) if reason.starts_with(&format!("paste exceeds the limit of {MAX_LABELS} named labels per sheet: the sheet has {MAX_LABELS} and the paste adds ")))
     );
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!(session.revision(), revision_before);
@@ -352,14 +353,20 @@ fn multi_sheet_paste_enforces_net_label_limit_per_sheet() {
         let preview_err = frag_one
             .preview(&before.for_sheet(target).unwrap(), session.next_object_id().unwrap(), &clipboard::PasteOptions::default())
             .expect_err("preview over per-sheet limit should fail");
-        assert!(matches!(preview_err, crate::CommandError::CapExceeded(ref reason) if reason == "pasted objects exceed project limits"));
+        assert!(
+            matches!(preview_err, crate::CommandError::CapExceeded(ref reason) if reason == &format!("paste exceeds the limit of {MAX_LABELS} named labels per sheet: the sheet has {MAX_LABELS} and the paste adds 1")),
+            "{preview_err}"
+        );
         let paste_err = session
             .apply(
                 clipboard::PASTE,
                 &json!({"sheet":target.id(),"text":text_one,"x_nm":-20 * GRID_NM,"y_nm":20 * GRID_NM,"expected_revision":revision_before}),
             )
             .unwrap_err();
-        assert!(matches!(paste_err, crate::CommandError::CapExceeded(ref reason) if reason == "pasted objects exceed project limits"));
+        assert!(
+            matches!(paste_err, crate::CommandError::CapExceeded(ref reason) if reason == &format!("paste exceeds the limit of {MAX_LABELS} named labels per sheet: the sheet has {MAX_LABELS} and the paste adds 1")),
+            "{paste_err}"
+        );
     }
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!(session.revision(), revision_before);

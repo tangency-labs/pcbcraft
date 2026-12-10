@@ -65,6 +65,103 @@ fn explicit_via_isolated_intent_persistence_and_history() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
 }
 
+/// Default inspection from prepared contacts preserves physical pad contact and explicit
+/// isolated intent, and cannot publish if preparation did not capture the requested inspection.
+#[test]
+fn prepared_array_inspection_matches_ordinary_via_intent_projection() {
+    for explicit in [false, true] {
+        let mut s = routed_fixture();
+        let explicit_id = if explicit {
+            let target = targets(&s).remove(0);
+            Some(via(&mut s, Some(&target), -30_000_000))
+        } else {
+            None
+        };
+        let board = view(&s);
+        let center = board.footprints().flat_map(|f| f.pads).find(|pad| pad.net.is_some()).unwrap().center;
+        let params = json!({"board":board.target.board,"origin":center,"step":{"x_nm":0,"y_nm":10_000_000},"count":2,
+            "via_diameter_nm":300_000,"via_drill_nm":150_000,"expected_revision":s.revision()});
+        let prepare = |s: &Session, inspect: bool| {
+            let job = s.prepare_copper_edit(crate::ADD_VIA_ARRAY, &params).unwrap();
+            let mut job = if inspect { job.with_via_inspection() } else { job };
+            while !job.step(32) {}
+            job.take_result().unwrap().unwrap()
+        };
+        let before = s.snapshot().unwrap();
+        let plain = prepare(&s, false);
+        let err = s.commit_copper_edit_with_via_inspection(plain).unwrap_err();
+        assert_eq!(err.code(), crate::error_codes::ErrorCode::Unavailable);
+        assert!(err.to_string().contains("via inspection was not prepared"));
+        assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+        let prepared = prepare(&s, true);
+        let result = s.commit_copper_edit_with_via_inspection(prepared).unwrap();
+        assert_eq!(result, s.inspect());
+        let vias = result["project"]["boards"][0]["vias"].as_array().unwrap();
+        assert!(vias.iter().any(|via| via["assignment_mode"] == "automatic" && via["connected_to_pad"] == true && via["net"].is_string()));
+        if let Some(id) = explicit_id {
+            let via = vias.iter().find(|via| via["id"] == json!(id)).unwrap();
+            assert_eq!(via["net_state"], "active");
+            assert_eq!(via["connected_to_pad"], false);
+            assert!(via["net"].is_string());
+        }
+    }
+}
+
+/// Effectful copper edits that add no copper (such as deletions) still capture prepared
+/// inspection on the bounded worker path, while no-op edits leave inspection unset and fail
+/// before publication.
+#[test]
+fn prepared_deletion_and_noop_inspection_follow_effectful_contract() {
+    for explicit in [false, true] {
+        let mut s = routed_fixture();
+        let target = explicit.then(|| targets(&s).remove(0));
+        let first = via(&mut s, None, -30_000_000);
+        let second = via(&mut s, target.as_ref(), -26_000_000);
+        let prepare = |s: &Session, command: &str, params: &Value| {
+            let mut job = s.prepare_copper_edit(command, params).unwrap().with_via_inspection();
+            while !job.step(1) {}
+            job.take_result().unwrap().unwrap()
+        };
+
+        let delete_one = json!({"board":view(&s).target.board,"vias":[first],"expected_revision":s.revision()});
+        let prepared = prepare(&s, crate::DELETE_TRACKS, &delete_one);
+        assert!(prepared.is_effectful());
+        let result = s.commit_copper_edit_with_via_inspection(prepared).unwrap();
+        assert_eq!(result, s.inspect());
+        let vias = result["project"]["boards"][0]["vias"].as_array().unwrap();
+        assert_eq!(vias.len(), 1);
+        assert_eq!(vias[0]["id"], json!(second));
+        assert_eq!(vias[0]["assignment_mode"], if explicit { "explicit" } else { "automatic" });
+
+        let before = s.snapshot().unwrap();
+        let revision = s.revision();
+        let noop = json!({"board":view(&s).target.board,"vias":[second],"dx_nm":0,"dy_nm":0,"expected_revision":revision});
+        let prepared = prepare(&s, crate::MOVE_TRACKS, &noop);
+        assert!(!prepared.is_effectful());
+        let err = s.commit_copper_edit_with_via_inspection(prepared).unwrap_err();
+        assert_eq!(err.code(), crate::error_codes::ErrorCode::Unavailable);
+        assert!(err.to_string().contains("via inspection was not prepared"));
+        assert_eq!(s.revision(), revision);
+        assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+
+        let remaining_tracks: Vec<_> = view(&s).tracks().iter().map(|track| track.id).collect();
+        let remaining_vias: Vec<_> = view(&s).vias().iter().map(|via| via.id).collect();
+        let mut delete_all = json!({"board":view(&s).target.board,"expected_revision":s.revision()});
+        if !remaining_tracks.is_empty() {
+            delete_all["tracks"] = json!(remaining_tracks);
+        }
+        if !remaining_vias.is_empty() {
+            delete_all["vias"] = json!(remaining_vias);
+        }
+        let prepared = prepare(&s, crate::DELETE_TRACKS, &delete_all);
+        assert!(prepared.is_effectful());
+        let result = s.commit_copper_edit_with_via_inspection(prepared).unwrap();
+        assert_eq!(result, s.inspect());
+        assert!(result["project"]["boards"][0]["tracks"].as_array().unwrap().is_empty());
+        assert!(result["project"]["boards"][0]["vias"].as_array().unwrap().is_empty());
+    }
+}
+
 /// Automatic mode stays unassigned in free space and clearing intent is one revision-checked edit.
 #[test]
 fn automatic_clear_noop_and_rejected_requests_are_atomic() {
@@ -544,7 +641,8 @@ fn the_several_nets_refusal_lists_typed_choices() {
     let layers = copper_layers(&s);
     let first_target = targets(&s).remove(0);
     let first = zone(&mut s, &first_target, layers[0], &square(-30_000_000, 5_000_000));
-    assert_eq!(zone(&mut s, &first_target, layers[1], &square(-30_000_000, 5_000_000)), first);
+    let first_zone = view(&s).zones()[0].id;
+    run(&mut s, crate::board::zones::SET_ZONE, json!({"zone":first_zone,"layers":layers})).unwrap();
     let second_target = other_target(&s, first);
     let second = zone(&mut s, &second_target, layers[1], &square(-30_000_000, 5_000_000));
     let names: BTreeMap<_, _> = view(&s).layers().into_iter().map(|layer| (layer.id, layer.name)).collect();
@@ -556,7 +654,7 @@ fn the_several_nets_refusal_lists_typed_choices() {
                 .zones()
                 .iter()
                 .filter(|zone| zone.net == net)
-                .map(|zone| json!({"zone":zone.id,"layer":zone.layer,"layer_name":names[&zone.layer]}))
+                .flat_map(|zone| zone.layers.iter().map(|layer| json!({"zone":zone.id,"layer":layer,"layer_name":names[layer]})))
                 .collect();
             json!({
                 "target":{"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":net},
