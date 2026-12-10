@@ -540,6 +540,30 @@ impl PcbApp {
             self.views.active.board.measure.cancel();
             self.views.active.board.drawing.start(tool, layer);
         }
+        let chamfer_target = self
+            .session
+            .project()
+            .and_then(|project| self.views.active.board.target.and_then(|target| project.board_view(target)))
+            .and_then(|board| crate::board_outline_corners::default_target_drawing(board, self.views.active.board.drawing.selected.as_deref()));
+        let corners = [RibbonTool {
+            icon: ToolIcon::Chamfer,
+            label: "Chamfer",
+            description: "Chamfer corners of a board outline",
+            shortcut: "",
+            enabled: enabled && !editing && chamfer_target.is_some(),
+            active: matches!(self.dialog, Dialog::OutlineCorners(_)),
+            menu_check: None,
+        }];
+        if workspace::ribbon_group(ui, "Corners", &corners) == Some(0)
+            && let Some(drawing) = chamfer_target
+            && let Some(source) = self.views.active.input(&self.session)
+        {
+            self.views.active.board.tracks.cancel();
+            self.views.active.board.measure.cancel();
+            self.views.active.board.drawing.cancel();
+            self.views.active.board.drawing.select(Some(drawing.id.to_string()));
+            self.begin_outline_corners(crate::board_outline_corners::OpenRequest { source, drawing: drawing.id, corners: None });
+        }
     }
 
     /// Persistent layer and dimension fields follow the focused board across every PCB tab.
@@ -746,17 +770,26 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.views.active.board.reference_check.close();
         if let Some(target) = self.views.active.board.target {
+            let had_deferred = self.views.active.board.drc.has_deferred_frame_hint();
             self.message = self.views.active.board.drc.run(&self.session, target).err();
+            if had_deferred && !self.views.active.board.drc.has_deferred_frame_hint() {
+                self.views.active.cancel_board_pending_frame();
+            }
         }
     }
 
     /// List another page of the focused board view's displayed DRC result, the one after the
     /// last cursor of `trail` (the first page when it is empty), by rerunning the same read-only
     /// check job for that page. An out-of-date result is refused with a status message and its
-    /// page stays as it is.
+    /// page stays as it is. A queued page clears the focused finding, so a deferred frame it
+    /// owned is canceled like on Run again.
     pub(super) fn page_drc(&mut self, trail: Vec<pcbcraft_engine::board::drc::Cursor>) {
         if let Some(target) = self.views.active.board.target {
+            let had_deferred = self.views.active.board.drc.has_deferred_frame_hint();
             self.message = self.views.active.board.drc.turn_page(&self.session, target, trail).err();
+            if had_deferred && !self.views.active.board.drc.has_deferred_frame_hint() {
+                self.views.active.cancel_board_pending_frame();
+            }
         }
     }
 
@@ -802,6 +835,29 @@ impl PcbApp {
         self.views.active.board.tracks.start();
     }
 
+    /// Return the live outline-corner canvas preview for `id` only while `id` is the dialog's
+    /// originating view and its current `control_input` still matches the dialog's captured source.
+    fn outline_corners_preview<'a>(
+        dialog: &'a Dialog,
+        views: &crate::EditorViews,
+        session: &pcbcraft_engine::Session,
+        id: ViewId,
+    ) -> Option<crate::board_outline_corners::CanvasPreview<'a>> {
+        match dialog {
+            Dialog::OutlineCorners(edit)
+                if edit.source.view() == id && views.view(id).is_some_and(|view| view.control_input(session) == Some(edit.source)) =>
+            {
+                edit.canvas_preview()
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn outline_corners_preview_for(&self, id: ViewId) -> Option<crate::board_outline_corners::CanvasPreview<'_>> {
+        Self::outline_corners_preview(&self.dialog, &self.views, &self.session, id)
+    }
+
     /// Paint any addressed board pane, with input granted only to its focused view; pan and zoom
     /// follow the pointer into either pane without focusing it. The renderer
     /// returns selection and transform intent; validation and dispatch follow after its borrow ends.
@@ -840,6 +896,7 @@ impl PcbApp {
             ui.push_id(widget, |ui| shell::canvas(ui, |ui| self.board_clipboard_canvas(ui, id, &label)));
             return;
         }
+        let outline_preview = Self::outline_corners_preview(&self.dialog, &self.views, &self.session, id);
         let Some(project) = self.session.project() else {
             return;
         };
@@ -885,6 +942,7 @@ impl PcbApp {
                         &view.inspection,
                         overlays,
                         self.preferences.units,
+                        outline_preview.as_ref(),
                     )
                 })
             })
@@ -907,16 +965,26 @@ impl PcbApp {
             || pick.reference_pick.is_some()
             || pick.zone_edit.is_some()
             || pick.drawing_edit.is_some()
+            || pick.outline_corners.is_some()
             || pick.track_edit.is_some()
             || pick.placement.is_some())
             && (enabled
-                || owner_enabled && (pick.properties.is_some() || pick.clipboard.is_some() || pick.track_edit.is_some() || pick.vertex_menu_edit))
+                || owner_enabled
+                    && (pick.properties.is_some()
+                        || pick.clipboard.is_some()
+                        || pick.track_edit.is_some()
+                        || pick.error.is_some()
+                        || pick.vertex_menu_edit))
             && source.is_some_and(|source| self.views.active.accepts(source, &self.session))
         {
             if let Some((source, error)) = pick.error
                 && self.views.active.accepts(source, &self.session)
             {
                 self.message = Some(error);
+            }
+            if let Some(request) = pick.outline_corners {
+                self.begin_outline_corners(request);
+                self.repaint_editors(ui.ctx());
             }
             if let Some(target) = pick.properties {
                 self.open_board_properties(target);

@@ -8,7 +8,7 @@
 use super::*;
 use pcbcraft_chrome::{
     controls,
-    library_workspace::{self, ColumnSort},
+    library_workspace::{self, ColumnSort, RowMenuItem},
     shell,
     units::{self, Unit},
 };
@@ -69,12 +69,66 @@ const COLUMN_KEYS: [&str; 9] = ["unit", "number", "name", "type", "style", "orie
 /// Live MCP target prefix of the pin table, matching its form's `primary` and `cancel` targets.
 const HANDLE: &str = "library_pin_list";
 const HEADERS: [&str; 9] = ["Unit", "Number", "Name", "Electrical type", "Style", "Orientation", "Length (mm)", "X (mm)", "Y (mm)"];
+/// Seconds after the last typed letter in a dropdown cell before typing starts a new search.
+const TYPE_AHEAD_SECONDS: f64 = 1.0;
+/// The row context menu, in the order of [`RowAction::ALL`]. Item `key`s are the live MCP target
+/// suffixes `library_pin_list:pin-{key}:menu:{key}`.
+const ROW_MENU: [RowMenuItem<'static>; 3] = [
+    RowMenuItem { key: "insert_above", label: "Insert pin above", shortcut: "Ctrl+Shift+=", separated: false },
+    RowMenuItem { key: "insert_below", label: "Insert pin below", shortcut: "Ctrl+=", separated: false },
+    RowMenuItem { key: "delete", label: "Delete pin", shortcut: "Ctrl+-", separated: true },
+];
+
+/// A key that moves or ends the edit of the current cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CellKey {
+    /// Tab: the next editable cell.
+    Next,
+    /// Shift+Tab: the previous editable cell.
+    Previous,
+    /// Enter: the first editable cell of the next row, adding a pin after the last row.
+    NextRow,
+    /// Escape: restore the cell and end the edit.
+    Cancel,
+}
+
+/// An action of the row context menu, also reachable by its shortcut on the edited row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowAction {
+    InsertAbove,
+    InsertBelow,
+    Delete,
+}
+
+impl RowAction {
+    /// Every action, in the order of [`ROW_MENU`].
+    const ALL: [Self; 3] = [Self::InsertAbove, Self::InsertBelow, Self::Delete];
+}
+
+/// Whether `event` is a key the table reads for the edited cell ([`Draft::keyboard`]): Tab,
+/// Enter, Escape or a row shortcut.
+fn is_table_key(event: &egui::Event) -> bool {
+    use egui::Key;
+    match event {
+        egui::Event::Key { key: Key::Tab | Key::Enter | Key::Escape, pressed: true, .. } => true,
+        egui::Event::Key { key: Key::Plus | Key::Equals | Key::Minus, pressed: true, modifiers, .. } => modifiers.command,
+        _ => false,
+    }
+}
+
+/// Whether `event` changes the text of a focused editor: typed or pasted text, or a key press.
+fn is_typing(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Key { pressed: true, .. })
+}
 
 /// One editable pin row. Lengths and coordinates stay as typed text until OK parses them.
 #[derive(Clone, Debug)]
 struct Row {
     /// Dialog-local identity, stable while rows are sorted, added or deleted.
     key: u64,
+    /// Position in the listed order, the order an unsorted table shows: opened rows, with added
+    /// rows at the end and inserted rows next to the row they were inserted at.
+    listed: u64,
     unit: String,
     /// The pin's primitive ID, or `None` for a row added in this dialog.
     object: Option<u64>,
@@ -109,6 +163,13 @@ pub(crate) struct Draft {
     editing: Option<(u64, usize)>,
     /// The edited cell opened this frame, so its field takes the keyboard.
     opened: bool,
+    /// The edited row as it was when the edit started, which Escape restores the cell from.
+    before: Option<Row>,
+    /// Letters typed into the edited dropdown cell, and when the last one was typed.
+    typed: (String, f64),
+    /// Input held back for the next frame: a table key and what followed it, when text was typed
+    /// before it in the same frame ([`Self::keyboard`]).
+    deferred: Vec<egui::Event>,
     error: Option<String>,
     notice: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -134,6 +195,7 @@ impl Row {
         let appearance_or_default = appearance.clone().unwrap_or_default();
         Some(Self {
             key,
+            listed: key,
             unit: unit.into(),
             object: Some(object),
             original: Some(primitive.clone()),
@@ -217,6 +279,7 @@ impl Draft {
         // The listed order is the order the table opens in, then added rows.
         for (key, row) in rows.iter_mut().enumerate() {
             row.key = key as u64;
+            row.listed = key as u64;
         }
         let next_key = rows.len() as u64;
         Self {
@@ -231,6 +294,9 @@ impl Draft {
             unit_filter: None,
             editing: None,
             opened: false,
+            before: None,
+            typed: (String::new(), 0.0),
+            deferred: Vec::new(),
             error: None,
             notice: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -264,16 +330,32 @@ impl Draft {
     /// and lead length, one pin pitch below the lowest pin on that X, comparing X as a length so
     /// `0` and `0.0` are one column. An empty unit starts at the origin with the default lead.
     ///
-    /// When the highest number has no successor, no row is added and the draft keeps an error that
-    /// asks for the number to be corrected.
+    /// The added pin's first editable cell starts editing, as after Enter on the last row: Unit
+    /// with several units, Number otherwise.
+    ///
+    /// When the highest number has no successor, no row is added, no edit starts and the draft
+    /// keeps an error that asks for the number to be corrected.
     fn add_row(&mut self) {
         let unit = self.unit_filter.and_then(|index| self.units.get(index)).unwrap_or(&self.active_unit).clone();
+        if let Some(key) = self.add_row_to(unit) {
+            self.begin_row(key);
+        }
+    }
+
+    /// The number after the highest numeric pin number, or `None` with the draft's error set when
+    /// the highest number has no successor.
+    fn next_number(&mut self) -> Option<String> {
         let highest = self.rows.iter().filter_map(|row| row.number.trim().parse::<u64>().ok()).max();
-        let Some(number) = highest.map_or(Some(1), |n| n.checked_add(1)) else {
+        let number = highest.map_or(Some(1), |n| n.checked_add(1));
+        if number.is_none() {
             self.error = Some(format!("Pin number {} is the highest possible number. Correct it before adding a pin.", u64::MAX));
-            return;
-        };
-        let number = number.to_string();
+        }
+        number.map(|number| number.to_string())
+    }
+
+    /// [`Self::add_row`] for `unit`. Returns the added row's key, or `None` when no number is free.
+    fn add_row_to(&mut self, unit: String) -> Option<u64> {
+        let number = self.next_number()?;
         let default = PinAppearance::default();
         let (x, style, orientation, length) = match self.rows.iter().rev().find(|row| row.unit == unit) {
             Some(last) => {
@@ -289,8 +371,10 @@ impl Draft {
             .filter_map(|row| units::parse_length(&row.y, Unit::Mm).ok())
             .max();
         let y = lowest.map_or(0, |y| y + pcbcraft_engine::schematic::GRID_NM * 2);
+        let key = self.next_key;
         self.rows.push(Row {
-            key: self.next_key,
+            key,
+            listed: self.rows.iter().map(|row| row.listed + 1).max().unwrap_or(0),
             unit,
             object: None,
             original: None,
@@ -304,6 +388,46 @@ impl Draft {
             y: mm(y),
         });
         self.next_key += 1;
+        Some(key)
+    }
+
+    /// Insert a pin next to the row `at`, above or below it, and return its key. The new pin takes
+    /// that row's unit, the next free number ([`Self::next_number`]) and its lead: the same X,
+    /// style, orientation and length, one pin pitch above or below its pin. The row is placed next
+    /// to `at` in the displayed and the listed order without resorting, so a sorted table moves
+    /// it once an edit ends in the sorted column. Returns `None` for an unknown row or when no
+    /// number is free.
+    fn insert_row(&mut self, at: u64, below: bool) -> Option<u64> {
+        let index = self.rows.iter().position(|row| row.key == at)?;
+        let number = self.next_number()?;
+        let neighbour = &self.rows[index];
+        let pitch = pcbcraft_engine::schematic::GRID_NM * 2;
+        let y = units::parse_length(&neighbour.y, Unit::Mm).map_or_else(|_| neighbour.y.clone(), |y| mm(if below { y + pitch } else { y - pitch }));
+        let length = if neighbour.length.trim().is_empty() { mm(PinAppearance::default().length_nm) } else { neighbour.length.clone() };
+        let listed = neighbour.listed + u64::from(below);
+        let row = Row {
+            key: self.next_key,
+            listed,
+            unit: neighbour.unit.clone(),
+            object: None,
+            original: None,
+            number,
+            name: String::new(),
+            electrical_type: index_of(&TYPES, &ElectricalType::Passive),
+            style: neighbour.style,
+            orientation: neighbour.orientation,
+            length,
+            x: neighbour.x.clone(),
+            y,
+        };
+        for other in &mut self.rows {
+            if other.listed >= listed {
+                other.listed += 1;
+            }
+        }
+        self.rows.insert(index + usize::from(below), row);
+        self.next_key += 1;
+        Some(self.next_key - 1)
     }
 
     /// Whether the draft holds anything OK would apply: a deleted or added row, a changed number,
@@ -369,11 +493,10 @@ impl Draft {
         Ok((changes, remaps))
     }
 
-    /// Reorder the rows by the selected sort, starting from the listed order (opened, then added),
+    /// Reorder the rows by the selected sort, starting from the listed order ([`Row::listed`]),
     /// so rows keep their keys and with them the edited cell and delete targets.
     fn resort(&mut self) {
-        // The listed order is the order rows were opened or added in.
-        self.rows.sort_by_key(|row| row.key);
+        self.rows.sort_by_key(|row| row.listed);
         let sort = self.sort;
         let first = self.first_column();
         sort.apply(&mut self.rows, |row, index| row.cell(index + first));
@@ -384,7 +507,262 @@ impl Draft {
         if self.units.len() > 1 { 0 } else { 1 }
     }
 
-    /// Whether `row` passes the unit filter.
+    /// Keys of the rows the unit filter shows, in the displayed order.
+    fn shown_keys(&self) -> Vec<u64> {
+        self.rows.iter().filter(|row| self.shows(row)).map(|row| row.key).collect()
+    }
+
+    /// The displayed columns of row `key` that the table edits, left to right.
+    fn editable_cells(&self, key: u64) -> Vec<usize> {
+        let first = self.first_column();
+        self.rows
+            .iter()
+            .find(|row| row.key == key)
+            .map_or_else(Vec::new, |row| (first..HEADERS.len()).filter(|&column| row.editable(column)).collect())
+    }
+
+    /// Start editing a cell: its editor opens and takes the keyboard, and the row is kept for
+    /// Escape.
+    fn begin_edit(&mut self, key: u64, column: usize) {
+        self.editing = Some((key, column));
+        self.opened = true;
+        self.before = self.rows.iter().find(|row| row.key == key).cloned();
+        self.typed.0.clear();
+    }
+
+    /// End the edit of the current cell, keeping its value.
+    fn end_edit(&mut self) {
+        self.editing = None;
+        self.before = None;
+        self.typed.0.clear();
+    }
+
+    /// Start editing the first editable cell of row `key`, or end the edit when it has none.
+    fn begin_row(&mut self, key: u64) {
+        match self.editable_cells(key).first() {
+            Some(&column) => self.begin_edit(key, column),
+            None => self.end_edit(),
+        }
+    }
+
+    /// Apply a cell key to the edited cell. Tab and Shift+Tab move to the next or previous editable
+    /// cell, continuing on the next or previous row and staying put past the table's ends. Enter
+    /// moves to the first editable cell of the next row; on the last row it adds a pin to that
+    /// row's unit, as Add pin does, and edits it. Escape restores the cell and ends the edit.
+    ///
+    /// Returns whether the rows should be resorted: an edit left or was cancelled in the sorted
+    /// column, which may hold an inserted row out of place, or a pin was added. Does nothing
+    /// without an edited cell.
+    fn cell_key(&mut self, cell_key: CellKey) -> bool {
+        let Some((key, column)) = self.editing else { return false };
+        let leaves_sorted = self.sort.column() == Some(column.wrapping_sub(self.first_column()));
+        let shown = self.shown_keys();
+        let row = shown.iter().position(|&shown| shown == key);
+        let cells = self.editable_cells(key);
+        let at = cells.iter().position(|&cell| cell == column);
+        match cell_key {
+            CellKey::Cancel => {
+                if let (Some(before), Some(row)) = (self.before.take(), self.rows.iter_mut().find(|row| row.key == key)) {
+                    row.restore(column, &before);
+                }
+                self.follow_unit_of(key);
+                self.end_edit();
+                return leaves_sorted;
+            }
+            CellKey::Next => match at.and_then(|at| cells.get(at + 1)) {
+                Some(&next) => self.begin_edit(key, next),
+                None => match row.and_then(|row| shown.get(row + 1)) {
+                    Some(&next) => self.begin_row(next),
+                    None => return false,
+                },
+            },
+            CellKey::Previous => match at.filter(|&at| at > 0).map(|at| cells[at - 1]) {
+                Some(previous) => self.begin_edit(key, previous),
+                None => match row.filter(|&row| row > 0).map(|row| shown[row - 1]) {
+                    Some(previous) => match self.editable_cells(previous).last() {
+                        Some(&last) => self.begin_edit(previous, last),
+                        None => return false,
+                    },
+                    None => return false,
+                },
+            },
+            CellKey::NextRow => match row.and_then(|row| shown.get(row + 1)) {
+                Some(&next) => self.begin_row(next),
+                None => {
+                    let unit = self.rows.iter().find(|row| row.key == key).map(|row| row.unit.clone()).unwrap_or_default();
+                    match self.add_row_to(unit) {
+                        Some(added) => {
+                            self.begin_row(added);
+                            return true;
+                        }
+                        None => self.end_edit(),
+                    }
+                }
+            },
+        }
+        leaves_sorted
+    }
+
+    /// Apply a row action to row `key`. An inserted pin's first editable cell starts editing. A
+    /// deleted row that held the edited cell hands the edit to the same column of the row shown
+    /// after it, or before it on the last row, so typing can continue; otherwise the edit ends.
+    fn row_action(&mut self, key: u64, action: RowAction) {
+        match action {
+            RowAction::InsertAbove | RowAction::InsertBelow => {
+                if let Some(inserted) = self.insert_row(key, action == RowAction::InsertBelow) {
+                    self.begin_row(inserted);
+                }
+            }
+            RowAction::Delete => {
+                let shown = self.shown_keys();
+                let edited = self.editing.filter(|(edited, _)| *edited == key).map(|(_, column)| column);
+                self.delete_row(key);
+                let Some(column) = edited else { return };
+                let row = shown.iter().position(|&shown| shown == key);
+                match row.and_then(|row| shown.get(row + 1).or_else(|| row.checked_sub(1).and_then(|row| shown.get(row)))) {
+                    Some(&next) if self.editable_cells(next).contains(&column) => self.begin_edit(next, column),
+                    Some(&next) => self.begin_row(next),
+                    None => self.end_edit(),
+                }
+            }
+        }
+    }
+
+    /// Pick an option of the edited dropdown cell from typed text: letters typed within
+    /// [`TYPE_AHEAD_SECONDS`] of each other search option labels by prefix, ignoring case, and a
+    /// letter that extends no match starts a new search. Up and Down step through the options.
+    /// An added pin's Unit cell picks among the symbol's units the same way. Does nothing unless a
+    /// dropdown cell is being edited.
+    fn type_to_select(&mut self, text: &str, step: i32, now: f64) {
+        let Some((key, column @ (0 | 3..=5))) = self.editing else { return };
+        let Some(row) = self.rows.iter_mut().find(|row| row.key == key) else { return };
+        let unit_labels: Vec<&str> = self.units.iter().map(String::as_str).collect();
+        let mut unit = unit_labels.iter().position(|unit| *unit == row.unit).unwrap_or(0);
+        let (value, labels): (&mut usize, &[&str]) = match column {
+            0 => (&mut unit, &unit_labels[..]),
+            3 => (&mut row.electrical_type, &TYPE_LABELS[..]),
+            4 => (&mut row.style, &STYLE_LABELS[..]),
+            _ => (&mut row.orientation, &ORIENTATION_LABELS[..]),
+        };
+        if step != 0 {
+            *value = (*value as i32 + step).clamp(0, labels.len() as i32 - 1) as usize;
+            self.typed.0.clear();
+        }
+        let find = |typed: &str| labels.iter().position(|label| label.to_lowercase().starts_with(&typed.to_lowercase()));
+        for letter in text.chars().filter(|letter| !letter.is_control()) {
+            if now - self.typed.1 > TYPE_AHEAD_SECONDS {
+                self.typed.0.clear();
+            }
+            self.typed.1 = now;
+            self.typed.0.push(letter);
+            if find(&self.typed.0).is_none() {
+                self.typed.0 = letter.to_string();
+            }
+            if let Some(found) = find(&self.typed.0) {
+                *value = found;
+            }
+        }
+        if column == 0
+            && let Some(name) = unit_labels.get(unit)
+        {
+            row.unit = (*name).to_owned();
+            self.follow_unit_of(key);
+        }
+    }
+
+    /// Point an active unit filter at row `key`'s unit when the filter hides that row, so a pin
+    /// whose Unit cell picks another unit stays shown and the keyboard keeps moving through the
+    /// rows of its unit. Returns whether the filter changed; does nothing for an unknown row, a
+    /// shown row or while all units are shown.
+    fn follow_unit_of(&mut self, key: u64) -> bool {
+        let Some(unit) = self.rows.iter().find(|row| row.key == key).filter(|row| !self.shows(row)).map(|row| row.unit.clone()) else {
+            return false;
+        };
+        self.unit_filter = self.units.iter().position(|name| *name == unit);
+        true
+    }
+
+    /// Read the table's keys for the edited cell from this frame's input and apply them, before the
+    /// dialog's form sees them: Tab, Shift+Tab, Enter and Escape move or end the edit, so they never
+    /// reach egui focus or the dialog's OK and Cancel; the row shortcuts insert or delete pins at
+    /// the edited row; letters and Up/Down pick an option in a dropdown cell. Ctrl+= and Ctrl+-
+    /// are taken from egui's interface zoom while a cell is edited. Returns whether the rows should
+    /// be resorted.
+    ///
+    /// Input is applied in event order: when text or an editing key precedes a table key in the
+    /// same frame, the table key and everything after it wait for the next frame, so the edited
+    /// cell's editor takes the text first; held input is replayed even if the edit has ended. Escape
+    /// with a row menu open closes the menu and leaves any edit as it is.
+    fn keyboard(&mut self, ctx: &Context) -> bool {
+        use egui::{Key, Modifiers};
+        let deferred = std::mem::take(&mut self.deferred);
+        let editing = self.editing.is_some();
+        let held = ctx.input_mut(|input| {
+            let mut events = deferred;
+            events.append(&mut input.events);
+            input.events = events;
+            let at = input.events.iter().position(is_table_key).filter(|_| editing)?;
+            input.events[..at].iter().any(is_typing).then(|| input.events.split_off(at))
+        });
+        if let Some(held) = held {
+            self.deferred = held;
+            ctx.request_repaint();
+        }
+        let rows: Vec<String> = self.shown_keys().iter().map(|key| format!("pin-{key}")).collect();
+        if ctx.input(|input| input.key_pressed(Key::Escape)) && library_workspace::close_row_menu(ctx, HANDLE, rows.iter().map(String::as_str)) {
+            ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+            return false;
+        }
+        let Some((key, column)) = self.editing else { return false };
+        let command_shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        let (cell_key, action, text, step, now) = ctx.input_mut(|input| {
+            let cell_key = if input.consume_key(Modifiers::SHIFT, Key::Tab) {
+                Some(CellKey::Previous)
+            } else if input.consume_key(Modifiers::NONE, Key::Tab) {
+                Some(CellKey::Next)
+            } else if input.consume_key(Modifiers::NONE, Key::Enter) {
+                Some(CellKey::NextRow)
+            } else if input.consume_key(Modifiers::NONE, Key::Escape) {
+                Some(CellKey::Cancel)
+            } else {
+                None
+            };
+            // Match the shifted chords first: an unshifted match also accepts Shift.
+            let action = if input.consume_key(command_shift, Key::Plus)
+                || input.consume_key(command_shift, Key::Equals)
+                || input.consume_key(Modifiers::COMMAND, Key::Plus)
+            {
+                Some(RowAction::InsertAbove)
+            } else if input.consume_key(Modifiers::COMMAND, Key::Equals) {
+                Some(RowAction::InsertBelow)
+            } else if input.consume_key(Modifiers::COMMAND, Key::Minus) {
+                Some(RowAction::Delete)
+            } else {
+                None
+            };
+            let mut text = String::new();
+            let mut step = 0;
+            if matches!(column, 0 | 3..=5) {
+                input.events.retain(|event| match event {
+                    egui::Event::Text(typed) => {
+                        text.push_str(typed);
+                        false
+                    }
+                    _ => true,
+                });
+                step = i32::from(input.consume_key(Modifiers::NONE, Key::ArrowDown)) - i32::from(input.consume_key(Modifiers::NONE, Key::ArrowUp));
+            }
+            (cell_key, action, text, step, input.time)
+        });
+        self.type_to_select(&text, step, now);
+        if let Some(action) = action {
+            self.row_action(key, action);
+            return false;
+        }
+        cell_key.is_some_and(|cell_key| self.cell_key(cell_key))
+    }
+
+    /// Whether the dialog shows `row` under the unit filter.
     fn shows(&self, row: &Row) -> bool {
         self.unit_filter.and_then(|index| self.units.get(index)).is_none_or(|unit| row.unit == *unit)
     }
@@ -487,12 +865,13 @@ impl Row {
         }
     }
 
-    /// Whether the table edits `column` of this row. The unit is fixed, and style and orientation
-    /// describe the lead, so a pin without a native lead offers them only once a length is entered;
-    /// otherwise OK would keep the pin without a lead and drop the choice.
+    /// Whether the table edits `column` of this row. Only a pin added in this dialog picks its
+    /// unit; an existing pin's unit is fixed. Style and orientation describe the lead, so a pin
+    /// without a native lead offers them only once a length is entered; otherwise OK would keep
+    /// the pin without a lead and drop the choice. The Unit column is shown only for several units.
     fn editable(&self, column: usize) -> bool {
         match column {
-            0 => false,
+            0 => self.object.is_none(),
             4 | 5 => self.has_lead() || !self.length.trim().is_empty(),
             _ => true,
         }
@@ -504,6 +883,22 @@ impl Row {
         !matches!(self.original, Some(Primitive::Pin { appearance: None, .. }))
     }
 
+    /// Copy the value of [`HEADERS`] column `column` back from `before`, leaving the other cells.
+    fn restore(&mut self, column: usize, before: &Row) {
+        match column {
+            0 => self.unit.clone_from(&before.unit),
+            1 => self.number.clone_from(&before.number),
+            2 => self.name.clone_from(&before.name),
+            3 => self.electrical_type = before.electrical_type,
+            4 => self.style = before.style,
+            5 => self.orientation = before.orientation,
+            6 => self.length.clone_from(&before.length),
+            7 => self.x.clone_from(&before.x),
+            8 => self.y.clone_from(&before.y),
+            _ => {}
+        }
+    }
+
     /// Draw one cell: plain text, or the editor while it is the cell being edited.
     ///
     /// A click anywhere in a cell starts editing it; a dropdown opens its list at once. A text
@@ -511,7 +906,8 @@ impl Row {
     /// closes. Read-only cells ([`Row::editable`]) are plain labels. The cell is the live MCP
     /// target `library_pin_list:pin-{key}:{column}`, and a choice option adds `:{option}`. Returns
     /// the new edit state for the table.
-    fn draw_cell(&mut self, ui: &mut Ui, column: usize, editing: bool, opened: bool) -> Option<bool> {
+    /// `units` are the symbol's units, the options of an added pin's Unit cell.
+    fn draw_cell(&mut self, ui: &mut Ui, units: &[String], column: usize, editing: bool, opened: bool) -> Option<bool> {
         let handle = format!("{HANDLE}:pin-{}:{}", self.key, COLUMN_KEYS[column]);
         if !self.editable(column) {
             library_workspace::cell_text(ui, self.cell(column), HEADERS[column], &handle);
@@ -530,6 +926,15 @@ impl Row {
             }
         };
         match column {
+            0 => {
+                let names: Vec<&str> = units.iter().map(String::as_str).collect();
+                let mut index = names.iter().position(|unit| *unit == self.unit).unwrap_or(0);
+                let state = choice(ui, &mut index, &names, &names);
+                if let Some(unit) = units.get(index) {
+                    self.unit.clone_from(unit);
+                }
+                state
+            }
             3 => choice(ui, &mut self.electrical_type, &TYPES.map(ElectricalType::as_str), &TYPE_LABELS),
             4 => choice(ui, &mut self.style, &STYLE_KEYS, &STYLE_LABELS),
             5 => choice(ui, &mut self.orientation, &ORIENTATION_KEYS, &ORIENTATION_LABELS),
@@ -611,6 +1016,13 @@ impl PcbApp {
         let mut resorted = false;
         let mut added = false;
         let mut delete = None;
+        let mut row_action = None;
+        // The table's keys go first, so Tab, Enter and Escape never reach the dialog's buttons.
+        if draft.keyboard(ctx) {
+            draft.resort();
+        }
+        // A Unit cell picked with the mouse moves the unit filter after the table is drawn.
+        let unit_cell = draft.editing.filter(|&(_, column)| column == 0).map(|(key, _)| key);
         let form = pcbcraft_chrome::catalog::property_form_enabled(ctx, HANDLE, "Pin table", DIALOG_WIDTH, "OK", true, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("Pins: {count}"));
@@ -657,9 +1069,13 @@ impl PcbApp {
             let keys: Vec<String> = shown.iter().map(|&index| format!("pin-{}", draft.rows[index].key)).collect();
             let editing = draft.editing;
             let opened = std::mem::take(&mut draft.opened);
-            let mut next = None;
+            // The edited row is always built, so its editor keeps the keyboard while scrolled off
+            // screen, and it scrolls into view when its editor opens, as after a keyboard move.
+            let edited = editing.and_then(|(key, _)| shown.iter().position(|&index| draft.rows[index].key == key));
+            let mut started = None;
             let mut ended = None;
             let rows = &mut draft.rows;
+            let units = &draft.units;
             let output = library_workspace::edit_table(
                 ui,
                 library_workspace::EditTable {
@@ -668,6 +1084,9 @@ impl PcbApp {
                     height: TABLE_HEIGHT,
                     add_label: "Add pin",
                     handle: HANDLE,
+                    row_menu: &ROW_MENU,
+                    edited,
+                    reveal: opened,
                 },
                 &mut draft.sort,
                 &keys,
@@ -676,24 +1095,24 @@ impl PcbApp {
                     let column = col + first;
                     let key = rows[index].key;
                     let active = editing == Some((key, column));
-                    match rows[index].draw_cell(ui, column, active, active && opened) {
-                        Some(true) => next = Some(Some((key, column))),
-                        Some(false) if active => {
-                            next = Some(None);
-                            ended = Some(col);
-                        }
+                    match rows[index].draw_cell(ui, units, column, active, active && opened) {
+                        Some(true) => started = Some((key, column)),
+                        Some(false) if active => ended = Some(col),
                         _ => {}
                     }
                 },
             );
-            if let Some(next) = next {
-                draft.opened = next.is_some();
-                draft.editing = next;
+            // A click on another cell wins over the end of the previous edit in the same frame.
+            if let Some((key, column)) = started {
+                draft.begin_edit(key, column);
+            } else if ended.is_some() {
+                draft.end_edit();
             }
             // An edit that ends in the sorted column can move its row.
             resorted = output.sorted || (ended.is_some() && ended == draft.sort.column());
             added = output.added;
             delete = output.deleted.and_then(|row| shown.get(row)).map(|&index| draft.rows[index].key);
+            row_action = output.row_action.and_then(|(row, action)| Some((draft.rows[*shown.get(row)?].key, RowAction::ALL[action])));
             ui.label(shell::dim("OK applies the changes as one Undo step. Changed numbers of existing pins go to the pin remap review."));
             if let Some(notice) = &draft.notice {
                 ui.label(shell::dim(notice));
@@ -706,6 +1125,9 @@ impl PcbApp {
         if form.close {
             return;
         }
+        if unit_cell.is_some_and(|key| draft.follow_unit_of(key)) {
+            ctx.request_repaint();
+        }
         if added {
             draft.add_row();
         }
@@ -713,7 +1135,10 @@ impl PcbApp {
             draft.resort();
         }
         if let Some(key) = delete {
-            draft.delete_row(key);
+            draft.row_action(key, RowAction::Delete);
+        }
+        if let Some((key, action)) = row_action {
+            draft.row_action(key, action);
         }
         if copy {
             ctx.copy_text(draft.csv());

@@ -256,9 +256,9 @@ pub(crate) fn move_candidate(source: &Arc<Project>, params: &Value) -> Result<Op
         }
     }
     if (!affected.is_empty() || !plan.items.footprints.is_empty())
-        && let Some((a, b)) = super::track::short_for_copper_edit(&next, &affected, &plan.items.footprints).map_err(invalid)?
+        && let Some(join) = super::track::short_for_copper_edit(&next, &affected, &plan.items.footprints).map_err(invalid)?
     {
-        return Err(invalid(format!("This move would connect nets {a} and {b}.")));
+        return Err(join.refuse(|a, b| format!("This move would connect nets {a} and {b}."), &Default::default()));
     }
     {
         let board = Arc::make_mut(&mut next.board);

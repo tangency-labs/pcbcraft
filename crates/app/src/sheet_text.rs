@@ -180,7 +180,7 @@ fn stroke_paths(painter: &egui::Painter, paths: &[Vec<Point>], to_screen: impl F
 /// Paint committed notes and the placement preview with the stroke font used everywhere else.
 pub(super) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, tool: Option<&Tool>, pointer: Option<Point>, selected: &Selection) {
     let painter = ui.painter_at(rect);
-    let tokens = Tokens::get();
+    let tokens = Tokens::plain();
     let scale = camera.unit_step() / GRID_NM as f32;
     let draw = |text: &Text, ink| {
         let lettering = lettering(ui.ctx(), text);
