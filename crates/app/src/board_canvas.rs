@@ -196,7 +196,7 @@ fn paint_reference_location(
 ) {
     let tokens = pcbcraft_chrome::Tokens::get();
     if let Some(id) = location.zone
-        && let Some(zone) = board.zones().iter().find(|zone| zone.id == id && zone.layer == location.layer)
+        && let Some(zone) = board.zones().iter().find(|zone| zone.id == id && zone.layers.contains(&location.layer))
     {
         for ring in std::iter::once(&zone.points).chain(&zone.holes) {
             let points = ring.iter().map(|&point| camera.screen(point, canvas)).collect();
@@ -255,6 +255,7 @@ pub(super) fn show(
     inspection: &[pcbcraft_engine::board::correspondence::Source],
     overlays: Overlays<'_>,
     unit: pcbcraft_chrome::units::Unit,
+    keymap: &crate::keymap::Keymap,
     outline_preview: Option<&crate::board_outline_corners::CanvasPreview<'_>>,
 ) -> Interaction {
     let circular = !project.arc_tracks().is_empty();
@@ -1050,14 +1051,20 @@ pub(super) fn show(
             }
             let zones = !state.zones.selection().is_empty();
             let portable = !zones && (!state.selection.is_empty() || !state.tracks.selected.is_empty() || !state.drawing.selection().is_empty());
+            let copy_key = keymap.display_or_empty(crate::keymap::EDIT_COPY);
+            let cut_key = keymap.display_or_empty(crate::keymap::EDIT_CUT);
+            let paste_key = keymap.display_or_empty(crate::keymap::EDIT_PASTE);
+            let paste_options_key = keymap.display_or_empty(crate::keymap::EDIT_PASTE_OPTIONS);
+            let duplicate_key = keymap.display_or_empty(crate::keymap::EDIT_DUPLICATE);
+            let select_all_key = keymap.display_or_empty(crate::keymap::EDIT_SELECT_ALL);
             out.clipboard = [
-                ("Copy", "Ctrl+C", Action::Copy, portable),
-                ("Cut", "Ctrl+X", Action::Cut, portable),
-                ("Paste", "Ctrl+V", Action::Paste, true),
-                ("Paste Options…", "Ctrl+Shift+V", Action::Options, true),
-                ("Duplicate", "Ctrl+D", Action::Duplicate, portable),
+                ("Copy", copy_key.as_str(), Action::Copy, portable),
+                ("Cut", cut_key.as_str(), Action::Cut, portable),
+                ("Paste", paste_key.as_str(), Action::Paste, true),
+                ("Paste Options…", paste_options_key.as_str(), Action::Options, true),
+                ("Duplicate", duplicate_key.as_str(), Action::Duplicate, portable),
                 ("Delete", "Del", Action::Delete, portable || zones),
-                ("Select all", "Ctrl+A", Action::SelectAll, true),
+                ("Select all", select_all_key.as_str(), Action::SelectAll, true),
             ]
             .into_iter()
             .find_map(|(label, key, action, available)| MenuItem::new(label).shortcut(key).enabled(available).show(ui).then_some(action));
@@ -2024,7 +2031,7 @@ fn geometry_for_box(
     let zones = project
         .zones()
         .iter()
-        .filter(|z| filters.zones && !state.hidden_layers.contains(&z.layer.to_string()))
+        .filter(|z| filters.zones && z.layers.iter().any(|layer| !state.hidden_layers.contains(&layer.to_string())))
         .filter(|zone| {
             let mut rings = std::iter::once(zone.points.as_slice()).chain(zone.holes.iter().map(Vec::as_slice));
             let hits = |ring: &[Point]| stroke(ring.iter().map(|point| camera.screen(*point, rect)).collect(), true, 0.);
@@ -2175,7 +2182,7 @@ mod tests {
         let session = &mut h.state_mut().session;
         let board = session.project().unwrap().boards().next().unwrap();
         let target = board.target;
-        let (zone, layer) = (board.zones()[0].id, board.zones()[0].layer);
+        let (zone, layer) = (board.zones()[0].id, board.zones()[0].layers[0]);
         let hole =
             [[3_000_000, 1_000_000], [4_000_000, 1_000_000], [4_000_000, 2_000_000], [3_000_000, 2_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
         session
@@ -2445,6 +2452,7 @@ mod tests {
                     &[],
                     Overlays::default(),
                     pcbcraft_chrome::units::Unit::Mm,
+                    &crate::keymap::Keymap::default(),
                     None,
                 );
                 projected = hole_circle(&opening, &camera, rect);
@@ -2531,6 +2539,7 @@ mod tests {
                     &[],
                     Overlays::default(),
                     pcbcraft_chrome::units::Unit::Mm,
+                    &crate::keymap::Keymap::default(),
                     None,
                 );
                 center = camera.screen(opening, rect);
@@ -2670,6 +2679,7 @@ mod tests {
                 &[],
                 Overlays::default(),
                 pcbcraft_chrome::units::Unit::Mm,
+                &crate::keymap::Keymap::default(),
                 None,
             );
             let moved = |point: Point| {

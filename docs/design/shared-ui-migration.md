@@ -122,8 +122,13 @@ board thumbnails draw with a PCBcraft canvas colour scheme
 (`crates/chrome/src/canvas_scheme.rs`), not `Tokens`: under **Follow interface
 theme** it is the scheme made for the theme in use (Nord's for Nord, for
 example, from `canvas_scheme_themes.rs`), else Classic or Light for the theme's
-dark or light base. Schematic, stackup material and icon colours, and the
-schematic sheet itself, stay PCBcraft's own for that base. Imported
+dark or light base. The schematic and symbol drawing
+colours follow the interface theme (`Tokens::with_themed_drawing`): the canvas
+is the viewport colour, the optional shaded paper the field colour, and wires,
+no-connects, highlights, symbol ink and body take the theme colours with those
+roles, mixed until they read at 3:1 on the canvas and paper. Icons take the
+theme's icon palette. Stackup material colours stay PCBcraft's own for the
+theme's dark or light base. Imported
 files go through `theme_files::parse` and `theme_files::add` and are saved in
 their `solidcraft-theme/1` form in preferences. Per-tab surfaces keyed by
 SolidCraft tab names are left out, as the toolkit allows. Not adopted yet: the
