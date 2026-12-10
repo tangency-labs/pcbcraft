@@ -40,6 +40,8 @@ use crate::{
 
 mod connection_file;
 #[cfg(test)]
+mod logic_only_tests;
+#[cfg(test)]
 mod reference_tests;
 #[cfg(test)]
 mod setup_upload_tests;
@@ -276,6 +278,21 @@ impl Request {
         let (reply, response) = mpsc::sync_channel(1);
         (Request { body, deadline, reply, generation, authority: Arc::new(RequestAuthority::default()) }, response)
     }
+}
+
+/// The refusal for a request that needs a painted window, or `None` when it can run on a
+/// logic-only pass. Only `ui.*` commands need one: they read the painted layout and native focus.
+pub(super) fn needs_painted_window(body: &Value) -> Option<Failure> {
+    let command = body["params"]["command"].as_str().filter(|command| body["method"] == "engine.execute" && command.starts_with("ui."))?;
+    let mut details = serde_json::Map::new();
+    details.insert("blocker".into(), json!("window_not_visible"));
+    Some(
+        Failure::new(
+            ErrorCode::Unavailable,
+            format!("No editor window is visible (minimized, hidden or covered), so `{command}` cannot run; show the window and retry"),
+        )
+        .with_details(details),
+    )
 }
 
 fn failed_reply(failure: &Failure) -> Value {

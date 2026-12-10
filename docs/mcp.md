@@ -131,6 +131,10 @@ When you start the bridge yourself, with `--connect` or `--connection-file`, pas
 `--wait 630` too: with a shorter wait, a long design check can end in `no_reply` before the
 editor answers.
 
+The editor also answers while its window is minimized, hidden or fully covered, when it
+paints nothing. `ui.*` commands need a painted window, so they are refused at once as
+`unavailable` with `details.blocker` set to `window_not_visible`; show the window and retry.
+
 Large Board Setup Preview and Apply requests work with an updated native editor and
 CLI. The CLI switches automatically when the complete request does not fit the
 legacy 64 KiB first frame. For these requests, pass `inspect: false` and inspect
