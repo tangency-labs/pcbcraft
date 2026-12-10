@@ -703,9 +703,13 @@ impl PreparedRemoteEdit {
         }
     }
 
-    /// Consume the opaque engine edit; no project reconstruction happens on the editor here.
-    fn commit(self, session: &mut Session) -> Result<(u64, Option<Value>), CommandError> {
+    /// Publish the opaque engine edit and reuse the worker's via projection when requested.
+    fn commit(self, session: &mut Session, inspect_via_array: bool) -> Result<(u64, Option<Value>), CommandError> {
         match self {
+            Self::Copper(edit) if inspect_via_array => {
+                let report = session.commit_copper_edit_with_via_inspection(*edit)?;
+                Ok((session.revision(), Some(report)))
+            }
             Self::Copper(edit) => session.commit_copper_edit_with_report(*edit),
             Self::Footprint(edit) => session.commit_footprint_revision(*edit).map(|revision| (revision, None)),
             Self::MatchingGroup(edit) => session.commit_matching_group_edit(*edit),
@@ -949,6 +953,12 @@ impl PcbApp {
         is_copper_job(body)
     }
 
+    /// Bulk arrays with the default response need via inspection from the worker's contacts.
+    fn inspect_via_array(command: &str, request: &Request) -> bool {
+        command == pcbcraft_engine::ADD_VIA_ARRAY
+            && request.body().get("params").and_then(|params| params.get("inspect")).and_then(Value::as_bool) != Some(false)
+    }
+
     /// Capture a read-only preparation job after policy checks, without executing a mutation.
     pub(super) fn start_remote_copper(&mut self, ctx: &egui::Context, mut request: Request, chat: bool) {
         let command = request.body()["params"]["command"].as_str().unwrap_or_default().to_owned();
@@ -983,7 +993,10 @@ impl PcbApp {
             } else {
                 self.session.prepare_copper_edit(&command, &request.body()["params"]["params"])
             };
-            prepared.map(|job| RemoteEditJob::Copper(Box::new(job)))
+            prepared.map(|job| {
+                let job = if Self::inspect_via_array(&command, &request) { job.with_via_inspection() } else { job };
+                RemoteEditJob::Copper(Box::new(job))
+            })
         };
         match job {
             Ok(job) => {
@@ -1038,7 +1051,7 @@ impl PcbApp {
                         return Err(Failure::new(ErrorCode::Cancelled, format!("{subject} request expired or disconnected before publication")));
                     }
                     let created = edit.created_report();
-                    let (revision, report) = edit.commit(&mut self.session)?;
+                    let (revision, report) = edit.commit(&mut self.session, Self::inspect_via_array(command, &request))?;
                     let mut reply = if let Some(report) = report {
                         report
                     } else if request.body()["params"]["inspect"].as_bool() == Some(false) {
@@ -2472,6 +2485,92 @@ mod copper_tests {
         expected["dry_run"] = json!(false);
         assert_eq!(reply.try_recv().unwrap()["result"], expected);
         assert_eq!(app.session.revision(), revision + 1);
+        assert!(!app.remote_copper.queue.busy());
+    }
+
+    /// A live via array publishes all sites in one undoable revision, but a stale snapshot or
+    /// canceled client cannot publish any part of the array.
+    #[test]
+    fn live_via_array_commits_once_and_drops_stale_or_canceled_work() {
+        use pcbcraft_engine::persistence::encode_documents;
+
+        for refusal in [None, Some("stale_revision"), Some("cancelled")] {
+            let (mut app, ctx, _) = fixture();
+            let initial = encode_documents(app.session.snapshot().unwrap()).unwrap();
+            let revision = app.session.revision();
+            let board = app.session.project().unwrap().board_target().unwrap().board;
+            let body = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::ADD_VIA_ARRAY,"inspect":false,"params":{
+                "board":board,"origin":{"x_nm":0,"y_nm":0},"step":{"x_nm":1_000_000,"y_nm":0},"count":3,
+                "via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":revision}}});
+            assert!(app.defer_copper(&body));
+            let (r, reply, authority) = request(&app, body);
+            app.start_remote_copper(&ctx, r, false);
+            assert!(app.remote_copper.queue.busy());
+            assert_eq!(app.session.revision(), revision);
+            if refusal == Some("stale_revision") {
+                app.session.apply("project.rename", &json!({"name":"Concurrent via array edit"})).unwrap();
+            } else if refusal == Some("cancelled") {
+                authority.cancel();
+            }
+            let before = app.session.snapshot().unwrap();
+            let before_inspect = app.session.inspect();
+            for _ in 0..100 {
+                app.poll_remote_copper(&ctx);
+            }
+            let result = reply.try_recv().unwrap();
+            if let Some(code) = refusal {
+                assert_eq!(result["code"], code, "{result}");
+                assert!(Arc::ptr_eq(&app.session.snapshot().unwrap(), &before));
+                assert_eq!(app.session.inspect(), before_inspect);
+            } else {
+                assert_eq!(result["result"], json!({"revision":revision+1}));
+                assert_eq!(app.session.revision(), revision + 1);
+                let board = app.session.project().unwrap().boards().next().unwrap();
+                assert_eq!(board.vias().len(), 3);
+                assert!(board.vias().iter().all(|via| via.at.y_nm == 0));
+                let mut x: Vec<_> = board.vias().iter().map(|via| via.at.x_nm).collect();
+                x.sort_unstable();
+                assert_eq!(x, [0, 1_000_000, 2_000_000]);
+                app.session.apply("edit.undo", &Value::Null).unwrap();
+                assert_eq!(encode_documents(app.session.snapshot().unwrap()).unwrap(), initial);
+            }
+            assert!(app.session.project().unwrap().boards().next().unwrap().vias().is_empty());
+            assert!(!app.remote_copper.queue.busy());
+            assert!(app.remote_copper.request.is_none());
+        }
+    }
+
+    /// A large live array returns default inspection without a second contact preparation.
+    #[test]
+    fn live_large_via_array_returns_default_inspection_in_one_preparation() {
+        use pcbcraft_engine::board::track::take_synchronous_contact_builds;
+
+        let (mut app, ctx, _) = fixture();
+        let revision = app.session.revision();
+        let board = app.session.project().unwrap().board_target().unwrap().board;
+        let body = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::ADD_VIA_ARRAY,"params":{
+            "board":board,"origin":{"x_nm":-600_000_000,"y_nm":0},"step":{"x_nm":500_000,"y_nm":0},"count":2048,
+            "via_diameter_nm":400_000,"via_drill_nm":200_000,"expected_revision":revision}}});
+        assert!(app.defer_copper(&body));
+        let (r, reply, _) = request(&app, body);
+        app.start_remote_copper(&ctx, r, false);
+        // Under the deterministic test runner, each poll advances at most 256 pairs.
+        // This 2,048-via array needs fewer than 8,300 polls for one contact pass.
+        take_synchronous_contact_builds();
+        for _ in 0..8_300 {
+            if !app.remote_copper.queue.busy() {
+                break;
+            }
+            assert_eq!(app.session.revision(), revision);
+            app.poll_remote_copper(&ctx);
+        }
+        let result = reply.try_recv().unwrap();
+        let response = &result["result"];
+        assert_eq!(response["revision"], revision + 1);
+        assert_eq!(response["project"]["boards"][0]["vias"].as_array().unwrap().len(), 2048);
+        assert_eq!(take_synchronous_contact_builds(), 0, "live completion must not drain a full contact traversal on the editor thread");
+        assert_eq!(*response, app.session.inspect());
+        assert_eq!(take_synchronous_contact_builds(), 1, "ordinary inspection proves the synchronous traversal oracle is active");
         assert!(!app.remote_copper.queue.busy());
     }
 

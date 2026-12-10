@@ -22,6 +22,7 @@ pub fn is_copper_edit(command: &str) -> bool {
         super::super::via_nets::SET_VIA_NET
             | ADD_TRACKS
             | ADD_VIA
+            | ADD_VIA_ARRAY
             | MOVE_TRACKS
             | RESHAPE_TRACKS
             | REPLACE_TRACK_PATH
@@ -121,6 +122,7 @@ pub struct PreparedCopperEdit {
     params: Arc<Value>,
     class_rules: Option<crate::board::class_rules::Context>,
     report: Option<Value>,
+    via_inspection: Option<crate::board::via_nets::RoutedInspection>,
     /// Identities of tracks and vias a creating command adds when this edit is published.
     created: Option<CreatedCopper>,
     /// The candidate kept stored circular arcs and passed the arc-aware route checks, so
@@ -262,6 +264,9 @@ pub struct CopperEditJob {
     class_rules: Option<crate::board::class_rules::Context>,
     /// The candidate's circular arcs were validated by [`CopperEditJob::advance_arc_route`].
     arc_checked: bool,
+    inspect_vias: bool,
+    inspection_copper: Option<Copper>,
+    via_inspection: Option<crate::board::via_nets::RoutedInspection>,
 }
 
 /// A cooperative browser job runs on the editor thread. Refuse active intents before
@@ -445,6 +450,9 @@ impl Session {
             replacement_validation: None,
             class_rules: None,
             arc_checked: false,
+            inspect_vias: false,
+            inspection_copper: None,
+            via_inspection: None,
         }
     }
     /// Prepare one existing copper command without adopting any authored state. Headless callers
@@ -516,6 +524,20 @@ impl Session {
         }
         Ok((revision, prepared.report))
     }
+
+    /// Commit an effectful candidate and return ordinary document inspection without repeating
+    /// its routed contact search. A missing projection (including a no-op edit) or a preview that
+    /// publishes nothing (such as a `REPLACE_TRACK_PATH` dry run, whose captured inspection would
+    /// name provisional copper) fails with `Unavailable` before any publication.
+    pub fn commit_copper_edit_with_via_inspection(&mut self, mut prepared: PreparedCopperEdit) -> Result<Value, CommandError> {
+        if !prepared.is_effectful() {
+            return Err(CommandError::Unavailable("via inspection was not prepared: the edit publishes nothing".into()));
+        }
+        let routed = prepared.via_inspection.take().ok_or_else(|| CommandError::Unavailable("via inspection was not prepared".into()))?;
+        let target = prepared.source.target();
+        self.commit_copper_edit(prepared)?;
+        Ok(self.inspect_with_prepared_vias(crate::board::projection::BoardProjection::default(), Some((target, routed))))
+    }
 }
 impl CopperEditJob {
     /// Whether this job is a `REPLACE_TRACK_PATH` dry run, whose validated candidate is dropped
@@ -535,6 +557,30 @@ impl CopperEditJob {
         relation_islands_needed(self.capturing_review, self.relation_stage, &self.context.source.snapshot, candidate)
     }
 
+    /// Route an edit that skipped full copper validation into bounded contact phases when outer
+    /// relation checks or requested via inspection need them. Returns `true` when phase 1 was
+    /// entered, or `false` when the job can finish immediately.
+    fn enter_post_edit_contacts(&mut self) -> Result<bool, CommandError> {
+        let Some(candidate) = &self.candidate else { return Ok(false) };
+        if self.inspect_vias && self.via_inspection.is_none() {
+            let view = candidate.board_view(self.context.source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+            if view.tracks().is_empty() && view.arc_tracks().is_empty() && view.vias().is_empty() {
+                self.via_inspection = Some(crate::board::via_nets::RoutedInspection::default());
+            } else if let Err(error) = view.require_no_teardrops() {
+                self.via_inspection = Some(view.inspect_routed_with_contacts(Err(&error)));
+            }
+        }
+        let needs_relations = self.needs_relation_islands(candidate);
+        let needs_inspection = self.inspect_vias && self.via_inspection.is_none();
+        if needs_relations || needs_inspection {
+            self.relation_only_contacts = true;
+            self.phase = 1;
+            self.work = 0;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Keep the unroute continuation private until the shared deletion checks finish.
     fn advance_unroute(&mut self, budget: usize) -> Result<bool, CommandError> {
         let source = &self.context.source;
@@ -546,14 +592,20 @@ impl CopperEditJob {
         let (candidate, report) = prepared?;
         self.candidate = candidate.map(Arc::new);
         self.report = Some(report);
-        if self.candidate.as_ref().is_some_and(|candidate| self.needs_relation_islands(candidate)) {
-            self.relation_only_contacts = true;
-            self.phase = 1;
-            self.work = 0;
+        if self.enter_post_edit_contacts()? {
             return Ok(false);
         }
         self.finish_prepared()?;
         Ok(true)
+    }
+
+    /// Retain routed inspection for an effectful copper edit (`PreparedCopperEdit::is_effectful`),
+    /// using bounded contact batches during preparation. Call before stepping the job, and consume
+    /// it with `commit_copper_edit_with_via_inspection`; no-op edits leave inspection unset so that
+    /// commit path returns `Unavailable` before publishing.
+    pub fn with_via_inspection(mut self) -> Self {
+        self.inspect_vias = true;
+        self
     }
 
     /// Advance merge planning in bounded units; if any survivor was reshaped, hand the validated
@@ -577,10 +629,7 @@ impl CopperEditJob {
             return Ok(true);
         }
         if self.added.is_empty() && self.candidate.as_ref().is_some_and(|candidate| candidate.board.teardrops.is_empty()) {
-            if self.candidate.as_ref().is_some_and(|candidate| self.needs_relation_islands(candidate)) {
-                self.relation_only_contacts = true;
-                self.phase = 1;
-                self.work = 0;
+            if self.enter_post_edit_contacts()? {
                 return Ok(false);
             }
             self.finish_prepared()?;
@@ -808,6 +857,7 @@ impl CopperEditJob {
             params: self.params.clone(),
             class_rules: self.class_rules.take(),
             report: self.report.take(),
+            via_inspection: self.via_inspection.take(),
             created: self.created.take(),
             checked_arcs: self.arc_checked,
         }));
@@ -943,7 +993,7 @@ impl CopperEditJob {
                 self.contact_check = contact_check;
                 self.replacement_origins = replacements;
                 self.candidate = candidate.map(Arc::new);
-                if matches!(self.command, ADD_TRACKS | ADD_VIA | REPLACE_TRACK_PATH)
+                if matches!(self.command, ADD_TRACKS | ADD_VIA | ADD_VIA_ARRAY | REPLACE_TRACK_PATH)
                     && let Some(candidate) = &self.candidate
                 {
                     let view =
@@ -969,12 +1019,11 @@ impl CopperEditJob {
                 {
                     // No-op and unchanged-copper results report no displacements, as on main.
                     self.displacements = None;
-                    if self.candidate.as_ref().is_some_and(|candidate| self.needs_relation_islands(candidate)) {
-                        self.relation_only_contacts = true;
-                    } else {
-                        self.finish_prepared()?;
-                        return Ok(true);
+                    if self.enter_post_edit_contacts()? {
+                        return Ok(false);
                     }
+                    self.finish_prepared()?;
+                    return Ok(true);
                 }
             }
             1 if !self.moved_footprints.is_empty() => {
@@ -1048,6 +1097,12 @@ impl CopperEditJob {
                         builder
                     } else {
                         let mut builder = builder;
+                        if self.inspect_vias {
+                            let (tracks, vias) = (&candidate.board.tracks, &candidate.board.vias);
+                            let members = builder.members();
+                            let copper = IslandBuilder::copper_from_members(lands, tracks, vias, &members);
+                            self.class_islands = Some((copper, members));
+                        }
                         builder.begin_pad_contacts();
                         builder
                     };
@@ -1061,12 +1116,33 @@ impl CopperEditJob {
                     let (Some(builder), Some(lands), Some(candidate)) = (&mut self.builder, &self.lands, &self.candidate) else {
                         return Err(CommandError::Unavailable("missing relation contacts".into()));
                     };
-                    builder.begin_pad_contacts();
-                    builder.install_direct_pad_ties(lands, &direct_pad_ties(candidate, self.context.source.target));
-                    self.relation_pad_contacts = true;
-                    self.phase = 3;
-                    self.work = 0;
-                    return Ok(false);
+                    let needs_relations =
+                        relation_islands_needed(self.capturing_review, self.relation_stage, &self.context.source.snapshot, candidate);
+                    let needs_inspection = self.inspect_vias && self.via_inspection.is_none();
+                    let needs_via_pads = needs_inspection && candidate.board.vias.iter().any(|via| via.net_assignment.is_some());
+                    if needs_inspection {
+                        let (tracks, vias) = (&candidate.board.tracks, &candidate.board.vias);
+                        let members = builder.members();
+                        let copper = IslandBuilder::copper_from_members(lands, tracks, vias, &members);
+                        if needs_via_pads {
+                            self.inspection_copper = Some(copper);
+                        } else {
+                            let inspected = Self::inspect_candidate_vias(self.context.source.target, candidate, lands, &copper, &members)?;
+                            self.via_inspection = Some(inspected);
+                        }
+                    }
+                    if needs_relations || needs_via_pads {
+                        builder.begin_pad_contacts();
+                        builder.install_direct_pad_ties(lands, &direct_pad_ties(candidate, self.context.source.target));
+                        self.relation_pad_contacts = true;
+                        self.phase = 3;
+                        self.work = 0;
+                        return Ok(false);
+                    }
+                    self.builder = None;
+                    self.relation_only_contacts = false;
+                    self.finish_prepared()?;
+                    return Ok(true);
                 }
                 let needs_relations = self.candidate.as_ref().is_some_and(|candidate| {
                     relation_islands_needed(self.capturing_review, self.relation_stage, &self.context.source.snapshot, candidate)
@@ -1094,12 +1170,19 @@ impl CopperEditJob {
                         builder.install_direct_pad_ties(lands, &ties);
                         self.pad_ties = Some(ties);
                         self.class_islands = Some((copper, members));
-                    } else if needs_relations {
-                        builder.begin_pad_contacts();
-                        builder.install_direct_pad_ties(lands, &direct_pad_ties(candidate, self.context.source.target));
-                        self.relation_pad_contacts = true;
                     } else {
-                        self.builder = None;
+                        if self.inspect_vias {
+                            let copper = IslandBuilder::copper_from_members(lands, tracks, vias, &members);
+                            let inspected = Self::inspect_candidate_vias(self.context.source.target, candidate, lands, &copper, &members)?;
+                            self.via_inspection = Some(inspected);
+                        }
+                        if needs_relations {
+                            builder.begin_pad_contacts();
+                            builder.install_direct_pad_ties(lands, &direct_pad_ties(candidate, self.context.source.target));
+                            self.relation_pad_contacts = true;
+                        } else {
+                            self.builder = None;
+                        }
                     }
                 }
             }
@@ -1133,9 +1216,23 @@ impl CopperEditJob {
                     if let Some((copper, routed)) = self.class_islands.take() {
                         let view =
                             candidate.board_view(self.context.source.target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-                        let merged = if needs_relations { members.clone() } else { std::mem::take(&mut members) };
-                        let geometry = crate::board::clearance::BoardGeometry::from_contacts(view, lands.as_ref().clone(), copper, routed, merged);
-                        validate_tie_contacts(&self.context.source.snapshot, view.target, &geometry, &self.added, &self.moved_footprints)?;
+                        if self.inspect_vias {
+                            self.via_inspection = Some(match view.require_no_teardrops() {
+                                Ok(()) => {
+                                    let via_assigned = view.vias().iter().any(|via| via.net_assignment.is_some());
+                                    let inspection_members = if via_assigned { &members } else { &routed };
+                                    let presentation = view.net_presentation_from_contacts(lands, inspection_members, false, None);
+                                    view.inspect_routed_with_contacts(Ok((&copper, &presentation)))
+                                }
+                                Err(error) => view.inspect_routed_with_contacts(Err(&error)),
+                            });
+                        }
+                        if has_placed_net_ties(candidate) {
+                            let merged = if needs_relations { members.clone() } else { std::mem::take(&mut members) };
+                            let geometry =
+                                crate::board::clearance::BoardGeometry::from_contacts(view, lands.as_ref().clone(), copper, routed, merged);
+                            validate_tie_contacts(&self.context.source.snapshot, view.target, &geometry, &self.added, &self.moved_footprints)?;
+                        }
                     }
                     if needs_relations {
                         self.relation_groups = Some(members);
@@ -1152,17 +1249,30 @@ impl CopperEditJob {
                     self.work = self.work.saturating_add(budget);
                     return Ok(false);
                 }
+                let needs_relations = self.candidate.as_ref().is_some_and(|candidate| {
+                    relation_islands_needed(self.capturing_review, self.relation_stage, &self.context.source.snapshot, candidate)
+                });
                 if let Some(builder) = self.builder.take() {
                     #[cfg(test)]
-                    crate::board::relations::probes::hit(crate::board::relations::probes::Op::FinalPadWork {
-                        pads: lands.len(),
-                        units: builder.walk_work.units,
-                        candidates: builder.walk_work.candidates,
-                        contacts: builder.walk_work.contacts,
-                    });
-                    self.relation_groups = Some(builder.finish_members());
+                    if needs_relations {
+                        crate::board::relations::probes::hit(crate::board::relations::probes::Op::FinalPadWork {
+                            pads: self.lands.as_ref().map_or(0, |lands| lands.len()),
+                            units: builder.walk_work.units,
+                            candidates: builder.walk_work.candidates,
+                            contacts: builder.walk_work.contacts,
+                        });
+                    }
+                    let merged = builder.finish_members();
+                    if let (Some(copper), Some(candidate), Some(lands)) = (self.inspection_copper.take(), &self.candidate, &self.lands) {
+                        let inspected = Self::inspect_candidate_vias(self.context.source.target, candidate, lands, &copper, &merged)?;
+                        self.via_inspection = Some(inspected);
+                    }
+                    if needs_relations {
+                        self.relation_groups = Some(merged);
+                    }
                 }
                 self.relation_pad_contacts = false;
+                self.relation_only_contacts = false;
                 self.finish_prepared()?;
                 return Ok(true);
             }
@@ -1227,6 +1337,11 @@ impl CopperEditJob {
                         self.relation_groups = Some(merged.clone());
                     }
                     if view.teardrops().is_empty() {
+                        if self.inspect_vias {
+                            let inspection_members = if view.vias().iter().any(|via| via.net_assignment.is_some()) { &merged } else { &members };
+                            let presentation = view.net_presentation_from_contacts(lands, inspection_members, false, None);
+                            self.via_inspection = Some(view.inspect_routed_with_contacts(Ok((&copper, &presentation))));
+                        }
                         let geometry = BoardGeometry::from_contacts(view, lands.as_ref().clone(), copper, members, merged);
                         if let Err(error) = validate_tie_contacts(&source.snapshot, view.target, &geometry, &self.added, &self.moved_footprints) {
                             reject_short(defer_short, &mut self.deferred_short, error)?;
@@ -1252,6 +1367,11 @@ impl CopperEditJob {
                             true,
                         )?;
                         let view = next.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+                        if self.inspect_vias {
+                            let inspection_members = if view.vias().iter().any(|via| via.net_assignment.is_some()) { &merged } else { &members };
+                            let presentation = view.net_presentation_from_contacts(lands, inspection_members, false, None);
+                            self.via_inspection = Some(view.inspect_routed_with_contacts(Ok((&copper, &presentation))));
+                        }
                         let geometry = Arc::new(BoardGeometry::from_contacts(view, lands.as_ref().clone(), copper, members, merged));
                         if let Err(error) = validate_tie_contacts(&source.snapshot, view.target, &geometry, &self.added, &self.moved_footprints) {
                             reject_short(defer_short, &mut self.deferred_short, error)?;
@@ -1389,6 +1509,15 @@ impl CopperEditJob {
                     return Err(CommandError::Unavailable("board finalization state is unavailable".into()));
                 };
                 let source = &self.context.source;
+                let via_inspection = if self.inspect_vias {
+                    let view = finalize.project.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+                    match view.require_no_teardrops() {
+                        Ok(()) => self.via_inspection.take(),
+                        Err(error) => Some(view.inspect_routed_with_contacts(Err(&error))),
+                    }
+                } else {
+                    None
+                };
                 // A replacement dry run that passed regeneration and the final checks publishes nothing.
                 let keep = !self.is_replacement_dry_run();
                 self.result = Some(Ok(PreparedCopperEdit {
@@ -1403,6 +1532,7 @@ impl CopperEditJob {
                     params: self.params.clone(),
                     class_rules: finalize.class_rules,
                     report: self.report.take(),
+                    via_inspection,
                     created: self.created.take(),
                     checked_arcs: false,
                 }));
@@ -1415,6 +1545,19 @@ impl CopperEditJob {
         self.phase += 1;
         self.work = 0;
         Ok(self.phase == PHASE_DONE)
+    }
+
+    /// Resolve the edited board's via response from the already validated contacts.
+    fn inspect_candidate_vias(
+        target: BoardTarget,
+        candidate: &Project,
+        lands: &[Land],
+        copper: &Copper,
+        members: &[Vec<usize>],
+    ) -> Result<crate::board::via_nets::RoutedInspection, CommandError> {
+        let view = candidate.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+        let presentation = view.net_presentation_from_contacts(lands, members, false, None);
+        Ok(view.inspect_routed_with_contacts(Ok((copper, &presentation))))
     }
 }
 
