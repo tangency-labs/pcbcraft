@@ -39,8 +39,26 @@ type, colors, spacing and interaction states define the visual treatment.
 If a picked filename contains non-UTF-8 bytes, the form shows escaped bytes
 (such as `\xff`) and asks you to rename the file and pick it again on Import.
 
-A model cannot be attached to a part or footprint yet, and no 3D view shows it;
-binding is slice 4 of the [3D model records contract](../design/3d-model-records.md#delivery-order).
+Selecting a saved model on desktop displays its geometry in **Preview**, fitted
+to the pane. Drag with the left button to orbit, drag with the middle button to
+pan, and use the wheel or **− / +** to zoom. **Fit** frames the model again.
+Each pane keeps its own camera. The selected revision, license and provenance
+remain available alongside the preview.
+
+![Saved STEP box in the desktop Parts Library Preview.](../book/images/parts-library-step-preview.png)
+
+The preview reads the library's saved asset, verifies its recorded size and hash,
+and applies its source-frame correction. Moving the original import file does
+not break it. Missing, changed or unsupported geometry shows a reason in Preview;
+metadata and library navigation remain available. **Retry** reloads the selected
+asset after it has been restored. Geometry loads off the editor loop, with one
+load running at a time; obsolete selections cannot replace the current picture.
+Browser builds show a desktop-renderer notice instead of a STEP viewport.
+
+Package bindings are authored by the part model control described in the
+[3D model records contract](../design/3d-model-records.md#delivery-order).
+This library preview does not yet render placed component models in the board
+3D view or implement project Link/Embed asset resolution.
 The form runs the same `app.library_import_model` command an agent uses; see
 [importing a 3D model](native-library-sources.md#importing-a-3d-model).
 
