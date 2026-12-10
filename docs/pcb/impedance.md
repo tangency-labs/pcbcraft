@@ -1,0 +1,130 @@
+# Impedance estimate
+
+`pcb.estimate_impedance` estimates the characteristic impedance of one
+single-ended trace on an outer copper layer, bare or under solder mask. It also
+reports the effective Dk and the propagation delay per millimetre, which length
+matching needs to compare paths in time. It reads the board's stackup and
+changes nothing. The report is identical headless and live and is kept with
+`inspect: false`.
+
+This is a closed-form estimate with a stated scope, not a field solver.
+Stripline, differential pairs, coplanar lines and field solving are not covered
+yet ([#257](https://github.com/tangency-labs/pcbcraft/issues/257)).
+
+## Request
+
+Name the trace in one of two ways:
+
+- `track`: a straight track's UUID. Its layer and width are used.
+- `side` (`front` or `back`) with `width_nm`, for a trace that is not drawn yet.
+
+Giving both, or only one of `side` and `width_nm`, is refused. `board` is the
+explicit board UUID; omitting it uses the single-board default.
+
+The remaining inputs come from the [stackup](board-materials.md) unless the
+request overrides them:
+
+| Input | From the stackup | Request override |
+| --- | --- | --- |
+| Substrate height `h` | The dielectric next to the outer copper: its finished thickness and tolerance | `section.height_nm` |
+| Substrate Dk | That dielectric's pinned material: every core or ply must pin the same material, and all of its Dk reports must give one value | `section.dk_millionths` |
+| Copper thickness `t` | The outer copper's finished thickness and tolerance | `section.copper_thickness_nm` |
+| Cover | That side's solder mask entry, by the rule below | `cover`: `{thickness_nm, dk_millionths}`, or `"none"` |
+
+An override is exact and carries no tolerance. A value the stackup leaves
+unknown is never guessed. Unknown values give `status: "missing_input"` and the
+reasons say what to set. A material with Dk reports at several values is unknown
+too, because the estimate does not choose a frequency. Pass `section.dk_millionths`
+for the frequency of interest. An unrecorded solder mask is unknown, not bare
+copper. Pass `cover: "none"` for an uncoated trace.
+
+### Solder mask to cover rule
+
+The stackup records one mask thickness per side. A real mask is thinner over the
+copper than over the laminate, but the stackup does not say how much. The
+estimate models the cover as a planar layer whose top lies `c` above the copper
+top and which fills the space beside the trace.
+
+The rule (`recorded_mask_thickness_as_cover_over_copper`) uses the recorded mask
+thickness as `c`. That is the thickest cover the record supports, so the
+impedance reads lower than a thinner real cover over the copper would give. When
+you know the cover over the copper, pass it as `cover`. The report's
+`inputs.cover` names the source (`request`, `stackup_mask` or `none`), and for
+the stackup mask it gives the rule, the recorded thickness and the value used.
+
+## Method
+
+Name: `hammerstad_jensen_1980_coated_v1`.
+
+- The uncoated line uses E. Hammerstad and Ø. Jensen, "Accurate Models for
+  Microstrip Computer-Aided Design", IEEE MTT-S International Microwave
+  Symposium Digest, 1980, pp. 407–409, doi:10.1109/MWSYM.1980.1124303. It uses
+  the zero-thickness impedance and effective permittivity with the published
+  strip-thickness correction to the width.
+- A cover adds `(εc − 1)(1 − q)(1 − exp(−1.55 (t + c) / h))` to the effective
+  permittivity, where `q` is the Hammerstad–Jensen filling factor. The decay
+  rate 1.55 is the one in the IPC-2141 embedded-microstrip permittivity factor.
+  A cover Dk of 1 gives the uncoated line exactly.
+- The interpolation and a 2-D quasi-static FEM comparison grid were posted on
+  [#257](https://github.com/tangency-labs/pcbcraft/issues/257) (data branch
+  `Warmbird/pcbcraft@878bb70f`). The tests reproduce that reference script's
+  values to rounding.
+
+The estimate is quasi-static. It does not change with frequency and has no
+dispersion or loss. It assumes one rectangular trace over an unbroken reference
+plane with no copper nearby, and a homogeneous, isotropic substrate. The
+effective Dk is the squared ratio of the line's impedance in air to its
+impedance on the board. The delay is `√εeff / c0`, about 3.336 ps/mm times
+`√εeff`.
+
+### Validated scope
+
+The estimate runs only inside the box the FEM grid samples. A section outside
+it gives `status: "unsupported"` with a reason for each axis it leaves, and no
+impedance:
+
+| Quantity | Range |
+| --- | --- |
+| `w / h` | 1 to 3 |
+| `t / h` | 0.02 to 0.125 |
+| `c / h` (covered) | 0.05 to 0.25 |
+| Substrate Dk | 3.5 to 4.8 |
+| Cover Dk | 3.0 to 4.2 |
+
+A trace on an inner layer is `unsupported` because it is stripline.
+
+Over the 324 grid points in this box, the largest deviation from the FEM
+reference was +2.0% with a cover and 0.14% without one. These figures come from
+sampled points, not a proven bound over the whole box. The estimate applies no
+error bound by default.
+
+## Report
+
+`impedance` carries:
+
+- `status`: `estimated`, `missing_input` or `unsupported`, with `reasons`.
+- `inputs`: every value used, with its source, tolerance and, for the Dk, the
+  material and report.
+- `method`: name, formula, sources, scope, sampled deviation and assumptions.
+- `estimate`: `z0_ohms`, `effective_dk` and `delay_ps_per_mm`.
+- `tolerance_spread`: the same figures at the two corners of the stored height
+  and copper tolerances, with `applied` and `not_modeled` listing which inputs
+  were varied. Width, Dk and cover are not varied. A corner outside the scope
+  makes the spread `unsupported`.
+
+### Band decision
+
+Pass `target` (`{min_milliohm, max_milliohm}`) with `error_bound_millionths`, the
+relative model error you accept. For example, `20000` is 2%. The interval is
+`[low / (1 + r), high / (1 − r)]` over the tolerance spread, the convention
+used on #257 for an error relative to the reference. `band.decision` is then
+`keep`, `change` or `too_close_to_call`. Without an error bound, the decision is
+`null` with a reason. An unqualified point estimate is never compared, and that
+is different from `too_close_to_call`.
+
+```json
+{"command": "pcb.estimate_impedance", "inspect": false, "params": {
+  "board": "<board uuid>", "side": "front", "width_nm": 360000,
+  "target": {"min_milliohm": 45000, "max_milliohm": 55000},
+  "error_bound_millionths": 20000}}
+```

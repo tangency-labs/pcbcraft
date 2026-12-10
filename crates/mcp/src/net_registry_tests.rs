@@ -1234,6 +1234,41 @@ fn signal_path_shares_live_and_headless_reports() {
     assert_eq!(path["length_nm"], json!(2 * (above - start.y_nm) + (end.x_nm - start.x_nm)));
 }
 
+/// The impedance estimate is one engine command on both hosts: live and headless MCP list it,
+/// return the same report with inspection suppressed, and leave the live revision unchanged.
+/// The fixture's stackup gives the 35 µm copper; the request gives the rest.
+#[test]
+fn impedance_estimate_shares_live_and_headless_reports() {
+    use pcbcraft_engine::board::impedance::ESTIMATE_IMPEDANCE;
+    let RoutedPair { project, board, .. } = routed_pair();
+    let query = json!({"command":ESTIMATE_IMPEDANCE,"inspect":false,"params":{
+        "board":board,"side":"front","width_nm":400_000,
+        "section":{"height_nm":300_000,"dk_millionths":4_200_000},
+        "cover":{"thickness_nm":20_000,"dk_millionths":3_500_000},
+        "target":{"min_milliohm":55_000,"max_milliohm":61_000},"error_bound_millionths":20_000}});
+    let mut headless = Headless::with_scope(pcbcraft_engine::SessionScope::ReadOnly, Some(project.clone()));
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let mut live = OpenEditor { session, blocked: false };
+    let revision = live.session.revision();
+    for catalog in
+        [headless.call("engine.commands", json!({})).unwrap(), call_editor(&mut live, &json!({"method":"engine.commands","params":{}})).unwrap()]
+    {
+        let command = catalog.as_array().unwrap().iter().find(|entry| entry["id"] == ESTIMATE_IMPEDANCE).expect("the estimate is discoverable");
+        assert_eq!(command["params"]["required"], json!([]));
+    }
+    let report = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
+    assert_eq!(headless.call("engine.execute", query.clone()).unwrap(), report);
+    assert_eq!(live.session.revision(), revision);
+    let impedance = &report["impedance"];
+    assert_eq!(impedance["status"], "estimated", "reasons: {}", impedance["reasons"]);
+    assert_eq!(impedance["inputs"]["copper_thickness_nm"]["source"], "stackup");
+    assert_eq!(impedance["inputs"]["cover"]["source"], "request");
+    // 58.09 Ω from the published formula; ±2% stays inside the 55–61 Ω band.
+    assert!((impedance["estimate"]["z0_ohms"].as_f64().unwrap() - 58.0856).abs() < 1e-3, "{}", impedance["estimate"]);
+    assert_eq!(impedance["band"]["decision"], "keep");
+}
+
 /// A candidate preview returns authored matches on both adapters with project inspection off,
 /// publishes the same constrained pattern schema, respects modal guards, and refuses malformed
 /// patterns identically on live and headless adapters without mutating state.
