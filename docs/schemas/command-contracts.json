@@ -10795,9 +10795,15 @@
             "format": "uuid",
             "type": "string"
           },
+          "dry_run": {
+            "type": "boolean"
+          },
           "edit": {
             "additionalProperties": false,
             "properties": {
+              "driving": {
+                "type": "boolean"
+              },
               "label": {
                 "anyOf": [
                   {
@@ -11272,6 +11278,11 @@
               },
               "suppressed": {
                 "type": "boolean"
+              },
+              "value_nm": {
+                "maximum": 2774600000,
+                "minimum": 1,
+                "type": "integer"
               }
             },
             "required": [],
@@ -13086,6 +13097,23 @@
         "required": [
           "footprints"
         ],
+        "type": "object"
+      }
+    },
+    "pcb.matching_group_report": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "group": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
         "type": "object"
       }
     },
