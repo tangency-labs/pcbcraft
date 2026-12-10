@@ -262,7 +262,9 @@ batches of 32 and advances the mixed pad, track, via and arc island walk by the
 job's budget, so the host can repaint and cancel between batches. The
 `pcb.add_tracks` job builds the candidate's arc-aware contacts the same way and
 reuses them for its short, net-tie, class-rule, via-hole and requested via
-inspection checks. Some stages are still input-sized single steps: validating
+inspection checks. When a board relation names a placed footprint, its island
+check reuses those contacts too, instead of walking the board's copper a second
+time. Some stages are still input-sized single steps: validating
 the arcs and land materials when projection ends, grouping the finished islands
 with direct pad contacts, projecting the final obstacle query or candidate
 geometry, and the checks that run on it. The PCB canvas does not yet
