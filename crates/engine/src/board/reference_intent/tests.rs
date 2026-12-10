@@ -506,7 +506,7 @@ fn version_gate_preserves_local_nets_and_refuses_invalid_native_fields() {
 }
 
 /// The sticky pad-override compatibility marker survives behind the reference headers: the
-/// /72 write carries it explicitly, the reopen restores it, and clearing the intent returns
+/// /73 write carries it explicitly, the reopen restores it, and clearing the intent returns
 /// the exact /60 bytes instead of falling to /59.
 #[test]
 fn pad_override_marker_survives_the_reference_headers() {
@@ -799,7 +799,8 @@ fn direct_branches(registry: &Registry, net: Uuid) -> Vec<Uuid> {
     registry.records.iter().filter(|row| row.lineage.iter().any(|source| source.net == Some(net))).map(|row| row.id).collect()
 }
 
-/// Historical /68 descendant-only encoding, independent of the current review implementation.
+/// The v1 descendant-only digest encoding, independent of the current review implementation;
+/// the digest version is separate from any board format number.
 fn descendant_only_digest(net: Uuid, branches: &[Uuid]) -> String {
     let mut digest = Sha256::new();
     digest.update(b"pcbcraft:reference-branches:1\0");
@@ -871,7 +872,7 @@ fn review_cannot_cross_resolutions_of_the_same_ambiguous_split() {
     let view = left_snapshot.boards().next().unwrap();
     assert_eq!(view.reference_bindings_needing_review().count(), 0);
 
-    // Exercise the previous /68 digest in the decoder: it is not a second authoring path.
+    // Exercise the previous v1 digest in the decoder: it is not a second authoring path.
     let v1 = descendant_only_digest(net, &branches);
     let current = branch_fingerprint(&left_snapshot.net_registry, net).unwrap();
     assert_ne!(v1, current);

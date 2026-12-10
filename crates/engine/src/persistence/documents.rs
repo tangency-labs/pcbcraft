@@ -135,9 +135,10 @@ pub(crate) const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
 /// Format 67 vocabulary plus via protection on a via or as the board default. Written only
 /// when protection is present, so boards without it keep their earlier format.
 pub(crate) const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
-/// Format 71 vocabulary plus whole-layer defaults or named reference profiles, which require
-/// an intent-aware reader. Written only when intent is present, so boards without reference
-/// records keep the format their other features require. Format 71 stays exactly as #978
+/// Format 72 vocabulary — solder-mask stackup entries included — plus whole-layer defaults or
+/// named reference profiles, which require an intent-aware reader. Written only when intent is
+/// present, so boards without reference records keep the format their other features require.
+/// Format 71 stays exactly as #978
 /// shipped it and carries no reference records.
 pub(crate) const REFERENCE_INTENT_BOARD_FORMAT: &str = "pcbcraft-board/73";
 /// Branch-specific review authority must not be accepted by a count-only reader.

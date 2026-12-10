@@ -1495,8 +1495,8 @@ pub struct Command {
 impl Command {
     /// Describe the command and its required inputs for discovery by MCP clients. Sheet-scoped
     /// commands gain an optional `sheet`. Connected reshape flags describe which drag mode accepts them.
-    /// `schematic.set_no_connect` publishes a top-level `oneOf` so exactly one of `target` and
-    /// `targets` is given, the same rule its handler enforces.
+    /// `schematic.set_no_connect` and `pcb.check_reference_copper` publish a top-level `oneOf`
+    /// so exactly one of their exclusive inputs is given, the same rule their handlers enforce.
     pub fn to_json(&self) -> Value {
         json!({"id": self.id, "title": self.title, "summary": self.summary, "params": self.parameter_schema(None)})
     }
@@ -1529,6 +1529,10 @@ impl Command {
         }
         if self.id == no_connect::SET {
             schema["oneOf"] = json!([{"required":["target"]}, {"required":["targets"]}]);
+        }
+        if self.id == board::reference_check::CHECK {
+            // Exactly one selection source: a saved profile or explicit manual references.
+            schema["oneOf"] = json!([{"required":["profile"]}, {"required":["references"]}]);
         }
         if self.id == RESHAPE_TRACKS {
             schema["allOf"] = json!(["allow_copper_collisions", "allow_clearance_violations"].map(|flag| json!({
