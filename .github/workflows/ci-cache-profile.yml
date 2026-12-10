@@ -18,7 +18,7 @@ jobs:
       matrix:
         include:
           - platform: macOS
-            runner: ${{ vars.CI_RUNNER_MACOS || 'macos-latest' }}
+            runner: macos-26
             jobs: ${{ vars.CI_BUILD_JOBS_MACOS || '2' }}
     env:
       CARGO_BUILD_JOBS: ${{ matrix.jobs }}
