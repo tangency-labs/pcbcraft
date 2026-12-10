@@ -129,7 +129,11 @@ read-only, works headless and live, and keeps its report with `inspect: false`.
   detour through supply nets, makes the result `ambiguous`, and the parts must
   be named in `through`. Each net the only chain crosses between two of its
   parts must also join only those two pads; otherwise it may be a shunt, and
-  the result is `ambiguous` too.
+  the result is `ambiguous` too. A second chain exists exactly when some part
+  of the shortest chain is not a bridge (its nets stay joined without it), so
+  one bridge search over the parts decides it, and one more search names the
+  other chain; the cost grows with the number of parts, not with the number of
+  parts times the chain length.
 
 The reply carries `revision` and `signal_path` with `version` 1, `board`,
 `from`, `to`, `series_selection` (`explicit` or `automatic`), `status`,

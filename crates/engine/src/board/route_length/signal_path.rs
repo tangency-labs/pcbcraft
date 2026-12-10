@@ -10,6 +10,11 @@
 //! Any choice the board does not settle (two candidate chains of any length, a branching
 //! `through` list, a part with more than two pads) is a status with a reason,
 //! never a guess.
+//!
+//! Finding the chain costs a bounded number of passes over the series parts,
+//! whatever its length: one breadth-first search for the shortest chain, one
+//! bridge search to decide whether a second chain exists, and at most one more
+//! breadth-first search to name it.
 
 use super::{conventions, path_report, stackup_layers, unmeasured};
 use crate::{
@@ -157,6 +162,17 @@ fn explicit_chain(parts: &[SeriesPart], from_net: usize, to_net: usize, name: &d
 /// was first reached through.
 type Reached = (usize, u8, Option<(usize, usize)>);
 
+/// Each net's series parts, by index into `parts`, in part order.
+fn adjacency(parts: &[SeriesPart]) -> BTreeMap<usize, Vec<usize>> {
+    let mut adjacency: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (index, part) in parts.iter().enumerate() {
+        for (_, net, _) in &part.pads {
+            adjacency.entry(*net).or_default().push(index);
+        }
+    }
+    adjacency
+}
+
 /// Breadth-first net distances from `start` over the series parts, with the
 /// number of shortest chains to each net (saturating at two) and the part and
 /// net each net was first reached through. The part `skip`, when given, is
@@ -195,12 +211,64 @@ fn walk_back(parts: &[SeriesPart], reached: &BTreeMap<usize, Reached>, mut net: 
     steps
 }
 
+/// The series parts that are bridges in the component of `start`: parts whose
+/// removal disconnects their two nets.
+///
+/// One depth-first search over nets (Tarjan's bridge test) with an explicit
+/// stack, so long chains cannot overflow the call stack. Each net and part is
+/// visited a bounded number of times. Only the part a net was reached by is
+/// skipped when looking back, by part rather than by net, so two parts joining
+/// the same pair of nets are a cycle and neither is a bridge.
+fn bridges(parts: &[SeriesPart], adjacency: &BTreeMap<usize, Vec<usize>>, start: usize) -> BTreeSet<usize> {
+    // Each discovered net's discovery order and lowest order reachable from its subtree.
+    let mut order: BTreeMap<usize, (usize, usize)> = BTreeMap::from([(start, (0, 0))]);
+    let mut found = BTreeSet::new();
+    // Each frame: the net, the part it was reached by, and the next adjacency index.
+    let mut stack: Vec<(usize, Option<usize>, usize)> = vec![(start, None, 0)];
+    while let Some(frame) = stack.last_mut() {
+        let (net, via, cursor) = *frame;
+        if let Some(&part) = adjacency.get(&net).and_then(|edges| edges.get(cursor)) {
+            frame.2 += 1;
+            if Some(part) == via {
+                continue;
+            }
+            let entry = parts[part].pad_on(net).unwrap_or_default();
+            let other = parts[part].pads[1 - entry].1;
+            if let Some(&(discovered, _)) = order.get(&other) {
+                if let Some((_, low)) = order.get_mut(&net) {
+                    *low = (*low).min(discovered);
+                }
+            } else {
+                let next = order.len();
+                order.insert(other, (next, next));
+                stack.push((other, Some(part), 0));
+            }
+            continue;
+        }
+        stack.pop();
+        let (Some(part), Some(&(parent, _, _))) = (via, stack.last()) else {
+            continue;
+        };
+        let low = order.get(&net).map_or(0, |(_, low)| *low);
+        if let Some((discovered, parent_low)) = order.get_mut(&parent) {
+            *parent_low = (*parent_low).min(low);
+            if low > *discovered {
+                found.insert(part);
+            }
+        }
+    }
+    found
+}
+
 /// A second chain from `from_net` to `to_net` besides `chosen`, if one exists.
 ///
-/// Another chain that never crosses a net twice must leave out at least one
-/// part of `chosen`, so removing each of its parts in turn and searching again
-/// finds one whenever it exists. The search stops at the first alternative;
-/// it runs at most once per chosen part over the same bounded part list.
+/// Another chain that never crosses a net twice exists exactly when some part
+/// of `chosen` is not a bridge. If every chosen part is a bridge, every chain
+/// between the end nets uses all of them, and a chain that never crosses a net
+/// twice and contains the whole of `chosen` is `chosen`. If a chosen part is
+/// not a bridge, its nets stay joined without it, so a search that skips it
+/// still reaches `to_net` along a different chain. So one bridge search and at
+/// most one further breadth-first search decide it, whatever the chain length.
 fn alternative_chain(
     parts: &[SeriesPart],
     adjacency: &BTreeMap<usize, Vec<usize>>,
@@ -208,10 +276,10 @@ fn alternative_chain(
     to_net: usize,
     chosen: &[Step],
 ) -> Option<Vec<Step>> {
-    chosen.iter().find_map(|&(skip, _)| {
-        let reached = distances(parts, adjacency, from_net, Some(skip));
-        reached.contains_key(&to_net).then(|| walk_back(parts, &reached, to_net))
-    })
+    let bridges = bridges(parts, adjacency, from_net);
+    let &(skip, _) = chosen.iter().find(|(part, _)| !bridges.contains(part))?;
+    let reached = distances(parts, adjacency, from_net, Some(skip));
+    reached.contains_key(&to_net).then(|| walk_back(parts, &reached, to_net))
 }
 
 /// Find the series chain automatically: the only chain of two-pad series parts
@@ -234,12 +302,7 @@ fn automatic_chain(
     pad_counts: &BTreeMap<usize, usize>,
     name: &dyn Fn(usize) -> String,
 ) -> Chain {
-    let mut adjacency: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (index, part) in parts.iter().enumerate() {
-        for (_, net, _) in &part.pads {
-            adjacency.entry(*net).or_default().push(index);
-        }
-    }
+    let adjacency = adjacency(parts);
     let forward = distances(parts, &adjacency, from_net, None);
     let Some(&(length, count, _)) = forward.get(&to_net) else {
         return Chain::Refused(

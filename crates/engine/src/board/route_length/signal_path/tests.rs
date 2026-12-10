@@ -1,5 +1,6 @@
 //! Signal-path measurement through the shared command path. Parts, connections
-//! and copper all enter through the ordinary schematic and board commands.
+//! and copper all enter through the ordinary schematic and board commands; only
+//! the chain-graph tests at the end build series parts directly.
 
 use super::MEASURE_SIGNAL_PATH;
 use crate::{
@@ -465,4 +466,61 @@ fn a_long_chain_on_a_registered_board_resolves_each_segment_identity() {
     }
     assert!(expected.len() > SERIES, "the board is registered");
     assert_eq!(table, expected);
+}
+
+/// A series part joining nets `a` and `b`, for the chain-graph tests.
+fn graph_part(index: usize, a: usize, b: usize) -> super::SeriesPart {
+    let pad = |number: &str, net: usize| (number.to_string(), net, Point { x_nm: 0, y_nm: 0 });
+    super::SeriesPart { footprint: format!("R{index}"), reference: String::new(), pads: [pad("1", a), pad("2", b)] }
+}
+
+/// Series parts from `(a, b)` net pairs, numbered in order.
+fn graph_parts(pairs: &[(usize, usize)]) -> Vec<super::SeriesPart> {
+    pairs.iter().enumerate().map(|(index, &(a, b))| graph_part(index, a, b)).collect()
+}
+
+/// Two parts between one pair of nets are a cycle, as is a loop of three; the
+/// parts joining them are the only bridges.
+#[test]
+fn bridges_exclude_parallel_parts_and_cycles() {
+    // 0 and 1 are parallel, 2 joins them to a triangle of 3 to 5, and 6 leaves it.
+    let parts = graph_parts(&[(0, 1), (1, 0), (1, 2), (2, 3), (3, 4), (4, 2), (4, 5)]);
+    let adjacency = super::adjacency(&parts);
+    assert_eq!(super::bridges(&parts, &adjacency, 0), std::collections::BTreeSet::from([2, 6]));
+    assert_eq!(super::bridges(&parts, &adjacency, 5), std::collections::BTreeSet::from([2, 6]), "the start does not change the bridges");
+}
+
+/// A unique chain of 4,096 series parts is found with one bridge search rather
+/// than a search per part, a loop hanging off the chain gives no second chain,
+/// and a detour around its last part still does.
+#[test]
+fn a_long_unique_chain_is_decided_by_one_bridge_search() {
+    const LENGTH: usize = 4_096;
+    let pairs: Vec<(usize, usize)> = (0..LENGTH).map(|net| (net, net + 1)).collect();
+    let parts = graph_parts(&pairs);
+    let pad_counts = (0..=LENGTH).map(|net| (net, 2)).collect();
+    let name = |net: usize| net.to_string();
+    let super::Chain::Found(steps) = super::automatic_chain(&parts, 0, LENGTH, &pad_counts, &name) else {
+        panic!("a long unique chain is found");
+    };
+    assert_eq!(steps.len(), LENGTH);
+    assert!(steps.iter().enumerate().all(|(index, &(part, entry))| part == index && entry == 0), "walked in order");
+    assert_eq!(super::bridges(&parts, &super::adjacency(&parts), 0).len(), LENGTH, "every part of a bare chain is a bridge");
+
+    // A loop through two other nets hangs off the middle of the chain.
+    let (first, second) = (LENGTH + 1, LENGTH + 2);
+    let mut looped = pairs.clone();
+    looped.extend([(LENGTH / 2, first), (first, second), (second, LENGTH / 2)]);
+    let parts = graph_parts(&looped);
+    let adjacency = super::adjacency(&parts);
+    assert!(super::alternative_chain(&parts, &adjacency, 0, LENGTH, &steps).is_none(), "a loop off the chain is not a second chain");
+
+    // A detour around the last part through one more net is a second chain.
+    let detour = LENGTH + 3;
+    looped.extend([(LENGTH - 1, detour), (detour, LENGTH)]);
+    let parts = graph_parts(&looped);
+    let adjacency = super::adjacency(&parts);
+    let other = super::alternative_chain(&parts, &adjacency, 0, LENGTH, &steps).expect("the detour is a second chain");
+    assert_eq!(other.len(), LENGTH + 1);
+    assert_eq!(other[LENGTH - 1..].iter().map(|&(part, _)| part).collect::<Vec<_>>(), [LENGTH + 3, LENGTH + 4]);
 }
