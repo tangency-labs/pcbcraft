@@ -178,7 +178,7 @@ fn references_on_a_large_board_print_at_least_4_pt() {
     let page = objects[kids(&objects)[0] - 1];
     let contents = objects[page.split_once("/Contents ").unwrap().1.split_whitespace().next().unwrap().parse::<usize>().unwrap() - 1];
     let sizes: Vec<_> = contents.lines().filter_map(|line| line.split_once(" Tf <")?.0.split_whitespace().nth(1)).collect();
-    assert_eq!(sizes, ["12.00000", "4.00000"], "the title, then R1");
+    assert_eq!(sizes, ["12.00000", "12.00000", "4.00000"], "the title, project name, then R1");
 }
 
 /// Copper does not enter the drawing, so a board with a circular track still gets one through

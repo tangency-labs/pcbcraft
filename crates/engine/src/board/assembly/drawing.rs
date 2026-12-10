@@ -46,7 +46,7 @@ pub(crate) const COMMAND: Command = Command {
 const PAPER: [f64; 2] = [841.89, 595.28];
 const MARGIN: f64 = 36.;
 const TITLE: f64 = 12.;
-/// Room above the board for the title line.
+/// Room above the board for the drawing title and project name.
 const TITLE_BAND: f64 = 30.;
 const OUTLINE_WIDTH: f64 = 1.;
 const PART_WIDTH: f64 = 0.5;
@@ -211,6 +211,7 @@ impl BoardView<'_> {
             frame = Frame::new(fixed.iter().chain(boxes.iter().flatten()));
         }
         let name = &self.project().name;
+        let heading_name = name.replace(['\r', '\n'], " ");
         let mut document = Document::new();
         let mut sides = Vec::new();
         let mut titles = Vec::new();
@@ -220,7 +221,12 @@ impl BoardView<'_> {
             }
             let mirrored = side == Side::Back;
             let mut page = Page::new(PAPER);
-            page.text([MARGIN, PAPER[1] - MARGIN], TITLE, 0., TextAlign::Start, &format!("{name} - Assembly drawing, {title}")).map_err(pdf)?;
+            let title_y = PAPER[1] - MARGIN;
+            page.text([MARGIN, title_y], TITLE, 0., TextAlign::Start, &format!("Assembly drawing, {title}")).map_err(pdf)?;
+            let name_width = page.text_width(TITLE, &heading_name).map_err(pdf)?;
+            let available_width = PAPER[0] - 2. * MARGIN;
+            let name_size = if name_width > available_width { TITLE * available_width / name_width } else { TITLE };
+            page.text([MARGIN, title_y - 14.], name_size, 0., TextAlign::Start, &heading_name).map_err(pdf)?;
             for drawing in &outline {
                 page.path(drawing.points.iter().map(|&point| frame.map(point, mirrored)), OUTLINE_WIDTH, true, Fill::None);
             }
