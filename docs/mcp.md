@@ -514,6 +514,18 @@ Parallel routes and pads joined through a pour are `ambiguous`, unrouted pads
 `not_connected`. The read-only report is identical headless and live and kept
 with `inspect: false`; see [Route length](pcb/route-length.md).
 
+`pcb.tune_track_length` replaces one straight track segment with a meander of
+45° corners that adds `add_length_nm`, or brings the net or a pad-to-pad path
+to `target_length_nm`, in one undo step through `pcb.replace_track_path`.
+`side` is seen looking from the segment's start point to its end point on
+screen, and `from_nm`/`to_nm` keep the bumps within part of the segment. Bumps
+that would break clearance, the spacing to same-net copper the segment does not
+already touch, or the board edge clearance are
+refused, naming what the bump would reach; [Length tuning](pcb/length-tuning.md)
+lists each refusal and what it reports. A segment or range too short and a length outside the amplitude
+limits are refused with a reason too. The reply reports the bumps, the
+length added and the error; see [Length tuning](pcb/length-tuning.md).
+
 ## Board regions
 
 `pcb.inspect_region` lists the footprints, pads, tracks, arcs, vias and zones of
