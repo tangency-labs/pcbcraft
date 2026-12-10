@@ -233,7 +233,7 @@ fn first(s: &Session) -> String {
 
 /// The first symbol's `effective_fields` entry with `id`, from the shared inspection.
 fn effective(s: &Session, id: &str) -> Value {
-    let inspected = s.inspect();
+    let inspected = s.inspect_with(crate::board::projection::BoardProjection::default(), true);
     let symbol = &inspected["project"]["schematic"]["symbols"][0];
     symbol["effective_fields"].as_array().and_then(|fields| fields.iter().find(|field| field["id"] == id)).cloned().unwrap_or_else(|| {
         panic!("no effective {id} field; symbol field_layout is {}", symbol["field_layout"]);
@@ -249,7 +249,7 @@ fn inspection_reports_default_reference_and_value_positions() {
     let symbol = &project.symbols()[0];
     let [lo, hi] = field_body_bounds(symbol);
     let gap = GRID_NM * 2 / 5;
-    let inspected = s.inspect();
+    let inspected = s.inspect_with(crate::board::projection::BoardProjection::default(), true);
     let shown = &inspected["project"]["schematic"]["symbols"][0];
     assert_eq!(shown["field_layout"], json!({}), "the repro: no authored layout");
     assert_eq!(
@@ -307,7 +307,7 @@ fn inspection_reports_authored_offsets_in_sheet_coordinates() {
         (&reference["rotation"], &reference["align"], &reference["vertical_align"], &reference["automatic"]),
         (&json!(90), &json!("end"), &json!("center"), &json!(false))
     );
-    let inspected = s.inspect();
+    let inspected = s.inspect_with(crate::board::projection::BoardProjection::default(), true);
     let ids = inspected["project"]["schematic"]["symbols"][0]["effective_fields"]
         .as_array()
         .map(|fields| fields.iter().map(|f| f["id"].clone()).collect::<Vec<_>>());

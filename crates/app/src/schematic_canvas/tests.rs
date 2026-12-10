@@ -232,7 +232,7 @@ fn drawn_fields_match_inspected_effective_fields() {
             let project = session.snapshot().unwrap();
             let symbol = &project.symbols()[0];
             poses.push((symbol.turns(), symbol.is_mirrored()));
-            let inspected = session.inspect();
+            let inspected = session.inspect_with(pcbcraft_engine::board::projection::BoardProjection::default(), true);
             let fields = inspected["project"]["schematic"]["symbols"][0]["effective_fields"].as_array().cloned().unwrap_or_default();
             assert_eq!(fields.len(), 2);
             ctx.begin_pass(egui::RawInput::default());

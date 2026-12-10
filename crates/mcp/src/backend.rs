@@ -622,7 +622,12 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
         "project.inspect" => {
             let projection = pcbcraft_engine::board::projection::BoardProjection::parse(&params["board_view"])
                 .map_err(|message| Failure::new(ErrorCode::InvalidParams, message))?;
-            Ok(session.inspect_projected(projection))
+            let effective_fields = match &params["effective_fields"] {
+                Value::Null => false,
+                Value::Bool(value) => *value,
+                _ => return Err(Failure::new(ErrorCode::InvalidParams, "effective_fields must be a boolean")),
+            };
+            Ok(session.inspect_with(projection, effective_fields))
         }
         "project.cross_probe" => cross_probe(session, params),
         "project.resolve_counterparts" => {
