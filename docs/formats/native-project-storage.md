@@ -1217,8 +1217,9 @@ field on the next save while retaining the current versions and the net identity
 Text notes are an optional `texts` array, the last member of a sheet/10,
 sheet/11 or sheet/14 document. It is written only when the sheet has at least one note, so
 sheets without notes keep their exact bytes. Adding or deleting single-line notes
-keeps the sheet's format; a note containing a line break selects sheet/14, and
-removing the last line break restores the earlier format. Each record has `id` (a project object ID,
+keeps the sheet's format; a note containing a line break selects sheet/14. The format
+follows the current content: once no note holds a line break, the sheet is written
+as sheet/11 if it keeps a parent-pin position and as sheet/10 otherwise. Each record has `id` (a project object ID,
 unique among the sheet's objects), `text` (lines separated by `\n`, which JSON
 writes as the two characters `\n`, so a note stays on one line of the file), `at`
 (`x_nm`, `y_nm`), `rotation`
