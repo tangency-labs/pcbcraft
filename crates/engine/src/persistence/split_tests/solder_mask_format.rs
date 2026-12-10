@@ -2,7 +2,8 @@
 //! the entries under an earlier header keep opening and move to format 72 on their next save.
 use super::*;
 use crate::persistence::documents::{
-    CURVED_DRAWING_BOARD_FORMAT, MATCHING_MULTI_LAYER_BOARD_FORMAT, SOLDER_MASK_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT,
+    CURVED_DRAWING_BOARD_FORMAT, MATCHING_MULTI_LAYER_BOARD_FORMAT, MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT, SOLDER_MASK_BOARD_FORMAT,
+    VIA_PROTECTION_BOARD_FORMAT,
 };
 use crate::{INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP, SET_VIA_PROTECTION};
 
@@ -221,5 +222,68 @@ fn curved_drawing_keeps_a_multi_layer_zone_in_format_76() {
     apply(&mut s, DELETE_DRAWING, json!({"drawing":drawing}));
     let restored = documents(&s);
     assert_eq!(board_format(&restored), "pcbcraft-board/70");
+    assert_round_trip(&s, &restored);
+}
+
+/// A closed curved Board Outline on a board whose zone fills both copper layers with a minimum
+/// width is written in format 76, and reopening keeps the outline arcs, the zone's layers and its
+/// minimum width byte for byte. Without the curved outline the same zone is format 75, and the
+/// curved outline alone keeps its own format 76.
+#[test]
+fn curved_outline_with_a_multi_layer_minimum_width_zone_round_trips_in_format_76() {
+    use crate::board::zones::{ADD_ZONE, SET_ZONE};
+    use crate::{ADD_DRAWING, CONNECT_PINS, DELETE_DRAWING, PLACE_RESISTOR, board::setup::LayerPurpose};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    for x in [0, 25_400_000, 50_800_000] {
+        apply(&mut s, PLACE_RESISTOR, json!({"x_nm":x,"y_nm":0}));
+    }
+    apply(&mut s, CONNECT_PINS, json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":{"symbol":"symbol-3","terminal":"1"}}));
+    apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    let (mut copper, outline) = {
+        let board = s.project().unwrap().boards().next().unwrap();
+        let layers = board.layers();
+        let copper: Vec<_> = layers.iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
+        (copper, layers.iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id)
+    };
+    copper.sort();
+    let circle = json!({
+        "layer":outline,
+        "points":[{"x_nm":0,"y_nm":0},{"x_nm":20_000_000,"y_nm":0}],
+        "closed":true,
+        "arcs":[0, 1].map(|edge| json!({"edge":edge,"center":{"x_nm":10_000_000,"y_nm":0},"direction":"clockwise"})),
+    });
+    apply(&mut s, ADD_DRAWING, circle.clone());
+    let alone = documents(&s);
+    assert_eq!(board_format(&alone), CURVED_DRAWING_BOARD_FORMAT, "a curved outline alone keeps its gated format");
+    assert_round_trip(&s, &alone);
+    let drawing = s.project().unwrap().board.drawings.as_ref().unwrap().items.iter().find(|item| !item.arcs.is_empty()).unwrap().id;
+    apply(&mut s, DELETE_DRAWING, json!({"drawing":drawing}));
+
+    let anchor = s.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    let points = json!([{"x_nm":5_000_000,"y_nm":-2_000_000},{"x_nm":9_000_000,"y_nm":-2_000_000},{"x_nm":9_000_000,"y_nm":2_000_000},{"x_nm":5_000_000,"y_nm":2_000_000}]);
+    apply(&mut s, ADD_ZONE, json!({"layer":copper[0],"points":points,"target":{"kind":"derived","anchor":anchor}}));
+    let zone = s.project().unwrap().board.zones[0].clone();
+    let options = crate::board::zones::Options { min_width_nm: 150_000, ..zone.options.clone() };
+    apply(&mut s, SET_ZONE, json!({"zone":zone.id,"layers":copper,"options":options}));
+    let flat = documents(&s);
+    assert_eq!(board_format(&flat), MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT);
+    assert_round_trip(&s, &flat);
+
+    apply(&mut s, ADD_DRAWING, circle);
+    let combined = documents(&s);
+    assert_eq!(board_format(&combined), CURVED_DRAWING_BOARD_FORMAT);
+    assert_round_trip(&s, &combined);
+    let reopened = decode_documents(&combined).unwrap();
+    assert_eq!(reopened.board.zones[0].layers, copper);
+    assert_eq!(reopened.board.zones[0].options.min_width_nm, 150_000);
+    let arcs = reopened.board.drawings.as_ref().unwrap().items.iter().find(|item| !item.arcs.is_empty()).unwrap();
+    assert!(arcs.closed && arcs.arcs.len() == 2 && arcs.layer == outline);
+
+    let drawing = s.project().unwrap().board.drawings.as_ref().unwrap().items.iter().find(|item| !item.arcs.is_empty()).unwrap().id;
+    apply(&mut s, DELETE_DRAWING, json!({"drawing":drawing}));
+    let restored = documents(&s);
+    assert_eq!(board_format(&restored), MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT);
     assert_round_trip(&s, &restored);
 }
