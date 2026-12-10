@@ -207,6 +207,13 @@ impl<'a> Walker<'a> {
         Ok(self.check(point, point).await?.legal)
     }
 
+    /// Check the original shove pickup and retain the address of any named obstacle.
+    pub(super) async fn displacement_pickup(&mut self, point: Point) -> Result<(bool, Option<String>), Stop> {
+        let head = self.check(point, point).await?;
+        let blocker = self.named_blocker(&head.blockers).and_then(|index| self.query.get(index)).map(|object| object.name.clone());
+        Ok((head.legal, blocker))
+    }
+
     /// Certify one altered leg against the current displacement overlay and hard rules.
     pub(super) async fn displacement_leg(&mut self, a: Point, b: Point, original: [Point; 2]) -> Result<bool, Stop> {
         let baseline = Contour::capsule(original[0], original[1], self.half);
@@ -223,6 +230,9 @@ impl<'a> Walker<'a> {
     pub(super) async fn highlight(&mut self, request: &Request) -> Result<Plan, Stop> {
         let points = super::posture::elbow(request.head, request.target, request.posture, request.flipped);
         let head = self.check(self.head, self.head).await?;
+        // Keep the head's own blocker: the preview legs add theirs below, and only the head
+        // decides whether the pickup itself is refused.
+        let head_blocker = self.named_blocker(&head.blockers);
         let mut legal = head.legal;
         let mut blockers = head.blockers;
         for pair in points.windows(2) {
@@ -238,6 +248,7 @@ impl<'a> Walker<'a> {
         };
         let mut plan = self.plan(points, outcome, self.named_blocker(&blockers));
         plan.start_blocked = !head.legal;
+        plan.start_blocker = head_blocker.and_then(|index| self.query.get(index)).map(|object| object.name.clone());
         plan.collisions = blockers.into_iter().map(|(index, _)| self.query[index].name.clone()).collect();
         Ok(plan)
     }
@@ -251,8 +262,10 @@ impl<'a> Walker<'a> {
     pub(super) async fn run(&mut self, request: &Request) -> Result<Plan, Stop> {
         let head = self.check(self.head, self.head).await?;
         if !head.legal {
-            let mut plan = self.plan(vec![self.head], Outcome::Blocked { last_legal: self.head }, self.named_blocker(&head.blockers));
+            let head_blocker = self.named_blocker(&head.blockers);
+            let mut plan = self.plan(vec![self.head], Outcome::Blocked { last_legal: self.head }, head_blocker);
             plan.start_blocked = true;
+            plan.start_blocker = head_blocker.and_then(|index| self.query.get(index)).map(|object| object.name.clone());
             return Ok(plan);
         }
         if self.head == self.target {
@@ -389,6 +402,7 @@ impl<'a> Walker<'a> {
         Plan {
             adjusted_target: None,
             start_blocked: false,
+            start_blocker: None,
             via_moves: Vec::new(),
             replacements: Vec::new(),
             shove: None,

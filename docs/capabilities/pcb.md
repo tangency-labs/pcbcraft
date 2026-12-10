@@ -129,6 +129,10 @@
   editor-only label that grows with zoom up to a fixed size. Modify › Tidy Reference Text and
   `pcb.tidy_footprint_references` move default references clear of pads, other references and
   the board edge ([Tidy reference text](../pcb/tidy-reference-text.md)).
+- [Preview one proposed shared reference from a placed footprint](../pcb/single-board-update.md#preview-a-reference-rename-from-the-board)
+  in PCB Properties or live/headless MCP, without changing the schematic or printed text.
+  Selectable Apply, positional renumbering, other fields and board-driven pin or gate swapping
+  remain outside this preview's scope ([#148](https://github.com/tangency-labs/pcbcraft/issues/148)).
 - Properties accepts exact footprint X, Y, rotation and side. The Modify menu and
   `pcb.align_footprints` align or distribute footprints, with
   [exact origin pitch](../pcb/set-pitch-distribution.md) and
@@ -136,6 +140,8 @@
 - `pcb.place_near_pad` places a footprint next to a named pad of another footprint, with a
   courtyard gap and orientation, and refuses a spot that is blocked or off the board
   ([placing next to a pad](../automation/board-commands.md#placing-a-footprint-next-to-a-pad)).
+- Read-only [matching of repeated blocks](../pcb/match-repeated-blocks.md) by accepted parts and
+  connectivity (`pcb.match_block_targets`).
 - F, Modify › Flip or `pcb.set_footprint_transform` flips footprints onto back copper and technical
   layers. Board format 14 stores the side.
 - The view-only ruler (Inspect › Measure, Ctrl+Shift+M) snaps to pads, track ends and vias.

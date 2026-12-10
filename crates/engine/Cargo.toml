@@ -24,6 +24,7 @@ png = "=0.18.1"
 # Writes the BOM table as an Excel (XLSX) workbook.
 rust_xlsxwriter = { version = "=0.105.0", default-features = false }
 uuid = { version = "=1.29.0", features = ["serde"] }
+web-time = "=1.1.0"
 # Immutable packed index selected by the #244 bounds comparison.
 geo-index = { version = "=0.4.0", default-features = false }
 
