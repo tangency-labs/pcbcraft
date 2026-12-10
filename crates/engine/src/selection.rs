@@ -563,7 +563,9 @@ impl Session {
     }
 
     /// Remove a validated group of components, wires and named anchors, incident wires,
-    /// orphan junctions and unused live components together. Accepted footprints
+    /// orphan junctions and unused live components together. With `keep_wires`, unselected
+    /// wires attached to a deleted symbol stay and end at the former pin as a free endpoint;
+    /// wires attached to a deleted named anchor are still removed. Accepted footprints
     /// remain pending removal when a board baseline is enabled. A failure leaves
     /// every item and history entry unchanged.
     pub(crate) fn delete_items(&mut self, params: &Value) -> Result<(), CommandError> {
@@ -576,6 +578,21 @@ impl Session {
             next.remove_no_connect_attachment(target);
         }
         let deleted: BTreeSet<_> = project.symbols().iter().filter(|s| items.symbols.contains(&s.id())).map(|s| s.ordinal).collect();
+        if params["keep_wires"].as_bool().unwrap_or(false) {
+            let first = self.next_object_id()?;
+            let mut cursor = first;
+            crate::clipboard::detach_wire_ends(
+                project,
+                &mut next,
+                &items.wires,
+                &mut cursor,
+                |end| matches!(end, WireEndpoint::Terminal(pin) if deleted.contains(&pin.symbol)),
+            )?;
+            // Record allocations only, so a delete that frees no wire end stores what it did before.
+            if cursor != first {
+                next.numeric_id_high_water = Some(next.allocation_high_water().max(cursor - 1));
+            }
+        }
         Arc::make_mut(&mut next.sheet_mut().symbols).retain(|s| !deleted.contains(&s.ordinal));
         Arc::make_mut(&mut next.sheet_mut().net_labels).retain(|label| !items.net_labels.contains(&label.object_id()));
         Arc::make_mut(&mut next.sheet_mut().texts).retain(|text| !items.texts.contains(&text.object_id()));

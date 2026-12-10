@@ -15684,6 +15684,10 @@
                         ],
                         "type": "object"
                       },
+                      "keep_wires": {
+                        "default": false,
+                        "type": "boolean"
+                      },
                       "sheet": {
                         "format": "uuid",
                         "type": "string"
@@ -15710,6 +15714,10 @@
                   "params": {
                     "additionalProperties": false,
                     "properties": {
+                      "keep_wires": {
+                        "default": false,
+                        "type": "boolean"
+                      },
                       "sheet": {
                         "format": "uuid",
                         "type": "string"
@@ -22736,6 +22744,10 @@
             ],
             "type": "object"
           },
+          "keep_wires": {
+            "default": false,
+            "type": "boolean"
+          },
           "sheet": {
             "format": "uuid",
             "type": "string"
@@ -22782,6 +22794,10 @@
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
+          },
+          "keep_wires": {
+            "default": false,
+            "type": "boolean"
           },
           "sheet": {
             "format": "uuid",
@@ -27599,6 +27615,9 @@
             "minimum": 0,
             "multipleOf": 5,
             "type": "integer"
+          },
+          "keep_wires_on_delete": {
+            "type": "boolean"
           },
           "middle_drag_zoom": {
             "type": "boolean"

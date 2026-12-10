@@ -1958,6 +1958,10 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(!required.contains(&json!("target")));
                 required.insert(1, json!("target"));
             }
+            // Optional keep-wires choice on schematic Delete (#1215); omission keeps the cleanup.
+            crate::DELETE_ITEMS | crate::DELETE_SYMBOL => {
+                assert_eq!(props.remove("keep_wires"), Some(json!({"type": "boolean", "default": false})), "{name}");
+            }
             // Optional global label shape (#876): one of five strings, or null to clear it.
             crate::net_labels::ADD | crate::net_labels::SET => {
                 let shape = json!({"enum": ["input", "output", "bidirectional", "tri_state", "passive", null]});
