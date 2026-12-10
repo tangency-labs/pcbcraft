@@ -64,7 +64,9 @@ fn manufacturing_reviews_export_beside_pcb_and_preserves_project() {
     assert_ne!(view, board);
     assert!(h.state().views.active.input(&h.state().session).is_none());
     click(&mut h, "Open the last saved fabrication ZIP");
-    let inspect = |app: &PcbApp| app.views.view(view).unwrap().manufacturing.as_ref().unwrap().inspect(&app.manufacturing_files, view);
+    let inspect = |app: &PcbApp| {
+        app.views.view(view).unwrap().manufacturing.as_ref().unwrap().inspect(&app.manufacturing_files, &app.manufacturing_checks, view)
+    };
     for _ in 0..120 {
         h.run();
         if !inspect(h.state())["package"].is_null() {
@@ -273,27 +275,45 @@ fn export_package(h: &mut Harness<'_, PcbApp>, path: &std::path::Path) -> Vec<u8
     bytes
 }
 
-/// Open `path` in Manufacturing pane `view`, press Check connectivity by its live handle and
-/// return the pane's connectivity state. The report must equal the one
-/// `pcb.check_fabrication_connectivity` gives for the same bytes.
-fn check_package(h: &mut Harness<'_, PcbApp>, view: ViewId, path: &std::path::Path, bytes: &[u8]) -> Value {
-    use base64::Engine as _;
-    let ctx = h.ctx.clone();
-    h.state_mut().run_window_command(&ctx, "app.open_fabrication_package", &json!({"view":view.0,"path":path})).unwrap();
-    let inspect = |app: &PcbApp| app.views.view(view).unwrap().manufacturing.as_ref().unwrap().inspect(&app.manufacturing_files, view);
-    let name = path.file_name().unwrap().to_str().unwrap();
-    for _ in 0..120 {
+/// The Manufacturing pane `view`'s state as `inspect_editor` reports it.
+fn inspect_pane(app: &PcbApp, view: ViewId) -> Value {
+    app.views.view(view).unwrap().manufacturing.as_ref().unwrap().inspect(&app.manufacturing_files, &app.manufacturing_checks, view)
+}
+
+/// Run frames until `done` holds for pane `view`, or about five seconds pass, and return its
+/// last state.
+fn wait_for_pane(h: &mut Harness<'_, PcbApp>, view: ViewId, done: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..500 {
         h.run();
-        let state = inspect(h.state());
-        if state["reading"] == false && state["package"]["filename"] == name {
-            break;
+        let state = inspect_pane(h.state(), view);
+        if done(&state) {
+            return state;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert_eq!(inspect(h.state())["package"]["filename"], name, "{:#}", inspect(h.state()));
-    assert!(inspect(h.state())["connectivity"].is_null(), "a new package clears the last check");
+    inspect_pane(h.state(), view)
+}
+
+/// Open `path` in Manufacturing pane `view` and wait until it shows.
+fn open_package(h: &mut Harness<'_, PcbApp>, view: ViewId, path: &std::path::Path) {
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "app.open_fabrication_package", &json!({"view":view.0,"path":path})).unwrap();
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let state = wait_for_pane(h, view, |state| state["reading"] == false && state["package"]["filename"] == name);
+    assert_eq!(state["package"]["filename"], name, "{state:#}");
+}
+
+/// Open `path` in Manufacturing pane `view`, press Check connectivity by its live handle, wait
+/// for the worker and return the pane's connectivity state. The report must equal the one
+/// `pcb.check_fabrication_connectivity` gives for the same bytes.
+fn check_package(h: &mut Harness<'_, PcbApp>, view: ViewId, path: &std::path::Path, bytes: &[u8]) -> Value {
+    use base64::Engine as _;
+    open_package(h, view, path);
+    assert!(inspect_pane(h.state(), view)["connectivity"].is_null(), "a new package clears the last check");
     live_click(h, "toolbar:Package:Check connectivity");
-    let checked = inspect(h.state())["connectivity"].clone();
+    let state = wait_for_pane(h, view, |state| state["checking"] == false && !state["connectivity"].is_null());
+    assert_eq!(state["checking"], false, "{state:#}");
+    let checked = state["connectivity"].clone();
     let package = base64::engine::general_purpose::STANDARD.encode(bytes);
     let command =
         h.state_mut().session.execute(pcbcraft_engine::board::fabrication::review::connectivity::CHECK_CONNECTIVITY, &json!({"package":package}));
@@ -345,4 +365,13 @@ fn manufacturing_checks_package_connectivity_through_named_input() {
     let checked = check_package(&mut h, view, &routed, &bytes);
     assert_eq!(checked["report"]["verdict"], "match", "{checked:#}");
     assert!(h.query_by_label_contains("Match · 1 nets").is_some());
+
+    // Opening another package while a check runs leaves no report from the old package,
+    // whichever finishes first.
+    live_click(&mut h, "toolbar:Package:Check connectivity");
+    open_package(&mut h, view, &unrouted);
+    let state = wait_for_pane(&mut h, view, |state| state["checking"] == false);
+    assert_eq!(state["checking"], false, "{state:#}");
+    assert!(state["connectivity"].is_null(), "{state:#}");
+    assert!(state["error"].is_null(), "{state:#}");
 }

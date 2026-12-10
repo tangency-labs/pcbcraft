@@ -21,6 +21,7 @@ impl PcbApp {
         let tokens = Tokens::get();
         let scheme = review_scheme();
         let reading = self.manufacturing_files.reading(id, &state.binding);
+        let checking = self.manufacturing_checks.checking(id, &state.binding);
         let Some(opened) = state.opened.as_ref() else {
             ui.painter().rect_filled(ui.max_rect(), 0, scheme.background);
             let label = if reading { "Opening fabrication ZIP…" } else { state.failure.as_deref().unwrap_or("Open a PCBcraft fabrication ZIP") };
@@ -79,9 +80,14 @@ impl PcbApp {
                             }
                         }
 
-                        if let Some(checked) = &state.connectivity {
+                        if checking || state.connectivity.is_some() {
                             ui.separator();
                             ui.label(RichText::new("Connectivity").strong());
+                        }
+                        if checking {
+                            ui.label("Checking connectivity…");
+                        }
+                        if let Some(checked) = &state.connectivity {
                             if let Some(pad) = connectivity(ui, id, &checked.report, &opened.package, checked.revision != revision, tokens.error) {
                                 focus = Some(pad);
                             }
