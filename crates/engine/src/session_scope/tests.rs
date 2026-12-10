@@ -189,6 +189,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | EXPORT_FABRICATION
             | EXPORT_ASSEMBLY
             | crate::INSPECT_VARIANTS
+            | crate::buses::INSPECT
             | crate::BOM => json!({}),
             crate::EXPORT_BOM => json!({"format":"xlsx","grouped":true}),
             clipboard_text::LABELS => json!({"text":"N1","style":"local","spacing_nm":2_540_000,"expected_revision":revision}),
@@ -237,6 +238,17 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             board::class_rules::ROUTE_RULES => json!({"at":{"x_nm":0,"y_nm":0},"layer":layer}),
             board::region::INSPECT_REGION => {
                 json!({"bounds":{"min":{"x_nm":-100_000_000,"y_nm":-100_000_000},"max":{"x_nm":100_000_000,"y_nm":100_000_000}},"layer":layer})
+            }
+            board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING => {
+                // A read refused the same way on both hosts: the fixture board has no placed
+                // part. The successful runs are in board::assembly::drawing::tests.
+                let params = json!({"board":board});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
             }
             board::power::TRACK_CAPACITY => {
                 // A read: the derived target resolves identically on both hosts, never by

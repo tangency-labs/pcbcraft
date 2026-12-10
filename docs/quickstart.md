@@ -534,6 +534,9 @@ highlight follow that choice. The eyes at the right toggle visibility
 independently, and
 a hidden active layer is labeled **(hidden)** in the selector and status bar.
 **Show all** reveals every layer; **Isolate active** reveals only the active layer.
+Copper on the active layer is always drawn above copper on other layers. Turn on
+**Dim inactive layers** to fade the other copper layers' fills, tracks and pads while
+keeping them visible and selectable; vias and through-hole pads stay at full strength.
 Layers groups copper in physical stack order and retains visibility by layer ID.
 Click a layer swatch to change its color; the form supports a picker, **#RRGGBB**,
 Apply, Cancel and Reset to default. The swatch and supported geometry use the

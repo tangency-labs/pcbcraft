@@ -65,10 +65,14 @@ fn card_headers_keep_grips_near_the_edge_without_hover_fill() {
     }
 }
 
-/// Browser headers used to register three tooltips at once. Both workspace hosts must show
-/// just the collapse action and leave the title background unchanged while hovered.
+/// Browser headers used to register three tooltips at once. Both workspace hosts keep the title
+/// background unchanged and tooltip-free while hovered; only the disclosure names its action.
 #[test]
 fn browser_headers_have_one_action_tooltip_and_no_hover_fill() {
+    /// Count the text shapes in the last frame whose whole text is `text`.
+    fn painted(h: &Harness<'_, PcbApp>, text: &str) -> usize {
+        h.output().shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == text)).count()
+    }
     for board in [false, true] {
         let mut h = fixture(board);
         h.ctx.global_style_mut(|style| {
@@ -76,24 +80,31 @@ fn browser_headers_have_one_action_tooltip_and_no_hover_fill() {
             style.interaction.show_tooltips_only_when_still = false;
         });
         let before = document(&h);
-        let header = h.get_by_role_and_label(egui::Role::Button, "Collapse Browser").rect();
-        h.hover_at(header.center());
+        let disclosure = h.get_by_role_and_label(egui::Role::Button, "Collapse Browser").rect();
+        // The header band from its painted title (and the grip before it) to the disclosure.
+        let text = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(glyphs) if glyphs.galley.job.text == "Browser" && disclosure.y_range().contains(glyphs.pos.y) => {
+                    Some(glyphs.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .expect("the Browser header paints its title");
+        let title = egui::Rect::from_min_max(egui::pos2(text.left() - 18.0, disclosure.top()), disclosure.left_bottom());
+        assert!(title.contains_rect(text) && title.width() > text.width());
+        h.hover_at(text.center());
         h.run_steps(3);
-        let painted = |text: &str| {
-            h.output()
-                .shapes
-                .iter()
-                .filter(|shape| {
-                    matches!(&shape.shape,
-            egui::Shape::Text(glyphs) if glyphs.galley.job.text == text)
-                })
-                .count()
-        };
-        assert_eq!(painted("Browser"), 1, "the visible title must not be repeated as a tooltip");
-        assert_eq!(painted("Collapse Browser"), 1, "the header has exactly one action tooltip");
-        assert_eq!(painted("Collapse panel"), 0);
+        assert_eq!(painted(&h, "Browser"), 1, "the visible title must not be repeated as a tooltip");
+        assert_eq!(painted(&h, "Collapse Browser"), 0, "the title is not an action");
         assert!(!h.output().shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::Rect(tile) if header.contains_rect(tile.rect) && tile.fill != egui::Color32::TRANSPARENT)));
+            egui::Shape::Rect(tile) if title.contains_rect(tile.rect) && tile.fill != egui::Color32::TRANSPARENT)));
+        h.hover_at(disclosure.center());
+        h.run_steps(3);
+        assert_eq!(painted(&h, "Collapse Browser"), 1, "the header has exactly one action tooltip");
+        assert_eq!(painted(&h, "Collapse panel"), 0);
         assert_eq!(document(&h), before);
     }
 }

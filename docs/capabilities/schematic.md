@@ -35,6 +35,10 @@
   global text, sheet-local [bus labels](../schematic/net-labels.md#buses) such as `D[0..7]` that
   group the member nets D0–D7, plus global power/ground anchors, named inspection, shared GUI/MCP commands and
   undo/save/reopen.
+- Bus wires and 45° bus entries (Connect → Bus and Bus entry), drawn on the grid, moved, turned
+  and deleted through shared GUI/MCP commands, exported to PDF and imported from KiCad. A bus
+  joins no net; inspection and ERC report entries whose wire names no single member of the bus.
+  See [bus wires and entries](../schematic/net-labels.md#bus-wires-and-entries).
 - Free text notes on sheets (Capture → Text or T): one line in the symbol stroke font with height,
   quarter-turn rotation and alignment, edited in Properties, moved, rotated, mirrored, deleted,
   copied across sheets and exported to PDF through shared GUI/MCP commands and a Text selection

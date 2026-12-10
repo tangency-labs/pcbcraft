@@ -116,6 +116,7 @@ pub fn is_read_command(id: &str) -> bool {
             | CHECK_ASSEMBLY
             | EXPORT_FABRICATION
             | EXPORT_ASSEMBLY
+            | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
             | crate::INSPECT_VARIANTS
             | crate::BOM
@@ -127,6 +128,7 @@ pub fn is_read_command(id: &str) -> bool {
             | nets::intent::INSPECT
             | nets::SHEET_OVERVIEW
             | crate::net_labels::bus::INSPECT
+            | crate::buses::INSPECT
             | nets::INSPECT_APPEARANCE
             | part_groups::INSPECT
             | part_groups::INSPECT_GROUPS

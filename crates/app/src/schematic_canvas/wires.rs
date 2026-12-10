@@ -492,7 +492,11 @@ pub(super) fn paint(
         }
         match ends.get(&id).copied().unwrap_or_default() {
             2 => {}
-            0 | 1 if !project.net_labels().iter().any(|label| label.style.contact() && label.at == point) => {
+            // A wire ending on a bus entry is not dangling; the entry draws its own open end.
+            0 | 1
+                if !project.net_labels().iter().any(|label| label.style.contact() && label.at == point)
+                    && !project.bus_entry_wire_ends().any(|end| end == point) =>
+            {
                 paint_dangling(painter, pos, tokens.schematic_wire)
             }
             0 | 1 => {}
