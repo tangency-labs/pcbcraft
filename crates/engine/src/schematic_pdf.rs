@@ -2,9 +2,9 @@
 
 mod navigation;
 mod occurrences;
-mod pdf;
+pub(crate) mod pdf;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::BTreeMap;
 
@@ -150,11 +150,14 @@ fn draw_page(
     Ok(page.pdf)
 }
 
-/// Draw the sheet's free text notes as searchable text, upright like the canvas.
+/// Draw the sheet's free text notes as searchable text, upright like the canvas, each line of
+/// a multi-line note where the canvas draws it.
 fn draw_texts(sheet: &Project, page: &mut Drawing) -> Result<(), PdfError> {
     for text in sheet.texts() {
         let (degrees, align) = text.drawn();
-        page.text(text.at, text.height_nm, degrees, align, &text.text)?;
+        for (at, line) in text.lines() {
+            page.text(at, text.height_nm, degrees, align, line)?;
+        }
     }
     Ok(())
 }

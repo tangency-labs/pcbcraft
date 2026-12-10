@@ -268,6 +268,7 @@ jobs:
       - run: 'cargo test --locked --profile ci -p pcbcraft-engine --target wasm32-wasip1 --lib board:: -- --test-threads=1'
       - run: 'cargo test --locked --profile ci -p pcbcraft-engine --target wasm32-wasip1 --lib net_classes:: -- --test-threads=1'
       - run: 'cargo test --locked --profile ci -p pcbcraft-engine --target wasm32-wasip1 --lib nets:: -- --test-threads=1'
+      - run: 'cargo test --locked --profile ci -p pcbcraft-engine --target wasm32-wasip1 --lib command_search:: -- --test-threads=1'
       - run: cargo test --locked --profile ci -p pcbcraft-units --target wasm32-wasip1 --lib -- --test-threads=1
       - run: cargo test --locked --profile ci -p pcbcraft-geometry --target wasm32-wasip1 --lib -- --test-threads=1
 

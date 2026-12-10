@@ -12,7 +12,8 @@ use std::{collections::BTreeSet, sync::Arc};
 pub(super) struct NetInspector {
     pub open: bool,
     pub(super) rect: Rect,
-    collapsed: bool,
+    /// Whether the card is folded to its header.
+    pub(super) collapsed: bool,
     query: String,
     folded: BTreeSet<usize>,
     project: Option<Arc<Project>>,

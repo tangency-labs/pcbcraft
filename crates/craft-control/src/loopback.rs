@@ -146,13 +146,17 @@ pub struct Connection {
 
 impl Connection {
     /// Connect to a local port and send the first request with the token.
-    /// The peer's first reply is read with `receive`.
+    /// The peer's first reply is read with `receive`. A request whose serialized form, token
+    /// included, exceeds [AUTH_LIMIT] fails with `InvalidInput` before connecting; the error
+    /// names its size and the limit so the caller can split the work.
     pub fn connect(port: u16, token: &Token, mut first: Value, timeout: Duration) -> io::Result<Self> {
         let request = first.as_object_mut().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "first control request must be an object"))?;
         request.insert("token".to_owned(), Value::String(token.secret().to_owned()));
         let mut line = serde_json::to_vec(&first).map_err(io::Error::other)?;
         if line.len() > AUTH_LIMIT {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "first control request is too large"));
+            let message =
+                format!("first control request is {} bytes, over the {AUTH_LIMIT}-byte limit; split the work into smaller requests", line.len());
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
         }
         line.push(b'\n');
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));

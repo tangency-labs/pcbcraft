@@ -2,7 +2,11 @@
 
 use std::sync::Arc;
 
-use pcbcraft_engine::{SessionScope, error_codes::ErrorCode};
+use pcbcraft_engine::{
+    SessionScope,
+    command_search::{TOP_SEARCH_DETAIL_LIMIT, search_descriptors},
+    error_codes::ErrorCode,
+};
 use serde_json::{Value, json};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -45,7 +49,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "list_commands",
             "List commands",
-            "Every available command, with its summary and parameters. Set `detail` to false for a compact list of IDs and opening summary sentences. `describe_command` gives the full descriptor for one command, and `describe_commands` describes several in one call. `filter` keeps those whose id or summary contains it. A command this session refuses with `out_of_scope` carries `\"allowed\": false`; set `allowed_only` to true to leave those out. A second part gives the command API version, the catalog revision, the session scope and the optional features this build offers. Set `if_none_match` to a catalog revision you already hold: while it is still current the reply is only `{\"unchanged\": true, \"catalog_revision\": ...}` (with `scope` in a scoped session), so reuse the list you have.",
+            "Every available command, with its summary and parameters. Set `detail` to false for a compact list of IDs and opening summary sentences, with or without a filter. `describe_command` gives the full descriptor for one command, and `describe_commands` describes several in one call. `filter` runs ranked keyword and EDA-synonym search across command IDs, titles and summaries and returns hits in ranked order; unless `detail` is false, the top 5 hits carry full summaries and parameter schemas (compact summaries for further hits) so a discovered command can be invoked in one round trip. A command this session refuses with `out_of_scope` carries `\"allowed\": false`; set `allowed_only` to true to leave those out. A second part gives the command API version, the catalog revision, the session scope and the optional features this build offers. Set `if_none_match` to a catalog revision you already hold: while it is still current and no `filter` is set, the reply is only `{\"unchanged\": true, \"catalog_revision\": ...}` (with `scope` in a scoped session), so reuse the list you have; a filtered search always returns its hits.",
             json!({"filter": {"type": "string"}, "detail": {"type": "boolean", "default": true}, "allowed_only": {"type": "boolean", "default": false}, "if_none_match": {"type": "string"}}),
             &[],
             Effect::ReadOnly,
@@ -348,9 +352,8 @@ fn execute(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorder<'_>)
     })
 }
 
-/// `list_commands`: the unchanged reply when `if_none_match` names the current revision, else
-/// the backend's catalog filtered by `filter`, brief unless `detail`, with commands the session's
-/// scope refuses marked, and dropped when `allowed_only`, exactly as without `if_none_match`.
+/// Skip an unchanged catalog fetch only for unfiltered requests. Filtered searches always
+/// return ranked results because the catalog revision does not cover search ranking.
 fn list_commands(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorder<'_>) -> Value {
     let catalog = match read_catalog(backend, recorder) {
         Ok(catalog) => catalog,
@@ -358,27 +361,11 @@ fn list_commands(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorde
     };
     measure(recorder, serialize_slot, || {
         let scope = backend.scope();
-        if args["if_none_match"].as_str() == Some(catalog.revision()) {
+        let filtered = args["filter"].as_str().is_some_and(|filter| !filter.trim().is_empty());
+        if !filtered && args["if_none_match"].as_str() == Some(catalog.revision()) {
             return unchanged(&catalog, scope);
         }
-        let filter = args["filter"].as_str().unwrap_or_default().to_lowercase();
-        let keeps = |c: &&Value| {
-            let field = |key: &str| c[key].as_str().unwrap_or_default().to_lowercase();
-            field("id").contains(&filter) || field("summary").contains(&filter)
-        };
-        let detail = args["detail"].as_bool().unwrap_or(true);
-        let allowed_only = args["allowed_only"].as_bool().unwrap_or(false);
-        let listed = catalog
-            .commands()
-            .iter()
-            .filter(keeps)
-            .map(|command| {
-                let mut command = if detail { command.clone() } else { brief(command) };
-                mark_refused(&mut command, scope);
-                command
-            })
-            .filter(|command| !allowed_only || command["allowed"] != false)
-            .collect();
+        let listed = listed_commands(catalog.commands(), args, scope);
         listing(Value::Array(listed), &catalog, scope)
     })
 }
@@ -463,6 +450,42 @@ fn read_catalog(backend: &mut dyn Backend, recorder: &mut Recorder<'_>) -> Resul
 #[cfg(target_arch = "wasm32")]
 fn read_catalog(backend: &mut dyn Backend, _recorder: &mut Recorder<'_>) -> Result<Arc<Catalog>, Failure> {
     backend.catalog()
+}
+
+/// The commands `list_commands` lists. Unfiltered calls preserve catalog order and
+/// honor `detail`; non-empty `filter` queries use the shared ranked keyword/synonym search core
+/// and keep its ranked order in both modes. With `detail` true or omitted they expand at most
+/// [`TOP_SEARCH_DETAIL_LIMIT`] top hits (after `allowed_only` filtering) with full summaries and
+/// parameter schemas so callers can invoke a discovered command in one round trip; with `detail`
+/// false every hit stays compact, as an unfiltered compact list does.
+fn listed_commands(all: &[Value], args: &Value, scope: Option<SessionScope>) -> Vec<Value> {
+    let query = args["filter"].as_str().map(str::trim).filter(|q| !q.is_empty());
+    let detail = args["detail"].as_bool().unwrap_or(true);
+    let allowed_only = args["allowed_only"].as_bool().unwrap_or(false);
+    let admitted = |command: &Value| !allowed_only || !scope.zip(command["id"].as_str()).is_some_and(|(s, id)| !s.admits(id));
+
+    if let Some(query) = query {
+        search_descriptors(all, query)
+            .into_iter()
+            .filter_map(|hit| all.get(hit.index))
+            .filter(|command| admitted(command))
+            .enumerate()
+            .map(|(rank, command)| {
+                let mut command = if detail && rank < TOP_SEARCH_DETAIL_LIMIT { command.clone() } else { brief(command) };
+                mark_refused(&mut command, scope);
+                command
+            })
+            .collect()
+    } else {
+        all.iter()
+            .filter(|command| admitted(command))
+            .map(|command| {
+                let mut command = if detail { command.clone() } else { brief(command) };
+                mark_refused(&mut command, scope);
+                command
+            })
+            .collect()
+    }
 }
 
 /// Run a tool whose arguments have been checked. `list_commands`, `describe_command` and

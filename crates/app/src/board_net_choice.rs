@@ -323,6 +323,7 @@ impl PcbApp {
     pub(super) fn cancel_dialog_gestures(&mut self) {
         let source = match &self.dialog {
             Dialog::ViaNet(edit) if matches!(edit.destination, Destination::Placement) && self.via_net_choice_current(edit) => Some(edit.source),
+            Dialog::ViaZoneNet(choice) if self.via_zone_choice_current(choice) => Some(choice.source),
             _ => None,
         };
         let retained = source.and_then(|source| {
@@ -469,6 +470,108 @@ impl PcbApp {
     }
 }
 
+/// The nets of the zones that contain a refused Via tool click, with that click's `pcb.add_via`
+/// parameters. A choice adds only `target`, so the click's `expected_revision` still applies.
+#[derive(Debug)]
+pub(super) struct ZoneChoice {
+    source: ViewInput,
+    host: HostId,
+    params: Value,
+    choices: Vec<pcbcraft_engine::board::via_nets::ZoneNetChoice>,
+    canvas: Option<egui::Rect>,
+    pointer: Option<egui::Pos2>,
+}
+
+impl ZoneChoice {
+    /// Capture the refused click, the window that shows its view and that view's canvas rect.
+    pub(super) fn new(
+        source: ViewInput,
+        host: HostId,
+        params: Value,
+        choices: Vec<pcbcraft_engine::board::via_nets::ZoneNetChoice>,
+        canvas: Option<egui::Rect>,
+    ) -> Self {
+        Self { source, host, params, choices, canvas, pointer: None }
+    }
+
+    /// The window that shows the menu: the one that shows the clicked view.
+    pub(super) fn host(&self) -> HostId {
+        self.host
+    }
+
+    /// The clicked view and the revision it showed.
+    pub(super) fn source(&self) -> ViewInput {
+        self.source
+    }
+}
+
+/// A menu row: the net name (or the start of its ID when it has none) and the copper layers of
+/// its zones that contain the point.
+fn zone_choice_label(choice: &pcbcraft_engine::board::via_nets::ZoneNetChoice) -> String {
+    let net = match &choice.target {
+        ClassTarget::Persistent { net, .. } => net.simple().to_string(),
+        ClassTarget::Derived { .. } => String::new(),
+    };
+    let name = choice.name.clone().unwrap_or_else(|| format!("Unnamed net {}", net.get(..8).unwrap_or_default()));
+    let layers: BTreeSet<&str> = choice.zones.iter().map(|zone| zone.layer_name.as_str()).collect();
+    let layers = layers.into_iter().collect::<Vec<_>>().join(", ");
+    format!("{name} ({layers} {})", if choice.zones.len() > 1 { "zones" } else { "zone" })
+}
+
+impl PcbApp {
+    /// The captured click still applies: same view input and revision, Via tool still armed.
+    fn via_zone_choice_current(&self, choice: &ZoneChoice) -> bool {
+        self.views.view(choice.source.view()).is_some_and(|v| v.accepts(choice.source, &self.session) && v.board.tracks.via_tool)
+    }
+
+    /// Place the via of the refused click on the chosen net through `pcb.add_via`. The command
+    /// keeps the click's view input and `expected_revision`, so any edit since the click refuses it.
+    pub(super) fn place_zone_choice(&mut self, choice: ZoneChoice, index: usize) {
+        let Some(option) = choice.choices.get(index) else { return };
+        let mut params = choice.params;
+        params["target"] = serde_json::json!(option.target);
+        self.prepare_canvas_copper(crate::board_drawing::Command::new(choice.source, pcbcraft_engine::ADD_VIA, params));
+    }
+
+    /// Show the zone nets as a menu at the placement point. A row places the via through
+    /// `pcb.add_via` with that net's `target`; Escape or a click outside closes the menu
+    /// without an edit. A board, zone or net change since the click closes it too.
+    pub(super) fn via_zone_net_menu(&mut self, ctx: &egui::Context, mut choice: ZoneChoice) {
+        if !self.via_zone_choice_current(&choice) {
+            self.message = Some("The board changed; place the via again.".into());
+            return;
+        }
+        // The via's point in its view, so the menu follows that view; the pointer only without one.
+        let point = serde_json::from_value::<pcbcraft_engine::schematic::Point>(choice.params["at"].clone()).ok();
+        let view = self.views.view(choice.source.view());
+        let at = match (view, choice.canvas, point) {
+            (Some(view), Some(canvas), Some(point)) => view.camera.screen(point, canvas),
+            _ => *choice.pointer.get_or_insert_with(|| ctx.pointer_latest_pos().unwrap_or(ctx.content_rect().center())),
+        };
+        let mut open = !ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let mut picked = None;
+        egui::Popup::new(egui::Id::unique("via_zone_net"), ctx.clone(), at, egui::LayerId::background())
+            .kind(egui::PopupKind::Menu)
+            .frame(pcbcraft_chrome::menu::frame())
+            .open_bool(&mut open)
+            .show(|ui| {
+                for (index, option) in choice.choices.iter().enumerate() {
+                    let label = zone_choice_label(option);
+                    let handle = format!("via_zone_net:{}", serde_json::to_string(&option.target).unwrap_or_default());
+                    if pcbcraft_chrome::MenuItem::new(&label).named(&handle).show_response(ui).clicked() {
+                        picked = Some(index);
+                    }
+                }
+            });
+        if let Some(index) = picked {
+            self.place_zone_choice(choice, index);
+            self.repaint_editors(ctx);
+        } else if open {
+            self.dialog = Dialog::ViaZoneNet(Box::new(choice));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,5 +707,21 @@ mod tests {
         assert!(matches!(h.state().dialog, Dialog::None));
         assert!(!h.state().views.active.board.tracks.via_tool);
         assert!(h.state().views.active.board.tracks.via_target.is_none());
+    }
+
+    /// A zone menu row names the net, or the start of an unnamed net's ID, and each copper
+    /// layer once, with the plural when the net has several zones there.
+    #[test]
+    fn zone_menu_rows_name_the_net_and_its_zone_layers() {
+        use pcbcraft_engine::board::via_nets::{ChoiceZone, ZoneNetChoice};
+        let net = Uuid::from_u128(0x1234_5678_9abc_def0_1234_5678_9abc_def0);
+        let target: ClassTarget = serde_json::from_value(serde_json::json!({"kind":"persistent","project":Uuid::from_u128(1),
+            "scope":{"kind":"board","id":Uuid::from_u128(2)},"net":net}))
+        .unwrap();
+        let zone = |layer_name: &str| ChoiceZone { zone: Uuid::from_u128(3), layer: Uuid::from_u128(4), layer_name: layer_name.into() };
+        let named = ZoneNetChoice { target: target.clone(), name: Some("GND".into()), zones: vec![zone("Top")] };
+        assert_eq!(zone_choice_label(&named), "GND (Top zone)");
+        let unnamed = ZoneNetChoice { target, name: None, zones: vec![zone("Top"), zone("Bottom"), zone("Top")] };
+        assert_eq!(zone_choice_label(&unnamed), "Unnamed net 12345678 (Bottom, Top zones)");
     }
 }
