@@ -689,7 +689,7 @@ fn cut_refuses_grouped_vias_and_move_keeps_the_group() {
     run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": grouped, "group": group})).unwrap();
     let board = view(&s).target.board;
     let before = s.snapshot().unwrap();
-    let saved = encode_documents(&before).unwrap();
+    let saved = encode_documents(before.clone()).unwrap();
     let (revision, undo, redo) = (s.revision(), s.undo.len(), s.redo.len());
     for vias in [vec![grouped[0]], vec![grouped[0], grouped[1], loose[0]]] {
         let request = json!({"board": board, "items": {"vias": vias}, "expected_revision": revision});
@@ -701,7 +701,7 @@ fn cut_refuses_grouped_vias_and_move_keeps_the_group() {
         }
         assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
         assert_eq!((s.revision(), s.undo.len(), s.redo.len()), (revision, undo, redo));
-        assert_eq!(encode_documents(&s.snapshot().unwrap()).unwrap(), saved);
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
     }
     let selection = BoardSelection { vias: BTreeSet::from([grouped[0]]), ..Default::default() };
     assert!(BoardFragment::capture(s.project().unwrap(), &selection, true).is_err());
