@@ -54,7 +54,7 @@ fn ink(painter: &Painter, symbol: &SymbolPlacement, content: Content<'_>, center
         return Vec::new();
     }
     let body = std::cell::LazyCell::new(|| field_body_bounds(symbol));
-    let t = Tokens::plain();
+    let t = Tokens::drawing();
     let metadata = content.metadata;
     let reference = symbol.display_reference(content.reference);
     let mut content = vec![("reference", "Reference", reference.as_str()), ("value", "Value", content.value)];
@@ -118,11 +118,11 @@ pub(super) fn paint(
 ) {
     for symbol in project.symbols() {
         let color = if selected.symbols.contains(&symbol.id()) {
-            Tokens::plain().accent
+            Tokens::drawing().accent
         } else if highlighted.symbols.contains(&symbol.id()) {
-            Tokens::plain().schematic_highlight
+            Tokens::drawing().schematic_highlight
         } else {
-            Tokens::plain().text
+            Tokens::drawing().text
         };
         for field in instance_ink(ui, project, symbol, camera, rect, color) {
             if matches!(editing,Some(crate::inline_text::Target::Symbol {symbol:owner,field:id}) if *owner==symbol.id() && *id==field.id) {
@@ -133,7 +133,12 @@ pub(super) fn paint(
                 ui.painter_at(rect).add(field.shape);
                 if hovered {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-                    ui.painter_at(rect).rect_stroke(field.bounds.expand(2.), 2., Stroke::new(1., Tokens::plain().accent), egui::StrokeKind::Outside);
+                    ui.painter_at(rect).rect_stroke(
+                        field.bounds.expand(2.),
+                        2.,
+                        Stroke::new(1., Tokens::drawing().accent),
+                        egui::StrokeKind::Outside,
+                    );
                 }
             }
         }
@@ -143,7 +148,7 @@ pub(super) fn paint(
 /// Text is picked before bodies, but only in the symbol selection category.
 pub(crate) fn at(ui: &Ui, project: &Project, camera: &Camera, rect: Rect, pointer: Pos2) -> Option<Drag> {
     project.symbols().iter().rev().find_map(|symbol| {
-        instance_ink(ui, project, symbol, camera, rect, Tokens::plain().text)
+        instance_ink(ui, project, symbol, camera, rect, Tokens::drawing().text)
             .into_iter()
             .rev()
             .find(|field| field.bounds.contains(pointer))
@@ -186,7 +191,7 @@ pub(crate) fn rotated(project: &Project, drag: &Drag) -> Option<Layouts> {
 /// Locate a saved field independently of hover state, so its inline editor follows its own view.
 pub(crate) fn edit_geometry(ui: &Ui, project: &Project, camera: &Camera, rect: Rect, owner: &str, field: &str) -> Option<(Rect, f32)> {
     let symbol = project.symbols().iter().find(|symbol| symbol.id() == owner)?;
-    let ink = instance_ink(ui, project, symbol, camera, rect, Tokens::plain().text).into_iter().find(|ink| ink.id == field)?;
+    let ink = instance_ink(ui, project, symbol, camera, rect, Tokens::drawing().text).into_iter().find(|ink| ink.id == field)?;
     let size = ink.shape.galley.job.sections.first()?.format.font_id.size;
     Some((ink.bounds, size))
 }

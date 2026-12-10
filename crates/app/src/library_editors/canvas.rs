@@ -101,13 +101,13 @@ pub(super) enum Tool {
 /// Grid colour for a definition kind: the canvas scheme's grid on a footprint's board canvas and
 /// the schematic grid colour on a symbol's canvas, matching the workspaces that use them.
 pub(crate) fn grid_ink(kind: Kind) -> egui::Color32 {
-    if kind == Kind::Footprint { pcbcraft_chrome::canvas_scheme::active().grid } else { Tokens::plain().canvas_grid }
+    if kind == Kind::Footprint { pcbcraft_chrome::canvas_scheme::active().grid } else { Tokens::drawing().canvas_grid }
 }
 
 /// Vertex and resize handle colour for a definition kind: the canvas scheme's selection colour
-/// on a footprint, the plain accent on a symbol, which the PCB scheme never recolours.
+/// on a footprint, the drawing accent on a symbol, which the PCB scheme never recolours.
 pub(super) fn handle_color(kind: Kind) -> egui::Color32 {
-    if kind == Kind::Footprint { pcbcraft_chrome::canvas_scheme::active().selection } else { Tokens::plain().accent }
+    if kind == Kind::Footprint { pcbcraft_chrome::canvas_scheme::active().selection } else { Tokens::drawing().accent }
 }
 
 /// Use the existing drawing-tool glyphs in Browser rows, without deriving identity from labels.
@@ -808,7 +808,7 @@ impl Document {
             self.user_artwork_paths = Some((revision, paths));
         }
         let assembly_label = self.assembly_label_preview(&item);
-        let t = Tokens::plain();
+        let t = Tokens::drawing();
         // The bar counts as a card: pointer input and Fit stay clear of it. A drawing has no Zoom
         // to selection, so the bar steps the zoom and fits.
         let cards = [&covered[..], &self.host_cards].concat();
@@ -1682,7 +1682,7 @@ fn pin_type_label_extent(ui: &Ui, primitive: &Primitive) -> Option<[Point; 2]> {
 /// numbers. Pins without a native lead have no direction to follow and are skipped, as are
 /// labels too small to read at the current zoom.
 fn paint_pin_type_labels(painter: &egui::Painter, shown: &[(Option<u64>, &Primitive, bool)], camera: &crate::canvas_camera::Camera, area: Rect) {
-    let color = Tokens::plain().accent;
+    let color = Tokens::drawing().accent;
     let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
     for (_, primitive, _) in shown {
         let Primitive::Pin { at, electrical_type, appearance: Some(appearance), .. } = primitive else { continue };
@@ -1712,7 +1712,7 @@ fn paint(
     fills: &LetteringFills<'_>,
     footprint: bool,
 ) {
-    let t = Tokens::plain();
+    let t = Tokens::drawing();
     let at = |point| camera.screen(point, area);
     let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
     let stroke = authoring::ink_stroke();
