@@ -61,6 +61,105 @@ fn continuation(record: &Record, targets: &[usize], after: &Graph) -> Option<usi
     if fallbacks.len() == 1 { fallbacks.first().copied() } else { None }
 }
 
+/// Report whether a derived network carries an authored name or explicit non-terminal anchor
+/// (label or hierarchical port), separating named rails and labelled nets from anonymous
+/// pin-only networks. Canonical anchor ordering puts labels and ports before terminals, so
+/// inspecting the first anchor is constant-time.
+fn is_named_network(network: &Network) -> bool {
+    !network.names.is_empty() || network.anchors.first().is_some_and(|anchor| anchor.kind != AnchorKind::Terminal)
+}
+
+/// Collect persistent net IDs referenced by differential pairs, unresolved ambiguity choices or
+/// board objects in `before`, so an unnamed network carrying such references is never treated as
+/// a disposable anonymous network during merge reconciliation.
+fn collect_referenced_ids(before: &Project, registry: &Registry, old_scope: Scope) -> BTreeSet<Uuid> {
+    let mut ids = BTreeSet::new();
+    for pair in registry.pairs.iter() {
+        ids.insert(pair.positive);
+        ids.insert(pair.negative);
+    }
+    for record in registry.records.iter() {
+        if let State::Ambiguous { branches, .. } = &record.state {
+            ids.extend(branches.iter().copied());
+        }
+    }
+    for zone in &before.board.zones {
+        ids.insert(zone.net);
+    }
+    for via in &before.board.vias {
+        if let Some(address) = &via.net_assignment
+            && address.project == before.id
+            && address.scope == old_scope
+        {
+            ids.insert(address.net);
+        }
+    }
+    for group in before.board.matching_groups.iter() {
+        for member in &group.members {
+            let crate::board::matching_groups::Member::Net { net } = member;
+            ids.insert(*net);
+        }
+    }
+    ids
+}
+
+/// Shared read-only inputs for deciding whether a reconciled network retains an existing source ID.
+struct RetainContext<'a> {
+    old: &'a Graph,
+    by_source: &'a BTreeMap<usize, Record>,
+    chosen: &'a BTreeMap<Uuid, Option<usize>>,
+    before: &'a Project,
+    registry: &'a Registry,
+    old_scope: Scope,
+    referenced_ids: Option<BTreeSet<Uuid>>,
+}
+
+impl<'a> RetainContext<'a> {
+    /// Choose the surviving source identity for `after_index`, or `None` when the network must
+    /// receive a fresh identity.
+    ///
+    /// A single parent retains its ID whenever `chosen` selects `after_index` as its continuation.
+    /// When multiple parents join, an existing named net still retains its ID if it is the sole
+    /// named parent, `chosen` selects `after_index` as its continuation, and every other parent is
+    /// an unnamed network without authored net intent, class bindings, appearance overrides or
+    /// external references (pairs, ambiguity branches, zones, explicit vias or matching groups).
+    /// Joins between two named nets, two unnamed nets, or any unnamed net with authored state
+    /// remain real merges and receive a fresh ID with lineage to all sources.
+    fn source(&mut self, after_index: usize, parents: &[usize]) -> Option<&'a Record> {
+        if let &[source] = parents {
+            return self.by_source.get(&source).filter(|record| self.chosen.get(&record.id) == Some(&Some(after_index)));
+        }
+        if parents.len() < 2 {
+            return None;
+        }
+        let mut named_parent = None;
+        for &source in parents {
+            if is_named_network(&self.old.networks[source]) {
+                if named_parent.is_some() {
+                    return None;
+                }
+                named_parent = Some(source);
+            }
+        }
+        let named_source = named_parent?;
+        let candidate = self.by_source.get(&named_source).filter(|record| self.chosen.get(&record.id) == Some(&Some(after_index)))?;
+        for &source in parents {
+            if source == named_source {
+                continue;
+            }
+            let Some(other) = self.by_source.get(&source) else { continue };
+            if !other.class_bindings.is_empty() || !other.authored_intent.is_empty() || other.appearance.is_some() {
+                return None;
+            }
+            let referenced = self.referenced_ids.get_or_insert_with(|| collect_referenced_ids(self.before, self.registry, self.old_scope));
+            if referenced.contains(&other.id) {
+                return None;
+            }
+        }
+        Some(candidate)
+    }
+}
+
 /// Keep deterministic unique references without storing any endpoint membership on a record.
 fn unique(ids: impl IntoIterator<Item = Uuid>) -> Vec<Uuid> {
     ids.into_iter().collect::<BTreeSet<_>>().into_iter().collect()
@@ -269,6 +368,11 @@ impl Project {
     /// effective appearance of their contributing sources; conflicting overrides resolve to the
     /// lowest source UUID (see [`inherited_appearance`]).
     ///
+    /// Joining one or more anonymous, unauthored networks (no authored name, class bindings,
+    /// authored intent, appearance override or external pair/ambiguity/board references) into a
+    /// single named net whose chosen continuation is the resulting network retains that named
+    /// net's persistent ID and retires the absorbed anonymous records as merged into it.
+    ///
     /// Board zones and explicit via assignments on an identity this edit retires with a unique
     /// active successor (a merge or an explicit ambiguity resolution) follow that successor in
     /// the same transaction; ambiguous and removed identities keep their references for review.
@@ -375,14 +479,12 @@ impl Project {
         let mut assigned = vec![None; after.networks.len()];
         let mut capture = None;
         let mut last_number = registry.records.iter().filter_map(|record| record.generated_number).max().unwrap_or(0);
+        let mut retain =
+            RetainContext { old: &old, by_source: &by_source, chosen: &chosen, before, registry: &registry, old_scope, referenced_ids: None };
         for (index, network) in after.networks.iter().enumerate().filter(|(_, n)| n.meaningful()) {
             let parents = &sources[index];
             let persistent = parents.iter().any(|source| by_source.contains_key(source));
-            let retained = if parents.len() == 1 {
-                parents.first().and_then(|source| by_source.get(source)).filter(|r| chosen.get(&r.id) == Some(&Some(index)))
-            } else {
-                None
-            };
+            let retained = retain.source(index, parents);
             let mut record = if let Some(retained) = retained {
                 network.retained(retained).map_err(CommandError::InvalidParams)?
             } else {

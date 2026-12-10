@@ -167,7 +167,11 @@ group, require type-specific reconciliation. Unknown constraint types cannot
 be copied automatically. The implementation rule contract must specify and test inheritance
 per property; no implementation may blanket-copy every binding or discard it.
 
-A merge receives a fresh ID with lineage to its sources. Equal/shareable class
+Joining one or more unnamed networks without authored net intent, class bindings,
+appearance overrides or external pair, ambiguity or board references into a single
+named net whose chosen continuation is the resulting network retains that named
+net's persistent ID and retires the absorbed records as merged into it. Otherwise,
+a merge receives a fresh ID with lineage to its sources. Equal/shareable class
 bindings reconcile without a user task, and unclassified connectivity does not
 by itself conflict with an existing class. Conflicting explicit classes or
 non-combinable constraints remain unresolved, with their source assignments

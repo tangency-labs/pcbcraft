@@ -105,9 +105,12 @@ or a canonical replacement on the unique meaningful continuation.
 
 An anchored split keeps the source UUID on its selected continuation and gives
 other meaningful branches fresh UUIDs. Missing/distributed anchor evidence records
-an ambiguity. A merge of meaningful networks receives a fresh UUID, with lineage
-to persistent or snapshot-qualified derived sources. A bare new pin is not a
-second source. No remaining meaningful network retires the identity without
+an ambiguity. Joining unnamed networks without authored net intent, class bindings, appearance
+overrides or external pair, ambiguity or board references into a single named net
+whose chosen continuation is the resulting network keeps the named net's UUID and
+retires the absorbed records as merged into it. Any other merge of meaningful
+networks receives a fresh UUID, with lineage to persistent or snapshot-qualified
+derived sources. A bare new pin is not a second source. No remaining meaningful network retires the identity without
 promoting orphan geometry. Later edits keep ambiguity branch references current;
 resolving an ambiguity is explicit stored state.
 
