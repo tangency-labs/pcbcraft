@@ -14,6 +14,7 @@ use pcbcraft_engine::{
     board::Pad,
     catalog,
     command_api::{self, CAPABILITIES, COMMAND_API_VERSION, DEPRECATIONS, Deprecation, catalog_revision},
+    command_rank::usage_rank,
     error_codes::ErrorCode,
     persistence::Encoding,
     schematic::Terminal,
@@ -78,13 +79,19 @@ pub struct Catalog {
     metadata: Value,
     revision: String,
     index: HashMap<String, usize>,
+    /// Each descriptor's static usage rank, in discovery order.
+    ranks: Vec<Option<u32>>,
+    /// Descriptor positions, most used first.
+    by_rank: Vec<usize>,
     /// How long computing `revision` took, in nanoseconds, until a timed call takes it.
     hash_ns: AtomicU64,
 }
 
 impl Catalog {
     /// Index `commands`, a discovery array (anything else is an empty catalog, as discovery has
-    /// always read it), and compute its revision. A repeated ID resolves to its first entry.
+    /// always read it), compute its revision and attach each entry's static usage rank
+    /// ([`usage_rank`]). A repeated ID resolves to its first entry. Ranks sit beside the
+    /// descriptors, so neither the descriptors, their contracts nor the revision change.
     pub fn new(commands: Value, metadata: Value) -> Self {
         let commands = match commands {
             Value::Array(commands) => commands,
@@ -103,7 +110,22 @@ impl Catalog {
                 index.entry(id.to_owned()).or_insert(position);
             }
         }
-        Self { commands, metadata, revision, index, hash_ns }
+        let ranks: Vec<Option<u32>> = commands.iter().map(|command| command["id"].as_str().and_then(usage_rank)).collect();
+        let mut by_rank: Vec<usize> = (0..commands.len()).collect();
+        by_rank.sort_by_key(|&position| (ranks[position].unwrap_or(u32::MAX), position));
+        Self { commands, metadata, revision, index, ranks, by_rank, hash_ns }
+    }
+
+    /// The static usage rank of the descriptor at `position` in discovery order, from 1 (most
+    /// used), or `None` when it is unranked or out of range.
+    pub fn rank(&self, position: usize) -> Option<u32> {
+        self.ranks.get(position).copied().flatten()
+    }
+
+    /// Every descriptor's position in discovery order, most used first: ranked commands by rank,
+    /// then unranked ones in discovery order.
+    pub fn by_rank(&self) -> &[usize] {
+        &self.by_rank
     }
 
     /// The time hashing this catalog's revision took, the first time it is asked, and zero after:
