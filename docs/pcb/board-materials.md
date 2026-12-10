@@ -4,7 +4,7 @@ The engine stores project-local material definitions and their use in a uniform
 rigid stackup. `pcb.set_board_setup` validates and adopts the complete candidate
 with the caller's `expected_revision`, so construction, material references and
 dimensions change in one undo step. The command is shared by GUI and MCP.
-**Layout → Board → Board setup** or **Layers → Board setup…** opens the Craft settings
+**Layout → Board → Setup** or **Layers → Board setup…** opens the Craft settings
 form with Board editor layers, Physical stackup, Materials, Silkscreen and Profiles pages.
 
 Copper count accepts every even number from 2 through 64, including initial setup
@@ -41,8 +41,11 @@ and creates a distinct revision; choosing that revision for a dielectric is expl
 Saving a material only stages it in the form. Apply commits the entire board draft
 and Cancel discards it.
 No electrical value, supplier property or manufacturing qualification is inferred.
-Impedance calculations and manufacturing-profile/rule editors remain follow-up work.
-Portable manufacturer/process profiles are a separate planned resource; see
+Impedance calculations and manufacturing-profile/rule editors remain follow-up work;
+the stackup can already record the [solder mask](#solder-mask-entries) such a
+calculation needs.
+The standalone [fabrication profile document and codec](../formats/fabrication-profiles.md)
+are available. Attaching, adopting and pinning profiles on a board remain planned. See
 [project settings and fabrication profiles](../design/pcb-representation.md#project-settings-and-fabrication-profiles)
 for their import, pinning and update contract.
 
@@ -262,11 +265,60 @@ and keep roles and the board thickness. The Board setup form edits copper roles
 and preserves base copper, copper thickness qualifiers and finished board thickness
 when applying other edits.
 
+## Solder mask entries
+
+The stackup can record the solder mask over the front and back copper as surface
+dielectric entries, `stackup.front_solder_mask` and `stackup.back_solder_mask`.
+They describe the coating for calculations that read the stackup, such as a coated
+microstrip estimate. They are not strata, so the copper/dielectric alternation,
+the laminate total and **Fit unlocked dielectrics** ignore them. Mask openings,
+expansions, mask artwork and fabrication output are unchanged.
+
+| Field | Meaning and supported range |
+| --- | --- |
+| `thickness_nm` | Required. Nominal finished thickness of that side's mask as its source states it, 1 nm–100 mm |
+| `dk_millionths` | Required. Relative permittivity in millionths, above 1,000,000 and at most 1,000,000,000 (Dk above 1, at most 1000) |
+| `df_millionths` | Optional loss tangent in millionths, 0–1,000,000 (Df 0–1) |
+| `material` | Optional descriptive label, 1–80 characters; it does not resolve a material definition |
+| `source` | Optional `document`, `revision` and `locator`, with the same rules as material sources |
+
+For example, a 20 µm mask with Dk 3.8 and Df 0.02 is `{"thickness_nm":20000,
+"dk_millionths":3800000,"df_millionths":20000}`. An omitted entry means the mask is
+unknown; it never means zero thickness or a default Dk. Explicit nulls, unknown
+fields, a nonpositive thickness, Dk at or below 1 and a negative or oversized Df are
+refused. A source documents provenance and does not certify a value; record the
+measurement frequency or conditions in it when they are known.
+
+Mask is usually thinner over a trace than over the laminate beside it. One nominal
+value per side is stored; a calculation that reads it, such as a coated microstrip
+estimate, states which coating height it assumes.
+
+The Physical stackup page shows **Front solder mask** and **Back solder mask** cards
+below the selected layer's details, each with **Thickness**, **Dk**, **Loss tangent**,
+**Material** and **Source** fields. The thickness field shows the current display unit
+beside it, and a bare number is read in that unit. Empty fields show a dimmed example,
+such as `e.g. 0.020` or `e.g. 3.8`; the example is never stored. Leave every field blank
+to keep a side unknown; a side with any value needs both a thickness and a Dk from the
+fabricator before Apply. The form edits
+the source document text. It keeps a source revision or locator set through the
+command while that text is unchanged, and drops both when the document text changes.
+Each field publishes a live target
+`board_setup:stackup:solder_mask:<front|back>:<thickness|dk|df|material|source>`.
+Copper-count changes, starting stackups and dielectric fitting keep both entries.
+Importing a setup profile replaces them with the profile's, so a profile without a
+mask clears them. `BoardSetup::solder_mask(side)` reads an entry in the engine, and
+inspection reports them under `board.setup.stackup`.
+
 ## Persistence and limits
 
 Saves use the [current board format](../formats/native-project-storage.md#current-board-records)
 for all supported stackups, including those with materials, copper roles,
-thickness qualifiers, and thermal or insulation reports. Embedded material
+thickness qualifiers, and thermal or insulation reports. A stackup with a solder
+mask entry saves as `pcbcraft-board/72` (`pcbcraft-board/79` with a copper zone
+on several layers, `pcbcraft-board/75` when a zone also sets a fill minimum
+width), so an older build reports the board as
+saved by a newer release instead of failing on an unknown field; clearing both
+entries returns the board to its earlier format. Embedded material
 definitions resolve without the source library. Each material revision and
 dielectric gap has a stable record line, with ordered plies nested within
 their gap. Unknown fields, unresolved pins and duplicate JSON keys fail
@@ -325,8 +377,8 @@ an opening on the same face. The checker uses the resolved opening geometry,
 including mask expansions, explicit aperture overrides and mask artwork.
 
 The Profiles page exports named `.pcsetup.json` snapshots as
-`pcbcraft-setup-profile/6`. Stack extensions, thermal and insulation reports,
-and named layer groups are optional. Clearing those records keeps the same
+`pcbcraft-setup-profile/6`. Stack extensions, solder mask entries, thermal and
+insulation reports, and named layer groups are optional. Clearing those records keeps the same
 format. The reader still accepts historical profiles /1, /2, /3 and /5 under
 their original rules.
 

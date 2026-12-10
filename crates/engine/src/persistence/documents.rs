@@ -45,6 +45,9 @@ pub const MAX_DOCUMENTS_BYTES: usize = 48 * 1024 * 1024;
 pub const MAX_DOCUMENTS: usize = 4096;
 /// The sole project entry-point version emitted by the native writer.
 pub const CURRENT_PROJECT_FORMAT: &str = "pcbcraft-project/68";
+/// The current vocabulary plus registered project assembly variants. Written only when a variant
+/// exists, so projects without variants keep project/68 and their bytes.
+pub const VARIANT_PROJECT_FORMAT: &str = "pcbcraft-project/69";
 const PRE_INTENT_PROJECT_FORMAT: &str = "pcbcraft-project/63";
 const PRE_RECIPE_PROJECT_FORMAT: &str = "pcbcraft-project/61";
 const PRE_APPEARANCE_PROJECT_FORMAT: &str = "pcbcraft-project/62";
@@ -91,6 +94,11 @@ const PAGE_SHEET_FORMAT: &str = "pcbcraft-sheet/9";
 /// Current sheet write format. Raw snapshots may omit paper until opened for editing.
 pub const CURRENT_SHEET_FORMAT: &str = "pcbcraft-sheet/10";
 pub(super) const SHEET_PIN_FORMAT: &str = "pcbcraft-sheet/11";
+/// Sheet format 14: format 11 plus text notes with line breaks. Written only when a sheet has
+/// a multi-line note, so sheets with single-line notes keep their format 10 or 11 bytes and
+/// stay readable by builds that know only those; older builds refuse a multi-line note by
+/// version. (Formats 12 and 13 are reserved for wire locks, #1055, and drawings, #1104.)
+pub(super) const MULTILINE_SHEET_FORMAT: &str = "pcbcraft-sheet/14";
 const MIRROR_SHEET_FORMAT: &str = "pcbcraft-sheet/6";
 const TEXT_LAYOUT_FORMAT: &str = "pcbcraft-sheet/5";
 const FIELDS_SHEET_FORMAT: &str = "pcbcraft-sheet/4";
@@ -132,6 +140,33 @@ pub(crate) const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
 /// Format 67 vocabulary plus via protection on a via or as the board default. Written only
 /// when protection is present, so boards without it keep their earlier format.
 pub(crate) const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
+/// Format 68 vocabulary plus a zone fill minimum width. Written only when a zone sets one and the
+/// board has no record that needs format 70, 71 or 72, so boards without one keep their earlier
+/// format.
+pub(crate) const ZONE_MIN_WIDTH_BOARD_FORMAT: &str = "pcbcraft-board/69";
+/// Format 68 vocabulary plus zones filled on several copper layers (a `layers` list). Written
+/// only when such a zone exists, so boards whose zones each have one layer keep their earlier
+/// format and bytes. Zone minimum widths are refused.
+pub(crate) const MULTI_LAYER_ZONE_BOARD_FORMAT: &str = "pcbcraft-board/70";
+/// Format 68 vocabulary plus authored length-matching groups; every zone keeps one layer and zone
+/// minimum widths are refused.
+pub(crate) const MATCHING_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/71";
+/// Format 79 vocabulary (matching groups, solder mask entries and multi-layer zones each
+/// optional) plus zone fill minimum widths. Written only when a zone sets a minimum width and the
+/// board also has a zone on several copper layers, matching groups or a solder mask entry (the
+/// records that need format 70, 71 or 72), so boards with a minimum width alone keep format 69.
+/// Format 75 requires a minimum width and at least one of those records.
+pub(crate) const MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/75";
+/// Format 71 vocabulary (with matching groups optional) plus `front_solder_mask` or
+/// `back_solder_mask` in `setup.stackup`. Written only when the stackup records either entry, so
+/// boards without one keep their earlier format. Formats 59 through 71 still read the entries
+/// written before this format. Zone minimum widths are refused.
+pub(crate) const SOLDER_MASK_BOARD_FORMAT: &str = "pcbcraft-board/72";
+/// Format 72 vocabulary (matching groups and solder mask entries each optional) plus multi-layer
+/// zones. Written only for a board with a zone on several copper layers together with matching
+/// groups or a solder mask entry, so each feature alone keeps format 70, 71 or 72. Zone minimum
+/// widths are refused; a board that adds one moves to format 75.
+pub(crate) const MATCHING_MULTI_LAYER_BOARD_FORMAT: &str = "pcbcraft-board/79";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
@@ -174,7 +209,7 @@ pub fn document_format(bytes: &[u8]) -> Option<String> {
 /// are the caller's responsibility.
 pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> bool {
     let has_format = |path: &str, expected: &str| documents.get(path).and_then(|bytes| document_format(bytes)).as_deref() == Some(expected);
-    has_format(ENTRY_POINT, CURRENT_PROJECT_FORMAT)
+    has_format(ENTRY_POINT, project_write_format(snapshot))
         && snapshot.board_document_path().is_none_or(|path| {
             let format = board_write_format(&snapshot.board, || {
                 let mut placements = BoardPlacementFormat::default();
@@ -187,14 +222,36 @@ pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> b
         })
         && snapshot.instances_document_path().is_none_or(|path| has_format(&path, CURRENT_INSTANCES_FORMAT))
         && snapshot.sheets.iter().all(|sheet| {
-            let format = sheet_write_format(sheet.labels.iter().any(|label| label.parent_pin.is_some()));
+            let format = sheet_write_format(sheet.labels.iter().any(|label| label.parent_pin.is_some()), has_multiline_note(&sheet.texts));
             has_format(&format!("sheets/{}.json", sheet.sheet_id), format)
         })
 }
 
-/// Select the sheet writer generation from the presence of an authored parent-pin position.
-fn sheet_write_format(has_parent_pin: bool) -> &'static str {
-    if has_parent_pin { SHEET_PIN_FORMAT } else { CURRENT_SHEET_FORMAT }
+/// Select the entry-point writer generation: project/69 only while a variant exists.
+fn project_write_format(project: &Project) -> &'static str {
+    if project.assembly_variants().is_empty() { CURRENT_PROJECT_FORMAT } else { VARIANT_PROJECT_FORMAT }
+}
+
+/// The registered document of one variant, in the project's `variants` folder.
+fn variant_path(id: Uuid) -> String {
+    format!("variants/{id}.json")
+}
+
+/// Select the sheet writer generation: format 14 when the sheet has a multi-line note (it also
+/// carries parent-pin positions), else format 11 when a parent-pin position is authored, else 10.
+fn sheet_write_format(has_parent_pin: bool, has_multiline_note: bool) -> &'static str {
+    if has_multiline_note {
+        MULTILINE_SHEET_FORMAT
+    } else if has_parent_pin {
+        SHEET_PIN_FORMAT
+    } else {
+        CURRENT_SHEET_FORMAT
+    }
+}
+
+/// Whether any note holds a line break, which only sheet format 14 may carry.
+fn has_multiline_note(texts: &[crate::sheet_text::Text]) -> bool {
+    texts.iter().any(|text| text.text.contains('\n'))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -231,6 +288,8 @@ struct ProjectDocument {
     assembly_profiles: Option<crate::board::assembly_profile::Catalog>,
     #[serde(default, deserialize_with = "crate::board::output_recipe::stored_recipes")]
     output_recipes: Option<Vec<crate::board::output_recipe::Recipe>>,
+    #[serde(default, deserialize_with = "present")]
+    assembly_variants: Option<Vec<Uuid>>,
     sheets: Vec<SheetReference>,
     components: Vec<ComponentRecord<'static>>,
 }
@@ -276,7 +335,8 @@ impl ProjectDocument {
             | PRE_APPEARANCE_PROJECT_FORMAT
             | LEGACY_APPEARANCE_PROJECT_FORMAT
             | PRE_INTENT_PROJECT_FORMAT
-            | CURRENT_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | CURRENT_PROJECT_FORMAT
+            | VARIANT_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -483,6 +543,9 @@ struct BoardDocument {
     vias: Option<Vec<crate::board::track::Via>>,
     #[serde(default, deserialize_with = "super::present")]
     test_points: Option<Vec<crate::board::test_points::Record>>,
+    /// Authored matching groups, written only under the matching-group board header.
+    #[serde(default, deserialize_with = "crate::board::matching_groups::stored_groups")]
+    matching_groups: Option<Vec<crate::board::matching_groups::MatchingGroup>>,
     footprints: Vec<Footprint>,
 }
 
@@ -491,6 +554,7 @@ pub fn is_document_path(path: &str) -> bool {
     if matches!(path, ENTRY_POINT | "board.json" | LIFECYCLE_PATH)
         || layout::is_board_path(path)
         || layout::is_instances_path(path)
+        || layout::is_variant_path(path)
         || super::assets::is_asset_path(path)
     {
         return true;
@@ -549,9 +613,32 @@ pub fn is_document_path(path: &str) -> bool {
 /// and assembly profile adoptions. Earlier headers refuse via intent.
 /// Board format 25 requires a thermal/insulation material report and accepts assigned vias,
 /// assembly profiles and extended stack fields optionally. Earlier headers refuse the reports.
+/// Board format 72 accepts every format 71 record, with matching groups optional, and requires
+/// a front or back solder mask entry; formats 59 through 68 and 71 also accept the entries, as
+/// saved before format 72 existed.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
+    // Project/69 is the current vocabulary plus a required, nonempty variant registry.
+    let variant_ids = match (project.format == VARIANT_PROJECT_FORMAT, project.assembly_variants.take()) {
+        (true, Some(ids)) if !ids.is_empty() => {
+            // Bound the registry before any variant document is decoded for it.
+            if ids.len() > crate::board::assembly::variants::MAX_VARIANTS || ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+                return Err(format!(
+                    "{ENTRY_POINT}: assembly_variants lists at most {} distinct IDs in ascending order.",
+                    crate::board::assembly::variants::MAX_VARIANTS
+                ));
+            }
+            project.format = CURRENT_PROJECT_FORMAT.into();
+            ids
+        }
+        (false, None) => Vec::new(),
+        _ => {
+            return Err(format!(
+                "{ENTRY_POINT}: assembly_variants requires {VARIANT_PROJECT_FORMAT} and a nonempty list; {VARIANT_PROJECT_FORMAT} requires it."
+            ));
+        }
+    };
     let mut compact_part_groups = project.format == COMPACT_PART_GROUP_PROJECT_FORMAT;
     let current_format = project.format == CURRENT_PROJECT_FORMAT;
     let lifecycle = match documents.get(LIFECYCLE_PATH) {
@@ -815,6 +902,19 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if !lifecycle.is_empty() {
         used.insert(LIFECYCLE_PATH.to_owned());
     }
+    let mut assembly_variants = Vec::with_capacity(variant_ids.len());
+    for id in variant_ids {
+        let path = variant_path(id);
+        let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing assembly variant document"))?;
+        refuse_newer_tag(&path, bytes, crate::board::assembly::variants::FORMAT)?;
+        let variant = crate::board::assembly::variants::Variant::decode(bytes).map_err(|error| format!("{path}: {error}"))?;
+        if variant.id != id {
+            return Err(format!("{path}: variant identity does not match {ENTRY_POINT}"));
+        }
+        assembly_variants.push(variant);
+        used.insert(path);
+    }
+    crate::board::assembly::variants::validate(&assembly_variants).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
     let instance_records = if occurrences {
         match (project_instances_path(&documents[ENTRY_POINT])?, project.schematic_instances.clone()) {
             (Some(path), None) => {
@@ -937,14 +1037,22 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     for reference in &project.sheets {
         let mut sheet: SheetDocument = parse_versioned(documents, &reference.file)?;
         let explicit_pins = sheet.format == SHEET_PIN_FORMAT;
-        let current = explicit_pins || sheet.format == CURRENT_SHEET_FORMAT;
+        let multiline = sheet.format == MULTILINE_SHEET_FORMAT;
+        let current = explicit_pins || multiline || sheet.format == CURRENT_SHEET_FORMAT;
         let has_pin_positions = sheet.labels.as_ref().is_some_and(|labels| labels.iter().any(|label| label.parent_pin.is_some()));
-        if explicit_pins != has_pin_positions {
-            return Err(format!("{}: explicit parent pin positions require sheet format 11, and format 11 requires a position", reference.file));
-        }
         // Notes are an optional record of the current formats; the writer omits an empty one.
         if sheet.texts.as_ref().is_some_and(|texts| !current || texts.is_empty()) {
-            return Err(format!("{}: text notes require sheet format 10 or 11 and at least one note", reference.file));
+            return Err(format!("{}: text notes require sheet format 10, 11 or 14 and at least one note", reference.file));
+        }
+        // Line breaks have their own format so older builds refuse them by version.
+        if multiline != sheet.texts.as_deref().is_some_and(has_multiline_note) {
+            return Err(format!("{}: multi-line text notes require sheet format 14, and format 14 requires one", reference.file));
+        }
+        if !multiline && explicit_pins != has_pin_positions {
+            return Err(format!(
+                "{}: explicit parent pin positions require sheet format 11 or 14, and format 11 requires a position",
+                reference.file
+            ));
         }
         match (sheet.format.as_str(), sheet.labels.is_some(), sheet.subsheets.is_some(), sheet.net_labels.is_some()) {
             (SHEET_FORMAT, false, false, false)
@@ -955,7 +1063,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             | (MIRROR_SHEET_FORMAT, true, true, true)
             | (GENERATED_SHEET_FORMAT, true, true, true)
             | (WIRE_END_SHEET_FORMAT, true, true, true)
-            | (PAGE_SHEET_FORMAT | CURRENT_SHEET_FORMAT | SHEET_PIN_FORMAT, true, true, true) => {}
+            | (PAGE_SHEET_FORMAT | CURRENT_SHEET_FORMAT | SHEET_PIN_FORMAT | MULTILINE_SHEET_FORMAT, true, true, true) => {}
             _ => return Err(format!("{}: incompatible sheet format and hierarchy fields", reference.file)),
         }
         if !current
@@ -1086,6 +1194,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         assembly_profiles: Arc::default(),
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
+        assembly_variants: Arc::default(),
         part_groups: Arc::default(),
         part_group_memberships: Arc::default(),
         prefer_compact_part_groups: compact_part_groups,
@@ -1180,6 +1289,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             vias: None,
             arcs: None,
             test_points: None,
+            matching_groups: None,
             teardrops: None,
             baseline: None,
             footprints: vec![],
@@ -1188,11 +1298,36 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let supports_via_protection = board.format == VIA_PROTECTION_BOARD_FORMAT;
+    // Format 72 adds only solder mask entries, checked once the setup is decoded below; it
+    // accepts every format 71 record, including matching groups, without requiring one. Format
+    // 75 is the format 79 vocabulary plus zone minimum widths and needs groups, a solder mask
+    // entry or a multi-layer zone. Format 79 accepts the format 72 records plus multi-layer zones;
+    // it requires matching groups or a mask entry, checked with the masks below. Format 70 and
+    // older refuse matching groups.
+    let min_width_format = board.format == MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT;
+    let matching_multi_layer_format = board.format == MATCHING_MULTI_LAYER_BOARD_FORMAT;
+    let both_format = min_width_format || matching_multi_layer_format;
+    let has_matching_groups = board.matching_groups.is_some();
+    let solder_mask_format = board.format == SOLDER_MASK_BOARD_FORMAT;
+    let matching_group_format = board.format == MATCHING_GROUP_BOARD_FORMAT;
+    if (matching_group_format && board.matching_groups.is_none())
+        || (!matching_group_format && !solder_mask_format && !both_format && board.matching_groups.is_some())
+    {
+        return Err("board.json: matching_groups require board format 71, 72, 75 or 79, and format 71 requires matching_groups".into());
+    }
+    // Formats 69 and 75 require a zone minimum width; every other format refuses one.
+    let zone_min_width_format = board.format == ZONE_MIN_WIDTH_BOARD_FORMAT || min_width_format;
+    let supports_zone_min_width = zone_min_width_format;
+    // Formats 70 and 79 require a zone on several copper layers; format 75 also accepts one.
+    let multi_layer_zone_format = matching_multi_layer_format || board.format == MULTI_LAYER_ZONE_BOARD_FORMAT;
+    let supports_multi_layer_zones = multi_layer_zone_format || min_width_format;
+    let via_protection_format = board.format == VIA_PROTECTION_BOARD_FORMAT;
+    let supports_via_protection =
+        supports_zone_min_width || supports_multi_layer_zones || solder_mask_format || matching_group_format || via_protection_format;
     let has_via_protection =
         board.via_protection.is_some() || board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.protection.is_some()));
-    if supports_via_protection != has_via_protection {
-        return Err("board.json: via protection requires board format 68, and format 68 requires a via protection or board default".into());
+    if (via_protection_format && !has_via_protection) || (!supports_via_protection && has_via_protection) {
+        return Err("board.json: via protection requires board format 68 or later, and format 68 requires a via protection or board default".into());
     }
     let windowed_paste = board.format == WINDOWED_PASTE_BOARD_FORMAT;
     let has_windowed_paste =
@@ -1548,7 +1683,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            VIA_PROTECTION_BOARD_FORMAT
+            MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
+            | MATCHING_MULTI_LAYER_BOARD_FORMAT
+            | SOLDER_MASK_BOARD_FORMAT
+            | MATCHING_GROUP_BOARD_FORMAT
+            | MULTI_LAYER_ZONE_BOARD_FORMAT
+            | ZONE_MIN_WIDTH_BOARD_FORMAT
+            | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
@@ -1564,7 +1705,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            VIA_PROTECTION_BOARD_FORMAT
+            MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
+            | MATCHING_MULTI_LAYER_BOARD_FORMAT
+            | SOLDER_MASK_BOARD_FORMAT
+            | MATCHING_GROUP_BOARD_FORMAT
+            | MULTI_LAYER_ZONE_BOARD_FORMAT
+            | ZONE_MIN_WIDTH_BOARD_FORMAT
+            | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
@@ -1638,6 +1785,22 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (MATERIAL_BOARD_FORMAT, Some(value)) => Some(decode_setup(&value, false)?),
         _ => return Err(format!("board.json: unsupported board format or incompatible setup: {}", board.format)),
     };
+    // Formats 59 through 71 keep reading the solder mask entries saved before format 72 existed;
+    // the next save moves such a board to format 72, 79 with a multi-layer zone, or 75 with a zone
+    // minimum width. Format 72 itself requires an entry, and format 79 requires an entry or
+    // matching groups.
+    let has_solder_mask = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
+    if (!has_island_policy && has_solder_mask) || (solder_mask_format && !has_solder_mask) {
+        return Err(format!(
+            "board.json: solder mask stackup entries require board format {CURRENT_BOARD_FORMAT} or later, and format 72 requires a front or back solder mask entry"
+        ));
+    }
+    // Format 79 is written only when a multi-layer zone shares the board with records that need
+    // format 71 or 72; a multi-layer zone alone belongs in format 70. Format 75's requirement
+    // depends on the zones and is checked once they are decoded.
+    if matching_multi_layer_format && !has_solder_mask && !has_matching_groups {
+        return Err("board.json: board format 79 requires matching_groups or a front or back solder mask entry".into());
+    }
     let relations = board
         .relations
         .as_deref()
@@ -1927,6 +2090,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     project_data.parameters = Arc::new(project_parameters);
     project_data.assembly_profiles = Arc::new(profile_catalog);
     project_data.output_recipes = Arc::new(output_recipes);
+    project_data.assembly_variants = Arc::new(assembly_variants);
     if let Some(records) = instance_records {
         project_data.install_sheet_instances(records)?;
     }
@@ -1942,8 +2106,20 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         .zones
         .unwrap_or_default()
         .iter()
-        .map(|zone| decode_zone(zone, has_island_policy, supports_zone_holes))
+        .map(|zone| decode_zone(zone, has_island_policy, supports_zone_holes, supports_zone_min_width, supports_multi_layer_zones))
         .collect::<Result<Vec<_>, _>>()?;
+    let format_number = &board.format["pcbcraft-board/".len()..];
+    if zone_min_width_format && zones.iter().all(|zone| zone.options.min_width_nm == 0) {
+        return Err(format!("board.json: board format {format_number} requires a zone minimum width"));
+    }
+    if multi_layer_zone_format && zones.iter().all(|zone| zone.layers.len() < 2) {
+        return Err(format!("board.json: board format {format_number} requires a zone on several copper layers"));
+    }
+    // Format 75 is written only when a zone minimum width shares the board with records that
+    // need format 70, 71 or 72; a minimum width alone belongs in format 69.
+    if min_width_format && !has_solder_mask && !has_matching_groups && zones.iter().all(|zone| zone.layers.len() < 2) {
+        return Err("board.json: board format 75 requires matching_groups, a solder mask entry or a zone on several copper layers".into());
+    }
     if board.format == ZONE_HOLES_BOARD_FORMAT && zones.iter().all(|zone| zone.holes.is_empty()) {
         return Err("board.json: board format 63 requires an authored zone hole".into());
     }
@@ -1955,32 +2131,56 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     crate::board::padstack::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
     crate::board::footprint_rule_area::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
     crate::board::zones::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
+    if let Some(groups) = board.matching_groups {
+        Arc::make_mut(&mut project_data.board).matching_groups = Arc::new(groups);
+        crate::board::matching_groups::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
+    }
     validate_watermark(&project)?;
     Ok(project)
 }
 
 /// Check the stored field's presence before decoding the shared command/model record,
 /// whose default intentionally accepts omitted options from older boards and commands.
-fn decode_zone(raw: &serde_json::value::RawValue, has_island_policy: bool, supports_zone_holes: bool) -> Result<crate::board::zones::Zone, String> {
+/// A minimum width needs format 69 or 75 (`supports_min_width`) and is omitted, never stored
+/// as 0, when disabled. A `layers` list needs board format 70, 75 or 79 (`supports_multi_layer`);
+/// the shared record refuses it with fewer than two layers, so a one-layer zone has the single
+/// `layer` encoding only.
+fn decode_zone(
+    raw: &serde_json::value::RawValue,
+    has_island_policy: bool,
+    supports_zone_holes: bool,
+    supports_min_width: bool,
+    supports_multi_layer: bool,
+) -> Result<crate::board::zones::Zone, String> {
     #[derive(Deserialize)]
     struct ZonePolicy {
         #[serde(default, deserialize_with = "present")]
         holes: Option<Vec<serde_json::Value>>,
+        #[serde(default, deserialize_with = "present")]
+        layers: Option<serde_json::Value>,
         options: Policy,
     }
     #[derive(Deserialize)]
     struct Policy {
         #[serde(default, deserialize_with = "present")]
         remove_unconnected_islands: Option<bool>,
+        #[serde(default, deserialize_with = "present")]
+        min_width_nm: Option<i64>,
     }
     let policy: ZonePolicy = serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))?;
     if policy.holes.as_ref().is_some_and(|holes| !supports_zone_holes || holes.is_empty()) {
         return Err("board.json: zone holes require board format 63 and must be omitted when empty".into());
     }
+    if policy.layers.is_some() && !supports_multi_layer {
+        return Err("board.json: a zone layers list requires board format 70, 75 or 79".into());
+    }
     if has_island_policy != policy.options.remove_unconnected_islands.is_some() {
         return Err(format!(
             "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT} zone options and forbidden in earlier formats"
         ));
+    }
+    if policy.options.min_width_nm.is_some_and(|width| !supports_min_width || width == 0) {
+        return Err("board.json: a zone minimum width requires board format 69 or 75 and must be omitted when 0".into());
     }
     serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))
 }
@@ -2070,7 +2270,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = CURRENT_PROJECT_FORMAT;
+    const NEWEST: &'static str = VARIANT_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2084,14 +2284,14 @@ impl Versioned for InstancesDocument {
 }
 
 impl Versioned for SheetDocument {
-    const NEWEST: &'static str = SHEET_PIN_FORMAT;
+    const NEWEST: &'static str = MULTILINE_SHEET_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = VIA_PROTECTION_BOARD_FORMAT;
+    const NEWEST: &'static str = MATCHING_MULTI_LAYER_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2308,6 +2508,7 @@ pub struct DocumentsEncoder {
     profile_validation: crate::board::assembly_profile::CatalogValidation,
     profile_encoding: crate::board::assembly_profile::CatalogEncoding,
     board_rows: BoardRows,
+    matching_groups: MatchingGroupSteps,
 }
 
 /// Identical shared pins are reusable, but one immutable address cannot discard a different body.
@@ -2361,6 +2562,7 @@ impl DocumentsEncoder {
             profile_validation: crate::board::assembly_profile::CatalogValidation::default(),
             profile_encoding: crate::board::assembly_profile::CatalogEncoding::default(),
             board_rows: BoardRows::default(),
+            matching_groups: MatchingGroupSteps::default(),
         }
     }
 
@@ -2563,7 +2765,12 @@ impl DocumentsEncoder {
                     if !p.lifecycle.is_empty() {
                         self.documents.insert(LIFECYCLE_PATH.into(), p.lifecycle.encode()?);
                     }
-                    write!(self.bytes, "{{\n  \"format\": \"{CURRENT_PROJECT_FORMAT}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
+                    crate::board::assembly::variants::validate(p.assembly_variants())?;
+                    for variant in p.assembly_variants() {
+                        self.documents.insert(variant_path(variant.id), variant.encode()?);
+                    }
+                    let format = project_write_format(p);
+                    write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
                     let high_water = p.numeric_id_high_water.ok_or("missing numeric ID watermark")?;
                     writeln!(self.bytes, "  \"numeric_id_high_water\": {high_water},").map_err(|e| e.to_string())?;
@@ -2620,6 +2827,10 @@ impl DocumentsEncoder {
                             record(&mut self.bytes, &mut first, recipe)?;
                         }
                         self.bytes.extend_from_slice(b"\n  ],\n");
+                    }
+                    if !p.assembly_variants().is_empty() {
+                        let ids: Vec<_> = p.assembly_variants().iter().map(|variant| variant.id).collect();
+                        writeln!(self.bytes, "  \"assembly_variants\": {},", json(&ids)?).map_err(|e| e.to_string())?;
                     }
                     write_parameters(&mut self.bytes, &p.parameters)?;
                     write!(self.bytes, "  \"sheets\": {},\n  \"components\": [\n", json(&sheets)?).map_err(|e| e.to_string())?;
@@ -2988,9 +3199,16 @@ impl DocumentsEncoder {
                             self.bytes.write_all(b",\n").map_err(|error| error.to_string())?;
                         }
                         board_metadata_tail(&mut self.bytes, &self.project)?;
-                        self.phase = 30;
+                        // Boards without groups keep their Save step count.
+                        self.matching_groups = MatchingGroupSteps::default();
+                        self.phase = if self.project.board.matching_groups.is_empty() { 30 } else { BOARD_MATCHING_GROUPS };
                     }
                     // The embedded bytes count against the board limit even before the baseline is complete.
+                }
+                BOARD_MATCHING_GROUPS => {
+                    if self.matching_groups.step(&mut self.bytes, &self.project)? {
+                        self.phase = 30;
+                    }
                 }
                 30 => {
                     if self.board_rows.step(&mut self.bytes, &self.project.board)? {
@@ -3240,7 +3458,7 @@ impl DocumentsEncoder {
     /// Write the current sheet header and continue with its net labels.
     fn write_sheet_header(&mut self) -> Result<(), String> {
         self.cursor = 0;
-        let format = sheet_write_format(self.sheet_has_parent_pin);
+        let format = sheet_write_format(self.sheet_has_parent_pin, has_multiline_note(&self.project.sheets[self.sheet_cursor].texts));
         sheet_header(&mut self.bytes, &self.project.sheets[self.sheet_cursor], format)?;
         self.phase = 12;
         Ok(())
@@ -3293,6 +3511,7 @@ impl DocumentsEncoder {
 const SHEET_TEXTS: u8 = 41;
 const ASSET_PAYLOADS: u8 = 42;
 const BOARD_RELATIONS: u8 = 43;
+const BOARD_MATCHING_GROUPS: u8 = 44;
 const BOARD_FOOTPRINTS_AFTER_ASSIGNMENTS: &[u8] = b"  ],\n  \"footprints\": [\n";
 const DOCUMENT_END: &[u8] = b"  ]\n}\n";
 
@@ -3333,10 +3552,11 @@ const SIZE_HEADER: u8 = 2;
 const SIZE_RELATIONS: u8 = 3;
 const SIZE_BASELINE: u8 = 4;
 const SIZE_TAIL: u8 = 5;
-const SIZE_ROWS: u8 = 6;
-const SIZE_ASSIGNMENTS: u8 = 7;
-const SIZE_FOOTPRINTS: u8 = 8;
-const SIZE_DONE: u8 = 9;
+const SIZE_GROUPS: u8 = 6;
+const SIZE_ROWS: u8 = 7;
+const SIZE_ASSIGNMENTS: u8 = 8;
+const SIZE_FOOTPRINTS: u8 = 9;
+const SIZE_DONE: u8 = 10;
 
 /// Resumable native board document size check matching the Save writer byte-for-byte.
 ///
@@ -3344,9 +3564,9 @@ const SIZE_DONE: u8 = 9;
 /// ([`crate::board::zones::ZoneValidationSteps`]), one [`BoardChecks`] step, one
 /// [`BoardHeaderSteps`] step (the opening, one setup material, layer, stratum or layer group, or
 /// the setup closer), one board relation record or its closing framing, one
-/// [`crate::board::update::BaselineEncoding`] step, the metadata tail, one [`BoardRows`] step, or
-/// one assignment or footprint record. No unit serializes more than one board record. Dropping the
-/// check at any point cancels it cleanly.
+/// [`crate::board::update::BaselineEncoding`] step, the metadata tail, one matching group or the
+/// groups' closing framing, one [`BoardRows`] step, or one assignment or footprint record. No unit
+/// serializes more than one board record. Dropping the check at any point cancels it cleanly.
 pub(crate) struct BoardSizeCheck {
     bytes: BoardByteCounter,
     phase: u8,
@@ -3357,6 +3577,7 @@ pub(crate) struct BoardSizeCheck {
     format: Option<&'static str>,
     baseline: crate::board::update::BaselineEncoding,
     baseline_steps: usize,
+    groups: MatchingGroupSteps,
     rows: BoardRows,
     rows_steps: usize,
     cursor: usize,
@@ -3383,6 +3604,7 @@ impl BoardSizeCheck {
             format: None,
             baseline: crate::board::update::BaselineEncoding::default(),
             baseline_steps: 0,
+            groups: MatchingGroupSteps::default(),
             rows: BoardRows::default(),
             rows_steps: 0,
             cursor: 0,
@@ -3429,6 +3651,7 @@ impl BoardSizeCheck {
             .saturating_add(relations)
             .saturating_add(baseline)
             .saturating_add(1)
+            .saturating_add(MatchingGroupSteps::steps(board))
             .saturating_add(rows)
             .saturating_add(board.assignments.len())
             .saturating_add(board.footprints().len());
@@ -3516,7 +3739,18 @@ impl BoardSizeCheck {
                     }
                     board_metadata_tail(&mut self.bytes, project)?;
                     self.unit(&mut budget);
-                    self.phase = SIZE_ROWS;
+                    self.phase = SIZE_GROUPS;
+                }
+                SIZE_GROUPS => {
+                    if board.matching_groups.is_empty() {
+                        self.phase = SIZE_ROWS;
+                        continue;
+                    }
+                    let done = self.groups.step(&mut self.bytes, project)?;
+                    self.unit(&mut budget);
+                    if done {
+                        self.phase = SIZE_ROWS;
+                    }
                 }
                 SIZE_ROWS => {
                     let done = self.rows.step(&mut self.bytes, board)?;
@@ -3713,6 +3947,11 @@ impl BoardHeaderSteps {
                             write!(bytes, ",\n      \"{field}\": {value}").map_err(io)?;
                         }
                     }
+                    for (field, mask) in [("front_solder_mask", &stackup.front_solder_mask), ("back_solder_mask", &stackup.back_solder_mask)] {
+                        if let Some(mask) = mask {
+                            write!(bytes, ",\n      \"{field}\": {}", serde_json::to_string(mask).map_err(|e| e.to_string())?).map_err(io)?;
+                        }
+                    }
                     bytes.write_all(b"\n    }\n  },\n").map_err(io)?;
                     self.enter(HEADER_DONE);
                     return Ok(true);
@@ -3723,7 +3962,8 @@ impl BoardHeaderSteps {
     }
 }
 
-/// Emit the optional board fields after accepted history and before the streamed arrays.
+/// Emit the optional board fields after accepted history and before matching groups and the
+/// streamed arrays.
 fn board_metadata_tail(bytes: &mut impl Write, project: &Project) -> Result<(), String> {
     let board = &project.board;
     if let Some(rules) = &board.rules {
@@ -3747,6 +3987,50 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project) -> Result<(), 
         writeln!(bytes, "  \"via_protection\": \"{}\",", protection.as_str()).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Resumable writer for the optional `matching_groups` array, shared by Save and
+/// [`BoardSizeCheck`] so both produce the same bytes. Boards without groups write nothing,
+/// so they keep their bytes.
+#[derive(Default)]
+struct MatchingGroupSteps {
+    /// Index of the next group to write.
+    index: usize,
+    /// Whether the array has been opened.
+    opened: bool,
+    /// Record separator state for [`record`].
+    first: bool,
+}
+
+impl MatchingGroupSteps {
+    /// Units a board's groups take: one per group plus the closing framing, or none without groups.
+    fn steps(board: &crate::board::Board) -> usize {
+        if board.matching_groups.is_empty() { 0 } else { board.matching_groups.len().saturating_add(1) }
+    }
+
+    /// Write at most one group record and return `Ok(true)` once the array is closed, or at
+    /// once when the board has no groups. The first call validates every group against the net
+    /// registry and opens the array; the last call writes the closing framing. Errors leave the
+    /// writer where it stopped; the caller abandons the whole document.
+    fn step(&mut self, bytes: &mut impl Write, project: &Project) -> Result<bool, String> {
+        let groups = &project.board.matching_groups;
+        if groups.is_empty() {
+            return Ok(true);
+        }
+        if !self.opened {
+            crate::board::matching_groups::validate(project)?;
+            bytes.write_all(b"  \"matching_groups\": [\n").map_err(|error| error.to_string())?;
+            self.opened = true;
+            self.first = true;
+        }
+        if let Some(group) = groups.get(self.index) {
+            record(bytes, &mut self.first, group)?;
+            self.index += 1;
+            return Ok(false);
+        }
+        bytes.write_all(b"  ],\n").map_err(|error| error.to_string())?;
+        Ok(true)
+    }
 }
 
 /// Check zone, arc, teardrop, pad-stack and write-format facts before the header without visiting
@@ -3788,12 +4072,42 @@ impl BoardPlacementFormat {
 }
 
 /// Select the native writer's generation, newest first, so a board without the records a
-/// header needs keeps its earlier format and bytes. Via protection needs the newest header and a
-/// windowed pad override the one before it, so placement facts are always read; metered writers supply them from their existing
-/// footprint pass.
+/// header needs keeps its earlier format and bytes:
+///
+/// | Zone minimum width | Multi-layer zone | Matching groups | Solder mask entry | Format |
+/// |--------------------|------------------|-----------------|-------------------|--------|
+/// | yes                | yes              | any             | any               | 75     |
+/// | yes                | any              | yes             | any               | 75     |
+/// | yes                | any              | any             | yes               | 75     |
+/// | no                 | yes              | yes             | any               | 79     |
+/// | no                 | yes              | any             | yes               | 79     |
+/// | no                 | yes              | no              | no                | 70     |
+/// | no                 | no               | any             | yes               | 72     |
+/// | no                 | no               | yes             | no                | 71     |
+/// | yes                | no               | no              | no                | 69     |
+///
+/// Below those, via protection needs format 68 and a windowed pad override format 67, so
+/// placement facts are always read; metered writers supply them from their existing footprint
+/// pass.
 fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
     let placements = placement_format();
-    if board.via_protection.is_some() || board.vias.iter().any(|via| via.protection.is_some()) {
+    let min_width = board.zones.iter().any(|zone| zone.options.min_width_nm != 0);
+    let multi_layer_zone = board.zones.iter().any(|zone| zone.layers.len() > 1);
+    let has_solder_mask = board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
+    let has_groups = !board.matching_groups.is_empty();
+    if min_width && (multi_layer_zone || has_solder_mask || has_groups) {
+        MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
+    } else if multi_layer_zone && (has_solder_mask || has_groups) {
+        MATCHING_MULTI_LAYER_BOARD_FORMAT
+    } else if has_solder_mask {
+        SOLDER_MASK_BOARD_FORMAT
+    } else if has_groups {
+        MATCHING_GROUP_BOARD_FORMAT
+    } else if multi_layer_zone {
+        MULTI_LAYER_ZONE_BOARD_FORMAT
+    } else if min_width {
+        ZONE_MIN_WIDTH_BOARD_FORMAT
+    } else if board.via_protection.is_some() || board.vias.iter().any(|via| via.protection.is_some()) {
         VIA_PROTECTION_BOARD_FORMAT
     } else if placements.has_windowed_overrides {
         WINDOWED_PASTE_BOARD_FORMAT

@@ -43,6 +43,9 @@
 - M moves a selected whole wire or mixed group while disconnecting contacts to unselected objects
   and preserving internal connections/no-connect markers.
 - G and group dragging retain external connections.
+- Modify menu Align and Distribute line up or space selected symbols on the grid in one undo step,
+  moving ground stubs with their symbols, sliding T-junctions along rails and refusing connectivity
+  changes unless MCP allows them. See [align and distribute symbols](../schematic/align-distribute.md).
 - Drawing-bound overlap warnings with compact amber counts, reference tooltips and a right-click
   chooser for hidden symbols; agents read the same groups with
   [`schematic.check_overlaps`](../automation/board-commands.md#overlapping-symbols).
@@ -89,6 +92,8 @@
   before/after drawings and bend and crossing counts, and read-only `schematic.preview_wire_cleanup`
   with `schematic.clean_up_wires` in the engine and live/headless MCP: selected wires are redrawn
   between their unchanged endpoints around symbols, labels and other wires in one undo step.
+  Cleanup never makes the selection's weighted cost worse, except to leave a drawn shape or
+  pin, and both replies list the selected wires still through a symbol body or over a pin.
 
 ### Remaining scope
 
@@ -126,15 +131,17 @@
 ### Available
 
 - [`annotate.preview` and `annotate.apply`](../schematic/annotation.md) in the engine and live/headless MCP, with
-  sheet or project scope, lock-aware gap filling for placeholders, duplicate diagnostics, stale-token refusal and
-  one-step undo.
-- **Analyze → Annotate** [review](../schematic/annotation.md#review-in-the-editor) for the project or the current
-  sheet, listing proposed designators and duplicates and applying them as one undo step.
+  sheet, project or part-instance scope, Browser page order, selectable within-sheet traversal and part-center or
+  designator-anchor ordering, lock-aware gap filling or full renumbering of unlocked parts, per-sheet start numbers
+  and literal suffixes, start-collision and duplicate diagnostics, stale-token refusal and one-step undo.
+- **Analyze → Annotate** [review](../schematic/annotation.md#review-in-the-editor) for the project, the current
+  sheet or the parts selected on the canvas, with ordering, reference point, renumbering and per-sheet numbering controls, listing proposed designators
+  and diagnostics and applying them as one undo step.
 
 ### Remaining scope
 
-- Duplicate repair and full renumbering remain in
-  [#45](https://github.com/tangency-labs/pcbcraft/issues/45).
+- Sheet-set scope, duplicate repair, repeated block occurrences, ranges and board-position annotation
+  remain in [#45](https://github.com/tangency-labs/pcbcraft/issues/45).
 
 ## Sheet split
 
@@ -159,7 +166,8 @@
 The engine can produce a [vector schematic PDF](../manufacturing/schematic-pdf.md) of one sheet
 or all project sheets in hierarchy order, with searchable text at each sheet's
 saved paper size. A project PDF includes hierarchy bookmarks and internal
-sheet and net navigation links. There is no export action in the UI or MCP yet.
+sheet and net navigation links. Monochrome and colour print styles are
+independent of the editor theme. There is no export action in the UI or MCP yet.
 
 [Intentional no-connect markers](../schematic/no-connect-markers.md) attach to logical part
 terminals and open wire ends through Q, Capture and context actions. They follow
@@ -172,7 +180,8 @@ netlist and physical DRC findings. Marked targets block new wires and endpoint
 attachments through both GUI and MCP until the mark is removed; automatic wire
 hover/start is suppressed throughout their magnetic target area. The on-demand ERC report
 (**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs a shared rule registry whose
-only rule so far is this no-connect check; type-conflict/power-driver rules and incremental scheduling remain
+only rule so far is this no-connect check; the symmetric default [pin-type conflict table](../schematic/erc-pin-conflict-table.md)
+is defined as engine data, while per-net type-conflict/power-driver evaluation, project storage, GUI grid editing and incremental scheduling remain
 with #47/#245/#243.
 
 [Shared readable net names](../schematic/net-labels.md#generated-names-and-copper-labels)

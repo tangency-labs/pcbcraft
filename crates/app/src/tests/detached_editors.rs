@@ -2172,6 +2172,8 @@ fn erc_dialog_refuses_pcb_only_input_after_closing_its_source() {
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     assert_eq!(h.state().session.revision(), shown.revision);
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0));
+    assert!(h.state().session.next_undo_is_authored());
+    assert!(!h.state().session.available("edit.redo"));
 
     let app = h.state_mut();
     app.views.active.switch(Workspace::Schematic, &app.session);
@@ -2181,8 +2183,15 @@ fn erc_dialog_refuses_pcb_only_input_after_closing_its_source() {
         assert!(!h.get_by_label(action).accesskit_node().is_disabled(), "{action}");
     }
     click(&mut h, "Remove marker");
-    let session = &h.state().session;
-    assert_eq!(session.project().unwrap().check_no_connects(session.revision()).total_markers, 0);
+    let marker_count = |app: &PcbApp| app.session.project().unwrap().check_no_connects(app.session.revision()).total_markers;
+    assert_eq!(marker_count(h.state()), 0);
+
+    // Undo must reach the original placement in exactly two steps: no refused PCB action
+    // may add a history entry between the real placement and removal.
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(marker_count(h.state()), 1, "first Undo reverses the schematic removal");
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(marker_count(h.state()), 0, "second Undo reverses the original placement");
 }
 
 /// Detached PCB tools use that host's input, cancel on focus loss, and commit through the shared
@@ -2805,4 +2814,151 @@ fn a_detached_dialog_blocks_the_main_navigation_bar() {
     h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
     h.run();
     assert_eq!(h.state().views.view(root).unwrap().camera.zoom(), zoom);
+}
+
+/// Opening Chamfer Outline Corners from a detached PCB Layout window renders the dialog in that
+/// detached window rather than the main window, including when the main window displays a
+/// non-editor workspace such as Manufacturing or Libraries.
+#[test]
+fn chamfer_dialog_renders_in_detached_board_window() {
+    let (mut h, peer) = multi_window();
+    let outline_layer = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .boards()
+        .next()
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
+        .unwrap()
+        .id;
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_DRAWING,
+        &json!({
+            "layer": outline_layer,
+            "points": [
+                {"x_nm": 0, "y_nm": 0},
+                {"x_nm": 20_000_000, "y_nm": 0},
+                {"x_nm": 20_000_000, "y_nm": 10_000_000},
+                {"x_nm": 0, "y_nm": 10_000_000}
+            ],
+            "closed": true,
+            "expected_revision": rev
+        }),
+    );
+    h.run();
+    let drawing_id = h.state().session.project().unwrap().boards().next().unwrap().drawings().last().unwrap().id;
+
+    // Open PCB Layout in a detached window (HostId(1)) while main stays on Schematic.
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout in new window");
+    h.run_steps(4);
+    let child_view = h.state().views.hosts[&HostId(1)].focused;
+    let open_in_detached = |h: &mut Harness<'_, PcbApp>| {
+        let source = h.state().views.view(child_view).unwrap().control_input(&h.state().session).unwrap();
+        h.state_mut().begin_outline_corners(crate::board_outline_corners::OpenRequest { source, drawing: drawing_id, corners: None });
+        h.run_steps(4);
+    };
+    open_in_detached(&mut h);
+
+    assert!(matches!(h.state().dialog, Dialog::OutlineCorners(_)));
+    assert_eq!(h.state().dialog_host(), HostId(1));
+    assert!(h.query_by_label("Chamfer Outline Corners").is_none(), "dialog must not render in main window");
+    child_rect(&peer, "Chamfer Outline Corners");
+
+    // With the main window on 3D Render (non-main render_workspace/native.rs host chain), the
+    // dialog must still render exclusively in the detached board window.
+    h.state_mut().dialog = Dialog::None;
+    h.run_steps(2);
+    let ctx = h.ctx.clone();
+    h.state_mut().place_render(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.run_steps(4);
+    open_in_detached(&mut h);
+    assert_eq!(h.state().dialog_host(), HostId(1));
+    assert!(h.query_by_label("Chamfer Outline Corners").is_none(), "dialog must not render in main 3D render host");
+    child_rect(&peer, "Chamfer Outline Corners");
+
+    // With the main window on Manufacturing, the dialog must still stay in the detached window.
+    h.state_mut().dialog = Dialog::None;
+    h.run_steps(2);
+    h.state_mut().place_manufacturing(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.run_steps(4);
+    open_in_detached(&mut h);
+    assert_eq!(h.state().dialog_host(), HostId(1));
+    assert!(h.query_by_label("Chamfer Outline Corners").is_none(), "dialog must not render in main manufacturing host");
+    child_rect(&peer, "Chamfer Outline Corners");
+
+    // With the main window on Libraries, the dialog must still stay in the detached window.
+    h.state_mut().dialog = Dialog::None;
+    h.run_steps(2);
+    h.state_mut().place_library_workspace(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.run_steps(4);
+    open_in_detached(&mut h);
+    assert_eq!(h.state().dialog_host(), HostId(1));
+    assert!(h.query_by_label("Chamfer Outline Corners").is_none(), "dialog must not render in main libraries host");
+    child_rect(&peer, "Chamfer Outline Corners");
+}
+
+/// A Via tool click inside zones of two nets in a detached PCB window opens the net menu in that
+/// window, at the via's point, and a choice there places the via on that net.
+#[test]
+fn via_zone_menu_opens_in_the_detached_board_window() {
+    use super::board_via_nets::{copper_layers, named_net, zone_at_placement};
+    let (mut h, peer) = multi_window();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    let gnd = named_net(&mut h, "GND", 0);
+    let vcc = named_net(&mut h, "VCC", 10_000_000);
+    let top = copper_layers(&h).into_iter().find(|layer| layer.1 == "Top").unwrap().0;
+    zone_at_placement(&mut h, &gnd, &top);
+    zone_at_placement(&mut h, &vcc, &top);
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout in new window");
+    h.run_steps(4);
+    let child = h.state().views.hosts[&HostId(1)].focused;
+    // Focus the child first: a focus change ends canvas tools.
+    focus(&mut h, &peer, true);
+    h.state_mut().views.view_mut(child).unwrap().board.tracks.start_via();
+    h.run();
+    let canvas = child_rect(&peer, "PCB canvas");
+    let point = Point { x_nm: 5_080_000, y_nm: 5_080_000 };
+    let anchor = h.state().views.view(child).unwrap().camera.screen(point, canvas);
+    assert!(canvas.contains(anchor));
+    child_click_at(&mut h, &peer, anchor + vec2(5., 4.));
+    for _ in 0..200 {
+        if matches!(h.state().dialog, Dialog::ViaZoneNet(_)) {
+            break;
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    h.run_steps(4);
+    assert!(matches!(h.state().dialog, Dialog::ViaZoneNet(_)), "{:?}", h.state().message);
+    assert_eq!(h.state().dialog_host(), HostId(1));
+    assert!(h.query_by_label("VCC (Top zone)").is_none(), "the menu must not open in the main window");
+    let row = child_rect(&peer, "VCC (Top zone)");
+    let other = child_rect(&peer, "GND (Top zone)");
+    let menu = row.min.min(other.min);
+    child_click_at(&mut h, &peer, row.center());
+    for _ in 0..200 {
+        if !h.state().views.view(child).unwrap().board.tracks.committing() && !matches!(h.state().dialog, Dialog::ViaZoneNet(_)) {
+            break;
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    h.run_steps(4);
+    let vias = h.state().session.project().unwrap().boards().next().unwrap().vias().to_vec();
+    assert_eq!(vias.len(), 1, "{:?}", h.state().message);
+    // The first row starts inside the menu frame's margin from the via's point in the child view.
+    let anchor = h.state().views.view(child).unwrap().camera.screen(vias[0].at, canvas);
+    let offset = menu - anchor;
+    assert!((0.0..10.0).contains(&offset.x) && (0.0..10.0).contains(&offset.y), "menu at {menu:?} is not at the via point {anchor:?}");
+    let project = h.state().session.project().unwrap();
+    assert_eq!(project.boards().next().unwrap().copper_nets().unwrap()[&vias[0].id], "VCC");
 }

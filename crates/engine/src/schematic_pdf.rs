@@ -2,14 +2,15 @@
 
 mod navigation;
 mod occurrences;
-mod pdf;
+pub(crate) mod pdf;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::BTreeMap;
 
 use crate::{
     Project, SheetTarget,
+    hierarchy::PinEdge,
     library_graphics::{Fill, Geometry, Graphic},
     net_labels::Style,
     schematic::{GRID_NM, Point, Shape, SymbolPlacement, TextAlign, WireEndpoint, fields::Layout, place},
@@ -21,6 +22,19 @@ const STROKE_NM: i64 = 180_000;
 const LABEL_NM: i64 = GRID_NM;
 /// Vertical clearance between a turned body's centre line and its automatic Reference or Value.
 const FIELD_GAP_NM: i64 = GRID_NM / 10;
+const WIRE_INK: [u8; 3] = [17, 87, 54];
+const SYMBOL_INK: [u8; 3] = [26, 57, 123];
+const LABEL_INK: [u8; 3] = [114, 37, 91];
+
+/// Print colours chosen for paper, never taken from the editor theme.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrintStyle {
+    /// Black ink on white paper.
+    #[default]
+    Monochrome,
+    /// Black frames and a fixed dark colour for wires, symbols and named interfaces.
+    Color,
+}
 
 /// A complete schematic PDF could not be produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,10 +64,15 @@ impl std::error::Error for PdfError {}
 /// Encode exactly `target` from an immutable project, independently of the active editor sheet.
 /// The sheet's paper defines the PDF page and its clip. The stored frame, labels, wires and
 /// symbols are drawn as vectors. Text uses the bundled regular stroke face and a Unicode map.
-/// This function never writes files, changes project state, or traverses pages for export.
+/// This function never writes files or changes project state and defaults to monochrome.
 pub fn export(project: &Project, target: SheetTarget) -> Result<Vec<u8>, PdfError> {
+    export_with_style(project, target, PrintStyle::Monochrome)
+}
+
+/// Encode one sheet at its saved paper size with explicit print colours and no on-page links.
+pub fn export_with_style(project: &Project, target: SheetTarget, style: PrintStyle) -> Result<Vec<u8>, PdfError> {
     let sheet = project.for_sheet(target).ok_or(PdfError::UnknownSheet)?;
-    draw_page(&sheet, None, None)?.finish()
+    draw_page(&sheet, None, None, style)?.finish()
 }
 
 /// Export every project sheet occurrence, with a bookmark per page and nested child bookmarks.
@@ -61,13 +80,19 @@ pub fn export(project: &Project, target: SheetTarget) -> Result<Vec<u8>, PdfErro
 /// depth first. The same order numbers the pages in the title block. Separate occurrences of
 /// a definition always get separate pages. Sheet symbols link to their children and global
 /// labels and ports link to the next page on their net. The active editor sheet has no effect.
-/// If any page cannot be drawn, return no document.
+/// If any page cannot be drawn, return no document. This is the default monochrome project
+/// export.
 pub fn export_project(project: &Project) -> Result<Vec<u8>, PdfError> {
-    export_occurrences(project, &project.occurrence_instances().sheet_occurrences)
+    export_project_with_style(project, PrintStyle::Monochrome)
+}
+
+/// Export the same project hierarchy, bookmarks and links using an explicit print style.
+pub fn export_project_with_style(project: &Project, style: PrintStyle) -> Result<Vec<u8>, PdfError> {
+    export_occurrences(project, &project.occurrence_instances().sheet_occurrences, style)
 }
 
 /// Draw pages from the occurrence projection rather than from a set of unique definitions.
-fn export_occurrences(project: &Project, records: &[crate::instances::SheetOccurrence]) -> Result<Vec<u8>, PdfError> {
+fn export_occurrences(project: &Project, records: &[crate::instances::SheetOccurrence], style: PrintStyle) -> Result<Vec<u8>, PdfError> {
     let ordered = occurrences::ordered(project, records)?;
     let sheets = ordered.iter().map(|visit| project.for_sheet(visit.sheet.target).ok_or(PdfError::UnknownSheet)).collect::<Result<Vec<_>, _>>()?;
     let links = navigation::Navigation::new(project, &ordered, &sheets);
@@ -75,16 +100,21 @@ fn export_occurrences(project: &Project, records: &[crate::instances::SheetOccur
     let pages = ordered.len();
     let mut bookmarks = Vec::with_capacity(pages);
     for (index, (visit, sheet)) in ordered.into_iter().zip(&sheets).enumerate() {
-        document.add_page(draw_page(sheet, Some((index + 1, pages)), Some((&links, index)))?);
+        document.add_page(draw_page(sheet, Some((index + 1, pages)), Some((&links, index)), style)?);
         bookmarks.push(pdf::Bookmark { title: visit.sheet.name, parent: visit.parent.map(|(parent, _)| parent) });
     }
     document.finish(&bookmarks)
 }
 
-/// Render the saved paper, frame and geometry. Project export supplies its occurrence's
-/// one-based page number and page count, and resolved link targets; addressed export keeps
-/// the editor frame values and draws no links.
-fn draw_page(sheet: &Project, output_page: Option<(usize, usize)>, nav: Option<(&navigation::Navigation, usize)>) -> Result<pdf::Page, PdfError> {
+/// Render the saved paper, frame and geometry with print colours. Project export supplies its
+/// occurrence's one-based page number and page count, and resolved link targets; addressed
+/// export keeps the editor frame values and draws no links.
+fn draw_page(
+    sheet: &Project,
+    output_page: Option<(usize, usize)>,
+    nav: Option<(&navigation::Navigation, usize)>,
+    style: PrintStyle,
+) -> Result<pdf::Page, PdfError> {
     let paper = sheet.page().ok_or(PdfError::MissingPaper)?;
     let frame = match output_page {
         Some((page, pages)) => paper.frame(&|text| sheet.resolve_text_for_output_page(sheet.sheet_target(), text, page, pages)),
@@ -102,20 +132,32 @@ fn draw_page(sheet: &Project, output_page: Option<(usize, usize)>, nav: Option<(
         };
         page.text(text.at, text.size_nm, 0, align, &text.text)?;
     }
+    if style == PrintStyle::Color {
+        page.pdf.set_ink(WIRE_INK);
+    }
     draw_wires(sheet, &mut page);
+    if style == PrintStyle::Color {
+        page.pdf.set_ink(SYMBOL_INK);
+    }
     for symbol in sheet.symbols() {
         draw_symbol(sheet, &mut page, symbol)?;
+    }
+    if style == PrintStyle::Color {
+        page.pdf.set_ink(LABEL_INK);
     }
     draw_labels(sheet, &mut page, nav)?;
     draw_texts(sheet, &mut page)?;
     Ok(page.pdf)
 }
 
-/// Draw the sheet's free text notes as searchable text, upright like the canvas.
+/// Draw the sheet's free text notes as searchable text, upright like the canvas, each line of
+/// a multi-line note where the canvas draws it.
 fn draw_texts(sheet: &Project, page: &mut Drawing) -> Result<(), PdfError> {
     for text in sheet.texts() {
         let (degrees, align) = text.drawn();
-        page.text(text.at, text.height_nm, degrees, align, &text.text)?;
+        for (at, line) in text.lines() {
+            page.text(at, text.height_nm, degrees, align, line)?;
+        }
     }
     Ok(())
 }
@@ -156,7 +198,7 @@ impl Drawing {
     }
 
     /// Text as [`Self::text`], printed in paper white when `knockout` is set (lettering on a
-    /// Solid fill) and back in black ink afterwards. Without `knockout` the output is unchanged.
+    /// Solid fill) and back in the prior ink afterwards. Without `knockout` the output is unchanged.
     fn knockout_text(&mut self, knockout: bool, at: Point, height: i64, degrees: u16, align: TextAlign, text: &str) -> Result<(), PdfError> {
         if knockout {
             self.pdf.lettering_white(true);
@@ -396,11 +438,15 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
         let at = if global {
             let h = layout.height_nm.max(LABEL_NM);
             let width = (page.pdf.text_width(pt(h), &shown)? / PT_PER_NM).ceil() as i64 + 2 * h;
-            page.path([pose(0, 0), pose(h, -h), pose(width, -h), pose(width, h), pose(h, h)], STROKE_NM, true, Fill::None);
+            let tag = global_tag(label.shape, width, h);
+            page.path(tag.outline.iter().map(|&(x, y)| pose(x, y)), STROKE_NM, true, Fill::None);
+            if let Some([a, b]) = tag.bar {
+                page.path([pose(a.0, a.1), pose(b.0, b.1)], STROKE_NM, false, Fill::None);
+            }
             if let Some(destination) = nav.and_then(|(nav, _)| nav.net(WireEndpoint::NetLabel(label.id))) {
                 page.link(pose(0, -h), pose(width, h), destination);
             }
-            pose((h + width) / 2, 0)
+            pose(tag.middle, 0)
         } else {
             pose(LABEL_NM / 3, -layout.height_nm)
         };
@@ -436,12 +482,55 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
         }
         page.text(add(block.at, 0, -LABEL_NM), LABEL_NM, 0, TextAlign::Start, sheet.child_name(block))?;
         for pin in sheet.sheet_pins(block) {
-            let (dx, align) = if pin.label.direction.right() { (-GRID_NM, TextAlign::End) } else { (GRID_NM, TextAlign::Start) };
-            page.path([pin.at, add(pin.at, dx, 0)], STROKE_NM, false, Fill::None);
-            page.text(add(pin.at, dx, 0), LABEL_NM, 0, align, &pin.label.name)?;
+            // Inward from the pin's own edge, as the canvas draws it; top and bottom names hang
+            // below or above the stub, reading toward the farther side of the box.
+            let far_left = pin.at.x_nm - block.at.x_nm > block.at.x_nm + size.x_nm - pin.at.x_nm;
+            let along = if far_left { TextAlign::End } else { TextAlign::Start };
+            let (dx, dy, align, gap) = match pin.edge {
+                PinEdge::Left => (GRID_NM, 0, TextAlign::Start, 0),
+                PinEdge::Right => (-GRID_NM, 0, TextAlign::End, 0),
+                PinEdge::Top => (0, GRID_NM, along, LABEL_NM),
+                PinEdge::Bottom => (0, -GRID_NM, along, -LABEL_NM),
+            };
+            page.path([pin.at, add(pin.at, dx, dy)], STROKE_NM, false, Fill::None);
+            page.text(add(pin.at, dx, dy + gap), LABEL_NM, 0, align, &pin.label.name)?;
         }
     }
     Ok(())
+}
+
+/// A global label's outline in label space: the anchor at the origin, the tag extending along
+/// +x to `width` and `h` either side of the axis. `middle` is where the name is centered.
+struct GlobalTag {
+    outline: Vec<(i64, i64)>,
+    bar: Option<[(i64, i64); 2]>,
+    middle: i64,
+}
+
+/// Outline for a global label's shape, all within the same `width` so link areas and spacing
+/// do not depend on the shape. A point at the anchor reads as a signal coming in, a point at
+/// the far end as one going out, both ends as bidirectional and a square tag as passive. An
+/// input tag also has a notched far end, like an arrow's tail, so it differs from the plain
+/// tag. A tri-state tag is the bidirectional outline with a bar behind a shallower anchor point. No shape
+/// keeps the plain tag, which points at the anchor.
+fn global_tag(shape: Option<crate::net_labels::Shape>, width: i64, h: i64) -> GlobalTag {
+    use crate::net_labels::Shape;
+    // Shapes shaped at both ends use half-length noses, so the name keeps the same margin.
+    let m = h / 2;
+    let both = vec![(0, 0), (m, -h), (width - m, -h), (width, 0), (width - m, h), (m, h)];
+    let (outline, bar, middle) = match shape {
+        None => (vec![(0, 0), (h, -h), (width, -h), (width, h), (h, h)], None, (h + width) / 2),
+        Some(Shape::Input) => (vec![(0, 0), (m, -h), (width, -h), (width - m, 0), (width, h), (m, h)], None, width / 2),
+        Some(Shape::Output) => (vec![(0, -h), (width - h, -h), (width, 0), (width - h, h), (0, h)], None, (width - h) / 2),
+        Some(Shape::Bidirectional) => (both, None, width / 2),
+        Some(Shape::TriState) => {
+            // A shallow anchor chevron keeps the bar clear of the name.
+            let c = h / 4;
+            (vec![(0, 0), (c, -h), (width - m, -h), (width, 0), (width - m, h), (c, h)], Some([(c, -h), (c, h)]), width / 2)
+        }
+        Some(Shape::Passive) => (vec![(0, -h), (width, -h), (width, h), (0, h)], None, width / 2),
+    };
+    GlobalTag { outline, bar, middle }
 }
 
 /// Keep text upright while preserving which side of its authored anchor it occupies.

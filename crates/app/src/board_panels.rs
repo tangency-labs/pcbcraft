@@ -40,10 +40,9 @@ impl PcbApp {
         let (mut show_all, mut isolate) = (false, false);
         let mut pick = None;
         let (browser, collapse) = if self.browser.open {
-            workspace::named_floating_card(
+            workspace::browser_card(
                 ui,
                 host.with("browser"),
-                "Browser",
                 browser_area,
                 state.browser_collapsed,
                 &format!("browser:{}:collapse", view_id.0),
@@ -80,6 +79,7 @@ impl PcbApp {
         let mut ratsnest_visible = !state.hidden_layers.contains(crate::editor_view::RATSNEST_KEY);
         let mut net_colors_visible = state.net_colors_visible();
         let mut net_names_visible = !state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY);
+        let mut dim_inactive = state.dim_inactive_layers();
         let (layers, collapse) = self.views.active.panels[crate::workspace_panels::LAYERS].show_with_toolbar(
             ui,
             host.with("layers"),
@@ -120,7 +120,16 @@ impl PcbApp {
                     }
                 });
             },
-            |ui| layer_groups(ui, target, state, view_id, &self.board_appearance, &mut color_pick),
+            // The dimming mode heads the scrolling list: the compact toolbar holds two rows.
+            |ui| {
+                pcbcraft_chrome::controls::named_checkbox(
+                    ui,
+                    &mut dim_inactive,
+                    "Dim inactive layers",
+                    format!("board_layers:{}:dim_inactive", view_id.0),
+                );
+                layer_groups(ui, target, state, view_id, &self.board_appearance, &mut color_pick)
+            },
         );
         if collapse {
             state.layers_collapsed = !state.layers_collapsed;
@@ -128,6 +137,7 @@ impl PcbApp {
         state.set_ratsnest_visibility(ratsnest_visible);
         state.set_net_names_visibility(net_names_visible);
         state.set_net_colors_visible(net_colors_visible);
+        state.set_dim_inactive_layers(dim_inactive);
         if show_all || isolate {
             state.set_layer_visibility(target.layers().iter().map(|layer| layer.id.to_string()), isolate);
         }
@@ -177,6 +187,7 @@ impl PcbApp {
         let mut reference_pick = None;
         let mut net_rules = false;
         let mut via_net_pick = None;
+        let mut outline_corners_pick: Option<crate::board_outline_corners::OpenRequest> = None;
         let (properties, collapse) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show(
             ui,
             host.with("properties"),
@@ -213,23 +224,41 @@ impl PcbApp {
                 }
                 if let Some(id) = state.drawing.selected.as_deref().and_then(|id| id.parse().ok())
                     && let Some(drawing) = target.drawings_for_ids(&std::collections::BTreeSet::from([id])).pop()
-                    && let Some(mut text) = drawing.text
                 {
-                    ui.add_enabled_ui(settings_enabled && !state.editing_footprint(), |ui| {
-                        let key = ui.scope_id().with(("board_text", id, revision));
-                        let mut draft = ui.data_mut(|data| data.get_temp::<String>(key)).unwrap_or_else(|| text.content.clone());
-                        let submit = pcbcraft_chrome::properties::text_action(ui, "Silkscreen text", &mut draft, "Apply", Some("board-text"));
-                        ui.data_mut(|data| data.insert_temp(key, draft.clone()));
-                        if submit && draft != text.content {
-                            text.content = draft;
-                            copper_edit = Some((
-                                pcbcraft_engine::SET_DRAWING,
-                                serde_json::json!({
-                                    "drawing":id, "points":drawing.points, "closed":false, "text":text
-                                }),
-                            ));
-                        }
+                    if let Some(mut text) = drawing.text {
+                        ui.add_enabled_ui(settings_enabled && !state.editing_footprint(), |ui| {
+                            let key = ui.scope_id().with(("board_text", id, revision));
+                            let mut draft = ui.data_mut(|data| data.get_temp::<String>(key)).unwrap_or_else(|| text.content.clone());
+                            let submit = pcbcraft_chrome::properties::text_action(ui, "Silkscreen text", &mut draft, "Apply", Some("board-text"));
+                            ui.data_mut(|data| data.insert_temp(key, draft.clone()));
+                            if submit && draft != text.content {
+                                text.content = draft;
+                                copper_edit = Some((
+                                    pcbcraft_engine::SET_DRAWING,
+                                    serde_json::json!({
+                                        "drawing":id, "points":drawing.points, "closed":false, "text":text
+                                    }),
+                                ));
+                            }
+                        });
+                        return;
+                    }
+                    let layer_name =
+                        target.layers().into_iter().find(|layer| layer.id == drawing.layer).map_or_else(|| "Drawing".to_owned(), |layer| layer.name);
+                    egui::Grid::new("board_drawing_properties").num_columns(2).show(ui, |ui| {
+                        property(ui, "Layer", &layer_name);
+                        property(ui, "Chain", if drawing.closed { "Closed" } else { "Open" });
+                        property(ui, "Vertices", &drawing.points.len().to_string());
                     });
+                    ui.add_space(6.0);
+                    let can_open = settings_enabled && !state.editing_footprint() && input.is_some();
+                    let button =
+                        pcbcraft_chrome::controls::named_button(ui, can_open, "Chamfer corners…", format!("outline_corners:{}:open", view_id.0));
+                    if button.clicked()
+                        && let Some(source) = input
+                    {
+                        outline_corners_pick = Some(crate::board_outline_corners::OpenRequest { source, drawing: id, corners: None });
+                    }
                     return;
                 }
                 if state.zones.selected.is_some() {
@@ -246,7 +275,7 @@ impl PcbApp {
                                         .inner
                                         .clicked()
                                 {
-                                    net_color_pick = Some((zone.net, Some(zone.layer)));
+                                    net_color_pick = Some((zone.net, zone.layers.first().copied()));
                                 }
                                 crate::board_zones::properties(ui, target, &mut state.zones, view_id, unit, revision)
                             })
@@ -372,6 +401,9 @@ impl PcbApp {
         if let Some(footprint) = reference_pick {
             self.views.select_board_reference(footprint, &self.session, self.preferences.selection_follow);
             self.repaint_editors(ui.ctx());
+        }
+        if let Some(request) = outline_corners_pick {
+            self.begin_outline_corners(request);
         }
         if let Some((ids, selection)) = via_net_pick
             && let Some(source) = input
@@ -529,9 +561,55 @@ fn layer_groups(
                     if row.icon_clicked {
                         *pick = Some(layer.id.to_string());
                     }
+                    side_offer_row(ui, layer, &layers, state, view);
                 }
             },
         );
+    }
+}
+
+/// Under the copper row that raised it, show the pending offer to hide the rest of that side
+/// or to show back what an earlier offer hid. Accepting applies exactly the offered set;
+/// dismissing leaves every layer as it is. Nothing is shown for other rows or when there is
+/// no offer. A newly raised offer scrolls its buttons into view once, so a short Layers card
+/// doesn't clip them. Both buttons publish stable live targets.
+fn side_offer_row(ui: &mut Ui, layer: &Layer, layers: &[Layer], state: &mut BoardState, view: ViewId) {
+    let id = layer.id.to_string();
+    let Some(offer) = state.side_offer.as_ref().filter(|offer| offer.copper == id) else { return };
+    let side = match offer.side {
+        pcbcraft_engine::board::setup::Side::Front => "front",
+        pcbcraft_engine::board::setup::Side::Back => "back",
+    };
+    let count = offer.layers.len();
+    let name = layer_name(layer, layers);
+    let (message, accept) = if offer.hide {
+        (format!("{name} hidden. Also hide the other {side} layers ({count})?"), format!("Hide {count}"))
+    } else {
+        (format!("{name} shown. Also show the {side} layers hidden with it ({count})?"), format!("Show {count}"))
+    };
+    let reveal = offer.reveal;
+    let (mut accepted, mut dismissed) = (false, false);
+    ui.push_id((&id, "side_offer"), |ui| {
+        ui.label(message);
+        ui.horizontal(|ui| {
+            let yes = pcbcraft_chrome::controls::small_button(ui, accept);
+            let no = pcbcraft_chrome::controls::small_button(ui, "Keep as is");
+            pcbcraft_chrome::automation::publish(ui, &yes, format!("board_layer:{}:{id}:side_offer:accept", view.0));
+            pcbcraft_chrome::automation::publish(ui, &no, format!("board_layer:{}:{id}:side_offer:dismiss", view.0));
+            if reveal {
+                yes.union(no.clone()).scroll_to_me(None);
+            }
+            accepted = yes.clicked();
+            dismissed = no.clicked();
+        });
+    });
+    if let Some(offer) = state.side_offer.as_mut() {
+        offer.reveal = false;
+    }
+    if accepted {
+        state.accept_side_offer();
+    } else if dismissed {
+        state.side_offer = None;
     }
 }
 
@@ -556,6 +634,7 @@ fn layer_row(
                 pcbcraft_chrome::automation::publish(ui, &visibility, format!("board_layer:{}:{id}:visibility", view.0));
                 if visibility.clicked() {
                     state.set_layer(&id, false, Some(!visible));
+                    state.offer_side(layer, layers);
                 }
                 let active = state.active_layer.as_ref() == Some(&id);
                 let row = workspace::tree_row(

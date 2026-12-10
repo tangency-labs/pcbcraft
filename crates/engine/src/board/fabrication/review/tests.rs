@@ -41,7 +41,7 @@ fn polygon_pad_flashes_round_trip_through_fabrication_review() {
                 ApertureFunction::SmdPad,
             )
             .unwrap();
-        let copper = writer.finish("Copper,L1,Top", "Positive", "Original");
+        let copper = writer.finish("Copper,L1,Top", "Positive", "Original", "");
         assert_eq!(copper.matches("D03*").count(), 1);
         assert!(copper.contains("X10000000Y-5000000D03*"));
         assert!(!copper.contains("G36*"));
@@ -79,7 +79,7 @@ fn thin_polygon_pad_uses_stroke_only_or_refuses_export() {
         assert!(error.contains("too narrow for Gerber"), "{error}");
     }
     writer.pad(land(90_000), true, ApertureFunction::SmdPad).unwrap();
-    let copper = writer.finish("Copper,L1,Top", "Positive", "Original");
+    let copper = writer.finish("Copper,L1,Top", "Positive", "Original", "");
     assert_eq!(copper.matches("D03*").count(), 1);
     assert!(!copper.lines().any(|line| line.starts_with("4,1,")));
     let review = Package::read(package(&[("copper.gbr", &copper)]).bytes()).unwrap();
@@ -128,6 +128,20 @@ fn fabrication_review_reads_assembly_layers_and_circle_outlines() {
             assert!(((end.x_nm as f64).hypot(end.y_nm as f64) - 1_000_000.).abs() < 2_000., "{end:?}");
         }
     }
+}
+
+/// Each copper plot keeps its X2 layer number, so both inner layers of a four-layer board keep
+/// their stackup position; other plots have none.
+#[test]
+fn fabrication_review_keeps_copper_layer_numbers() {
+    let zip = package(&[
+        ("kit-In1_Cu.gbr", &gerber("Copper,L2,Inr", "")),
+        ("kit-In2_Cu.gbr", &gerber("Copper,L3,Inr", "")),
+        ("kit-Assembly_Top.gbr", &gerber("Component,L1,Top", "")),
+    ]);
+    let review = Package::read(zip.bytes()).unwrap();
+    let numbers: Vec<_> = review.layers.iter().map(|layer| (layer.role, layer.copper)).collect();
+    assert_eq!(numbers, [(LayerRole::InnerCopper, Some(2)), (LayerRole::InnerCopper, Some(3)), (LayerRole::TopAssembly, None)]);
 }
 
 /// Arcs outside a pour need the writer's multi-quadrant mode, one circle and a return to

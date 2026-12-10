@@ -7,9 +7,11 @@ occurrences of a source sheet. The headless engine command accepts one
 self-contained sheet. The desktop importer and CLI also open standalone routed boards.
 
 The import is exact or refused: a project it produces connects the same pins
-the file describes. Anything that would change a connection refuses the whole
-file, listing up to 20 reasons and then how many more there are ("and N more");
-appearance the native model doesn't hold is left out and listed.
+the file describes. Anything that would change a connection, copper or
+fabrication output refuses the whole import; appearance the native model
+doesn't hold is left out and listed. Each attempt checks everything it can
+and names every problem it finds, so one attempt shows what to fix (see
+[What a refusal lists](#what-a-refusal-lists)).
 
 ## Running it
 
@@ -70,8 +72,11 @@ terminal identity before writing the destination. Footprints explicitly marked
 **Not in schematic** in KiCad, such as mounting holes and fiducials, stay on
 the PCB without creating schematic parts or being removed by Update PCB.
 Unsupported pad geometry, a board-only pad with an explicit net, or an
-unmatched footprint without that designation stops the import with a source
-reference.
+unmatched footprint without that designation refuses the import with a source
+reference. A footprint that holds only drawings and text, such as a logo, is
+the exception: when it has no schematic part and can't be converted, it is left
+out and named in the report instead (see
+[What a refusal lists](#what-a-refusal-lists)).
 
 A standalone board keeps its footprint placements, outline, copper layers, pad
 net assignments, tracks, arcs and supported vias. The project has an empty
@@ -108,9 +113,16 @@ paste use the resolved process clearances where the native opening can represent
 them. Unsupported geometry such as curved primitives, disconnected unions, or
 a convex-hull clearance on concave copper stops import with a pad reference.
 
-Board-only logos can carry supported stroke artwork. A footprint with no
-supported pads, holes, artwork or outline paths reports an error with its
-reference.
+Board-only logos can carry supported stroke artwork. Footprint artwork holds
+outlines only, so the filled silkscreen polygons and rectangles of a board-only
+footprint, such as those of KiCad image-converter logos, become
+[board silkscreen polygons](#board-silkscreen) at their placed position. They
+keep their written face and accept a zero stroke, any number of corners up to
+the board drawing limits and non-convex outlines. They no longer move with the
+footprint. The report names the footprint and counts the polygons. A board-only
+footprint left with no supported pads, holes, artwork or outline paths is left
+out and named in the report; the rest of the board imports. Filled silkscreen
+on a footprint that belongs to a schematic part is still left out and reported.
 
 The project library shows pinned items under **Schematic symbols** and **Board
 footprints**. The footprint rows use source package names and list the
@@ -181,12 +193,16 @@ thickness. Multi-sublayer dielectrics, coating details, and manufacturing
 options are reported as omissions. A detailed stack that conflicts with the
 copper layer order is refused. Missing physical dimensions stay unspecified.
 
+### Board silkscreen
+
 Simple board-level silkscreen polygons keep their coordinates, face, fill, and
 supported stroke. A stroke-free polygon with cutouts linked by retraced edges
 becomes simple filled pieces that leave the cutouts clear. If rounding leaves
 a linked contour invalid, the importer can retry after collapsing edges up to
-2 nm long. Successful repairs and unsupported contours appear in the import
-report.
+2 nm long. A filled polygon whose outline is thinner than the 0.01 mm minimum
+keeps its fill without the outline. Successful repairs and unsupported contours
+appear in the import report, which names the footprint for polygons that came
+from one.
 
 Standalone regular stroke text on either silkscreen face imports as editable
 board text, preserving its anchor, rotation, size, justification, and mirror
@@ -200,6 +216,9 @@ Standard footprint reference text on the mounting-side silkscreen imports as
 an editable printed reference. It follows the footprint and appears in Layout,
 3D, and Gerber export. It uses the PCBcraft Technical font and retains the
 source anchor, height, stroke width, justification, and whole-degree rotation.
+A visible reference is also the imported footprint's default reference, so a
+library copy of it keeps Generate silkscreen reference on, with its preview
+centred where the source reference was printed.
 Hidden references stay hidden in print. The report identifies reference styles
 or faces the native printed reference cannot represent.
 
@@ -260,11 +279,54 @@ file, sheet occurrence, and contact coordinates.
 | References and units from the instance records (KiCad 7 and later) or `symbol_instances` (KiCad 6) | Part references; units of one reference share a part. A unit placed twice under one reference (a copy) becomes a second part with a new reference, as do unannotated (`R?`) and invalid references; each is reported |
 | Value, Datasheet, Description and other fields; DNP, in-BOM, on-board, exclude-from-simulation and in-position-files flags (each as the placed symbol says) | Value, standard and custom fields, and the part's fitting attributes. Reference and Value retain their visibility, position, size, horizontal alignment, and supported rotation; *in position files: no* becomes *exclude from position files*. The Footprint field is kept as a `KiCad footprint` field; assigning footprints is separate work |
 | Power symbols | Schematic markers whose power terminal joins the global net their Value names. They are excluded from PCB package review and the BOM. In a hierarchy, KiCad 10’s local power symbols use sheet-scoped named anchors. The standalone import reports conversion of a local power symbol to a global one on its single sheet. Power flags (`PWR_FLAG`: a power symbol whose one pin is a power output) only drive KiCad's electrical rules check and are left out, reported; flags sitting on crossings without a dot, so that alone or together they join those wires, refuse the file instead |
-| Child sheet symbols, parent pins and hierarchical labels | Native sheet occurrences, exact parent pin positions and separate child-side anchors. Repeated labels on a child port become local anchors for that port |
-| Wires, junction dots, local and global labels | Native wire routes, junctions and net labels with their source text size |
+| Child sheet symbols, parent pins and hierarchical labels | Native sheet occurrences, exact parent pin positions and separate child-side anchors. Repeated labels on a child port become local anchors for that port. A sheet symbol narrower than 10.16 mm or shorter than 7.62 mm, the native minimum, is enlarged to it from its top-left corner, and the report names it with its old and new size. Pins keep their edge and their offset along it; a pin on a right or bottom edge that grew moves out with the edge and gets a short wire back to where its source wiring ends. When that wire would touch a wire, symbol pin, label, junction, no-connect mark or sheet pin not already on the pin's source net, the file is refused, naming the sheet symbol and pin, so that enlarging never changes the connections. The check connects each sheet's wiring once for all its moved pins and refuses the file as too large past a fixed amount of work. The report also says when the grown symbol covers other items on its sheet, kept text and text boxes included |
+| Wires, junction dots, local and global labels | Native wire routes, junctions and net labels with their source text size; a global label keeps its [shape](net-labels.md#global-label-shapes), and one with an unknown shape is placed with the plain outline and reported |
 | No-connect marks on pins or wire ends | No-connect intent on that terminal or wire end |
-| Sheet text and text boxes | [Text notes](../formats/native-project-storage.md#sheet-text-records), one per line, with the source position, quarter-turn rotation, letter height and horizontal alignment. Lines are 1.61 letter heights apart, KiCad's stroke-font pitch, and top, centre or bottom justification places the whole block. A text box's text is anchored inside its margins, or on its centre when centred, and wrapped at spaces to its width; its border is left out. A box written in the older corner form, `(start ...) (end ...)`, imports as KiCad upgrades it: anchored at its start corner and sized to its end corner, in either order. The margins stay on the box's own sides when the box is turned or its size is negative, and default to half the border width plus 0.75 letter heights. Lines longer than 128 characters wrap at spaces; a line that fits keeps its spaces as written. Hidden or slanted text, heights outside 0.1–10 mm (resized), lines outside the schematic area and lines past a sheet's 256 notes are reported |
+| Sheet text and text boxes | [Text notes](sheet-text.md), one per KiCad text, multi-line text included, with the source position, quarter-turn rotation, letter height and horizontal alignment. A note's lines are 1.61 letter heights apart, KiCad's stroke-font pitch, and top, centre or bottom justification places the whole block: the note is anchored on its first line with text, and blank lines before and after it keep their space. A text that one note can't hold (more than 64 lines or 2048 characters after wrapping) or whose later lines reach past the schematic area is split into one note per line at the same places and reported as "multi-line sheet texts split into one text note per line". A text box's text is anchored inside its margins, or on its centre when centred, and wrapped at spaces to its width; its border is left out. A box written in the older corner form, `(start ...) (end ...)`, imports as KiCad upgrades it: anchored at its start corner and sized to its end corner, in either order. The margins stay on the box's own sides when the box is turned or its size is negative, and default to half the border width plus 0.75 letter heights. Lines longer than a note's 128-character line limit wrap at spaces within the same note; a line that fits keeps its spaces as written. Hidden or slanted text, heights outside 0.1–10 mm (resized), lines outside the schematic area and lines past a sheet's 256 notes are reported |
 | The paper (`paper`), A4 to A1, landscape or portrait | The sheet's paper and orientation, its top-left corner at the origin the file measures from, so the drawing sits on the paper as in KiCad |
+
+## What a refusal lists
+
+A refusal starts with `This KiCad schematic can't be imported exactly:` or
+`This KiCad board can't be imported exactly:`, then names each blocking problem
+on a `- ` line, addressed by its sheet file and instance path, footprint and pad,
+or routing or Edge.Cuts record. Up to 20 are named, then how many more there are
+("and N more"). Checks that need the refused items, such as comparing the
+board's connections with the schematic's, are named on a `Checked once these
+are fixed:` line. When the import would also leave anything out or change it, a
+`These don't block the import; they would be left out or changed:` line follows,
+with each item on a `left out or changed: … (N×)` line, as the CLI prints the
+report of a finished import. The desktop shows the same text in the import
+dialog, and MCP commands return it as the `invalid_params` error message. A
+size limit (`cap_exceeded`), an unreadable file, a missing sheet file or a sheet
+cycle stops at once instead.
+
+Every sheet of a hierarchy is checked, and a source file used by several sheet
+symbols is named once for each distinct set of reasons. Every footprint, pad,
+routing record and Edge.Cuts record of a board is checked as well. Problems in
+the sheet structure itself, such as a sheet pin without its hierarchical label,
+still stop at the first, since the sheets can't be checked without it; that
+refusal also names any content the reader couldn't read in each file. With
+`--board` or a `.kicad_pro`, a refused schematic doesn't hide the board's own
+problems: the board is checked without the schematic's parts, and its refusal
+follows the schematic's, led by the board file. It names pad, drill and aperture
+problems, routing and Edge.Cuts records, the copper stack and repeated
+references. What needs the schematic's parts, such as which part owns each
+footprint and the board's connections and copper zones, waits, and its
+`Checked once these are fixed:` line names the connections between the board
+and the schematic. When nothing on the board blocks on its own, it says so.
+
+What blocks and what is left out:
+
+| Item | Effect |
+| --- | --- |
+| Anything that changes a connection: the reasons below, a pad or routing record that can't be converted, a board net that disagrees with the schematic | Blocks |
+| Copper, holes, slots, solder mask, paste, adhesive, board outline and stackup that can't be represented | Blocks |
+| A footprint holding only drawings and text (no pads, holes, outline, rule areas, or drawings on copper, mask, paste or adhesive, even ones the import can't draw) and no schematic part, that can't be converted, such as a logo with an empty or unmatched reference | Left out, named in the report |
+| Such a footprint whose reference a schematic part claims, or that repeats a claimed reference | Blocks |
+| Footprint drawings on a user layer the board can't add | Left out, counted per footprint |
+| Sheet drawings, board text boxes, unsupported text styles and other appearance listed below | Left out, reported |
+| A drawing past its corner limit or outside native limits: a board silkscreen polygon over 2048 corners, a footprint drawing over its limit (2048 for filled silkscreen, 64 for other polygons) | Left out, reported |
 
 ## What refuses a file
 
@@ -353,7 +415,7 @@ also what a misplaced pin would leave behind.
 
 Sheet drawings (lines, rectangles, circles, arcs and curves), which native sheets don't hold yet; images
 and tables; text markup and variables, kept as written; custom-field text positions,
-which use the native defaults; global label shapes; alternate (De Morgan) body
+which use the native defaults; alternate (De Morgan) body
 styles that place, name, type and hide their pins like the normal one, and any further
 styles; the alternate (De Morgan) body of a symbol that declares
 `(body_styles demorgan)`, whatever its pins and drawing, reported per symbol as

@@ -5,7 +5,7 @@ use serde_json::json;
 use std::{collections::BTreeMap, error::Error, sync::Arc, time::Instant};
 
 /// The branch wire to delete and the two trunk pins that must stay connected.
-struct Branch {
+pub(super) struct Branch {
     wire: String,
     trunk: [Terminal; 2],
     tap: Terminal,
@@ -32,7 +32,7 @@ fn wire(wires: &mut Vec<Wire>, high: &mut u64, from: WireEndpoint, to: WireEndpo
 /// the first trunk by a removable tap. Each label names its own net at its middle junction.
 /// Only fixture construction skips count admission: the shipped loader still rejects the
 /// sheet and the timed edit uses the unmodified shared editor/MCP transaction.
-fn fixture() -> Result<(Arc<Project>, Branch), Box<dyn Error>> {
+pub(super) fn fixture() -> Result<(Arc<Project>, Branch), Box<dyn Error>> {
     let mut session = Session::default();
     session.apply("project.new", &json!({"name":"Connectivity timing"}))?;
     place_first_row(&mut session)?;
@@ -71,6 +71,7 @@ fn fixture() -> Result<(Arc<Project>, Branch), Box<dyn Error>> {
                             id: high,
                             name: format!("N{num}"),
                             style: net_labels::Style::Local,
+                            shape: None,
                             at,
                             rotation: 0,
                             text: None,
