@@ -43,6 +43,8 @@ pub struct CheckJob {
     clearance_walk: Option<PairWalk>,
     cursor: (usize, usize),
     work: usize,
+    /// The accepted terminal index, built on the first projection batch and kept for the rest.
+    projection: crate::board::view::ProjectionIndex,
     found: Findings,
     courtyards: Vec<super::courtyard::Courtyard>,
     silk: Option<silkscreen::Capture>,
@@ -101,6 +103,7 @@ impl Session {
             clearance_walk: None,
             cursor: (0, 1),
             work: 0,
+            projection: Default::default(),
             found: Findings::new(page),
             courtyards: Vec::new(),
             silk: None,
@@ -197,7 +200,7 @@ impl CheckJob {
         let rules = self.source.effective.values;
         match self.phase {
             0 => {
-                let footprints: Vec<_> = view.footprints_range(self.work, budget.min(32)).collect();
+                let footprints: Vec<_> = view.footprints_batch(&mut self.projection, self.work, budget.min(32)).collect();
                 self.courtyards.extend(footprints.iter().filter_map(super::courtyard::Courtyard::capture));
                 let silk = self.silk.get_or_insert_with(|| silkscreen::Capture::new(view));
                 for footprint in &footprints {
