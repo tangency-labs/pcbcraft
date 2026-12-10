@@ -969,7 +969,9 @@ impl Edit {
     /// straight run. Every other incident leg must remain collinear, and at least one must cover
     /// the shortcut. Never pass another corner/endpoint, move a pin, or join a separate crossing.
     /// IDs and endpoint identities stay fixed; only the participating paths and junction move.
+    /// A shortcut that would take a label or power pin off every participating route is skipped.
     fn straighten_return(&mut self) -> Result<bool, CommandError> {
+        let keep = self.kept_points();
         let mut adjacent = BTreeMap::<u64, Vec<usize>>::new();
         for (index, wire) in self.project.wires.iter().enumerate() {
             for end in wire.endpoints {
@@ -987,6 +989,7 @@ impl Edit {
                     continue;
                 }
                 let mut path = self.project.wire_path(&wire);
+                let mut old_routes = vec![path.clone()];
                 let reversed = wire.endpoints[0] == end;
                 if reversed {
                     path.reverse();
@@ -1000,6 +1003,7 @@ impl Edit {
                     self.compare()?;
                     let neighbor = &self.project.wires[other];
                     let mut route = self.project.wire_path(neighbor);
+                    old_routes.push(route.clone());
                     let reverse = neighbor.endpoints[0] == end;
                     if reverse {
                         route.reverse();
@@ -1031,6 +1035,11 @@ impl Edit {
                     path.reverse();
                 }
                 paths.push((index, path));
+                // A label or power pin on the old routes must stay on a new one, or the shortcut is skipped.
+                let on = |route: &[Point], at: Point| super::path_contains_point(route, at);
+                if keep.iter().any(|&p| old_routes.iter().any(|r| on(r, p)) && !paths.iter().any(|(_, r)| on(r, p))) {
+                    continue;
+                }
                 for (index, path) in paths {
                     let bends = super::interior(&path)?;
                     let wire = &mut Arc::make_mut(&mut self.project.sheet_mut().wires)[index];

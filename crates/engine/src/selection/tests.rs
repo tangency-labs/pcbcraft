@@ -375,3 +375,46 @@ fn grab_keeps_a_label_when_the_kept_route_joins_through_a_junction() {
         s.apply("edit.undo", &Value::Null).unwrap();
     }
 }
+
+#[test]
+fn grab_keeps_labels_when_healing_shortens_a_u_return() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true,"name":"U-return grab"})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let pin = s.snapshot().unwrap().symbols()[0].pins()[1];
+    let at = |dx: i64, dy: i64| Point { x_nm: pin.x_nm + dx * GRID_NM, y_nm: pin.y_nm + dy * GRID_NM };
+    let json_at = |p: Point| json!({"x_nm":p.x_nm,"y_nm":p.y_nm});
+    // Right from the pin, down to a junction, then back left past the column of the pin.
+    s.apply(
+        DRAW_WIRE,
+        &json!({"from":{"symbol":"symbol-2","terminal":"2"},"to":json_at(at(10, 10)),"bends":[json_at(at(10, 0))],"auto_heal":false,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let junction = s.snapshot().unwrap().wires()[0].endpoints()[1].inspect();
+    s.apply(DRAW_WIRE, &json!({"from":junction,"to":json_at(at(-10, 10)),"bends":[],"auto_heal":false,"expected_revision":s.revision()})).unwrap();
+    let labels = [at(5, 0), at(10, 10)];
+    for label in labels {
+        s.apply(crate::net_labels::ADD, &json!({"name":"MID","style":"local","x_nm":label.x_nm,"y_nm":label.y_nm,"expected_revision":s.revision()}))
+            .unwrap();
+    }
+    let before = s.snapshot().unwrap();
+    assert_eq!(before.wires()[0].endpoints()[1], before.wires()[1].endpoints()[0]);
+    let netlist = before.inspect_schematic()["netlist"].clone();
+    let delta = Point { x_nm: 0, y_nm: 20 * GRID_NM };
+    let origin = before.symbols()[0].position;
+    let moves = [
+        (MOVE_ITEMS, json!({"items":Selection::one_symbol("symbol-2".to_owned()),"dx_nm":delta.x_nm,"dy_nm":delta.y_nm})),
+        (crate::MOVE_SYMBOL, json!({"symbol":"symbol-2","x_nm":origin.x_nm + delta.x_nm,"y_nm":origin.y_nm + delta.y_nm})),
+    ];
+    for (command, mut params) in moves {
+        params["expected_revision"] = json!(s.revision());
+        s.apply(command, &params).unwrap();
+        let moved = s.snapshot().unwrap();
+        let paths: Vec<_> = moved.wires().iter().map(|wire| moved.wire_path(wire)).collect();
+        for label in labels {
+            assert!(paths.iter().any(|path| crate::wire::path_contains_point(path, label)), "{command}: {label:?} off {paths:?}");
+        }
+        assert_eq!(moved.inspect_schematic()["netlist"], netlist, "{command}");
+        s.apply("edit.undo", &Value::Null).unwrap();
+    }
+}
