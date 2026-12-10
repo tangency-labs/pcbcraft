@@ -364,7 +364,7 @@ fn reader_refuses_misplaced_or_invalid_text_records() {
         });
         assert!(refused.unwrap_err().contains("require sheet format 14"), "{format} cannot carry a line break");
     }
-    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/14")).unwrap_err().contains("format 14 requires one"));
+    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/14")).unwrap_err().contains("formats 14 and 16 require one"));
     assert!(
         edit(&|v| {
             multi_line(v);
