@@ -37,7 +37,8 @@ lookups.
 A client that already holds the catalog passes its `catalog_revision` to
 `list_commands` as `if_none_match`; while the catalog is unchanged the reply
 is only `{"unchanged": true, "catalog_revision": "..."}` (with `scope` in a
-headless session) instead of every command again. With a live editor the MCP
+headless session) instead of every command again; a call with a non-empty
+`filter` always returns its search hits. With a live editor the MCP
 bridge also caches the catalog by revision, so repeated discovery calls reuse
 it until the editor's revision, the session scope or the connection changes; see
 [the command API](automation/command-api.md).
