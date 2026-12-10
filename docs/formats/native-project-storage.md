@@ -83,6 +83,7 @@ my-board/
   boards/<board-slug-and-id>/instances.json
   library/symbols/<library>/<symbol>.r<revision>.json
   library/footprints/<library>/<footprint>.r<revision>.json
+  library/models/<library>/<model>.r<revision>.json  # pinned 3D model records
   assets/                       # project-owned binary payloads, named by SHA-256
 ```
 
@@ -103,7 +104,9 @@ does not confirm a durable write and does not clear the editor's dirty state.
 Opening or inspecting a supported older project leaves its files untouched.
 Folder saves and packed exports write `pcbcraft-project/68` for `project.json`
 (`pcbcraft-project/69` while the project has
-[assembly variants](#assembly-variants)), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11 or sheet/14 for the
+[assembly variants](#assembly-variants) without pinned 3D model records, and
+`pcbcraft-project/70` while any placed part pins a 3D model record, with
+assembly variants optional), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/14 or sheet/15 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
 `pcbcraft-board/59` for `board.json` unless its authored records require one of the
 [other current board write formats](#current-board-records). The instance document uses `pcbcraft-instances/12`.
@@ -314,8 +317,27 @@ export refuses to discard them.
 [Device supply ranges](../libraries/part-schema.md#device-supply-range) live in the same
 pinned generic part closure. Historical ratings use `pcbcraft-part/4` or
 `pcbcraft-part/5`, and current part revisions use `pcbcraft-part/6`, or
-`pcbcraft-part/7` when a package binds a 3D model. Projects do not pin the bound
-model record yet. Folders and packed projects carry the same bytes.
+`pcbcraft-part/7` when a package binds a 3D model. The bound
+[model record](../design/3d-model-records.md) is pinned at
+`library/models/<library>/<model>.r<revision>.json` when it was loaded at
+placement, as the record only (Link): no geometry bytes are saved. Projects that
+emit at least one pinned model record write `pcbcraft-project/70` (with
+`assembly_variants` optional), and earlier project headers (including
+`pcbcraft-project/68` and `pcbcraft-project/69`) refuse `library/models/`
+documents. A part with a `pcbcraft-part/7` model binding whose record is not
+pinned keeps the prior project format (`pcbcraft-project/68`, or
+`pcbcraft-project/69` with assembly variants). Under `pcbcraft-project/70`, a
+missing, unreadable or mismatched pinned record does not block the open; the
+binding is kept. When no valid pinned model remains, `project.json` returns to
+`pcbcraft-project/68` (or `pcbcraft-project/69` with assembly variants), so the
+next save encodes the documents again and leaves that file out. While another
+valid pinned model remains, `project.json` stays `pcbcraft-project/70`, so a
+save leaves the bad file out only when it encodes the documents again (after an
+edit or a document format or layout upgrade); a save without edits of documents
+already in current formats reuses the stored documents and keeps the file, also
+when it adds a missing `.pc` manifest. A `.pc` manifest still refuses a listed
+entry that is missing or whose digest changed. Folders and packed projects carry
+the same bytes.
 
 Board format `pcbcraft-board/17` extends the physical vocabulary through board/16
 with multi-pad terminal maps and explicitly `unconnected_pads`. Accepted input
@@ -383,13 +405,14 @@ Boards with a zone that sets a fill
 record. A board that also has a zone on several copper layers,
 [length-matching groups](matching-groups.md#storage) or a solder mask entry
 uses `pcbcraft-board/75`, which accepts every format 79 record plus zone
-minimum widths; formats 70, 71, 72, 73, 79 and 80 themselves refuse the field.
-Format 75 requires a minimum width and at least one multi-layer zone, group or
-solder mask entry. A board that also has an unconnected-island area limit uses
-`pcbcraft-board/81` (see below). The field is omitted when the width is 0, so
+minimum widths (formats 80 and 82 also accept them alongside other records);
+formats 70, 71, 72, 73, 79 and 81 themselves refuse the field. Format 75
+requires a minimum width and at least one multi-layer zone, group or solder
+mask entry. A board that also has an unconnected-island area limit uses
+`pcbcraft-board/82` (see below). The field is omitted when the width is 0, so
 boards that do not use it keep their earlier format and bytes. An older header
-that carries the field, a stored 0, and format 69, 75 or 81 without a minimum
-width are refused.
+that carries the field, a stored 0, and format 69 or 75 without a minimum width
+are refused.
 
 Boards with a [copper zone on several layers](../pcb/copper-zone-outlines.md#several-copper-layers)
 use `pcbcraft-board/70` unless another feature needs a newer header. Such a zone
@@ -401,10 +424,11 @@ every format 68 record. A board that also has
 [matching groups](#matching-groups) or a solder mask entry uses
 `pcbcraft-board/79`, which accepts every format 72 record and requires such a
 zone plus at least one group or mask entry; with a zone minimum width it uses
-format 75 instead. Every other format, including formats 69, 71, 72 and 73,
-refuses `layers`. A multi-layer zone board with an unconnected-island area limit
-uses `pcbcraft-board/80`, or `pcbcraft-board/81` when a zone also sets a minimum
-width (see below). Boards whose zones each have one layer keep their earlier
+format 75 instead, and with a driving relation it uses format 80. Every other
+format, including formats 69, 71, 72 and 73, refuses `layers`. A multi-layer
+zone board with an unconnected-island area limit uses `pcbcraft-board/81`, or
+`pcbcraft-board/82` when a zone also sets a minimum width or a relation is
+driving (see below). Boards whose zones each have one layer keep their earlier
 format and bytes, and returning the last multi-layer zone to one layer returns
 the board to it. A release that predates format 70 refuses the board as newer
 rather than dropping layers.
@@ -420,8 +444,8 @@ entry retain their existing storage format, and clearing both entries returns th
 board to it. Formats 59 through 71 also accept the entries,
 because earlier releases saved them under those headers; such a board opens
 unchanged and its next save writes format 72 (79 with a multi-layer zone, 75
-with a zone minimum width, 73 or 80 with an unconnected-island area limit, 81
-with both a minimum width and that limit).
+with a zone minimum width, 73 or 81 with an unconnected-island area limit, 82
+with that limit and a minimum width or driving relation).
 Headers before 59 refuse the entries. Builds that predate format 72
 refuse a format 72 board as saved by a newer release.
 
@@ -432,20 +456,21 @@ cannot be combined with `remove_unconnected_islands: true`. Format 73 requires
 at least one zone with the field and accepts every format 72 record, including
 optional solder mask entries, matching groups and via protection, but no
 multi-layer zone. A board that also has a zone on several copper layers uses
-`pcbcraft-board/80`, which accepts every format 79 record with matching groups
+`pcbcraft-board/81`, which accepts every format 79 record with matching groups
 and solder mask entries optional, and requires both a multi-layer zone and a
 zone with the limit. A board that also has a zone
-[minimum width](#current-board-records) uses `pcbcraft-board/81`, which accepts
-every format 79 record (multi-layer zones, matching groups and solder mask
-entries each optional) plus both fields, and requires a zone minimum width and
-a zone with the limit, on the same zone or on different zones; formats 73 and
-80 refuse a minimum width and formats 69 and 75 refuse the limit. Earlier
-formats refuse the field.
+[minimum width](#current-board-records) or a driving relation uses
+`pcbcraft-board/82`, which accepts every format 80 record (zone minimum widths,
+multi-layer zones, matching groups, solder mask entries and driving relations
+each optional) plus the limit, and requires a zone with the limit together with
+a zone minimum width (on the same zone or a different one) or a driving
+relation. Formats 73 and 81 refuse a minimum width and a driving relation, and
+formats 69, 75 and 80 refuse the limit. Earlier formats refuse the field.
 Boards without the limit keep their earlier format and bytes, and clearing the
-last limit returns the board to 69, 72, 75, 79, 70 or whichever format its other
-records need; clearing the last minimum width on a format 81 board returns it to
-73 or 80. Builds that predate format 73, 80 or 81 identify such a board as a
-newer board format. See
+last limit returns the board to 69, 72, 75, 79, 70, 80 or whichever format its
+other records need; clearing the last minimum width and driving relation on a
+format 82 board returns it to 73 or 81. Builds that predate format 73, 81 or 82
+identify such a board as a newer board format. See
 [island removal](../pcb/copper-zone-outlines.md#island-removal).
 
 Boards with [via protection](../pcb/via-protection.md#storage) use
@@ -590,15 +615,21 @@ refuse active footprint locks rather than silently losing them.
 
 ### Assembly variants
 
-Assembly variants are an optional record of `pcbcraft-project/69`, which is
-project/68 plus `assembly_variants`: a nonempty array of variant UUIDs, written
-after `output_recipes`. Project/69 requires the array and earlier project formats
-refuse it, so a project without variants keeps writing project/68 with unchanged
-bytes, and deleting the last variant returns it to project/68. Variants belong to
-the project, not to a board, so a schematic-only project can have them. Each listed
-variant is stored as `variants/<variant-uuid>.json` beside `project.json`. For
-project/69, a missing listed variant or an unlisted variant document is refused.
-Earlier formats leave that folder alone unless their board layout uses it.
+Assembly variants are stored in `assembly_variants`: a nonempty array of variant
+UUIDs written after `output_recipes`. `pcbcraft-project/69` is project/68 plus a
+required `assembly_variants` array; `pcbcraft-project/70` (written while a
+project pins 3D model records) carries `assembly_variants` optionally when
+variants are present, and earlier project formats refuse it. A project without
+variants or pinned models keeps writing project/68 with unchanged bytes,
+deleting the last variant returns a project without pinned models to project/68
+(or keeps project/70 without `assembly_variants` while pinned models remain),
+and deleting the last pinned model returns a project with variants to
+project/69. Variants belong to the project, not to a board, so a schematic-only
+project can have them. Each listed variant is stored as
+`variants/<variant-uuid>.json` beside `project.json`. For project/69, and for
+project/70 when `assembly_variants` is present, a missing listed variant or an
+unlisted variant document is refused. Other headers leave that folder alone
+unless their board layout uses it.
 Saving the first variant requires an available variants folder and preserves
 existing files that would conflict with the new documents. The first variant
 edit adopts the folder layout and sheet occurrences, as other current-format
@@ -756,6 +787,20 @@ Readers without relation support reject the unknown field rather than dropping
 it. The single-document diagnostic encoder also refuses relations. As with other
 non-teardrop board edits, relation edits are refused while teardrops exist.
 
+Board format `pcbcraft-board/80` accepts every format 75 and 79 record (zone
+minimum widths, multi-layer zones, matching groups and solder mask entries each
+optional) and adds driving relations: rows with `driving: true`. It is written
+only when at least one relation is driving and no zone sets an
+unconnected-island area limit, and it requires a driving row. A board with both
+uses `pcbcraft-board/82` (see the island area limit above), which accepts
+driving rows without requiring one. Other headers, including formats 75 and 79,
+refuse a driving row. Only `horizontal`
+and `vertical` rows can be driving, each placement axis takes at most one live
+driving row as its second pick, and the live driving rows of an axis must not
+form a loop. A driving row in the lost state does not count for either rule.
+Making the last driving row a reference returns the board to its earlier
+header. See [Placement dimensions](../pcb/placement-dimensions.md).
+
 ### Test-point records
 
 Board format `pcbcraft-board/43` introduced an optional `test_points` array
@@ -797,12 +842,12 @@ stackup also records a solder mask entry; its zones keep a single `layer`. A
 board with groups and a multi-layer zone uses `pcbcraft-board/79` (the format 72
 records plus the format 70 `layers` record), and a board with groups and a zone
 minimum width uses `pcbcraft-board/75`. A zone's unconnected-island area limit
-moves the board to `pcbcraft-board/73`, to `pcbcraft-board/80` with a
-multi-layer zone, or to `pcbcraft-board/81` with a zone minimum width. Format 71
-also accepts the format 68 records, including via protection. Earlier headers,
-including formats 69 and 70, refuse `matching_groups`, and format 71 requires at
-least one group; formats 72, 73, 75, 79, 80 and 81 accept groups without
-requiring them. Builds that predate format 71
+moves the board to `pcbcraft-board/73`, to `pcbcraft-board/81` with a
+multi-layer zone, or to `pcbcraft-board/82` with a zone minimum width or a
+driving relation. Format 71 also accepts the format 68 records, including via
+protection. Earlier headers, including formats 69 and 70, refuse
+`matching_groups`, and format 71 requires at least one group; formats 72, 73,
+75, 79, 80, 81 and 82 accept groups without requiring them. Builds that predate format 71
 identify a grouped board as a newer board format.
 
 ## Document ownership
@@ -815,13 +860,14 @@ so saving a project does not advance the format of an existing pinned footprint.
 
 | File | Format | Contents |
 |---|---|---|
-| `project.json` | `pcbcraft-project/68` (`/69` with assembly variants) | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
+| `project.json` | `pcbcraft-project/68` (`/69` with assembly variants; `/70` with pinned 3D model records and optional assembly variants) | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
 | `variants/<variant-uuid>.json` | `pcbcraft-variant/1` | One named assembly variant of the project and its fitted choices. See [assembly variants](#assembly-variants). |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/12` | Board UUID, one circuit use and one occurrence per sheet, optional net registry and either membership representation. See [board instance records](#board-instance-records). |
-| `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` (`/11` with explicit parent pin positions, `/14` with multi-line text notes) | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
-| `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59` (also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy; version 69 adds the zone fill minimum width; version 70 adds copper zones on several layers; version 71 adds length-matching groups; version 72 versions solder mask stackup entries; version 75 adds zone fill minimum widths to version 79, for boards that also have multi-layer zones, length-matching groups or solder mask entries; version 73 adds a zone's unconnected-island area limit; version 79 carries multi-layer zones with length-matching groups or solder mask entries; version 80 carries that limit with multi-layer zones; version 81 carries zone fill minimum widths together with unconnected-island area limits |
+| `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` (`/11` with explicit parent pin positions, `/14` with multi-line text notes, `/15` with buses or bus entries) | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
+| `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59` (also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy; version 69 adds the zone fill minimum width; version 70 adds copper zones on several layers; version 71 adds length-matching groups; version 72 versions solder mask stackup entries; version 75 adds zone fill minimum widths to version 79, for boards that also have multi-layer zones, length-matching groups or solder mask entries; version 73 adds a zone's unconnected-island area limit; version 79 carries multi-layer zones with length-matching groups or solder mask entries; version 80 adds driving board relations with the version 75 and 79 records optional; version 81 carries that island area limit with multi-layer zones; version 82 carries island area limits together with zone fill minimum widths or driving relations |
 | `library/symbols/<library>/<symbol>.r<revision>.json` | `pcbcraft-symbol/1` | One full pinned symbol copy, including its library ID |
 | `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance, and any authored assembly orientation statement or assembly label settings |
+| `library/models/<library>/<model>.r<revision>.json` | `pcbcraft-model/1` (accepted only with `project.json` format `pcbcraft-project/70`) | One pinned 3D model record bound by a pinned part's package; never its geometry bytes |
 | `library/lifecycle.json` | No own `format` field; optional, and accepted only with `project.json` format `pcbcraft-project/68` | Adopted publisher lifecycle assertions (full content) and project lifecycle policies; see the [lifecycle schema](../schemas/lifecycle-v1.schema.json) |
 
 A sheet-list entry contains `id`, `name` and `file`. The file and the document's
@@ -940,8 +986,10 @@ encoder retries with compact records.
 The native writer retains the sheet UUID and registered path. It writes sheet/10
 for ordinary sheets, sheet/11 for sheets with explicit parent pin positions and
 sheet/14 for sheets with a [multi-line text note](#sheet-text-records) (which may
-also carry parent pin positions); each may hold optional text notes. Sheet/12 and
-sheet/13 are reserved for wire locks and drawings. Every sheet has `net_labels`, `labels`, `subsheets`,
+also carry parent pin positions) and sheet/15 for sheets with
+[buses or bus entries](#sheet-bus-records) (which may also carry multi-line notes
+and parent pin positions); each may hold optional [text notes](#sheet-text-records).
+Sheet/12 and sheet/13 are reserved for wire locks and drawings. Every sheet has `net_labels`, `labels`, `subsheets`,
 `symbols`, `junctions` and `wires` arrays, including empty arrays when
 appropriate. Optional fields include symbol field layout and mirroring,
 net-name appearance, generated contact legs, no-connect wire ends, paper and
@@ -1282,12 +1330,13 @@ field on the next save while retaining the current versions and the net identity
 
 ### Sheet text records
 
-Text notes are an optional `texts` array, the last member of a sheet/10,
-sheet/11 or sheet/14 document. It is written only when the sheet has at least one note, so
+Text notes are an optional `texts` array, after the other records of a sheet/10,
+sheet/11, sheet/14 or sheet/15 document and before any [bus records](#sheet-bus-records). It is written only when the sheet has at least one note, so
 sheets without notes keep their exact bytes. Adding or deleting single-line notes
-keeps the sheet's format; a note containing a line break selects sheet/14. The format
+keeps the sheet's format; a note containing a line break selects sheet/14, or
+sheet/15 while the sheet has a bus or bus entry. The format
 follows the current content: once no note holds a line break, the sheet is written
-as sheet/11 if it keeps a parent-pin position and as sheet/10 otherwise. Each record has `id` (a project object ID,
+as sheet/15 if it keeps a bus or entry, as sheet/11 if it keeps a parent-pin position and as sheet/10 otherwise. Each record has `id` (a project object ID,
 unique among the sheet's objects), `text` (lines separated by `\n`, which JSON
 writes as the two characters `\n`, so a note stays on one line of the file), `at`
 (`x_nm`, `y_nm`), `rotation`
@@ -1295,16 +1344,41 @@ writes as the two characters `\n`, so a note stays on one line of the file), `at
 `middle` or `end`), with no other fields, written in ID order.
 
 The reader refuses a `texts` array in an older sheet format, a line break in a
-format other than sheet/14, sheet/14 without one, an empty array,
+format other than sheet/14 or sheet/15, sheet/14 without one, an empty array,
 unknown fields, duplicate IDs, more than 256 notes, blank text, a blank first or
 last line, control characters other than `\n` (including `\r`), more than 2048
 characters, 64 lines or 128 characters in a line, a height outside 0.1–10 mm,
 other rotations and lettering outside the schematic area. Multi-line notes use
-the same record; a sheet is written as sheet/14 only while one of its notes holds
+the same record; a sheet is written as sheet/14 (or sheet/15 with a bus or entry) only while one of its notes holds
 a line break, so sheets with single-line notes keep their format and exact bytes,
 and releases that predate multi-line notes refuse such a sheet by its version. Notes have no electrical meaning and do
 not take part in connectivity, netlists or board updates. Builds that predate
 text notes refuse a sheet with a `texts` array as an unknown field. See [text notes](../schematic/sheet-text.md).
+
+### Sheet bus records
+
+Buses and bus entries are optional `buses` and `bus_entries` arrays, in that
+order, the last members of a sheet/15 document. Sheet/15 is sheet/14's
+vocabulary (sheet/11 plus multi-line text notes, both optional) plus buses and bus
+entries. Each array is written only when the
+sheet has at least one record, one record per line in ID order, and a sheet is
+written as sheet/15 whenever it holds a bus or an entry, whether or not a note
+holds a line break, so sheets without
+them keep their sheet/10, sheet/11 or sheet/14 format and exact bytes, deleting the last
+one writes the earlier format again (sheet/14 while a note holds a line break,
+otherwise sheet/11 or sheet/10), removing the last line break from a sheet with a
+bus or entry keeps sheet/15, and moving one entry changes only its line. A bus has `id` and `points` (2 to 66 `x_nm`/`y_nm` points joined by
+nonzero horizontal or vertical legs). An entry has `id`, `at` (its point on the
+bus) and `direction` (`up_right`, `down_right`, `down_left` or `up_left`); its
+wire end is 2.54 mm from `at` along each axis. IDs are project object IDs,
+unique among the sheet's objects.
+
+The reader refuses either array in any other sheet format (sheet/14 included), sheet/15 without a
+bus or entry, an empty array,
+unknown fields, duplicate IDs, more than 256 buses or 512 entries, and geometry
+outside the schematic area. Buses and entries take no part in connectivity,
+netlists or board updates. Builds that predate them refuse the sheet by its
+format version. See [bus wires and entries](../schematic/net-labels.md#bus-wires-and-entries).
 
 ### Hierarchical sheet records
 

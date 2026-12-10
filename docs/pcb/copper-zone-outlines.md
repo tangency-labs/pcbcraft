@@ -382,10 +382,10 @@ format 70 refuse such a board as newer.
 Each zone is one JSON line in UUID order and contains only authored intent,
 including whether to remove unconnected islands. Older boards load with that
 option off. A board with an unconnected-island area limit on any zone saves as
-format 73, or format 80 when the board also has a zone on several copper layers.
-A board with both a zone minimum width and an unconnected-island area limit
-saves as format 81. Each field is omitted when its option is off, so other
-boards keep their format and bytes.
+format 73, or format 81 when the board also has a zone on several copper layers.
+A board with an unconnected-island area limit and either a zone minimum width
+or a driving placement dimension saves as format 82. Each field is omitted when
+its option is off, so other boards keep their format and bytes.
 Removing the final zone omits the array. Historical format 20 requires a
 nonempty `zones` array. Folder and archive codecs, recovery, and Undo/Redo
 use the authored records. Fill and preview are derived in memory.

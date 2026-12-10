@@ -113,6 +113,22 @@ pub(crate) enum Tool {
         drag: wires::ReshapeDrag,
         revision: u64,
     },
+    /// Drawing a bus: the clicked chain so far, empty before the first click.
+    Bus {
+        revision: u64,
+        points: Vec<Point>,
+    },
+    /// Placing bus entries that leave their bus this way.
+    BusEntry {
+        revision: u64,
+        direction: pcbcraft_engine::buses::Direction,
+    },
+    /// Dragging a bus or entry from this snapped point.
+    BusMove {
+        item: crate::bus::Item,
+        origin: Point,
+        revision: u64,
+    },
 }
 
 impl Tool {
@@ -130,7 +146,10 @@ impl Tool {
             | Self::Move { revision, .. }
             | Self::BoxSelect { revision, .. }
             | Self::MoveItems { revision, .. }
-            | Self::Reshape { revision, .. } => *revision,
+            | Self::Reshape { revision, .. }
+            | Self::Bus { revision, .. }
+            | Self::BusEntry { revision, .. }
+            | Self::BusMove { revision, .. } => *revision,
         }
     }
 }
@@ -193,6 +212,8 @@ pub(crate) enum Click {
     FinishMove(Option<Point>),
     /// Select a symbol by ID, or clear the selection after a click on empty canvas.
     Select(Option<String>),
+    /// Draw, place, pick or move a bus or bus entry.
+    Bus(crate::bus::Event),
     /// A row of the selected symbol's context menu.
     Edit(SymbolAction, String),
     /// A row of a wire's context menu, with the leg it was opened on.
@@ -339,6 +360,7 @@ pub(crate) fn show(
     selected_leg: Option<&LegTarget>,
     whole_wire_drag: bool,
     selected_hierarchy: Option<(crate::hierarchy::Kind, u64)>,
+    selected_bus: Option<crate::bus::Item>,
     highlighted: &Selection,
     net: Option<&std::collections::BTreeSet<WireEndpoint>>,
     inspection: &[pcbcraft_engine::board::correspondence::Source],
@@ -372,6 +394,7 @@ pub(crate) fn show(
                 | Tool::MoveItems { .. }
                 | Tool::BoxSelect { .. }
                 | Tool::Reshape { .. }
+                | Tool::BusMove { .. }
         )
     );
     camera.navigate(&response, rect, project, navigation_enabled && !moving, navigation);
@@ -503,6 +526,8 @@ pub(crate) fn show(
     let moved_wires = if group_preview.is_some() { None } else { moved.clone() };
     let appearances: wires::Appearances = draft.appearances(project, revision, !std::ptr::eq(project, base_project));
     wires::paint(&painter, rect, project, camera, moved_wires, &whole_wires, &highlighted.wires, net, &appearances, display.appearance);
+    let bus_pointer = response.hover_pos().or_else(|| response.interact_pointer_pos()).filter(|p| rect.contains(*p)).map(|p| camera.snap(p, rect));
+    crate::bus::paint(ui, rect, camera, project, tool.as_ref(), bus_pointer, selected_bus);
     if group_preview.is_some()
         && let Some(target) = reshape_target
         && !matches!(target, Anchor::Free(_))
@@ -697,6 +722,16 @@ pub(crate) fn show(
     if let Some(click) =
         crate::hierarchy::input(ui, &response, view_id, project, camera, rect, tool.as_ref(), input_enabled, selected_hierarchy, filters, keymap)
     {
+        return click;
+    }
+    // Wires, pins, labels, notes, symbols and symbol fields under the pointer keep their own
+    // clicks and drags.
+    let occupied = |p: Pos2| {
+        !selection::at(ui, project, camera, rect, p, filters, &appearances).is_empty()
+            || wires::node_at(project, camera, rect, p, draft, revision).is_some()
+            || (filters.symbols && fields::at(ui, project, camera, rect, p).is_some())
+    };
+    if let Some(click) = crate::bus::input(ui, &response, rect, camera, project, tool.as_ref(), input_enabled, filters.wires, bus_pointer, occupied) {
         return click;
     }
     // Inspection cannot turn a press on a pin into a drag of its owning definition.
@@ -1292,7 +1327,10 @@ pub(crate) fn show(
         | Tool::Move { .. }
         | Tool::BoxSelect { .. }
         | Tool::MoveItems { .. }
-        | Tool::Reshape { .. } => None,
+        | Tool::Reshape { .. }
+        | Tool::Bus { .. }
+        | Tool::BusEntry { .. }
+        | Tool::BusMove { .. } => None,
     }
 }
 
