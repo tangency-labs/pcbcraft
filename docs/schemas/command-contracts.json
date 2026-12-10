@@ -13100,6 +13100,23 @@
         "type": "object"
       }
     },
+    "pcb.matching_group_report": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "group": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "pcb.measure_routes": {
       "params": {
         "additionalProperties": false,
