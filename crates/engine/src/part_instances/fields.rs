@@ -2,6 +2,7 @@
 //! for a component table and MCP clients. Each row addresses a part instance, never a schematic unit.
 use crate::{
     ASSIGN_FOOTPRINT, Command, CommandError, Param, ParamKind, Project, Session,
+    library::parts::tolerance::TOLERANCE,
     schematic::{self, fields::Field},
 };
 use serde::Deserialize;
@@ -11,7 +12,7 @@ use std::{
     sync::Arc,
 };
 
-/// Set reference, value, component fields and footprint assignments on several components at once.
+/// Set reference, value, tolerance, component fields and footprint assignments on several components at once.
 pub const SET_FIELDS: &str = "part.set_fields";
 
 /// Optional fields a component holds, as checked by its metadata.
@@ -21,12 +22,12 @@ const MAX_FIELDS: usize = 64;
 pub(crate) const COMMAND: Command = Command {
     id: SET_FIELDS,
     title: "Edit Component Fields",
-    summary: "Set reference, value, component fields and footprint assignments on several components in one undo step. The whole edit is validated first; unnamed fields keep their content. Returns every changed field; dry_run returns the same list without editing.",
+    summary: "Set reference, value, component fields and footprint assignments on several components in one undo step. Tolerance can be set the same way. The whole edit is validated first; unnamed fields keep their content. Returns every changed field; dry_run returns the same list without editing.",
     params: &[
         Param {
             name: "edits",
             required: true,
-            summary: "One row per component ID: optional reference, value, fields (a null field removes it) and footprint",
+            summary: "One row per component ID: optional reference, value, tolerance (percent text such as 1%; empty clears it), fields (a null field removes it) and footprint",
             kind: ParamKind::PartFieldEdits,
         },
         Param {
@@ -46,6 +47,8 @@ struct Edit {
     component: String,
     reference: Option<String>,
     value: Option<String>,
+    /// Percent text for the standard `pcbcraft:tolerance` requirement; empty clears it.
+    tolerance: Option<String>,
     #[serde(default)]
     fields: BTreeMap<String, Option<Field>>,
     footprint: Option<Footprint>,
@@ -63,6 +66,8 @@ struct Footprint {
 }
 
 /// Publish the row shape; footprint members reuse `pcb.assign_footprint`'s parameter schemas.
+/// `tolerance` allows 2048 characters so every requirement inspection can show, up to a 64-value
+/// one-of list, can be submitted back unchanged.
 pub(crate) fn edits_schema() -> Value {
     let field = json!({"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"required":["name","value"],
         "properties":{"name":{"type":"string","minLength":1,"maxLength":64},"value":{"type":"string","maxLength":2048}}}]});
@@ -71,6 +76,7 @@ pub(crate) fn edits_schema() -> Value {
             "mapping":ParamKind::FootprintMapping.schema(),"unconnected_pads":ParamKind::UnconnectedPads.schema()}});
     json!({"type":"array","minItems":1,"maxItems":schematic::MAX_SYMBOLS,"items":{"type":"object","additionalProperties":false,"required":["component"],
         "properties":{"component":{"type":"string","pattern":"^component-[1-9][0-9]*$"},"reference":{"type":"string"},"value":{"type":"string"},
+            "tolerance":{"type":"string","maxLength":2048},
             "fields":{"type":"object","maxProperties":MAX_FIELDS,"additionalProperties":field},"footprint":footprint}}})
 }
 
@@ -81,10 +87,11 @@ fn parse_edits(value: &Value) -> Result<Vec<Edit>, &'static str> {
     items
         .iter()
         .map(|item| {
-            if ["reference", "value", "fields", "footprint"].iter().any(|name| item.get(*name).is_some_and(Value::is_null)) {
+            if ["reference", "value", "tolerance", "fields", "footprint"].iter().any(|name| item.get(*name).is_some_and(Value::is_null)) {
                 return Err("rows take no null members; omit a member to keep it");
             }
-            let edit: Edit = serde_json::from_value(item.clone()).map_err(|_| "rows take component, reference, value, fields and footprint")?;
+            let edit: Edit =
+                serde_json::from_value(item.clone()).map_err(|_| "rows take component, reference, value, tolerance, fields and footprint")?;
             if ordinal(&edit.component).is_none() {
                 return Err("rows name a component as component-N");
             }
@@ -194,6 +201,7 @@ impl Session {
     }
 
     /// Build the edited project. Reference, value and field rules match the symbol inspector;
+    /// tolerance follows [`super::Selection::set_tolerance`];
     /// references are unique across the complete result. Footprint rows run `pcb.assign_footprint`
     /// in a disposable session, so its pinning and mapping rules apply unchanged.
     fn edited_components(&self, before: &Project, edits: &[Edit]) -> Result<Project, CommandError> {
@@ -215,6 +223,13 @@ impl Session {
             }
             if let Some(value) = &edit.value {
                 typed_value(part, value).map_err(fail)?;
+            }
+            if let Some(text) = &edit.tolerance {
+                match &mut part.part {
+                    Some(selection) => selection.set_tolerance(text).map_err(fail)?,
+                    None if text.trim().is_empty() => {}
+                    None => return Err(fail(format!("{TOLERANCE}: only a library part whose category declares it takes a tolerance."))),
+                }
             }
             for (key, field) in &edit.fields {
                 match field {
@@ -299,24 +314,32 @@ pub(super) fn remove_field_layouts(project: &mut Project, removed: &BTreeMap<u64
     }
 }
 
-/// List each changed field of each row: reference, value, component fields by ID, then the
-/// footprint assignment. Absent fields and assignments are null.
+/// List each changed field of each row: reference, value, tolerance (`pcbcraft:tolerance`, as
+/// percent text), component fields by ID, then the footprint assignment. Absent fields,
+/// tolerances and assignments are null. Tolerance is also listed when only the stored instance
+/// requirement changed, so its `old` and `new` text can match.
 fn changes(before: &Project, after: &Project, edits: &[Edit]) -> Vec<Value> {
     let mut changes = Vec::new();
     for edit in edits {
         let id = ordinal(&edit.component).unwrap_or_default();
         let (Some(old), Some(new)) = (before.components.get(&id), after.components.get(&id)) else { continue };
         let reference = old.reference.clone();
-        let mut push = |field: &str, old: Value, new: Value| {
-            if old != new {
+        let mut push = |field: &str, old: Value, new: Value, edited: bool| {
+            if edited || old != new {
                 changes.push(json!({"component": edit.component, "reference": reference, "field": field, "old": old, "new": new}));
             }
         };
-        push("reference", json!(old.reference), json!(new.reference));
-        push("value", json!(old.value), json!(new.value));
+        push("reference", json!(old.reference), json!(new.reference), false);
+        push("value", json!(old.value), json!(new.value), false);
+        let tolerance = |part: &crate::schematic::PartInstance| part.part.as_ref().and_then(super::Selection::tolerance);
+        let requirement =
+            |part: &crate::schematic::PartInstance| part.part.as_ref().and_then(|selection| selection.requirements.get(TOLERANCE).cloned());
+        // A stored requirement that changes without changing the shown tolerance, such as one
+        // cleared while the MPN states the same value, is still a saved edit.
+        push(TOLERANCE, json!(tolerance(old)), json!(tolerance(new)), requirement(old) != requirement(new));
         let keys: BTreeSet<_> = old.metadata.fields.keys().chain(new.metadata.fields.keys()).collect();
         for key in keys {
-            push(key, json!(old.metadata.fields.get(key)), json!(new.metadata.fields.get(key)));
+            push(key, json!(old.metadata.fields.get(key)), json!(new.metadata.fields.get(key)), false);
         }
         let assignment = |project: &Project| {
             project.package_assignments().get(&id).map(|assignment| {
@@ -327,7 +350,7 @@ fn changes(before: &Project, after: &Project, edits: &[Edit]) -> Vec<Value> {
                 value
             })
         };
-        push("footprint", json!(assignment(before)), json!(assignment(after)));
+        push("footprint", json!(assignment(before)), json!(assignment(after)), false);
     }
     changes
 }

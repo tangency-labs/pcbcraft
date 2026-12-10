@@ -342,6 +342,37 @@ fn annotation_preview_survives_suppressed_inspection_in_live_and_headless_mcp() 
     assert_eq!(headless.call("project.inspect", json!({})).unwrap()["project"], editor.0.inspect()["project"]);
 }
 
+/// Headless discovery exposes the board rename preview, and inspect:false still returns its row.
+#[test]
+fn board_reference_rename_preview_retains_its_report_in_headless_mcp() {
+    use crate::Backend;
+    use pcbcraft_engine::{PLACE_FOOTPRINT, PREVIEW_REFERENCE_RENAME, SET_SYMBOL_FIELDS};
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let project = session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let symbol = project.symbols()[0].id();
+    session.apply(SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R5","value":"R","expected_revision":session.revision()})).unwrap();
+    session.apply(PLACE_FOOTPRINT, &json!({"board":target.board,"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let snapshot = session.snapshot().unwrap();
+    let footprint = snapshot.board_view(target).unwrap().footprint_ids().next().unwrap();
+    let mut mcp = Headless::with_project(snapshot);
+    let commands = mcp.call("engine.commands", json!({})).unwrap();
+    let preview = commands.as_array().unwrap().iter().find(|command| command["id"] == PREVIEW_REFERENCE_RENAME).unwrap();
+    assert!(preview["params"]["required"].as_array().unwrap().contains(&json!("board")));
+    assert_eq!(preview["params"]["properties"]["board"]["description"], "UUID of the physical board from project inspection");
+    let before = mcp.call("project.inspect", json!({})).unwrap();
+    let request = json!({"command":PREVIEW_REFERENCE_RENAME,"params":{"board":target.board,"footprint":footprint,"reference":"R50","expected_revision":before["revision"]},"inspect":false});
+    let response = mcp.call("engine.execute", request).unwrap();
+    let changes = response["back_annotation_preview"]["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0]["before"], "R5");
+    assert_eq!(changes[0]["after"], "R50");
+    assert_eq!(mcp.call("project.inspect", json!({})).unwrap(), before);
+}
+
 /// The split preview returns the same review data through live and headless dispatch with
 /// inspection omitted, and neither path changes the project or its revision.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1122,6 +1153,7 @@ fn native_source_search_and_placement_share_the_mcp_session() {
         "library.apply_adoption",
         "library.available_revisions",
         "library.check",
+        "library.check_land_pattern_deviation",
         pcbcraft_engine::library::sources::lifecycle::LOOKUP,
         "library.list_sources",
         "library.load_source",
@@ -1294,6 +1326,160 @@ fn list_commands_filters() {
     let all = body(&result);
     assert_eq!(all.as_array().unwrap().len(), 1);
     assert_eq!(all[0]["id"], "edit.undo");
+}
+
+/// `list_commands` search shares the engine's ranked keyword and EDA-synonym core, returns full
+/// summaries and parameter schemas for at most `TOP_SEARCH_DETAIL_LIMIT` top hits when `detail`
+/// is true or omitted, keeps further hits compact, and lets a caller execute in one round trip.
+#[test]
+fn list_commands_search_ranks_synonyms_and_expands_top_k_schemas() {
+    use pcbcraft_engine::command_search::{TOP_SEARCH_DETAIL_LIMIT, search_descriptors};
+
+    let mut s = server();
+    let full_catalog = body(&call(&mut s, "list_commands", json!({})));
+    let catalog_slice = full_catalog.as_array().unwrap();
+
+    // Altium/KiCad synonym queries rank expected commands identically to the engine core.
+    for (query, expected_top) in [
+        ("trace", "pcb.add_tracks"),
+        ("copper pour", "pcb.refill_zones"),
+        ("ratnest", "pcb.placement_report"),
+        ("airwire", "pcb.placement_report"),
+        ("drc", "pcb.check_design"),
+        ("gerber", "pcb.export_fabrication"),
+        ("ripup", "pcb.unroute_connection"),
+    ] {
+        let reply = call(&mut s, "list_commands", json!({"filter": query, "detail": false}));
+        let hits = body(&reply);
+        let hits = hits.as_array().unwrap();
+        let expected_ids: Vec<&str> =
+            search_descriptors(catalog_slice, query).into_iter().map(|h| catalog_slice[h.index]["id"].as_str().unwrap()).collect();
+        let got_ids: Vec<&str> = hits.iter().map(|c| c["id"].as_str().unwrap()).collect();
+        assert_eq!(got_ids, expected_ids, "MCP ranking diverged from engine core for `{query}`");
+        assert_eq!(got_ids.first().copied(), Some(expected_top), "unexpected top hit for `{query}`: {got_ids:?}");
+        assert_eq!(reply["structuredContent"]["commands"], body(&reply));
+    }
+
+    // Broad search bounds parameter-schema expansion to TOP_SEARCH_DETAIL_LIMIT whether detail is
+    // set to true or omitted.
+    for args in [json!({"filter": "trace", "detail": true}), json!({"filter": "trace"})] {
+        let detail = &args["detail"];
+        let reply = call(&mut s, "list_commands", args.clone());
+        let hits = body(&reply);
+        let hits = hits.as_array().unwrap();
+        assert!(hits.len() > TOP_SEARCH_DETAIL_LIMIT, "expected >{TOP_SEARCH_DETAIL_LIMIT} trace hits, got {}", hits.len());
+        for (rank, hit) in hits.iter().enumerate() {
+            let full = body(&call(&mut s, "describe_command", json!({"command": hit["id"]})));
+            if rank < TOP_SEARCH_DETAIL_LIMIT {
+                assert_eq!(hit, &full, "top hit {rank} (detail={detail}) must match full descriptor");
+                assert!(hit["params"].is_object(), "top hit {rank} must include parameter schema");
+            } else {
+                assert!(hit.get("params").is_none(), "rank {rank} (detail={detail}) must omit params beyond top-K cap");
+                assert!(hit.get("title").is_none(), "rank {rank} (detail={detail}) must omit title beyond top-K cap");
+                let summary = hit["summary"].as_str().unwrap();
+                assert!(full["summary"].as_str().unwrap().starts_with(summary), "compact summary must prefix full summary");
+            }
+        }
+    }
+
+    // One-round-trip discovery-to-execute: discover with the default detail, read required param schema, execute.
+    body(&call(&mut s, "execute", json!({"command": "project.new"})));
+    let discovered = body(&call(&mut s, "list_commands", json!({"filter": "rename project"})));
+    let top = &discovered[0];
+    assert_eq!(top["id"], "project.rename");
+    let required: Vec<&str> = top["params"]["required"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(required, vec!["name"]);
+    let renamed = body(&call(&mut s, "execute", json!({"command": top["id"], "params": {"name": "One Round Trip"}})));
+    assert_eq!(renamed["project"]["name"], "One Round Trip");
+}
+
+/// Ranked search preserves read-only `"allowed": false` annotations and `allowed_only` filtering,
+/// applying the top-K schema expansion cap after `allowed_only` removes refused commands.
+#[test]
+fn list_commands_search_preserves_scope_annotations_and_allowed_only() {
+    use pcbcraft_engine::{REFILL_ZONES, SessionScope, command_search::TOP_SEARCH_DETAIL_LIMIT};
+
+    let mut editor = Session::default();
+    editor.apply("project.new", &json!({"name": "Scoped search"})).unwrap();
+    let mut s = Server::new(Box::new(Headless::with_scope(SessionScope::ReadOnly, editor.snapshot())));
+    let baseline_revision = call(&mut s, "list_commands", json!({}))["structuredContent"]["catalog_revision"].clone();
+
+    // Without allowed_only, refused edit hits stay ranked and carry `"allowed": false`.
+    let pour = call(&mut s, "list_commands", json!({"filter": "copper pour"}));
+    assert_eq!(pour["structuredContent"]["catalog_revision"], baseline_revision);
+    let pour_hits = body(&pour);
+    let pour_hits = pour_hits.as_array().unwrap();
+    assert_eq!(pour_hits[0]["id"], REFILL_ZONES);
+    assert_eq!(pour_hits[0]["allowed"], json!(false));
+    assert!(pour_hits[0]["params"].is_object());
+    let inspect_fill = pour_hits.iter().find(|c| c["id"] == "pcb.inspect_zone_fill").expect("inspect_zone_fill in pour results");
+    assert!(inspect_fill.get("allowed").is_none());
+
+    // With allowed_only, refused hits are dropped before the top-K schema cap so allowed hits get full schemas.
+    let pour_allowed = call(&mut s, "list_commands", json!({"filter": "copper pour", "allowed_only": true}));
+    assert_eq!(pour_allowed["structuredContent"]["catalog_revision"], baseline_revision);
+    let pour_allowed_hits = body(&pour_allowed);
+    let pour_allowed_hits = pour_allowed_hits.as_array().unwrap();
+    assert!(!pour_allowed_hits.iter().any(|c| c["id"] == REFILL_ZONES));
+    assert!(pour_allowed_hits.iter().all(|c| c.get("allowed").is_none() && SessionScope::ReadOnly.admits(c["id"].as_str().unwrap())));
+    let inspect_rank = pour_allowed_hits.iter().position(|c| c["id"] == "pcb.inspect_zone_fill").expect("inspect_zone_fill allowed");
+    assert!(inspect_rank < TOP_SEARCH_DETAIL_LIMIT);
+    assert!(pour_allowed_hits[inspect_rank]["params"].is_object());
+
+    // Broad allowed_only search still caps expanded parameter schemas at TOP_SEARCH_DETAIL_LIMIT.
+    let pcb_allowed = body(&call(&mut s, "list_commands", json!({"filter": "pcb", "allowed_only": true})));
+    let pcb_allowed = pcb_allowed.as_array().unwrap();
+    assert!(pcb_allowed.len() > TOP_SEARCH_DETAIL_LIMIT, "expected >{TOP_SEARCH_DETAIL_LIMIT} allowed pcb commands");
+    let with_params = pcb_allowed.iter().filter(|c| c.get("params").is_some()).count();
+    assert_eq!(with_params, TOP_SEARCH_DETAIL_LIMIT);
+    assert!(pcb_allowed.iter().all(|c| c.get("allowed").is_none() && SessionScope::ReadOnly.admits(c["id"].as_str().unwrap())));
+
+    // The compact option keeps the scope marks and allowed_only on ranked hits.
+    let compact_pour = body(&call(&mut s, "list_commands", json!({"filter": "copper pour", "detail": false})));
+    let compact_pour = compact_pour.as_array().unwrap();
+    assert_eq!(compact_pour[0]["id"], REFILL_ZONES);
+    assert_eq!(compact_pour[0]["allowed"], json!(false));
+    assert!(compact_pour.iter().all(|c| c.get("params").is_none()));
+    let compact_allowed = body(&call(&mut s, "list_commands", json!({"filter": "pcb", "detail": false, "allowed_only": true})));
+    let compact_allowed = compact_allowed.as_array().unwrap();
+    let allowed_ids: Vec<&Value> = pcb_allowed.iter().map(|c| &c["id"]).collect();
+    assert_eq!(compact_allowed.iter().map(|c| &c["id"]).collect::<Vec<_>>(), allowed_ids);
+    assert!(compact_allowed.iter().all(|c| c.get("params").is_none() && c.get("allowed").is_none()));
+}
+
+/// A filtered `list_commands` with `detail: false` keeps the compact response contract: every
+/// ranked hit is a compact descriptor (ID, opening summary sentence, no title or parameter schema),
+/// in the same ranked order as the detailed response, so clients keep within their size budget.
+#[test]
+fn list_commands_filtered_compact_detail_keeps_ranked_compact_entries() {
+    use pcbcraft_engine::command_search::TOP_SEARCH_DETAIL_LIMIT;
+
+    let mut s = server();
+    for query in ["trace", "copper pour", "rename project", "EDIT.UNDO"] {
+        let detailed = body(&call(&mut s, "list_commands", json!({"filter": query})));
+        let detailed = detailed.as_array().unwrap();
+        let reply = call(&mut s, "list_commands", json!({"filter": query, "detail": false}));
+        let compact = body(&reply);
+        let compact = compact.as_array().unwrap();
+        assert_eq!(reply["structuredContent"]["commands"], body(&reply));
+        assert!(!compact.is_empty(), "`{query}` found nothing");
+        assert_eq!(
+            compact.iter().map(|c| &c["id"]).collect::<Vec<_>>(),
+            detailed.iter().map(|c| &c["id"]).collect::<Vec<_>>(),
+            "compact and detailed ranking differ for `{query}`"
+        );
+        for (rank, (hit, full)) in compact.iter().zip(detailed).enumerate() {
+            assert!(hit.get("params").is_none(), "`{query}` rank {rank} carries params with detail false");
+            assert!(hit.get("title").is_none(), "`{query}` rank {rank} carries a title with detail false");
+            let full = body(&call(&mut s, "describe_command", json!({"command": full["id"]})));
+            let summary = hit["summary"].as_str().unwrap();
+            let full_summary = full["summary"].as_str().unwrap();
+            let opening = full_summary.find(". ").map_or(full_summary, |end| &full_summary[..=end]);
+            assert_eq!(summary, opening, "`{query}` rank {rank} summary is not the opening sentence");
+        }
+    }
+    let broad = body(&call(&mut s, "list_commands", json!({"filter": "trace", "detail": false})));
+    assert!(broad.as_array().unwrap().len() > TOP_SEARCH_DETAIL_LIMIT);
 }
 
 /// `list_commands` reports the command API version, the revision of the whole catalog (the same
@@ -3190,6 +3376,114 @@ fn fabrication_files_survive_suppressed_project_inspection() {
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 
+/// Running a saved output recipe through MCP `pcb.export_fabrication` writes captured
+/// `.CreationDate` and `.ProjectId` headers and returns provenance without editing the project;
+/// ordinary exports without `recipe` keep omitting those headers, combining `recipe` with
+/// `configuration` is refused, and unknown recipes are refused.
+#[test]
+fn fabrication_recipe_export_writes_captured_headers_through_mcp() {
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":setup.revision()})).unwrap();
+    let project = setup.project().unwrap();
+    let board = project.board_target().unwrap();
+    let layers = project.board_view(board).unwrap().layers();
+    let outline = layers.iter().find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline).unwrap().id;
+    let top = layers.iter().find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper).unwrap().id;
+    setup
+        .apply(
+            pcbcraft_engine::ADD_DRAWING,
+            &json!({"board":board.board,"layer":outline,"closed":true,"points":[{"x_nm":0,"y_nm":0},{"x_nm":10_000_000,"y_nm":0},{"x_nm":10_000_000,"y_nm":10_000_000},{"x_nm":0,"y_nm":10_000_000}],"expected_revision":setup.revision()}),
+        )
+        .unwrap();
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
+    let revision = body(&call(&mut server, "inspect_project", json!({})))["revision"].clone();
+    let recipe = "11111111-1111-4111-8111-111111111111";
+    let content = json!({
+        "name": "Prototype",
+        "board": board.board,
+        "units": "mm",
+        "file_stem": "proto",
+        "gerber_layers": [top, outline],
+        "drill": true
+    });
+    let saved = call(
+        &mut server,
+        "execute",
+        json!({
+            "command": pcbcraft_engine::SET_OUTPUT_RECIPE,
+            "params": {
+                "recipe": recipe,
+                "expected_revision": revision,
+                "content": content
+            }
+        }),
+    );
+    assert_ne!(saved["isError"], true, "{saved}");
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+
+    let response = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"recipe":recipe},"inspect":false}),
+    );
+    assert_ne!(response["isError"], true, "{response}");
+    let result = body(&response);
+    let run = &result["fabrication"]["run"];
+    assert_eq!(run["recipe"], recipe);
+    assert_eq!(result["fabrication"]["manifest"]["selected_outputs"], true);
+    assert!(!result["fabrication"]["outline"].is_null());
+    let captured_at = run["captured_at_utc"].as_str().unwrap();
+    let source_revision = run["source_revision"].as_str().unwrap();
+    let files = result["fabrication"]["files"].as_array().unwrap();
+    let gerbers: Vec<_> = files.iter().filter(|file| file["name"].as_str().unwrap().ends_with(".gbr")).collect();
+    assert_eq!(gerbers.len(), 2);
+    for file in gerbers {
+        let name = file["name"].as_str().unwrap();
+        let text = file["contents"].as_str().unwrap();
+        assert!(name.starts_with("proto-"), "{name}");
+        assert!(text.contains(&format!("%TF.CreationDate,{captured_at}*%\n")), "{text}");
+        assert!(text.contains(&format!(",{},", board.project)), "{text}");
+        assert!(text.contains(&format!(",{source_revision}*%\n")), "{text}");
+    }
+    assert!(files.iter().any(|file| file["name"] == "proto-PTH.drl"));
+    assert_eq!(result["revision"], before["revision"]);
+    assert!(result.get("project").is_none());
+
+    let ordinary =
+        call(&mut server, "execute", json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board},"inspect":false}));
+    assert_ne!(ordinary["isError"], true, "{ordinary}");
+    let ordinary_body = body(&ordinary);
+    assert!(ordinary_body["fabrication"].get("run").is_none());
+    for file in ordinary_body["fabrication"]["files"].as_array().unwrap() {
+        let text = file["contents"].as_str().unwrap();
+        assert!(!text.contains("%TF.CreationDate,") && !text.contains("%TF.ProjectId,"));
+    }
+
+    let conflict = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"recipe":recipe,"configuration":content},"inspect":false}),
+    );
+    assert_eq!(conflict["isError"], true, "{conflict}");
+
+    let null_configuration = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"recipe":recipe,"configuration":null},"inspect":false}),
+    );
+    assert_ne!(null_configuration["isError"], true, "{null_configuration}");
+    assert_eq!(body(&null_configuration)["fabrication"]["run"]["recipe"], recipe);
+
+    let missing = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"recipe":"22222222-2222-4222-8222-222222222222"},"inspect":false}),
+    );
+    assert_eq!(missing["isError"], true, "{missing}");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+}
+
 /// The Base BOM and placement files survive inspect:false and are the same through headless and
 /// live MCP, without changing the project, revision or history.
 #[test]
@@ -3560,6 +3854,58 @@ fn netlist_comparison_survives_suppressed_project_inspection() {
     assert_eq!(result["revision"], before["revision"]);
     assert!(result.get("project").is_none());
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+}
+
+/// Block matching with inspect:false still returns its result and leaves the project unchanged.
+#[test]
+fn block_matching_survives_suppressed_project_inspection() {
+    use pcbcraft_engine::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, board::replication::MATCH_BLOCK_TARGETS, board::update::INITIALIZE_BASELINE};
+    let mut s = server();
+    call(&mut s, "execute", json!({"command":"project.new","params":{"create_board":true}}));
+    for index in 0..2 {
+        let revision = body(&call(&mut s, "inspect_project", json!({})))["revision"].clone();
+        call(&mut s, "execute", json!({"command":PLACE_RESISTOR,"params":{"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":revision}}));
+    }
+    let before = body(&call(&mut s, "inspect_project", json!({})));
+    let package = before["footprint_catalog"].as_array().unwrap().iter().find(|p| p["id"] == "resistor-0402").unwrap().clone();
+    for index in 0..2 {
+        let component = before["project"]["components"][index]["id"].clone();
+        for (command, params) in [
+            (
+                ASSIGN_FOOTPRINT,
+                json!({"component":component,"library":package["library"],"definition":package["id"],"definition_revision":package["revision"],"mapping":{"1":"1","2":"2"}}),
+            ),
+            (PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":index * 8_000_000,"y_nm":0})),
+        ] {
+            let mut params = params;
+            params["expected_revision"] = body(&call(&mut s, "inspect_project", json!({})))["revision"].clone();
+            let response = call(&mut s, "execute", json!({"command":command,"params":params}));
+            assert_ne!(response["isError"], true, "{response}");
+        }
+    }
+    let revision = body(&call(&mut s, "inspect_project", json!({})))["revision"].clone();
+    let accepted = call(&mut s, "execute", json!({"command":INITIALIZE_BASELINE,"params":{"expected_revision":revision}}));
+    assert_ne!(accepted["isError"], true, "{accepted}");
+    let before = body(&call(&mut s, "inspect_project", json!({})));
+    let footprints = before["project"]["board"]["footprints"].clone();
+    let response = call(&mut s, "execute", json!({"command":MATCH_BLOCK_TARGETS,"params":{"footprints":[footprints[0]["id"]]},"inspect":false}));
+    assert_ne!(response["isError"], true, "{response}");
+    let result = body(&response);
+    assert_eq!(result["block"]["source"][0]["footprint"], footprints[0]["id"]);
+    // Two unconnected resistors share no net that decides a pairing, so there is no copy.
+    assert_eq!(result["block"]["targets"], json!([]));
+    assert_eq!(result["revision"], before["revision"]);
+    assert!(result.get("project").is_none());
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
+}
+
+/// The largest block-matching reply the engine accepts still fits the live editor's 16 MiB
+/// frame with its transport wrapper and warnings headroom.
+#[test]
+fn the_block_matching_reply_budget_fits_the_live_reply_limit() {
+    let wrapper = b"{\"result\":}".len();
+    assert!(pcbcraft_engine::board::replication::MAX_REPLY_BYTES + wrapper <= crate::live::MAX_REPLY_BYTES);
+    assert!(crate::live::MAX_REPLY_BYTES - (pcbcraft_engine::board::replication::MAX_REPLY_BYTES + wrapper) >= 512 << 10);
 }
 
 /// Board Copy/Cut return native payloads with inspect:false, and a same-project cut can relocate
@@ -4299,6 +4645,89 @@ fn connected_shove_drag_over_mcp_matches_the_editor_command() {
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), dragged);
     let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
     assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
+}
+
+/// Land-pattern deviation checks run identically through headless, read-only and live MCP
+/// adapters (including `inspect: false`), without requiring an open project or mutating state.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn land_pattern_deviation_check_is_shared_by_headless_read_only_and_live_mcp() {
+    use crate::live::{Editor, call_editor};
+    use pcbcraft_engine::{Session, SessionScope, library::sources};
+
+    struct OpenEditor(Session);
+    impl Editor for OpenEditor {
+        fn session(&mut self) -> &mut Session {
+            &mut self.0
+        }
+        fn refusal(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn window_commands(&self) -> Vec<Value> {
+            vec![]
+        }
+        fn inspect(&self) -> Value {
+            json!({})
+        }
+        fn run_window_command(&mut self, _: &str, _: &Value) -> Result<(), crate::Failure> {
+            Err("not a window command".into())
+        }
+    }
+
+    let chip_input = json!({
+        "family": "chip",
+        "density": "b",
+        "nominal_length_nm": 1_600_000,
+        "lead_span": {"min_nm": 1_500_000, "max_nm": 1_700_000},
+        "terminal_length": {"min_nm": 200_000, "max_nm": 500_000},
+        "terminal_width": {"min_nm": 700_000, "max_nm": 900_000},
+        "fabrication_tolerance_nm": 100_000,
+        "placement_tolerance_nm": 50_000
+    });
+    let params = json!({
+        "library": "basic-components",
+        "definition": "resistor-0603",
+        "definition_revision": 4,
+        "input": chip_input,
+        "tolerance_nm": 200_000
+    });
+
+    // Headless MCP (both default and read-only scope, including inspect: false)
+    let mut headless_server = Server::new(Box::new(Headless::default()));
+    let mut reader_server = Server::new(Box::new(Headless::with_scope(SessionScope::ReadOnly, None)));
+    let reply = call(&mut headless_server, "execute", json!({"command": sources::CHECK_LAND_PATTERN_DEVIATION, "params": params, "inspect": false}));
+    assert_ne!(reply["isError"], true, "{reply}");
+    let reply = body(&reply);
+    assert_eq!(reply["footprint"]["id"], "resistor-0603");
+    assert_eq!(reply["report"]["lands"].as_array().map(Vec::len), Some(2));
+    assert_eq!(reply["largest_deviation_nm"], 171_135);
+    assert_eq!(reply["within_tolerance"], true);
+    assert_eq!(reply["saved"], false);
+
+    let reader_reply =
+        call(&mut reader_server, "execute", json!({"command": sources::CHECK_LAND_PATTERN_DEVIATION, "params": params, "inspect": false}));
+    assert_ne!(reader_reply["isError"], true, "{reader_reply}");
+    assert_eq!(body(&reader_reply), reply);
+
+    // Live MCP adapter parity, preserving project state and revision.
+    let mut live_session = Session::default();
+    live_session.apply("project.new", &json!({})).unwrap();
+    let before = live_session.inspect();
+    let mut editor = OpenEditor(live_session);
+    let live_reply = call_editor(
+        &mut editor,
+        &json!({
+            "method": "engine.execute",
+            "params": {"command": sources::CHECK_LAND_PATTERN_DEVIATION, "params": params, "inspect": false}
+        }),
+    )
+    .unwrap();
+    assert_eq!(live_reply, reply);
+    assert_eq!(editor.0.inspect(), before);
+
+    // Invalid parameters are refused cleanly over MCP.
+    let bad = call(&mut reader_server, "execute", json!({"command": sources::CHECK_LAND_PATTERN_DEVIATION, "params": {"input": chip_input}}));
+    assert_eq!(bad["isError"], true);
 }
 
 /// MCP `pcb.edit_outline_corners` supports contract discovery, dry-run preview and commit with

@@ -42,6 +42,9 @@ pub const EXPORT_ASSEMBLY: &str = "pcb.export_assembly";
 
 /// Standard fields with their own columns, after Manufacturer and MPN.
 const NAMED: [(&str, &str); 2] = [("datasheet", "Datasheet"), ("description", "Description")];
+/// The header of the column that shows each part's `pcbcraft:tolerance`.
+const TOLERANCE_HEADER: &str = "Tolerance";
+const REQUIRED_TOLERANCE_HEADER: &str = "Required Tolerance";
 /// Standard fields that are the Manufacturer and MPN columns.
 const ORDERING: [&str; 2] = ["manufacturer", "manufacturer_part_number"];
 
@@ -202,6 +205,11 @@ pub(crate) struct Tables<'a> {
     /// Parts that belong on the board, in natural reference order, as the exported build lists
     /// them (with the variant's overrides and substitutes).
     parts: Vec<Cow<'a, PartInstance>>,
+    /// Whether a BOM part states a tolerance, which adds the Tolerance column after Description.
+    tolerance: bool,
+    /// Whether a BOM part with a selected manufacturer part has a tolerance requirement, which
+    /// adds the Required Tolerance column after Tolerance.
+    required: bool,
     /// Custom field columns: lower-case name to its header, the spelling first seen.
     custom: BTreeMap<String, String>,
     /// Each part's placement; board-only placements have no part.
@@ -244,10 +252,20 @@ impl<'a> Tables<'a> {
             }
         }
         custom_cell_budget(parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom).count(), custom.len())?;
+        let listed = || parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom);
+        let tolerance = listed().any(|part| tolerance(part).is_some() || required_tolerance(part).is_some());
+        let required =
+            listed().any(|part| part.part.as_ref().is_some_and(|selection| selection.manufacturer.is_some()) && required_tolerance(part).is_some());
         // Mark a custom header as in the component table until no fixed or earlier header is
         // written the same, comparing the cells as written (after the formula guard).
         let added = SUBSTITUTION_COLUMNS.iter().filter(|_| substituted);
         let mut headers: BTreeSet<_> = FIXED.iter().chain(added).map(|fixed| fixed.to_lowercase()).collect();
+        if tolerance {
+            headers.insert(TOLERANCE_HEADER.to_lowercase());
+        }
+        if required {
+            headers.insert(REQUIRED_TOLERANCE_HEADER.to_lowercase());
+        }
         for header in custom.values_mut() {
             while !headers.insert(cell(header).to_lowercase()) {
                 header.push_str(" (custom field)");
@@ -270,7 +288,7 @@ impl<'a> Tables<'a> {
                 project.board.definition_for(footprint).map_or_else(|| footprint.definition.clone(), |definition| definition.name.clone())
             });
         }
-        Ok(Self { parts, custom, placed, footprints, variant, substituted })
+        Ok(Self { parts, tolerance, required, custom, placed, footprints, variant, substituted })
     }
 
     /// Whether the exported build fits `part`: the variant's choice, else Base DNP.
@@ -293,8 +311,9 @@ impl<'a> Tables<'a> {
         if grouped { self.grouped(&bom) } else { self.bom(&bom) }
     }
 
-    /// Value, Footprint, Manufacturer, MPN, then the named and custom field cells, then the
-    /// substitution cells when the table has them.
+    /// Value, Footprint, Manufacturer, MPN, then the named, tolerance and required tolerance
+    /// (when the BOM has those columns) and custom field cells, then the substitution cells when
+    /// the table has them.
     fn bom_part<'s>(&self, part: &'s PartInstance) -> Part<'s> {
         let field = |id: &str| part.metadata.fields.get(id).map_or("", |field| field.value.as_str()).to_owned();
         // Each custom name's first field, looked up once per column below.
@@ -304,6 +323,12 @@ impl<'a> Tables<'a> {
         }
         let mut cells = vec![part.display_value().into_owned(), self.footprint(part)];
         cells.extend(ORDERING.iter().chain(NAMED.iter().map(|(id, _)| id)).map(|id| field(id)));
+        if self.tolerance {
+            cells.push(tolerance(part).unwrap_or_default());
+        }
+        if self.required {
+            cells.push(required_tolerance(part).unwrap_or_default());
+        }
         cells.extend(self.custom.keys().map(|name| named.get(name).copied().unwrap_or_default().to_owned()));
         if self.substituted {
             let substitute = self.variant.is_some_and(|variant| variant.substitutions.contains_key(&part.ordinal));
@@ -316,10 +341,15 @@ impl<'a> Tables<'a> {
         self.footprints.get(&part.ordinal).cloned().unwrap_or_default()
     }
 
+    /// The headers from Value through the custom fields; Tolerance only when a part states one,
+    /// Required Tolerance only when a part with a selected manufacturer part has a requirement,
+    /// then the substitution columns when the table has them.
     fn columns(&self) -> impl Iterator<Item = &str> {
         ["Value", "Footprint", "Manufacturer", "MPN"]
             .into_iter()
             .chain(NAMED.iter().map(|(_, header)| *header))
+            .chain(self.tolerance.then_some(TOLERANCE_HEADER))
+            .chain(self.required.then_some(REQUIRED_TOLERANCE_HEADER))
             .chain(self.custom.values().map(String::as_str))
             .chain(SUBSTITUTION_COLUMNS.into_iter().filter(|_| self.substituted))
     }
@@ -383,6 +413,20 @@ impl<'a> Tables<'a> {
         });
         csv(std::iter::once(header).chain(rows))
     }
+}
+
+/// A part's `pcbcraft:tolerance` as percent text, from its library part selection.
+/// The Tolerance cell: the rating of the part to order. With a selected manufacturer part
+/// that is its specification (empty when it states none), never the requirement, so the cell
+/// beside its MPN can't claim a tolerance the part doesn't have; otherwise the requirement.
+fn tolerance(part: &PartInstance) -> Option<String> {
+    let selection = part.part.as_ref()?;
+    if selection.manufacturer.is_some() { selection.specified_tolerance() } else { selection.required_tolerance() }
+}
+
+/// The Required Tolerance cell: the effective requirement, shown beside a selected part's rating.
+fn required_tolerance(part: &PartInstance) -> Option<String> {
+    part.part.as_ref()?.required_tolerance()
 }
 
 /// Whether a field ID is a custom field rather than one with a fixed column.
