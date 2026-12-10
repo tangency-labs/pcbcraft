@@ -186,6 +186,8 @@ pub(super) struct CopperConnectivityCache {
 pub(super) struct SchematicState {
     /// Derived drawing warnings follow this view's lifetime, outside project files and history.
     pub(super) overlap_cache: crate::schematic_canvas::OverlapCache,
+    /// Last drag preview, preserved across sync while a drag tool stays active.
+    pub(super) preview_cache: crate::schematic_canvas::PreviewCache,
     pub(super) clipboard: crate::clipboard::State,
     pub(super) properties: crate::properties::State,
     pub(super) selection: Selection,
@@ -222,6 +224,9 @@ pub(super) struct BoardState {
     pub(super) router_settings_collapsed: bool,
     /// The last design rules check run from this view, with its card and focused finding.
     pub(super) drc: crate::board_drc::Drc,
+    /// View-scoped, disposable geometry report and native worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) reference_check: crate::board_reference_check::State,
     /// A request-local voltage-drop trial and result, tied to this board view.
     pub(super) voltage_drop: crate::board_voltage_drop::Card,
     /// The view-only ruler and whether its tool is armed.
@@ -879,9 +884,22 @@ impl EditorView {
         self.input(session) == Some(input)
     }
 
+    /// Cancel a pending deferred frame on this view's board camera, whether the board is active
+    /// or parked behind the schematic workspace.
+    pub(super) fn cancel_board_pending_frame(&mut self) {
+        match self.workspace {
+            Workspace::Board => self.camera.cancel_pending_frame(),
+            Workspace::Schematic => self.parked_camera.cancel_pending_frame(),
+        }
+    }
+
     /// Drop unfinished gestures without altering selection or the document.
     pub(super) fn cancel_gesture(&mut self) {
-        self.board.drc.cancel();
+        if self.board.drc.cancel() {
+            self.cancel_board_pending_frame();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.board.reference_check.cancel();
         self.schematic.clipboard = crate::clipboard::State::default();
         self.board.clipboard = crate::board_clipboard::State::default();
         self.board.movement.cancel();
@@ -900,6 +918,7 @@ impl EditorView {
         self.board.net_highlight_requested = false;
         self.schematic.tool = None;
         self.schematic.wire_draft = Draft::default();
+        self.schematic.preview_cache.clear();
         self.schematic.rotate_requested = false;
         self.schematic.mirror_requested = None;
         self.schematic.edit_requested = false;
@@ -1033,6 +1052,9 @@ impl EditorView {
         if !matches!(self.schematic.tool, Some(Tool::Wire { .. })) {
             self.schematic.wire_draft = Draft::default();
         }
+        if !matches!(self.schematic.tool, Some(Tool::Move { .. } | Tool::MoveItems { .. } | Tool::Reshape { .. })) {
+            self.schematic.preview_cache.clear();
+        }
         if let Some(project) = session.project() {
             if let Some(sheet) = &self.sheet_snapshot {
                 self.schematic.selection.retain(sheet);
@@ -1041,11 +1063,15 @@ impl EditorView {
                 self.schematic.selection = Selection::default();
                 self.schematic.selected_hierarchy = None;
             }
-            let placed: std::collections::BTreeSet<_> =
-                self.board.target.and_then(|target| project.board_view(target)).into_iter().flat_map(|board| board.footprint_ids()).collect();
-            self.board.selection.retain(|id| placed.contains(id));
-            if self.board.reference.selected.as_ref().is_some_and(|id| !placed.contains(id)) {
-                self.board.reference = Default::default();
+            // A freshly bound view has neither selection. Do not enumerate the whole PCB
+            // just to prune an empty selection and reference.
+            if !self.board.selection.is_empty() || self.board.reference.selected.is_some() {
+                let placed: std::collections::BTreeSet<_> =
+                    self.board.target.and_then(|target| project.board_view(target)).into_iter().flat_map(|board| board.footprint_ids()).collect();
+                self.board.selection.retain(|id| placed.contains(id));
+                if self.board.reference.selected.as_ref().is_some_and(|id| !placed.contains(id)) {
+                    self.board.reference = Default::default();
+                }
             }
             let board = self.board.target.and_then(|target| project.board_view(target));
             if snapshot_changed
@@ -1098,6 +1124,10 @@ impl EditorView {
                 self.board.default_outline_active = setup.is_none() && self.board.active_layer.is_some();
             }
         }
+        if self.board.drc.invalidate_stale_deferred_frame(session, self.board.target) {
+            self.cancel_board_pending_frame();
+        }
+        self.board.drc.refresh_hidden_layers_hint(session, self.board.target, &self.board.hidden_layers);
         changed
     }
 }

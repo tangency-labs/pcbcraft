@@ -10,6 +10,8 @@ pub(crate) struct Preparation {
     source: Source,
     phase: u8,
     next: usize,
+    /// The accepted terminal index, built on the first projection batch and kept for the rest.
+    projection: crate::board::view::ProjectionIndex,
     lands: Vec<Land>,
     builder: Option<IslandBuilder>,
     copper: Copper,
@@ -31,6 +33,7 @@ impl Preparation {
             source,
             phase: 0,
             next: 0,
+            projection: Default::default(),
             lands: Vec::new(),
             builder: None,
             copper: Copper::default(),
@@ -61,7 +64,7 @@ impl Preparation {
                     self.failed = Some(message.clone());
                     return Err(CommandError::Unavailable(message));
                 }
-                self.lands.extend(lands_from_footprints(view.footprints_range(self.next, budget.min(32))));
+                self.lands.extend(lands_from_footprints(view.footprints_batch(&mut self.projection, self.next, budget.min(32))));
                 self.next = self.next.saturating_add(budget.min(32));
                 if self.next < self.source.snapshot.board.footprints.len() {
                     return Ok(None);
@@ -97,7 +100,7 @@ impl Preparation {
                         std::mem::take(&mut self.members),
                         merged,
                     ));
-                    match ClearanceQuery::from_geometry(&self.source, geometry) {
+                    match ClearanceQuery::from_geometry(&self.source, geometry, Coverage::Complete) {
                         Ok(query) => self.ready = Some(Arc::new(query)),
                         Err(error) => {
                             self.failed = Some(error.to_string());

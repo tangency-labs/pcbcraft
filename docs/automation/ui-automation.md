@@ -32,7 +32,8 @@ window to close the dialog without applying it, or locate the dialog's own contr
 with `ui.handles`, then retry the command. Every dialog has a dismiss target except
 the Add library action menu, which Escape (`ui.key` in its window) closes, and a KiCad
 import while it loads: UI input waits for the file job, so stop it with `file.abandon`
-and the reported `abandon_operation`. Simple dialogs scope their buttons
+and the reported `abandon_operation`. A finished import report also gives `close_command`
+(`file.close_import_report`), which closes it without UI input when the window lacks focus. Simple dialogs scope their buttons
 by kind, such as `dialog:rename_project:ok` and `dialog:rename_project:cancel`, so
 `ui.handles` with prefix `dialog:<kind>:` lists them; dialogs bound to a view or
 document name their Cancel from that identity. See
@@ -152,7 +153,9 @@ as manual input.
 
 For zone refill in PCB Layout, use `toolbar:Board:Pour copper` in the Layout
 tab, or open `toolbar:Board:menu` and choose `toolbar:Board:menu:Pour copper`.
-Ribbon group menus use `toolbar:GROUP:menu:ACTION` for their rows.
+Ribbon group menus use `toolbar:GROUP:menu:ACTION` for their rows. Saved output
+recipes in the Fabrication menu use `toolbar:Fabrication:menu:recipe:RECIPE_ID`
+so recipe display names stay independent of menu identity.
 Open `toolbar:workspace` to discover workspace rows by workspace ID,
 including beside and window actions where offered. Use `toolbar:commands`
 as the scroll target when a narrow ribbon clips the commands.
@@ -283,15 +286,23 @@ schematic point for the final click. The expanded catalog also exposes
 
 Choose the library filter with `catalog:library:all` or
 `catalog:library:library:LIBRARY_ID`. If the library list is shown as a dropdown,
-open `catalog:library` first. The docked panel exposes `catalog:collapse`,
+open `catalog:library` first. Choose a category with `catalog:category:all`,
+`catalog:category:named:NAME` or `catalog:category:uncategorized`; open
+`catalog:category` first when categories are shown as a dropdown. A category
+with no rows has no handle unless it is the current choice. The docked panel exposes `catalog:collapse`,
 `catalog:expand`, `catalog:close`, and `catalog:position`. After opening
 Position, choose `catalog:position:float`, `left`, or `right` under that
 prefix. When density choices are visible, use `catalog:density:small`,
-`medium`, `large`, or `list`. Use `catalog:filters` for the filter form.
+`medium`, `large`, or `list`. `catalog:filters` opens the Filters menu:
+`catalog:filters:sort:name` and `catalog:filters:sort:library` order the list,
+`catalog:filters:has_manufacturer_parts` keeps parts with an orderable option,
+and `catalog:filters:enabled`, `catalog:filters:manufacturer` and
+`catalog:filters:footprint` change the saved placement filters.
 Where a pinned project part has an unplaced unit, open `catalog:existing_unit` and select
 `catalog:existing_unit:[COMPONENT_ID,UNIT_ID]`.
 
-Open `catalog:filters` to edit placement rules in Preferences. Choose a
+Open `catalog:filters`, then `catalog:filters:preferences`, to edit
+placement rules in Preferences. Choose a
 category and parameter through the `catalog:filter:` handles. Comparison
 controls include the category revision and parameter key in their names.
 Use `preferences:apply` to keep the criteria or `preferences:cancel` to

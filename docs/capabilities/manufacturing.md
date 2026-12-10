@@ -10,7 +10,8 @@
   files, output name and coordinate origin before generation. Save the settings as a board
   recipe or generate a ZIP from the current draft. Gerber X2 supports copper, mask, paste, silkscreen and
   outline layers with aperture functions, including [poured copper zones](../pcb/copper-zone-outlines.md#fabrication-output)
-  as conductor regions with exact arcs. The deterministic archive contains plated and, when
+  as conductor regions with exact arcs and [circular tracks](../pcb/circular-copper-records.md#gerber-export)
+  as native circular strokes. The deterministic archive contains plated and, when
   present, [non-plated Excellon drill files](../manufacturing/drill-files.md) under portable names.
   Boards with [via protection](../pcb/via-protection.md#fabrication-output) open the mask only
   over uncovered via faces and add a `-Via-Protection.csv` schedule of protected vias.
@@ -39,6 +40,8 @@
 - Immutable [assembly profiles](../automation/board-commands.md#assembly-output-profiles) pin
   bottom-side conventions and per-definition rotation and centroid corrections. The commands
   support a read-only correction preview, digest-checked board adoption, retirement and Undo/Redo.
+  The BOM and placement export can apply an adopted profile to the placement file, with the
+  values the preview reports.
   Project format 36 supports up to 64 profile identities, 128 retained revisions and 4,096 corrections.
   Adoptions require board format 22 or a later compatible format.
 - Read-only [`pcb.check_assembly`](../automation/board-commands.md#assembly-orientation-check)
@@ -52,7 +55,7 @@
   non-plated slot whose footprint enables a mask opening is drawn slot-shaped in Gerber solder
   mask; a plated slot gets its pad's mask aperture on each face where the pad opens mask, and that aperture can be smaller than the slot. The Outline (Profile)
   file carries only the board outline, not slot contours. Third-party archives and release
-  comparison are outside this slice. Assembly profiles in the placement file, assembly drawings,
+  comparison are outside this slice. Assembly drawings,
   a profile management UI, and variant choices other than fitted or not fitted (such as a
   substituted value or part) remain open.
 
@@ -84,5 +87,8 @@ routing in Layout and alignment in its Modify menu.
 
 [Output recipes](../formats/native-project-storage.md#authored-output-recipes) can be saved,
 inspected and undone through the shared command set. Output Setup can generate a metric
-Gerber and drill package from those settings. The Manufacturing reviewer recognizes
-packages with selected outputs and checks the files they include.
+Gerber and drill package from unsaved settings or from a saved recipe. Run a saved recipe from
+**Manufacture › Fabrication**, from Output Setup, or by passing its UUID to
+`pcb.export_fabrication` as `recipe`. [Captured recipe runs](../design/multiboard-assembly-and-outputs.md#captured-fabrication-recipe-runs)
+identify the captured project and creation time in their Gerber headers. The
+Manufacturing reviewer recognizes packages with selected outputs and checks the files they include.

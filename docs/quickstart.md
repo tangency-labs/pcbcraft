@@ -436,10 +436,10 @@ tool error without applying the edit or truncating documents. Preview confers no
 apply later: send the edit again against the same current revision, or inspect
 and review again after a concurrent edit.
 
-Inspection reports `designator_locked` even when false. Automatic annotation and
-its skipped-item report are not implemented yet; the engine's
-`PartInstance::can_annotate_designator()` predicate exposes this lock policy for
-that implementation. There is no separate unit-letter lock. See the
+Inspection reports `designator_locked` even when false.
+**Analyze → Annotate** and [`annotate.preview`/`annotate.apply`](schematic/annotation.md)
+respect this lock when filling placeholders or renumbering unlocked parts, and report
+locked placeholders that stay unnumbered. There is no separate unit-letter lock. See the
 [storage contract](formats/native-project-storage.md#designator-locks).
 
 ### Complete loose packages
@@ -612,6 +612,11 @@ select the footprint body and **Edit silkscreen text** to recover hidden text.
 To set a library default position, open the footprint in **Footprint Editor**,
 select **Definition**, and edit the reference offsets in Properties.
 
+To check a reference rename without changing the design, select the placed PCB
+reference, choose **Rename…** in Properties, enter the proposed reference and
+choose **Preview rename**. The report uses the shared part reference, not custom
+printed text. **Cancel rename** leaves the design unchanged.
+
 To forward a captured schematic, choose **Capture → PCB → Update PCB**; from PCB
 layout use **Layout → Board → Update PCB**. **Create board** explicitly adds
 the first PCB when needed. Existing footprints without recorded accepted state
@@ -655,13 +660,14 @@ replaces the board's complete list of exact circular records in the open project
 Save the project separately to write those changes to disk. Boards containing
 arcs support viewing and navigation in PCB Layout when they have no saved
 teardrop intents; a board containing both displays an unsupported-geometry
-notice. The shared clearance query and DRC check arcs on their copper layers.
+notice. The shared clearance query, DRC and zone refill handle arcs on their
+copper layers, and fabrication writes
+[native Gerber arcs](pcb/circular-copper-records.md#gerber-export).
 Board clipboard commands and `pcb.transform_arc_tracks` support arcs; a
 clipboard selection may include footprints, but a fragment cannot combine arcs
 with pinned non-plated holes, plated slots or device supply ranges.
 `pcb.move_items` supports arcs only when no footprint is selected. Canvas
-editing, default fabrication exports and recipes that select copper layers
-remain unavailable on arc boards.
+editing remains unavailable on arc boards.
 See [circular copper records](pcb/circular-copper-records.md) for these
 commands and their limits. Undo or remove the records to resume ordinary PCB
 editing.
@@ -907,6 +913,13 @@ to the light theme:
 ```json
 {"command": "app.set_preferences", "params": {"theme": "light"}}
 ```
+
+A built-in theme from `inspect_editor` `preferences.themes` works the same way,
+for example `{"theme_file": "nord"}`. Its own colours change only the interface,
+but its light or dark base also picks the canvas colours: Nord is dark-based, so
+after the Light example above it switches the schematic back to the dark canvas.
+See [Preferences and grid](editor-guide.md#preferences-and-grid) for choosing and
+importing themes.
 
 The window splits and changes palette, but the project's revision, unsaved state
 and undo history stay as they were. A headless session refuses these commands

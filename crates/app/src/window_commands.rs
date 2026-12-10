@@ -248,6 +248,18 @@ mod live {
         Bool,
         /// Opaque sRGB #RRGGBB, or null to restore a physical-role default.
         Color,
+        /// A built-in or imported theme ID from inspection, or null for the plain palette.
+        ThemeId,
+        /// The text of a `solidcraft-theme/1` file within the toolkit's import size cap.
+        ThemeText,
+        /// A canvas colour scheme ID from inspection, or `follow`.
+        SchemeId,
+        /// The ID of a saved canvas colour scheme from inspection.
+        SavedSchemeId,
+        /// The text of a `pcbcraft-canvas-scheme/1` file within its size cap.
+        SchemeText,
+        /// Canvas colour scheme item keys, each to an opaque #RRGGBB.
+        SchemeColors,
         Choice(&'static [&'static str]),
         Integer {
             min: i64,
@@ -322,6 +334,7 @@ mod live {
                                     "insert",
                                     "replace",
                                     "replace_many",
+                                    "resize_rectangle",
                                     "edit_pins",
                                     "delete",
                                     "transform",
@@ -381,7 +394,7 @@ mod live {
                                 "required": ["net_ties", "jumper_groups"]
                             }
                         }],
-                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; metadata name/license/source/reference_prefix/default_value with optional symbol_settings, footprint_reference and assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults; otherwise an object with optional position {x_nm,y_nm} (each within ±100 mm), rotation in whole degrees 0-359 and size {height_nm,stroke_width_nm} with a height up to 10 mm and a stroke up to half of it; this edit form differs from the published footprint record, which omits empty settings); set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas; set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing; undo/redo. Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
+                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; resize_rectangle object/min/max resizes one rectangle and moves the symbol pins whose lead ends on a side that moves, by that side's change, unless optional shape_only is true; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; metadata name/license/source/reference_prefix/default_value with optional symbol_settings, footprint_reference and assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults; otherwise an object with optional position {x_nm,y_nm} (each within ±100 mm), rotation in whole degrees 0-359 and size {height_nm,stroke_width_nm} with a height up to 10 mm and a stroke up to half of it; this edit form differs from the published footprint record, which omits empty settings); set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas; set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing; undo/redo. Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
                     })
                 }
                 Self::View | Self::Window | Self::Arrangement | Self::LibraryDocument | Self::LibraryRevision | Self::LibraryPrimitive => {
@@ -396,6 +409,15 @@ mod live {
                 Self::Text(max) => json!({"type": "string", "minLength": 1, "maxLength": max}),
                 Self::Bool => json!({"type": "boolean"}),
                 Self::Color => json!({"oneOf":[{"type":"string","pattern":"^#[0-9A-Fa-f]{6}$"},{"type":"null"}]}),
+                Self::ThemeId => json!({"oneOf":[{"type":"string","minLength":1,"maxLength":128},{"type":"null"}]}),
+                Self::ThemeText => json!({"type":"string","minLength":1,"maxLength":pcbcraft_chrome::theme::theme_files::MAX_BYTES}),
+                Self::SchemeId | Self::SavedSchemeId => {
+                    json!({"type":"string","minLength":1,"maxLength":pcbcraft_chrome::canvas_scheme::MAX_ID_BYTES})
+                }
+                Self::SchemeText => json!({"type":"string","minLength":1,"maxLength":pcbcraft_chrome::canvas_scheme::MAX_BYTES}),
+                Self::SchemeColors => {
+                    json!({"type":"object","minProperties":1,"maxProperties":128,"additionalProperties":{"type":"string","pattern":"^#[0-9A-Fa-f]{6}$"}})
+                }
                 Self::Choice(values) => json!({"type": "string", "enum": values}),
                 Self::Integer { min, max, step } => json!({"type": "integer", "minimum": min, "maximum": max, "multipleOf": step}),
                 Self::Minutes => json!({"type": "integer", "enum": crate::preferences::INTERVAL_MINUTES}),
@@ -454,6 +476,13 @@ mod live {
                 Self::Text(max) => value.as_str().is_some_and(|text| (1..=max).contains(&text.chars().count())),
                 Self::Bool => value.is_boolean(),
                 Self::Color => value.is_null() || value.as_str().is_some_and(|text| crate::board_appearance::parse_color(text).is_ok()),
+                Self::ThemeId => value.is_null() || value.as_str().is_some_and(|id| (1..=128).contains(&id.len())),
+                Self::ThemeText => value.as_str().is_some_and(|text| (1..=pcbcraft_chrome::theme::theme_files::MAX_BYTES).contains(&text.len())),
+                Self::SchemeId | Self::SavedSchemeId => {
+                    value.as_str().is_some_and(|id| (1..=pcbcraft_chrome::canvas_scheme::MAX_ID_BYTES).contains(&id.len()))
+                }
+                Self::SchemeText => value.as_str().is_some_and(|text| (1..=pcbcraft_chrome::canvas_scheme::MAX_BYTES).contains(&text.len())),
+                Self::SchemeColors => scheme_colors(value).is_some(),
                 Self::Choice(values) => value.as_str().is_some_and(|value| values.contains(&value)),
                 Self::Integer { min, max, step } => value.as_i64().is_some_and(|n| (min..=max).contains(&n) && n % step == 0),
                 Self::Minutes => interval_minutes(value).is_some(),
@@ -499,6 +528,12 @@ mod live {
                 Self::Text(max) => format!("must be 1 to {max} characters"),
                 Self::Bool => "must be true or false".to_owned(),
                 Self::Color => "must be #RRGGBB or null to restore the default".to_owned(),
+                Self::ThemeId => "must be a theme ID from inspect_editor preferences.themes, or null".to_owned(),
+                Self::ThemeText => "must be the text of a theme file of at most 256 KiB".to_owned(),
+                Self::SchemeId => "must be a scheme ID from inspect_editor preferences.canvas_schemes, or follow".to_owned(),
+                Self::SavedSchemeId => "must be the ID of a saved scheme from inspect_editor preferences.canvas_schemes".to_owned(),
+                Self::SchemeText => "must be the text of a pcbcraft-canvas-scheme/1 file of at most 64 KiB".to_owned(),
+                Self::SchemeColors => "must map 1 to 128 scheme item keys to #RRGGBB colours".to_owned(),
                 Self::Choice(values) => format!("must be one of {}", values.join(", ")),
                 Self::Integer { min, max, step: 1 } => format!("must be a whole number from {min} to {max}"),
                 Self::Integer { min, max, step } => format!("must be a multiple of {step} from {min} to {max}"),
@@ -1562,6 +1597,33 @@ mod live {
                     Kind::PlacementFilter,
                 ),
                 setting("theme", "The palette; system follows the desktop", Kind::Choice(THEMES)),
+                setting(
+                    "theme_file",
+                    "A built-in or imported theme by ID from preferences.themes, applied after theme and taking its base; null keeps the plain palette. Schematic and material colours keep PCBCraft's own; the PCB canvas follows it through canvas_scheme follow",
+                    Kind::ThemeId,
+                ),
+                setting("theme_import", "Import a solidcraft-theme/1 file's text and use it, as Import theme file… does", Kind::ThemeText),
+                setting(
+                    "canvas_scheme",
+                    "The PCB canvas and footprint editor colour scheme by ID from preferences.canvas_schemes; follow uses the scheme made for the interface theme in use, else Classic with a dark interface and Light with a light one",
+                    Kind::SchemeId,
+                ),
+                setting(
+                    "canvas_scheme_import",
+                    "Import a pcbcraft-canvas-scheme/1 file's text, keep it with the saved schemes and use it, as Import color scheme… does",
+                    Kind::SchemeText,
+                ),
+                setting("canvas_scheme_save", "Save the scheme in use under this name and use the copy, whose colours can then change", Kind::Name),
+                setting(
+                    "canvas_scheme_remove",
+                    "Remove a saved scheme by ID; if it was in use the canvas follows the interface again",
+                    Kind::SavedSchemeId,
+                ),
+                setting(
+                    "canvas_scheme_colors",
+                    "Set colours of the saved scheme in use by item key from preferences.canvas_scheme_file.colors, such as copper.front or copper.inner.2; copper.inner.N past the list (up to 30) adds inner colours (built-in schemes refuse)",
+                    Kind::SchemeColors,
+                ),
                 setting("scale_percent", "The interface scale", Kind::Integer { min: 75, max: 200, step: 5 }),
                 setting("units", "The unit lengths and coordinates are shown in", Kind::Choice(UNITS)),
                 setting("grid_opacity_percent", "How strongly the grid shows; 0 hides it", Kind::Integer { min: 0, max: 100, step: 5 }),
@@ -1693,6 +1755,12 @@ mod live {
                 kind: Kind::Integer { min: 1, max: i64::MAX, step: 1 },
             }],
         },
+        WindowCommand {
+            id: crate::kicad_import_ui::CLOSE_REPORT,
+            title: "Close import report",
+            summary: "Close the completed or failed KiCad import report, as its Close button does, without UI input or window focus. The imported project, revision and history are unchanged. Refused when no import report is open.",
+            params: &[],
+        },
     ];
 
     /// Every window command, described for live discovery.
@@ -1709,6 +1777,19 @@ mod live {
             .find(|command| command.id == id)
             .ok_or_else(|| pcbcraft_mcp::Failure::new(ErrorCode::UnknownCommand, format!("unknown command `{id}`")))?;
         command.check(params).map_err(|message| pcbcraft_mcp::Failure::new(ErrorCode::InvalidParams, message))
+    }
+
+    /// Canvas scheme item colours as `canvas_scheme_colors` takes them: 1 to 128 keys, each to an
+    /// opaque #RRGGBB. Whether each key names an item is checked when they are applied.
+    fn scheme_colors(value: &Value) -> Option<Vec<(String, egui::Color32)>> {
+        let object = value.as_object().filter(|object| (1..=128).contains(&object.len()))?;
+        object
+            .iter()
+            .map(|(key, color)| {
+                let [r, g, b] = crate::board_appearance::parse_color(color.as_str()?).ok()?;
+                Some((key.clone(), egui::Color32::from_rgb(r, g, b)))
+            })
+            .collect()
     }
 
     /// Show a theme the way window commands name it.
@@ -1734,6 +1815,19 @@ mod live {
     fn inspect_preferences(preferences: &Preferences) -> Value {
         json!({
             "theme": theme_name(preferences.theme),
+            "theme_file": preferences.active_theme_file().map(|file| file.id.as_str()),
+            "canvas_scheme": preferences.canvas_scheme_id(),
+            "canvas_schemes": pcbcraft_chrome::canvas_scheme_picker::choices(&preferences.custom_canvas_schemes, pcbcraft_chrome::canvas_scheme::classic())
+                .into_iter()
+                .filter(|choice| choice.source != pcbcraft_chrome::canvas_scheme_picker::Source::Follow)
+                .map(|choice| json!({"id": choice.id, "name": choice.name, "dark": choice.dark, "saved": choice.source == pcbcraft_chrome::canvas_scheme_picker::Source::Saved}))
+                .collect::<Vec<_>>(),
+            "canvas_scheme_file": pcbcraft_chrome::canvas_scheme::to_value(preferences.resolved_canvas_scheme(pcbcraft_chrome::theme::is_dark())),
+            "themes": pcbcraft_chrome::theme_picker::choices(&preferences.custom_themes, true)
+                .into_iter()
+                .filter(|choice| choice.source != pcbcraft_chrome::theme_picker::Source::Mode)
+                .map(|choice| json!({"id": choice.id, "name": choice.name, "dark": choice.dark, "imported": choice.source == pcbcraft_chrome::theme_picker::Source::Imported}))
+                .collect::<Vec<_>>(),
             "scale_percent": preferences.scale_percent,
             "units": preferences.units.symbol(),
             "grid_opacity_percent": preferences.grid_opacity_percent,
@@ -1767,7 +1861,21 @@ mod live {
     /// Apply validated settings, then explicit visibility requests. Visibility wins over an
     /// accompanying Off style or zero opacity, restoring dots/default opacity when needed.
     /// Without a visibility request, explicit style and opacity remain unchanged.
-    fn updated_preferences(mut preferences: Preferences, params: &Value) -> Preferences {
+    /// A theme: `theme` first, then a `theme_import`ed file, then `theme_file` by ID, which takes
+    /// its base. An unknown ID or a file that does not read refuses the whole change.
+    /// A canvas scheme: `canvas_scheme_import`, then `canvas_scheme` by ID, then
+    /// `canvas_scheme_save` of the scheme in use, `canvas_scheme_remove` and finally
+    /// `canvas_scheme_colors` on the scheme in use; any refusal refuses the whole change.
+    /// Saving a followed scheme copies the one the interface base after `theme` picks, for a
+    /// desktop or browser reporting `system` as its theme.
+    /// Also returns the IDs of the saved schemes `canvas_scheme_import` and `canvas_scheme_save`
+    /// created or replaced, so an open Preferences window's Cancel can keep them as this call
+    /// left them.
+    fn updated_preferences_in(
+        mut preferences: Preferences,
+        params: &Value,
+        system: Option<egui::Theme>,
+    ) -> Result<(Preferences, Vec<String>), String> {
         let text = |key: &str| params.get(key).and_then(Value::as_str);
         let number = |key: &str| params.get(key).and_then(Value::as_u64);
         if let Some(theme) = text("theme") {
@@ -1776,6 +1884,32 @@ mod live {
                 "light" => ThemeChoice::Light,
                 _ => ThemeChoice::Dark,
             };
+            preferences.theme_file = None;
+        }
+        if let Some(file) = text("theme_import") {
+            preferences.import_theme(file)?;
+        }
+        match params.get("theme_file") {
+            Some(Value::String(id)) => preferences.select_theme(id)?,
+            Some(Value::Null) => preferences.theme_file = None,
+            _ => {}
+        }
+        let mut kept_schemes = Vec::new();
+        if let Some(file) = text("canvas_scheme_import") {
+            kept_schemes.push(preferences.import_canvas_scheme(file)?);
+        }
+        if let Some(id) = text("canvas_scheme") {
+            preferences.select_canvas_scheme(id)?;
+        }
+        if let Some(name) = text("canvas_scheme_save") {
+            let dark = preferences.is_dark(system);
+            kept_schemes.push(preferences.save_canvas_scheme(name, dark)?);
+        }
+        if let Some(id) = text("canvas_scheme_remove") {
+            preferences.remove_canvas_scheme(id)?;
+        }
+        if let Some(colors) = params.get("canvas_scheme_colors") {
+            preferences.set_canvas_scheme_colors(&scheme_colors(colors).ok_or("canvas_scheme_colors must map item keys to #RRGGBB")?)?;
         }
         if let Some(scale) = number("scale_percent").and_then(|n| u16::try_from(n).ok()) {
             preferences.scale_percent = scale;
@@ -1857,7 +1991,13 @@ mod live {
         if let Some(minutes) = params.get("save_to_project_minutes").and_then(interval_minutes) {
             preferences.save_to_project_minutes = minutes;
         }
-        preferences
+        Ok((preferences, kept_schemes))
+    }
+
+    /// [`updated_preferences_in`] with no answer from the system, which reads as dark.
+    #[cfg(test)]
+    fn updated_preferences(preferences: Preferences, params: &Value) -> Result<Preferences, String> {
+        updated_preferences_in(preferences, params, None).map(|(preferences, _)| preferences)
     }
 
     /// Name the view's unfinished gesture, if any.
@@ -2588,9 +2728,20 @@ mod live {
                 }
                 ("app.set_preferences", _, _) => {
                     let libraries = self.library_preferences.updated(params)?;
-                    self.preferences = updated_preferences(self.preferences, params);
+                    let (preferences, kept_schemes) = updated_preferences_in(self.preferences.clone(), params, ctx.system_theme())?;
+                    self.preferences = preferences;
+                    // As with a scheme saved or imported in Preferences, an open window's Cancel
+                    // keeps one this command created or replaced and undoes only later edits.
+                    if let Some(window) = self.dialog.preferences_window() {
+                        for id in &kept_schemes {
+                            window.keep_scheme_for_cancel(&self.preferences, id);
+                        }
+                    }
                     self.library_preferences = libraries;
                     self.sync_library_preferences();
+                    // Live MCP runs after this frame's style sync, so apply a theme change now
+                    // rather than on the next frame.
+                    self.sync_style(ctx);
                 }
                 ("app.set_home", _, _) => {
                     self.library_editors.focus(None)?;
@@ -2643,6 +2794,7 @@ mod live {
                     self.begin_kicad_import(crate::project_files::KiCadInput::Paths { source: path, board }, ctx)?;
                 }
                 ("file.abandon", _, _) => self.stop_waiting_for_file(params["operation"].as_u64())?,
+                (crate::kicad_import_ui::CLOSE_REPORT, _, _) => self.close_kicad_import_report()?,
                 ("file.open_example", _, _) => {
                     // As with file.open, a live client saves first instead of answering the GUI's question.
                     if self.files.dirty(&self.session) {
@@ -3013,9 +3165,20 @@ mod live {
                 let edit_pins = json!({"operation": "edit_pins", "changes": [{"change": "delete", "unit": "A", "object": 1}]});
                 assert!(schema_accepts(schema, &edit_pins), "{source}: edit_pins with changes must not require clearance_nm");
                 assert!(!schema_accepts(schema, &json!({"operation": "edit_pins"})), "{source}: edit_pins without changes must be rejected");
-                for operation in
-                    ["insert", "replace", "replace_many", "delete", "transform", "duplicate", "paste", "array", "metadata", "undo", "redo"]
-                {
+                for operation in [
+                    "insert",
+                    "replace",
+                    "replace_many",
+                    "resize_rectangle",
+                    "delete",
+                    "transform",
+                    "duplicate",
+                    "paste",
+                    "array",
+                    "metadata",
+                    "undo",
+                    "redo",
+                ] {
                     assert!(
                         schema_accepts(schema, &json!({"operation": operation})),
                         "{source}: operation `{operation}` must not require clearance_nm"
@@ -3383,8 +3546,9 @@ mod live {
         /// The names inspection reports are the names the command takes, and unnamed settings stay.
         #[test]
         fn preferences_round_trip_through_their_command_names() {
-            let changed = updated_preferences(
-                Preferences::default(),
+            let update = |preferences: &Preferences, params: &Value| updated_preferences(preferences.clone(), params).unwrap();
+            let changed = update(
+                &Preferences::default(),
                 &json!({"theme": "light", "units": "mm", "selection_follow": "both", "scroll": "pan", "zoom_around": "center", "middle_drag_zoom": true, "right_drag_pan": true, "grid_opacity_percent": 40, "board_grid_style": "dots", "panel_style": "compact", "panel_placement": "focused_pane", "schematic_grid_outside_paper": false, "schematic_paper_background":"custom", "schematic_canvas_color_dark":"#202832", "schematic_canvas_color_light":"#F0F3F7", "schematic_paper_color_dark":"#303840", "schematic_paper_color_light":"#FFFDF0"}),
             );
             assert_eq!(changed.panel_style, PanelStyle::Compact);
@@ -3399,16 +3563,100 @@ mod live {
             assert_eq!(inspected["schematic_paper_background"], "custom");
             assert_eq!(inspected["schematic_canvas_color_dark"], "#202832");
             assert_eq!(inspected["schematic_paper_color_light"], "#FFFDF0");
-            let reset = updated_preferences(changed, &json!({"schematic_canvas_color_dark":null,"schematic_paper_color_light":null}));
+            let reset = update(&changed, &json!({"schematic_canvas_color_dark":null,"schematic_paper_color_light":null}));
             assert!(reset.schematic_canvas_color_dark.is_none() && reset.schematic_paper_color_light.is_none());
             assert_eq!(reset.schematic_paper_color_dark, changed.schematic_paper_color_dark);
 
-            assert_eq!(updated_preferences(Preferences::default(), &inspected), changed);
-            assert_eq!(updated_preferences(changed, &json!({})), changed);
+            assert_eq!(update(&Preferences::default(), &inspected), changed);
+            assert_eq!(update(&changed, &json!({})), changed);
             assert_eq!(changed.scale_percent, Preferences::default().scale_percent);
-            let hidden = updated_preferences(changed, &json!({"schematic_grid_visible":false,"board_grid_visible":false,"grid_opacity_percent":0}));
+            let hidden = update(&changed, &json!({"schematic_grid_visible":false,"board_grid_visible":false,"grid_opacity_percent":0}));
             assert!(!hidden.grid_visible(false) && !hidden.grid_visible(true));
-            assert_eq!(updated_preferences(Preferences::default(), &inspect_preferences(&hidden)), hidden);
+            assert_eq!(update(&Preferences::default(), &inspect_preferences(&hidden)), hidden);
+        }
+
+        /// Themes by ID: a built-in theme takes its base, an import is read and used, and an
+        /// unknown ID or a malformed file changes nothing.
+        #[test]
+        fn preferences_choose_and_import_themes_by_id() {
+            pcbcraft_chrome::theme::install_themes();
+            let defaults = Preferences::default();
+            let nord = updated_preferences(defaults.clone(), &json!({"theme_file": "nord"})).unwrap();
+            assert_eq!((nord.theme, nord.theme_id()), (ThemeChoice::Dark, "nord"));
+            let inspected = inspect_preferences(&nord);
+            assert_eq!(inspected["theme_file"], "nord");
+            assert!(inspected["themes"].as_array().unwrap().iter().any(|t| t["id"] == "solarized-light" && t["dark"] == false));
+            let light = updated_preferences(nord.clone(), &json!({"theme_file": "solarized-light"})).unwrap();
+            assert_eq!((light.theme, light.theme_id()), (ThemeChoice::Light, "solarized-light"));
+            let plain = updated_preferences(light, &json!({"theme": "dark"})).unwrap();
+            assert_eq!((plain.theme_file.as_deref(), plain.theme_id()), (None, "dark"));
+            assert!(updated_preferences(defaults.clone(), &json!({"theme_file": "no-such-theme"})).is_err());
+            let file = r##"{"format":"solidcraft-theme/1","name":"Bench","base":"light","colors":{"panel":"#f4efe2"}}"##;
+            let imported = updated_preferences(defaults.clone(), &json!({"theme_import": file})).unwrap();
+            assert_eq!((imported.theme, imported.theme_id(), imported.custom_themes.len()), (ThemeChoice::Light, "bench", 1));
+            assert!(updated_preferences(defaults, &json!({"theme_import": "{\"format\":\"solidcraft-theme/1\"}"})).is_err());
+        }
+
+        /// Canvas schemes by ID: choose, import, save, edit and remove through `app.set_preferences`;
+        /// inspection lists the schemes and the file of the one in use, and reads back as the same
+        /// settings. An unknown ID, a bad file or an edit of a built-in scheme changes nothing.
+        #[test]
+        fn preferences_choose_import_save_and_edit_canvas_schemes() {
+            let defaults = Preferences::default();
+            let inspected = inspect_preferences(&defaults);
+            assert_eq!(inspected["canvas_scheme"], "follow");
+            let listed: Vec<_> = inspected["canvas_schemes"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
+            assert_eq!(listed[..5], ["classic", "dark", "light", "realistic", "colour-blind"]);
+            assert!(listed.contains(&"solidcraft-95"), "theme-matched schemes are listed by theme ID");
+            assert_eq!(inspected["canvas_scheme_file"]["format"], pcbcraft_chrome::canvas_scheme::FORMAT);
+
+            let realistic = updated_preferences(defaults.clone(), &json!({"canvas_scheme": "realistic"})).unwrap();
+            assert_eq!(realistic.canvas_scheme_id(), "realistic");
+            let read_back = updated_preferences(defaults.clone(), &inspect_preferences(&realistic)).unwrap();
+            assert_eq!((read_back.canvas_scheme, read_back.custom_canvas_schemes), (realistic.canvas_scheme.clone(), Vec::new()));
+            assert_eq!(updated_preferences(realistic.clone(), &json!({"canvas_scheme": "follow"})).unwrap(), defaults);
+
+            // Save a copy of the scheme in use, then change two of its colours in the same call.
+            let saved = updated_preferences(
+                realistic.clone(),
+                &json!({"canvas_scheme_save": "Bench", "canvas_scheme_colors": {"copper.front": "#112233", "copper.inner.1": "#445566"}}),
+            )
+            .unwrap();
+            let scheme = saved.active_canvas_scheme().unwrap();
+            assert_eq!(
+                (scheme.id.as_str(), scheme.copper_front, scheme.inner(0)),
+                ("bench", egui::Color32::from_rgb(0x11, 0x22, 0x33), egui::Color32::from_rgb(0x44, 0x55, 0x66))
+            );
+            // An inner colour past the list adds rows; the layers in between keep what they showed.
+            let more = updated_preferences(saved.clone(), &json!({"canvas_scheme_colors": {"copper.inner.4": "#abcdef"}})).unwrap();
+            let inner = &more.active_canvas_scheme().unwrap().copper_inner;
+            assert_eq!((inner.len(), inner[3]), (4, egui::Color32::from_rgb(0xab, 0xcd, 0xef)));
+            assert!(updated_preferences(saved.clone(), &json!({"canvas_scheme_colors": {"copper.inner.31": "#abcdef"}})).is_err());
+            let inspected = inspect_preferences(&saved);
+            assert_eq!(inspected["canvas_scheme_file"]["colors"]["copper.front"], "#112233");
+            assert!(inspected["canvas_schemes"].as_array().unwrap().iter().any(|s| s["id"] == "bench" && s["saved"] == true));
+
+            // The exported file imports as an equal scheme under its own ID.
+            let file = inspected["canvas_scheme_file"].to_string().replace("\"Bench\"", "\"Bench two\"");
+            let imported = updated_preferences(saved.clone(), &json!({"canvas_scheme_import": file})).unwrap();
+            let copy = imported.active_canvas_scheme().unwrap();
+            assert_eq!(pcbcraft_chrome::canvas_scheme::CanvasScheme { id: scheme.id.clone(), name: scheme.name.clone(), ..copy.clone() }, *scheme);
+            let removed = updated_preferences(imported, &json!({"canvas_scheme_remove": "bench-two"})).unwrap();
+            assert_eq!((removed.canvas_scheme_id(), removed.custom_canvas_schemes.len()), ("follow", 1));
+
+            for bad in [
+                json!({"canvas_scheme": "no-such-scheme"}),
+                json!({"canvas_scheme": "classic", "canvas_scheme_colors": {"background": "#000000"}}),
+                json!({"canvas_scheme": "bench", "canvas_scheme_colors": {"copper.middle": "#000000"}}),
+                json!({"canvas_scheme_import": "{\"format\":\"pcbcraft-canvas-scheme/1\",\"name\":\"X\",\"base\":\"dark\",\"colors\":{\"background\":\"blue\"}}"}),
+                json!({"canvas_scheme_remove": "classic"}),
+            ] {
+                assert!(updated_preferences(saved.clone(), &bad).is_err(), "{bad}");
+            }
+            let settings = CATALOG.iter().find(|command| command.id == "app.set_preferences").unwrap();
+            assert!(settings.check(&json!({"canvas_scheme_colors": {"background": "#00000080"}})).is_err());
+            assert!(settings.check(&json!({"canvas_scheme_colors": {}})).is_err());
+            assert!(settings.check(&json!({"canvas_scheme": "realistic", "canvas_scheme_save": "Mine"})).is_ok());
         }
     }
 }
