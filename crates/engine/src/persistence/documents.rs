@@ -4236,11 +4236,21 @@ struct BoardRows {
 
 impl BoardRows {
     /// Lower bound on this pass's steps from list lengths alone: one per graphics layer and item,
-    /// zone, pour keepout, arc, teardrop, track, footprint, via and local-net row plus the delimiters. Each
-    /// test-point mark on a footprint pad adds one more step, found only while stepping.
+    /// zone, pour keepout, arc, teardrop, track, footprint, via and local-net row plus the delimiters,
+    /// and the reference-intent framing with its plane-default, profile and reviewed-lineage rows.
+    /// Each test-point mark on a footprint pad adds one more step, found only while stepping.
     fn steps_lower_bound(board: &crate::board::Board) -> usize {
         let list = |len: usize| if len == 0 { 1 } else { len.saturating_add(2) };
         let graphics = board.drawings.as_ref().map_or(0, |graphics| graphics.layers.len().saturating_add(graphics.items.len()).saturating_add(2));
+        // The intent object frames its three sibling lists; an absent intent consumes no step.
+        let intent = if board.reference_intent.is_empty() {
+            0
+        } else {
+            list(board.reference_intent.intent().plane_defaults().len())
+                .saturating_add(list(board.reference_intent.intent().profiles().len()))
+                .saturating_add(list(board.reference_intent.reviewed_lineage().len()))
+                .saturating_add(2)
+        };
         1usize
             .saturating_add(graphics)
             .saturating_add(list(board.zones.len()))
@@ -4252,6 +4262,7 @@ impl BoardRows {
             .saturating_add(board.footprints().len().saturating_add(1))
             .saturating_add(board.vias.len().saturating_add(1))
             .saturating_add(list(board.local_nets.rows().len()))
+            .saturating_add(intent)
             .saturating_add(1)
     }
 

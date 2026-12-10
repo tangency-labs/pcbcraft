@@ -739,10 +739,15 @@ identify a grouped board as a newer board format.
 Boards with authored [reference planes](../pcb/reference-planes.md) store
 board-local expectations in an optional `reference_intent` object: plane
 defaults (a `plane_defaults` array naming one active registered net per copper
-layer) and named reference profiles (a `profiles` array of signal-layer
-above/below layer and net choices), each with optional reviewed lineage rows.
+layer when authored), named reference profiles (a `profiles` array of
+signal-layer above/below layer and net choices) and a sibling
+`reviewed_lineage` array whose rows each identify one binding by its selector.
+A saved binding may still name a registered net that retired after a merge;
+the decoder keeps it so Board Setup can report the binding as needing review.
 The object is never stored empty: clearing the last default and profile omits
-it, restoring the exact bytes of the previous header.
+it. Clearing restores the canonical bytes of the previous header — the layout
+the last unchanged save produced, not any custom whitespace of a hand-formatted
+document.
 
 A board with reference intent uses `pcbcraft-board/73`, which also accepts the
 format 72 records including matching groups and solder mask. A board whose
