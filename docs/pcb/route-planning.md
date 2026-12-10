@@ -577,7 +577,9 @@ layers each via joins, from the stackup, `null` where a stratum has no thickness
 `with_vias_nm`, `coupled_nm`, `fan_in_nm` at the start and end, the new `track_ids` and
 `via_ids` (empty on a dry run) and `routed`: the net's routed length with and without barrels
 and, with end pads, the pad-to-pad path as [`pcb.measure_routes`](route-length.md) measures it
-on the routed board. `vias` lists each via pair: its vertex `at`, `from_layer` and `to_layer`,
+on the routed board. `length_nm` follows the drawn points; the measured path leaves out track
+copper inside a pad or via land, so through a via pair it is shorter by the steps out to the
+vias. `vias` lists each via pair: its vertex `at`, `from_layer` and `to_layer`,
 its `span` (`kind: "through"` and the first and last copper layer), `pitch_nm`, `barrel_nm`
 and each member's via centre and ID. `coupled.gap_nm` is the measured edge-to-edge gap of the
 coupled runs and `skew_nm` the positive minus the negative length, counting via barrels as

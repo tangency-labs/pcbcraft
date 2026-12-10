@@ -346,7 +346,9 @@ fn a_request_without_layer_changes_places_no_vias() {
 /// centerline vertex, symmetric about the centerline and perpendicular to it, a via diameter
 /// plus the clearance between the nets apart. The tracks step out to the vias at 45° and run on
 /// the back between the pairs. Each member's length counts both barrels as `pcb.measure_routes`
-/// does, the symmetric route has no skew, and one Undo removes tracks and vias alike.
+/// does; its routed path is shorter by the steps that lie inside the via lands, which
+/// `pcb.measure_routes` does not count. The symmetric route has no skew, and one Undo removes
+/// tracks and vias alike.
 #[test]
 fn routes_through_a_via_pair_to_the_back_layer_and_back() {
     let mut f = fixture();
@@ -399,9 +401,26 @@ fn routes_through_a_via_pair_to_the_back_layer_and_back() {
         assert_eq!(row["barrel_nm"], 3_100_000, "{member}: two barrels");
         let length = row["length_nm"].as_i64().unwrap();
         assert_eq!(row["with_vias_nm"], length + 3_100_000, "{member}");
+        // The row's length follows the drawn points through the via centres. `pcb.measure_routes`
+        // measures a track that ends inside a via from that end and does not count the land's
+        // copper, so the 45° steps lying wholly inside a via's land are not routed length.
+        let radius = DEFAULT_VIA_DIAMETER_NM as f64 / 2.;
+        let centers: Vec<Point> = vias.iter().map(|via| serde_json::from_value(via[member]["at"].clone()).unwrap()).collect();
+        let in_land =
+            |a: Point, b: Point| centers.iter().any(|c| [a, b].iter().all(|q| ((q.x_nm - c.x_nm) as f64).hypot((q.y_nm - c.y_nm) as f64) <= radius));
+        let mut steps = 0.;
+        for section in row["sections"].as_array().unwrap() {
+            let points: Vec<Point> = serde_json::from_value(section["points"].clone()).unwrap();
+            for pair in points.windows(2).filter(|pair| in_land(pair[0], pair[1])) {
+                steps += ((pair[1].x_nm - pair[0].x_nm) as f64).hypot((pair[1].y_nm - pair[0].y_nm) as f64);
+            }
+        }
+        assert!(steps > 0., "{member}: the steps out to the vias lie inside their lands");
         let path = &row["routed"]["path"];
         assert_eq!(path["status"], "measured", "{member}: {path}");
-        assert!((path["with_vias_nm"].as_i64().unwrap() - (length + 3_100_000)).abs() <= 4, "{member}: {path}");
+        let routed = path["length_nm"].as_i64().unwrap();
+        assert!((routed as f64 - (length as f64 - steps)).abs() <= 4., "{member}: {path}, {steps} nm inside via lands");
+        assert_eq!(path["with_vias_nm"], routed + 3_100_000, "{member}: {path}");
     }
     assert_eq!(report["skew_nm"], 0, "the symmetric route has no skew");
     let gap = &report["coupled"]["gap_nm"];
