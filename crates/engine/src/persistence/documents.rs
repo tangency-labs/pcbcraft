@@ -140,20 +140,32 @@ pub(crate) const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
 /// Format 67 vocabulary plus via protection on a via or as the board default. Written only
 /// when protection is present, so boards without it keep their earlier format.
 pub(crate) const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
+/// Format 68 vocabulary plus a zone fill minimum width. Written only when a zone sets one and the
+/// board has no record that needs format 70, 71 or 72, so boards without one keep their earlier
+/// format.
+pub(crate) const ZONE_MIN_WIDTH_BOARD_FORMAT: &str = "pcbcraft-board/69";
 /// Format 68 vocabulary plus zones filled on several copper layers (a `layers` list). Written
 /// only when such a zone exists, so boards whose zones each have one layer keep their earlier
-/// format and bytes.
+/// format and bytes. Zone minimum widths are refused.
 pub(crate) const MULTI_LAYER_ZONE_BOARD_FORMAT: &str = "pcbcraft-board/70";
-/// Format 68 vocabulary plus authored length-matching groups; every zone keeps one layer.
+/// Format 68 vocabulary plus authored length-matching groups; every zone keeps one layer and zone
+/// minimum widths are refused.
 pub(crate) const MATCHING_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/71";
+/// Format 79 vocabulary (matching groups, solder mask entries and multi-layer zones each
+/// optional) plus zone fill minimum widths. Written only when a zone sets a minimum width and the
+/// board also has a zone on several copper layers, matching groups or a solder mask entry (the
+/// records that need format 70, 71 or 72), so boards with a minimum width alone keep format 69.
+/// Format 75 requires a minimum width and at least one of those records.
+pub(crate) const MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/75";
 /// Format 71 vocabulary (with matching groups optional) plus `front_solder_mask` or
 /// `back_solder_mask` in `setup.stackup`. Written only when the stackup records either entry, so
 /// boards without one keep their earlier format. Formats 59 through 71 still read the entries
-/// written before this format.
+/// written before this format. Zone minimum widths are refused.
 pub(crate) const SOLDER_MASK_BOARD_FORMAT: &str = "pcbcraft-board/72";
 /// Format 72 vocabulary (matching groups and solder mask entries each optional) plus multi-layer
 /// zones. Written only for a board with a zone on several copper layers together with matching
-/// groups or a solder mask entry, so each feature alone keeps format 70, 71 or 72.
+/// groups or a solder mask entry, so each feature alone keeps format 70, 71 or 72. Zone minimum
+/// widths are refused; a board that adds one moves to format 75.
 pub(crate) const MATCHING_MULTI_LAYER_BOARD_FORMAT: &str = "pcbcraft-board/79";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
@@ -1288,21 +1300,30 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // particular records, while all versions share the record and geometry validators.
     // Format 72 adds only solder mask entries, checked once the setup is decoded below; it
     // accepts every format 71 record, including matching groups, without requiring one. Format
-    // 79 accepts the format 72 records plus multi-layer zones; it requires matching groups or a
-    // mask entry, checked with the masks below. Format 70 and older refuse matching groups.
-    let both_format = board.format == MATCHING_MULTI_LAYER_BOARD_FORMAT;
+    // 75 is the format 79 vocabulary plus zone minimum widths and needs groups, a solder mask
+    // entry or a multi-layer zone. Format 79 accepts the format 72 records plus multi-layer zones;
+    // it requires matching groups or a mask entry, checked with the masks below. Format 70 and
+    // older refuse matching groups.
+    let min_width_format = board.format == MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT;
+    let matching_multi_layer_format = board.format == MATCHING_MULTI_LAYER_BOARD_FORMAT;
+    let both_format = min_width_format || matching_multi_layer_format;
+    let has_matching_groups = board.matching_groups.is_some();
     let solder_mask_format = board.format == SOLDER_MASK_BOARD_FORMAT;
     let matching_group_format = board.format == MATCHING_GROUP_BOARD_FORMAT;
     if (matching_group_format && board.matching_groups.is_none())
         || (!matching_group_format && !solder_mask_format && !both_format && board.matching_groups.is_some())
     {
-        return Err("board.json: matching_groups require board format 71, 72 or 79, and format 71 requires matching_groups".into());
+        return Err("board.json: matching_groups require board format 71, 72, 75 or 79, and format 71 requires matching_groups".into());
     }
-    // Formats 70 and 79 require a zone on several copper layers, and only they accept one.
-    let multi_layer_zone_format = both_format || board.format == MULTI_LAYER_ZONE_BOARD_FORMAT;
-    let supports_multi_layer_zones = multi_layer_zone_format;
+    // Formats 69 and 75 require a zone minimum width; every other format refuses one.
+    let zone_min_width_format = board.format == ZONE_MIN_WIDTH_BOARD_FORMAT || min_width_format;
+    let supports_zone_min_width = zone_min_width_format;
+    // Formats 70 and 79 require a zone on several copper layers; format 75 also accepts one.
+    let multi_layer_zone_format = matching_multi_layer_format || board.format == MULTI_LAYER_ZONE_BOARD_FORMAT;
+    let supports_multi_layer_zones = multi_layer_zone_format || min_width_format;
     let via_protection_format = board.format == VIA_PROTECTION_BOARD_FORMAT;
-    let supports_via_protection = supports_multi_layer_zones || solder_mask_format || matching_group_format || via_protection_format;
+    let supports_via_protection =
+        supports_zone_min_width || supports_multi_layer_zones || solder_mask_format || matching_group_format || via_protection_format;
     let has_via_protection =
         board.via_protection.is_some() || board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.protection.is_some()));
     if (via_protection_format && !has_via_protection) || (!supports_via_protection && has_via_protection) {
@@ -1662,10 +1683,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            MATCHING_MULTI_LAYER_BOARD_FORMAT
+            MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
+            | MATCHING_MULTI_LAYER_BOARD_FORMAT
             | SOLDER_MASK_BOARD_FORMAT
             | MATCHING_GROUP_BOARD_FORMAT
             | MULTI_LAYER_ZONE_BOARD_FORMAT
+            | ZONE_MIN_WIDTH_BOARD_FORMAT
             | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
@@ -1682,10 +1705,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            MATCHING_MULTI_LAYER_BOARD_FORMAT
+            MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
+            | MATCHING_MULTI_LAYER_BOARD_FORMAT
             | SOLDER_MASK_BOARD_FORMAT
             | MATCHING_GROUP_BOARD_FORMAT
             | MULTI_LAYER_ZONE_BOARD_FORMAT
+            | ZONE_MIN_WIDTH_BOARD_FORMAT
             | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
@@ -1761,15 +1786,19 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         _ => return Err(format!("board.json: unsupported board format or incompatible setup: {}", board.format)),
     };
     // Formats 59 through 71 keep reading the solder mask entries saved before format 72 existed;
-    // the next save moves such a board to format 72, or 79 with a multi-layer zone. Format 72
-    // itself requires an entry, and format 79 requires an entry or matching groups.
+    // the next save moves such a board to format 72, 79 with a multi-layer zone, or 75 with a zone
+    // minimum width. Format 72 itself requires an entry, and format 79 requires an entry or
+    // matching groups.
     let has_solder_mask = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
     if (!has_island_policy && has_solder_mask) || (solder_mask_format && !has_solder_mask) {
         return Err(format!(
             "board.json: solder mask stackup entries require board format {CURRENT_BOARD_FORMAT} or later, and format 72 requires a front or back solder mask entry"
         ));
     }
-    if both_format && !has_solder_mask && board.matching_groups.is_none() {
+    // Format 79 is written only when a multi-layer zone shares the board with records that need
+    // format 71 or 72; a multi-layer zone alone belongs in format 70. Format 75's requirement
+    // depends on the zones and is checked once they are decoded.
+    if matching_multi_layer_format && !has_solder_mask && !has_matching_groups {
         return Err("board.json: board format 79 requires matching_groups or a front or back solder mask entry".into());
     }
     let relations = board
@@ -2077,10 +2106,19 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         .zones
         .unwrap_or_default()
         .iter()
-        .map(|zone| decode_zone(zone, has_island_policy, supports_zone_holes, supports_multi_layer_zones))
+        .map(|zone| decode_zone(zone, has_island_policy, supports_zone_holes, supports_zone_min_width, supports_multi_layer_zones))
         .collect::<Result<Vec<_>, _>>()?;
+    let format_number = &board.format["pcbcraft-board/".len()..];
+    if zone_min_width_format && zones.iter().all(|zone| zone.options.min_width_nm == 0) {
+        return Err(format!("board.json: board format {format_number} requires a zone minimum width"));
+    }
     if multi_layer_zone_format && zones.iter().all(|zone| zone.layers.len() < 2) {
-        return Err(format!("board.json: board format {} requires a zone on several copper layers", &board.format["pcbcraft-board/".len()..]));
+        return Err(format!("board.json: board format {format_number} requires a zone on several copper layers"));
+    }
+    // Format 75 is written only when a zone minimum width shares the board with records that
+    // need format 70, 71 or 72; a minimum width alone belongs in format 69.
+    if min_width_format && !has_solder_mask && !has_matching_groups && zones.iter().all(|zone| zone.layers.len() < 2) {
+        return Err("board.json: board format 75 requires matching_groups, a solder mask entry or a zone on several copper layers".into());
     }
     if board.format == ZONE_HOLES_BOARD_FORMAT && zones.iter().all(|zone| zone.holes.is_empty()) {
         return Err("board.json: board format 63 requires an authored zone hole".into());
@@ -2103,12 +2141,15 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
 /// Check the stored field's presence before decoding the shared command/model record,
 /// whose default intentionally accepts omitted options from older boards and commands.
-/// A `layers` list needs board format 70 or 71 (`supports_multi_layer`); the shared record
-/// refuses it with fewer than two layers, so a one-layer zone has the single `layer` encoding only.
+/// A minimum width needs format 69 or 75 (`supports_min_width`) and is omitted, never stored
+/// as 0, when disabled. A `layers` list needs board format 70, 75 or 79 (`supports_multi_layer`);
+/// the shared record refuses it with fewer than two layers, so a one-layer zone has the single
+/// `layer` encoding only.
 fn decode_zone(
     raw: &serde_json::value::RawValue,
     has_island_policy: bool,
     supports_zone_holes: bool,
+    supports_min_width: bool,
     supports_multi_layer: bool,
 ) -> Result<crate::board::zones::Zone, String> {
     #[derive(Deserialize)]
@@ -2123,18 +2164,23 @@ fn decode_zone(
     struct Policy {
         #[serde(default, deserialize_with = "present")]
         remove_unconnected_islands: Option<bool>,
+        #[serde(default, deserialize_with = "present")]
+        min_width_nm: Option<i64>,
     }
     let policy: ZonePolicy = serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))?;
     if policy.holes.as_ref().is_some_and(|holes| !supports_zone_holes || holes.is_empty()) {
         return Err("board.json: zone holes require board format 63 and must be omitted when empty".into());
     }
     if policy.layers.is_some() && !supports_multi_layer {
-        return Err("board.json: a zone layers list requires board format 70 or 79".into());
+        return Err("board.json: a zone layers list requires board format 70, 75 or 79".into());
     }
     if has_island_policy != policy.options.remove_unconnected_islands.is_some() {
         return Err(format!(
             "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT} zone options and forbidden in earlier formats"
         ));
+    }
+    if policy.options.min_width_nm.is_some_and(|width| !supports_min_width || width == 0) {
+        return Err("board.json: a zone minimum width requires board format 69 or 75 and must be omitted when 0".into());
     }
     serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))
 }
@@ -4028,29 +4074,39 @@ impl BoardPlacementFormat {
 /// Select the native writer's generation, newest first, so a board without the records a
 /// header needs keeps its earlier format and bytes:
 ///
-/// | Multi-layer zone | Matching groups | Solder mask entry | Format |
-/// |------------------|-----------------|-------------------|--------|
-/// | yes              | yes             | any               | 79     |
-/// | yes              | any             | yes               | 79     |
-/// | yes              | no              | no                | 70     |
-/// | no               | any             | yes               | 72     |
-/// | no               | yes             | no                | 71     |
+/// | Zone minimum width | Multi-layer zone | Matching groups | Solder mask entry | Format |
+/// |--------------------|------------------|-----------------|-------------------|--------|
+/// | yes                | yes              | any             | any               | 75     |
+/// | yes                | any              | yes             | any               | 75     |
+/// | yes                | any              | any             | yes               | 75     |
+/// | no                 | yes              | yes             | any               | 79     |
+/// | no                 | yes              | any             | yes               | 79     |
+/// | no                 | yes              | no              | no                | 70     |
+/// | no                 | no               | any             | yes               | 72     |
+/// | no                 | no               | yes             | no                | 71     |
+/// | yes                | no               | no              | no                | 69     |
 ///
 /// Below those, via protection needs format 68 and a windowed pad override format 67, so
 /// placement facts are always read; metered writers supply them from their existing footprint
 /// pass.
 fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
     let placements = placement_format();
+    let min_width = board.zones.iter().any(|zone| zone.options.min_width_nm != 0);
     let multi_layer_zone = board.zones.iter().any(|zone| zone.layers.len() > 1);
     let has_solder_mask = board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
-    if multi_layer_zone && (has_solder_mask || !board.matching_groups.is_empty()) {
+    let has_groups = !board.matching_groups.is_empty();
+    if min_width && (multi_layer_zone || has_solder_mask || has_groups) {
+        MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
+    } else if multi_layer_zone && (has_solder_mask || has_groups) {
         MATCHING_MULTI_LAYER_BOARD_FORMAT
     } else if has_solder_mask {
         SOLDER_MASK_BOARD_FORMAT
-    } else if !board.matching_groups.is_empty() {
+    } else if has_groups {
         MATCHING_GROUP_BOARD_FORMAT
     } else if multi_layer_zone {
         MULTI_LAYER_ZONE_BOARD_FORMAT
+    } else if min_width {
+        ZONE_MIN_WIDTH_BOARD_FORMAT
     } else if board.via_protection.is_some() || board.vias.iter().any(|via| via.protection.is_some()) {
         VIA_PROTECTION_BOARD_FORMAT
     } else if placements.has_windowed_overrides {

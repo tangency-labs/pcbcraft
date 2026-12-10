@@ -238,7 +238,7 @@ fn utilities(
 ) -> Utilities {
     let mut picked = Utilities::default();
     if width >= 950.0 {
-        ui.label(dim(format!("v{}", display_version())));
+        ui.label(shell::dim_in(ui, format!("v{}", display_version())));
         ui.add_space(Tokens::get().space_8);
         if menu::labeled_action(ui, MenuIcon::Bug, "Report a bug").clicked() {
             picked.help = Some(Help::Report);
@@ -375,6 +375,8 @@ enum Dialog {
     Zone(Box<board_zones::Edit>),
     CopperPour(board_fills::PourDialog),
     ViaNet(Box<board_net_choice::Edit>),
+    /// Nets of the overlapping zones at a refused Via tool click, shown at the placement point.
+    ViaZoneNet(Box<board_net_choice::ZoneChoice>),
     /// Custom tool dimensions and optional reusable presets, independent of board setup.
     RoutingSize(board_presets::Edit),
     /// Board outline corner chamfer preview and commit dialog.
@@ -3150,6 +3152,7 @@ impl PcbApp {
             Dialog::Zone(edit) => self.zone_dialog(ctx, *edit),
             Dialog::CopperPour(pour) => self.copper_pour_dialog(ctx, pour),
             Dialog::ViaNet(edit) => self.via_net_dialog(ctx, *edit),
+            Dialog::ViaZoneNet(choice) => self.via_zone_net_menu(ctx, *choice),
             Dialog::None => {}
             Dialog::Arrangement(edit) => self.arrangement_dialog(ctx, edit),
             Dialog::Name { command: id, mut text, mut error, mut focused } => {

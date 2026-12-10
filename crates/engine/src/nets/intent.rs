@@ -406,11 +406,11 @@ impl IntentV1 {
         self.voltage.as_ref().map(|voltage| voltage.reference)
     }
 
-    /// Return the local reference net UUID named by this voltage intent, if any.
+    /// Return the local net UUID referenced by an authored working voltage, if any.
     pub(crate) fn referenced_net(&self) -> Option<Uuid> {
-        match self.reference() {
-            Some(Reference::Net { net }) => Some(net),
-            _ => None,
+        match self.reference()? {
+            Reference::Net { net } => Some(net),
+            Reference::Earth {} => None,
         }
     }
 }

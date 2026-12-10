@@ -15,7 +15,7 @@ user and developer guides locally.
 | Try the application | [Quickstart](quickstart.md) → [Dual LED editing example](../examples/flasher.md) → [Editor guide](editor-guide.md) |
 | Edit a PCB | [PCB layout workflow](pcb-layout-workflow.md) and [Editor guide](editor-guide.md), with current limits in [Capabilities](capabilities.md) |
 | Connect an AI agent | [Assistant and MCP](mcp.md) · [Headless MCP](automation/headless-mcp.md) · [UI automation](automation/ui-automation.md) |
-| Review or export manufacturing files | [Fabrication drill files](manufacturing/drill-files.md) · [Generate files or review a ZIP through MCP](manufacturing/fabrication-mcp.md) |
+| Review or export manufacturing files | [Fabrication drill files](manufacturing/drill-files.md) · [Generate files or review a ZIP through MCP](manufacturing/fabrication-mcp.md) · [Check a package's connectivity against the schematic](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic) · [Assembly drawings](manufacturing/assembly-drawings.md) |
 | Contribute code or documentation | [Contributing](../CONTRIBUTING.md), [agent instructions](../AGENTS.md) and [Vision](../VISION.md) |
 | Change project data or library formats | [Native project storage](formats/native-project-storage.md), then the applicable [format reference](#reference-and-formats) |
 | Measure a changed interaction or engine path | [Performance testing](testing/performance-testing.md), [coverage](testing/performance-coverage.md) and the applicable saved workload |
@@ -56,6 +56,7 @@ before treating an older plan as implemented behavior.
 | Lengthen a net with a meander on one segment | [Length tuning](pcb/length-tuning.md) |
 | Review routed copper for detours, loops and avoidable vias | [Route quality report](pcb/route-quality.md) |
 | Remove one routed arm | [Unroute one connection](pcb/unroute.md#unroute-one-connection) |
+| Connect pads to inner-layer planes | [Fan out pads to planes](pcb/fanout.md#fan-out-pads-to-planes) |
 | Space footprints or protect placed copper | [Set-pitch distribution](pcb/set-pitch-distribution.md) · [PCB locks](pcb/locks.md) |
 | Align footprints to one that stays fixed | [Align to a reference footprint](pcb/align-to-reference-footprint.md) |
 | Find copies of a placed block | [Match repeated blocks](pcb/match-repeated-blocks.md) |

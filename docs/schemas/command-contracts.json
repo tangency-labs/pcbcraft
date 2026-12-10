@@ -8050,6 +8050,18 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "min_width_nm": {
+                "anyOf": [
+                  {
+                    "const": 0
+                  },
+                  {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  }
+                ]
+              },
               "priority": {
                 "maximum": 1000,
                 "minimum": 0,
@@ -9131,6 +9143,59 @@
             "maximum": 9000,
             "minimum": 0,
             "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "pcb.check_fabrication_connectivity": {
+      "params": {
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "required": [
+              "package"
+            ]
+          },
+          {
+            "required": [
+              "files"
+            ]
+          }
+        ],
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "files": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "contents": {
+                  "type": "string"
+                },
+                "name": {
+                  "maxLength": 1024,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "contents"
+              ],
+              "type": "object"
+            },
+            "maxItems": 79,
+            "minItems": 1,
+            "type": "array"
+          },
+          "package": {
+            "maxLength": 11184812,
+            "minLength": 1,
+            "type": "string"
           }
         },
         "required": [],
@@ -11404,6 +11469,23 @@
         "type": "object"
       }
     },
+    "pcb.export_assembly_drawing": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "notes_layer": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "pcb.export_fabrication": {
       "params": {
         "additionalProperties": false,
@@ -11631,6 +11713,102 @@
           }
         },
         "required": [],
+        "type": "object"
+      }
+    },
+    "pcb.fanout_pads": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "all_or_nothing": {
+            "type": "boolean"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "direction": {
+            "enum": [
+              "auto",
+              "outward",
+              "left",
+              "right",
+              "up",
+              "down"
+            ],
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "footprint": {
+            "pattern": "^footprint-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "max_reach_nm": {
+            "default": 1000000,
+            "maximum": 5000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "nets": {
+            "items": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "pads": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "footprint": {
+                  "pattern": "^footprint-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "pad": {
+                  "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "footprint",
+                "pad"
+              ],
+              "type": "object"
+            },
+            "maxItems": 1024,
+            "minItems": 1,
+            "type": "array"
+          },
+          "via_diameter_nm": {
+            "maximum": 10000000,
+            "minimum": 50001,
+            "type": "integer"
+          },
+          "via_drill_nm": {
+            "maximum": 9999999,
+            "minimum": 50000,
+            "type": "integer"
+          },
+          "width_nm": {
+            "maximum": 10000000,
+            "minimum": 10000,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision"
+        ],
         "type": "object"
       }
     },
@@ -20532,6 +20710,18 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "min_width_nm": {
+                "anyOf": [
+                  {
+                    "const": 0
+                  },
+                  {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  }
+                ]
+              },
               "priority": {
                 "maximum": 1000,
                 "minimum": 0,
@@ -28879,6 +29069,26 @@
         "required": [
           "view",
           "flipped"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.set_dim_inactive_layers": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dim": {
+            "type": "boolean"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "dim"
         ],
         "type": "object"
       },

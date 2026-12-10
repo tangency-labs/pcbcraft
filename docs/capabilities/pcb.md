@@ -60,8 +60,9 @@
 - MCP can place [linear and circular arrays of standalone plated vias](../pcb-layout-workflow.md#place-a-via-array)
   in one edit. Footprint arrays are not supported.
 - [Explicit via net assignments](../pcb/via-net-assignments.md) use searchable placement and
-  Properties choosers with bounded result pages, automatic contact inheritance, unresolved-target
-  diagnostics and same-board clipboard preservation.
+  Properties choosers with bounded result pages, automatic contact inheritance, a net menu at the
+  click point when zones of several nets overlap, unresolved-target diagnostics and same-board
+  clipboard preservation.
 - [Via protection](../pcb/via-protection.md) marks vias open, tented on one or both faces,
   plugged, filled, or filled and capped (IPC-4761 types), per via in Properties or as a board
   default through `pcb.set_via_protection`. Mask openings and a fabrication schedule follow it.
@@ -72,7 +73,13 @@
   board grid, support fine/coarse steps and undo a held key as one action. They carry track
   neighbors where possible and refuse to break direct pad, track or via contacts or move locked
   objects. Connections made only through zone fills are left to refill and DRC.
-- M and group drags move the selected copper rigidly. The
+- M and group drags move the selected copper rigidly. When an unselected track ends exactly at
+  a moved via's centre, the move keeps that end on the via, as an arrow nudge does
+  (`pcb.move_items` with `preserve_contacts`), and refuses a move that would detach direct pad,
+  track or via contacts or join nets. Connections made only through zone fills are not
+  checked; refill and inspect them after moving copper. In such a move, a selected track whose end meets the middle of an unselected
+  track keeps that end there and pivots, so it does not move rigidly, unless an end of that
+  unselected track also touches the selected one; then that unselected end follows instead. The
   [dockable Router Settings](../pcb/route-planning.md#track-shove) apply Walkaround, Shove and
   Highlight collisions to new routes, D and held drags on a single track with its neighbors
   attached (`pcb.reshape_tracks`). Properties edits track width and via size. Footprint moves,

@@ -1920,7 +1920,7 @@ mod tests {
         preferences.select_theme("nord").unwrap();
         let nord = apply(&preferences);
         assert_ne!(nord.panel, plain.panel, "the chrome follows the theme");
-        assert_eq!(nord.canvas, plain.canvas, "the schematic canvas stays");
+        assert_ne!(nord.canvas, plain.canvas, "the schematic canvas follows the theme");
         // As the frame does: Follow takes the scheme matching the theme.
         pcbcraft_chrome::canvas_scheme::apply(Some(preferences.resolved_canvas_scheme(true)));
         assert_eq!(pcbcraft_chrome::canvas_scheme::active().id, "nord", "Nord gets its own board canvas");
@@ -1934,7 +1934,7 @@ mod tests {
         assert_eq!(preferences.theme_id(), "bench", "Cancel after Apply keeps the applied theme");
         let bench = apply(&preferences);
         assert_eq!(bench.panel, egui::Color32::from_rgb(0xf4, 0xef, 0xe2));
-        assert_eq!(bench.canvas, pcbcraft_chrome::Tokens::light().canvas, "a light-based theme keeps the light canvas");
+        assert_eq!(bench.canvas, bench.backdrop, "the schematic canvas takes the theme's backdrop");
         pcbcraft_chrome::theme::apply(&ctx, true);
     }
 
