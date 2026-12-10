@@ -448,7 +448,8 @@ module records.
 ## Check library items
 
 `library.check` explains footprint and package-map defects that strict loading,
-the editors and publication refuse. It takes transported `documents` (the same
+the editors and publication refuse. It also warns when terminals that do not
+belong together share a symbol pin position, which loads and publishes. It takes transported `documents` (the same
 relative-path map as `library.load_source`), an optional footprint authoring
 `item` and an optional generic part draft `record`. It needs no open project,
 writes no file, changes no project, source registration or history, and runs in
@@ -457,7 +458,7 @@ and the in-app Assistant do not offer the synchronous command.
 
 In the desktop **Parts Library**, open **Manage**, select a registered native
 folder, and choose **Check library**. The report lists the rule, exact item and
-pad or terminal, measured count and limit. Hover over a clipped row for its
+pad, terminal or symbol contact, measured count and limit. Hover over a clipped row for its
 full text. The desktop reads the folder on a worker and uses the same checker
 with default options. **Cancel check** discards the result and stops between
 bounded operations; an OS file read already in progress must return first. A
@@ -560,9 +561,11 @@ The result has `capture_digest`, the SHA-256 of the canonical capture, the
 number of findings of each rule that ran. A report with no findings, listed or
 omitted, is clean. Findings are sorted by rule and exact
 identity, independent of document or authored order. Each finding has `rule`, its `severity` in this run, a
-`subject` (`kind` is `pad`, `terminal` or `package_pad`, with its exact
-footprint or part reference and a `source` whose `kind` is `document` with its
-`path`, `draft` or `catalog`),
+`subject` (`kind` is `pad`, `terminal`, `package_pad` or `contact`, with its exact
+footprint, part or symbol reference and a `source` whose `kind` is `document` with its
+`path`, `draft` or `catalog`; a `contact` also has the symbol `unit`, the shared
+position `at_nm` and the `terminals` there, each with its pin number `terminal`, its
+`name` (or null) and its `electrical_type`),
 the authored pad `occurrences` it involves (`index` and 1-based `ordinal`), the
 `measured` count, the `limit` and its `basis` in these documents.
 
@@ -573,19 +576,23 @@ the authored pad `occurrences` it involves (`index` and 1-based `ordinal`), the
 | `package.pad.unaccounted` | A package with a symbol has a footprint pad that is neither mapped nor listed as unconnected. |
 | `package.pad.not_in_footprint` | A package names a pad number its footprint does not have. |
 | `package.pad.repeated` | A package assigns the same pad number more than once. |
+| `symbol.contact.mixed` | Terminals share one pin position in a unit of a transported symbol (`pcbcraft-symbol/7` and later) but do not belong together: they have different names or different electrical types, for example a `power_out` with a `power_in`. The measured count is the number of groups the contact joins. Terminals with the same name and electrical type form one group and stay silent whatever their pin numbers, such as GND pins 1, 2 and 3; unnamed terminals of one type form one group of their own. |
 
 Every rule has a severity (`error`, `warning` or `info`), the stages it runs at
-(`edit`, `publish` and `place`) and whether it is required. The five rules above
-are required errors that run at every stage. The optional `stage` parameter
+(`edit`, `publish` and `place`) and whether it is required. Every rule runs at
+every stage. The five footprint and package rules are required errors.
+`symbol.contact.mixed` is an optional warning, because such a symbol loads and
+publishes; symbols resolved only from the loaded catalog are not checked for it. The optional `stage` parameter
 (default `edit`) runs only the rules for that stage. `blocks_publish` is true
 when a finding is an error from a rule that also runs at `publish`.
 
 The optional `severity` parameter maps rule IDs to a severity for this run, for
 example `{"package.pad.repeated": "warning"}`. Discovery lists each registered
 rule and its allowed override values. An unknown rule or `info` for a required
-rule returns `invalid_params`; all five current rules accept `error` or
-`warning`. Overrides change only the report, never the capture digest,
-loading or publication. Rules are registered by ID; user-written rules are not
+rule returns `invalid_params`. The five required rules accept `error` or
+`warning`, and `symbol.contact.mixed` also accepts `info`. Overrides change only the report, never the capture digest,
+loading or publication. An override applies to every finding of the rule in that run;
+a single intentional contact cannot be acknowledged on its own yet. Rules are registered by ID; user-written rules are not
 supported yet.
 
 The check reports defects; it does not relax validation, repair a document or
