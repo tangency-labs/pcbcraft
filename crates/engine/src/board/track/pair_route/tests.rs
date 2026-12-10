@@ -324,7 +324,8 @@ fn change(at: usize, layer: Uuid) -> Value {
 #[test]
 fn a_request_without_layer_changes_places_no_vias() {
     let mut f = fixture();
-    let reply = route(&mut f.s, request(&f, &[p(7 * MM, 6 * MM), p(23 * MM, 6 * MM)])).unwrap();
+    let req = request(&f, &[p(7 * MM, 6 * MM), p(23 * MM, 6 * MM)]);
+    let reply = route(&mut f.s, req).unwrap();
     let report = &reply["route_pair"];
     assert_eq!(report["vias"], json!([]));
     assert_eq!(report["end_layer"], json!(f.layer));
