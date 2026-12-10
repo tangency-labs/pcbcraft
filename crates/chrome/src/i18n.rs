@@ -183,22 +183,34 @@ fn resolve_system_language() -> &'static str {
         return ENGLISH;
     }
     static SYSTEM_LANGUAGE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-    SYSTEM_LANGUAGE.get_or_init(|| resolve_system_tags(sys_locale::get_locales()))
+    SYSTEM_LANGUAGE.get_or_init(|| {
+        #[cfg(not(target_arch = "wasm32"))]
+        let posix = ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().filter_map(|name| std::env::var(name).ok()).find(|value| !value.trim().is_empty());
+        #[cfg(target_arch = "wasm32")]
+        let posix: Option<String> = None;
+        resolve_system_tags(sys_locale::get_locales(), posix.as_deref())
+    })
 }
 
-fn resolve_system_tags<T: AsRef<str>>(tags: impl IntoIterator<Item = T>) -> &'static str {
-    tags.into_iter()
-        .find_map(|tag| {
-            let normalized = normalize_language_tag(tag.as_ref());
-            match normalized.split('-').next().unwrap_or_default() {
-                ENGLISH => Some(ENGLISH),
-                HEBREW => Some(HEBREW),
-                FRENCH => Some(FRENCH),
-                "zh" => Some(if is_simplified_chinese_tag(&normalized) { CHINESE } else { ENGLISH }),
-                _ => None,
-            }
-        })
-        .unwrap_or(ENGLISH)
+/// Use the first supported platform tag, skipping unknown tags. Traditional Chinese explicitly
+/// stays English. Otherwise, an English or unmatched result may use the POSIX locale override.
+fn resolve_system_tags<T: AsRef<str>>(tags: impl IntoIterator<Item = T>, posix: Option<&str>) -> &'static str {
+    for tag in tags {
+        let normalized = normalize_language_tag(tag.as_ref());
+        match normalized.split('-').next().unwrap_or_default() {
+            ENGLISH => break,
+            HEBREW => return HEBREW,
+            FRENCH => return FRENCH,
+            "zh" => return if is_simplified_chinese_tag(&normalized) { CHINESE } else { ENGLISH },
+            _ => {}
+        }
+    }
+    match posix.map(parse_language_choice) {
+        Some(LanguageChoice::Hebrew) => HEBREW,
+        Some(LanguageChoice::French) => FRENCH,
+        Some(LanguageChoice::Chinese) => CHINESE,
+        _ => ENGLISH,
+    }
 }
 
 /// Look up `id` in logical (reading) order for accessibility names, falling back to
@@ -323,24 +335,28 @@ mod tests {
 
     #[test]
     fn system_tags_respect_order_and_legacy_posix_tags() {
-        assert_eq!(resolve_system_tags(["en_US.UTF-8", "iw_IL.UTF-8"]), ENGLISH);
-        assert_eq!(resolve_system_tags(["iw_IL.UTF-8", "en_US.UTF-8"]), HEBREW);
-        assert_eq!(resolve_system_tags(["de_DE.UTF-8", "fr_FR.UTF-8"]), FRENCH);
-        assert_eq!(resolve_system_tags(["zh_CN.UTF-8", "en_US.UTF-8"]), CHINESE);
-        assert_eq!(resolve_system_tags(["zh-TW", "zh-CN"]), ENGLISH);
+        assert_eq!(resolve_system_tags(["en_US.UTF-8", "iw_IL.UTF-8"], None), ENGLISH);
+        assert_eq!(resolve_system_tags(["iw_IL.UTF-8", "en_US.UTF-8"], None), HEBREW);
+        assert_eq!(resolve_system_tags(["de_DE.UTF-8", "fr_FR.UTF-8"], None), FRENCH);
+        assert_eq!(resolve_system_tags(["zh_CN.UTF-8", "en_US.UTF-8"], None), CHINESE);
+        assert_eq!(resolve_system_tags(["zh-TW", "zh-CN"], None), ENGLISH);
+        assert_eq!(resolve_system_tags(["en_US", "fr_FR"], Some("fr_FR.UTF-8")), FRENCH);
+        assert_eq!(resolve_system_tags(["en_US"], Some("iw_IL.UTF-8")), HEBREW);
+        assert_eq!(resolve_system_tags(["en_US"], Some("zh_CN.UTF-8")), CHINESE);
+        assert_eq!(resolve_system_tags(["zh-TW", "zh-CN"], Some("zh_CN.UTF-8")), ENGLISH);
     }
 
     /// Chinese tags select Simplified only; Traditional script/region tags stay on System.
     #[test]
     fn chinese_tags_select_the_simplified_catalog_only() {
         for tag in ["zh", "zh-CN", "zh_CN.UTF-8", "zh-Hans", "zh-SG", "zh-MY"] {
-            assert_eq!(resolve_system_tags([tag]), CHINESE, "{tag}");
+            assert_eq!(resolve_system_tags([tag], None), CHINESE, "{tag}");
         }
         for tag in ["zh-TW", "zh-HK", "zh-MO", "zh-Hant", "zh-Hant-TW", "en", "fr", "he"] {
-            assert_ne!(resolve_system_tags([tag]), CHINESE, "{tag}");
+            assert_ne!(resolve_system_tags([tag], None), CHINESE, "{tag}");
         }
-        assert_eq!(resolve_system_tags(["he"]), HEBREW);
-        assert_eq!(resolve_system_tags(["fr-CA"]), FRENCH);
+        assert_eq!(resolve_system_tags(["he"], None), HEBREW);
+        assert_eq!(resolve_system_tags(["fr-CA"], None), FRENCH);
     }
 
     #[test]
