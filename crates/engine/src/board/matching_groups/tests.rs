@@ -304,7 +304,7 @@ fn matching_groups_and_zone_minimum_width_select_their_board_formats() {
         decode_documents(&header(&both, "pcbcraft-board/75", "pcbcraft-board/69"))
             .err()
             .unwrap()
-            .contains("matching_groups require board format 71 or 75")
+            .contains("matching_groups require board format 71, 72 or 75")
     );
     assert!(
         decode_documents(&header(&grouped, "pcbcraft-board/71", "pcbcraft-board/75"))
@@ -322,12 +322,86 @@ fn matching_groups_and_zone_minimum_width_select_their_board_formats() {
         decode_documents(&header(&narrowed, "pcbcraft-board/69", "pcbcraft-board/75"))
             .err()
             .unwrap()
-            .contains("matching_groups require board format 71 or 75")
+            .contains("format 75 requires matching_groups or a solder mask entry")
     );
 
     session.execute(CREATE, &group(&session, &nets)).unwrap();
     width(&mut session, 0);
     assert_eq!(format(&save(&session)), "pcbcraft-board/71");
+}
+
+/// Solder mask entries (format 72) carry matching groups too. A board with both writes format
+/// 72 and round-trips both; the same board saved under format 71 still opens and saves as 72.
+/// Removing the last group keeps format 72 for the masks, and clearing the masks with a group
+/// present returns the board to format 71.
+#[test]
+fn matching_groups_and_solder_mask_entries_write_format_72() {
+    let (mut session, nets, _) = board_with_nets(2);
+    apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let unmasked = session.inspect()["project"]["board"]["setup"].clone();
+    let mut masked = unmasked.clone();
+    masked["stackup"]["front_solder_mask"] = json!({"thickness_nm":20_000,"dk_millionths":3_800_000});
+    let created = session.execute(CREATE, &group(&session, &nets)).unwrap();
+    let grouped = save(&session);
+    assert!(board_text(&grouped).contains("pcbcraft-board/71"));
+
+    apply(&mut session, crate::SET_BOARD_SETUP, json!({"setup":masked}));
+    let saved = save(&session);
+    let board: Value = serde_json::from_str(&board_text(&saved)).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/72");
+    assert_eq!(board["setup"]["stackup"]["front_solder_mask"]["thickness_nm"], 20_000);
+    assert_eq!(board["matching_groups"].as_array().map(Vec::len), Some(1));
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.board.matching_groups.len(), 1);
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+    let mut earlier = saved.clone();
+    let path = test_board_path(&saved);
+    earlier.insert(path.clone(), board_text(&saved).replacen("pcbcraft-board/72", "pcbcraft-board/71", 1).into_bytes());
+    assert_eq!(encode_documents(decode_documents(&earlier).unwrap()).unwrap(), saved);
+
+    apply(&mut session, crate::SET_BOARD_SETUP, json!({"setup":unmasked}));
+    assert_eq!(save(&session), grouped);
+    apply(&mut session, crate::SET_BOARD_SETUP, json!({"setup":masked}));
+    let id = &created["matching_group"]["id"];
+    apply(&mut session, REMOVE, json!({"group":id}));
+    let ungrouped: Value = serde_json::from_str(&board_text(&save(&session))).unwrap();
+    assert_eq!(ungrouped["format"], "pcbcraft-board/72");
+    assert!(ungrouped.get("matching_groups").is_none());
+}
+
+/// A zone minimum width with a solder mask entry and no groups writes format 75, which
+/// round-trips; clearing the width returns the board to format 72 with its earlier bytes, and
+/// format 72 refuses the width.
+#[test]
+fn zone_minimum_width_with_solder_mask_entries_writes_format_75() {
+    use crate::board::zones::{ADD_ZONE, Connection, Options, SET_ZONE};
+    let (mut session, nets, _) = board_with_nets(2);
+    apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let mut masked = session.inspect()["project"]["board"]["setup"].clone();
+    masked["stackup"]["front_solder_mask"] = json!({"thickness_nm":20_000,"dk_millionths":3_800_000});
+    apply(&mut session, crate::SET_BOARD_SETUP, json!({"setup":masked}));
+    let layer = crate::board::track::tests::copper_layers(&session)[0];
+    let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":5_000_000,"y_nm":0},{"x_nm":5_000_000,"y_nm":5_000_000},{"x_nm":0,"y_nm":5_000_000}]);
+    let solid = Options { connection: Connection::Solid, ..Options::default() };
+    apply(&mut session, ADD_ZONE, json!({"layer":layer,"net":nets[0],"points":points,"options":solid}));
+    let zone = session.project().unwrap().board.zones[0].id;
+    let masked_only = save(&session);
+    assert!(board_text(&masked_only).contains("pcbcraft-board/72"));
+
+    let options = Options { min_width_nm: 150_000, ..solid.clone() };
+    apply(&mut session, SET_ZONE, json!({"zone":zone,"options":options}));
+    let saved = save(&session);
+    let board: Value = serde_json::from_str(&board_text(&saved)).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/75");
+    assert!(board.get("matching_groups").is_none());
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    let mut earlier = saved.clone();
+    let path = test_board_path(&saved);
+    earlier.insert(path, board_text(&saved).replacen("pcbcraft-board/75", "pcbcraft-board/72", 1).into_bytes());
+    assert!(decode_documents(&earlier).err().unwrap().contains("minimum width requires board format 69 or 75"));
+
+    apply(&mut session, SET_ZONE, json!({"zone":zone,"options":solid}));
+    assert_eq!(save(&session), masked_only);
 }
 
 /// Groups require their introduced board header, and the reader refuses malformed saved records.
@@ -344,12 +418,12 @@ fn reader_refuses_groups_under_older_headers_and_malformed_records() {
     };
     decode_documents(&with_header(&plain, "pcbcraft-board/59", "pcbcraft-board/43")).unwrap();
     let missing = with_header(&plain, "pcbcraft-board/59", "pcbcraft-board/71");
-    assert!(decode_documents(&missing).err().unwrap().contains("those formats require matching_groups"));
+    assert!(decode_documents(&missing).err().unwrap().contains("format 71 requires matching_groups"));
     session.execute(CREATE, &group(&session, &nets)).unwrap();
     let grouped = save(&session);
     for header in ["pcbcraft-board/43", "pcbcraft-board/59", "pcbcraft-board/68", "pcbcraft-board/69"] {
         let error = decode_documents(&with_header(&grouped, "pcbcraft-board/71", header)).err().unwrap();
-        assert!(error.contains("matching_groups require board format 71 or 75"), "{header}: {error}");
+        assert!(error.contains("matching_groups require board format 71, 72 or 75"), "{header}: {error}");
     }
     let edit = |find: &str, replace: &str| {
         let mut documents = grouped.clone();

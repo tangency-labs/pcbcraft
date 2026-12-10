@@ -140,9 +140,16 @@ pub(crate) const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
 pub(crate) const ZONE_MIN_WIDTH_BOARD_FORMAT: &str = "pcbcraft-board/69";
 /// Format 68 vocabulary plus authored length-matching groups. Zone minimum widths are refused.
 pub(crate) const MATCHING_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/71";
-/// Format 71 vocabulary plus zone fill minimum widths. Written only when a board has both
-/// matching groups and a zone minimum width, so boards with either alone keep format 71 or 69.
+/// Format 72 vocabulary plus zone fill minimum widths. Written only when a zone sets a minimum
+/// width and the board also has matching groups or a solder mask entry (the records that need
+/// format 71 or 72), so boards with a minimum width alone keep format 69. Format 75 requires a
+/// minimum width and at least one group or solder mask entry.
 pub(crate) const MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/75";
+/// Format 71 vocabulary (with matching groups optional) plus `front_solder_mask` or
+/// `back_solder_mask` in `setup.stackup`. Written only when the stackup records either entry, so
+/// boards without one keep their earlier format. Formats 59 through 71 still read the entries
+/// written before this format. Zone minimum widths are refused.
+pub(crate) const SOLDER_MASK_BOARD_FORMAT: &str = "pcbcraft-board/72";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
@@ -577,6 +584,9 @@ pub fn is_document_path(path: &str) -> bool {
 /// and assembly profile adoptions. Earlier headers refuse via intent.
 /// Board format 25 requires a thermal/insulation material report and accepts assigned vias,
 /// assembly profiles and extended stack fields optionally. Earlier headers refuse the reports.
+/// Board format 72 accepts every format 71 record, with matching groups optional, and requires
+/// a front or back solder mask entry; formats 59 through 68 and 71 also accept the entries, as
+/// saved before format 72 existed.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
@@ -1251,16 +1261,22 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
+    // Format 72 adds only solder mask entries, checked once the setup is decoded below; it
+    // accepts every format 71 record, including matching groups, without requiring one. Format
+    // 75 is format 72 plus zone minimum widths and needs groups or a solder mask entry.
     let both_format = board.format == MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT;
-    let matching_group_format = board.format == MATCHING_GROUP_BOARD_FORMAT || both_format;
-    if matching_group_format != board.matching_groups.is_some() {
-        return Err("board.json: matching_groups require board format 71 or 75, and those formats require matching_groups".into());
+    let solder_mask_format = board.format == SOLDER_MASK_BOARD_FORMAT;
+    let matching_group_format = board.format == MATCHING_GROUP_BOARD_FORMAT;
+    if (matching_group_format && board.matching_groups.is_none())
+        || (!matching_group_format && !solder_mask_format && !both_format && board.matching_groups.is_some())
+    {
+        return Err("board.json: matching_groups require board format 71, 72 or 75, and format 71 requires matching_groups".into());
     }
-    // Formats 69 and 75 require a zone minimum width; format 71 refuses one.
+    // Formats 69 and 75 require a zone minimum width; formats 71 and 72 refuse one.
     let zone_min_width_format = board.format == ZONE_MIN_WIDTH_BOARD_FORMAT || both_format;
     let supports_zone_min_width = zone_min_width_format;
     let via_protection_format = board.format == VIA_PROTECTION_BOARD_FORMAT;
-    let supports_via_protection = supports_zone_min_width || matching_group_format || via_protection_format;
+    let supports_via_protection = supports_zone_min_width || solder_mask_format || matching_group_format || via_protection_format;
     let has_via_protection =
         board.via_protection.is_some() || board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.protection.is_some()));
     if (via_protection_format && !has_via_protection) || (!supports_via_protection && has_via_protection) {
@@ -1621,6 +1637,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let setup = match (board.format.as_str(), board.setup) {
         (
             MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
+            | SOLDER_MASK_BOARD_FORMAT
             | MATCHING_GROUP_BOARD_FORMAT
             | ZONE_MIN_WIDTH_BOARD_FORMAT
             | VIA_PROTECTION_BOARD_FORMAT
@@ -1640,6 +1657,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         ) => Some(decode_setup(&value, false)?),
         (
             MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
+            | SOLDER_MASK_BOARD_FORMAT
             | MATCHING_GROUP_BOARD_FORMAT
             | ZONE_MIN_WIDTH_BOARD_FORMAT
             | VIA_PROTECTION_BOARD_FORMAT
@@ -1716,8 +1734,18 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (MATERIAL_BOARD_FORMAT, Some(value)) => Some(decode_setup(&value, false)?),
         _ => return Err(format!("board.json: unsupported board format or incompatible setup: {}", board.format)),
     };
-    if !has_island_policy && setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask) {
-        return Err(format!("board.json: solder mask stackup entries require board format {CURRENT_BOARD_FORMAT} or later"));
+    // Formats 59 through 68 and 71 keep reading the solder mask entries saved before format 72 existed;
+    // the next save moves such a board to format 72. Format 72 itself requires an entry.
+    let has_solder_mask = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
+    if (!has_island_policy && has_solder_mask) || (solder_mask_format && !has_solder_mask) {
+        return Err(format!(
+            "board.json: solder mask stackup entries require board format {CURRENT_BOARD_FORMAT} or later, and format 72 requires a front or back solder mask entry"
+        ));
+    }
+    // Format 75 is written only when a zone minimum width shares the board with records that need
+    // format 71 or 72; a minimum width alone belongs in format 69.
+    if both_format && !has_solder_mask && board.matching_groups.is_none() {
+        return Err("board.json: format 75 requires matching_groups or a solder mask entry".into());
     }
     let relations = board
         .relations
@@ -3973,15 +4001,20 @@ impl BoardPlacementFormat {
 }
 
 /// Select the native writer's generation, newest first, so a board without the records a
-/// header needs keeps its earlier format and bytes. Matching groups with a zone minimum width
-/// need format 75, matching groups alone format 71, a zone minimum width alone format 69, via protection
-/// format 68 and a windowed pad override format 67. Metered writers supply the placement facts
-/// from their existing footprint pass.
+/// header needs keeps its earlier format and bytes. A zone minimum width together with matching
+/// groups or a solder mask entry needs format 75; otherwise a solder mask entry needs format 72,
+/// which also carries matching groups, matching groups alone format 71, a zone minimum width
+/// alone format 69, via protection format 68 and a windowed pad override format 67, so
+/// placement facts are always read; metered writers supply them from their existing footprint
+/// pass.
 fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
     let placements = placement_format();
     let min_width = board.zones.iter().any(|zone| zone.options.min_width_nm != 0);
-    if !board.matching_groups.is_empty() && min_width {
+    let solder_mask = board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
+    if min_width && (solder_mask || !board.matching_groups.is_empty()) {
         MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
+    } else if solder_mask {
+        SOLDER_MASK_BOARD_FORMAT
     } else if !board.matching_groups.is_empty() {
         MATCHING_GROUP_BOARD_FORMAT
     } else if min_width {

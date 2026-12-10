@@ -25,6 +25,7 @@ mod board_fills;
 mod board_measure;
 mod board_move;
 mod board_nudge;
+mod board_outline_corners;
 mod board_outputs;
 mod board_panels;
 mod board_presets;
@@ -406,6 +407,8 @@ enum Dialog {
     ViaNet(Box<board_net_choice::Edit>),
     /// Custom tool dimensions and optional reusable presets, independent of board setup.
     RoutingSize(board_presets::Edit),
+    /// Board outline corner chamfer preview and commit dialog.
+    OutlineCorners(Box<board_outline_corners::Edit>),
     /// Disposable layer/stackup edits retain their originating board and revision.
     BoardSetup(Box<board_setup::Edit>),
     OutputSetup(Box<output_setup::Draft>),
@@ -522,6 +525,7 @@ pub struct PcbApp {
     board_appearance: board_appearance::Appearance,
     board_profile_files: board_setup::profile_io::Files,
     routing_presets: board_presets::Presets,
+    outline_corner_memory: board_outline_corners::Memory,
     /// The one fabrication export that may be saving at a time.
     fabrication_exports: board_outputs::Exports,
     net_inspector: net_inspector::NetInspector,
@@ -734,6 +738,9 @@ impl PcbApp {
                 cc.storage.and_then(|storage| storage.get_string(board_appearance::STORAGE_KEY)),
             ),
             routing_presets: board_presets::Presets::from_storage(cc.storage.and_then(|storage| storage.get_string(board_presets::STORAGE_KEY))),
+            outline_corner_memory: board_outline_corners::Memory::from_storage(
+                cc.storage.and_then(|storage| storage.get_string(board_outline_corners::STORAGE_KEY)),
+            ),
             views,
             renderer_label,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1365,6 +1372,27 @@ impl PcbApp {
             Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
             _ => None,
         }
+    }
+
+    /// The window that draws the open dialog: its owning view's or initiating window when the
+    /// dialog has one, as the editor frames route it, otherwise the main window. Compiled for
+    /// every target because the shared editor frame routes dialogs through it.
+    pub(crate) fn dialog_host(&self) -> editor_layout::HostId {
+        let owned = self
+            .arrangement_dialog_host()
+            .or_else(|| self.rule_dialog_host())
+            .or_else(|| match &self.dialog {
+                Dialog::BoardProperties(edit) => self.views.owner(edit.source.view()),
+                Dialog::OutlineCorners(edit) => self.views.owner(edit.source.view()),
+                _ => None,
+            })
+            .or_else(|| self.copper_pour_host())
+            .or_else(|| self.paste_options_host())
+            .or_else(|| self.board_paste_options_host())
+            .or_else(|| self.external_paste_options_host());
+        #[cfg(not(target_arch = "wasm32"))]
+        let owned = owned.or_else(|| self.render_browse_host());
+        owned.or_else(|| self.window_dialog_host()).unwrap_or(self.views.main)
     }
 
     /// Technical details for a new report: version, host, screen and whether a project is open.
@@ -3161,6 +3189,7 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::BrowseRenderBoard(browse) => self.render_board_dialog(ctx, browse),
             Dialog::RoutingSize(edit) => self.routing_size_dialog(ctx, edit),
+            Dialog::OutlineCorners(edit) => self.outline_corners_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
             Dialog::BoardProperties(edit) => self.board_properties_dialog(ctx, edit),
@@ -3854,19 +3883,7 @@ impl PcbApp {
             })
             .inner;
         self.integrated_titlebar = integrated;
-        let dialog_host = self
-            .arrangement_dialog_host()
-            .or_else(|| self.rule_dialog_host())
-            .or_else(|| match &self.dialog {
-                Dialog::BoardProperties(edit) => self.views.owner(edit.source.view()),
-                _ => None,
-            })
-            .or_else(|| self.copper_pour_host())
-            .or_else(|| self.paste_options_host())
-            .or_else(|| self.board_paste_options_host())
-            .or_else(|| self.external_paste_options_host())
-            .or_else(|| self.window_dialog_host())
-            .unwrap_or(self.views.main);
+        let dialog_host = self.dialog_host();
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);
         } else if (!had_dialog && !matches!(self.dialog, Dialog::None)) || (!was_home && self.home) {
@@ -4024,8 +4041,11 @@ impl eframe::App for PcbApp {
             // Release the native surface after the frame; surviving host/window IDs stay put.
             frame.retire_root_window();
         }
-        let changed =
-            self.preferences != before || self.library_preferences != previous_libraries || self.board_appearance.dirty || self.routing_presets.dirty;
+        let changed = self.preferences != before
+            || self.library_preferences != previous_libraries
+            || self.board_appearance.dirty
+            || self.routing_presets.dirty
+            || self.outline_corner_memory.dirty;
         #[cfg(not(target_arch = "wasm32"))]
         let changed = self.assistant.take_settings_changed() || changed;
         #[cfg(not(target_arch = "wasm32"))]
@@ -4055,6 +4075,10 @@ impl eframe::App for PcbApp {
         if let Some(text) = self.routing_presets.storage_text() {
             storage.set_string(board_presets::STORAGE_KEY, text);
             self.routing_presets.dirty = false;
+        }
+        if let Some(text) = self.outline_corner_memory.storage_text() {
+            storage.set_string(board_outline_corners::STORAGE_KEY, text);
+            self.outline_corner_memory.dirty = false;
         }
         if let Some(text) = self.board_appearance.storage_text() {
             storage.set_string(board_appearance::STORAGE_KEY, text);
