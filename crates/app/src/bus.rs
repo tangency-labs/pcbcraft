@@ -148,7 +148,7 @@ pub(crate) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, too
         return;
     }
     let painter = ui.painter_at(rect);
-    let tokens = Tokens::get();
+    let tokens = Tokens::drawing();
     let screen = |point: Point| camera.screen(point, rect);
     let heavy = theme::SCHEMATIC_SYMBOL_STROKE * 3.0;
     let shift = |item: Item, point: Point| match (tool, pointer) {
@@ -375,9 +375,10 @@ impl PcbApp {
 
     /// Keys for the bus tools and a selected bus item. While drawing, Enter finishes the chain,
     /// Backspace removes its last point and Escape drops the chain, then leaves the tool. While
-    /// placing entries, R turns and X/Y reflect the next entry. With an item selected, Delete
-    /// removes it, R/X/Y turn or reflect an entry and Escape clears the selection. Returns
-    /// whether a key was used, so later shortcuts skip it.
+    /// placing entries, the schematic Rotate key (R by default) turns and the Mirror X/Y keys
+    /// (X/Y) reflect the next entry, as bound in the keymap. With an item selected, Delete
+    /// removes it, the same keys turn or reflect an entry and Escape clears the selection.
+    /// Returns whether a key was used, so later shortcuts skip it.
     pub(super) fn bus_keys(&mut self, ctx: &egui::Context) -> bool {
         if ctx.egui_wants_keyboard_input() {
             return false;
@@ -398,11 +399,11 @@ impl PcbApp {
                 true
             }
             Some(Tool::BusEntry { revision, direction }) => {
-                let turned = if key(Key::R) {
+                let turned = if self.keymap.consume(ctx, crate::keymap::SCHEMATIC_ROTATE) {
                     direction.rotated()
-                } else if key(Key::X) {
+                } else if self.keymap.consume(ctx, crate::keymap::SCHEMATIC_MIRROR_X) {
                     direction.mirrored(MirrorAxis::Horizontal)
-                } else if key(Key::Y) {
+                } else if self.keymap.consume(ctx, crate::keymap::SCHEMATIC_MIRROR_Y) {
                     direction.mirrored(MirrorAxis::Vertical)
                 } else if key(Key::Escape) {
                     self.views.active.schematic.tool = None;
@@ -429,11 +430,11 @@ impl PcbApp {
                 } else if key(Key::Escape) {
                     self.views.active.schematic.selected_bus = None;
                 } else if let Item::Entry(id) = item {
-                    if key(Key::R) {
+                    if self.keymap.consume(ctx, crate::keymap::SCHEMATIC_ROTATE) {
                         self.turn_bus_entry(id, Direction::rotated);
-                    } else if key(Key::X) {
+                    } else if self.keymap.consume(ctx, crate::keymap::SCHEMATIC_MIRROR_X) {
                         self.turn_bus_entry(id, |d| d.mirrored(MirrorAxis::Horizontal));
-                    } else if key(Key::Y) {
+                    } else if self.keymap.consume(ctx, crate::keymap::SCHEMATIC_MIRROR_Y) {
                         self.turn_bus_entry(id, |d| d.mirrored(MirrorAxis::Vertical));
                     } else {
                         return false;
