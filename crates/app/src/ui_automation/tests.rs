@@ -286,7 +286,7 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("local_mcp", |h| h.state_mut().dialog = crate::Dialog::LocalMcp { error: None, copied: false }),
     ("preferences", |h| {
         let app = h.state_mut();
-        app.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_shortcuts(app.preferences));
+        app.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_shortcuts(app.preferences.clone()));
     }),
     ("new_library", |h| h.state_mut().dialog = crate::Dialog::NewLibrary(Default::default())),
     ("report_issue", |h| h.state_mut().open_report()),
@@ -1851,6 +1851,10 @@ fn named_canvas_menus_reach_symbol_and_router_actions() {
         h.run();
         let finish_track = format!("canvas_menu:{view}:route:Finish track");
         assert!(command(&mut h, "ui.at", json!({"window":0,"handle":finish_track})).unwrap_err().contains("disabled"));
+        let next_section_menu = format!("canvas_menu:{view}:route:Place next section");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":next_section_menu})).unwrap_err().contains("disabled"));
+        let next_section_button = format!("route:{view}:place_next_section");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":next_section_button})).is_err());
         click_handle(&mut h, &format!("canvas_menu:{view}:route:Cancel"));
         assert!(!h.state().views.active.board.tracks.tool);
         assert_eq!(h.state().session.revision(), revision);
@@ -2657,6 +2661,35 @@ fn named_pin_types_toggle_switches_the_labels() {
     assert_eq!(h.state().library_editors.shows_pin_types(document), Some(true));
 }
 
+/// The pin table's row menu opens from a named secondary click on a cell, and its named items
+/// insert a pin below and above the row and delete one, through named input only.
+#[test]
+fn named_pin_table_row_menu_inserts_and_deletes_pins() {
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"symbol"})).unwrap();
+    h.run();
+    click_handle(&mut h, "menu:Library");
+    click_handle(&mut h, "definition_library:pin_list");
+    let count = |h: &Harness<'_, PcbApp>| (0..8).find(|n| h.query_by_label(&format!("Pins: {n}")).is_some());
+    assert_eq!(count(&h), Some(2));
+    for (item, pins) in [("insert_below", 3), ("insert_above", 4), ("delete", 3)] {
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("library_pin_list:pin-0:menu:{item}")})).is_err(), "closed menu");
+        command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"library_pin_list:pin-0:name"},"button":"right"})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        h.run();
+        click_handle(&mut h, &format!("library_pin_list:pin-0:menu:{item}"));
+        assert_eq!(count(&h), Some(pins), "after {item}");
+        if item != "delete" {
+            // An inserted pin's Number is being edited; Escape ends that edit only.
+            command(&mut h, "ui.key", json!({"window":0,"key":"Escape"})).unwrap();
+            assert_eq!(finish(&mut h)["state"], "completed");
+            h.run();
+            assert!(matches!(h.state().dialog, crate::Dialog::LibraryPinList(_)), "Escape ended the cell edit, not the dialog");
+        }
+    }
+}
+
 /// The pin table can be edited through named input only: a name cell, a type option, an added
 /// pin, a deleted pin and OK, applied as one library edit.
 #[test]
@@ -2944,6 +2977,7 @@ fn named_catalog_filter_edits_are_applied_through_preferences() {
         assert_eq!(finish(&mut h)["state"], "completed");
         h.run();
         click_handle(&mut h, "catalog:filters");
+        click_handle(&mut h, "catalog:filters:preferences");
         assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"preferences:apply"})).unwrap_err().contains("disabled"));
 
         click_handle(&mut h, "catalog:filter:enabled");
@@ -3020,6 +3054,11 @@ fn named_catalog_controls_place_library_parts_through_the_ui() {
             click_handle(&mut h, "catalog:library");
         }
         click_handle(&mut h, library);
+        let category = "catalog:category:named:Resistor";
+        if command(&mut h, "ui.at", json!({"window":0,"handle":category})).is_err() {
+            click_handle(&mut h, "catalog:category");
+        }
+        click_handle(&mut h, category);
         click_handle(&mut h, "catalog:search");
         command(&mut h, "ui.text", json!({"window":0,"text":"Generic resistor"})).unwrap();
         assert_eq!(finish(&mut h)["state"], "completed");
@@ -3364,6 +3403,222 @@ fn named_item_edit_switches_to_the_open_symbol_the_second_time() {
     assert_eq!(h.state().library_editors.active, Some(document));
     assert_eq!(h.state().library_editors.notice(), Some("Switched to the open symbol; its edits were kept."));
     assert_eq!(h.state().message, None);
+}
+
+/// Saved recipes whose display names duplicate a built-in Fabrication menu action or another
+/// recipe keep distinct UUID-based menu handles while displaying their saved names unchanged.
+#[test]
+fn named_fabrication_menu_keeps_saved_recipe_identities_distinct() {
+    let mut h = ready_board();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
+    let (board, outline, top) = {
+        let project = h.state().session.project().unwrap();
+        let target = project.board_target().unwrap().board;
+        let view = project.boards().next().unwrap();
+        let layer_id = |name: &str| view.layers().into_iter().find(|layer| layer.name == name).unwrap().id.to_string();
+        (target, layer_id("Board Outline"), layer_id("Top"))
+    };
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_DRAWING,
+        &json!({
+            "layer": outline,
+            "points": [p(-5_000_000, -5_000_000), p(15_000_000, -5_000_000), p(15_000_000, 5_000_000), p(-5_000_000, 5_000_000)],
+            "closed": true,
+            "expected_revision": revision,
+        }),
+    );
+    let first = uuid::Uuid::from_u128(0x1111_2222_3333_4444_8555_6666_7777_8888);
+    let second = uuid::Uuid::from_u128(0x9999_aaaa_bbbb_4ccc_8ddd_eeee_ffff_0001);
+    for (recipe, stem) in [(first, "setup-a"), (second, "setup-b")] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::SET_OUTPUT_RECIPE,
+            &json!({
+                "recipe": recipe,
+                "expected_revision": revision,
+                "content": {
+                    "name": "Output Setup",
+                    "board": board,
+                    "units": "mm",
+                    "file_stem": stem,
+                    "gerber_layers": [top, outline],
+                    "drill": true
+                }
+            }),
+        );
+    }
+    h.run();
+    assert_eq!(h.state().message, None);
+
+    click_handle(&mut h, "tab:Manufacture");
+    click_handle(&mut h, "toolbar:Fabrication:menu");
+
+    let first_handle = format!("toolbar:Fabrication:menu:recipe:{first}");
+    let second_handle = format!("toolbar:Fabrication:menu:recipe:{second}");
+    for handle in ["toolbar:Fabrication:menu:Output Setup", "toolbar:Fabrication:menu:Manufacturing", first_handle.as_str(), second_handle.as_str()] {
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":handle})).is_ok(), "{handle} should resolve unambiguously");
+    }
+    assert_eq!(h.query_all_by_label("Output Setup").count(), 3, "built-in action and both recipes keep the visible Output Setup label");
+
+    click_handle(&mut h, &second_handle);
+    let (name, _) = h.state().fabrication_exports.captured.clone().expect("second recipe export started");
+    assert_eq!(name, "setup-b-fabrication.zip");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
+    h.run();
+
+    click_handle(&mut h, "toolbar:Fabrication:menu");
+    click_handle(&mut h, &first_handle);
+    let (name, _) = h.state().fabrication_exports.captured.clone().expect("first recipe export started");
+    assert_eq!(name, "setup-a-fabrication.zip");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
+    h.run();
+
+    click_handle(&mut h, "toolbar:Fabrication:menu");
+    click_handle(&mut h, "toolbar:Fabrication:menu:Output Setup");
+    assert!(matches!(h.state().dialog, crate::Dialog::OutputSetup(_)), "built-in Output Setup action still opens Output Setup");
+    assert_eq!(h.state().message, None);
+}
+
+/// The theme picker publishes a live target for its import button and each theme card. A named
+/// click on a built-in card changes the interface palette but not the canvas colours, Cancel
+/// puts the previous theme back, and Apply keeps a chosen one.
+#[test]
+fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
+    pcbcraft_chrome::theme::install_themes();
+    let mut h = ready();
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.run();
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:theme"})).unwrap();
+    let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|entry| entry["name"].as_str()).collect();
+    for expected in ["preferences:theme_import", "preferences:theme:system", "preferences:theme:dark", "preferences:theme:light"] {
+        assert!(names.contains(&expected), "{expected} in {names:?}");
+    }
+    assert!(names.len() > 6, "built-in theme cards are published: {names:?}");
+    let plain = pcbcraft_chrome::Tokens::get();
+    let before = h.state().session.revision();
+
+    // A light-based and a dark-based built-in theme whose cards are in view.
+    let visible = |dark: bool| {
+        pcbcraft_chrome::theme::theme_files::builtin()
+            .iter()
+            .map(|theme| (theme.base.is_dark(), format!("preferences:theme:{}", theme.id)))
+            .find(|(base, handle)| *base == dark && names.contains(&handle.as_str()))
+            .map(|(_, handle)| handle)
+            .unwrap_or_else(|| panic!("a built-in card with dark={dark} is in view: {names:?}"))
+    };
+    let (card, dark_card) = (visible(false), visible(true));
+    let card = card.as_str();
+    click_handle(&mut h, card);
+    assert_eq!(format!("preferences:theme:{}", h.state().preferences.theme_id()), card);
+    assert_eq!(h.state().preferences.theme, crate::ThemeChoice::Light);
+    let themed = pcbcraft_chrome::Tokens::get();
+    assert_ne!(themed.panel, plain.panel);
+    assert_eq!(themed.canvas, pcbcraft_chrome::Tokens::light().canvas, "the schematic keeps PCBCraft's light canvas");
+    let followed = pcbcraft_chrome::canvas_scheme::follow_theme(Some(h.state().preferences.theme_id()), false);
+    assert!(!followed.dark);
+    assert_eq!(*pcbcraft_chrome::canvas_scheme::active(), *followed, "a light theme gets its own light board canvas");
+    click_handle(&mut h, "preferences:cancel");
+    assert_eq!(h.state().preferences.theme_id(), "dark");
+    assert_eq!(pcbcraft_chrome::Tokens::get(), plain);
+
+    // A dark-based built-in theme, kept with Apply.
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.run();
+    click_handle(&mut h, &dark_card);
+    click_handle(&mut h, "preferences:apply");
+    click_handle(&mut h, "preferences:cancel");
+    assert_eq!(format!("preferences:theme:{}", h.state().preferences.theme_id()), dark_card);
+    assert_eq!(h.state().preferences.theme, crate::ThemeChoice::Dark);
+    let nord = pcbcraft_chrome::Tokens::get();
+    assert_ne!(nord.panel, plain.panel);
+    assert_eq!(nord.canvas, plain.canvas);
+    assert_eq!(
+        *pcbcraft_chrome::canvas_scheme::active(),
+        *pcbcraft_chrome::canvas_scheme::follow_theme(Some(h.state().preferences.theme_id()), true)
+    );
+    assert_eq!(h.state().session.revision(), before, "a theme is not a project edit");
+}
+
+/// A canvas colour scheme repaints the board canvas at once, whether chosen with
+/// `app.set_preferences` or with a named click on its card in Preferences › Appearance. Cancel
+/// puts the previous choice back, Follow returns to the interface's scheme, and none of it is a
+/// project edit.
+#[test]
+fn canvas_schemes_repaint_the_board_from_mcp_and_their_cards() {
+    use pcbcraft_chrome::canvas_scheme::{self, CanvasScheme};
+    let mut h = ready_board();
+    let scheme = |id: &str| canvas_scheme::find(id, &[]).unwrap().clone();
+    let (classic, realistic, dark) = (scheme("classic"), scheme("realistic"), scheme("dark"));
+    // Whether the frame paints `s`'s canvas background and not `other`'s. Copper lands are
+    // checked by `tests::board_colors::canvas_schemes_repaint_copper_lands`.
+    let shows = |h: &Harness<'_, PcbApp>, s: &CanvasScheme, other: &CanvasScheme| {
+        let painted = crate::tests::painted_colors(h.output());
+        painted.contains(&s.background) && !painted.contains(&other.background)
+    };
+    let revision = h.state().session.revision();
+    assert!(shows(&h, &classic, &realistic), "the board starts in the classic scheme");
+
+    command(&mut h, "app.set_preferences", json!({"canvas_scheme": "realistic"})).unwrap();
+    h.run();
+    assert_eq!(crate::window_commands::inspect_editor(h.state())["preferences"]["canvas_scheme"], "realistic");
+    assert!(shows(&h, &realistic, &classic), "the board repaints in the realistic scheme");
+
+    // The scheme cards lead Appearance › Canvas, below the interface theme: scroll the page from
+    // beside the theme toolbar until they show.
+    let reveal = |h: &mut Harness<'_, PcbApp>, name: &str| {
+        if command(h, "ui.at", json!({"window":0,"handle":name})).is_ok() {
+            return;
+        }
+        let at = command(h, "ui.at", json!({"window":0,"handle":"preferences:theme_import"})).unwrap();
+        let (x, y) = (at["x"].as_f64().unwrap() - 200.0, at["y"].as_f64().unwrap());
+        for _ in 0..20 {
+            if command(h, "ui.at", json!({"window":0,"handle":name})).is_ok() {
+                return;
+            }
+            command(h, "ui.scroll", json!({"window":0,"target":{"x":x,"y":y},"delta_x":0,"delta_y":-120})).unwrap();
+            assert_eq!(finish(h)["state"], "completed");
+            h.run();
+        }
+        panic!("{name} never came into view");
+    };
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.run();
+    reveal(&mut h, "preferences:canvas_scheme:dark");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:canvas_scheme"})).unwrap();
+    let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|entry| entry["name"].as_str()).collect();
+    for expected in [
+        "preferences:canvas_scheme_import",
+        "preferences:canvas_scheme:follow",
+        "preferences:canvas_scheme:classic",
+        "preferences:canvas_scheme:dark",
+    ] {
+        assert!(names.contains(&expected), "{expected} in {names:?}");
+    }
+    // The cards picture every scheme, so behind Preferences compare how often each background is
+    // painted: the board moves from one scheme's to the other's.
+    let count = |h: &Harness<'_, PcbApp>, color: egui::Color32| crate::tests::painted_colors(h.output()).iter().filter(|&&c| c == color).count();
+    let before = (count(&h, dark.background), count(&h, realistic.background));
+    click_handle(&mut h, "preferences:canvas_scheme:dark");
+    assert_eq!(h.state().preferences.canvas_scheme_id(), "dark");
+    assert_eq!(*canvas_scheme::active(), dark);
+    let after = (count(&h, dark.background), count(&h, realistic.background));
+    assert!(after.0 > before.0 && after.1 < before.1, "the board behind Preferences repaints at once: {before:?} -> {after:?}");
+    click_handle(&mut h, "preferences:cancel");
+    assert_eq!(h.state().preferences.canvas_scheme_id(), "realistic");
+    assert!(shows(&h, &realistic, &dark));
+
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.run();
+    reveal(&mut h, "preferences:canvas_scheme:follow");
+    click_handle(&mut h, "preferences:canvas_scheme:follow");
+    click_handle(&mut h, "preferences:ok");
+    assert_eq!(h.state().preferences.canvas_scheme, None);
+    assert!(shows(&h, &classic, &realistic), "Follow uses Classic with the dark interface");
+    assert_eq!(h.state().session.revision(), revision, "a colour scheme is not a project edit");
 }
 
 /// A package's 3D model row, the chooser's exact-revision rows and the alignment fields publish

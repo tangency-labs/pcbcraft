@@ -30,6 +30,9 @@ pub const MORE_TARGET: &str = "toolbar:more";
 /// An owned copy of a [`RibbonTool`], kept from the collecting pass to the dispatching pass.
 struct Tool {
     icon: ToolIcon,
+    /// The command's automation identity within its group: its label for a button, the
+    /// caller's key for a drop-down-only entry. Names its targets and salts its menu row id.
+    key: String,
     label: String,
     description: String,
     shortcut: String,
@@ -39,9 +42,11 @@ struct Tool {
 }
 
 impl Tool {
-    fn new(tool: &RibbonTool<'_>) -> Self {
+    /// Copy `tool`, identified within its group by `key`.
+    fn new(key: &str, tool: &RibbonTool<'_>) -> Self {
         Self {
             icon: tool.icon,
+            key: key.to_owned(),
             label: tool.label.to_owned(),
             description: tool.description.to_owned(),
             shortcut: tool.shortcut.to_owned(),
@@ -63,14 +68,18 @@ pub(super) struct Entry {
 }
 
 impl Entry {
-    /// A group of buttons and drop-down-only entries.
-    fn group(title: &str, tools: &[RibbonTool<'_>], menu: &[RibbonTool<'_>]) -> Self {
-        Self { title: title.to_owned(), tools: tools.iter().chain(menu).map(Tool::new).collect(), buttons: tools.len(), control: None }
+    /// A group of buttons and drop-down-only entries. A button is identified by its label, a
+    /// drop-down-only entry by the key paired with it, so user-named entries keep identities
+    /// distinct from their display labels.
+    fn group(title: &str, tools: &[RibbonTool<'_>], menu: &[(&str, RibbonTool<'_>)]) -> Self {
+        let buttons = tools.len();
+        let tools = tools.iter().map(|tool| Tool::new(tool.label, tool)).chain(menu.iter().map(|(key, tool)| Tool::new(key, tool))).collect();
+        Self { title: title.to_owned(), tools, buttons, control: None }
     }
 
     /// The live MCP name of command `index`, the same on its button and its menu rows.
     fn target(&self, index: usize) -> Option<String> {
-        self.tools.get(index).map(|tool| format!("toolbar:{}:{}", self.title, tool.label))
+        self.tools.get(index).map(|tool| format!("toolbar:{}:{}", self.title, tool.key))
     }
 }
 
@@ -130,7 +139,7 @@ pub(super) fn active() -> bool {
 /// Record a group in the collecting pass, or answer it in the dispatching pass. A dispatched
 /// group whose title no longer matches the recorded one (the host changed its groups between
 /// the passes) reports no choice rather than another group's.
-pub(super) fn group(title: &str, tools: &[RibbonTool<'_>], menu: &[RibbonTool<'_>]) -> Hosted {
+pub(super) fn group(title: &str, tools: &[RibbonTool<'_>], menu: &[(&str, RibbonTool<'_>)]) -> Hosted {
     PHASE.with(|phase| match &mut *phase.borrow_mut() {
         None => Hosted::Unmanaged,
         Some(Phase::Collect(entries)) => {
@@ -218,7 +227,12 @@ pub(super) fn dispatch(ui: &mut Ui, placed: Vec<Placed>, host: impl FnOnce(&mut 
 /// The host allocation is exactly the visible panel, so its buttons and caption are centred in
 /// what the caller lays out. The toolkit's separator gap and fitting reserve extend past the
 /// allocation's right edge, so the toolkit fits the group at its natural width without folding it.
-pub(super) fn standalone(ui: &mut Ui, title: &str, tools: &[RibbonTool<'_>], menu: &[RibbonTool<'_>]) -> (Option<usize>, Vec<(usize, Response)>) {
+pub(super) fn standalone(
+    ui: &mut Ui,
+    title: &str,
+    tools: &[RibbonTool<'_>],
+    menu: &[(&str, RibbonTool<'_>)],
+) -> (Option<usize>, Vec<(usize, Response)>) {
     let entry = Entry::group(title, tools, menu);
     let panel = shared::panel_width(&sizes(ui.painter(), &entry).iter().map(|size| size.width).collect::<Vec<_>>());
     let (_, allocated) = ui.allocate_space(vec2(panel, shared::GROUP_HEIGHT));
@@ -318,7 +332,7 @@ pub(super) fn show(ui: &mut Ui, entries: &[Entry], rect: Rect) -> Vec<Placed> {
             if entry.control.is_some() {
                 vec![format!("{}:control", entry.title)]
             } else {
-                entry.tools.iter().map(|tool| format!("{}:{}", entry.title, tool.label)).collect()
+                entry.tools.iter().map(|tool| format!("{}:{}", entry.title, tool.key)).collect()
             }
         })
         .collect();
@@ -421,7 +435,7 @@ pub(super) fn show(ui: &mut Ui, entries: &[Entry], rect: Rect) -> Vec<Placed> {
         if let Some(seen) = drawn.get_mut(button.group).and_then(|group| group.get_mut(button.index)) {
             *seen = true;
         }
-        crate::automation::publish_enabled(&row_ui, &button.response, format!("toolbar:{}:{}", entry.title, tool.label), tool.enabled);
+        crate::automation::publish_enabled(&row_ui, &button.response, format!("toolbar:{}:{}", entry.title, tool.key), tool.enabled);
         paint_icon(row_ui.painter(), tool.icon, pos2(button.whole.center().x, button.whole.top() + 16.0), RIBBON_TOOL_ICON, t, tool.enabled);
         button.response.widget_info(|| WidgetInfo::selected(Role::Button, tool.enabled && row_ui.is_enabled(), tool.active, &tool.description));
         let response = button.response.on_hover_text(tool.description.as_str());
@@ -649,20 +663,21 @@ fn menu_popup<R>(ctx: &egui::Context, menu: Menu, hold: bool, add: impl FnOnce(&
 
 /// List a group's commands as menu rows: its buttons, a separator, then its drop-down-only
 /// entries, each with its glyph, shortcut and check state. Each row is published as
-/// `toolbar:GROUP:menu:LABEL`; a row whose command has no button on the row (`shown` is false
-/// for it) also carries the command's own name, `toolbar:GROUP:LABEL`. Returns the row clicked.
+/// `toolbar:GROUP:menu:KEY` and its egui id is salted with KEY, the command's key (its label
+/// for a button); a row whose command has no button on the row (`shown` is false for it) also
+/// carries the command's own name, `toolbar:GROUP:KEY`. Returns the row clicked.
 fn menu_rows(ui: &mut Ui, entry: &Entry, shown: &[bool]) -> Option<usize> {
     let mut picked = None;
     for (index, tool) in entry.tools.iter().enumerate() {
         if index == entry.buttons && index > 0 {
             ui.separator();
         }
-        let handle = format!("toolbar:{}:menu:{}", entry.title, tool.label);
+        let handle = format!("toolbar:{}:menu:{}", entry.title, tool.key);
         let mut item = crate::MenuItem::new(&tool.label).named(&handle).tool_icon(tool.icon).shortcut(&tool.shortcut).enabled(tool.enabled);
         if let Some(kind) = tool.menu_check {
             item = item.with_check(kind, tool.active);
         }
-        let response = item.show_response(ui);
+        let response = ui.push_id(&tool.key, |ui| item.show_response(ui)).inner;
         if !shown.get(index).copied().unwrap_or(false)
             && let Some(name) = entry.target(index)
         {
@@ -771,6 +786,57 @@ mod tests {
                 });
             });
             output.textures_delta.clear();
+        }
+    }
+
+    /// A drop-down-only entry keeps its caller-supplied key, not its display label, as its
+    /// identity: its command is named `toolbar:GROUP:KEY` and its drop-down row
+    /// `toolbar:GROUP:menu:KEY`, so entries sharing a label with a button or with each other stay
+    /// distinct on a wide row and when the group is folded.
+    #[test]
+    fn keyed_menu_entries_keep_their_keys_when_folded() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let tool = |label, description| RibbonTool {
+            icon: ToolIcon::Outputs,
+            label,
+            description,
+            shortcut: "",
+            enabled: true,
+            active: false,
+            menu_check: None,
+        };
+        let setup = tool("Output Setup", "Configure fabrication outputs");
+        let recipe = tool("Output Setup", "Generate output recipe Output Setup");
+        let entries = [Entry::group("Fabrication", &[setup], &[("recipe:first", recipe), ("recipe:second", recipe)])];
+        for width in [600.0, 40.0] {
+            egui::Popup::open_id(&ctx, menu_id("Fabrication"));
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 400.0))), ..Default::default() },
+                |ui| {
+                    crate::automation::begin(ui.ctx(), true);
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let rect = Rect::from_min_size(ui.max_rect().min, vec2(width, shared::GROUP_HEIGHT));
+                        let _ = show(ui, &entries, rect);
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            let targets = crate::automation::targets(&ctx);
+            let folded = crate::automation::folded(&ctx, &targets);
+            let named = |name: &str| targets.iter().filter(|t| t.name == name).count() + folded.iter().filter(|f| f.name == name).count();
+            // With the drop-down open the entries are visible rows; otherwise they are folded.
+            for key in ["recipe:first", "recipe:second"] {
+                let command = format!("toolbar:Fabrication:{key}");
+                assert_eq!(named(&command), 1, "width {width}: {command} named once: {targets:?} {folded:?}");
+            }
+            assert_eq!(named("toolbar:Fabrication:Output Setup"), 1, "width {width}: only the button carries its label: {targets:?} {folded:?}");
+            if width > 100.0 {
+                for key in ["Output Setup", "recipe:first", "recipe:second"] {
+                    let row = format!("toolbar:Fabrication:menu:{key}");
+                    assert_eq!(targets.iter().filter(|t| t.name == row).count(), 1, "{row} published once: {targets:?}");
+                }
+            }
         }
     }
 }

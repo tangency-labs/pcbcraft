@@ -1385,10 +1385,12 @@ impl PcbApp {
     /// only within `text_area`.
     fn view_background_shapes(&self, painter: &egui::Painter, id: ViewId, area: Rect, text_area: Rect) -> Vec<egui::Shape> {
         let t = pcbcraft_chrome::Tokens::get();
-        let plain = || vec![egui::Shape::rect_filled(area, 0, t.canvas)];
+        let plain = || vec![egui::Shape::rect_filled(area, 0, t.backdrop)];
         let Some(view) = self.views.view(id) else { return plain() };
         if view.manufacturing.is_some() || view.render.is_some() {
-            return vec![egui::Shape::rect_filled(area, 0, t.board_canvas)];
+            // The fabrication review and the 3D view keep their own fixed palettes, which start
+            // from the classic canvas, whatever scheme the PCB canvas uses.
+            return vec![egui::Shape::rect_filled(area, 0, pcbcraft_chrome::canvas_scheme::classic().background)];
         }
         if view.unavailable() || view.library.is_some() {
             return plain();
@@ -1398,11 +1400,12 @@ impl PcbApp {
             // The margin continues the editor's own grid: same colour, opacity and style.
             let kind = self.library_kind(definition).unwrap_or(pcbcraft_engine::authoring::Kind::Symbol);
             let footprint = kind == pcbcraft_engine::authoring::Kind::Footprint;
-            let fill = if footprint { t.board_canvas } else { t.canvas };
+            let fill = if footprint { pcbcraft_chrome::canvas_scheme::active().background } else { t.canvas };
             let (opacity, style) = self.preferences.definition_grid();
             (camera, fill, crate::library_editors::grid_ink(kind), opacity, style)
         } else if view.workspace == Workspace::Board {
-            (&view.camera, t.board_canvas, t.board_grid, self.preferences.grid_opacity(true), self.preferences.board_grid_style)
+            let scheme = pcbcraft_chrome::canvas_scheme::active();
+            (&view.camera, scheme.background, scheme.grid, self.preferences.grid_opacity(true), self.preferences.board_grid_style)
         } else if let Some(canvas) = view.camera.schematic_rect()
             && let Some(project) = view.snapshot(&self.session)
         {
@@ -1797,6 +1800,13 @@ impl PcbApp {
             let drc_area = follow(drc_area, [on_side(&self.views.active.panels, FILTERS, Position::Right, filters_rect)], compact);
             let revision = self.session.revision();
             let view = self.views.active.id();
+            if self.views.active.board.drc.refresh_hidden_layers_hint(
+                &self.session,
+                self.views.active.board.target,
+                &self.views.active.board.hidden_layers,
+            ) {
+                ui.ctx().request_repaint();
+            }
             match self.views.active.board.drc.show(ui, drc_area, revision, self.preferences.units, view) {
                 crate::board_drc::Action::Focus { at, board, index } => {
                     self.focus_drc_finding(at, board, index);
@@ -1804,7 +1814,11 @@ impl PcbApp {
                 }
                 crate::board_drc::Action::Rerun => self.run_drc(),
                 crate::board_drc::Action::Page { trail } => self.page_drc(trail),
-                crate::board_drc::Action::None => {}
+                crate::board_drc::Action::Cancel { cancel_deferred_frame: true }
+                | crate::board_drc::Action::Close { cancel_deferred_frame: true } => self.views.active.cancel_board_pending_frame(),
+                crate::board_drc::Action::Cancel { cancel_deferred_frame: false }
+                | crate::board_drc::Action::Close { cancel_deferred_frame: false }
+                | crate::board_drc::Action::None => {}
             }
             covered.push(self.views.active.board.drc.rect);
             #[cfg(not(target_arch = "wasm32"))]
@@ -1942,10 +1956,16 @@ impl PcbApp {
                 }
                 pcbcraft_chrome::automation::region(ui, format!("canvas:{}", id.0), uncovered, matches!(self.dialog, Dialog::None));
                 if self.views.view(id).is_some_and(|view| view.workspace == Workspace::Board) {
-                    if let Some(view) = self.views.view_mut(id)
-                        && view.camera.set_uncovered(canvas, uncovered)
-                    {
-                        ui.ctx().request_repaint();
+                    if let Some(view) = self.views.view_mut(id) {
+                        let invalidated = view.board.drc.invalidate_stale_deferred_frame(&self.session, view.board.target);
+                        if invalidated {
+                            view.cancel_board_pending_frame();
+                        }
+                        let settled = view.camera.set_uncovered(canvas, uncovered);
+                        let cleared = !view.camera.has_pending_frame() && view.board.drc.clear_deferred_frame_hint();
+                        if invalidated || settled || cleared {
+                            ui.ctx().request_repaint();
+                        }
                     }
                     if matches!(self.dialog, Dialog::None) {
                         self.views.reveal_for(id, &self.session, self.preferences.selection_follow, &self.board_appearance);
@@ -2015,6 +2035,7 @@ impl PcbApp {
                                     view.id(),
                                     &mut view.camera,
                                     &mut view.schematic.overlap_cache,
+                                    &mut view.schematic.preview_cache,
                                     None,
                                     &view.schematic.selection,
                                     view.schematic.selected_leg.as_ref(),
@@ -2080,7 +2101,7 @@ impl PcbApp {
                             covered[2],
                             &path,
                             &count,
-                            [pcbcraft_chrome::Tokens::get().board_ink; 2],
+                            [pcbcraft_chrome::canvas_scheme::active().text; 2],
                         );
                     } else {
                         workspace::sheet_heading(ui.painter(), canvas, covered[0], &path, &count);
@@ -2129,10 +2150,14 @@ impl PcbApp {
         );
         // Panels belong to individual hosts; apply personal criteria to each bound chooser.
         self.parts.set_filter(self.library_preferences.filter.clone());
-        if let Some(pick) = self.parts.show(ui, area, self.browser.rect(), source, self.session.libraries(), self.session.project()) {
+        let catalog_pick = self.parts.show(ui, area, self.browser.rect(), source, self.session.libraries(), self.session.project());
+        if let Some(filter) = self.parts.take_filter_edit() {
+            self.library_preferences.filter = filter;
+        }
+        if let Some(pick) = catalog_pick {
             match pick {
                 crate::parts_browser::Pick::Filters => {
-                    self.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_libraries(self.preferences));
+                    self.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_libraries(self.preferences.clone()));
                 }
                 crate::parts_browser::Pick::Place(placement) => self.begin_template(placement),
                 crate::parts_browser::Pick::Unit { definition, component, unit, value } => {
