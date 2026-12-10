@@ -354,7 +354,7 @@ impl PcbApp {
                         ui.strong("Sheet parameter conflicts");
                         for conflict in &plan.sheet_parameter_conflicts {
                             ui.label(shell::error(format!(
-                                "Notes showing @sheet.{} read \"{}\" here but would read \"{}\" on {}; set the same value on {} or edit the notes before merging.",
+                                "Notes that show @sheet.{} (typed or through another parameter) read \"{}\" here but would read \"{}\" on {}; set the same value on {} or edit the notes before merging.",
                                 conflict.name, conflict.child_value, conflict.parent_value, plan.parent_sheet_name, plan.parent_sheet_name
                             )));
                         }

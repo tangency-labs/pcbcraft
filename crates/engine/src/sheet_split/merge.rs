@@ -71,12 +71,13 @@ struct RenamedNet {
     net: String,
 }
 
-/// A sheet parameter that a moved child text note refers to with `@sheet.Name` and that would
-/// show a different value on the parent sheet, because the child's own parameter list is
-/// removed with the child sheet. Merging refuses rather than change what the note says.
+/// A sheet parameter that a moved child text note reaches with `@sheet.Name`, typed in the note
+/// or nested in a `@project` or sheet parameter value the note shows, and that would show a
+/// different value on the parent sheet, because the child's own parameter list is removed with
+/// the child sheet. Merging refuses rather than change what the note says.
 #[derive(Debug, Serialize)]
 struct SheetParameterConflict {
-    /// The parameter name as the note spells it.
+    /// The parameter name as the reference spells it.
     name: String,
     /// The notes (`text-*`) that refer to it.
     texts: Vec<String>,
@@ -303,9 +304,10 @@ fn designator_clashes(project: &Project, parent_index: usize, child_index: usize
     clashes
 }
 
-/// Find `@sheet` references in the child's text notes that would show a different value once
-/// the notes sit on the parent sheet and the child's parameter list is gone, grouped by the
-/// parameter name as typed, in name order.
+/// Find the sheet parameters that make the child's text notes show different text once the
+/// notes sit on the parent sheet and the child's parameter list is gone, whether a note types the
+/// `@sheet` reference or reaches it through a `@project` or sheet parameter value, grouped by the
+/// parameter name as the reference spells it, in name order.
 fn sheet_parameter_conflicts(project: &Project, parent_index: usize, child_index: usize) -> Vec<SheetParameterConflict> {
     let (Some(parent), Some(child)) = (project.sheets.get(parent_index), project.sheets.get(child_index)) else {
         return Vec::new();
@@ -314,7 +316,7 @@ fn sheet_parameter_conflicts(project: &Project, parent_index: usize, child_index
     let to = SheetTarget { project: project.id, sheet: parent.sheet_id };
     let mut by_name: BTreeMap<String, SheetParameterConflict> = BTreeMap::new();
     for text in child.texts.iter() {
-        for (_, name, child_value, parent_value) in project.changed_sheet_references(from, to, &text.text) {
+        for (name, child_value, parent_value) in project.changed_sheet_references(from, to, &text.text) {
             let conflict =
                 by_name.entry(name.clone()).or_insert_with(|| SheetParameterConflict { name, texts: Vec::new(), child_value, parent_value });
             conflict.texts.push(text.object_id());

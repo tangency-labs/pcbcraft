@@ -1784,3 +1784,62 @@ fn merge_refuses_moved_notes_whose_sheet_parameters_would_change() {
     assert_eq!(moved.text, note.text);
     assert_eq!(merged.resolve_text(Some(main), &moved.text).text, "Assembly child build");
 }
+
+#[test]
+fn merge_refuses_moved_notes_reaching_sheet_parameters_through_project_values() {
+    use crate::parameters::SET as SET_PARAMETER;
+    use crate::sheet_text::ADD as ADD_TEXT;
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    let main_name = s.project().unwrap().sheets().find(|sheet| sheet.target == main).unwrap().name.clone();
+    let refused = |s: &mut Session, sheet: SheetTarget, conflicts: Value, names: &str| {
+        let before = s.snapshot().unwrap();
+        let rev = s.revision();
+        let preview = &s.execute(PREVIEW_MERGE, &json!({"sheet":sheet.id()})).unwrap()["merge_preview"];
+        assert_eq!(preview["can_merge"], json!(false), "{preview}");
+        assert_eq!(preview["sheet_parameter_conflicts"], conflicts, "{preview}");
+        let err = s.apply(MERGE, &json!({"sheet":sheet.id(),"expected_revision":rev})).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidParams);
+        assert!(err.to_string().contains(&format!("parameter(s) {names} ")), "{err}");
+        assert_eq!(s.revision(), rev);
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    };
+
+    // A project value nesting a custom sheet parameter: the note types only `@project.Asm`.
+    let nested = add_child(&mut s, main, "Nested");
+    apply(&mut s, SET_PARAMETER, json!({"scope":"project","name":"Asm","value":"Assembly @sheet.Build"}));
+    apply(&mut s, SET_PARAMETER, json!({"scope":"sheet","sheet":nested.id(),"name":"Build","value":"child build"}));
+    apply(&mut s, ADD_TEXT, json!({"sheet":nested.id(),"text":"@project.Asm","x_nm":10 * GRID_NM,"y_nm":10 * GRID_NM}));
+    let note = s.project().unwrap().for_sheet(nested).unwrap().texts()[0].clone();
+    assert_eq!(s.project().unwrap().resolve_text(Some(nested), &note.text).text, "Assembly child build");
+    refused(&mut s, nested, json!([{"name":"Build","texts":[note.object_id()],"child_value":"child build","parent_value":"@sheet.Build"}]), "Build");
+
+    // A project value nesting the default title, which itself shows the built-in sheet name.
+    let titled = add_child(&mut s, main, "Titled");
+    apply(&mut s, SET_PARAMETER, json!({"scope":"project","name":"Label","value":"@sheet.Title"}));
+    apply(&mut s, ADD_TEXT, json!({"sheet":titled.id(),"text":"Label @project.Label","x_nm":30 * GRID_NM,"y_nm":30 * GRID_NM}));
+    let label = s.project().unwrap().for_sheet(titled).unwrap().texts()[0].clone();
+    assert_eq!(s.project().unwrap().resolve_text(Some(titled), &label.text).text, "Label Titled");
+    refused(
+        &mut s,
+        titled,
+        json!([
+            {"name":"Name","texts":[label.object_id()],"child_value":"Titled","parent_value":main_name},
+            {"name":"Title","texts":[label.object_id()],"child_value":"Titled","parent_value":main_name},
+        ]),
+        "Name, Title",
+    );
+
+    // Once the whole note shows the same text on the parent, the merge applies unchanged.
+    apply(&mut s, SET_PARAMETER, json!({"scope":"sheet","sheet":main.id(),"name":"Title","value":"Titled"}));
+    let preview = &s.execute(PREVIEW_MERGE, &json!({"sheet":titled.id()})).unwrap()["merge_preview"];
+    assert_eq!(preview["can_merge"], json!(true), "{preview}");
+    assert!(preview.get("sheet_parameter_conflicts").is_none(), "{preview}");
+    apply(&mut s, MERGE, json!({"sheet":titled.id()}));
+    let merged = s.project().unwrap();
+    let moved = merged.texts().iter().find(|text| text.id == label.id).unwrap();
+    assert_eq!(moved.text, label.text);
+    assert_eq!(merged.resolve_text(Some(main), &moved.text).text, "Label Titled");
+}

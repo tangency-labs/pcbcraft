@@ -195,18 +195,20 @@ into its parent sheet without editing anything. Give it the child `sheet` UUID
 - `designator_clashes`: any distinct part instances on parent and child that
   share a reference designator (`can_merge` is `false`; units of the same part
   instance on both sheets are allowed);
-- `sheet_parameter_conflicts` (omitted when empty): sheet parameters that a
-  moved free text note refers to with `@sheet.Name` and that would show a
-  different value on the parent sheet, because the child sheet's own
-  parameters are removed with it. Each row gives the parameter `name` as the
-  note spells it, the `texts` (`text-*`) that refer to it, the `child_value`
-  the notes show now and the `parent_value` they would show after the merge (a
-  reference the parent does not define stays as typed). Nested references are
-  followed, and the sheet's built-in `@sheet.Name` and default parameters such
-  as `@sheet.Title` count too. `@project` references read the same everywhere,
-  and `@instance` references describe the page that shows the note, so neither
-  conflicts. `can_merge` is `false`; set the same value on the parent sheet or
-  edit the notes first;
+- `sheet_parameter_conflicts` (omitted when empty): sheet parameters that
+  make a moved free text note show different text on the parent sheet,
+  because the child sheet's own parameters are removed with it. Each note is
+  resolved as a whole on both sheets, following nested references, so a
+  `@sheet` reference counts whether the note types it or reaches it through a
+  `@project` value or another sheet parameter (for example a project
+  parameter `Asm = Assembly @sheet.Build` shown by a note `@project.Asm`); the
+  sheet's built-in `@sheet.Name` and default parameters such as `@sheet.Title`
+  count too. Each row gives the parameter `name` as the reference spells it,
+  the `texts` (`text-*`) that reach it, the `child_value` it shows now and the
+  `parent_value` it would show after the merge (a reference the parent does
+  not define stays as typed). `@instance` references describe the page that
+  shows the note, so they never conflict. `can_merge` is `false`; set the same
+  value on the parent sheet or edit the notes first;
 - `refusal`: present only when there are no conflicts or clashes but preparing
   the merge for publication would still be refused (for example, because it
   would change the netlist, leave a single-terminal port-only net or an
@@ -237,8 +239,9 @@ where the merge started.
 `expected_revision` as one undo step. Child symbols, part instances, wires,
 junctions, net labels and free text notes move onto the parent sheet with their
 IDs preserved; notes keep their text unchanged, and the merge is refused, naming
-the parameter, when a moved note's `@sheet` reference would show a different
-value on the parent sheet. When no child symbol, junction, net label or text note shares an exact
+the parameter, when a moved note would show different text on the parent sheet
+because of a `@sheet` reference it types or reaches through a `@project` or
+sheet parameter value. When no child symbol, junction, net label or text note shares an exact
 coordinate with a parent symbol, junction, net label or text note, moved
 objects keep their coordinates; when any of those child anchors shares an exact
 coordinate with one of those parent anchors (including preexisting coincident
