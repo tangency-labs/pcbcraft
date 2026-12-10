@@ -421,17 +421,17 @@ pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize
         ..request.clone()
     };
     let mut picker = super::walkaround::Walker::new(query, &start, budget, progress.clone())?;
-    let rejected = match picker.displacement_anchor(point).await {
-        Ok(true) => None,
-        Ok(false) => Some((Outcome::Blocked { last_legal: request.head }, true)),
-        Err(super::walkaround::Stop::Exhausted) => Some((Outcome::Incomplete, false)),
+    let rejected = match picker.displacement_pickup(point).await {
+        Ok((true, _)) => None,
+        Ok((false, blocker)) => Some((Outcome::Blocked { last_legal: request.head }, true, blocker)),
+        Err(super::walkaround::Stop::Exhausted) => Some((Outcome::Incomplete, false, None)),
         Err(super::walkaround::Stop::Failed(error)) => return Err(error),
     };
-    if let Some((outcome, start_blocked)) = rejected {
+    if let Some((outcome, start_blocked, start_blocker)) = rejected {
         return Ok(Plan {
             adjusted_target: None,
             start_blocked,
-            start_blocker: None,
+            start_blocker,
             via_moves: Vec::new(),
             replacements: Vec::new(),
             shove: Some(ShoveStats::default()),

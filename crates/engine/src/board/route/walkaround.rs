@@ -201,6 +201,13 @@ impl<'a> Walker<'a> {
         Ok(self.check(point, point).await?.legal)
     }
 
+    /// Check the original shove pickup and retain the address of any named obstacle.
+    pub(super) async fn displacement_pickup(&mut self, point: Point) -> Result<(bool, Option<String>), Stop> {
+        let head = self.check(point, point).await?;
+        let blocker = head.blockers.first().and_then(|&(index, _)| self.query.get(index)).map(|object| object.name.clone());
+        Ok((head.legal, blocker))
+    }
+
     /// Certify one altered leg against the current displacement overlay and hard rules.
     pub(super) async fn displacement_leg(&mut self, a: Point, b: Point, original: [Point; 2]) -> Result<bool, Stop> {
         let baseline = Contour::capsule(original[0], original[1], self.half);

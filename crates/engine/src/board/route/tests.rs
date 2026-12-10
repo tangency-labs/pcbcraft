@@ -1023,8 +1023,12 @@ fn named_head_blocker_is_reported_for_the_refusal() {
     let s = board();
     let footprint = view(&s).footprints().next().unwrap();
     let (id, head) = (footprint.id.clone(), footprint.position);
-    let plan = plan(&s, &request(&s, head, p(head.x_nm, head.y_nm - 5_000_000)));
-    assert!(plan.start_blocked, "both pads sit inside the pickup clearance: {plan:?}");
-    let blocker = plan.start_blocker.as_deref().unwrap_or_default();
-    assert!(blocker.starts_with(&id), "the refusal names a pad of the footprint: {plan:?}");
+    let mut request = request(&s, head, p(head.x_nm, head.y_nm - 5_000_000));
+    for mode in [Mode::Walkaround, Mode::Highlight, Mode::Shove, Mode::ShoveVias] {
+        request.mode = mode;
+        let plan = plan(&s, &request);
+        assert!(plan.start_blocked, "{mode:?}: both pads sit inside the pickup clearance: {plan:?}");
+        let blocker = plan.start_blocker.as_deref().unwrap_or_default();
+        assert!(blocker.starts_with(&id), "{mode:?}: the refusal names a pad of the footprint: {plan:?}");
+    }
 }
