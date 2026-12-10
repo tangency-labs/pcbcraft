@@ -4,9 +4,10 @@ use super::{Headless, Server, Value, body, call, json, rpc, server};
 use pcbcraft_engine::{SessionScope, command_api::catalog_revision};
 
 /// A current `if_none_match` answers only `unchanged` with the revision (and the session scope)
-/// whatever the other arguments; any other string answers exactly the full or compact list the
-/// same call without `if_none_match` gives. The argument is typed, and neither the tool list nor
-/// the catalog gains anything.
+/// whatever `detail` and `allowed_only` say, unless a non-empty `filter` asks for a search, which
+/// always answers its hits; any other string answers exactly the full or compact list the same
+/// call without `if_none_match` gives. The argument is typed, and neither the tool list nor the
+/// catalog gains anything.
 #[test]
 fn list_commands_if_none_match_answers_unchanged_only_for_the_current_revision() {
     let mut revisions = Vec::new();
@@ -19,11 +20,21 @@ fn list_commands_if_none_match_answers_unchanged_only_for_the_current_revision()
         assert_eq!(compact["structuredContent"]["catalog_revision"], revision);
 
         let expected = json!({"unchanged": true, "catalog_revision": revision, "scope": scope.as_str()});
-        for args in [json!({"if_none_match": revision}), json!({"if_none_match": revision, "detail": false, "filter": "view", "allowed_only": true})]
-        {
+        for args in [
+            json!({"if_none_match": revision}),
+            json!({"if_none_match": revision, "detail": false, "allowed_only": true}),
+            json!({"if_none_match": revision, "filter": "  "}),
+        ] {
             let same = call(&mut s, "list_commands", args);
             assert_eq!(same, json!({"content": [{"type": "text", "text": expected.to_string()}], "structuredContent": expected}));
         }
+        // A search is never revalidated by the catalog revision alone: the ranking and synonyms
+        // can change while the descriptors, and so the revision, stay the same.
+        let args = json!({"if_none_match": revision, "detail": false, "filter": "view", "allowed_only": true});
+        assert_eq!(call(&mut s, "list_commands", args), filtered);
+        let airwire = call(&mut s, "list_commands", json!({"filter": "airwire"}));
+        assert_eq!(call(&mut s, "list_commands", json!({"if_none_match": revision, "filter": "airwire"})), airwire);
+        assert_ne!(airwire["structuredContent"]["unchanged"], true);
         for stale in [String::new(), "stale".to_owned(), format!("{revision}0"), revision[1..].to_owned()] {
             assert_eq!(call(&mut s, "list_commands", json!({"if_none_match": stale})), full, "{stale}");
             assert_eq!(call(&mut s, "list_commands", json!({"if_none_match": stale, "detail": false})), compact, "{stale}");

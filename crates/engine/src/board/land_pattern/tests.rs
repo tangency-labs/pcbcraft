@@ -8,7 +8,7 @@ fn limits(min_nm: i64, max_nm: i64) -> Limits {
 }
 
 /// Synthetic 1608 metric (0603) chip resistor limits; not a vendor data sheet.
-fn chip_0603() -> LandPatternInput {
+pub(super) fn chip_0603() -> LandPatternInput {
     LandPatternInput {
         family: PackageFamily::Chip,
         density: DensityLevel::B,
@@ -25,7 +25,7 @@ fn chip_0603() -> LandPatternInput {
 }
 
 /// Synthetic SOIC-8 limits in the shape of a 3.9 mm body, 1.27 mm pitch package.
-fn soic8() -> LandPatternInput {
+pub(super) fn soic8() -> LandPatternInput {
     LandPatternInput {
         family: PackageFamily::GullWing,
         density: DensityLevel::B,

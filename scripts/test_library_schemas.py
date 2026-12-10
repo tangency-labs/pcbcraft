@@ -26,6 +26,35 @@ class LibrarySchemaTests(unittest.TestCase):
         cls.category = checker.read_json(ROOT / "examples/native-parts/categories/resistor.json")
         cls.symbol = checker.read_json(ROOT / "examples/native-parts/symbols/resistor.json")
 
+    def test_land_pattern_command_source_and_family(self):
+        contracts = checker.read_json(ROOT / "docs/schemas/command-contracts.json")["commands"]
+        schema = checker.Draft202012Validator(contracts["library.check_land_pattern_deviation"]["params"])
+        chip = {"family": "chip", "density": "b", "nominal_length_nm": 1600000,
+                "lead_span": {"min_nm": 1500000.0, "max_nm": 1700000},
+                "terminal_length": {"min_nm": 200000, "max_nm": 500000},
+                "terminal_width": {"min_nm": 700000, "max_nm": 900000},
+                "fabrication_tolerance_nm": 100000, "placement_tolerance_nm": 50000}
+        ref = {"library": "basic-components", "definition": "resistor-0603", "definition_revision": 4.0}
+        schema.validate({**ref, "input": chip, "tolerance_nm": 1.0})
+        for source in [{}, {"library": "basic-components"}, {**ref, "item": {}}, {"item": {}, "definition_revision": 1}]:
+            self.assertFalse(schema.is_valid({**source, "input": chip}), source)
+        for wrong in [{**chip, "pitch_nm": 123}, {**chip, "family": "gull_wing"}, {k: v for k, v in chip.items() if k != "nominal_length_nm"}]:
+            self.assertFalse(schema.is_valid({**ref, "input": wrong}), wrong)
+        self.assertFalse(schema.is_valid({**ref, "input": chip, "tolerance_nm": 1.5}))
+
+        gull = {**chip, "family": "gull_wing", "pin_count": 8, "pitch_nm": 1270000,
+                "body_width": {"min_nm": 3800000, "max_nm": 4000000}}
+        del gull["nominal_length_nm"]
+        for valid in [chip, gull]:
+            schema.validate({**ref, "input": valid})
+            for key in ["family", "density", "lead_span", "terminal_length", "terminal_width", "body_width"]:
+                if key not in valid:
+                    continue
+                value = valid[key]
+                alternate = {value: None} if isinstance(value, str) else [value["min_nm"], value["max_nm"]]
+                with self.subTest(family=valid["family"], field=key):
+                    self.assertFalse(schema.is_valid({**ref, "input": {**valid, key: alternate}}))
+
     def test_bundled_and_example_records_validate_offline(self):
         checker.validate([], [])
 

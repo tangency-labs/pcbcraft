@@ -143,11 +143,13 @@ form is closed. Neither action changes the open project.
 
 On the desktop, the **Search commands** control at the right end of the ribbon, **File → Search
 Commands…** or **Ctrl+K** (also in the Parts Library and the definition editors) expands the
-control in place into a field that finds any command by its name or ID, with the matches directly
+control in place into a field that finds any command by its name, ID, summary or EDA synonyms
+(such as `trace`, `pour`, `airwire`, `drc` or `gerber`), with the ranked matches directly
 below it. **Fit** stays beside the control in the schematic and PCB editors at every window width;
-the Net Inspector toggle is on **View → Panels**. It lists exactly what
-`list_commands` offers an AI assistant over the [live connection](mcp.md), view and window
-commands included. Type part of a name, move through the matches with **Up** and **Down**, then
+the Net Inspector toggle is on **View → Panels**. It shares the same ranked search core and
+command list that `list_commands` offers an AI assistant over the [live connection](mcp.md), view
+and window commands included. Type part of a name, move through the matches with **Up** and
+**Down**, then
 press **Enter** or click a match to run it; **Shift+Enter** runs it and keeps the box open, and
 **Tab** fills in the match's ID. **Esc** or a click outside closes the box without running
 anything, also when Enter arrives in the same frame. A

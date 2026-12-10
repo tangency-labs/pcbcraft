@@ -217,11 +217,26 @@ use the open board geometry, including edits before Save.
 - <a name="unroute-one-connection"></a>[Unroute one connection](pcb/unroute.md)
 - <a name="set-pitch-distribution"></a>[Set-pitch distribution](pcb/set-pitch-distribution.md)
 - <a name="align-to-a-reference-footprint"></a>[Align to a reference footprint](pcb/align-to-reference-footprint.md)
+- <a name="match-repeated-blocks"></a>[Match repeated blocks](pcb/match-repeated-blocks.md)
 - <a name="tidy-reference-text"></a>[Tidy reference text](pcb/tidy-reference-text.md)
 - <a name="placed-footprint-locks"></a>[Placed-footprint locks](pcb/locks.md#placed-footprint-locks) and
   <a name="fixed-tracks-and-vias"></a>[fixed tracks and vias](pcb/locks.md#fixed-tracks-and-vias)
 - <a name="fabrication-drill-files"></a>[Fabrication drill files](manufacturing/drill-files.md)
 - [Circular copper records, transforms and clipboard](pcb/circular-copper-records.md)
+
+## Place a via array
+
+Through headless or live MCP, `pcb.add_via_array` places a row or ring of new
+standalone plated through vias in one undo step. Give the first center and a signed `step` vector
+for a row, or give the circle center and `radius_nm` for a ring. Both use
+`origin`, `count`, `via_diameter_nm`, `via_drill_nm`, and `expected_revision`.
+For a 20 mm diameter ring use `radius_nm: 10000000`. The first circular position
+is on +X and the array advances toward +Y. Non-cardinal coordinates round to the
+nearest integer nanometer, with half ties away from zero.
+
+The array follows the normal copper contact rules. It is refused as a whole for
+out-of-range or coincident centers, a new short, or exceeding the board limit of
+16,384 vias. This command creates vias, not footprints or schematic part instances.
 
 ## Format changes at a glance
 

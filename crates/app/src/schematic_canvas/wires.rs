@@ -12,7 +12,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 mod departure;
+mod preview_cache;
 mod targets;
+pub(crate) use preview_cache::{PreviewCache, PreviewKey};
 
 #[cfg(test)]
 mod tests;

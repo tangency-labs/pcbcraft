@@ -33,7 +33,7 @@ impl BoardView<'_> {
     /// This does not select a named assembly variant or change bare-board fabrication.
     pub fn gerber_part_layers(self) -> Result<Fabrication, String> {
         let origin = self.placement_origin()?;
-        self.part_layers_in(origin, file_part(&self.project().name), None, false)
+        self.part_layers_in(origin, file_part(&self.project().name), None, false, "")
     }
 
     /// Render the assembly layers of this snapshot in one resolved export frame under one file
@@ -42,14 +42,16 @@ impl BoardView<'_> {
     /// every member as registered; `None` writes a standalone render without one. With
     /// `require_definitions`, a placed, populated component without a resolved footprint
     /// definition refuses the whole set by reference instead of getting a main flash alone.
-    /// Returns why one file set cannot be written, such as a reused reference, and then
-    /// generates nothing.
+    /// `snapshot_header` appends captured run file attributes (`.CreationDate` and `.ProjectId`)
+    /// when non-empty. Returns why one file set cannot be written, such as a reused reference,
+    /// and then generates nothing.
     pub(super) fn part_layers_in(
         self,
         origin: Resolved,
         base: String,
         same_coordinates: Option<&str>,
         require_definitions: bool,
+        snapshot_header: &str,
     ) -> Result<Fabrication, String> {
         let setup = self.setup().ok_or("Initialize the board setup before generating Gerber assembly layers.")?;
         let copper_count = setup.copper_stack().count();
@@ -120,7 +122,7 @@ impl BoardView<'_> {
             .filter(|(writer, _)| !writer.body.is_empty())
             .map(|(writer, (layer, side, label))| Output {
                 name: format!("{base}-Assembly_{label}.gbr"),
-                contents: writer.finish_in_frame(&format!("Component,L{layer},{side}"), "Positive", same_coordinates),
+                contents: writer.finish_in_frame(&format!("Component,L{layer},{side}"), "Positive", same_coordinates, snapshot_header),
             })
             .collect();
         // Assembly layers carry no drill files and no board edge, so they have no drill tools

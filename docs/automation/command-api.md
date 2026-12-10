@@ -4,9 +4,20 @@
 
 `list_commands` returns full command descriptors, including titles, summaries
 and parameter schemas, as its first text part. Use `detail: false` for a
-compact list of command IDs, opening summary sentences and window scopes.
+compact list of command IDs, opening summary sentences and window scopes, with
+or without `filter`. Passing a `filter` that is non-empty after trimming runs the
+shared ranked keyword and EDA-synonym search across command IDs, titles and
+summaries and returns the matches in ranked order in both modes. With `detail`
+true or omitted, a filtered search returns full summaries and parameter schemas
+for at most the top 5 matches and compact descriptors without a parameter
+schema for any further matches, so a caller can invoke one of the top 5 in one
+round trip but needs `describe_command` for a later match's parameter schema
+before invoking it. With `detail: false` every match is compact. A whitespace-only `filter` counts as
+absent: the full unfiltered catalog comes back, honoring `detail` (full
+descriptors by default), without the top-5 cap.
 In a headless session, a command its scope refuses also carries
-`"allowed": false`, and `allowed_only: true` leaves those commands out; see
+`"allowed": false`, and `allowed_only: true` leaves those commands out (before
+applying the top-5 detail cap on filtered searches); see
 [read-only sessions](headless-mcp.md).
 The built-in Assistant requests the compact list to stay within its tool
 output limit and uses `describe_commands` in small batches (around 8–10
@@ -19,8 +30,8 @@ second text part reads
 plus `scope` in a headless session. The result's `structuredContent` holds the
 same fields and the listed commands under `commands`, so a client that reads
 only `structuredContent` gets the same list as the first text part. Both lists
-honor `filter`, `detail`, and `allowed_only`. The `catalog_revision` covers the
-unfiltered catalog. `describe_commands` uses the same two-part text and
+honor `filter`, `allowed_only` and `detail`. The
+`catalog_revision` covers the unfiltered catalog. `describe_commands` uses the same two-part text and
 `structuredContent` envelope: `commands` holds the requested descriptors in
 order, with the same `"allowed": false` marks when out of scope, and per-entry
 `{"id", "error"}` objects for unknown, headless-only or live-only IDs without
@@ -52,9 +63,10 @@ These are three separate things:
   `{"unchanged": true, "catalog_revision": "..."}` (plus `scope` in a
   headless session, so you can confirm your cached list, with its
   `"allowed": false` marks, was read under the same scope), as its one text
-  part and `structuredContent`, whatever `filter`, `detail` or `allowed_only`
-  say. Any other value returns the same full or compact list as a call
-  without it.
+  part and `structuredContent`, whatever `detail` or `allowed_only` say. A
+  call with a non-empty `filter` always returns its search hits, because the
+  revision covers the catalog's descriptors, not search ranking or synonyms.
+  Any other value returns the same full or compact list as a call without it.
   The live MCP bridge keeps the editor's catalog for the connection, keyed by
   this revision: `list_commands`, `describe_command` and `describe_commands`
   ask the editor whether its revision is unchanged (raw live clients do the

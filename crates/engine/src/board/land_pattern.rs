@@ -11,11 +11,16 @@
 //! resulting lands use the footprint's local axes (positive Y down): two-terminal chips lie
 //! on the X axis with pad 1 on the left, and gull-wing rows run along Y with pin 1 at the
 //! top of the left row, numbered counterclockwise as seen from the top.
+//!
+//! [`deviation()`] compares an existing footprint's pads with a computed pattern, land by land.
 
 use crate::schematic::Point;
 use serde::{Deserialize, Serialize};
 
 use super::definition::{MAX_OFFSET_NM, MAX_PADS};
+
+pub(crate) mod deviation;
+pub use deviation::{CheckedFootprint, DeviationError, DeviationReport, LandDeviation, LandPatternDeviationCheck, check_authoring_item, deviation};
 
 /// The edition whose equations and goal tables this calculator implements.
 pub const STANDARD_EDITION: &str = "IPC-7351 (February 2005)";
@@ -187,7 +192,7 @@ pub fn calculate(input: &LandPatternInput) -> Result<LandPattern, String> {
 }
 
 /// Refuse out-of-range dimensions and fields that belong to the other package family.
-fn validate(input: &LandPatternInput) -> Result<(), String> {
+pub(crate) fn validate(input: &LandPatternInput) -> Result<(), String> {
     let named = [("lead span", input.lead_span), ("terminal length", input.terminal_length), ("terminal width", input.terminal_width)];
     for (name, limits) in named.into_iter().chain(input.body_width.map(|limits| ("body width", limits))) {
         if !(1..=MAX_OFFSET_NM).contains(&limits.min_nm) || !(1..=MAX_OFFSET_NM).contains(&limits.max_nm) {

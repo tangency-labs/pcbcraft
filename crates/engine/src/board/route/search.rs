@@ -37,6 +37,7 @@ pub(super) async fn walk(
         Err(walkaround::Stop::Exhausted) => Ok(Plan {
             adjusted_target: None,
             start_blocked: false,
+            start_blocker: None,
             via_moves: Vec::new(),
             replacements: Vec::new(),
             shove: None,
@@ -69,6 +70,7 @@ pub(super) fn complete(query: &ClearanceQuery, request: &Request, budget: usize,
             return Ok(Plan {
                 adjusted_target: None,
                 start_blocked: false,
+                start_blocker: None,
                 via_moves: Vec::new(),
                 replacements: Vec::new(),
                 shove: None,

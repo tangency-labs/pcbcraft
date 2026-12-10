@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 mod connectivity_timing;
+mod drag_timing;
 
 /// Resistors in one row; each row carries the same number of wires.
 const ROW: usize = 32;

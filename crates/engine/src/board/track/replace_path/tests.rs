@@ -171,6 +171,34 @@ fn a_dry_run_runs_the_transaction_checks() {
     assert_eq!(s.revision(), revision);
 }
 
+/// A dry run prepared with via inspection publishes nothing, so committing it with inspection is
+/// refused rather than returning the provisional replacement tracks as board contents, while the
+/// same replacement applied for real returns its inspection.
+#[test]
+fn a_dry_run_refuses_prepared_via_inspection() {
+    let (mut s, middle, a, b) = detoured();
+    let prepare = |s: &Session, dry_run: bool| {
+        let params = json!({"tracks":[middle],"points":meander(a, b),"dry_run":dry_run,"expected_revision":s.revision()});
+        let mut job = s.prepare_copper_edit(REPLACE_TRACK_PATH, &params).unwrap().with_via_inspection();
+        while !job.step(32) {}
+        job.take_result().unwrap().unwrap()
+    };
+    let state = |s: &Session| (s.revision(), s.undo.len(), s.redo.len(), encode_documents(s.snapshot().unwrap()).unwrap());
+    let before = state(&s);
+    let preview = prepare(&s, true);
+    assert!(!preview.is_effectful());
+    let error = s.commit_copper_edit_with_via_inspection(preview).unwrap_err();
+    assert_eq!(error.code(), crate::error_codes::ErrorCode::Unavailable);
+    assert!(error.to_string().contains("via inspection was not prepared"), "{error}");
+    assert_eq!(state(&s), before, "the refused preview changed nothing");
+
+    let applied = prepare(&s, false);
+    assert!(applied.is_effectful());
+    let result = s.commit_copper_edit_with_via_inspection(applied).unwrap();
+    assert_eq!(s.revision(), before.0 + 1);
+    assert_eq!(result, s.inspect());
+}
+
 /// Dry runs and refusals leave the revision, board and Undo/Redo history unchanged; a
 /// successful replacement adds exactly one Undo step and clears Redo.
 #[test]

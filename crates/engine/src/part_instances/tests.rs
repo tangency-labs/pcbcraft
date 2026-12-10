@@ -15,6 +15,7 @@ mod metadata;
 mod retained;
 mod supply_range;
 mod table;
+mod tolerance;
 mod units;
 mod voltage_rating;
 
