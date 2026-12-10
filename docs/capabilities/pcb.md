@@ -15,7 +15,8 @@
 - [class-aware routing, queries and DRC](../formats/net-class-consumers.md) use effective dimensions with
   per-object provenance. The [shared editor form](../pcb/net-class-editor.md) creates/edits classes,
   assigns supported current nets and inspects effective values and conflicts without requiring a
-  board.
+  board. [Net-name pattern candidates](../formats/net-class-assignments.md#pattern-candidates)
+  preview matches for an explicit bulk assignment.
 ### Remaining scope
 
 - Advanced electrical and manufacturing analyses remain under #77.
@@ -117,7 +118,11 @@
 - Native background and browser incremental DRC support cancellation, stage progress, coalesced
   reruns, stale-completion rejection and deferred live MCP checks.
 - Backtick highlights nets in the layer color. Starting a route from a trace emphasizes its copper
-  automatically. Copper edits that would short nets are refused.
+  automatically. Copper edits that would short nets are refused. The desktop shows a message
+  naming both nets; the [command API](../automation/command-api.md#error-codes) error also gives
+  the edited object, the copper it touches and, where found, the layer and a contact point. A join
+  that cannot be traced to one touch, or lies in a very large copper island, keeps only the two
+  net names.
 - Footprint reference text can be selected and moved with owner highlighting and airwires.
   Properties can set board-local text appearance or rename the shared designator. The changes
   appear in silkscreen output. Footprints without silkscreen reference lettering show an
@@ -155,6 +160,9 @@
   core/prepreg construction and sourced Tg/Dk/Df material revisions.
 - Copper-layer roles, base copper and finished copper tolerance/basis, and declared finished board
   thickness with tolerance and minimum through `pcb.set_board_setup` (at least board format 23).
+- Front and back [solder mask entries](../pcb/board-materials.md#solder-mask-entries) with
+  thickness, Dk, optional loss tangent, material label and source, edited on the Physical stackup
+  page or through `pcb.set_board_setup` (board format 59 or later, setup profile 6).
 - Sourced thermal conductivity, thermal expansion, dielectric strength and CTI material reports with
   read-only technical details and at least board format 25/setup profile 3 persistence.
 - Validated layer catalog and uniform rigid stackup, custom materials, sourced Tg/Dk/Df reports,
@@ -270,11 +278,12 @@ conservative candidates and an exhaustive reference.
 revision-checked replacement, dry-run diffs, native save and reopen, exact
 integer transforms (`pcb.transform_arc_tracks`, `pcb.move_items`) and board
 clipboard (`pcbcraft-clipboard/14`). Their geometry contributes to
-connectivity, ratsnest, via inspection, clearance and DRC. PCB Layout renders
-arc boards view-only for viewing and navigation (unless teardrops are also
-present). Canvas picking and editing, copper preparation, route planning and
-other straight-only PCB edits still refuse boards containing arcs, as do
-default fabrication exports and recipes that select copper layers.
+connectivity, ratsnest, via inspection, clearance, DRC, zone refill and
+[native Gerber fabrication export](../pcb/circular-copper-records.md#gerber-export).
+PCB Layout renders arc boards view-only for viewing and navigation (unless
+teardrops are also present). Canvas picking and editing, copper preparation,
+route planning and other straight-only PCB edits still refuse boards containing
+arcs.
 [Straight via teardrop intents](../pcb/teardrop-records.md) use a shared
 revision-checked add/remove command with dry-run, per-site rule reports, one
 undo step and native save/reopen. Shared native track and via edits regenerate or
@@ -300,6 +309,11 @@ a second connectivity graph. [Differential pair records](../formats/net-registry
 retain explicit positive and negative net UUIDs and stored review intent.
 [Rules](../pcb/net-class-editor.md#differential-pairs) and shared MCP commands can create,
 edit and remove them, with one Undo per change. Pairs do not affect routing yet.
+[Length-matching groups](../formats/matching-groups.md) record board-scoped sets of
+persistent nets with an optional reference member and an absolute or reference-relative
+tolerance, authored through shared headless/live MCP commands with Undo, dry runs and
+named refusals. They are saved in `board.json` without a format change and are not yet
+evaluated against routed lengths, checked by DRC or used by the router.
 [Net-class assignments](../formats/net-class-assignments.md)
 can be authored through shared commands, with retained origins, split inheritance,
 merge conflicts and protected class removal. [Class-aware routing, clearance

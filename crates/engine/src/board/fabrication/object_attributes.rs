@@ -173,7 +173,10 @@ impl RoutedNets {
         }
         let land_count = lands.len();
         let mut names = BTreeMap::new();
-        let objects = if tracks.is_empty() && vias.is_empty() {
+        let objects = if tracks.is_empty() && vias.is_empty() || !view.arc_tracks().is_empty() {
+            // RoutedNets' fabrication traversal still uses straight-only IslandBuilder roots;
+            // fail closed and omit .N on every routed object rather than asserting incomplete
+            // or shorted net membership.
             BTreeMap::new()
         } else {
             let roots = IslandBuilder::new(&lands, tracks, vias).fabrication_roots();

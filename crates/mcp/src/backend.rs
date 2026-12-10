@@ -1,12 +1,16 @@
 //! Dispatch MCP tools to a headless session or an open desktop editor.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use pcbcraft_engine::{
     CommandError, Project, Session, SessionScope,
     board::Pad,
     catalog,
-    command_api::{self, CAPABILITIES, COMMAND_API_VERSION, DEPRECATIONS, Deprecation},
+    command_api::{self, CAPABILITIES, COMMAND_API_VERSION, DEPRECATIONS, Deprecation, catalog_revision},
     error_codes::ErrorCode,
     persistence::Encoding,
     schematic::Terminal,
@@ -43,12 +47,69 @@ pub(crate) fn headless_only_refusal(id: &str) -> Failure {
     if id == pcbcraft_engine::library::check::CHECK {
         return Failure::new(ErrorCode::Unavailable, "Run `library.check` in headless MCP, or use Check library in the desktop Parts Library");
     }
+    if id == pcbcraft_engine::library::sources::PREPARE_MODEL_IMPORT {
+        return Failure::new(
+            ErrorCode::Unavailable,
+            "Import a STEP model in an open editor with `app.library_import_model`, which reads the file on a worker; `library.prepare_model_import` runs only in headless MCP",
+        );
+    }
     Failure::new(ErrorCode::Unavailable, format!("`{id}` runs only in a headless MCP session or from the command line, not in an open editor"))
 }
 
 /// The `command` of an `engine.execute` request.
 pub(crate) fn command_id(params: &Value) -> Result<&str, Failure> {
     params["command"].as_str().ok_or_else(|| Failure::new(ErrorCode::InvalidRequest, "missing `command`"))
+}
+
+/// A discovered command catalog: the descriptors in discovery order, the serving backend's API
+/// metadata, the `catalog_revision` of the whole list and an index by command ID. It is built once
+/// per discovery, so a backend that caches it (the live bridge does) answers `list_commands`,
+/// `describe_command` and `describe_commands` without describing or hashing the catalog again.
+#[derive(Debug)]
+pub struct Catalog {
+    commands: Vec<Value>,
+    metadata: Value,
+    revision: String,
+    index: HashMap<String, usize>,
+}
+
+impl Catalog {
+    /// Index `commands`, a discovery array (anything else is an empty catalog, as discovery has
+    /// always read it), and compute its revision. A repeated ID resolves to its first entry.
+    pub fn new(commands: Value, metadata: Value) -> Self {
+        let commands = match commands {
+            Value::Array(commands) => commands,
+            _ => Vec::new(),
+        };
+        let revision = catalog_revision(&commands);
+        let mut index = HashMap::with_capacity(commands.len());
+        for (position, command) in commands.iter().enumerate() {
+            if let Some(id) = command["id"].as_str() {
+                index.entry(id.to_owned()).or_insert(position);
+            }
+        }
+        Self { commands, metadata, revision, index }
+    }
+
+    /// Every descriptor, in discovery order.
+    pub fn commands(&self) -> &[Value] {
+        &self.commands
+    }
+
+    /// The serving backend's command API metadata.
+    pub fn metadata(&self) -> &Value {
+        &self.metadata
+    }
+
+    /// The `catalog_revision` of the whole, unfiltered catalog.
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+
+    /// The first descriptor with this ID.
+    pub fn get(&self, id: &str) -> Option<&Value> {
+        self.index.get(id).map(|&position| &self.commands[position])
+    }
 }
 
 /// Something that answers `engine.commands`, `engine.execute`, `project.inspect`,
@@ -70,6 +131,13 @@ pub trait Backend {
     /// legacy metadata; a backend must explicitly opt in to version checks or warnings.
     fn command_catalog(&mut self) -> Result<(Value, Value), Failure> {
         self.call("engine.commands", json!({})).map(|commands| (commands, legacy_api_metadata()))
+    }
+    /// The discovered catalog that `list_commands`, `describe_command` and `describe_commands`
+    /// read. The default discovers it afresh through [`Backend::command_catalog`] on every call; a
+    /// backend may return a cached catalog, but only one whose revision, scope and connection
+    /// it has confirmed are still current.
+    fn catalog(&mut self) -> Result<Arc<Catalog>, Failure> {
+        self.command_catalog().map(|(commands, metadata)| Arc::new(Catalog::new(commands, metadata)))
     }
     /// Execute a command, returning its ordinary result and any deprecation warnings separately.
     /// The default only accepts unpinned requests, since a legacy handler may ignore a pin.
@@ -358,6 +426,22 @@ impl Headless {
     pub(crate) fn with_command_api(api_version: u32, deprecations: &'static [Deprecation]) -> Self {
         Self { api_version, deprecations, ..Self::default() }
     }
+
+    /// Open a validated snapshot in this existing session, preserving its monotonic revision
+    /// counter, scope, libraries and installed file writers.
+    pub fn open_snapshot(&mut self, project: std::sync::Arc<Project>) {
+        self.session.open_snapshot(project);
+    }
+
+    /// Check occupancy without inspecting or traversing the open project.
+    pub fn has_project(&self) -> bool {
+        self.session.project().is_some()
+    }
+
+    /// Return the current session revision without inspecting the project.
+    pub fn revision(&self) -> u64 {
+        self.session.revision()
+    }
 }
 
 impl Backend for Headless {
@@ -431,7 +515,8 @@ fn read_command_keeps_result(id: &str) -> bool {
 /// Dispatch with the serving backend's version before invoking engine handlers.
 /// Symbol-field, net-label, and pair previews return the engine result even when inspection is disabled.
 /// Other commands with `inspect: false` answer the engine's inspection-free result: the revision,
-/// plus `dragged_tracks` and `courtyard_overlaps` for footprint moves.
+/// plus `dragged_tracks` and `courtyard_overlaps` for footprint moves. `project.inspect` reads an
+/// optional `board_view` projection and refuses an unknown one as invalid parameters.
 fn serve_session(session: &mut Session, method: &str, params: &Value, api_version: u32) -> Result<Value, Failure> {
     match method {
         "engine.commands" => Ok(Value::Array(describe_engine_commands(DEPRECATIONS))),
@@ -454,6 +539,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                 && !matches!(
                     id,
                     pcbcraft_engine::nets::INSPECT_CLASSES
+                        | pcbcraft_engine::nets::FIND_CLASS_CANDIDATES
                         | pcbcraft_engine::nets::intent::INSPECT
                         | pcbcraft_engine::nets::SHEET_OVERVIEW
                         | pcbcraft_engine::nets::INSPECT_APPEARANCE
@@ -470,6 +556,9 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::net_classes::RESOLVE
                         | pcbcraft_engine::part_groups::INSPECT
                         | pcbcraft_engine::part_groups::INSPECT_GROUPS
+                        | pcbcraft_engine::board::matching_groups::CREATE
+                        | pcbcraft_engine::board::matching_groups::UPDATE
+                        | pcbcraft_engine::board::matching_groups::REMOVE
                         | pcbcraft_engine::PREVIEW_UPDATE
                         | pcbcraft_engine::annotation::PREVIEW
                         | pcbcraft_engine::sheet_split::PREVIEW
@@ -491,6 +580,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::board::arc::SET_ARCS
                         | pcbcraft_engine::board::arc::TRANSFORM_ARCS
                         | pcbcraft_engine::MERGE_TRACKS
+                        | pcbcraft_engine::EDIT_OUTLINE_CORNERS
                         | pcbcraft_engine::REPLACE_TRACK_PATH
                         | pcbcraft_engine::board::teardrop::EDIT_TEARDROPS
                         | pcbcraft_engine::netlist::EXPORT_NETLIST
@@ -529,7 +619,11 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                 session.execute(id, &params["params"]).map_err(Failure::from)
             }
         }
-        "project.inspect" => Ok(session.inspect()),
+        "project.inspect" => {
+            let projection = pcbcraft_engine::board::projection::BoardProjection::parse(&params["board_view"])
+                .map_err(|message| Failure::new(ErrorCode::InvalidParams, message))?;
+            Ok(session.inspect_projected(projection))
+        }
         "project.cross_probe" => cross_probe(session, params),
         "project.resolve_counterparts" => {
             let source = pcbcraft_engine::board::correspondence::Source::parse(&params["source"])

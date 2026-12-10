@@ -367,3 +367,74 @@ fn marked_paste_adopts_legacy_destination_before_validation() {
         crate::assert_same_content(&after, &target.snapshot().unwrap());
     }
 }
+
+/// Reference-preserving paste allocates an unused destination-local internal reference number
+/// when display-only annotation or renaming causes internal numbers to collide without a
+/// displayed-reference collision, while still rejecting actual displayed-reference collisions.
+#[test]
+fn preserve_references_reallocates_colliding_internal_numbers_and_rejects_shown_collisions() {
+    let mut source = Session::default();
+    source.apply("project.new", &json!({"name":"Annotated source"})).unwrap();
+    for x in [0, 20 * GRID_NM, 40 * GRID_NM] {
+        source.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x,"y_nm":0,"expected_revision":source.revision()})).unwrap();
+    }
+    let first = source.project().unwrap().symbols()[0].id();
+    source.apply(CUT, &json!({"items":Selection::one_symbol(first),"expected_revision":source.revision()})).unwrap();
+    let placeholder = source.project().unwrap().symbols()[0].id();
+    source
+        .apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":placeholder,"reference":"R?","value":"10k","expected_revision":source.revision()}))
+        .unwrap();
+    let preview = source.execute(crate::annotation::PREVIEW, &json!({})).unwrap();
+    source.apply(crate::annotation::APPLY, &json!({"token":preview["token"]})).unwrap();
+    let source_parts: Vec<_> = source.project().unwrap().components().map(|c| (c.reference().to_owned(), c.reference_number)).collect();
+    assert_eq!(source_parts, vec![("R1".into(), 2), ("R3".into(), 3)]);
+    let copied = source.execute(COPY, &json!({"items":all(&source),"expected_revision":source.revision()})).unwrap();
+    let text = copied["clipboard"].as_str().unwrap();
+
+    let mut destination = Session::default();
+    destination.apply("project.new", &json!({"name":"Destination"})).unwrap();
+    for x in [0, 20 * GRID_NM, 40 * GRID_NM] {
+        destination.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x,"y_nm":0,"expected_revision":destination.revision()})).unwrap();
+    }
+    let first = destination.project().unwrap().symbols()[0].id();
+    destination.apply(CUT, &json!({"items":Selection::one_symbol(first),"expected_revision":destination.revision()})).unwrap();
+    let dest_symbols: Vec<_> = destination.project().unwrap().symbols().iter().map(crate::SymbolPlacement::id).collect();
+    for (symbol, reference) in dest_symbols.iter().zip(["R9", "R10"]) {
+        let rev = destination.revision();
+        destination.apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":reference,"value":"1k","expected_revision":rev})).unwrap();
+    }
+    let dest_before: Vec<_> = destination.project().unwrap().components().map(|c| (c.reference().to_owned(), c.reference_number)).collect();
+    assert_eq!(dest_before, vec![("R9".into(), 2), ("R10".into(), 3)]);
+
+    // Actual displayed-reference collisions are still refused even when the copied internal number is free.
+    let mut collider = Session::default();
+    collider.apply("project.new", &json!({"name":"Collider"})).unwrap();
+    collider.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":collider.revision()})).unwrap();
+    let collider_sym = collider.project().unwrap().symbols()[0].id();
+    collider
+        .apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":collider_sym,"reference":"R9","value":"1k","expected_revision":collider.revision()}))
+        .unwrap();
+    let collider_copied = collider.execute(COPY, &json!({"items":all(&collider),"expected_revision":collider.revision()})).unwrap();
+    let collider_text = collider_copied["clipboard"].as_str().unwrap();
+    let before_collision = destination.snapshot().unwrap();
+    let err = destination
+        .apply(PASTE, &json!({"text":collider_text,"x_nm":0,"y_nm":40*GRID_NM,"references":"preserve","expected_revision":destination.revision()}))
+        .unwrap_err();
+    assert!(err.to_string().contains("reference R9 already exists"), "{err}");
+    assert!(Arc::ptr_eq(&before_collision, &destination.snapshot().unwrap()));
+
+    destination
+        .apply(PASTE, &json!({"text":text,"x_nm":0,"y_nm":20*GRID_NM,"references":"preserve","expected_revision":destination.revision()}))
+        .unwrap();
+    let after = destination.snapshot().unwrap();
+    let mut parts: Vec<_> = after.components().map(|c| (c.reference().to_owned(), c.reference_number)).collect();
+    parts.sort();
+    assert_eq!(parts, vec![("R1".into(), 1), ("R10".into(), 3), ("R3".into(), 4), ("R9".into(), 2)]);
+    let docs = persistence::encode_documents(after.clone()).unwrap();
+    assert_eq!(persistence::encode_documents(persistence::decode_documents(&docs).unwrap()).unwrap(), docs);
+
+    // Subsequent normal placement continues cleanly without colliding with preserved references or numbers.
+    let rev = destination.revision();
+    destination.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":60*GRID_NM,"y_nm":0,"expected_revision":rev})).unwrap();
+    assert_eq!(destination.project().unwrap().components().last().unwrap().reference(), "R5");
+}
