@@ -930,6 +930,7 @@ impl PcbApp {
                     board.name(),
                     "",
                     [tokens.text, tokens.text_dim],
+                    None,
                 );
             }
             if nominal_thickness {
