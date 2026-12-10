@@ -62,7 +62,7 @@ pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
-    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS, SET_COPPER_LOCKED,
+    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS, SET_COPPER_LOCKED,
     SET_TRACK_WIDTH, SET_VIA_SIZE, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
@@ -230,6 +230,14 @@ enum ParamKind {
     BoardRotation,
     PadNumber,
     PadAddress,
+    /// Pads to fan out, each a footprint ID and a pad number.
+    FanoutPads,
+    /// Which way a fan-out via may leave its pad.
+    FanoutDirection,
+    /// Net names that select a footprint's pads for fan-out.
+    FanoutNets,
+    /// How far past the minimum gap a fan-out via may move from its pad.
+    FanoutReach,
     Coordinate,
     Displacement,
     Revision,
@@ -786,6 +794,10 @@ impl ParamKind {
             }
             Self::PadNumber => json!({"type":"integer", "enum":[1, 2]}),
             Self::PadAddress => board::track::pad_address_schema(),
+            Self::FanoutPads => board::track::fanout::pads_schema(),
+            Self::FanoutDirection => board::track::fanout::direction_schema(),
+            Self::FanoutNets => board::track::fanout::nets_schema(),
+            Self::FanoutReach => board::track::fanout::reach_schema(),
             Self::SymbolDefinition => json!({"type":"string","minLength":1,"maxLength":64}),
             Self::Displacement => json!({"type": "integer", "minimum": -2 * MAX_CENTER_NM, "maximum": 2 * MAX_CENTER_NM}),
             Self::Coordinate => json!({"type": "integer", "minimum": -MAX_CENTER_NM, "maximum": MAX_CENTER_NM}),
@@ -1504,6 +1516,10 @@ impl ParamKind {
             Self::ResolveExistingFootprints if value.is_boolean() => Ok(()),
             Self::PadNumber if matches!(value.as_u64(), Some(1 | 2)) => Ok(()),
             Self::PadAddress if board::track::pad_address(value).is_some() => Ok(()),
+            Self::FanoutPads => board::track::fanout::validate_pads(value),
+            Self::FanoutDirection => board::track::fanout::validate_direction(value),
+            Self::FanoutNets => board::track::fanout::validate_nets(value),
+            Self::FanoutReach => board::track::fanout::validate_reach(value),
             Self::NetLabelStyle if serde_json::from_value::<net_labels::Style>(value.clone()).is_ok() => Ok(()),
             Self::PasteLabelStyle if matches!(value.as_str(), Some("local" | "global")) => Ok(()),
             Self::NetLabelId if value.as_str().and_then(|id| schematic::wiring::parse_id(id, "net-label-")).is_some() => Ok(()),
@@ -4518,6 +4534,7 @@ const CATALOG: &[Command] = &[
     },
     board::assembly::bom::BOM_COMMAND,
     board::assembly::bom::EXPORT_COMMAND,
+    board::assembly::drawing::COMMAND,
     Command {
         id: EXPORT_FABRICATION,
         title: "Generate Fabrication Outputs",
@@ -4617,6 +4634,45 @@ const CATALOG: &[Command] = &[
             Param { name: "from", required: true, summary: "Pad whose routed arm should be removed", kind: ParamKind::PadAddress },
             Param { name: "to", required: true, summary: "Pad on the retained side of the connection", kind: ParamKind::PadAddress },
             Param { name: "dry_run", required: false, summary: "Return the validated deletion without editing the board", kind: ParamKind::Flag },
+        ],
+    },
+    Command {
+        id: FANOUT_PADS,
+        title: "Fan Out Pads",
+        summary: "Add a short stub and a through via from each surface pad to its net's inner-layer zone, in one undo step. Candidate spots are tried in a fixed order and checked against copper, footprint rule areas, the board edge and the plane outline. Pads that cannot be fanned out are refused with a reason; the rest are applied unless all_or_nothing is set. Returns via and track IDs per pad; dry_run changes nothing.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "pads", required: false, summary: "Pads to fan out, in order; give this or footprint", kind: ParamKind::FanoutPads },
+            Param {
+                name: "footprint",
+                required: false,
+                summary: "Fan out this footprint's pads whose nets have an inner-layer zone; give this or pads",
+                kind: ParamKind::FootprintId,
+            },
+            Param { name: "nets", required: false, summary: "With footprint, fan out only pads on these net names", kind: ParamKind::FanoutNets },
+            Param {
+                name: "direction",
+                required: false,
+                summary: "auto (default: outward, sideways, then outward diagonals), outward, left, right, up (-Y) or down (+Y)",
+                kind: ParamKind::FanoutDirection,
+            },
+            Param {
+                name: "max_reach_nm",
+                required: false,
+                summary: "Farthest extra distance past the minimum gap to try, 0 to 5000000, default 1000000",
+                kind: ParamKind::FanoutReach,
+            },
+            Param { name: "width_nm", required: false, summary: "Stub width; default from the net class or the board", kind: ParamKind::TrackWidth },
+            Param {
+                name: "via_diameter_nm",
+                required: false,
+                summary: "Via pad diameter; default from the net class or the board",
+                kind: ParamKind::ViaDiameter,
+            },
+            Param { name: "via_drill_nm", required: false, summary: "Via drill; default from the net class or the board", kind: ParamKind::ViaDrill },
+            Param { name: "all_or_nothing", required: false, summary: "Apply nothing if any pad is refused", kind: ParamKind::Flag },
+            Param { name: "dry_run", required: false, summary: "Report the planned stubs and vias without editing the board", kind: ParamKind::Flag },
         ],
     },
     Command {
@@ -5082,6 +5138,12 @@ pub enum CommandError {
         reason: &'static str,
         message: String,
     },
+    /// Zones of several nets contain a via's point, so the caller must choose its net. Reported as
+    /// `invalid_params` with reason `choose_via_net` and the active nets in `choices`.
+    ChooseViaNet {
+        message: String,
+        choices: Vec<board::via_nets::ZoneNetChoice>,
+    },
 }
 
 impl CommandError {
@@ -5090,7 +5152,11 @@ impl CommandError {
         use error_codes::ErrorCode;
         match self {
             Self::Unknown(_) => ErrorCode::UnknownCommand,
-            Self::InvalidParams(_) | Self::CopperCollision { .. } | Self::InvalidValue { .. } | Self::JoinsNets { .. } => ErrorCode::InvalidParams,
+            Self::InvalidParams(_)
+            | Self::CopperCollision { .. }
+            | Self::InvalidValue { .. }
+            | Self::JoinsNets { .. }
+            | Self::ChooseViaNet { .. } => ErrorCode::InvalidParams,
             Self::Unavailable(_) | Self::RelationRefused { .. } => ErrorCode::Unavailable,
             Self::StaleRevision { .. } | Self::StaleAnnotation { .. } => ErrorCode::StaleRevision,
             Self::NotFound(_) => ErrorCode::NotFound,
@@ -5112,6 +5178,7 @@ impl CommandError {
             Self::CopperCollision { blockers } => json!({"blockers": blockers}),
             Self::InvalidValue { reason, .. } => json!({"reason": reason}),
             Self::JoinsNets { details, .. } => details.clone(),
+            Self::ChooseViaNet { choices, .. } => json!({"reason": "choose_via_net", "choices": choices}),
             _ => json!({}),
         }
     }
@@ -5127,7 +5194,8 @@ impl std::fmt::Display for CommandError {
             | Self::NotFound(m)
             | Self::CapExceeded(m)
             | Self::InvalidValue { message: m, .. }
-            | Self::JoinsNets { message: m, .. } => f.write_str(m),
+            | Self::JoinsNets { message: m, .. }
+            | Self::ChooseViaNet { message: m, .. } => f.write_str(m),
             Self::CopperCollision { .. } => f.write_str("The compound route violates copper clearance or intended net membership."),
             Self::StaleRevision { current } => write!(f, "project changed, inspect the current revision ({current}) and retry"),
             Self::RelationRefused { message, .. } => f.write_str(message),
@@ -5983,6 +6051,7 @@ impl Session {
             | board::route_quality::ROUTE_QUALITY
             | EXPORT_FABRICATION
             | EXPORT_ASSEMBLY
+            | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
             | netlist::EXPORT_BOARD_NETLIST
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
             | ADD_TRACKS
@@ -5998,6 +6067,7 @@ impl Session {
             | SET_VIA_SIZE
             | DELETE_TRACKS
             | UNROUTE_CONNECTION
+            | FANOUT_PADS
             | SET_COPPER_LOCKED
             | SET_TEST_POINT
             | SET_VIA_PROTECTION
@@ -6182,6 +6252,13 @@ impl Session {
     /// validation; otherwise a stale `expected_revision` is reported first unless the command
     /// returns a stale query outcome, as `pcb.plan_route` does.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        self.execute_with_inspector(id, params, Self::inspect)
+    }
+
+    /// Run a command as [`Self::execute`] does, building any post-edit project inspection through
+    /// `inspect` so native callers can time inspection separately without introducing a clock in
+    /// the engine crate.
+    pub fn execute_with_inspector(&mut self, id: &str, params: &Value, mut inspect: impl FnMut(&Self) -> Value) -> Result<Value, CommandError> {
         self.authorize_command(id)?;
         if board::relations::commands::handles(id) {
             return self.relation_command(id, params, usize::MAX);
@@ -6300,6 +6377,10 @@ impl Session {
         if id == EXPORT_ASSEMBLY {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"assembly":self.assembly_report(params)?}));
+        }
+        if id == board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING {
+            self.validate_project_command(id, params)?;
+            return self.assembly_drawing_report(params);
         }
         if id == INSPECT_VARIANTS {
             self.validate_project_command(id, params)?;
@@ -6473,11 +6554,14 @@ impl Session {
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
         }
+        if id == FANOUT_PADS {
+            return self.fanout_pads(params);
+        }
         if id == PREVIEW_BOARD_SETUP {
             return self.preview_board_setup_with_commit(params, || Ok(()));
         }
         if reports_dragged_tracks(id, params) {
-            return self.move_footprints_with_inspection(id, params, |_| Ok::<(), CommandError>(()));
+            return self.move_footprints_with_inspection(id, params, |_| Ok::<(), CommandError>(()), inspect);
         }
         if id == part_instances::PLACE_PART {
             let before = self.newest_part();
@@ -6493,7 +6577,7 @@ impl Session {
         }
         if returns_created_ids(id) {
             let created = self.create_with_ids(id, params)?;
-            let mut result = self.inspect();
+            let mut result = inspect(self);
             if let Some(fields) = result.as_object_mut() {
                 fields.extend(created);
             }
@@ -6511,7 +6595,7 @@ impl Session {
             return Ok(result);
         }
         if id == board::identity::CREATE_BOARD {
-            let mut result = self.inspect();
+            let mut result = inspect(self);
             if let Some(next) = self.create_board_next() {
                 result["next"] = next;
             }
@@ -6532,7 +6616,7 @@ impl Session {
         if id == CHECK_DESIGN {
             return Ok(json!({"revision":self.revision,"design_check":self.check_design(params)?}));
         }
-        Ok(self.inspect())
+        Ok(inspect(self))
     }
 
     /// Run a command as [`Self::execute`] would, but answer without the project inspection, for
@@ -6593,12 +6677,24 @@ impl Session {
         params: &Value,
         check_reply: impl FnOnce(&Value) -> Result<(), E>,
     ) -> Result<Value, E> {
+        self.execute_footprint_move_with_reply_check_and_inspector(id, params, check_reply, Self::inspect)
+    }
+
+    /// Like [`Self::execute_footprint_move_with_reply_check`], building the prospective project
+    /// inspection through `inspect` so callers can time post-edit inspection separately.
+    pub fn execute_footprint_move_with_reply_check_and_inspector<E: From<CommandError>>(
+        &mut self,
+        id: &str,
+        params: &Value,
+        check_reply: impl FnOnce(&Value) -> Result<(), E>,
+        inspect: impl FnMut(&Self) -> Value,
+    ) -> Result<Value, E> {
         if !reports_dragged_tracks(id, params) {
             return Err(CommandError::InvalidParams(format!("`{id}` is not a footprint move that reports dragged tracks")).into());
         }
         self.authorize_command(id)?;
         self.refuse_stale(id, params)?;
-        self.move_footprints_with_inspection(id, params, check_reply)
+        self.move_footprints_with_inspection(id, params, check_reply, inspect)
     }
 
     /// Build the reply of a footprint move against the prospective project and let `check_reply`
@@ -6610,11 +6706,12 @@ impl Session {
         id: &str,
         params: &Value,
         check_reply: impl FnOnce(&Value) -> Result<(), E>,
+        mut inspect: impl FnMut(&Self) -> Value,
     ) -> Result<Value, E> {
         let dry_run = board::transform::is_dry_run(params);
         let mut reply = None;
         self.move_footprints(id, params, |session: &Self, feedback: &board::transform::MoveFeedback| -> Result<(), E> {
-            let mut answer = if dry_run { json!({"revision":session.revision}) } else { session.inspect() };
+            let mut answer = if dry_run { json!({"revision":session.revision}) } else { inspect(session) };
             feedback.add_to(&mut answer, dry_run);
             check_reply(&answer)?;
             reply = Some(answer);
@@ -6877,6 +6974,7 @@ impl Session {
                     | CHECK_ASSEMBLY
                     | EXPORT_FABRICATION
                     | EXPORT_ASSEMBLY
+                    | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
                     | PREVIEW_REFERENCE_RENAME
                     | board::reference_check::CHECK
                     | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
@@ -6980,6 +7078,7 @@ impl Session {
                 | board::route_quality::ROUTE_QUALITY
                 | EXPORT_FABRICATION
                 | EXPORT_ASSEMBLY
+                | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
                 | netlist::EXPORT_BOARD_NETLIST
                 | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
                 | ADD_TRACKS
@@ -6995,6 +7094,7 @@ impl Session {
                 | SET_VIA_SIZE
                 | DELETE_TRACKS
                 | UNROUTE_CONNECTION
+                | FANOUT_PADS
                 | SET_COPPER_LOCKED
                 | SET_TEST_POINT
                 | SET_VIA_PROTECTION
@@ -7492,6 +7592,9 @@ impl Session {
             EXPORT_ASSEMBLY => {
                 self.export_assembly(params)?;
             }
+            board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING => {
+                self.assembly_drawing_report(params)?;
+            }
             netlist::EXPORT_BOARD_NETLIST => {
                 if params["dry_run"].as_bool() == Some(true) {
                     self.board_netlist_report(params)?;
@@ -7515,6 +7618,9 @@ impl Session {
             }
             UNROUTE_CONNECTION => {
                 self.unroute_connection(params)?;
+            }
+            FANOUT_PADS => {
+                self.fanout_pads(params)?;
             }
             ADD_TRACKS | ADD_VIA | ADD_VIA_ARRAY | MOVE_TRACKS | RESHAPE_TRACKS | SET_TRACK_WIDTH | SET_VIA_NET | SET_VIA_SIZE | DELETE_TRACKS => {
                 self.edit_tracks(id, params)?;

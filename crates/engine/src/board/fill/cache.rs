@@ -261,7 +261,8 @@ impl Session {
             Observation::Pending => (serde_json::json!({"state":"pending"}), None),
             Observation::Failed { message, .. } => (serde_json::json!({"state":"unavailable","message":message}), None),
             Observation::Ready { fill, .. } => {
-                let report = serde_json::json!({"state":"ready","zones":fill.zones.iter().map(|z|serde_json::json!({"id":z.id,"net":z.net,"layer":z.layer,"islands":z.islands.len(),"dropped":z.dropped,"removed":z.removed})).collect::<Vec<_>>(),"problems":fill.problems});
+                let zones = fill.zones.iter().map(|z| zone_report(z, view.zones().iter().find(|authored| authored.id == z.id))).collect::<Vec<_>>();
+                let report = serde_json::json!({"state":"ready","zones":zones,"problems":fill.problems});
                 (report, Some(fill))
             }
         };
@@ -393,4 +394,21 @@ impl FillJob {
     pub fn take_result(&mut self) -> Result<Option<Arc<Fill>>, String> {
         self.output.take().transpose()
     }
+}
+
+/// One zone's row of a ready fill report: retained island count and removals, plus a
+/// `warnings` list of `{reason, message}` for valid but probably unintended settings of the
+/// authored zone. The list is omitted when empty, so zones without advice report as before.
+fn zone_report(fill: &ZoneFill, authored: Option<&super::super::zones::Zone>) -> serde_json::Value {
+    let mut row = serde_json::json!({"id":fill.id,"net":fill.net,"layer":fill.layer,"islands":fill.islands.len(),"dropped":fill.dropped,"removed":fill.removed});
+    let warnings: Vec<_> = authored
+        .map(|zone| zone.options.warnings())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|warning| serde_json::json!({"reason":warning,"message":warning.message()}))
+        .collect();
+    if !warnings.is_empty() {
+        row["warnings"] = serde_json::json!(warnings);
+    }
+    row
 }

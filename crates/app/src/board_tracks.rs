@@ -274,6 +274,8 @@ pub(super) struct State {
     pub(super) via_tool: bool,
     pub(super) via_target: Option<pcbcraft_engine::nets::ClassTarget>,
     pub(super) via_choices: Option<(BoardTarget, u64, Vec<crate::board_net_choice::NetChoice>)>,
+    /// The canvas rect of the last Via tool click, to show a zone net menu at the via's point.
+    pub(super) via_canvas: Option<Rect>,
     pub(super) width_nm: i64,
     pub(super) via_diameter_nm: i64,
     pub(super) via_drill_nm: i64,
@@ -334,6 +336,7 @@ impl Default for State {
             via_tool: false,
             via_target: None,
             via_choices: None,
+            via_canvas: None,
             width_nm: DEFAULT_WIDTH_NM,
             via_diameter_nm: DEFAULT_VIA_DIAMETER_NM,
             via_drill_nm: DEFAULT_VIA_DRILL_NM,
@@ -1283,6 +1286,7 @@ pub(super) fn interact(
             }
             state.committed =
                 Some(Committed { via_diameter_nm: state.via_diameter_nm, via_drill_nm: state.via_drill_nm, segments: Vec::new(), vias: vec![at] });
+            state.via_canvas = Some(rect);
             // Leave defaults to the engine, which can discover a zone net during placement.
             let mut params = json!({"at":at,"expected_revision":source.revision});
             if let Some(diameter) = state.via_diameter_override {
@@ -2031,6 +2035,16 @@ fn paint_arc(
     }
 }
 
+/// One half of the track paint order relative to the view's active layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Pass {
+    /// Tracks and arcs off the active layer that are neither selected nor being dragged; with
+    /// no active layer, every such track.
+    Inactive,
+    /// Active-layer, selected and dragged tracks, then routes committed this frame and vias.
+    Active,
+}
+
 /// Paint visible tracks with round ends at their physical width and draw the active layer above
 /// other layers. Selected segments rise above ordinary tracks so overlapping hits can be seen.
 /// Via rings remain above track copper. A route committed this frame is
@@ -2038,7 +2052,12 @@ fn paint_arc(
 /// are painted at their carried ends. Net focus takes precedence over selection tinting,
 /// matching pads and avoiding a second brightening of selected copper. Optional names come
 /// from the view's immutable connectivity cache; paint never traverses schematic connectivity.
-/// Returned annotations let later footprint copper suppress obscured names as whole words.
+/// Names go to the caller's `labels`, so later copper can suppress obscured names as whole words.
+/// With `dim_inactive`, tracks and arcs off the active layer are dimmed; vias reach every
+/// copper layer and keep full strength.
+///
+/// The canvas calls this once per [`Pass`], with inactive-layer pads and the active layer's fill
+/// painted between the two calls. Each call collects only its own strokes.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     ui: &Ui,
@@ -2054,18 +2073,13 @@ pub(super) fn paint(
     carried: &[Track],
     names: Option<&std::collections::BTreeMap<Uuid, String>>,
     net_colors: Option<crate::board_appearance::NetColors<'_>>,
-) -> pcbcraft_chrome::board::TrackLabels {
+    dim_inactive: bool,
+    pass: Pass,
+    labels: &mut pcbcraft_chrome::board::TrackLabels,
+) {
     let painter = ui.painter().with_clip_rect(rect);
-    let mut labels = pcbcraft_chrome::board::TrackLabels::new(painter.clone());
     let drag_active = drag_ends.is_some();
     let active_layer = active.and_then(|id| Uuid::try_parse(id).ok());
-    let mut strokes: Vec<_> = view
-        .tracks()
-        .iter()
-        .map(|track| (track.layer, state.selected.contains(&track.id), Ok(track)))
-        .chain(view.arc_tracks().iter().map(|arc| (arc.layer, false, Err(arc))))
-        .filter(|(layer, _, _)| !hidden.contains(&layer.to_string()))
-        .collect();
     let segment = |color, a: Point, b: Point, width_nm: i64, selected: bool, emphasized| {
         pcbcraft_chrome::board::track(
             &painter,
@@ -2087,6 +2101,17 @@ pub(super) fn paint(
     let (replacements, visible_moves) = state.displacements();
     let replacements: std::collections::BTreeMap<_, _> = replacements.iter().map(|r| (r.track, r)).collect();
     let working = |id: &Uuid, selected| dragged.contains_key(id) || dragged.is_empty() && selected || replacements.contains_key(id);
+    // Selected and dragged tracks keep rising above ordinary copper, so they join the active pass.
+    let upper = |layer: Uuid, selected: bool, stroke: &Result<&Track, &ArcTrack>| {
+        Some(layer) == active_layer || selected || drag_active && stroke.is_ok_and(|track| working(&track.id, selected))
+    };
+    let mut strokes: Vec<_> = view
+        .tracks()
+        .iter()
+        .map(|track| (track.layer, state.selected.contains(&track.id), Ok(track)))
+        .chain(view.arc_tracks().iter().map(|arc| (arc.layer, false, Err(arc))))
+        .filter(|(layer, selected, stroke)| !hidden.contains(&layer.to_string()) && upper(*layer, *selected, stroke) == (pass == Pass::Active))
+        .collect();
     if drag_active {
         // Draw the working tracks after stationary copper so overlapping context cannot dull them.
         strokes.sort_by_cached_key(|(layer, selected, stroke)| {
@@ -2096,20 +2121,23 @@ pub(super) fn paint(
     } else {
         strokes.sort_by_key(|(layer, selected, _)| (*selected, Some(*layer) == active_layer));
     }
-    let drag_via_contacts: BTreeSet<_> = drag_ends.into_iter().flat_map(|ends| ends.values().flatten()).map(|at| (at.x_nm, at.y_nm)).collect();
     for (layer, selected, stroke) in strokes {
         let id = match stroke {
             Ok(track) => &track.id,
             Err(arc) => &arc.id,
         };
-        let color = net_colors.and_then(|palette| palette.track(id)).unwrap_or_else(|| layer_color(view, appearance, &layer.to_string()));
+        let ink = net_colors.and_then(|palette| palette.track(id)).unwrap_or_else(|| layer_color(view, appearance, &layer.to_string()));
+        // Dim inactive layers fades copper off the active layer before any net emphasis, so a
+        // highlight dim multiplies with it; names keep the base ink and use the faded painter.
+        let faded = dim_inactive && active_layer.is_some_and(|active| active != layer);
+        let color = if faded { pcbcraft_chrome::board::copper_emphasis(ink, Some(false)) } else { ink };
         let attached = dragged.get(id);
         let dimmed = drag_active && !working(id, selected);
         let emphasized = if drag_active { dimmed.then_some(false) } else { focus.map(|focus| focus.contains_copper(id)) };
         let track = match stroke {
             Ok(track) => track,
             Err(arc) => {
-                paint_arc(&painter, camera, rect, arc, pcbcraft_chrome::board::copper_emphasis(color, emphasized), &mut labels);
+                paint_arc(&painter, camera, rect, arc, pcbcraft_chrome::board::copper_emphasis(color, emphasized), labels);
                 continue;
             }
         };
@@ -2131,9 +2159,13 @@ pub(super) fn paint(
             labels.cover_track(ends, width);
             segment(color, leg[0], leg[1], track.width_nm, selected, emphasized);
             if let Some(name) = names.and_then(|names| names.get(&track.id)) {
-                labels.track(ends, width, name, color, dimmed);
+                labels.track(ends, width, name, ink, dimmed || faded);
             }
         }
+    }
+    // Routes sent this frame and vias belong above all track copper.
+    if pass == Pass::Inactive {
+        return;
     }
     if let Some(committed) = &state.committed {
         for (layer, a, b, width) in &committed.segments {
@@ -2163,6 +2195,7 @@ pub(super) fn paint(
             );
         }
     }
+    let drag_via_contacts: BTreeSet<_> = drag_ends.into_iter().flat_map(|ends| ends.values().flatten()).map(|at| (at.x_nm, at.y_nm)).collect();
     let centers: std::collections::BTreeMap<_, _> = visible_moves.iter().map(|m| (m.via, m.at)).collect();
     for item in view.vias() {
         let selected = state.selected.contains(&item.id);
@@ -2180,7 +2213,6 @@ pub(super) fn paint(
             labels.via(screen, width_px(camera, rect, item.diameter_nm), name, dimmed);
         }
     }
-    labels
 }
 
 /// Paint fixed blockers over the proposal so even a coincident route cannot cover the highlight.

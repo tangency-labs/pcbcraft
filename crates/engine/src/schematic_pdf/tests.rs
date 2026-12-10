@@ -41,7 +41,7 @@ fn apply(session: &mut Session, command: &str, mut params: Value) {
 
 /// Follow the trailer's xref offsets and validate that every stream's declared byte count ends
 /// at its actual delimiter. Read the PDF rather than using any writer state as the oracle.
-fn objects(bytes: &[u8]) -> Vec<&str> {
+pub(crate) fn objects(bytes: &[u8]) -> Vec<&str> {
     let file = std::str::from_utf8(bytes).unwrap();
     let (xref, _) = file.rsplit_once("startxref\n").unwrap().1.split_once('\n').unwrap();
     let mut entries = file[xref.parse::<usize>().unwrap()..].lines();
@@ -77,7 +77,7 @@ fn runs(objects: &[&str], page: usize) -> Vec<(String, [f64; 2])> {
 
 /// Decode each PDF text object of the one-based page object with its full 6-number text
 /// matrix (`a b c d e f Tm`).
-fn text_runs(objects: &[&str], page: usize) -> Vec<(String, [f64; 6])> {
+pub(crate) fn text_runs(objects: &[&str], page: usize) -> Vec<(String, [f64; 6])> {
     let object = objects[page - 1];
     let contents = reference(object, "/Contents ").unwrap();
     let resources = object.split_once("/Font << ").unwrap().1.split_once(">>").unwrap().0;
@@ -425,7 +425,7 @@ fn hierarchy_fixture() -> (std::sync::Arc<Project>, SheetTarget, SheetTarget, Sh
 }
 
 /// Follow the page tree's actual references and verify their page-tree parent and distinctness.
-fn kids(objects: &[&str]) -> Vec<usize> {
+pub(crate) fn kids(objects: &[&str]) -> Vec<usize> {
     let tree = reference(objects[0], "/Pages ").unwrap();
     let node = objects[tree - 1];
     let refs = node.split_once("/Kids [").unwrap().1.split_once(']').unwrap().0;
@@ -539,7 +539,7 @@ fn reverse_sibling_placement_numbers_pdf_pages_and_bookmarks_together() {
 }
 
 /// The page content outside text objects, independent of that page's font codes.
-fn vector_ink<'a>(objects: &[&'a str], page: usize) -> Vec<&'a str> {
+pub(crate) fn vector_ink<'a>(objects: &[&'a str], page: usize) -> Vec<&'a str> {
     let id = reference(objects[page - 1], "/Contents ").unwrap();
     let (_, stream) = objects[id - 1].split_once("\nstream\n").unwrap();
     let mut sections = stream.split("BT\n");

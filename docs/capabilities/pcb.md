@@ -60,8 +60,9 @@
 - MCP can place [linear and circular arrays of standalone plated vias](../pcb-layout-workflow.md#place-a-via-array)
   in one edit. Footprint arrays are not supported.
 - [Explicit via net assignments](../pcb/via-net-assignments.md) use searchable placement and
-  Properties choosers with bounded result pages, automatic contact inheritance, unresolved-target
-  diagnostics and same-board clipboard preservation.
+  Properties choosers with bounded result pages, automatic contact inheritance, a net menu at the
+  click point when zones of several nets overlap, unresolved-target diagnostics and same-board
+  clipboard preservation.
 - [Via protection](../pcb/via-protection.md) marks vias open, tented on one or both faces,
   plugged, filled, or filled and capped (IPC-4761 types), per via in Properties or as a board
   default through `pcb.set_via_protection`. Mask openings and a fabrication schedule follow it.

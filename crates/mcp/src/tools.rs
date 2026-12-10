@@ -1,5 +1,7 @@
 //! MCP tool definitions and dispatch. Every tool wraps an engine or window command, or an inspection.
 
+use std::sync::Arc;
+
 use pcbcraft_engine::{
     SessionScope,
     command_search::{TOP_SEARCH_DETAIL_LIMIT, search_descriptors},
@@ -7,10 +9,15 @@ use pcbcraft_engine::{
 };
 use serde_json::{Value, json};
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::timing::elapsed_ns;
 use crate::{
     Failure,
     backend::{Backend, Catalog, headless_only_refusal, is_window_command, needs_live_editor},
+    timing::PhaseDetails,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
 /// Most command IDs accepted in one `describe_commands` call.
 pub const MAX_DESCRIBE_COMMANDS: usize = 64;
@@ -235,8 +242,14 @@ fn missing_command(backend: &dyn Backend, id: &str) -> Failure {
 /// An unscoped session sends the descriptor as text. A missing window command in a headless
 /// session reports that it needs the live editor, a headless-only command in a live editor
 /// reports `unavailable`, and other missing IDs report `unknown_command`.
-fn describe_command(backend: &mut dyn Backend, id: &str) -> Result<Value, Failure> {
-    let catalog = backend.catalog()?;
+fn describe_command(backend: &mut dyn Backend, id: &str, recorder: &mut Recorder<'_>) -> Value {
+    let catalog = read_catalog(backend, recorder);
+    measure(recorder, serialize_slot, || described(&*backend, id, catalog).unwrap_or_else(|error| failure(&error)))
+}
+
+/// The `describe_command` result for `id` from the discovered `catalog`.
+fn described(backend: &dyn Backend, id: &str, catalog: Result<Arc<Catalog>, Failure>) -> Result<Value, Failure> {
+    let catalog = catalog?;
     match catalog.get(id) {
         Some(command) => Ok(match backend.scope() {
             Some(scope) => {
@@ -260,22 +273,30 @@ fn describe_command(backend: &mut dyn Backend, id: &str) -> Result<Value, Failur
 /// a per-entry `{"id", "error"}` matching [`describe_command`]'s refusal without failing valid
 /// entries. The second text part and `structuredContent` carry the catalog API metadata and
 /// optional session scope, as `list_commands` does.
-fn describe_commands(backend: &mut dyn Backend, args: &Value) -> Result<Value, Failure> {
-    let ids = parse_command_ids(&args["commands"]).map_err(|message| Failure::new(ErrorCode::InvalidParams, message))?;
-    let catalog = backend.catalog()?;
-    let scope = backend.scope();
-    let described: Vec<Value> = ids
-        .into_iter()
-        .map(|id| match catalog.get(id) {
-            Some(command) => {
-                let mut command = command.clone();
-                mark_refused(&mut command, scope);
-                command
-            }
-            None => json!({"id": id, "error": missing_command(backend, id).to_json()}),
-        })
-        .collect();
-    Ok(listing(Value::Array(described), &catalog, scope))
+fn describe_commands(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorder<'_>) -> Value {
+    let ids = match measure(recorder, check_args_slot, || parse_command_ids(&args["commands"])) {
+        Ok(ids) => ids,
+        Err(message) => return measure(recorder, serialize_slot, || failure(&Failure::new(ErrorCode::InvalidParams, message))),
+    };
+    let catalog = match read_catalog(backend, recorder) {
+        Ok(catalog) => catalog,
+        Err(error) => return measure(recorder, serialize_slot, || failure(&error)),
+    };
+    measure(recorder, serialize_slot, || {
+        let scope = backend.scope();
+        let described: Vec<Value> = ids
+            .into_iter()
+            .map(|id| match catalog.get(id) {
+                Some(command) => {
+                    let mut command = command.clone();
+                    mark_refused(&mut command, scope);
+                    command
+                }
+                None => json!({"id": id, "error": missing_command(&*backend, id).to_json()}),
+            })
+            .collect();
+        listing(Value::Array(described), &catalog, scope)
+    })
 }
 
 /// The `list_commands` reply to a client whose `if_none_match` names the current catalog
@@ -288,22 +309,6 @@ fn unchanged(catalog: &Catalog, scope: Option<SessionScope>) -> Value {
         about["scope"] = json!(scope.as_str());
     }
     json!({"content": [{"type": "text", "text": about.to_string()}], "structuredContent": about})
-}
-
-/// `list_commands`: the unchanged reply when `if_none_match` names the current revision and no
-/// non-empty `filter` is given, else the [`listed_commands`] with their metadata, exactly as
-/// without `if_none_match`. A filtered search always answers its hits: the revision covers the
-/// catalog's descriptors, not the search core's ranking or synonyms, which can change while the
-/// catalog does not.
-fn list_commands(backend: &mut dyn Backend, args: &Value) -> Result<Value, Failure> {
-    let catalog = backend.catalog()?;
-    let scope = backend.scope();
-    let filtered = args["filter"].as_str().is_some_and(|filter| !filter.trim().is_empty());
-    if !filtered && args["if_none_match"].as_str() == Some(catalog.revision()) {
-        return Ok(unchanged(&catalog, scope));
-    }
-    let listed = listed_commands(catalog.commands(), args, scope);
-    Ok(listing(Value::Array(listed), &catalog, scope))
 }
 
 /// A `ui.screenshot` result as MCP image content followed by what the picture shows, which is
@@ -326,13 +331,16 @@ fn screenshot(mut result: Value, warnings: Vec<Value>) -> Value {
 /// text part and returns `{"result": ..., "warnings": [...]}` as the structured result, so a
 /// client that reads only `structuredContent` still sees the result (#860); a success without
 /// warnings is text only. A failure is a coded tool error.
-fn execute(backend: &mut dyn Backend, args: &Value) -> Value {
-    let mut request = json!({"command": args["command"], "params": args["params"], "inspect": args["inspect"]});
-    if let Some(version) = args.get("version") {
-        request["version"] = version.clone();
-    }
-    let picture = args["command"] == "ui.screenshot";
-    match backend.execute(request) {
+fn execute(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorder<'_>) -> Value {
+    let (request, picture) = measure(recorder, check_args_slot, || {
+        let mut request = json!({"command": args["command"], "params": args["params"], "inspect": args["inspect"]});
+        if let Some(version) = args.get("version") {
+            request["version"] = version.clone();
+        }
+        (request, args["command"] == "ui.screenshot")
+    });
+    let executed = on_backend(backend, recorder, |backend| backend.execute(request));
+    measure(recorder, serialize_slot, || match executed {
         Ok((result, warnings)) if picture => screenshot(result, warnings),
         Ok((result, warnings)) if warnings.is_empty() => text(&result),
         Ok((result, warnings)) => {
@@ -341,7 +349,107 @@ fn execute(backend: &mut dyn Backend, args: &Value) -> Value {
             json!({"content": [{"type": "text", "text": result.to_string()}, {"type": "text", "text": metadata.to_string()}], "structuredContent": structured})
         }
         Err(error) => failure(&error),
+    })
+}
+
+/// Skip an unchanged catalog fetch only for unfiltered requests. Filtered searches always
+/// return ranked results because the catalog revision does not cover search ranking.
+fn list_commands(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorder<'_>) -> Value {
+    let catalog = match read_catalog(backend, recorder) {
+        Ok(catalog) => catalog,
+        Err(message) => return measure(recorder, serialize_slot, || failure(&message)),
+    };
+    measure(recorder, serialize_slot, || {
+        let scope = backend.scope();
+        let filtered = args["filter"].as_str().is_some_and(|filter| !filter.trim().is_empty());
+        if !filtered && args["if_none_match"].as_str() == Some(catalog.revision()) {
+            return unchanged(&catalog, scope);
+        }
+        let listed = listed_commands(catalog.commands(), args, scope);
+        listing(Value::Array(listed), &catalog, scope)
+    })
+}
+
+/// Where a call's phase durations go: `None` leaves the call untimed.
+type Recorder<'a> = Option<&'a mut PhaseDetails>;
+
+fn serialize_slot(details: &mut PhaseDetails) -> &mut u64 {
+    &mut details.serialize_ns
+}
+
+fn check_args_slot(details: &mut PhaseDetails) -> &mut u64 {
+    &mut details.check_args_ns
+}
+
+/// Run `step`, adding its duration to the field `slot` picks when the call is timed. An untimed
+/// call reads no clock.
+#[cfg(not(target_arch = "wasm32"))]
+fn measure<T>(recorder: &mut Recorder<'_>, slot: fn(&mut PhaseDetails) -> &mut u64, step: impl FnOnce() -> T) -> T {
+    let Some(details) = recorder.as_deref_mut() else {
+        return step();
+    };
+    let started = Instant::now();
+    let value = step();
+    let field = slot(details);
+    *field = field.saturating_add(elapsed_ns(started));
+    value
+}
+
+/// The web build has no clock to time with: every call is untimed.
+#[cfg(target_arch = "wasm32")]
+fn measure<T>(_recorder: &mut Recorder<'_>, _slot: fn(&mut PhaseDetails) -> &mut u64, step: impl FnOnce() -> T) -> T {
+    step()
+}
+
+/// Run `step` on the backend. When the call is timed, fold the backend's own phase details in,
+/// or count the whole step as `execute_ns` for a backend that reports none.
+#[cfg(not(target_arch = "wasm32"))]
+fn on_backend<T>(backend: &mut dyn Backend, recorder: &mut Recorder<'_>, step: impl FnOnce(&mut dyn Backend) -> T) -> T {
+    let Some(details) = recorder.as_deref_mut() else {
+        return step(backend);
+    };
+    let started = Instant::now();
+    let value = step(backend);
+    let fallback_ns = elapsed_ns(started);
+    if let Some(backend_details) = backend.take_timing() {
+        details.add_assign(backend_details);
+    } else {
+        details.execute_ns = details.execute_ns.saturating_add(fallback_ns);
     }
+    value
+}
+
+/// The web build has no clock to time with: every call is untimed.
+#[cfg(target_arch = "wasm32")]
+fn on_backend<T>(backend: &mut dyn Backend, _recorder: &mut Recorder<'_>, step: impl FnOnce(&mut dyn Backend) -> T) -> T {
+    step(backend)
+}
+
+/// The backend's [`Catalog`], as [`on_backend`] runs it. When the call is timed, hashing the
+/// revision of a catalog built during this call counts as catalog hashing (response
+/// preparation), not as backend execution; a cached catalog that was reused hashed nothing.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_catalog(backend: &mut dyn Backend, recorder: &mut Recorder<'_>) -> Result<Arc<Catalog>, Failure> {
+    let Some(details) = recorder.as_deref_mut() else {
+        return backend.catalog();
+    };
+    let started = Instant::now();
+    let catalog = backend.catalog();
+    let step_ns = elapsed_ns(started);
+    let hash_ns = catalog.as_ref().map_or(0, |catalog| catalog.take_hash_ns());
+    details.catalog_hash_ns = details.catalog_hash_ns.saturating_add(hash_ns);
+    if let Some(backend_details) = backend.take_timing() {
+        details.add_assign(backend_details);
+    } else {
+        details.execute_ns = details.execute_ns.saturating_add(step_ns.saturating_sub(hash_ns));
+    }
+    catalog
+}
+
+/// The web build has no clock to time with: every call is untimed.
+#[cfg(target_arch = "wasm32")]
+fn read_catalog(backend: &mut dyn Backend, _recorder: &mut Recorder<'_>) -> Result<Arc<Catalog>, Failure> {
+    backend.catalog()
 }
 
 /// The commands `list_commands` lists. Unfiltered calls preserve catalog order and
@@ -382,27 +490,29 @@ fn listed_commands(all: &[Value], args: &Value, scope: Option<SessionScope>) -> 
 
 /// Run a tool whose arguments have been checked. `list_commands`, `describe_command` and
 /// `describe_commands` read the backend's [`Catalog`] and mark commands the session's scope
-/// refuses, and `allowed_only` drops them from the list.
-pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value) -> Value {
-    let result = match name {
-        "list_commands" => {
-            return list_commands(backend, args).unwrap_or_else(|error| failure(&error));
+/// refuses, and `allowed_only` drops them from the list. With a `recorder`, the same dispatch
+/// also adds backend execution, argument checks, catalog revision hashing and tool-result
+/// formatting to it; `None` runs the call untimed.
+pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value, mut recorder: Option<&mut PhaseDetails>) -> Value {
+    let recorder = &mut recorder;
+    match name {
+        "list_commands" => list_commands(backend, args, recorder),
+        "describe_command" => describe_command(backend, args["command"].as_str().unwrap_or_default(), recorder),
+        "describe_commands" => describe_commands(backend, args, recorder),
+        "execute" => execute(backend, args, recorder),
+        "cross_probe" | "resolve_counterparts" | "inspect_project" | "inspect_editor" => {
+            let (method, params) = match name {
+                "cross_probe" => ("project.cross_probe", args.clone()),
+                "resolve_counterparts" => ("project.resolve_counterparts", args.clone()),
+                "inspect_project" => ("project.inspect", args.clone()),
+                _ => ("editor.inspect", json!({})),
+            };
+            let result = on_backend(backend, recorder, |backend| backend.call(method, params));
+            measure(recorder, serialize_slot, || match result {
+                Ok(value) => text(&value),
+                Err(error) => failure(&error),
+            })
         }
-        "describe_command" => {
-            return describe_command(backend, args["command"].as_str().unwrap_or_default()).unwrap_or_else(|error| failure(&error));
-        }
-        "describe_commands" => {
-            return describe_commands(backend, args).unwrap_or_else(|error| failure(&error));
-        }
-        "execute" => return execute(backend, args),
-        "cross_probe" => backend.call("project.cross_probe", args.clone()),
-        "resolve_counterparts" => backend.call("project.resolve_counterparts", args.clone()),
-        "inspect_project" => backend.call("project.inspect", args.clone()),
-        "inspect_editor" => backend.call("editor.inspect", json!({})),
-        _ => Err(Failure::new(ErrorCode::InvalidRequest, format!("unknown tool `{name}`"))),
-    };
-    match result {
-        Ok(value) => text(&value),
-        Err(error) => failure(&error),
+        _ => measure(recorder, serialize_slot, || failure(&Failure::new(ErrorCode::InvalidRequest, format!("unknown tool `{name}`")))),
     }
 }
