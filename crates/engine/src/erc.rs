@@ -6,9 +6,10 @@
 //! editor and MCP read the same results; once the project changes, that run is reported as
 //! stale and only a new run produces current results. The first rule reuses the existing
 //! no-connect evaluator ([`Project::check_no_connects`]) unchanged, so its finding keys and the
-//! `schematic.check_no_connects` response stay as they were.
+//! `schematic.check_no_connects` response stay as they were. The second rule checks bus
+//! names and bus entry assignments ([`Project::check_buses`]).
 
-use crate::{CommandError, Project, Session, no_connect};
+use crate::{CommandError, Project, Session, buses, no_connect};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -40,8 +41,12 @@ impl Rule {
 /// The no-connect rule. `schematic.check_no_connects` evaluates it alone through the registry.
 pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unconnected pins", evaluate: no_connect_rule };
 
+/// The bus rule: unnamed buses, buses whose labels disagree, and entries that reach no single
+/// member of their bus.
+pub const BUS: Rule = Rule { id: "bus", title: "Bus names and entries", evaluate: bus_rule };
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT];
+static RULES: &[Rule] = &[NO_CONNECT, BUS];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -53,12 +58,19 @@ fn no_connect_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::NoConnectCheck(project.check_no_connects(revision))
 }
 
+/// Evaluate every sheet's buses and entries; the revision is stamped by the report.
+fn bus_rule(project: &Project, _revision: u64) -> RuleResult {
+    RuleResult::BusCheck(project.check_buses())
+}
+
 /// The output of one rule, in that rule's existing result shape.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleResult {
     /// The no-connect evaluator's report, exactly as `schematic.check_no_connects` returns it.
     NoConnectCheck(no_connect::Report),
+    /// The bus rule's findings.
+    BusCheck(buses::Report),
 }
 
 impl RuleResult {
@@ -66,6 +78,7 @@ impl RuleResult {
     pub fn total_findings(&self) -> usize {
         match self {
             Self::NoConnectCheck(report) => report.total_findings,
+            Self::BusCheck(report) => report.total_findings,
         }
     }
 
@@ -73,6 +86,7 @@ impl RuleResult {
     pub fn truncated(&self) -> bool {
         match self {
             Self::NoConnectCheck(report) => report.truncated,
+            Self::BusCheck(report) => report.truncated,
         }
     }
 
@@ -80,6 +94,15 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
+            Self::BusCheck(_) => None,
+        }
+    }
+
+    /// This result as the bus report, when it is the bus rule's result.
+    pub fn bus(&self) -> Option<&buses::Report> {
+        match self {
+            Self::BusCheck(report) => Some(report),
+            Self::NoConnectCheck(_) => None,
         }
     }
 }
@@ -124,6 +147,11 @@ impl Report {
     /// The no-connect rule's report, which the schematic findings list navigates.
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         self.rules.iter().find_map(|run| run.result.no_connect())
+    }
+
+    /// The bus rule's report.
+    pub fn bus(&self) -> Option<&buses::Report> {
+        self.rules.iter().find_map(|run| run.result.bus())
     }
 }
 
