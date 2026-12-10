@@ -28,6 +28,8 @@ use uuid::Uuid;
 pub const ADD_TRACKS: &str = "pcb.add_tracks";
 /// Place one standalone through via, for stitching or to start a route, in one undo step.
 pub const ADD_VIA: &str = "pcb.add_via";
+/// Place a linear or circular array of standalone through vias in one undo step.
+pub const ADD_VIA_ARRAY: &str = "pcb.add_via_array";
 /// Move addressed tracks and vias by one displacement, keeping their sizes and layers.
 pub const MOVE_TRACKS: &str = "pcb.move_tracks";
 /// Set new ends for addressed track segments at once, keeping their layers and widths.
@@ -75,6 +77,7 @@ impl DraggedTracks {
     }
 }
 
+mod arrays;
 pub(crate) mod chains;
 mod locks;
 mod merge;
@@ -394,6 +397,16 @@ impl NetGap {
     }
 }
 
+/// Unambiguous net presentation derived from already-resolved copper contacts.
+pub(super) struct NetPresentation {
+    pub(super) names: BTreeMap<Uuid, String>,
+    pub(super) net_memberships: Vec<Option<usize>>,
+    pub(super) net_ids: Vec<Option<Uuid>>,
+    pub(super) net_gaps: BTreeMap<Uuid, NetGap>,
+    pub(super) routed_members: BTreeMap<Uuid, usize>,
+    pub(super) accepted_intent: Option<super::via_nets::Memberships>,
+}
+
 /// Resolved pad geometry and net membership used by connectivity, DRC and footprint edits.
 #[derive(Clone)]
 pub(crate) struct Land {
@@ -523,9 +536,35 @@ impl<'a> BoardView<'a> {
         let join_pads = vias.iter().any(|v| v.net_assignment.is_some());
         let physical_representatives = join_pads.then(|| members.iter().map(|nodes| nodes.first().copied()).collect::<Vec<_>>());
         let members = if join_pads { with_logical_pad_contacts(&lands, &copper, members, &DirectPadTies::capture(self)) } else { members };
+        let NetPresentation { names, net_memberships, net_ids, net_gaps, routed_members, accepted_intent } =
+            self.net_presentation_from_contacts(&lands, &members, include_ids, physical_representatives);
+        // A pad's logical net depends on neither contact nor copper layers, so neither a shorted
+        // island nor a board without copper setup can hide it. With IDs the accepted intent is
+        // always present; `pad_memberships` is empty otherwise.
+        let pad_nets = match accepted_intent.as_ref().filter(|_| include_ids) {
+            Some(intent) => {
+                let ids: BTreeMap<_, _> = intent.ids.iter().map(|(&id, &member)| (member, id)).collect();
+                pad_memberships.into_iter().filter_map(|(key, member)| Some((key, (*ids.get(&member)?, member)))).collect()
+            }
+            None => BTreeMap::new(),
+        };
+        Ok(CopperPresentation { copper, names, net_memberships, net_ids, pad_nets, net_gaps, routed_members, accepted_intent })
+    }
+
+    /// Resolve display names, physical island net memberships and optional persistent IDs from
+    /// prepared contacts without repeating the geometry traversal.
+    pub(super) fn net_presentation_from_contacts(
+        self,
+        lands: &[Land],
+        members: &[Vec<usize>],
+        include_ids: bool,
+        physical_representatives: Option<Vec<Option<usize>>>,
+    ) -> NetPresentation {
+        let (tracks, vias, arcs) = (self.tracks(), self.vias(), self.arc_tracks());
+        let items = CopperItems { lands, tracks, vias, arcs };
         let intent_is_accepted = include_ids || self.project().board_intent_is_accepted();
         let intent = if include_ids { self.project().accepted_net_memberships() } else { self.project().board_intent_memberships() };
-        let (island_net, gaps) = island_memberships(self.project(), items, &members, &intent);
+        let (island_net, gaps) = island_memberships(self.project(), items, members, &intent);
         let mut nets = BTreeMap::new();
         let mut net_gaps = BTreeMap::new();
         let mut routed_members = BTreeMap::new();
@@ -555,18 +594,14 @@ impl<'a> BoardView<'a> {
         } else {
             island_net
         };
-        let (net_ids, pad_nets) = if include_ids {
+        let net_ids = if include_ids {
             let ids: BTreeMap<_, _> = intent.ids.iter().map(|(&id, &member)| (member, id)).collect();
-            let net_ids = net_memberships.iter().map(|member| member.and_then(|index| ids.get(&index).copied())).collect();
-            // A pad's logical net depends on neither contact nor copper layers, so neither a shorted
-            // island nor a board without copper setup can hide it.
-            let pad_nets = pad_memberships.into_iter().filter_map(|(key, member)| Some((key, (*ids.get(&member)?, member)))).collect();
-            (net_ids, pad_nets)
+            net_memberships.iter().map(|member| member.and_then(|index| ids.get(&index).copied())).collect()
         } else {
-            (Vec::new(), BTreeMap::new())
+            Vec::new()
         };
         let accepted_intent = intent_is_accepted.then_some(intent);
-        Ok(CopperPresentation { copper, names: nets, net_memberships, net_ids, pad_nets, net_gaps, routed_members, accepted_intent })
+        NetPresentation { names: nets, net_memberships, net_ids, net_gaps, routed_members, accepted_intent }
     }
 
     /// Resolve query memberships from authored copper, including circular arcs and direct pad
@@ -844,6 +879,17 @@ fn join(parent: &mut [usize], a: usize, b: usize) {
     }
 }
 
+#[cfg(feature = "copper-test-diagnostics")]
+std::thread_local! {
+    static SYNCHRONOUS_CONTACT_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Return and reset the current thread's synchronous full contact builds for editor tests.
+#[cfg(feature = "copper-test-diagnostics")]
+pub fn take_synchronous_contact_builds() -> usize {
+    SYNCHRONOUS_CONTACT_BUILDS.with(|count| count.replace(0))
+}
+
 /// Build islands from copper contours and arcs. Footprint edit validation also joins direct pad pairs.
 fn build_islands(items: CopperItems<'_>, pad_contacts: Option<&DirectPadTies>) -> Result<(Copper, Vec<Vec<usize>>), String> {
     let arc_geoms = items.arcs.iter().map(ArcGeometry::from_track).collect::<Result<Vec<_>, _>>()?;
@@ -852,6 +898,8 @@ fn build_islands(items: CopperItems<'_>, pad_contacts: Option<&DirectPadTies>) -
 
 /// Build islands from pre-validated arc geometries, reusing pad contours when sweeping pad pairs.
 fn build_islands_with_geoms(items: CopperItems<'_>, arc_geoms: &[ArcGeometry], pad_contacts: Option<&DirectPadTies>) -> (Copper, Vec<Vec<usize>>) {
+    #[cfg(feature = "copper-test-diagnostics")]
+    SYNCHRONOUS_CONTACT_BUILDS.with(|count| count.set(count.get().saturating_add(1)));
     #[cfg(test)]
     WHOLE_BOARD_ISLANDS.set(WHOLE_BOARD_ISLANDS.get() + 1);
     let pad_contours: Vec<_> = items.lands.iter().map(Land::contour).collect();
@@ -1886,7 +1934,7 @@ fn ids(params: &Value, name: &str, existing: impl Fn(&Uuid) -> bool) -> Result<B
 }
 
 impl Session {
-    /// Add one routed path, place one standalone via, move, reshape or resize addressed tracks and
+    /// Add one routed path, place standalone vias, move, reshape or resize addressed tracks and
     /// vias, or delete them, atomically. Reshaping sets explicit ends and refuses a segment whose
     /// ends would meet. A standalone via may not sit exactly on another via. Moved
     /// and resized items count as new copper for the short check, so an edit that makes them
@@ -2168,6 +2216,8 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             drill_nm,
             test_points: Default::default(),
         });
+    } else if command == ADD_VIA_ARRAY {
+        arrays::add(params, &mut vias, &mut added)?;
     } else if command == super::via_nets::SET_VIA_NET {
         let changed = ids(params, "vias", |id| vias.binary_search_by_key(id, |v| v.id).is_ok())?;
         if changed.is_empty()

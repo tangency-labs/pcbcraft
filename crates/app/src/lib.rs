@@ -424,6 +424,7 @@ enum Dialog {
     LibraryProperties(u64, ViewId),
     LibraryArray(Box<library_editors::editing::ArrayDraft>),
     LibraryCourtyard(Box<library_editors::courtyard::CourtyardDraft>),
+    LibraryLandPattern(Box<library_editors::land_pattern::Draft>),
     LibraryPinRemap(Box<library_editors::remap::Draft>),
     LibraryPinTable(Box<library_editors::pin_table::Draft>),
     LibraryPinList(Box<library_editors::pin_list::Draft>),
@@ -2379,6 +2380,7 @@ impl PcbApp {
                             self.views.active.id(),
                             &mut self.views.active.camera,
                             &mut self.views.active.schematic.overlap_cache,
+                            &mut self.views.active.schematic.preview_cache,
                             self.views.active.schematic.tool.clone(),
                             &self.views.active.schematic.selection,
                             self.views.active.schematic.selected_leg.as_ref(),
@@ -2717,6 +2719,7 @@ impl PcbApp {
             ToolAction::Cancel => {
                 self.views.active.schematic.tool = None;
                 self.views.active.schematic.wire_draft = schematic_canvas::Draft::default();
+                self.views.active.schematic.preview_cache.clear();
                 self.message = None;
             }
         }
@@ -3194,6 +3197,7 @@ impl PcbApp {
             Dialog::ExternalPasteOptions(draft) => self.external_paste_options_dialog(ctx, draft),
             Dialog::LibraryArray(draft) => self.library_array_dialog(ctx, draft),
             Dialog::LibraryCourtyard(draft) => self.library_courtyard_dialog(ctx, draft),
+            Dialog::LibraryLandPattern(draft) => self.library_land_pattern_dialog(ctx, draft),
             Dialog::LibraryPinRemap(draft) => self.library_pin_remap_dialog(ctx, draft),
             Dialog::LibraryPinTable(draft) => self.library_pin_table_dialog(ctx, draft),
             Dialog::LibraryPinList(draft) => self.library_pin_list_dialog(ctx, draft),

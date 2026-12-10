@@ -2,6 +2,12 @@
 *.json text eol=lf
 *.pc binary
 
+# Import regression identities include source bytes. Preserve original KiCad fixtures
+# and their packed-output digest baseline under Windows core.autocrlf checkouts.
+crates/kicad/tests/fixtures/*.kicad_sch -text
+crates/kicad/tests/fixtures/*.kicad_pcb -text
+crates/engine/src/kicad_import/fixture_digests.txt -text
+
 # Original command-generated performance fixtures and raw timing evidence.
 tools/performance/fixtures/*.json linguist-generated=true
 tools/performance/baselines/native-*.json linguist-generated=true

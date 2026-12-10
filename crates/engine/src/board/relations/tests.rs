@@ -1881,6 +1881,12 @@ fn a_eco_compat_exact_base_command_contracts() {
         let mut now = current["commands"][name].clone();
         let props = now["params"]["properties"].as_object_mut().unwrap();
         match name.as_str() {
+            crate::library::check::CHECK => {
+                // The optional mixed-contact warning (#968) adds one severity override. Only that
+                // rule is removed, so any other change to the check's contract still shows as drift.
+                let severity = props["severity"]["properties"].as_object_mut().unwrap();
+                assert!(severity.remove("symbol.contact.mixed").is_some());
+            }
             update::PREVIEW_UPDATE => {
                 assert!(props.remove("remap_choices").is_some());
             }
@@ -1903,6 +1909,12 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             crate::board::rules::SET_RULES => {
                 assert!(props.remove("hole_spacing").is_some());
+            }
+            board::fabrication::EXPORT_FABRICATION => {
+                assert!(props.remove("recipe").is_some());
+                let params = now["params"].as_object_mut().unwrap();
+                assert_eq!(params.remove("if"), Some(json!({"required": ["recipe"]})));
+                assert_eq!(params.remove("then"), Some(json!({"properties": {"configuration": {"type": "null"}}})));
             }
             // Optional solder mask entries added to the shared stackup schema (#907).
             board::identity::CREATE_BOARD | crate::INITIALIZE_BOARD_SETUP | crate::PREVIEW_BOARD_SETUP | crate::SET_BOARD_SETUP => {
@@ -1942,6 +1954,11 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::net_labels::ADD | crate::net_labels::SET => {
                 let shape = json!({"enum": ["input", "output", "bidirectional", "tri_state", "passive", null]});
                 assert_eq!(props.remove("shape"), Some(shape), "{name}");
+            }
+            // Optional percent text for the standard tolerance requirement (#889).
+            crate::part_instances::SET_FIELDS => {
+                let row = props["edits"]["items"]["properties"].as_object_mut().unwrap();
+                assert_eq!(row.remove("tolerance"), Some(json!({"type": "string", "maxLength": 2048})));
             }
             _ => {}
         }
