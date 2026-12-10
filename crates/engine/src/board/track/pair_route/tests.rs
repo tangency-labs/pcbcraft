@@ -189,7 +189,8 @@ fn routes_a_straight_pair_between_two_pad_pairs() {
 fn a_bend_of_two_forty_five_degree_corners_keeps_the_gap() {
     let mut f = fixture();
     let centerline = [p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(14 * MM, 8 * MM), p(14 * MM, 12 * MM)];
-    let reply = route(&mut f.s, request(&f, &centerline)).unwrap();
+    let req = request(&f, &centerline);
+    let reply = route(&mut f.s, req).unwrap();
     let gap = &reply["route_pair"]["coupled"]["gap_nm"];
     assert!(gap["min"].as_i64() >= Some(200_000) && gap["max"].as_i64() <= Some(200_002), "{reply}");
     let (positive, negative) = (points(&reply, "positive"), points(&reply, "negative"));
@@ -230,7 +231,8 @@ fn refuses_and_names_a_foreign_obstacle() {
     apply(&mut f.s, SET_FOOTPRINT_TRANSFORM, json!({"footprint":spare,"x_nm":15 * MM,"y_nm":6 * MM,"rotation":0}));
     let reference = view(&f.s).footprints().find(|footprint| footprint.id == spare).unwrap().reference.to_string();
     let before = f.s.snapshot().unwrap();
-    let error = route(&mut f.s, request(&f, &[p(7 * MM, 6 * MM), p(23 * MM, 6 * MM)])).unwrap_err();
+    let req = request(&f, &[p(7 * MM, 6 * MM), p(23 * MM, 6 * MM)]);
+    let error = route(&mut f.s, req).unwrap_err();
     assert!(error.contains("track would") && error.contains(&format!("of {reference}")), "{error}");
     assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
 }
@@ -252,7 +254,8 @@ fn refuses_pads_off_the_pairs_nets() {
 fn refuses_a_bend_too_tight_for_the_pitch() {
     let mut f = fixture();
     let centerline = [p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(12_100_000, 6_100_000), p(12_100_000, 10 * MM)];
-    let error = route(&mut f.s, request(&f, &centerline)).unwrap_err();
+    let req = request(&f, &centerline);
+    let error = route(&mut f.s, req).unwrap_err();
     assert!(error.contains("too tight") && error.contains("segment 1"), "{error}");
 }
 
@@ -260,7 +263,8 @@ fn refuses_a_bend_too_tight_for_the_pitch() {
 #[test]
 fn refuses_a_centerline_off_the_forty_five_degree_grid() {
     let mut f = fixture();
-    let error = route(&mut f.s, request(&f, &[p(7 * MM, 6 * MM), p(23 * MM, 6_500_000)])).unwrap_err();
+    let req = request(&f, &[p(7 * MM, 6 * MM), p(23 * MM, 6_500_000)]);
+    let error = route(&mut f.s, req).unwrap_err();
     assert!(error.contains("multiple of 45°"), "{error}");
 }
 
