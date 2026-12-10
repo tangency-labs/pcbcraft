@@ -21,14 +21,29 @@ pub(super) fn build(bytes: &[u8], record: &ModelRecord) -> Result<Mesh, String> 
     if !read.refused.is_empty() {
         return Err(format!("STEP preview refused {} solid item(s): {}", read.refused.len(), read.refused[0].message));
     }
+    let bodies = read.placements.iter().map(|placement| {
+        read.bodies
+            .get(placement.body)
+            .ok_or_else(|| format!("STEP placement references missing body {}.", placement.body))?
+            .transformed(&placement.transform)
+            .map_err(|error| error.to_string())
+    });
+    pack(bodies, record, MAX_TRIANGLES)
+}
+
+/// Consume lazily transformed bodies: each occurrence is meshed and released before the
+/// next is requested. Exceeding the cumulative budget discards the entire in-progress scene.
+fn pack(bodies: impl IntoIterator<Item = Result<pcbcraft_geometry::Body, String>>, record: &ModelRecord, budget: usize) -> Result<Mesh, String> {
     let mut scene = GpuScene::with_palette(Palette::with_stable(vec![[180, 187, 197, 255]]));
     let mut bounds = Bounds::EMPTY;
     let mut count = 0usize;
-    for body in read.placed_bodies().map_err(|error| error.to_string())? {
+    for body in bodies {
+        let body = body?;
         let mesh = pcbcraft_geometry::substrate::tessellate(&body, 10_000).map_err(|error| error.to_string())?;
+        drop(body);
         count = count.checked_add(mesh.triangles.len()).ok_or("STEP preview is too complex.")?;
-        if count > MAX_TRIANGLES {
-            return Err(format!("STEP preview exceeds {MAX_TRIANGLES} triangles."));
+        if count > budget {
+            return Err(format!("STEP preview exceeds {budget} triangles."));
         }
         for triangle in mesh.triangles {
             let points = triangle.map(|index| point(mesh.positions_nm[index as usize], record));
@@ -62,4 +77,24 @@ fn point([x, y, z]: [i64; 3], record: &ModelRecord) -> Vec3 {
 
 fn array(point: Vec3) -> [f32; 3] {
     [point.x as f32, point.y as f32, point.z as f32]
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn triangle_budget_stops_before_transforming_later_occurrences() {
+        let (_app, _temp, inputs) = super::super::tests::fixture();
+        let read = pcbcraft_geometry::read_step(super::super::tests::BOX).unwrap();
+        let transformed = std::cell::Cell::new(0usize);
+        let bodies = std::iter::repeat_n(read.placements[0], 1_000).map(|placement| {
+            transformed.set(transformed.get() + 1);
+            read.bodies[placement.body].transformed(&placement.transform).map_err(|error| error.to_string())
+        });
+        let error = pack(bodies, &inputs[0].record, 12).err().unwrap();
+        assert!(error.contains("exceeds 12 triangles"), "{error}");
+        assert_eq!(transformed.get(), 2, "one box fits; the second exceeds the budget; no later copy is requested");
+    }
 }

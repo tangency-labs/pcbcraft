@@ -119,11 +119,9 @@ never a library record or project document. The pinned kit's workspace card supp
 Free positioning, independent height and full-host expansion are composed in the
 existing shared `Panel` adapter using the kit's accessible sash controls.
 
-An interactive 3D view is a later extension of this Preview host, contingent on
-[#86](https://github.com/tangency-labs/pcbcraft/issues/86)'s model records,
-package bindings and renderer. That future view should retain the same source
-and revision ownership while using its own 3D camera. The current work renders
-native 2D symbol and footprint geometry only.
+Desktop Preview renders saved STEP models with a separate 3D camera, alongside
+the existing 2D symbol and footprint previews. Placed-component rendering in
+the board 3D view remains tracked by [#86](https://github.com/tangency-labs/pcbcraft/issues/86).
 
 
 Live clients use `app.library_browse` with `preview: "symbol"` or `"footprint"`

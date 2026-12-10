@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const BOX: &[u8] = include_bytes!("../../../geometry/tests/fixtures/step/box.step");
+pub(super) const BOX: &[u8] = include_bytes!("../../../geometry/tests/fixtures/step/box.step");
 const CYLINDER: &[u8] = include_bytes!("../../../geometry/tests/fixtures/step/cylinder.step");
 
 /// Generate the exact library through shared import/publication APIs, with no usable provenance path.
@@ -135,6 +135,32 @@ fn missing_asset_keeps_metadata_and_retry_can_recover() {
     h.get_by_label("Retry").click();
     h.run();
     settle(&mut h, "ready");
+}
+
+#[test]
+fn unchanged_navigation_keeps_loaded_scene_and_camera_without_reading_asset_again() {
+    let (app, _temp, inputs) = fixture();
+    let mut h = harness(app);
+    select(&mut h, &inputs[0]);
+    settle(&mut h, "ready");
+    h.get_by_label("Zoom in 3D model preview").click();
+    h.run();
+    let before = inspect(&h);
+    let scene = h.state().views.active.library.as_ref().unwrap().model_preview.displayed.as_ref().unwrap().scene.clone();
+    // A re-read would now fail, so retaining status alone cannot mask a hidden reload.
+    std::fs::remove_file(asset(&inputs[0])).unwrap();
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id();
+    h.state_mut().run_window_command(&ctx, "app.library_browse", &json!({"view":view.0,"query":""})).unwrap();
+    assert_eq!(inspect(&h), before);
+    h.step();
+    assert_eq!(inspect(&h), before);
+    let retained = &h.state().views.active.library.as_ref().unwrap().model_preview.displayed.as_ref().unwrap().scene;
+    assert!(Arc::ptr_eq(&scene, retained));
+    select(&mut h, &inputs[1]);
+    settle(&mut h, "ready");
+    select(&mut h, &inputs[0]);
+    settle(&mut h, "error");
 }
 
 #[test]

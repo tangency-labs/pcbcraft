@@ -973,7 +973,15 @@ impl PcbApp {
         } else if fit || zoom.is_some() || pan.is_some() {
             return Err("Choose a preview before changing its camera".into());
         }
-        self.views.view_mut(view).ok_or("Library pane is unavailable")?.library = Some(state);
+        let pane = self.views.view_mut(view).ok_or("Library pane is unavailable")?;
+        // Validation uses a navigation clone, whose model runtime is deliberately empty for
+        // independent pane forks. A commit within this pane must keep its unchanged runtime.
+        if let Some(previous) = pane.library.as_mut()
+            && state.model_selection() == previous.model_selection()
+        {
+            state.model_preview = std::mem::take(&mut previous.model_preview);
+        }
+        pane.library = Some(state);
         self.repaint_editors(ctx);
         Ok(())
     }
