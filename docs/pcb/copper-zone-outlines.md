@@ -1,7 +1,7 @@
 # Copper zones
 
 [Zone authoring #231](https://github.com/tangency-labs/pcbcraft/issues/231) creates
-editable, net-addressed outlines on one copper layer. [Fill #232](https://github.com/tangency-labs/pcbcraft/issues/232)
+editable, net-addressed outlines on one or more copper layers. [Fill #232](https://github.com/tangency-labs/pcbcraft/issues/232)
 derives conductive material inside a closed Board Outline, with clearance holes,
 thermal or solid pad connections, priority and minimum island area. Short diagonal
 boundary hatching continues to identify the authored outline. [Fabrication output #233](https://github.com/tangency-labs/pcbcraft/issues/233)
@@ -29,7 +29,7 @@ a selected edge and choose **Add vertex**, or right-click a corner and choose
 While drawing or moving a corner, a guide shows horizontal or vertical alignment
 when the pointer is close to an adjacent corner's coordinate. Hold Alt to bypass
 axis alignment. Delete removes the selected zone, and each completed edit is
-one undo step. Hiding its layer or turning off
+one undo step. Hiding all its layers or turning off
 **Selection filters → Zones** prevents picking it and cancels pending edits.
 Zone outlines use the Board Outline gesture implementation, while their shared
 commands store zone intent rather than graphics or tracks.
@@ -44,11 +44,25 @@ Escape or right-click cancels without changing the selection or document. Explic
 selected tracks translate once; unselected track ends on moved pads follow the
 existing footprint movement policy.
 
-With a zone selected, **Properties** edits its net, copper layer, priority,
+With a zone selected, **Properties** edits its net, copper layers, priority,
 clearance override, thermal gap, spoke width, connection style and minimum island
 area. Lengths use the selected display units and accept explicit unit suffixes.
 Island area is shown in mm². Each committed change is one undoable transaction;
 the resulting fill is recalculated from the new saved intent.
+
+### Several copper layers
+
+**Layers** in zone Properties lists every copper layer of the board in stack
+order. Check more than one to fill the same outline on each of them, for example
+a ground plane on the top, bottom and inner layers. The zone keeps one outline,
+net, priority and settings, so editing any of them, moving the outline or
+deleting the zone changes every layer at once, in one undo step. Each layer is
+filled independently: clearances, thermal spokes, islands and priority are
+worked out from that layer's own copper, keepouts and zones. A zone always keeps
+at least one layer; clearing the last one is ignored. A new zone starts on the
+active layer. The outline is drawn on the first of its layers, in stack order,
+that is not hidden, and the zone is hidden only when all its layers are hidden.
+Splitting a multi-layer zone into separate zones per layer is not available yet.
 
 The stored net UUID follows the existing registry's anchored continuation after
 a split. When an edit merges the zone's net into a fresh identity, or an
@@ -80,7 +94,7 @@ material is never displayed as current. A closed Board Outline is required. **La
 the actual derived copper while retaining zone outlines, so affected airwires
 return. It stays unfilled across edits and DRC until **Pour copper** is used again.
 B pours; Ctrl+B (Command+B on macOS) removes pours. These actions apply to all
-zones on the addressed board, each on its own assigned copper layer.
+zones on the addressed board, each on every copper layer it is assigned to.
 An explicit pour shows the completed-zone count and elapsed time. Zones can
 take different amounts of time to fill. **Cancel** or Escape retires the job
 and leaves zone outlines available for editing. Automatic
@@ -106,7 +120,9 @@ Retired or ambiguous
 net identities produce no conductive fill and remain explicit findings.
 
 Connectivity and airwires use actual retained islands, so disconnected pieces of
-one zone do not become electrically joined merely by sharing its UUID. DRC uses
+one zone do not become electrically joined merely by sharing its UUID. This holds
+across layers too: the fills of a multi-layer zone connect through vias,
+through-hole pads and other copper they touch, not through the shared zone. DRC uses
 the same analytic material; stricter diagnostic thresholds check that material
 without silently refilling it under different rules. Display triangles have no
 electrical authority. An explicitly net-assigned via connects wherever its land
@@ -150,7 +166,7 @@ promise a maximum duration for an individual native kernel operation.
 
 **Manufacture › Fabrication › Output Setup** and `pcb.export_fabrication` write the
 current fill, the same material DRC checks, into the copper Gerber file of each
-zone's layer. Export never pours copper itself in an edit session: while the fill for the
+layer the zone is on. Export never pours copper itself in an edit session: while the fill for the
 current board is still being calculated it is refused with a message naming
 **Pour copper**. A `--read-only` MCP session, which cannot pour copper, has
 `pcb.export_fabrication` pour a fill that has not been calculated in memory
@@ -207,15 +223,26 @@ pour regions; it flattens arcs to within 1 µm for display only.
 
 ## Shared commands
 
-`pcb.add_zone` takes `layer`, `points`, and either a registered `net` UUID or a
-structured `target`. A target uses the same scoped persistent/derived address as
+`pcb.add_zone` takes `points`, exactly one of `layer` (one copper layer UUID) or
+`layers` (a list of 1–64 distinct copper layer UUIDs), and either a registered `net` UUID
+or a structured `target`. A target uses the same scoped persistent/derived address as
 net-class assignments: a derived target is `{"kind":"derived","anchor":...}`,
 using an exact anchor from net-registry inspection. Promotion and zone creation
 publish together. Names shown in the picker do not identify a net. The result
 names the new zone as `zone_id`.
 
-`pcb.set_zone` takes `zone` and any changed `layer`, `points`, `net`/`target`, or
-`options`. `options` replaces the complete settings object; omitting it retains
+`pcb.set_zone` takes `zone` and any changed `layer` or `layers`, `points`,
+`net`/`target`, or `options`. `layer` or `layers` replaces the zone's whole layer
+set; giving neither keeps the current layers. The published parameter schemas
+state these selectors: a top-level `oneOf` on `pcb.add_zone` and a `not` on
+`pcb.set_zone`. Adding them raised the command API version to 3; see
+[command API version 3](../automation/command-api.md#version-3). Giving both
+`layer` and `layers`, an empty or repeated list, or a layer
+that is not copper on the addressed board is refused. The order of `layers`
+does not matter; the zone stores them in ascending UUID order, so the same set
+is a no-op. Project and region inspection report each zone's `layers` list; a
+one-layer zone also keeps its `layer` field for existing clients, and a zone on
+several layers has no `layer` field. `options` replaces the complete settings object; omitting it retains
 the current settings. `pcb.delete_zones` takes a nonempty list of distinct existing
 UUIDs in `zones`. All three take `expected_revision` and an optional explicit
 `board` target, and run through the same GUI, live and headless MCP transaction
@@ -235,7 +262,8 @@ deleting zone records. `pcb.refill_zones` accepts an optional explicit `board` a
 fill. Headless execution completes synchronously; the live editor schedules work
 and returns its pending state. `pcb.inspect_zone_fill` reports pending, ready, unfilled or
 unavailable without starting work; it is a query, so a read-only
-[headless session](../automation/headless-mcp.md) can run it. A ready result lists, for each zone, its
+[headless session](../automation/headless-mcp.md) can run it. A ready result lists, for each zone
+and each of its layers, the `layer`, its
 retained island count, `dropped` count and `removed` islands (`reason`,
 `area_nm2`, `bounds_nm` as minimum x, minimum y, maximum x, maximum y). Neither command dirties native files or adds
 a document undo entry.
@@ -249,8 +277,8 @@ unfilled and unavailable results carry none. The inspection still never starts
 a pour and leaves the revision, files and undo unchanged.
 
 `geometry.zones` lists each zone with returned copper as `id`, `net`, `layer`
-and `islands`. A zone fills one copper layer, so its entry is that layer's
-copper. Each island gives `index` (its position among the zone's retained
+and `islands`. A zone on several layers has one entry per layer, each with that
+layer's copper. Each island gives `index` (its position among the zone's retained
 islands), `bounds_nm`, `outer` (one loop) and `holes` (a list of loops). A loop
 is a list of pieces in board nanometres; each starts where the previous one
 ends, and the last closes on the first. A straight piece is `{start_nm}`; an
@@ -297,7 +325,13 @@ is a polygon in board coordinates. Pass an empty array to clear existing holes.
 
 ## Storage and limits
 
-Current board files use [format 59](../formats/native-project-storage.md#current-board-records).
+Current board files use [format 59](../formats/native-project-storage.md#current-board-records),
+or format 70 when a zone has several copper layers (79 when the board also has
+length-matching groups or a solder mask entry, 77 when it also has
+[via stitch groups](stitch-groups.md)). A one-layer zone stores
+`layer`; a zone on several layers stores `layers` instead, so projects whose
+zones each have one layer save with unchanged bytes. Releases that predate
+format 70 refuse such a board as newer.
 Each zone is one JSON line in UUID order and contains only authored intent,
 including whether to remove unconnected islands. Older boards load with that
 option off.
@@ -305,10 +339,11 @@ Removing the final zone omits the array. Historical format 20 requires a
 nonempty `zones` array. Folder and archive codecs, recovery, and Undo/Redo
 use the authored records. Fill and preview are derived in memory.
 
-A board allows 256 zones and 8,192 total vertices, with 3–256 distinct bounded
+A board allows 256 zones, 1,024 zone layers in total (each zone counts once per
+layer) and 8,192 total vertices, with 3–256 distinct bounded
 vertices per zone. Closure is implicit, area must be nonzero and edges must not
 self-intersect or touch. Priority is 0–1000. Clearance overrides, thermal gaps
 and spoke widths are 10 µm–10 mm, and minimum island area is 0–1 m². Layer UUIDs
-must name copper on the owning board, and net UUIDs must exist in its registry.
+must name copper on the owning board, up to 64 per zone, and net UUIDs must exist in its registry.
 Zone clipboard copying and duplication remain outside this slice; a selection
 containing zones is refused as a whole rather than copying or cutting a subset.

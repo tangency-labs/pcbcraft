@@ -40,6 +40,8 @@ use crate::{
 
 mod connection_file;
 #[cfg(test)]
+mod logic_only_tests;
+#[cfg(test)]
 mod reference_tests;
 #[cfg(test)]
 mod setup_upload_tests;
@@ -276,6 +278,21 @@ impl Request {
         let (reply, response) = mpsc::sync_channel(1);
         (Request { body, deadline, reply, generation, authority: Arc::new(RequestAuthority::default()) }, response)
     }
+}
+
+/// The refusal for a request that needs a painted window, or `None` when it can run on a
+/// logic-only pass. Only `ui.*` commands need one: they read the painted layout and native focus.
+pub(super) fn needs_painted_window(body: &Value) -> Option<Failure> {
+    let command = body["params"]["command"].as_str().filter(|command| body["method"] == "engine.execute" && command.starts_with("ui."))?;
+    let mut details = serde_json::Map::new();
+    details.insert("blocker".into(), json!("window_not_visible"));
+    Some(
+        Failure::new(
+            ErrorCode::Unavailable,
+            format!("No editor window is visible (minimized, hidden or covered), so `{command}` cannot run; show the window and retry"),
+        )
+        .with_details(details),
+    )
 }
 
 fn failed_reply(failure: &Failure) -> Value {
@@ -1448,7 +1465,7 @@ impl LiveEditor<'_> {
     /// controls. `file.abandon` is how a client releases a stalled file job, so nothing holds it;
     /// the library item deletion and pin remap reviews let their own command act on their dialog.
     fn modal_blocker(&self, command: &str) -> Option<crate::dialog_report::Blocker> {
-        if command == "file.abandon" {
+        if matches!(command, "file.abandon" | crate::kicad_import_ui::CLOSE_REPORT) {
             return None;
         }
         let app = &*self.app;
@@ -2816,6 +2833,90 @@ mod copper_tests {
         authority.cancel();
         assert!(!authority.cancelled());
         assert!(!authority.grant_commit(Instant::now() + Duration::from_secs(10)));
+    }
+
+    /// Live `pcb.tune_track_length` plans and replaces on the copper worker rather than in the
+    /// frame that receives it: the preview answers as the direct command does and changes
+    /// nothing, a request that expires or whose client disconnects before publication leaves
+    /// board, revision and history unchanged, and a live apply publishes the previewed plan in
+    /// one undo step.
+    #[test]
+    fn deferred_tune_track_length_previews_applies_and_publishes_only_while_live() {
+        use pcbcraft_engine as engine;
+        let (mut app, ctx, body) = fixture();
+        let board = body["params"]["params"]["board"].clone();
+        let layer = body["params"]["params"]["layer"].clone();
+        let rev = app.session.revision();
+        app.session
+            .apply(
+                engine::ADD_TRACKS,
+                &json!({"board":board,"layer":layer,"width_nm":200_000,
+                    "points":[{"x_nm":10_000_000,"y_nm":20_000_000},{"x_nm":40_000_000,"y_nm":20_000_000}],"expected_revision":rev}),
+            )
+            .unwrap();
+        let track = app.session.project().unwrap().boards().next().unwrap().tracks()[0].id;
+        let snapshot = app.session.snapshot().unwrap();
+        let revision = app.session.revision();
+        let params = |dry_run: bool| {
+            json!({"board":board,"track":track,"add_length_nm":3_000_000,"amplitude_max_nm":3_000_000,"spacing_nm":750_000,
+                "side":"right","dry_run":dry_run,"expected_revision":revision})
+        };
+        let make_body = |dry_run: bool| json!({"method":"engine.execute","params":{"command":engine::TUNE_TRACK_LENGTH,"inspect":false,"params":params(dry_run)}});
+        let drain = |app: &mut PcbApp, reply: &Receiver<Value>| {
+            (0..100)
+                .find_map(|_| {
+                    app.poll_remote_copper(&ctx);
+                    reply.try_recv().ok()
+                })
+                .expect("the deferred tuning answers")
+        };
+
+        // The preview runs on the worker and answers as the direct command does.
+        let expected_preview = app.session.execute(engine::TUNE_TRACK_LENGTH, &params(true)).unwrap();
+        let preview_body = make_body(true);
+        assert!(app.defer_copper(&preview_body), "tuning is a deferred copper job");
+        let (req, reply, _) = request(&app, preview_body);
+        app.start_remote_copper(&ctx, req, false);
+        assert!(app.remote_copper.queue.busy());
+        assert!(matches!(reply.try_recv(), Err(mpsc::TryRecvError::Empty)), "nothing is answered in the receiving frame");
+        let preview = drain(&mut app, &reply);
+        assert_eq!(preview["result"], expected_preview, "{preview}");
+        assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.revision(), revision);
+
+        // A request that expires before publication changes nothing.
+        let (req, expired, _) = request(&app, make_body(false));
+        app.start_remote_copper(&ctx, req, false);
+        app.remote_copper.request.as_mut().unwrap().0.deadline = Instant::now();
+        assert_eq!(drain(&mut app, &expired)["code"], "cancelled");
+        assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
+
+        // A client that disconnects before publication revokes the request, which changes nothing.
+        let (req, disconnected, authority) = request(&app, make_body(false));
+        app.start_remote_copper(&ctx, req, false);
+        authority.cancel();
+        assert_eq!(drain(&mut app, &disconnected)["code"], "cancelled");
+        assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.revision(), revision);
+        assert!(!app.remote_copper.queue.busy());
+
+        // A live apply publishes the previewed plan as one undo step.
+        let (req, reply, _) = request(&app, make_body(false));
+        app.start_remote_copper(&ctx, req, false);
+        let mut applied = drain(&mut app, &reply)["result"].clone();
+        assert_eq!(applied["revision"], json!(revision + 1), "{applied}");
+        assert_eq!(app.session.revision(), revision + 1);
+        assert!(app.session.project().unwrap().boards().next().unwrap().tracks().len() > 1);
+        let mut previewed = expected_preview["tune_track_length"].clone();
+        for report in [&mut applied["tune_track_length"], &mut previewed] {
+            let report = report.as_object_mut().unwrap();
+            report.remove("replace_track_path");
+            report.remove("dry_run");
+        }
+        assert_eq!(applied["tune_track_length"], previewed);
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
+        assert!(!app.remote_copper.queue.busy());
     }
 
     /// Deferred live `pcb.merge_tracks` matches headless preview and apply on a small fixture,

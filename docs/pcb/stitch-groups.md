@@ -7,8 +7,8 @@ UUID the caller chooses) or takes them out with `clear: true`;
 all other copper alone. The group is saved with each via in `pcbcraft-board/77`.
 A board that never had a stitch group keeps its existing format. When the last
 group of a format 77 board is cleared or removed, the next save writes the lowest
-format that still holds the remaining records, such as 72 for solder mask entries
-or 71 for length-matching groups. Copies and pastes leave
+format that still holds the remaining records, such as 72 for solder mask entries,
+71 for length-matching groups or 70 for a copper zone on several layers. Copies and pastes leave
 it behind. **Cut** refuses a selection with a grouped via, because the cut would
 lose its group; use **Move** to relocate grouped vias. Locked vias refuse group
 changes. While the board stores circular copper or teardrops, both commands are unavailable, as other via edits are. There

@@ -135,16 +135,26 @@ pub(crate) const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
 /// Format 67 vocabulary plus via protection on a via or as the board default. Written only
 /// when protection is present, so boards without it keep their earlier format.
 pub(crate) const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
-/// Format 68 vocabulary plus authored length-matching groups.
+/// Format 68 vocabulary plus zones filled on several copper layers (a `layers` list). Written
+/// only when such a zone exists, so boards whose zones each have one layer keep their earlier
+/// format and bytes.
+pub(crate) const MULTI_LAYER_ZONE_BOARD_FORMAT: &str = "pcbcraft-board/70";
+/// Format 68 vocabulary plus authored length-matching groups; every zone keeps one layer.
 pub(crate) const MATCHING_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/71";
 /// Format 71 vocabulary (with matching groups optional) plus `front_solder_mask` or
 /// `back_solder_mask` in `setup.stackup`. Written only when the stackup records either entry, so
 /// boards without one keep their earlier format. Formats 59 through 71 still read the entries
 /// written before this format.
 pub(crate) const SOLDER_MASK_BOARD_FORMAT: &str = "pcbcraft-board/72";
+/// Format 72 vocabulary (matching groups and solder mask entries each optional) plus multi-layer
+/// zones. Written only for a board with a zone on several copper layers together with matching
+/// groups or a solder mask entry, so each feature alone keeps format 70, 71 or 72.
+pub(crate) const MATCHING_MULTI_LAYER_BOARD_FORMAT: &str = "pcbcraft-board/79";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
-/// Via stitch groups tag vias that belong together so they can be removed as one.
+/// Via stitch groups tag vias that belong together so they can be removed as one. Format 79
+/// vocabulary (multi-layer zones, matching groups and solder mask entries each optional) plus
+/// the via `stitch_group` record; written only while a via carries a group.
 pub(crate) const STITCH_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/77";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
@@ -589,8 +599,8 @@ pub fn is_document_path(path: &str) -> bool {
 /// Board format 72 accepts every format 71 record, with matching groups optional, and requires
 /// a front or back solder mask entry; formats 59 through 68 and 71 also accept the entries, as
 /// saved before format 72 existed.
-/// Board format 77 accepts every format 72 record, with solder mask entries and matching
-/// groups optional, and adds via stitch groups. Only format 77 accepts a via stitch group,
+/// Board format 77 accepts every format 79 record, with multi-layer zones, solder mask entries
+/// and matching groups optional, and adds via stitch groups. Only format 77 accepts a via stitch group,
 /// and a board whose vias carry one is refused unless it also has a board setup.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
@@ -1266,8 +1276,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    // Format 77 accepts every format 72 record (solder mask entries and matching groups
-    // optional) plus via stitch groups, which only format 77 carries.
+    // Format 77 accepts every format 79 record (multi-layer zones, solder mask entries and
+    // matching groups optional) plus via stitch groups, which only format 77 carries.
     let supports_stitch_groups = board.format == STITCH_GROUP_BOARD_FORMAT;
     let has_stitch_groups = board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.stitch_group.is_some()));
     if !supports_stitch_groups && has_stitch_groups {
@@ -1277,16 +1287,23 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         return Err("board.json: via stitch groups require a board setup.".into());
     }
     // Format 72 adds only solder mask entries, checked once the setup is decoded below; it
-    // accepts every format 71 record, including matching groups, without requiring one.
+    // accepts every format 71 record, including matching groups, without requiring one. Format
+    // 79 accepts the format 72 records plus multi-layer zones; it requires matching groups or a
+    // mask entry, checked with the masks below. Format 70 and older refuse matching groups.
+    let both_format = board.format == MATCHING_MULTI_LAYER_BOARD_FORMAT;
     let solder_mask_format = board.format == SOLDER_MASK_BOARD_FORMAT;
     let matching_group_format = board.format == MATCHING_GROUP_BOARD_FORMAT;
     if (matching_group_format && board.matching_groups.is_none())
-        || (!matching_group_format && !solder_mask_format && !supports_stitch_groups && board.matching_groups.is_some())
+        || (!matching_group_format && !solder_mask_format && !both_format && !supports_stitch_groups && board.matching_groups.is_some())
     {
-        return Err("board.json: matching_groups require board format 71 or later, and format 71 requires matching_groups".into());
+        return Err("board.json: matching_groups require board format 71, 72, 77 or 79, and format 71 requires matching_groups".into());
     }
+    // Formats 70 and 79 require a zone on several copper layers; format 77 accepts one without
+    // requiring it, and earlier formats refuse it.
+    let multi_layer_zone_format = both_format || board.format == MULTI_LAYER_ZONE_BOARD_FORMAT;
+    let supports_multi_layer_zones = multi_layer_zone_format || supports_stitch_groups;
     let via_protection_format = board.format == VIA_PROTECTION_BOARD_FORMAT;
-    let supports_via_protection = supports_stitch_groups || solder_mask_format || matching_group_format || via_protection_format;
+    let supports_via_protection = supports_multi_layer_zones || solder_mask_format || matching_group_format || via_protection_format;
     let has_via_protection =
         board.via_protection.is_some() || board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.protection.is_some()));
     if (via_protection_format && !has_via_protection) || (!supports_via_protection && has_via_protection) {
@@ -1647,8 +1664,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let setup = match (board.format.as_str(), board.setup) {
         (
             STITCH_GROUP_BOARD_FORMAT
+            | MATCHING_MULTI_LAYER_BOARD_FORMAT
             | SOLDER_MASK_BOARD_FORMAT
             | MATCHING_GROUP_BOARD_FORMAT
+            | MULTI_LAYER_ZONE_BOARD_FORMAT
             | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
@@ -1666,8 +1685,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         ) => Some(decode_setup(&value, false)?),
         (
             STITCH_GROUP_BOARD_FORMAT
+            | MATCHING_MULTI_LAYER_BOARD_FORMAT
             | SOLDER_MASK_BOARD_FORMAT
             | MATCHING_GROUP_BOARD_FORMAT
+            | MULTI_LAYER_ZONE_BOARD_FORMAT
             | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
@@ -1742,13 +1763,17 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (MATERIAL_BOARD_FORMAT, Some(value)) => Some(decode_setup(&value, false)?),
         _ => return Err(format!("board.json: unsupported board format or incompatible setup: {}", board.format)),
     };
-    // Formats 59 through 68 and 71 keep reading the solder mask entries saved before format 72 existed;
-    // the next save moves such a board to format 72. Format 72 itself requires an entry.
+    // Formats 59 through 71 keep reading the solder mask entries saved before format 72 existed;
+    // the next save moves such a board to format 72, or 79 with a multi-layer zone. Format 72
+    // itself requires an entry, and format 79 requires an entry or matching groups.
     let has_solder_mask = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
     if (!has_island_policy && has_solder_mask) || (solder_mask_format && !has_solder_mask) {
         return Err(format!(
             "board.json: solder mask stackup entries require board format {CURRENT_BOARD_FORMAT} or later, and format 72 requires a front or back solder mask entry"
         ));
+    }
+    if both_format && !has_solder_mask && board.matching_groups.is_none() {
+        return Err("board.json: board format 79 requires matching_groups or a front or back solder mask entry".into());
     }
     let relations = board
         .relations
@@ -2055,8 +2080,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         .zones
         .unwrap_or_default()
         .iter()
-        .map(|zone| decode_zone(zone, has_island_policy, supports_zone_holes))
+        .map(|zone| decode_zone(zone, has_island_policy, supports_zone_holes, supports_multi_layer_zones))
         .collect::<Result<Vec<_>, _>>()?;
+    if multi_layer_zone_format && zones.iter().all(|zone| zone.layers.len() < 2) {
+        return Err(format!("board.json: board format {} requires a zone on several copper layers", &board.format["pcbcraft-board/".len()..]));
+    }
     if board.format == ZONE_HOLES_BOARD_FORMAT && zones.iter().all(|zone| zone.holes.is_empty()) {
         return Err("board.json: board format 63 requires an authored zone hole".into());
     }
@@ -2078,11 +2106,20 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
 /// Check the stored field's presence before decoding the shared command/model record,
 /// whose default intentionally accepts omitted options from older boards and commands.
-fn decode_zone(raw: &serde_json::value::RawValue, has_island_policy: bool, supports_zone_holes: bool) -> Result<crate::board::zones::Zone, String> {
+/// A `layers` list needs board format 70, 77 or 79 (`supports_multi_layer`); the shared record
+/// refuses it with fewer than two layers, so a one-layer zone has the single `layer` encoding only.
+fn decode_zone(
+    raw: &serde_json::value::RawValue,
+    has_island_policy: bool,
+    supports_zone_holes: bool,
+    supports_multi_layer: bool,
+) -> Result<crate::board::zones::Zone, String> {
     #[derive(Deserialize)]
     struct ZonePolicy {
         #[serde(default, deserialize_with = "present")]
         holes: Option<Vec<serde_json::Value>>,
+        #[serde(default, deserialize_with = "present")]
+        layers: Option<serde_json::Value>,
         options: Policy,
     }
     #[derive(Deserialize)]
@@ -2093,6 +2130,9 @@ fn decode_zone(raw: &serde_json::value::RawValue, has_island_policy: bool, suppo
     let policy: ZonePolicy = serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))?;
     if policy.holes.as_ref().is_some_and(|holes| !supports_zone_holes || holes.is_empty()) {
         return Err("board.json: zone holes require board format 63 and must be omitted when empty".into());
+    }
+    if policy.layers.is_some() && !supports_multi_layer {
+        return Err("board.json: a zone layers list requires board format 70, 77 or 79".into());
     }
     if has_island_policy != policy.options.remove_unconnected_islands.is_some() {
         return Err(format!(
@@ -2208,7 +2248,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = STITCH_GROUP_BOARD_FORMAT;
+    const NEWEST: &'static str = MATCHING_MULTI_LAYER_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -4002,11 +4042,20 @@ impl BoardPlacementFormat {
 
 /// Select the native writer's generation, newest first, so a board without the records a
 /// header needs keeps its earlier format and bytes. A via stitch group needs format 77, which
-/// also carries every format 72 record. Otherwise a solder mask entry needs format 72, which
-/// also carries matching groups; matching groups need format 71, via protection format 68 and a
-/// windowed pad override format 67, so placement facts are always read. Metered writers supply
-/// via-feature and placement facts from their existing via and footprint passes without
-/// rescanning.
+/// also carries every format 79 record (multi-layer zones, matching groups and solder mask
+/// entries, each optional). Without one:
+///
+/// | Multi-layer zone | Matching groups | Solder mask entry | Format |
+/// |------------------|-----------------|-------------------|--------|
+/// | yes              | yes             | any               | 79     |
+/// | yes              | any             | yes               | 79     |
+/// | yes              | no              | no                | 70     |
+/// | no               | any             | yes               | 72     |
+/// | no               | yes             | no                | 71     |
+///
+/// Below those, via protection needs format 68 and a windowed pad override format 67, so
+/// placement facts are always read. Metered writers supply via-feature and placement facts from
+/// their existing via and footprint passes without rescanning.
 fn board_write_format(
     board: &Board,
     has_stitch_groups: bool,
@@ -4017,10 +4066,16 @@ fn board_write_format(
         return STITCH_GROUP_BOARD_FORMAT;
     }
     let placements = placement_format();
-    if board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask) {
+    let multi_layer_zone = board.zones.iter().any(|zone| zone.layers.len() > 1);
+    let has_solder_mask = board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
+    if multi_layer_zone && (has_solder_mask || !board.matching_groups.is_empty()) {
+        MATCHING_MULTI_LAYER_BOARD_FORMAT
+    } else if has_solder_mask {
         SOLDER_MASK_BOARD_FORMAT
     } else if !board.matching_groups.is_empty() {
         MATCHING_GROUP_BOARD_FORMAT
+    } else if multi_layer_zone {
+        MULTI_LAYER_ZONE_BOARD_FORMAT
     } else if board.via_protection.is_some() || has_via_protection {
         VIA_PROTECTION_BOARD_FORMAT
     } else if placements.has_windowed_overrides {

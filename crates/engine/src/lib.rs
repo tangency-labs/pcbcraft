@@ -64,7 +64,7 @@ pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
     ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS, SET_COPPER_LOCKED,
-    SET_TRACK_WIDTH, SET_VIA_SIZE, UNROUTE_CONNECTION,
+    SET_TRACK_WIDTH, SET_VIA_SIZE, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use board::via_protection::SET_VIA_PROTECTION;
@@ -249,6 +249,8 @@ enum ParamKind {
     ZonePoints,
     ZoneHoles,
     ZoneIds,
+    /// One to 64 unique copper layer UUIDs of one zone.
+    ZoneLayers,
     /// A board rectangle `{min, max}` of bounded points with min no greater than max.
     RegionBounds,
     /// Unique object kinds of a region inspection.
@@ -294,6 +296,10 @@ enum ParamKind {
     TrackReplacements,
     ViaMoves,
     AlignMode,
+    /// Side of a tuned segment its meander bumps rise on.
+    MeanderSide,
+    /// How a tuned segment's meander bumps are chosen and placed.
+    MeanderLayout,
     FootprintPitch,
     BoardSide,
     RuleLength,
@@ -546,6 +552,9 @@ impl ParamKind {
             Self::ZoneIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::zones::MAX_ZONES,"uniqueItems":true,"items":Self::DrawingId.schema()})
             }
+            Self::ZoneLayers => {
+                json!({"type":"array","minItems":1,"maxItems":board::zones::MAX_LAYERS,"uniqueItems":true,"items":non_nil_uuid_schema()})
+            }
             Self::FillRegion => {
                 let coordinate = Self::Coordinate.schema();
                 json!({"type":"object","properties":{"min_x_nm":coordinate,"min_y_nm":coordinate,"max_x_nm":coordinate,"max_y_nm":coordinate},"required":["min_x_nm","min_y_nm","max_x_nm","max_y_nm"],"additionalProperties":false})
@@ -600,6 +609,8 @@ impl ParamKind {
                 json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"items":{"type":"object","properties":{"track":{"type":"string","format":"uuid"},"start":point_schema(),"end":point_schema(),"bends":{"type":"array","maxItems":board::track::MAX_PATH_POINTS-2,"items":point_schema()}},"required":["track","start","end"],"additionalProperties":false}})
             }
             Self::AlignMode => json!({"type":"string","enum":ALIGN_MODES}),
+            Self::MeanderSide => json!({"type":"string","enum":board::track::meander::Side::ALL}),
+            Self::MeanderLayout => json!({"type":"string","enum":board::track::meander::Layout::ALL}),
             Self::PlacementDirection => json!({"type":"string","enum":board::near::DIRECTIONS}),
             Self::FootprintPitch => json!({"type":"integer","minimum":1,"maximum":board::transform::MAX_FOOTPRINT_PITCH_NM}),
             Self::BoardSide => json!({"type":"string","enum":["front","back"]}),
@@ -1123,6 +1134,16 @@ impl ParamKind {
                 })
                 .map(|_| ())
                 .ok_or("must contain 1–256 unique non-nil zone UUIDs"),
+            Self::ZoneLayers => value
+                .as_array()
+                .filter(|ids| {
+                    !ids.is_empty()
+                        && ids.len() <= board::zones::MAX_LAYERS
+                        && ids.iter().all(|id| Self::DrawingId.validate(id).is_ok())
+                        && ids.iter().filter_map(Value::as_str).collect::<std::collections::BTreeSet<_>>().len() == ids.len()
+                })
+                .map(|_| ())
+                .ok_or("must contain 1–64 unique non-nil copper layer UUIDs"),
             Self::ArcIds => value
                 .as_array()
                 .filter(|ids| {
@@ -1287,6 +1308,10 @@ impl ParamKind {
             Self::TrackEnds => Err("must list tracks with a UUID and bounded start and end points"),
             Self::AlignMode if value.as_str().and_then(AlignMode::parse).is_some() => Ok(()),
             Self::AlignMode => Err("must be an alignment mode"),
+            Self::MeanderSide if value.as_str().is_some_and(|side| board::track::meander::Side::ALL.contains(&side)) => Ok(()),
+            Self::MeanderSide => Err("must be left, right or both"),
+            Self::MeanderLayout if value.as_str().is_some_and(|layout| board::track::meander::Layout::ALL.contains(&layout)) => Ok(()),
+            Self::MeanderLayout => Err("must be spread or packed"),
             Self::PlacementDirection if value.as_str().is_some_and(|name| board::near::DIRECTIONS.contains(&name)) => Ok(()),
             Self::PlacementDirection => Err("must be auto, left, right, above or below"),
             Self::FootprintPitch if value.as_i64().is_some_and(|n| (1..=board::transform::MAX_FOOTPRINT_PITCH_NM).contains(&n)) => Ok(()),
@@ -1553,6 +1578,10 @@ impl Command {
     /// intents omit the outer revision, but use the same native parameter declarations.
     /// Cross-parameter rules that a `Param` list cannot express (`dependentRequired`, `allOf`,
     /// `if`/`then`, a top-level `oneOf` of exclusive forms) are added here by command ID.
+    /// Zone commands add their whole-object layer selector: exactly one of `layer` or `layers`
+    /// when adding, at most one when editing.
+    /// `pcb.tune_track_length` takes either `add_length_nm` alone or `target_length_nm` with
+    /// `target` (and optional `from`/`to`).
     fn parameter_schema(&self, omit: Option<&str>) -> Value {
         let included = || self.params.iter().filter(|p| Some(p.name) != omit);
         let mut params: Map<String, Value> = included()
@@ -1585,6 +1614,12 @@ impl Command {
             schema["if"] = json!({"required": ["recipe"]});
             schema["then"] = json!({"properties": {"configuration": {"type": "null"}}});
         }
+        if self.id == board::zones::ADD_ZONE {
+            schema["oneOf"] = board::zones::add_layer_selector();
+        }
+        if self.id == board::zones::SET_ZONE {
+            schema["not"] = board::zones::set_layer_selector();
+        }
         if self.id == no_connect::SET {
             schema["oneOf"] = json!([{"required":["target"]}, {"required":["targets"]}]);
         }
@@ -1605,6 +1640,16 @@ impl Command {
         if self.id == ADD_TRACKS {
             schema["if"] = json!({"required":["segment_widths_nm"]});
             schema["then"] = board::track::segment_width_arity_schema();
+        }
+        if self.id == TUNE_TRACK_LENGTH {
+            // An added length alone, or a target length with the net (and optional pads) it measures.
+            let measurement = ["target_length_nm", "target", "from", "to"].map(|key| json!({"required": [key]}));
+            schema["oneOf"] = json!([
+                {"required": ["add_length_nm"], "not": {"anyOf": measurement}},
+                {"required": ["target_length_nm", "target"], "not": {"required": ["add_length_nm"]}}
+            ]);
+            // A measured span names both pads or neither.
+            schema["dependentRequired"] = json!({"from": ["to"], "to": ["from"]});
         }
         schema
     }
@@ -3126,11 +3171,17 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::zones::ADD_ZONE,
         title: "Add Zone",
-        summary: "Add an authored copper-zone outline without fill; derived net promotion shares one undo step. Returns the new zone ID as `zone_id`.",
+        summary: "Add an authored copper-zone outline without fill on one copper layer (`layer`) or several (`layers`); derived net promotion shares one undo step. Returns the new zone ID as `zone_id`.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
-            Param { name: "layer", required: true, summary: "Copper layer UUID", kind: ParamKind::DrawingId },
+            Param { name: "layer", required: false, summary: "Copper layer UUID; give layer or layers", kind: ParamKind::DrawingId },
+            Param {
+                name: "layers",
+                required: false,
+                summary: "Copper layer UUIDs to fill the one outline on; give layer or layers",
+                kind: ParamKind::ZoneLayers,
+            },
             Param { name: "points", required: true, summary: "3–256 simple polygon vertices; closure is implicit", kind: ParamKind::ZonePoints },
             Param { name: "holes", required: false, summary: "Separate enclosed polygons to leave free of zone copper", kind: ParamKind::ZoneHoles },
             Param { name: "net", required: false, summary: "Registered net UUID; choose net or target", kind: ParamKind::DrawingId },
@@ -3141,12 +3192,23 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::zones::SET_ZONE,
         title: "Edit Zone",
-        summary: "Edit one zone's authored outline, layer, net or complete settings. No fill is created.",
+        summary: "Edit one zone's authored outline, copper layers, net or complete settings. No fill is created.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
             Param { name: "zone", required: true, summary: "Zone UUID from inspection", kind: ParamKind::DrawingId },
-            Param { name: "layer", required: false, summary: "Copper layer UUID", kind: ParamKind::DrawingId },
+            Param {
+                name: "layer",
+                required: false,
+                summary: "Replace the zone's layers with this one copper layer UUID",
+                kind: ParamKind::DrawingId,
+            },
+            Param {
+                name: "layers",
+                required: false,
+                summary: "Replace the zone's layers with these copper layer UUIDs",
+                kind: ParamKind::ZoneLayers,
+            },
             Param { name: "points", required: false, summary: "Replacement simple polygon vertices", kind: ParamKind::ZonePoints },
             Param { name: "holes", required: false, summary: "Separate enclosed polygons to leave free of zone copper", kind: ParamKind::ZoneHoles },
             Param { name: "net", required: false, summary: "Registered net UUID", kind: ParamKind::DrawingId },
@@ -3524,6 +3586,85 @@ const CATALOG: &[Command] = &[
                 name: "dry_run",
                 required: false,
                 summary: "Validate and report the replacement without changing revision or history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
+        id: TUNE_TRACK_LENGTH,
+        title: "Tune Track Length",
+        summary: "Replace one straight track segment with a meander of 45-degree corners that adds a set length, or brings a net or a pad-to-pad path (measured as pcb.measure_routes does) to a target length, in one undo step through pcb.replace_track_path. Refused with the board unchanged if the segment is too short, the length falls outside the amplitude limits, or a bump would come within clearance of other copper or the board edge. Reports the bumps, the length added and the remaining error; dry_run changes nothing.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "track", required: true, summary: "UUID of the straight track segment to tune", kind: ParamKind::TrackId },
+            Param {
+                name: "add_length_nm",
+                required: false,
+                summary: "Centerline length to add in integer nanometers; give this or target_length_nm",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "target_length_nm",
+                required: false,
+                summary: "Routed length to reach in integer nanometers, for the net in target or between from and to; give this or add_length_nm",
+                kind: ParamKind::RuleLength,
+            },
+            Param { name: "target", required: false, summary: "Scoped net target whose length target_length_nm sets", kind: ParamKind::ClassTarget },
+            Param { name: "from", required: false, summary: "Pad the measured path starts at; give with to", kind: ParamKind::PadAddress },
+            Param { name: "to", required: false, summary: "Pad the measured path ends at; give with from", kind: ParamKind::PadAddress },
+            Param {
+                name: "amplitude_max_nm",
+                required: true,
+                summary: "Largest bump height, segment centerline to bump centerline, in integer nanometers; a cap for the spread layout",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "amplitude_min_nm",
+                required: false,
+                summary: "Smallest bump height; omitted, and never less than, width plus spacing plus one corner cut",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "from_nm",
+                required: false,
+                summary: "Distance along the segment from its start point before which no bump begins; omitted is 0",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "to_nm",
+                required: false,
+                summary: "Distance along the segment from its start point after which no bump ends, above from_nm; omitted is the segment's end",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "spacing_nm",
+                required: false,
+                summary: "Edge-to-edge gap between parallel parts of the meander; omitted uses the larger of the clearance rule between the track's net and itself and three track widths",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "chamfer_nm",
+                required: false,
+                summary: "Length of each 45-degree corner cut along its legs, 1 nm to half of width plus spacing; omitted uses half",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "side",
+                required: false,
+                summary: "Side bumps rise on, looking along the segment from its start point to its end point on screen (y down): left (default), right or both alternating, starting left. A segment drawn left to right has left above it",
+                kind: ParamKind::MeanderSide,
+            },
+            Param {
+                name: "layout",
+                required: false,
+                summary: "spread (default): the lowest amplitude that reaches the length, bumps spread along the segment; packed: the fewest bumps up to amplitude_max_nm, packed in the middle",
+                kind: ParamKind::MeanderLayout,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Plan, check and report the meander without changing revision or history",
                 kind: ParamKind::Flag,
             },
         ],
@@ -5663,6 +5804,7 @@ impl Session {
             | MOVE_TRACKS
             | RESHAPE_TRACKS
             | REPLACE_TRACK_PATH
+            | TUNE_TRACK_LENGTH
             | MERGE_TRACKS
             | SET_TRACK_WIDTH
             | SET_VIA_NET
@@ -6119,6 +6261,10 @@ impl Session {
         if id == REPLACE_TRACK_PATH {
             return self.replace_track_path(params);
         }
+        if id == TUNE_TRACK_LENGTH {
+            self.validate_project_command(id, params)?;
+            return self.tune_track_length(params);
+        }
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
         }
@@ -6328,7 +6474,8 @@ impl Session {
     /// validation, except for `pcb.plan_route`.
     /// A command that advances the revision is reported to the edit observer once it has
     /// been adopted; failures, no-ops and queries are not reported. Copper commands report
-    /// from their prepared publication path, which also serves direct prepared commits.
+    /// from their prepared publication path, which also serves direct prepared commits;
+    /// `pcb.tune_track_length` is reported once, as the `pcb.replace_track_path` it commits.
     /// Board cut checks the encoded clipboard limit even though only the revision is returned.
     pub fn apply(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
         if id == SET_BOARD_SETUP {
@@ -6372,6 +6519,7 @@ impl Session {
         }
         let before = self.revision;
         let revision = self.apply_command(id, params)?;
+        // Copper edits, a length tuning included, report from their prepared publication path.
         if revision != before && !board::track::preparation::can_prepare_copper_edit(id, params) {
             self.report_committed(id, params);
         }
@@ -6630,6 +6778,7 @@ impl Session {
                 | MOVE_TRACKS
                 | RESHAPE_TRACKS
                 | REPLACE_TRACK_PATH
+                | TUNE_TRACK_LENGTH
                 | MERGE_TRACKS
                 | SET_TRACK_WIDTH
                 | SET_VIA_NET
@@ -7133,6 +7282,10 @@ impl Session {
             REMOVE_STITCH_GROUP => self.remove_stitch_group(params)?,
             REPLACE_TRACK_PATH => {
                 self.replace_track_path(params)?;
+            }
+            TUNE_TRACK_LENGTH => {
+                self.validate_project_command(id, params)?;
+                self.tune_track_length(params)?;
             }
             UNROUTE_CONNECTION => {
                 self.unroute_connection(params)?;

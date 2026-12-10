@@ -7,9 +7,10 @@ use crate::{
         track::tests::{routed_fixture, view},
     },
     persistence::{
-        BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, CURRENT_BOARD_FORMAT, FILLED_DRAWING_BOARD_FORMAT, LOCAL_NETS_BOARD_FORMAT, PAD_OVERRIDE_BOARD_FORMAT,
-        POUR_KEEPOUT_BOARD_FORMAT, STITCH_GROUP_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT,
-        decode_documents, encode_documents, has_current_write_formats,
+        BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, CURRENT_BOARD_FORMAT, FILLED_DRAWING_BOARD_FORMAT, LOCAL_NETS_BOARD_FORMAT,
+        MATCHING_MULTI_LAYER_BOARD_FORMAT, MULTI_LAYER_ZONE_BOARD_FORMAT, PAD_OVERRIDE_BOARD_FORMAT, POUR_KEEPOUT_BOARD_FORMAT,
+        STITCH_GROUP_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT, decode_documents,
+        encode_documents, has_current_write_formats,
     },
     schematic::Point,
 };
@@ -272,6 +273,47 @@ fn stitch_groups_coexist_with_zone_holes() {
     assert_eq!(board_document(&after_remove).1["format"], ZONE_HOLES_BOARD_FORMAT);
 }
 
+/// Format 77 carries stitch groups together with a format 70 zone on several copper layers, and
+/// steps back down to 70 when the last stitch group is cleared or removed.
+#[test]
+fn stitch_groups_coexist_with_multi_layer_zones() {
+    let mut s = routed_fixture();
+    let vias = place_vias(&mut s, 2, 0);
+    let group = Uuid::from_u128(0x7077);
+    let copper: Vec<Uuid> =
+        view(&s).layers().into_iter().filter(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper).map(|layer| layer.id).collect();
+    assert!(copper.len() >= 2);
+    let nets = s.project().unwrap().inspect_net_registry().unwrap();
+    let outer = [[0, 0], [10_000_000, 0], [10_000_000, 10_000_000], [0, 10_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    run(
+        &mut s,
+        crate::board::zones::ADD_ZONE,
+        json!({"layers": copper, "points": outer, "target": {"kind": "derived", "anchor": nets["nets"][0]["anchor"]}}),
+    )
+    .unwrap();
+    let with_multi_layer = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&with_multi_layer).1["format"], MULTI_LAYER_ZONE_BOARD_FORMAT);
+
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group})).unwrap();
+    let combined = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&combined).1["format"], STITCH_GROUP_BOARD_FORMAT);
+    assert!(has_current_write_formats(&combined, &s.snapshot().unwrap()));
+    let reopened = decode_documents(&combined).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), combined);
+    assert!(reopened.board.zones.iter().any(|zone| zone.layers.len() > 1));
+
+    s.open_snapshot(reopened);
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": true})).unwrap();
+    let stepped_down = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&stepped_down).1["format"], MULTI_LAYER_ZONE_BOARD_FORMAT);
+    assert_eq!(stepped_down, with_multi_layer);
+
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group})).unwrap();
+    run(&mut s, REMOVE_STITCH_GROUP, json!({"group": group})).unwrap();
+    let after_remove = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&after_remove).1["format"], MULTI_LAYER_ZONE_BOARD_FORMAT);
+}
+
 /// Format 77 carries stitch groups together with format 64 copper-pour keepouts, and steps back
 /// down to 64 when the last stitch group is cleared or removed.
 #[test]
@@ -416,6 +458,8 @@ fn decode_refuses_groups_outside_their_format() {
         LOCAL_NETS_BOARD_FORMAT,
         WINDOWED_PASTE_BOARD_FORMAT,
         VIA_PROTECTION_BOARD_FORMAT,
+        MULTI_LAYER_ZONE_BOARD_FORMAT,
+        MATCHING_MULTI_LAYER_BOARD_FORMAT,
     ] {
         let mut smuggled = value.clone();
         smuggled["format"] = json!(format);
