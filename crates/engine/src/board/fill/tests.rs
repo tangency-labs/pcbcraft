@@ -1777,7 +1777,11 @@ fn clearance_cuts_tangent_to_another_boundary_subtract() {
             if name != "cut below" {
                 assert_eq!(found.contains(beside).unwrap(), Some(true), "{name} at {line}");
             }
-            let cut_area: f64 = cutters.iter().map(|cut| cut.area().unwrap().value_nm2).sum();
+            // The cut below contains the whole circle except a cap at most 4 nm high above the
+            // line (well inside the 1e7 nm² tolerance), so only its rectangle removes area;
+            // summing both would count the overlap twice.
+            let removing = if name == "cut below" { &cutters[..1] } else { &cutters[..] };
+            let cut_area: f64 = removing.iter().map(|cut| cut.area().unwrap().value_nm2).sum();
             let perimeter = 2. * std::f64::consts::PI * radius as f64 + 2. * (5_400_000. + 4_000_000.);
             let expected = stock.area().unwrap().value_nm2 - cut_area;
             let found_area = found.area().unwrap().value_nm2;
