@@ -1803,7 +1803,13 @@ fn existing_fixtures_import_byte_identical() {
         return;
     }
     let recorded = std::fs::read_to_string(record).unwrap_or_default();
-    assert_eq!(recorded, found, "record the reference with PCBCRAFT_BLESS_IMPORT_DIGESTS=1 on the code before #1029");
+    // `notes-kicad10.kicad_sch` was re-recorded when imported notes kept their line breaks
+    // (#897), so code before #1029 no longer reproduces that one digest.
+    assert_eq!(
+        recorded, found,
+        "record the reference with PCBCRAFT_BLESS_IMPORT_DIGESTS=1 on the code before #1029, \
+         except notes-kicad10.kicad_sch, which is recorded on the code after #897's multi-line notes"
+    );
 }
 
 /// Each sheet of a hierarchy is checked even after one is refused, so one refusal names every
