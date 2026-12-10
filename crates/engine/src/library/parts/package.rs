@@ -18,6 +18,12 @@ pub const MAX_MAP_REVIEW_FINDINGS: usize = 200;
 /// so it always fits when it is named alone.
 pub const MAX_MAP_REVIEW_INVENTORY_ENTRIES: usize = MAX_PADS + MAX_TERMINALS + MAX_PADS;
 
+/// Longest terminal or pad ID, in bytes, that a package-map review copies into its inventories
+/// and findings. Valid pin numbers are 1 to 8 characters; a longer ID up to this size is still
+/// reviewed and reported as a finding, and a draft holding a longer one is refused, so every
+/// inventory entry and finding copies a bounded ID.
+pub const MAX_MAP_REVIEW_ID_BYTES: usize = 64;
+
 /// Category of one finding produced while reviewing a package's terminal-to-pad map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

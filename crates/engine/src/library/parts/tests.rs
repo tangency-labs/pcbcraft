@@ -881,8 +881,9 @@ fn package_map_review_bga_1024_done_test() {
     assert_eq!(session.revision(), revision);
 }
 
-/// A draft over the part package limit, and a named draft package whose assigned pads overrun
-/// the inventory budget, are refused before any review or inventory is built.
+/// A draft over the part package limit, a named draft package whose assigned pads overrun the
+/// inventory budget, and a draft with a terminal or pad ID over the review ID limit are refused
+/// before any review or inventory is built.
 #[test]
 fn review_package_map_refuses_oversized_drafts() {
     use crate::{CommandError, library::sources::REVIEW_PACKAGE_MAP};
@@ -921,6 +922,36 @@ fn review_package_map_refuses_oversized_drafts() {
             if message.starts_with("Package 0603 needs ") && message.ends_with(&format!("the limit is {MAX_MAP_REVIEW_INVENTORY_ENTRIES}."))),
         "{refused:?}"
     );
+
+    // A terminal or pad ID at the review ID limit is reviewed and reported as a finding; one byte
+    // more, as a mapping key, a mapped pad or an unconnected pad, refuses the draft before its IDs
+    // are copied into any pad row or finding, with or without `package`.
+    let at_id_limit = "T".repeat(MAX_MAP_REVIEW_ID_BYTES);
+    let mut long_ok = part.clone();
+    long_ok.packages.get_mut("0603").unwrap().mapping.insert(at_id_limit.clone(), vec!["1".into()]);
+    let reviewed = session.execute(REVIEW_PACKAGE_MAP, &json!({"record": &long_ok, "package": "0603"})).unwrap();
+    let findings = reviewed["packages"][0]["review"]["findings"].as_array().unwrap();
+    assert!(findings.iter().any(|finding| finding["kind"] == "invalid_package" && finding["terminal"] == at_id_limit.as_str()), "{findings:?}");
+    let over = "T".repeat(MAX_MAP_REVIEW_ID_BYTES + 1);
+    let expected = format!(
+        "Package 0603 has a terminal or pad ID of {} bytes; review IDs of at most {MAX_MAP_REVIEW_ID_BYTES} bytes (pin numbers are 1 to 8 characters).",
+        MAX_MAP_REVIEW_ID_BYTES + 1
+    );
+    let edits: [fn(&mut Package, String); 3] = [
+        |package, id| {
+            package.mapping.insert(id, vec!["1".into()]);
+        },
+        |package, id| package.mapping.get_mut("1").unwrap().push(id),
+        |package, id| package.unconnected_pads.push(id),
+    ];
+    for edit in edits {
+        let mut long = part.clone();
+        edit(long.packages.get_mut("0603").unwrap(), over.clone());
+        for selector in [json!({"record": &long}), json!({"record": &long, "package": "0603"})] {
+            let refused = session.execute(REVIEW_PACKAGE_MAP, &selector);
+            assert!(matches!(&refused, Err(CommandError::InvalidParams(message)) if message == &expected), "{refused:?}");
+        }
+    }
     assert_eq!(session.revision(), revision);
 }
 

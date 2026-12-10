@@ -218,7 +218,7 @@ pub(crate) const COMMANDS: [Command; 19] = [
     Command {
         id: REVIEW_PACKAGE_MAP,
         title: "Review part package map",
-        summary: "Review a part's package terminal-to-pad maps. Inspects every pad and terminal of a loaded part or draft in natural order with one bounded findings list per package. A draft holds at most 64 packages, and the selected packages share one inventory budget; name `package` to review a large package alone. Read-only; no project edit or undo step.",
+        summary: "Review a part's package terminal-to-pad maps. Inspects every pad and terminal of a loaded part or draft in natural order with one bounded findings list per package. A draft holds at most 64 packages with terminal and pad IDs of at most 64 bytes, and the selected packages share one inventory budget; name `package` to review a large package alone. Read-only; no project edit or undo step.",
         params: &[
             Param {
                 name: "library",
@@ -1019,11 +1019,17 @@ impl Catalog {
     ///
     /// The part may hold at most [`super::check::MAX_PACKAGES`] packages, the draft limit, and the
     /// selected packages together may cost at most [`super::parts::MAX_MAP_REVIEW_INVENTORY_ENTRIES`]
-    /// inventory entries (footprint pads, symbol terminals and assigned pad entries). Both limits
-    /// are checked before any review or inventory is built; an all-packages request over the budget
-    /// is refused and names the `package` selector, under which one valid 1,024-pad package fits.
+    /// inventory entries (footprint pads, symbol terminals and assigned pad entries), and every
+    /// terminal and pad ID of a selected package's map is at most
+    /// [`super::parts::MAX_MAP_REVIEW_ID_BYTES`] bytes, so the entries and findings built from
+    /// those IDs are bounded in size as well as in number. These limits are checked before any
+    /// review or inventory is built; an all-packages request over the budget is refused and names
+    /// the `package` selector, under which one valid 1,024-pad package fits.
     pub fn review_part_packages(&self, part: &PartDefinition, package_filter: Option<&str>) -> Result<Value, CommandError> {
-        use super::{check::MAX_PACKAGES, parts::MAX_MAP_REVIEW_INVENTORY_ENTRIES};
+        use super::{
+            check::MAX_PACKAGES,
+            parts::{MAX_MAP_REVIEW_ID_BYTES, MAX_MAP_REVIEW_INVENTORY_ENTRIES},
+        };
         if part.packages.len() > MAX_PACKAGES {
             return Err(CommandError::InvalidParams(format!(
                 "A part supports at most {MAX_PACKAGES} packages, not {}; review a smaller draft.",
@@ -1046,6 +1052,19 @@ impl Catalog {
         let terminal_count = symbol.as_ref().map_or(0, |symbol| symbol.pins.len());
         let mut cost = 0usize;
         for (pkg_id, package) in selected {
+            let longest = package
+                .mapping
+                .iter()
+                .flat_map(|(terminal, pads)| std::iter::once(terminal).chain(pads))
+                .chain(&package.unconnected_pads)
+                .map(String::len)
+                .max()
+                .unwrap_or(0);
+            if longest > MAX_MAP_REVIEW_ID_BYTES {
+                return Err(CommandError::InvalidParams(format!(
+                    "Package {pkg_id} has a terminal or pad ID of {longest} bytes; review IDs of at most {MAX_MAP_REVIEW_ID_BYTES} bytes (pin numbers are 1 to 8 characters)."
+                )));
+            }
             let footprint = self
                 .exact(&package.footprint, Kind::Footprint)
                 .and_then(|item| item.footprint().ok_or_else(|| "Expected a footprint record.".to_owned()))

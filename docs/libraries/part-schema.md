@@ -220,8 +220,13 @@ schema states the two forms as a `oneOf`. The reply is bounded before any
 inventory is built: a draft holds at most 64 packages, as on save, and the
 selected packages together may cost at most 3,072 inventory entries (footprint
 pads, symbol terminals and assigned pad entries), what one package at the
-1,024-pad and 1,024-terminal limits needs. A review of every package over that
-budget is refused and asks for one `package`, which reviews it alone. Save-time validation continues to enforce the complete mapping contract
+1,024-pad and 1,024-terminal limits needs. Every terminal and pad ID in a
+selected package's map may be at most 64 bytes: a longer ID than a valid 1 to
+8 character pin number is still reported as a finding up to that size, and a
+draft with a longer one is refused, so the pad and terminal rows and the
+findings that copy those IDs are bounded in size as well as in number. A review
+of every package over the budget is refused and asks for one `package`, which
+reviews it alone. Save-time validation continues to enforce the complete mapping contract
 without changing its existing error messages.
 
 Physical assignments preserve a single-pad string or a multi-pad array per

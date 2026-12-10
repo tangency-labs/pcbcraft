@@ -23,7 +23,10 @@ mod value;
 pub use category::{Category, CategoryBinding, Field, FieldType, field_id};
 pub(crate) use definition::PartFormatError;
 pub use definition::{PartDefinition, PartLink};
-pub use package::{MAX_MAP_REVIEW_FINDINGS, MAX_MAP_REVIEW_INVENTORY_ENTRIES, Package, PackageMapFinding, PackageMapFindingKind, PackageMapReview};
+pub use package::{
+    MAX_MAP_REVIEW_FINDINGS, MAX_MAP_REVIEW_ID_BYTES, MAX_MAP_REVIEW_INVENTORY_ENTRIES, Package, PackageMapFinding, PackageMapFindingKind,
+    PackageMapReview,
+};
 pub use quantity::{Quantity, decimal, display_quantity};
 pub use reference::Reference;
 pub use supply_range::SupplyRange;
