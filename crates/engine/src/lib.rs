@@ -7254,6 +7254,11 @@ impl Session {
             board::clipboard::COPY => {
                 self.copy_board(params)?;
             }
+            // A contact-preserving copper-only move publishes through the same prepared copper
+            // job as the canvas release, so its observer report comes from that commit.
+            board::movement::MOVE_ITEMS if board::track::preparation::can_prepare_copper_edit(id, params) => {
+                self.edit_tracks(id, params)?;
+            }
             board::movement::MOVE_ITEMS => self.move_board_items(params)?,
             board::clipboard::DELETE => self.delete_board_items(params)?,
             board::clipboard::PASTE => self.paste_board(params)?,

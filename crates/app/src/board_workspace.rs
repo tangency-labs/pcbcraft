@@ -1127,6 +1127,8 @@ impl PcbApp {
                 && let Some(target) = self.views.active.board.target
             {
                 edit.params["board"] = serde_json::json!(target.board);
+                // Every canvas copper edit, including a contact-preserving `pcb.move_items`, is
+                // validated on the copper worker and published only if its source is still current.
                 self.prepare_canvas_copper(edit);
             }
             if let Some(placement) = pick.placement
