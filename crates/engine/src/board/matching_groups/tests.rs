@@ -489,6 +489,92 @@ fn zone_minimum_width_with_solder_mask_entries_writes_format_75() {
     assert_eq!(save(&session), masked_only);
 }
 
+/// A zone on three of four copper layers (front, one inner and back) with a minimum width saves
+/// as format 75 with the width and every selected layer, and reopens to the same zone and
+/// bytes. Formats 69 and 70 refuse that board, and format 75 refuses a minimum width with
+/// nothing that needs it. Clearing the width writes format 70 and returning the zone to one
+/// layer writes format 69, each with the bytes of the board that only had that feature;
+/// restoring both brings back the format 75 bytes. A matching group keeps format 75, which
+/// format 79 then refuses for its width, and clearing the width writes format 79.
+#[test]
+fn zone_minimum_width_on_a_multi_layer_zone_saves_as_format_75() {
+    use crate::board::zones::{ADD_ZONE, Connection, Options, SET_ZONE};
+    let (mut session, nets, _) = board_with_nets(2);
+    apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":4}));
+    let copper: Vec<Uuid> = crate::board::track::tests::view(&session)
+        .setup()
+        .unwrap()
+        .layers()
+        .iter()
+        .filter(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper)
+        .map(|layer| layer.id)
+        .collect();
+    assert_eq!(copper.len(), 4);
+    let [front, back] = crate::board::track::tests::copper_layers(&session)[..] else { panic!("front and back copper") };
+    let inner = copper.iter().copied().find(|layer| ![front, back].contains(layer)).unwrap();
+    let mut layers = vec![front, inner, back];
+    layers.sort();
+    let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":5_000_000,"y_nm":0},{"x_nm":5_000_000,"y_nm":5_000_000},{"x_nm":0,"y_nm":5_000_000}]);
+    let solid = Options { connection: Connection::Solid, ..Options::default() };
+    let narrowed = Options { min_width_nm: 150_000, ..solid.clone() };
+    let format = |documents: &Documents| serde_json::from_str::<Value>(&board_text(documents)).unwrap()["format"].clone();
+    apply(&mut session, ADD_ZONE, json!({"layer":front,"net":nets[0],"points":points,"options":narrowed}));
+    let zone = session.project().unwrap().board.zones[0].id;
+    let single = save(&session);
+    assert_eq!(format(&single), "pcbcraft-board/69");
+    apply(&mut session, SET_ZONE, json!({"zone":zone,"layers":layers,"options":solid}));
+    let layered = save(&session);
+    assert_eq!(format(&layered), "pcbcraft-board/70");
+
+    apply(&mut session, SET_ZONE, json!({"zone":zone,"options":narrowed}));
+    let saved = save(&session);
+    let board: Value = serde_json::from_str(&board_text(&saved)).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/75");
+    assert_eq!(board["zones"][0]["layers"], json!(layers));
+    assert!(board["zones"][0].get("layer").is_none());
+    assert_eq!(board["zones"][0]["options"]["min_width_nm"], 150_000);
+    assert!(board.get("matching_groups").is_none());
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.board.zones[0].layers, layers);
+    assert_eq!(reopened.board.zones[0].options.min_width_nm, 150_000);
+    let mut reopened_session = Session::default();
+    reopened_session.open_snapshot(reopened);
+    assert_eq!(save(&reopened_session), saved);
+
+    let path = test_board_path(&saved);
+    let header = |documents: &Documents, old: &str, new: &str| {
+        let mut documents = documents.clone();
+        let text = board_text(&documents).replacen(old, new, 1);
+        documents.insert(path.clone(), text.into_bytes());
+        decode_documents(&documents).err().unwrap()
+    };
+    assert!(header(&saved, "pcbcraft-board/75", "pcbcraft-board/69").contains("layers list requires board format 70, 75 or 79"));
+    assert!(header(&saved, "pcbcraft-board/75", "pcbcraft-board/70").contains("minimum width requires board format 69 or 75"));
+    assert!(
+        header(&single, "pcbcraft-board/69", "pcbcraft-board/75")
+            .contains("format 75 requires matching_groups, a solder mask entry or a zone on several copper layers")
+    );
+
+    apply(&mut session, SET_ZONE, json!({"zone":zone,"options":solid}));
+    assert_eq!(save(&session), layered);
+    apply(&mut session, SET_ZONE, json!({"zone":zone,"layer":front,"options":narrowed}));
+    assert_eq!(save(&session), single);
+    apply(&mut session, SET_ZONE, json!({"zone":zone,"layers":layers}));
+    assert_eq!(save(&session), saved);
+
+    session.execute(CREATE, &group(&session, &nets)).unwrap();
+    let grouped = save(&session);
+    let board: Value = serde_json::from_str(&board_text(&grouped)).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/75");
+    assert_eq!(board["zones"][0]["layers"], json!(layers));
+    assert_eq!(board["zones"][0]["options"]["min_width_nm"], 150_000);
+    assert_eq!(board["matching_groups"].as_array().unwrap().len(), 1);
+    assert_eq!(encode_documents(decode_documents(&grouped).unwrap()).unwrap(), grouped);
+    assert!(header(&grouped, "pcbcraft-board/75", "pcbcraft-board/79").contains("minimum width requires board format 69 or 75"));
+    apply(&mut session, SET_ZONE, json!({"zone":zone,"options":solid}));
+    assert_eq!(format(&save(&session)), "pcbcraft-board/79");
+}
+
 /// Groups require their introduced board header, and the reader refuses malformed saved records.
 #[test]
 fn reader_refuses_groups_under_older_headers_and_malformed_records() {
