@@ -126,7 +126,9 @@ maximums downward. The report includes per-property `sources`. Kinds are `short`
 `hole_to_copper` (only when the optional [drill-spacing rules](../pcb/board-rules.md#drill-spacing)
 are set), `unconnected`,
 `no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap`,
-`zone_fabrication` and `silkscreen_clearance`. A `silkscreen_unavailable` finding indicates that an opening could
+`zone_fabrication`, `silkscreen_clearance` and `mask_sliver` (only when the optional
+[minimum solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) is set). A
+`silkscreen_unavailable` or `mask_sliver_unavailable` finding indicates that an opening could
 not be resolved or measured. An `unconnected_unavailable` finding indicates that unrouted
 connections were not checked; its message gives the reason, such as a board with footprints
 but no [accepted connectivity](../pcb/board-ratsnest.md) yet (a board imported from KiCad,

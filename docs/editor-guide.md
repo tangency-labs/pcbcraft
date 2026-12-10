@@ -1156,7 +1156,10 @@ cut-out (the finding also names the cut-out drawing, and the same applies to non
 holes), copper within 0.3 mm of any
 edge, and overlapping footprint courtyards. When Board defaults set the optional
 [drill-spacing rules](pcb/board-rules.md#drill-spacing), it also reports holes too close
-to each other or to copper of another net. Courtyards on the same side are
+to each other or to copper of another net. With the optional
+[minimum solder mask sliver](pcb/board-rules.md#solder-mask-sliver) set, it reports
+neighbouring mask openings on one side that leave too narrow a strip of mask between
+them. Courtyards on the same side are
 compared by their actual rectangle and closed-polyline shapes after rotation and flip,
 so empty space between separate courtyard elements or inside a concave outline is free.
 Courtyards that only touch at an edge or corner pass; overlap and containment are

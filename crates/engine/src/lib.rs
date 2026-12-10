@@ -330,6 +330,7 @@ enum ParamKind {
     FindingCursor,
     BoardRules,
     HoleSpacing,
+    SolderMask,
     PlacementOrigin,
     TestPointTarget,
     PlacedPadProperties,
@@ -648,6 +649,7 @@ impl ParamKind {
             Self::BoardSide => json!({"type":"string","enum":["front","back"]}),
             Self::BoardRules => board::rules::schema(),
             Self::HoleSpacing => board::rules::hole_spacing_schema(),
+            Self::SolderMask => board::rules::solder_mask_schema(),
             Self::PlacementOrigin => board::origin::schema(),
             Self::TestPointTarget => board::test_points::target_schema(),
             Self::PlacedPadProperties => {
@@ -1272,6 +1274,8 @@ impl ParamKind {
             Self::BoardRules => Err("must contain complete board rule values or null to reset"),
             Self::HoleSpacing if serde_json::from_value::<board::rules::HoleSpacing>(value.clone()).is_ok_and(|s| s.validate().is_ok()) => Ok(()),
             Self::HoleSpacing => Err("must be an object of optional hole_to_hole_nm and hole_to_copper_nm lengths"),
+            Self::SolderMask if serde_json::from_value::<board::rules::SolderMask>(value.clone()).is_ok_and(|s| s.validate().is_ok()) => Ok(()),
+            Self::SolderMask => Err("must be an object with an optional min_mask_sliver_nm length"),
             Self::PlacementOrigin if board::origin::parse(value).is_ok() => Ok(()),
             Self::PlacementOrigin => Err("must be a board_zero, outline_lower_left or in-range point origin, or null to reset"),
             Self::PlacedPadProperties if board::padstack::valid_properties(value) => Ok(()),
@@ -3957,6 +3961,12 @@ const CATALOG: &[Command] = &[
                 summary: "Optional drill-spacing minimums hole_to_hole_nm and hole_to_copper_nm; an omitted field is unchecked. Omit the parameter to keep the saved ones",
                 kind: ParamKind::HoleSpacing,
             },
+            Param {
+                name: "solder_mask",
+                required: false,
+                summary: "Optional solder-mask minimum min_mask_sliver_nm; an omitted field is unchecked. Omit the parameter to keep the saved one",
+                kind: ParamKind::SolderMask,
+            },
         ],
     },
     Command {
@@ -4356,7 +4366,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: CHECK_DESIGN,
         title: "Check Design Rules",
-        summary: "Check PCB design rules. Checks include clearance, track width, annular ring, optional hole spacing, unrouted connections, outline, and courtyards. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
+        summary: "Check PCB design rules. Checks include clearance, track width, annular ring, optional hole spacing and solder mask slivers, unrouted connections, outline, and courtyards. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
         params: &[
             BOARD,
             Param {
@@ -4436,6 +4446,12 @@ const CATALOG: &[Command] = &[
                 name: "hole_to_copper_nm",
                 required: false,
                 summary: "Request-local minimum drill edge to other-net copper distance on every copper layer; unchecked unless given here or saved, and cannot weaken a saved value",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "min_mask_sliver_nm",
+                required: false,
+                summary: "Request-local minimum strip of solder mask between two plotted openings on one face; unchecked unless given here or saved, and cannot weaken a saved value",
                 kind: ParamKind::RuleLength,
             },
         ],

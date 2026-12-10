@@ -61,7 +61,8 @@ default or `null`.
 The mask Gerber files open a via at its pad diameter only on a face that its
 effective protection leaves uncovered: both faces for `open`, the bottom for
 `tented_top` and the top for `tented_bottom`. Copper, paste and drill files do
-not change.
+not change. The optional [minimum solder mask sliver](board-rules.md#solder-mask-sliver)
+measures these same via openings.
 
 When the drill files are selected and at least one via has an effective
 protection, the package also contains `<stem>-Via-Protection.csv`:

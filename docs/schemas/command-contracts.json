@@ -9112,6 +9112,11 @@
             "minimum": 0,
             "type": "integer"
           },
+          "min_mask_sliver_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
           "min_track_width_nm": {
             "maximum": 987300000,
             "minimum": 0,
@@ -20083,6 +20088,17 @@
                 "type": "object"
               }
             ]
+          },
+          "solder_mask": {
+            "additionalProperties": false,
+            "properties": {
+              "min_mask_sliver_nm": {
+                "maximum": 987300000,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
           }
         },
         "required": [

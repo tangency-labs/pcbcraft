@@ -2197,6 +2197,52 @@ fn named_board_defaults_edit_optional_hole_rules() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// The optional solder mask sliver field publishes a named handle beside the drill-spacing
+/// rows, applies through the shared command, and an emptied field leaves it unchecked (#1217).
+#[test]
+fn named_board_defaults_edit_mask_sliver_rule() {
+    use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, persistence::encode_documents};
+
+    let mut h = ready_board();
+    let view = h.state().views.active.id().0;
+    let session = &mut h.state_mut().session;
+    session
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
+    let board = session.project().unwrap().board_target().unwrap();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    h.run();
+    click_handle(&mut h, &format!("board_layers:{view}:setup"));
+    click_handle(&mut h, "board_setup:page:board_defaults");
+    let scope = format!("board_rules:{view}:{}", board.board);
+    let builtin = format!("{scope}:builtin");
+    click_handle(&mut h, &builtin);
+    command(&mut h, "ui.scroll", json!({"window":0,"target":{"handle":builtin},"delta_x":0,"delta_y":-2000})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    let sliver = format!("{scope}:min_mask_sliver_nm");
+    let targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":sliver})).unwrap();
+    assert!(targets["handles"].as_array().unwrap().iter().any(|row| row["name"] == sliver.as_str()), "{targets}");
+    replace_named_text(&mut h, &sliver, "0.1 mm");
+    click_handle(&mut h, "button:Apply board defaults");
+    let mask = || h.state().session.project().unwrap().board_view(board).unwrap().effective_rules().solder_mask.min_mask_sliver_nm;
+    assert_eq!(mask(), Some(100_000));
+
+    click_handle(&mut h, &sliver);
+    for (key, modifiers) in [("A", json!({"command":true})), ("Backspace", json!({}))] {
+        command(&mut h, "ui.key", json!({"window":0,"key":key,"modifiers":modifiers})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+    }
+    h.run();
+    click_handle(&mut h, "button:Apply board defaults");
+    assert_eq!(h.state().session.project().unwrap().board_view(board).unwrap().effective_rules().solder_mask.min_mask_sliver_nm, None);
+    click_handle(&mut h, "button:Cancel");
+    for _ in 0..2 {
+        h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+    }
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Rule page handles distinguish editable class fields, assignment targets and voltage owners.
 #[test]
 fn named_net_classes_create_and_assign_a_class() {

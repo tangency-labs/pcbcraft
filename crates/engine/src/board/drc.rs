@@ -8,7 +8,8 @@
 //! copper when the effective rules set them. Rule values resolve saved board defaults and bounded request-local
 //! overrides through the shared resolver. Results are deterministic, so the same board and rules
 //! give the same report. Analytic zone fill shares connectivity and spacing checks.
-//! Silkscreen clearance uses the plotted same-side solder-mask openings.
+//! Silkscreen clearance uses the plotted same-side solder-mask openings, and the optional
+//! minimum solder mask sliver measures the strips of mask left between those openings.
 use super::{
     clearance::{BoardGeometry, Object as Item},
     footprint_rule_area::{CopperKeepouts, Restriction},
@@ -255,6 +256,12 @@ pub enum Kind {
     SilkscreenClearance,
     /// A mask opening could not be resolved or measured.
     SilkscreenUnavailable,
+    /// Two plotted openings on one mask face leave a strip of mask narrower than the optional
+    /// minimum solder mask sliver, without overlapping or touching.
+    MaskSliver,
+    /// The optional solder mask sliver rule could not resolve or measure an opening, so the
+    /// check is incomplete.
+    MaskSliverUnavailable,
     RuleArea,
 }
 
@@ -298,6 +305,9 @@ pub struct Report {
     /// Drill-spacing minimums used by this check; omitted when neither is set.
     #[serde(skip_serializing_if = "super::rules::HoleSpacing::is_empty")]
     pub hole_spacing: super::rules::HoleSpacing,
+    /// Solder-mask minimums used by this check; omitted when none is set.
+    #[serde(skip_serializing_if = "super::rules::SolderMask::is_empty")]
+    pub solder_mask: super::rules::SolderMask,
     /// Per-property built-in, saved board-rule or request-local provenance.
     pub sources: BTreeMap<String, super::rules::Source>,
     /// Snapshot-local copper addresses refer to deduplicated class/origin/conflict reports.
@@ -384,7 +394,7 @@ impl Findings {
 
     /// Finish either checker with the advisory from its exact board snapshot. Both sections
     /// are bounded independently; the advisory cannot change native findings or authored state.
-    /// The effective drill-spacing rules are reported beside the board defaults.
+    /// The effective drill-spacing and solder-mask rules are reported beside the board defaults.
     /// The page lists at most `limit` retained findings, after skipping `offset` of them in
     /// offset mode, and names the next page's offset and cursor while findings remain. A page
     /// at or past the end lists nothing and has no next page. A page that names a fingerprint
@@ -399,6 +409,7 @@ impl Findings {
         Report {
             rules: effective.values,
             hole_spacing: effective.hole_spacing,
+            solder_mask: effective.solder_mask,
             sources: effective.sources,
             class_rules,
             violations: listed.into_iter().map(|(_, violation)| violation).collect(),
@@ -611,7 +622,7 @@ impl BoardView<'_> {
 
     /// Check this board against `rules`, counting every finding and listing the first
     /// [`MAX_LISTED`] in canonical order (kind, position, items).
-    /// The board's saved hole-spacing rules, if any, still apply.
+    /// The board's saved hole-spacing and solder-mask rules, if any, still apply.
     pub fn check_design(self, rules: Rules) -> Report {
         let mut effective = self.effective_rules();
         let supplied = json!(rules);
@@ -691,6 +702,8 @@ impl BoardView<'_> {
         }
         let mut silk = silk.finish(self, &mut found);
         while !silk.step(4096, &mut found) {}
+        let mut slivers = mask::SliverCheck::new(self, silk.into_openings(), &effective.solder_mask);
+        while !slivers.step(4096, &mut found) {}
         let mut drills = holes::HoleCheck::new(self, &geometry, holes, &effective.hole_spacing);
         while !drills.step(&geometry, 4096, &mut found) {}
 
@@ -1554,8 +1567,12 @@ pub(crate) mod short_tests;
 #[cfg(test)]
 mod hole_tests;
 
+#[cfg(test)]
+mod mask_tests;
+
 mod courtyard;
 mod holes;
+mod mask;
 pub(crate) mod placement;
 mod silkscreen;
 /// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.

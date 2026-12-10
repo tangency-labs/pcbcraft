@@ -1908,15 +1908,16 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::board::transform::ALIGN_FOOTPRINTS | crate::SET_FOOTPRINT_TRANSFORM => {
                 assert!(props.remove("dry_run").is_some());
             }
-            // Optional report paging (#276) and drill-spacing (#906) inputs; every other check
-            // field is unchanged.
+            // Optional report paging (#276), drill-spacing (#906) and solder mask sliver (#1217)
+            // inputs; every other check field is unchanged.
             crate::board::drc::CHECK_DESIGN => {
-                for field in ["offset", "after", "limit", "fingerprint", "hole_to_hole_nm", "hole_to_copper_nm"] {
+                for field in ["offset", "after", "limit", "fingerprint", "hole_to_hole_nm", "hole_to_copper_nm", "min_mask_sliver_nm"] {
                     assert!(props.remove(field).is_some(), "{field}");
                 }
             }
             crate::board::rules::SET_RULES => {
                 assert!(props.remove("hole_spacing").is_some());
+                assert!(props.remove("solder_mask").is_some());
             }
             board::fabrication::EXPORT_FABRICATION => {
                 assert!(props.remove("recipe").is_some());

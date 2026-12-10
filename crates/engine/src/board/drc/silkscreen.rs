@@ -11,9 +11,22 @@ use crate::board::{
 use std::{collections::BTreeSet, sync::Arc, vec::IntoIter};
 use uuid::Uuid;
 
-struct Shape {
-    item: Arc<str>,
-    contour: Contour,
+/// One plotted mask opening contour. `item` names the object for findings; `owner` is unique
+/// per opening-producing object (one pad, slot, mask graphic or drawing), so contours of one
+/// object can be told apart from those of another object with the same name.
+pub(super) struct Shape {
+    pub(super) item: Arc<str>,
+    pub(super) owner: usize,
+    pub(super) contour: Contour,
+}
+
+/// Openings on both mask faces after the silkscreen check, with the reasons an opening could
+/// not be resolved. The solder mask sliver check consumes them.
+pub(super) struct Openings {
+    /// Plotted openings of the front (0) and back (1) mask faces.
+    pub(super) faces: [Vec<Shape>; 2],
+    /// Why some opening is missing: a reason, a representative point and the named objects.
+    pub(super) incomplete: Vec<(String, Point, Vec<String>)>,
 }
 
 struct Ink {
@@ -28,8 +41,10 @@ pub(super) struct Capture {
     copper: [Option<Uuid>; 2],
     unresolved_pad: Option<Point>,
     openings: [Vec<Shape>; 2],
+    /// Owner identity handed to the next opening-producing object.
+    owners: usize,
     ink: Vec<Ink>,
-    errors: Vec<Violation>,
+    errors: Vec<(String, Point, Vec<String>)>,
 }
 
 /// Front and back have independent mask openings even when the copper belongs to one pad.
@@ -57,7 +72,13 @@ impl Capture {
     pub(super) fn new(view: BoardView<'_>) -> Self {
         let layers = view.layers();
         let copper = view.setup().map_or([None; 2], aperture_copper_faces);
-        Self { layers, copper, unresolved_pad: None, openings: [Vec::new(), Vec::new()], ink: Vec::new(), errors: Vec::new() }
+        Self { layers, copper, unresolved_pad: None, openings: [Vec::new(), Vec::new()], owners: 0, ink: Vec::new(), errors: Vec::new() }
+    }
+
+    /// Allocate a fresh owner identity for the next opening-producing object.
+    fn owner(&mut self) -> usize {
+        self.owners += 1;
+        self.owners
     }
 
     /// Append one placed footprint's pad apertures, explicit mask artwork, and full legend.
@@ -75,13 +96,15 @@ impl Capture {
                 continue;
             }
             if let Some(error) = pad.aperture_error() {
-                self.errors.push(unavailable(error, pad.center, vec![format!("{}:{}", footprint.id, pad.number)]));
+                self.errors.push((error.into(), pad.center, vec![format!("{}:{}", footprint.id, pad.number)]));
                 continue;
             }
+            let owner = self.owner();
             for side in [Side::Front, Side::Back] {
                 let index = face(side);
                 if let Some(land) = pad.solder_mask_opening(side, self.copper[index]) {
-                    self.openings[index].push(Shape { item: Arc::from(format!("{}:{}", footprint.id, pad.number)), contour: land.contour() });
+                    let item = Arc::from(format!("{}:{}", footprint.id, pad.number));
+                    self.openings[index].push(Shape { item, owner, contour: land.contour() });
                 }
             }
         }
@@ -93,7 +116,8 @@ impl Capture {
             };
             let mut shapes = Vec::new();
             artwork(&mut shapes, &graphic.points, graphic.closed, !graphic.triangles.is_empty(), Some(graphic.stroke_nm));
-            Self::openings(&mut self.openings[face(side)], &footprint.id, shapes);
+            let owner = self.owner();
+            Self::openings(&mut self.openings[face(side)], &footprint.id, owner, shapes);
         }
         let board = &view.project().board;
         let raw = view.placement(&footprint.id);
@@ -101,10 +125,12 @@ impl Capture {
             for (index, slot) in definition.mechanical_slots.iter().enumerate() {
                 let Some(placed) = slot.resolve(raw.point(slot.center), raw.rotation, raw.bottom) else { continue };
                 let [a, b] = placed.cap_centres();
+                let owner = self.owner();
                 for (side, enabled) in [(usize::from(raw.bottom), slot.mounting_mask), (usize::from(!raw.bottom), slot.opposite_mask)] {
                     if enabled {
                         self.openings[side].push(Shape {
                             item: Arc::from(format!("{}:slot:{}", footprint.id, index + 1)),
+                            owner,
                             contour: Contour::capsule(a, b, placed.width_nm() as f64 / 2.),
                         });
                     }
@@ -113,12 +139,15 @@ impl Capture {
         }
     }
 
-    fn openings(to: &mut Vec<Shape>, item: &str, contours: Vec<Contour>) {
+    /// Append every contour of one opening-producing object under one name and owner.
+    fn openings(to: &mut Vec<Shape>, item: &str, owner: usize, contours: Vec<Contour>) {
         let item = Arc::from(item);
-        to.extend(contours.into_iter().map(|contour| Shape { item: Arc::clone(&item), contour }));
+        to.extend(contours.into_iter().map(|contour| Shape { item: Arc::clone(&item), owner, contour }));
     }
 
     /// Append standalone legend and mask markings, then index only the opening envelopes.
+    /// Unresolved openings are reported as silkscreen findings only when there is legend to
+    /// check; they are retained for the solder mask sliver check either way.
     pub(super) fn finish(mut self, view: BoardView<'_>, found: &mut Findings) -> Check {
         for drawing in view.drawings() {
             let Some(layer) = self.layers.iter().find(|layer| layer.id == drawing.layer) else { continue };
@@ -140,21 +169,31 @@ impl Capture {
             }
             let id = drawing.id.to_string();
             if layer.purpose == LayerPurpose::Mask {
-                Self::openings(&mut self.openings[side], &id, shapes);
+                let owner = self.owner();
+                Self::openings(&mut self.openings[side], &id, owner, shapes);
             } else {
                 self.ink.push(Ink { item: Arc::from(id), side, strokes: shapes });
             }
         }
+        let mut incomplete = Vec::new();
+        if let Some(at) = self.unresolved_pad {
+            incomplete.push(("initialize the board setup to resolve pad mask openings".to_string(), at, Vec::new()));
+        }
+        incomplete.extend(self.errors);
         if !self.ink.is_empty() {
-            if let Some(at) = self.unresolved_pad {
-                found.push(unavailable("initialize the board setup to resolve pad mask openings", at, Vec::new()));
-            }
-            for error in self.errors {
-                found.push(error);
+            for (reason, at, items) in &incomplete {
+                found.push(unavailable(reason, *at, items.clone()));
             }
         }
         let trees = self.openings.each_ref().map(|openings| Tree::new(openings.iter().map(|shape| shape.contour.bounds()).collect()));
-        Check { ink: self.ink.into_iter(), openings: self.openings, trees, current: None, clearance: view.silkscreen().pad_clearance_nm as f64 }
+        Check {
+            ink: self.ink.into_iter(),
+            openings: self.openings,
+            trees,
+            current: None,
+            clearance: view.silkscreen().pad_clearance_nm as f64,
+            incomplete,
+        }
     }
 }
 
@@ -182,9 +221,16 @@ pub(super) struct Check {
     trees: [Tree; 2],
     current: Option<Cursor>,
     clearance: f64,
+    incomplete: Vec<(String, Point, Vec<String>)>,
 }
 
 impl Check {
+    /// Release the captured openings and unresolved-opening reasons once the legend has been
+    /// checked, so the solder mask sliver check measures exactly the same openings.
+    pub(super) fn into_openings(self) -> Openings {
+        Openings { faces: self.openings, incomplete: self.incomplete }
+    }
+
     /// Spend one work unit on advancing a cursor, looking up candidates or comparing a pair.
     /// Report at most one result per ink object and opening object, independent of stroke count.
     pub(super) fn step(&mut self, budget: usize, found: &mut Findings) -> bool {

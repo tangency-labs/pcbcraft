@@ -21,6 +21,8 @@ pub const LIMIT_FIELDS: &[&str] = &[
 ];
 /// Optional drill-spacing minimums, authored through `hole_spacing` beside the complete values.
 pub const HOLE_FIELDS: &[&str] = &["hole_to_hole_nm", "hole_to_copper_nm"];
+/// Optional solder-mask minimums, authored through `solder_mask` beside the complete values.
+pub const MASK_FIELDS: &[&str] = &["min_mask_sliver_nm"];
 /// Preferred upcoming dimensions are independent of hard bounds and existing authored copper.
 pub const PREFERENCE_FIELDS: &[&str] = &["preferred_track_width_nm", "preferred_via_diameter_nm", "preferred_via_drill_nm"];
 
@@ -196,6 +198,52 @@ impl HoleSpacing {
     }
 }
 
+/// Optional solder-mask minimums in integer nanometres. An unset rule is not checked, and an
+/// unset field is omitted when saved, so boards that never author one keep their bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SolderMask {
+    /// Narrowest strip of mask allowed between two plotted openings on the same mask face.
+    /// Openings that overlap or touch form one opening and leave no strip to measure.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_length")]
+    pub min_mask_sliver_nm: Option<i64>,
+}
+
+/// A saved `solder_mask` is either omitted or an object; explicit null is refused.
+fn present_mask<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<SolderMask>, D::Error> {
+    SolderMask::deserialize(deserializer).map(Some)
+}
+
+impl SolderMask {
+    /// Whether no mask rule is set, so nothing is checked, saved or reported.
+    pub fn is_empty(&self) -> bool {
+        self.min_mask_sliver_nm.is_none()
+    }
+
+    /// Read one field by its schema name; unknown names read as unset.
+    pub fn get(&self, field: &str) -> Option<i64> {
+        match field {
+            "min_mask_sliver_nm" => self.min_mask_sliver_nm,
+            _ => None,
+        }
+    }
+
+    /// Set one field by its schema name; unknown names change nothing.
+    pub fn set(&mut self, field: &str, value: Option<i64>) {
+        if field == "min_mask_sliver_nm" {
+            self.min_mask_sliver_nm = value;
+        }
+    }
+
+    /// A set minimum must be a board-range length; an unset rule is always valid.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(value) = self.min_mask_sliver_nm {
+            length_in_range("Minimum solder mask sliver", value, 0, crate::schematic::MAX_CENTER_NM)?;
+        }
+        Ok(())
+    }
+}
+
 /// A stable board-default rule identity and explicitly versioned value vocabulary.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -209,10 +257,13 @@ pub struct Settings {
     /// Optional drill-spacing minimums, absent unless at least one is set.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_spacing")]
     pub hole_spacing: Option<HoleSpacing>,
+    /// Optional solder-mask minimums, absent unless at least one is set.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_mask")]
+    pub solder_mask: Option<SolderMask>,
 }
 impl Settings {
     /// Unsupported versions, nil identities, contradictory dimensions and an empty or invalid
-    /// `hole_spacing` object are refused on load.
+    /// `hole_spacing` or `solder_mask` object are refused on load.
     pub fn validate(&self) -> Result<(), String> {
         if self.format != "pcbcraft-rules/1" || self.id.is_nil() {
             return Err("Unsupported board rule format or invalid rule identity.".into());
@@ -222,6 +273,12 @@ impl Settings {
                 return Err("Saved hole spacing must set at least one rule; omit it otherwise.".into());
             }
             spacing.validate()?;
+        }
+        if let Some(mask) = &self.solder_mask {
+            if mask.is_empty() {
+                return Err("Saved solder mask rules must set at least one rule; omit them otherwise.".into());
+            }
+            mask.validate()?;
         }
         self.values.validate()
     }
@@ -247,8 +304,11 @@ pub struct Effective {
     /// Optional drill-spacing minimums; omitted when neither is set.
     #[serde(skip_serializing_if = "HoleSpacing::is_empty")]
     pub hole_spacing: HoleSpacing,
+    /// Optional solder-mask minimums; omitted when none is set.
+    #[serde(skip_serializing_if = "SolderMask::is_empty")]
+    pub solder_mask: SolderMask,
     /// One explicit source for each typed property, keyed by its stable schema field name. An
-    /// unset hole-spacing rule has no source.
+    /// unset hole-spacing or solder-mask rule has no source.
     pub sources: BTreeMap<String, Source>,
 }
 
@@ -262,20 +322,26 @@ impl<'a> BoardView<'a> {
     pub fn effective_rules(self) -> Effective {
         let (values, source) = self.authored_rules().map_or((Values::default(), Source::Builtin), |s| (s.values, Source::Board { rule: s.id }));
         let hole_spacing = self.authored_rules().and_then(|s| s.hole_spacing).unwrap_or_default();
+        let solder_mask = self.authored_rules().and_then(|s| s.solder_mask).unwrap_or_default();
         let set_holes = HOLE_FIELDS.iter().filter(|name| hole_spacing.get(name).is_some());
-        let sources = LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).chain(set_holes).map(|name| ((*name).into(), source.clone())).collect();
-        Effective { values, hole_spacing, sources }
+        let set_mask = MASK_FIELDS.iter().filter(|name| solder_mask.get(name).is_some());
+        let sources =
+            LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).chain(set_holes).chain(set_mask).map(|name| ((*name).into(), source.clone())).collect();
+        Effective { values, hole_spacing, solder_mask, sources }
     }
 
     /// Diagnostic overrides replace built-ins on legacy boards; authored hard limits may only
     /// tighten. Legacy diagnostic thresholds retain coordinate-range validation without
     /// requiring a feasible routing configuration. Only an object of recognized limit fields
-    /// is accepted; saved intent and upcoming preferred dimensions never change. The hole
-    /// minimums may enable a rule the board leaves unset; a saved one may only increase.
+    /// is accepted; saved intent and upcoming preferred dimensions never change. The hole and
+    /// solder-mask minimums may enable a rule the board leaves unset; a saved one may only
+    /// increase.
     pub fn resolve_rules(self, params: &Value) -> Result<Effective, CommandError> {
         let overrides =
             params.as_object().ok_or_else(|| CommandError::InvalidParams("Rule overrides must be an object of hard-limit fields.".into()))?;
-        if let Some(name) = overrides.keys().find(|name| !LIMIT_FIELDS.contains(&name.as_str()) && !HOLE_FIELDS.contains(&name.as_str())) {
+        if let Some(name) =
+            overrides.keys().find(|name| ![LIMIT_FIELDS, HOLE_FIELDS, MASK_FIELDS].iter().any(|fields| fields.contains(&name.as_str())))
+        {
             return Err(CommandError::InvalidParams(format!("Unknown rule override field: {name}")));
         }
         let mut effective = self.effective_rules();
@@ -304,6 +370,19 @@ impl<'a> BoardView<'a> {
                     return Err(CommandError::InvalidParams(format!("{name} cannot weaken an authored board limit")));
                 }
                 effective.hole_spacing.set(name, Some(n));
+                effective.sources.insert((*name).into(), Source::Request);
+            }
+        }
+        for name in MASK_FIELDS {
+            if let Some(given) = params.get(*name) {
+                let n = given
+                    .as_i64()
+                    .filter(|n| (0..=crate::schematic::MAX_CENTER_NM).contains(n))
+                    .ok_or_else(|| CommandError::InvalidParams(format!("{name} must be integer nanometres from 0 to the board coordinate range")))?;
+                if effective.solder_mask.get(name).is_some_and(|saved| n < saved) {
+                    return Err(CommandError::InvalidParams(format!("{name} cannot weaken an authored board limit")));
+                }
+                effective.solder_mask.set(name, Some(n));
                 effective.sources.insert((*name).into(), Source::Request);
             }
         }
@@ -344,11 +423,20 @@ pub(crate) fn hole_spacing_schema() -> Value {
     json!({"type":"object","properties":properties,"additionalProperties":false})
 }
 
+/// Optional solder-mask minimums beside `rules`; every field is optional and an omitted one is
+/// unchecked.
+pub(crate) fn solder_mask_schema() -> Value {
+    let length = json!({"type":"integer","minimum":0,"maximum":crate::schematic::MAX_CENTER_NM});
+    let properties: BTreeMap<_, _> = MASK_FIELDS.iter().map(|name| (*name, length.clone())).collect();
+    json!({"type":"object","properties":properties,"additionalProperties":false})
+}
+
 impl Session {
     /// Replace all board defaults in one revision-checked undo step, retaining an existing rule
     /// UUID. Null removes intent, including hole spacing; identical values and repeated resets
     /// do not advance history. An omitted `hole_spacing` keeps the saved drill-spacing rules,
-    /// and a given one replaces both, an omitted field leaving that rule unchecked.
+    /// and a given one replaces both, an omitted field leaving that rule unchecked. An omitted
+    /// `solder_mask` likewise keeps the saved mask rules, and a given one replaces them.
     pub(crate) fn set_rules(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -360,9 +448,20 @@ impl Session {
                 Some(spacing)
             }
         };
+        let mask = match params.get("solder_mask") {
+            None => None,
+            Some(value) => {
+                let mask: SolderMask = serde_json::from_value(value.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+                mask.validate().map_err(CommandError::InvalidParams)?;
+                Some(mask)
+            }
+        };
         let next = if params["rules"].is_null() {
             if spacing.is_some_and(|spacing| !spacing.is_empty()) {
                 return Err(CommandError::InvalidParams("Hole spacing needs board defaults; rules cannot be null.".into()));
+            }
+            if mask.is_some_and(|mask| !mask.is_empty()) {
+                return Err(CommandError::InvalidParams("Solder mask rules need board defaults; rules cannot be null.".into()));
             }
             None
         } else {
@@ -370,6 +469,8 @@ impl Session {
             values.validate().map_err(CommandError::InvalidParams)?;
             let saved = project.board.rules.as_ref().and_then(|settings| settings.hole_spacing);
             let hole_spacing = spacing.map_or(saved, |spacing| (!spacing.is_empty()).then_some(spacing));
+            let saved_mask = project.board.rules.as_ref().and_then(|settings| settings.solder_mask);
+            let solder_mask = mask.map_or(saved_mask, |mask| (!mask.is_empty()).then_some(mask));
             Some(Settings {
                 format: "pcbcraft-rules/1".into(),
                 id: match &project.board.rules {
@@ -378,6 +479,7 @@ impl Session {
                 },
                 values,
                 hole_spacing,
+                solder_mask,
             })
         };
         if project.board.rules == next {
