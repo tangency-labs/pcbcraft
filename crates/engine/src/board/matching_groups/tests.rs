@@ -254,6 +254,45 @@ fn matching_groups_and_via_protection_share_the_newest_header() {
     assert_eq!(save(&session), protected);
 }
 
+/// Solder mask entries (format 72) carry matching groups too. A board with both writes format
+/// 72 and round-trips both; the same board saved under format 71 still opens and saves as 72.
+/// Removing the last group keeps format 72 for the masks, and clearing the masks with a group
+/// present returns the board to format 71.
+#[test]
+fn matching_groups_and_solder_mask_entries_write_format_72() {
+    let (mut session, nets, _) = board_with_nets(2);
+    apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let unmasked = session.inspect()["project"]["board"]["setup"].clone();
+    let mut masked = unmasked.clone();
+    masked["stackup"]["front_solder_mask"] = json!({"thickness_nm":20_000,"dk_millionths":3_800_000});
+    let created = session.execute(CREATE, &group(&session, &nets)).unwrap();
+    let grouped = save(&session);
+    assert!(board_text(&grouped).contains("pcbcraft-board/71"));
+
+    apply(&mut session, crate::SET_BOARD_SETUP, json!({"setup":masked}));
+    let saved = save(&session);
+    let board: Value = serde_json::from_str(&board_text(&saved)).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/72");
+    assert_eq!(board["setup"]["stackup"]["front_solder_mask"]["thickness_nm"], 20_000);
+    assert_eq!(board["matching_groups"].as_array().map(Vec::len), Some(1));
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.board.matching_groups.len(), 1);
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+    let mut earlier = saved.clone();
+    let path = test_board_path(&saved);
+    earlier.insert(path.clone(), board_text(&saved).replacen("pcbcraft-board/72", "pcbcraft-board/71", 1).into_bytes());
+    assert_eq!(encode_documents(decode_documents(&earlier).unwrap()).unwrap(), saved);
+
+    apply(&mut session, crate::SET_BOARD_SETUP, json!({"setup":unmasked}));
+    assert_eq!(save(&session), grouped);
+    apply(&mut session, crate::SET_BOARD_SETUP, json!({"setup":masked}));
+    let id = &created["matching_group"]["id"];
+    apply(&mut session, REMOVE, json!({"group":id}));
+    let ungrouped: Value = serde_json::from_str(&board_text(&save(&session))).unwrap();
+    assert_eq!(ungrouped["format"], "pcbcraft-board/72");
+    assert!(ungrouped.get("matching_groups").is_none());
+}
+
 /// Groups require their introduced board header, and the reader refuses malformed saved records.
 #[test]
 fn reader_refuses_groups_under_older_headers_and_malformed_records() {
@@ -570,7 +609,7 @@ fn groups_plus_reference_intent_round_trip_on_one_header() {
         .unwrap();
     let both = save(&session);
     let shared: serde_json::Value = serde_json::from_str(&board_text(&both)).unwrap();
-    assert_eq!(shared["format"], "pcbcraft-board/72", "one header carries groups and intent");
+    assert_eq!(shared["format"], "pcbcraft-board/73", "one header carries groups and intent");
     assert!(shared["matching_groups"].is_array() && shared["reference_intent"].is_object());
     assert_eq!(encode_documents(decode_documents(&both).unwrap()).unwrap(), both, "its own output reopens and resaves byte-identically");
 
@@ -606,12 +645,12 @@ fn groups_plus_exact_lineage_round_trip_on_one_header() {
     let intent_board = save(&session);
     let path = test_board_path(&intent_board);
     let mut board: serde_json::Value = serde_json::from_slice(&intent_board[&path]).unwrap();
-    board["format"] = json!("pcbcraft-board/73");
+    board["format"] = json!("pcbcraft-board/74");
     board["reference_intent"]["reviewed_lineage"] = json!([{"binding":{"kind":"plane_default","layer":copper},"branch_fingerprint":"42f4f1e5d2c34b6a8907d1e3f5a9c2b4d6e8f0a1c3b5d7e9f1a3c5b7d9e0f2a4"}]);
     let mut both = intent_board.clone();
     both.insert(path.clone(), serde_json::to_vec(&board).unwrap());
     let shared: serde_json::Value = serde_json::from_str(&board_text(&both)).unwrap();
-    assert_eq!(shared["format"], "pcbcraft-board/73", "one header carries groups and exact lineage");
+    assert_eq!(shared["format"], "pcbcraft-board/74", "one header carries groups and exact lineage");
     assert!(shared["matching_groups"].is_array() && shared["reference_intent"].is_object());
     let once = encode_documents(decode_documents(&both).unwrap()).unwrap();
     // Canonical stability alone cannot show the first decode preserved both feature kinds:
@@ -631,7 +670,7 @@ fn groups_plus_exact_lineage_round_trip_on_one_header() {
     board["format"] = json!("pcbcraft-board/71");
     refused.insert(path.clone(), serde_json::to_vec(&board).unwrap());
     assert!(
-        decode_documents(&refused).unwrap_err().contains("reference_intent requires board format 72 or 73"),
+        decode_documents(&refused).unwrap_err().contains("reference_intent requires board format 73 or 74"),
         "format 71 accepts no reference records"
     );
 }

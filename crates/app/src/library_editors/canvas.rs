@@ -98,11 +98,16 @@ pub(super) enum Tool {
         revision: u64,
     },
 }
-/// Grid colour for a definition kind: the PCB grid colour on a footprint's board canvas and the
-/// schematic grid colour on a symbol's canvas, matching the workspaces that use them.
+/// Grid colour for a definition kind: the canvas scheme's grid on a footprint's board canvas and
+/// the schematic grid colour on a symbol's canvas, matching the workspaces that use them.
 pub(crate) fn grid_ink(kind: Kind) -> egui::Color32 {
-    let t = Tokens::plain();
-    if kind == Kind::Footprint { t.board_grid } else { t.canvas_grid }
+    if kind == Kind::Footprint { pcbcraft_chrome::canvas_scheme::active().grid } else { Tokens::plain().canvas_grid }
+}
+
+/// Vertex and resize handle colour for a definition kind: the canvas scheme's selection colour
+/// on a footprint, the plain accent on a symbol, which the PCB scheme never recolours.
+pub(super) fn handle_color(kind: Kind) -> egui::Color32 {
+    if kind == Kind::Footprint { pcbcraft_chrome::canvas_scheme::active().selection } else { Tokens::plain().accent }
 }
 
 /// Use the existing drawing-tool glyphs in Browser rows, without deriving identity from labels.
@@ -836,7 +841,7 @@ impl Document {
         let extents = extents.chain(self.reference_images.extents(&item));
         self.camera.navigate_definition(&response, area, extents, over, navigation);
         let painter = ui.ctx().layer_painter(egui::LayerId::background()).with_clip_rect(area);
-        painter.rect_filled(area, 0, if item.kind == Kind::Symbol { t.canvas } else { t.board_canvas });
+        painter.rect_filled(area, 0, if item.kind == Kind::Symbol { t.canvas } else { pcbcraft_chrome::canvas_scheme::active().background });
         self.reference_images.paint(&item, &painter, &self.camera, area);
         let origin = self.camera.screen(Point { x_nm: 0, y_nm: 0 }, area);
         if let Some(color) = grid::color(grid_ink(item.kind), grid.0) {
@@ -1339,7 +1344,7 @@ impl Document {
             })
             .chain(preview.iter().filter(|_| resized_in_place.is_none()).map(|primitive| (None, primitive, true)))
             .collect();
-        paint_shown_primitives(&painter, &shown, &self.camera, area);
+        paint_shown_primitives(&painter, &shown, &self.camera, area, item.kind == Kind::Footprint);
         let scale = self.camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
         for path in self.user_artwork_paths.iter().flat_map(|(_, paths)| paths) {
             let points: Vec<_> = path.points.iter().map(|&point| self.camera.screen(point, area)).collect();
@@ -1349,7 +1354,7 @@ impl Document {
                 &path.triangles,
                 path.closed,
                 path.stroke_nm as f32 * scale,
-                Tokens::plain().text_dim,
+                pcbcraft_chrome::canvas_scheme::active().user,
             );
         }
         for slot in item.mechanical_slots.iter().filter_map(|slot| slot.resolve(slot.center, 0, false)) {
@@ -1359,11 +1364,11 @@ impl Document {
         let outlines = item.outline_cutouts.iter().map(|ring| (ring, true)).chain(item.outline_segments.iter().map(|line| (line, false)));
         for (points, closed) in outlines {
             let points = points.iter().map(|&point| self.camera.screen(point, area)).collect();
-            board::drawing(&painter, points, closed, None, false, false, Tokens::plain().board_ink);
+            board::drawing(&painter, points, closed, None, false, false, pcbcraft_chrome::canvas_scheme::active().outline);
         }
         for ring in item.rule_areas.iter().flat_map(|rule| rule.rings()) {
             let points = ring.iter().map(|&point| self.camera.screen(point, area)).collect();
-            board::drawing(&painter, points, true, None, false, false, Tokens::plain().route_collision.gamma_multiply(0.65));
+            board::drawing(&painter, points, true, None, false, false, pcbcraft_chrome::canvas_scheme::active().collision.gamma_multiply(0.65));
         }
         if item.kind == Kind::Symbol && self.show_pin_types {
             paint_pin_type_labels(&painter, &shown, &self.camera, area);
@@ -1374,7 +1379,7 @@ impl Document {
                 None => path_preview.is_some(),
             };
             if vertices && let Some(path) = DefinitionPath::of(primitive) {
-                board::drawing_vertices(&painter, path.outline().points.iter().map(|point| self.camera.screen(*point, area)));
+                board::vertex_handles(&painter, path.outline().points.iter().map(|point| self.camera.screen(*point, area)), handle_color(item.kind));
             }
         }
         if let Some(snap) = path_alignment {
@@ -1408,7 +1413,8 @@ impl Document {
             );
         }
         if let Some(bad) = drag_invalid {
-            painter.circle_stroke(self.camera.screen(bad, area), courtyard::VERTEX_HANDLE_RADIUS + 3.0, egui::Stroke::new(2.0, t.error));
+            let error = if item.kind == Kind::Footprint { pcbcraft_chrome::canvas_scheme::active().drc_error } else { t.error };
+            painter.circle_stroke(self.camera.screen(bad, area), courtyard::VERTEX_HANDLE_RADIUS + 3.0, egui::Stroke::new(2.0, error));
         }
         if let Some(paths) = &reference {
             let width = pcbcraft_engine::board::silkscreen::Settings::default().stroke_width_nm as f32 / pcbcraft_engine::schematic::GRID_NM as f32
@@ -1445,7 +1451,11 @@ impl Document {
             None
         };
         if let Some(primitive) = resize_handles {
-            board::drawing_vertices(&painter, shape_handles::handles(primitive).into_iter().map(|(_, at)| self.camera.screen(at, area)));
+            board::vertex_handles(
+                &painter,
+                shape_handles::handles(primitive).into_iter().map(|(_, at)| self.camera.screen(at, area)),
+                handle_color(item.kind),
+            );
         }
         if let Tool::Box { start, .. } = self.tool
             && let Some(point) = pointer
@@ -1462,9 +1472,17 @@ impl Document {
                     }
                 })
                 .count();
-            pcbcraft_chrome::selection::marquee(&painter, rect, crossing, count);
+            if item.kind == Kind::Footprint {
+                pcbcraft_chrome::selection::board_marquee(&painter, rect, crossing, count);
+            } else {
+                pcbcraft_chrome::selection::marquee(&painter, rect, crossing, count);
+            }
         }
-        authoring::origin(&painter, origin);
+        if item.kind == Kind::Footprint {
+            authoring::board_origin(&painter, origin);
+        } else {
+            authoring::origin(&painter, origin);
+        }
     }
 }
 /// Build the usual artwork draft from the shared polyline gesture.
@@ -1547,7 +1565,16 @@ fn release_modifiers(input: &egui::InputState) -> egui::Modifiers {
 
 /// Paint visible fills in order, then the ordinary geometry and lettering, and finally
 /// courtyard artwork. Move and placement previews participate in the same fill order.
-fn paint_shown_primitives(painter: &egui::Painter, shown: &[(Option<u64>, &Primitive, bool)], camera: &crate::canvas_camera::Camera, area: Rect) {
+/// Paint `shown` primitives in layer order: filled graphics, then outlines, then courtyards, then
+/// previews. `footprint` draws selection boxes in the canvas scheme rather than the interface
+/// palette.
+fn paint_shown_primitives(
+    painter: &egui::Painter,
+    shown: &[(Option<u64>, &Primitive, bool)],
+    camera: &crate::canvas_camera::Camera,
+    area: Rect,
+    footprint: bool,
+) {
     let fills = LetteringFills::new(shown.iter().filter_map(|(_, primitive, _)| match primitive {
         Primitive::Graphic { graphic } => Some(graphic),
         _ => None,
@@ -1561,7 +1588,7 @@ fn paint_shown_primitives(painter: &egui::Painter, shown: &[(Option<u64>, &Primi
         .chain(shown.iter().filter(|(id, primitive, _)| id.is_some() && courtyard(primitive)))
         .chain(shown.iter().filter(|(id, primitive, _)| id.is_none() && !filled(primitive)))
     {
-        paint(painter, primitive, camera, area, *selected, &fills);
+        paint(painter, primitive, camera, area, *selected, &fills, footprint);
     }
 }
 
@@ -1602,6 +1629,7 @@ fn paint_pin_type_labels(painter: &egui::Painter, shown: &[(Option<u64>, &Primit
 /// Render symbol ink, numbered copper/drills and technical layers with existing chrome colors.
 /// A symbol's Background fill uses the shared symbol-body colour. Lettering anchored on one of
 /// the drawing's Solid fills uses canvas-coloured ink where needed for contrast.
+/// `footprint` draws the selection box in the canvas scheme's selection colour.
 fn paint(
     painter: &egui::Painter,
     primitive: &Primitive,
@@ -1609,6 +1637,7 @@ fn paint(
     area: Rect,
     selected: bool,
     fills: &LetteringFills<'_>,
+    footprint: bool,
 ) {
     let t = Tokens::plain();
     let at = |point| camera.screen(point, area);
@@ -1635,12 +1664,13 @@ fn paint(
     match primitive {
         Primitive::Graphic { graphic } => paint_graphic(graphic),
         Primitive::Artwork { artwork } => {
+            let scheme = pcbcraft_chrome::canvas_scheme::active();
             let ink = match artwork.purpose {
-                GraphicPurpose::Silkscreen => t.board_ink,
-                GraphicPurpose::Fabrication => t.text_dim,
-                GraphicPurpose::Courtyard => t.icon_active_2,
+                GraphicPurpose::Silkscreen => scheme.silkscreen.front,
+                GraphicPurpose::Fabrication => scheme.fabrication.front,
+                GraphicPurpose::Courtyard => scheme.courtyard.front,
             };
-            crate::definition_graphics::paint(painter, &artwork.graphic, at, scale, ink, t.board_canvas);
+            crate::definition_graphics::paint(painter, &artwork.graphic, at, scale, ink, scheme.background);
         }
         Primitive::Pin { at: point, number, name, appearance: Some(a), .. } => {
             for graphic in a.graphics(*point, number, name.as_deref()) {
@@ -1687,7 +1717,11 @@ fn paint(
             board::footprint(
                 painter,
                 &[board::PadDrawing {
-                    color: Some(if pad.copper == CopperBinding::AllCopper { Tokens::plain().board_through } else { board::copper_color(Some(true)) }),
+                    color: Some(if pad.copper == CopperBinding::AllCopper {
+                        pcbcraft_chrome::canvas_scheme::active().through_hole_pad
+                    } else {
+                        board::copper_color(Some(true))
+                    }),
                     number: pad.number.clone(),
                     center: at(pad.center),
                     copper: land.as_ref().map(|land| land.corners.map(at)),
@@ -1765,7 +1799,7 @@ fn paint(
         painter.rect_stroke(
             bounds(primitive, camera, area).expand(authoring::PICK_PADDING),
             0,
-            authoring::selection_stroke(),
+            if footprint { authoring::board_selection_stroke() } else { authoring::selection_stroke() },
             egui::StrokeKind::Outside,
         );
     }
@@ -1879,7 +1913,7 @@ mod tests {
         let ctx = egui::Context::default();
         let t = Tokens::get();
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            paint_shown_primitives(ui.painter(), &[(Some(1), &solid, false), (Some(2), &body, false), (Some(3), &pin, false)], &camera, area);
+            paint_shown_primitives(ui.painter(), &[(Some(1), &solid, false), (Some(2), &body, false), (Some(3), &pin, false)], &camera, area, false);
         });
         output.textures_delta.clear();
         let labels: Vec<_> = output
@@ -1918,7 +1952,7 @@ mod tests {
         let t = Tokens::get();
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            paint_shown_primitives(ui.painter(), &[(Some(1), &legacy, false), (None, &circle, true)], &camera, area);
+            paint_shown_primitives(ui.painter(), &[(Some(1), &legacy, false), (None, &circle, true)], &camera, area, false);
         });
         output.textures_delta.clear();
         let fill =
@@ -1930,7 +1964,7 @@ mod tests {
             .unwrap();
         assert!(fill < lettering);
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            paint_shown_primitives(ui.painter(), &[(Some(1), &legacy, false)], &camera, area);
+            paint_shown_primitives(ui.painter(), &[(Some(1), &legacy, false)], &camera, area, false);
         });
         output.textures_delta.clear();
         assert!(

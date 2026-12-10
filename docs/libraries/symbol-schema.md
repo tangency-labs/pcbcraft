@@ -71,7 +71,10 @@ Version 7 lets distinct terminals in one unit share a pin position. They form a
 single electrical contact and keep their own terminal IDs for footprint mapping.
 The contact moves with the unit, and its terminals are connected even without an
 attached wire. Coincidence between different placed symbols alone leaves their
-terminals separate.
+terminals separate. `library.check` warns when a shared position joins terminals
+with different names or different electrical types; terminals with the same name and
+type, such as GND pins 1, 2 and 3, stay silent
+([Check library items](native-library-sources.md#check-library-items)).
 
 Version 8 keeps version 7 and widens the reach of a symbol from ±100 mm to
 ±500 mm of its origin on each axis. The wider range applies to pin positions,
