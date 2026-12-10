@@ -315,7 +315,8 @@ fn sheet_parameter_conflicts(project: &Project, parent_index: usize, child_index
     let mut by_name: BTreeMap<String, SheetParameterConflict> = BTreeMap::new();
     for text in child.texts.iter() {
         for (_, name, child_value, parent_value) in project.changed_sheet_references(from, to, &text.text) {
-            let conflict = by_name.entry(name.clone()).or_insert_with(|| SheetParameterConflict { name, texts: Vec::new(), child_value, parent_value });
+            let conflict =
+                by_name.entry(name.clone()).or_insert_with(|| SheetParameterConflict { name, texts: Vec::new(), child_value, parent_value });
             conflict.texts.push(text.object_id());
         }
     }
