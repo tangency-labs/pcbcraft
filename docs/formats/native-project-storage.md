@@ -103,7 +103,7 @@ does not confirm a durable write and does not clear the editor's dirty state.
 Opening or inspecting a supported older project leaves its files untouched.
 Folder saves and packed exports write `pcbcraft-project/68` for `project.json`
 (`pcbcraft-project/69` while the project has
-[assembly variants](#assembly-variants)), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12, sheet/14, sheet/15 or sheet/16 for the
+[assembly variants](#assembly-variants)), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/17 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
 `pcbcraft-board/59` for `board.json` unless its authored records require one of the
 [other current board write formats](#current-board-records). The instance document uses `pcbcraft-instances/12`.
@@ -786,7 +786,7 @@ so saving a project does not advance the format of an existing pinned footprint.
 | `project.json` | `pcbcraft-project/68` (`/69` with assembly variants) | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
 | `variants/<variant-uuid>.json` | `pcbcraft-variant/1` | One named assembly variant of the project and its fitted choices. See [assembly variants](#assembly-variants). |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/12` | Board UUID, one circuit use and one occurrence per sheet, optional net registry and either membership representation. See [board instance records](#board-instance-records). |
-| `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` (`/11` with explicit parent pin positions, `/14` with multi-line text notes, `/15` with buses or bus entries, `/12` with a locked wire, `/16` with a locked wire and a multi-line note) | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
+| `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` (`/11` with explicit parent pin positions, `/14` with multi-line text notes, `/15` with buses or bus entries, `/12` with a locked wire, `/16` with a locked wire and a multi-line note, `/17` with a locked wire and buses or bus entries) | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
 | `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59` (also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy; version 69 adds the zone fill minimum width; version 70 adds copper zones on several layers; version 71 adds length-matching groups; version 72 versions solder mask stackup entries; version 75 adds zone fill minimum widths to version 79, for boards that also have multi-layer zones, length-matching groups or solder mask entries; version 79 carries multi-layer zones with length-matching groups or solder mask entries |
 | `library/symbols/<library>/<symbol>.r<revision>.json` | `pcbcraft-symbol/1` | One full pinned symbol copy, including its library ID |
 | `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance, and any authored assembly orientation statement or assembly label settings |
@@ -911,11 +911,10 @@ sheet/14 for sheets with a [multi-line text note](#sheet-text-records),
 sheet/15 for sheets with [buses or bus entries](#sheet-bus-records) (which may
 also carry multi-line notes), sheet/12 for sheets with a
 [locked wire](../schematic/wire-cleanup.md#locked-wires) and sheet/16 for sheets
-with both a locked wire and a multi-line note. Each of these may also carry
-parent pin positions and optional [text notes](#sheet-text-records). No format
-yet carries a locked wire beside a bus or bus entry: saving such a sheet is
-refused with an error naming the combination. Sheet/13 is reserved for
-drawings. Every sheet has `net_labels`, `labels`, `subsheets`,
+with both a locked wire and a multi-line note, and sheet/17 for sheets with
+both a locked wire and a bus or bus entry (which may also carry multi-line
+notes). Each of these may also carry parent pin positions and optional
+[text notes](#sheet-text-records). Sheet/13 is reserved for drawings. Every sheet has `net_labels`, `labels`, `subsheets`,
 `symbols`, `junctions` and `wires` arrays, including empty arrays when
 appropriate. Optional fields include symbol field layout and mirroring,
 net-name appearance, generated contact legs, no-connect wire ends, paper and
@@ -946,18 +945,21 @@ writer picks the oldest format that expresses the sheet. A sheet with at least
 one locked wire and no multi-line note is written as sheet/12, which is
 sheet/11's vocabulary (optional explicit parent pin positions) plus wire locks.
 A sheet with a locked wire and a multi-line note is written as sheet/16, which is
-sheet/14's vocabulary plus wire locks. Unlocking the last wire writes sheet/14
-again while a note holds a line break and sheet/10 or sheet/11 otherwise, with
-the bytes the sheet has when saved without locks; removing the last line break
-from a sheet with a locked wire writes sheet/12. The reader accepts the field
-only in sheet/12 and sheet/16, refuses an explicit `"locked": false` in any
-format and refuses either format without a locked wire. Sheet/12 refuses a
-multi-line note, sheet/14 and sheet/15 refuse a locked wire, sheet/12 and
-sheet/16 refuse bus records and sheet/16 requires both a lock and a line break, so
-each sheet has one canonical header and builds that know only sheet/12 or
-sheet/14 refuse the combination by its format instead of an unreadable record.
-No format yet carries a locked wire beside a bus or bus entry, so saving such a
-sheet is refused with an error naming the combination and writes nothing.
+sheet/14's vocabulary plus wire locks. A sheet with a locked wire and a bus or
+bus entry is written as sheet/17, which is sheet/15's vocabulary plus wire locks,
+whether or not a note holds a line break. Unlocking the last wire writes the
+format and bytes the sheet has when saved without locks (sheet/15 while it has a
+bus or entry, sheet/14 while a note holds a line break, otherwise sheet/11 or
+sheet/10); removing the last line break from a sheet with a locked wire and no
+bus record writes sheet/12, and deleting the last bus record from a locked sheet
+writes sheet/12 or sheet/16. The reader accepts the field only in sheet/12,
+sheet/16 and sheet/17, refuses an explicit `"locked": false` in any format and
+refuses any of them without a locked wire. Sheet/12 refuses a multi-line note,
+sheet/14 and sheet/15 refuse a locked wire, sheet/12 and sheet/16 refuse bus
+records, sheet/16 requires both a lock and a line break and sheet/17 requires
+both a lock and a bus or entry, so each sheet has one canonical header and builds
+that know only the single-feature formats refuse the combination by its format
+instead of an unreadable record.
 The diagnostic legacy single-file encoding refuses a locked wire.
 
 The first desktop Save or browser Download rewrites older sheets at the same
@@ -1279,13 +1281,14 @@ field on the next save while retaining the current versions and the net identity
 ### Sheet text records
 
 Text notes are an optional `texts` array, after the other records of a sheet/10,
-sheet/11, sheet/12, sheet/14, sheet/15 or sheet/16 document and before any [bus records](#sheet-bus-records). It is written only when the sheet has at least one note, so
+sheet/11, sheet/12 or sheet/14–sheet/17 document and before any [bus records](#sheet-bus-records). It is written only when the sheet has at least one note, so
 sheets without notes keep their exact bytes. Adding or deleting single-line notes
 keeps the sheet's format; a note containing a line break selects sheet/14, or
-sheet/15 while the sheet has a bus or bus entry, or sheet/16 while it has a
-[locked wire](#current-sheet-records). The format
+sheet/15 while the sheet has a bus or bus entry, sheet/16 while it has a
+[locked wire](#current-sheet-records) or sheet/17 while it has both. The format
 follows the current content: once no note holds a line break, the sheet is written
-as sheet/15 if it keeps a bus or entry, as sheet/12 if it keeps a locked wire, as
+as sheet/17 if it keeps a bus or entry and a locked wire, as sheet/15 if it keeps
+a bus or entry, as sheet/12 if it keeps a locked wire, as
 sheet/11 if it keeps a parent-pin position and as sheet/10 otherwise. Each record has `id` (a project object ID,
 unique among the sheet's objects), `text` (lines separated by `\n`, which JSON
 writes as the two characters `\n`, so a note stays on one line of the file), `at`
@@ -1294,12 +1297,12 @@ writes as the two characters `\n`, so a note stays on one line of the file), `at
 `middle` or `end`), with no other fields, written in ID order.
 
 The reader refuses a `texts` array in an older sheet format, a line break in a
-format other than sheet/14, sheet/15 or sheet/16, sheet/14 or sheet/16 without one, an empty array,
+format other than sheet/14–sheet/17, sheet/14 or sheet/16 without one, an empty array,
 unknown fields, duplicate IDs, more than 256 notes, blank text, a blank first or
 last line, control characters other than `\n` (including `\r`), more than 2048
 characters, 64 lines or 128 characters in a line, a height outside 0.1–10 mm,
 other rotations and lettering outside the schematic area. Multi-line notes use
-the same record; a sheet is written as sheet/14 (sheet/15 with a bus or entry, sheet/16 with a locked wire) only while one of its notes holds
+the same record; a sheet is written as sheet/14 (sheet/15 with a bus or entry, sheet/16 with a locked wire, sheet/17 with both) only while one of its notes holds
 a line break, so sheets with single-line notes keep their format and exact bytes,
 and releases that predate multi-line notes refuse such a sheet by its version. Notes have no electrical meaning and do
 not take part in connectivity, netlists or board updates. Builds that predate
@@ -1308,9 +1311,10 @@ text notes refuse a sheet with a `texts` array as an unknown field. See [text no
 ### Sheet bus records
 
 Buses and bus entries are optional `buses` and `bus_entries` arrays, in that
-order, the last members of a sheet/15 document. Sheet/15 is sheet/14's
+order, the last members of a sheet/15 or sheet/17 document. Sheet/15 is sheet/14's
 vocabulary (sheet/11 plus multi-line text notes, both optional) plus buses and bus
-entries. Each array is written only when the
+entries; sheet/17 adds [wire locks](#current-sheet-records) and is written
+instead while the sheet also has a locked wire. Each array is written only when the
 sheet has at least one record, one record per line in ID order, and a sheet is
 written as sheet/15 whenever it holds a bus or an entry, whether or not a note
 holds a line break, so sheets without
@@ -1323,7 +1327,7 @@ bus) and `direction` (`up_right`, `down_right`, `down_left` or `up_left`); its
 wire end is 2.54 mm from `at` along each axis. IDs are project object IDs,
 unique among the sheet's objects.
 
-The reader refuses either array in any other sheet format (sheet/14 included), sheet/15 without a
+The reader refuses either array in any other sheet format (sheet/14 included), sheet/15 or sheet/17 without a
 bus or entry, an empty array,
 unknown fields, duplicate IDs, more than 256 buses or 512 entries, and geometry
 outside the schematic area. Buses and entries take no part in connectivity,

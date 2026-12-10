@@ -87,9 +87,6 @@ wire that remains keeps its own state. Pasted copies and wires moved to a new
 sheet keep the lock.
 The lock is saved with the wire; see
 [native project storage](../formats/native-project-storage.md#current-sheet-records).
-A sheet cannot yet be saved with both a locked wire and a bus or bus entry; Save
-reports the combination and writes nothing until the wires are unlocked or the
-buses removed.
 The editor's Lock Wire and Unlock Wire menu items and a marker on locked wires are
 planned.
 
