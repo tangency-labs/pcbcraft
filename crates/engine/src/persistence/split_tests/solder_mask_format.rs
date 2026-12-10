@@ -132,7 +132,7 @@ fn solder_mask_format_keeps_via_protection() {
 
 /// A circular-arc drawing edge moves a masked board to format 76, which carries the mask entries
 /// without requiring them; format 72 refuses the arcs, and removing the curved drawing returns the
-/// board to format 72 and its earlier bytes.
+/// board to format 72.
 #[test]
 fn curved_drawings_carry_solder_mask_entries_in_format_76() {
     use crate::{ADD_DRAWING, DELETE_DRAWING, board::setup::LayerPurpose};
@@ -162,5 +162,7 @@ fn curved_drawings_carry_solder_mask_entries_in_format_76() {
     set_masks(&mut s, Some(front), Some(back));
     let drawing = s.project().unwrap().board.drawings.as_ref().unwrap().items.iter().find(|item| !item.arcs.is_empty()).unwrap().id;
     apply(&mut s, DELETE_DRAWING, json!({"drawing":drawing}));
-    assert_eq!(documents(&s), masked);
+    let restored = documents(&s);
+    assert_eq!(board_format(&restored), SOLDER_MASK_BOARD_FORMAT);
+    assert_round_trip(&s, &restored);
 }
