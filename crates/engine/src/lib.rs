@@ -1521,6 +1521,10 @@ impl Command {
         if self.id == sheet_split::SPLIT {
             schema["dependentRequired"] = json!({"x_nm":["y_nm"], "y_nm":["x_nm"]});
         }
+        if self.id == EXPORT_FABRICATION {
+            schema["if"] = json!({"required": ["recipe"]});
+            schema["then"] = json!({"properties": {"configuration": {"type": "null"}}});
+        }
         if self.id == no_connect::SET {
             schema["oneOf"] = json!([{"required":["target"]}, {"required":["targets"]}]);
         }
@@ -4064,7 +4068,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: EXPORT_FABRICATION,
         title: "Generate Fabrication Outputs",
-        summary: "Generate Gerber and drill files. Uses the supplied configuration or defaults for Gerber X2 and Excellon, and includes any selected Gerber X3 assembly layers. Returns each file's name and text without editing the project. In a read-only session, a copper zone fill not yet calculated is poured in memory first, as pcb.check_design does.",
+        summary: "Generate Gerber and drill files. Uses the supplied configuration, a saved output recipe, or defaults for Gerber X2 and Excellon, and includes any selected Gerber X3 assembly layers. Returns each file's name and text without editing the project. In a read-only session, a copper zone fill not yet calculated is poured in memory first, as pcb.check_design does.",
         params: &[
             BOARD,
             Param {
@@ -4072,6 +4076,12 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Optional output recipe content selecting Gerber layers, drill, assembly layers, filename stem and origin for this run",
                 kind: ParamKind::OutputRecipeContent,
+            },
+            Param {
+                name: "recipe",
+                required: false,
+                summary: "Optional saved output recipe UUID for a captured run (cannot be combined with configuration)",
+                kind: ParamKind::OutputRecipeId,
             },
         ],
     },
