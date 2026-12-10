@@ -140,9 +140,9 @@ in the live editor, is allowed in read-only sessions, and keeps its report with
 
 Both parameters are optional. Without `group` every group on the board is
 evaluated; an unknown `group` is `not_found`. A board without groups reports an
-empty list. One request prepares the board's copper geometry once and measures each
-distinct member net once, however many groups share it, so a request costs one
-pass over the board plus each member net's own copper.
+empty list. One request shares the board's copper geometry and schematic-to-board
+net correspondence across groups. It measures each distinct member net once,
+including a scan for zones on that net.
 
 The reply carries `revision` and `matching_group_report` with `version` 1,
 `board`, `groups` and `conventions`. Each entry of `groups` has:
@@ -153,7 +153,7 @@ The reply carries `revision` and `matching_group_report` with `version` 1,
 | `status` | `pass`, `fail` or `incomplete`; see below. |
 | `target` | `basis` (`longest_member` or `reference`) and `length_nm`, `null` when no member it depends on is measured. |
 | `spread_nm` | Longest minus shortest measured member, `null` when none is measured. |
-| `unmeasured` | Members without a length. |
+| `unmeasured` | Number of members without a length. |
 | `members` | One row per member, in stored order. |
 
 Each member row has `member`, `reference` (whether it is the reference),
@@ -167,10 +167,10 @@ compared length is the routed track and arc `length_nm`; `with_vias_nm` adds
 the via barrels crossed and is reported but not compared. A member's `status`
 is `measured`, or one of:
 
-- `not_connected`: no routed copper joins the two pads, including a partly
-  routed net;
-- `ambiguous`: parallel copper or a filled same-net zone makes the length not
-  unique;
+- `not_connected`: no routed copper joins the two pads and the two sides do not
+  both touch filled zones of this net.
+- `ambiguous`: parallel copper or a filled same-net zone makes the length uncertain.
+  This includes pads with no routed path between them when both sides touch filled zones.
 - `unsupported`: the net has other than two pads, or the copper model refuses a
   contact;
 - `unavailable`: the net is retired or ambiguous in the registry, has no board

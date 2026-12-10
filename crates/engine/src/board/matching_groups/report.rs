@@ -10,6 +10,7 @@
 use super::{MatchingGroup, Member, Tolerance};
 use crate::{CommandError, Session, board::route_length::NetLength};
 use serde_json::{Value, json};
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -137,13 +138,15 @@ impl Session {
             }
             None => project.board.matching_groups.iter().collect(),
         };
-        // Board geometry, fill and copper indexes are prepared once for the whole request; each
-        // distinct member net then costs only its own copper and path.
-        let copper = crate::board::power::voltage_drop::graph::BoardCopper::prepare(view);
+        let inputs = OnceCell::new();
         let mut lengths: BTreeMap<Uuid, NetLength> = BTreeMap::new();
         for member in groups.iter().flat_map(|group| group.members.iter()) {
             let net = member.net();
-            lengths.entry(net).or_insert_with(|| crate::board::route_length::measure_two_pad_net_in(project, view, copper.as_ref(), net));
+            lengths.entry(net).or_insert_with(|| {
+                let (copper, counterparts) =
+                    inputs.get_or_init(|| (crate::board::power::voltage_drop::graph::BoardCopper::prepare(view), view.net_counterparts()));
+                crate::board::route_length::measure_two_pad_net_in(project, view, copper.as_ref(), counterparts, net)
+            });
         }
         let reports: Vec<Value> = groups.iter().map(|group| evaluate(group, &lengths)).collect();
         Ok(json!({

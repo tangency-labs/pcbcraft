@@ -11,10 +11,10 @@
 
 use super::{
     power::{
-        pad_name, resolve_net_membership,
+        pad_name, resolve_net_membership, resolve_net_membership_using,
         voltage_drop::graph::{self, EdgeKind, Topology},
     },
-    view::BoardView,
+    view::{BoardView, NetCounterparts},
 };
 use crate::{CommandError, Project, Session, nets::ClassTarget};
 use serde_json::{Value, json};
@@ -489,20 +489,20 @@ impl NetLength {
 #[cfg(test)]
 pub(crate) fn measure_two_pad_net(project: &Project, view: BoardView<'_>, net: Uuid) -> NetLength {
     let copper = graph::BoardCopper::prepare(view);
-    measure_two_pad_net_in(project, view, copper.as_ref(), net)
+    measure_two_pad_net_in(project, view, copper.as_ref(), &view.net_counterparts(), net)
 }
 
-/// [`measure_two_pad_net`] with the board-wide inputs already prepared once for the request,
-/// so measuring many nets builds the board geometry once. A preparation error reports each
-/// resolvable net as `unsupported` with that reason, as measuring it alone would.
+/// Measure one member with the snapshot's shared copper geometry and net correspondence.
+/// A preparation error reports each resolvable net as `unsupported` with that reason.
 pub(crate) fn measure_two_pad_net_in(
     project: &Project,
     view: BoardView<'_>,
     copper: Result<&graph::BoardCopper<'_>, &CommandError>,
+    counterparts: &NetCounterparts,
     net: Uuid,
 ) -> NetLength {
     let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net };
-    let (membership, persistent) = match resolve_net_membership(project, view, &target) {
+    let (membership, persistent) = match resolve_net_membership_using(project, &target, |index| counterparts.schematic_to_board(index)) {
         Ok(resolved) => resolved,
         Err(error) => return NetLength::missing(None, "unavailable", vec![error.to_string()], Vec::new()),
     };

@@ -235,14 +235,17 @@ fn unmeasurable_members_are_listed_with_reasons() {
     assert_eq!(routed["within_tolerance"], Value::Null, "an absolute verdict needs every member");
 }
 
-/// A board without groups reports an empty list, and an unknown group is not found.
+/// A board without groups reports an empty list without preparing copper. An unknown group is not found.
 #[test]
 fn board_without_groups_reports_nothing() {
     let (mut session, _) = two_nets();
+    let prepared = || crate::board::power::voltage_drop::graph::PREPARED.with(std::cell::Cell::get);
+    let before = prepared();
     let reply = session.execute(REPORT, &json!({})).unwrap();
     assert_eq!(reply["matching_group_report"]["groups"], json!([]));
     let error = session.execute(REPORT, &json!({"group":Uuid::from_u128(7)})).unwrap_err();
     assert_eq!(error.code(), ErrorCode::NotFound);
+    assert_eq!(prepared(), before);
 }
 
 /// Measured members already further apart than an absolute tolerance fail the group even
