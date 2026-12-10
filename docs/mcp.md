@@ -233,7 +233,14 @@ leaves the whole project and history unchanged. Optional `metadata` replaces the
 component's standard/custom fields and attributes; optional `field_layout`
 replaces only the addressed unit's text appearance. Omission preserves either
 map. Inspection publishes component metadata and each symbol's field layout;
-positions remain symbol-local nanometres. Optional `designator_locked` sets the
+positions remain symbol-local nanometres. With the `inspect_project` option
+`effective_fields: true`, each symbol also reports `effective_fields`: every
+drawn field (hidden or empty text is left out) with its `text`, sheet anchor
+`x_nm`/`y_nm`, `rotation`, justification `align` (`start`, `middle`, `end`) and
+`vertical_align` (`top`, `center`, `bottom`) before that rotation, `height_nm`,
+and `automatic` when the field uses the default placement. The editor draws with
+the same rule: reference above and value below a horizontal body, both to the
+right of a quarter-turned one. Optional `designator_locked` sets the
 lock for the entire part instance; omitting it retains the current lock.
 `dry_run: true` previews the full changed native documents without applying the
 edit or adding an undo step. See [designator locks and previews](quickstart.md#designator-locks)

@@ -404,6 +404,11 @@ An unknown `board_view` is refused with `invalid_params`. Every other field is t
 same for each choice. For a bounded subset of footprints, pads and copper in an area,
 use `pcb.inspect_region`.
 
+The optional `effective_fields: true` adds each schematic symbol's drawn fields
+(sheet position, rotation and justification, including fields at the library
+default); see [schematic symbol fields](../mcp.md). It is off by default, so the
+default reply and its cost stay unchanged.
+
 Board outline geometry is not a footprint field. The board's edge is built from the
 Board Outline paths in `project.boards[].drawings` and `project.boards[].footprint_outline`.
 A path need not be closed: open paths from both lists join into closed contours, so three
