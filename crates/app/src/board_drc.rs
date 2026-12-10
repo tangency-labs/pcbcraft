@@ -684,9 +684,7 @@ fn finding_hidden_layers(items: &[String], board: BoardView<'_>, hidden: &BTreeS
             }
         }
         for zone in board.zones().iter().filter(|zone| ids.contains(&zone.id)) {
-            if hidden.contains(&zone.layer.to_string()) {
-                hidden_ids.insert(zone.layer);
-            }
+            hidden_ids.extend(zone.layers.iter().copied().filter(|layer| hidden.contains(&layer.to_string())));
         }
         for drawing in board.drawings_for_ids(&ids) {
             if hidden.contains(&drawing.layer.to_string()) {
