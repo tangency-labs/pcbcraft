@@ -568,7 +568,7 @@ fn path_across_fill_states(session: &mut Session, from: &Value, to: &Value, targ
 /// `measured` until a refill happens to run.
 #[test]
 fn zone_contact_is_ambiguous_with_or_without_a_fill() {
-    let (session, from, to, _) = routed_path();
+    let (session, from, to, _, _) = routed_path();
     let middle = bottom_middle(&session, &from, &to);
     let layer = copper_layers(&session)[0];
     let (mut session, from, to, target) = routed_path_with_zone(json!({"layer": layer}), middle);
@@ -591,7 +591,7 @@ fn zone_clear_of_the_path_is_measured_with_or_without_a_fill() {
 /// leaves it `measured`, and the same outline on both layers makes it `ambiguous`.
 #[test]
 fn zone_outline_counts_only_on_its_layers() {
-    let (session, from, to, _) = routed_path();
+    let (session, from, to, _, _) = routed_path();
     let middle = bottom_middle(&session, &from, &to);
     let layers = copper_layers(&session);
     let (front, back) = (layers[0], layers[1]);
