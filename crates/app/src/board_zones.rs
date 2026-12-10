@@ -165,6 +165,8 @@ fn layer_choice(ui: &mut egui::Ui, view: BoardView<'_>, zone: &Zone, handle: &st
 
 /// Edit ordinary zone options without issuing a command. Explicit forms keep hidden text and
 /// use the returned pending/invalid status to prevent review of settings not yet committed by the fields.
+/// Turning on Remove unconnected islands clears `min_unconnected_island_area_nm2` and hides its
+/// field, since every unconnected island is then removed.
 pub(super) fn edit_options(ui: &mut egui::Ui, options: &mut Options, handle: &str, unit: pcbcraft_chrome::units::Unit, source: (u64, bool)) -> bool {
     use crate::board_panels::properties::{discard_zone_length, zone_length};
     ui.label("Priority");

@@ -469,8 +469,10 @@ formats 69, 75 and 80 refuse the limit. Earlier formats refuse the field.
 Boards without the limit keep their earlier format and bytes, and clearing the
 last limit returns the board to 69, 72, 75, 79, 70, 80 or whichever format its
 other records need; clearing the last minimum width and driving relation on a
-format 82 board returns it to 73 or 81. Builds that predate format 73, 81 or 82
-identify such a board as a newer board format. See
+format 82 board returns it to 73 or 81. Older builds refuse such a board; a build
+reports it as a newer board format only when its newest board format is lower
+than the board's, so a build that reads format 80 refuses a format 73 board as
+an incompatible record instead. See
 [island removal](../pcb/copper-zone-outlines.md#island-removal).
 
 Boards with [via protection](../pcb/via-protection.md#storage) use
@@ -770,7 +772,7 @@ The [zone guide](../pcb/copper-zone-outlines.md#storage-and-limits) defines the 
 geometry and settings bounds. Options require priority, thermal gap, spoke width,
 connection style and minimum island area; omitted clearance inherits the board's
 rules. Format 59 also requires the island-removal boolean, even when false.
-Only formats 73 and 80 accept the optional `min_unconnected_island_area_nm2` limit.
+Only formats 73, 81 and 82 accept the optional `min_unconnected_island_area_nm2` limit.
 Format 43 and earlier formats do not accept that field and load with
 connection-based island removal off. Explicit stored null and unknown fields
 are refused. Diagnostic single-file encoding refuses zone intent; folders,
