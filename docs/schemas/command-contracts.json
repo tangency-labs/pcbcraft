@@ -10795,9 +10795,15 @@
             "format": "uuid",
             "type": "string"
           },
+          "dry_run": {
+            "type": "boolean"
+          },
           "edit": {
             "additionalProperties": false,
             "properties": {
+              "driving": {
+                "type": "boolean"
+              },
               "label": {
                 "anyOf": [
                   {
@@ -11272,6 +11278,11 @@
               },
               "suppressed": {
                 "type": "boolean"
+              },
+              "value_nm": {
+                "maximum": 2774600000,
+                "minimum": 1,
+                "type": "integer"
               }
             },
             "required": [],
@@ -13086,6 +13097,23 @@
         "required": [
           "footprints"
         ],
+        "type": "object"
+      }
+    },
+    "pcb.matching_group_report": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "group": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
         "type": "object"
       }
     },
@@ -29661,6 +29689,36 @@
           "view",
           "panel",
           "position"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.set_ratsnest_net": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "hide",
+              "show",
+              "only",
+              "all"
+            ],
+            "type": "string"
+          },
+          "net": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "action"
         ],
         "type": "object"
       },

@@ -744,6 +744,8 @@ fn board_cases(coverage: &mut Coverage) {
     let pad = |index: usize| json!({"footprint":parts[index].1,"pad":"1"});
     let series = parts[1].1.clone();
     coverage.run(&s, &[("pcb.measure_signal_path", Payload("signal_path"), json!({"from":pad(0),"to":pad(2),"through":[series]}))]);
+    // A board without matching groups still answers with the full report envelope.
+    coverage.run(&s, &[("pcb.matching_group_report", Payload("matching_group_report"), json!({}))]);
 }
 
 /// Fill the assignment and placement cases without relying on any installed library source.

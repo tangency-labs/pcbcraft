@@ -83,6 +83,7 @@ my-board/
   boards/<board-slug-and-id>/instances.json
   library/symbols/<library>/<symbol>.r<revision>.json
   library/footprints/<library>/<footprint>.r<revision>.json
+  library/models/<library>/<model>.r<revision>.json  # pinned 3D model records
   assets/                       # project-owned binary payloads, named by SHA-256
 ```
 
@@ -103,7 +104,9 @@ does not confirm a durable write and does not clear the editor's dirty state.
 Opening or inspecting a supported older project leaves its files untouched.
 Folder saves and packed exports write `pcbcraft-project/68` for `project.json`
 (`pcbcraft-project/69` while the project has
-[assembly variants](#assembly-variants)), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/17 for the
+[assembly variants](#assembly-variants) without pinned 3D model records, and
+`pcbcraft-project/70` while any placed part pins a 3D model record, with
+assembly variants optional), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/17 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
 `pcbcraft-board/59` for `board.json` unless its authored records require one of the
 [other current board write formats](#current-board-records). The instance document uses `pcbcraft-instances/12`.
@@ -314,8 +317,27 @@ export refuses to discard them.
 [Device supply ranges](../libraries/part-schema.md#device-supply-range) live in the same
 pinned generic part closure. Historical ratings use `pcbcraft-part/4` or
 `pcbcraft-part/5`, and current part revisions use `pcbcraft-part/6`, or
-`pcbcraft-part/7` when a package binds a 3D model. Projects do not pin the bound
-model record yet. Folders and packed projects carry the same bytes.
+`pcbcraft-part/7` when a package binds a 3D model. The bound
+[model record](../design/3d-model-records.md) is pinned at
+`library/models/<library>/<model>.r<revision>.json` when it was loaded at
+placement, as the record only (Link): no geometry bytes are saved. Projects that
+emit at least one pinned model record write `pcbcraft-project/70` (with
+`assembly_variants` optional), and earlier project headers (including
+`pcbcraft-project/68` and `pcbcraft-project/69`) refuse `library/models/`
+documents. A part with a `pcbcraft-part/7` model binding whose record is not
+pinned keeps the prior project format (`pcbcraft-project/68`, or
+`pcbcraft-project/69` with assembly variants). Under `pcbcraft-project/70`, a
+missing, unreadable or mismatched pinned record does not block the open; the
+binding is kept. When no valid pinned model remains, `project.json` returns to
+`pcbcraft-project/68` (or `pcbcraft-project/69` with assembly variants), so the
+next save encodes the documents again and leaves that file out. While another
+valid pinned model remains, `project.json` stays `pcbcraft-project/70`, so a
+save leaves the bad file out only when it encodes the documents again (after an
+edit or a document format or layout upgrade); a save without edits of documents
+already in current formats reuses the stored documents and keeps the file, also
+when it adds a missing `.pc` manifest. A `.pc` manifest still refuses a listed
+entry that is missing or whose digest changed. Folders and packed projects carry
+the same bytes.
 
 Board format `pcbcraft-board/17` extends the physical vocabulary through board/16
 with multi-pad terminal maps and explicitly `unconnected_pads`. Accepted input
@@ -383,7 +405,8 @@ Boards with a zone that sets a fill
 record. A board that also has a zone on several copper layers,
 [length-matching groups](matching-groups.md#storage) or a solder mask entry
 uses `pcbcraft-board/75`, which accepts every format 79 record plus zone
-minimum widths; formats 70, 71, 72 and 79 themselves refuse the field. Format
+minimum widths (format 80 also accepts them alongside driving relations);
+formats 70, 71, 72 and 79 themselves refuse the field. Format
 75 requires a minimum width and at least one multi-layer zone, group or solder
 mask entry. The field is omitted when the width is 0, so boards that do not use
 it keep their earlier format and bytes. An older header that carries the field,
@@ -399,8 +422,8 @@ every format 68 record. A board that also has
 [matching groups](#matching-groups) or a solder mask entry uses
 `pcbcraft-board/79`, which accepts every format 72 record and requires such a
 zone plus at least one group or mask entry; with a zone minimum width it uses
-format 75 instead. Every other format, including formats 69, 71 and 72, refuses
-`layers`. Boards whose zones each have one layer keep their earlier format and
+format 75 instead, and with a driving relation it uses format 80. Every other
+format, including formats 69, 71 and 72, refuses `layers`. Boards whose zones each have one layer keep their earlier format and
 bytes, and returning the last multi-layer zone to one layer returns the board to
 it. A release that predates format 70 refuses the board as newer rather than
 dropping layers.
@@ -562,15 +585,21 @@ refuse active footprint locks rather than silently losing them.
 
 ### Assembly variants
 
-Assembly variants are an optional record of `pcbcraft-project/69`, which is
-project/68 plus `assembly_variants`: a nonempty array of variant UUIDs, written
-after `output_recipes`. Project/69 requires the array and earlier project formats
-refuse it, so a project without variants keeps writing project/68 with unchanged
-bytes, and deleting the last variant returns it to project/68. Variants belong to
-the project, not to a board, so a schematic-only project can have them. Each listed
-variant is stored as `variants/<variant-uuid>.json` beside `project.json`. For
-project/69, a missing listed variant or an unlisted variant document is refused.
-Earlier formats leave that folder alone unless their board layout uses it.
+Assembly variants are stored in `assembly_variants`: a nonempty array of variant
+UUIDs written after `output_recipes`. `pcbcraft-project/69` is project/68 plus a
+required `assembly_variants` array; `pcbcraft-project/70` (written while a
+project pins 3D model records) carries `assembly_variants` optionally when
+variants are present, and earlier project formats refuse it. A project without
+variants or pinned models keeps writing project/68 with unchanged bytes,
+deleting the last variant returns a project without pinned models to project/68
+(or keeps project/70 without `assembly_variants` while pinned models remain),
+and deleting the last pinned model returns a project with variants to
+project/69. Variants belong to the project, not to a board, so a schematic-only
+project can have them. Each listed variant is stored as
+`variants/<variant-uuid>.json` beside `project.json`. For project/69, and for
+project/70 when `assembly_variants` is present, a missing listed variant or an
+unlisted variant document is refused. Other headers leave that folder alone
+unless their board layout uses it.
 Saving the first variant requires an available variants folder and preserves
 existing files that would conflict with the new documents. The first variant
 edit adopts the folder layout and sheet occurrences, as other current-format
@@ -727,6 +756,17 @@ Readers without relation support reject the unknown field rather than dropping
 it. The single-document diagnostic encoder also refuses relations. As with other
 non-teardrop board edits, relation edits are refused while teardrops exist.
 
+Board format `pcbcraft-board/80` accepts every format 75 and 79 record (zone
+minimum widths, multi-layer zones, matching groups and solder mask entries each
+optional) and adds driving relations: rows with `driving: true`. It is written
+only when at least one relation is driving, and it requires one. Earlier
+headers, including formats 75 and 79, refuse a driving row. Only `horizontal`
+and `vertical` rows can be driving, each placement axis takes at most one live
+driving row as its second pick, and the live driving rows of an axis must not
+form a loop. A driving row in the lost state does not count for either rule.
+Making the last driving row a reference returns the board to its earlier
+header. See [Placement dimensions](../pcb/placement-dimensions.md).
+
 ### Test-point records
 
 Board format `pcbcraft-board/43` introduced an optional `test_points` array
@@ -770,7 +810,7 @@ records plus the format 70 `layers` record), and a board with groups and a zone
 minimum width uses `pcbcraft-board/75`. Format 71 also accepts the format 68
 records, including via protection. Earlier headers, including formats 69 and 70,
 refuse `matching_groups`, and format 71 requires at least one group; formats
-72, 75 and 79 accept groups without requiring them. Builds that predate format 71
+72, 75, 79 and 80 accept groups without requiring them. Builds that predate format 71
 identify a grouped board as a newer board format.
 
 ## Document ownership
@@ -783,13 +823,14 @@ so saving a project does not advance the format of an existing pinned footprint.
 
 | File | Format | Contents |
 |---|---|---|
-| `project.json` | `pcbcraft-project/68` (`/69` with assembly variants) | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
+| `project.json` | `pcbcraft-project/68` (`/69` with assembly variants; `/70` with pinned 3D model records and optional assembly variants) | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
 | `variants/<variant-uuid>.json` | `pcbcraft-variant/1` | One named assembly variant of the project and its fitted choices. See [assembly variants](#assembly-variants). |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/12` | Board UUID, one circuit use and one occurrence per sheet, optional net registry and either membership representation. See [board instance records](#board-instance-records). |
 | `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` (`/11` with explicit parent pin positions, `/14` with multi-line text notes, `/15` with buses or bus entries, `/12` with a locked wire, `/16` with a locked wire and a multi-line note, `/17` with a locked wire and buses or bus entries) | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
 | `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59` (also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy; version 69 adds the zone fill minimum width; version 70 adds copper zones on several layers; version 71 adds length-matching groups; version 72 versions solder mask stackup entries; version 75 adds zone fill minimum widths to version 79, for boards that also have multi-layer zones, length-matching groups or solder mask entries; version 79 carries multi-layer zones with length-matching groups or solder mask entries |
 | `library/symbols/<library>/<symbol>.r<revision>.json` | `pcbcraft-symbol/1` | One full pinned symbol copy, including its library ID |
 | `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance, and any authored assembly orientation statement or assembly label settings |
+| `library/models/<library>/<model>.r<revision>.json` | `pcbcraft-model/1` (accepted only with `project.json` format `pcbcraft-project/70`) | One pinned 3D model record bound by a pinned part's package; never its geometry bytes |
 | `library/lifecycle.json` | No own `format` field; optional, and accepted only with `project.json` format `pcbcraft-project/68` | Adopted publisher lifecycle assertions (full content) and project lifecycle policies; see the [lifecycle schema](../schemas/lifecycle-v1.schema.json) |
 
 A sheet-list entry contains `id`, `name` and `file`. The file and the document's

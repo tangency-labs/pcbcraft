@@ -4113,6 +4113,33 @@ fn headless_lean_relation_queries_and_crud_keep_typed_results() {
     assert_eq!(lean_relation_result(&mut server, "pcb.relations", json!({})), json!({"revision":deleted["revision"],"relations":[]}));
 }
 
+/// Headless MCP reaches the driving edit through the same command: the reply names the moved
+/// footprint and the footprint moves by the changed value.
+#[test]
+fn headless_driving_relation_value_moves_the_footprint() {
+    let (snapshot, footprint) = relation_fixture();
+    let mut server = Server::new(Box::new(Headless::with_project(snapshot)));
+    let added = add_lean_relation(&mut server, &footprint);
+    let driving = lean_relation_result(
+        &mut server,
+        "pcb.edit_relation",
+        json!({"id":added["id"],"edit":{"driving":true},"expected_revision":added["revision"]}),
+    );
+    assert_eq!((&driving["driving"], &driving["moved"]), (&json!(true), &json!([])));
+    let row = &lean_relation_result(&mut server, "pcb.relations", json!({}))["relations"][0];
+    assert_eq!(row["status"], "driving");
+    let measured = row["measure"]["signed_nm"].as_i64().unwrap();
+    let x = |server: &mut Server| body(&call(server, "inspect_project", json!({})))["project"]["board"]["footprints"][0]["x_nm"].as_i64().unwrap();
+    let before = x(&mut server);
+    let moved = lean_relation_result(
+        &mut server,
+        "pcb.edit_relation",
+        json!({"id":added["id"],"edit":{"value_nm":measured.abs() + 500_000},"expected_revision":driving["revision"]}),
+    );
+    assert_eq!(moved["moved"], json!([footprint]));
+    assert_eq!(x(&mut server), before + measured.signum() * 500_000);
+}
+
 /// Lean dispatch still requires exactly the disclosed loss and a current one-use capability;
 /// only the successful apply returns the captured Cut payload.
 #[test]
