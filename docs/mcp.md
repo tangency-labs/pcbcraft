@@ -572,6 +572,60 @@ optional `footprints` list limits it to airwires touching those parts, and
 flagged by `crossings_complete: false`. It is read-only, runs headless and live, and keeps its
 report with `inspect: false`. See [Placement report](pcb/board-ratsnest.md#placement-report).
 
+## Per-phase call timing
+
+Per-phase call timing is off by default and changes no MCP tool result, error
+shape or command catalog entry. To record where agent calls spend their time,
+set `PCBCRAFT_MCP_TIMING` to a JSON Lines output file path before starting
+`pcbcraft-cli mcp` (headless or live) or the desktop `pcbcraft` editor:
+
+```sh
+PCBCRAFT_MCP_TIMING=mcp-timing.jsonl pcbcraft-cli mcp --project path/to/project.pc
+```
+
+For a live session, setting `PCBCRAFT_MCP_TIMING` on `pcbcraft-cli mcp --connect`
+(or `--connection-file`) automatically collects both the bridge phases and the
+live editor's internal phases in one record per MCP call. Setting
+`PCBCRAFT_MCP_TIMING` on `pcbcraft` itself also records direct loopback requests
+that do not ask for inline timing (without duplicating records for MCP clients
+that already record them).
+
+Each completed call appends one JSON object with:
+
+- `record_version`, `run_id` and `started_at`: the record format version (1;
+  the format is versioned so a future exporter can tell layouts apart), one id
+  shared by every record of a process, and the call's start time in UTC RFC 3339
+  from the system clock
+- `method`, optional `tool` and `command`, `session` (`headless`, `live` or
+  `live_editor`), `ok`, `total_ns`, `request_bytes` and `reply_bytes`
+- `phases`: the four top-level phase totals in nanoseconds:
+  - `transport_ns`: stdio framing, and on the live path loopback connect,
+    authentication, send and receive
+  - `dispatch_ns`: JSON-RPC/request parsing, argument checks, and on the live
+    path socket-to-UI wait until the editor thread takes the request
+  - `command_execution_ns`: engine or window command execution, including a
+    deferred background job's queue wait and run time
+  - `response_preparation_ns`: post-edit project inspection, reply-size checks,
+    catalog revision hashing and response serialization
+- `details`: the granular sub-phase breakdown, including separate
+  `deferred_queue_wait_ns` and `deferred_run_ns` values for deferred background
+  jobs (`pcb.check_design`, prepared copper edits, footprint revisions, pair
+  edits, `schematic.complete_packages` and `ui.screenshot`).
+- `clamped_ns`: nanoseconds by which the measured sub-phases exceeded
+  `total_ns` and were scaled down to fit. Phases are disjoint, so this is 0
+  unless two of them overlapped; `timing-summary` reports any such calls.
+
+A direct request to the editor that ends without a reply (it outlived its wait,
+the client closed, or the editor stopped) is still recorded once, with `ok`
+false and `reply_bytes` 0.
+
+Summarize a recorded run into per-method/command and per-phase call counts and
+totals with:
+
+```sh
+pcbcraft-cli timing-summary mcp-timing.jsonl
+```
+
 ## MCP reference
 
 - <a name="command-api-version"></a>[Command API version](automation/command-api.md#command-api-version),

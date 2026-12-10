@@ -2,9 +2,9 @@
 
 mod navigation;
 mod occurrences;
-mod pdf;
+pub(crate) mod pdf;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::BTreeMap;
 
