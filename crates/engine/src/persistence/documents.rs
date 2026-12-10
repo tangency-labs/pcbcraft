@@ -589,6 +589,9 @@ pub fn is_document_path(path: &str) -> bool {
 /// Board format 72 accepts every format 71 record, with matching groups optional, and requires
 /// a front or back solder mask entry; formats 59 through 68 and 71 also accept the entries, as
 /// saved before format 72 existed.
+/// Board format 77 accepts every format 72 record, with solder mask entries and matching
+/// groups optional, and adds via stitch groups. Only format 77 accepts a via stitch group,
+/// and a board whose vias carry one is refused unless it also has a board setup.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;

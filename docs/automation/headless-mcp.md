@@ -245,6 +245,11 @@ footprints unchanged. A group no via carries is `not_found`. Locked vias refuse 
 group change and a removal that would delete them. `project.boards[].vias[]` reports
 `stitch_group` when a via has one. Copies and pastes leave the group behind. Both
 commands return `unavailable` while the board stores arcs or teardrops.
+Through live MCP the whole request travels in the editor's first 64 KiB frame,
+which holds about 1,600 via UUIDs; a longer `vias` list fails with
+`connection_failed` before the editor receives it, and no via changes. To group a
+larger selection in one undo step, use headless MCP on the saved project;
+splitting the list into several live requests makes each one its own undo step.
 
 `pcb.replace_track_path` replaces one connected run of track segments with a new
 path between the same two ends in one undo step, so a straight run can become a

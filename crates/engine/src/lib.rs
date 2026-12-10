@@ -4097,7 +4097,7 @@ const CATALOG: &[Command] = &[
         title: "Set Via Stitch Group",
         summary: "Put vias into a stitch group or clear them from it. Either change is one undo step, and clear takes the vias out of any group. The group is saved with the vias so it can be removed together; copies leave it behind. Locked vias refuse the change.",
         params: &[
-            Param { required: true, ..BOARD },
+            Param { required: true, summary: "Board UUID from inspection; required even for a single board", ..BOARD },
             EXPECTED_REVISION,
             Param { name: "vias", required: true, summary: "Unique via UUIDs on the addressed board", kind: ParamKind::TrackIds },
             Param {
@@ -4119,7 +4119,7 @@ const CATALOG: &[Command] = &[
         title: "Remove Stitch Group",
         summary: "Delete every via of one stitch group. The removal is one undo step and leaves other vias, tracks and footprints unchanged. An unknown group is not found; a locked via in the group refuses the whole removal.",
         params: &[
-            Param { required: true, ..BOARD },
+            Param { required: true, summary: "Board UUID from inspection; required even for a single board", ..BOARD },
             EXPECTED_REVISION,
             Param { name: "group", required: true, summary: "Stitch group UUID from board inspection", kind: ParamKind::StitchGroupId },
         ],

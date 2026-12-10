@@ -494,8 +494,8 @@ least one named group in `setup.stackup.layer_groups`. It retains every earlier 
 circular copper and footprint locks. Within `setup.stackup`, `layer_groups` stores
 only authored named groups (group UUID, name and copper-layer UUIDs); derived
 groups are computed and never stored. Earlier headers reject `layer_groups`, even
-when empty. In formats 42, 43, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68 and 77 the field is optional and disappears when the last
-group is removed. Formats 27–33, 36, 38–40, 44–58 and 69–76 remain unsupported.
+when empty. In formats 42, 43, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 71, 72 and 77 the field is optional and disappears when the last
+group is removed. Formats 27–33, 36, 38–40, 44–58, 69–70 and 73–76 remain unsupported.
 
 ### Via stitch groups
 
@@ -507,9 +507,11 @@ accept the member. Format 77 also preserves format 60 pad overrides, format 61
 board-only footprints, format 62 filled silkscreen polygons, format 63
 copper-zone holes, format 64 copper-pour keepouts, format 65 standalone
 silkscreen text, format 66 board-owned local nets, format 67 windowed paste
-openings and format 68 via protection; removing or clearing the last stitch
-group returns to format 68, 67, 66, 65, 64, 63, 62, 61, 60 or 59 according to
-the remaining records. Clipboard text never carries or accepts it. See
+openings, format 68 via protection, format 71 length-matching groups and
+format 72 solder mask stackup entries; removing or clearing the last stitch
+group returns to format 72 when a solder mask entry remains, otherwise to
+format 71 when a length-matching group remains, otherwise to format 68, 67,
+66, 65, 64, 63, 62, 61, 60 or 59 according to the remaining records. Clipboard text never carries or accepts it. See
 [via stitch groups](../pcb/stitch-groups.md) for the edit commands.
 
 ### Straight-via teardrop intents
