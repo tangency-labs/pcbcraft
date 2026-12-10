@@ -493,6 +493,44 @@ fn storage_round_trip() {
     assert_eq!(persistence::encode_documents(s.snapshot().unwrap()).unwrap()[&path], empty[&path]);
 }
 
+/// Sheet/15 carries sheet/14's vocabulary: a bus beside a multi-line note saves as sheet/15 and
+/// reopens to the same bytes, removing the last line break keeps sheet/15, and deleting the bus
+/// writes sheet/14 again with the bytes of the sheet saved before it. Sheet/14 refuses bus records.
+#[test]
+fn buses_and_multi_line_notes_save_as_sheet_format_15() {
+    let mut s = session();
+    let sheet = s.project().unwrap().sheet_target();
+    let path = format!("sheets/{}.json", sheet.id());
+    apply(&mut s, crate::sheet_text::ADD, json!({"sheet":sheet.id(),"text":"First\nsecond","x_nm":0,"y_nm":10 * G}));
+    let note = s.project().unwrap().for_sheet(sheet).unwrap().texts()[0].object_id();
+    let multi_line = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(String::from_utf8(multi_line[&path].clone()).unwrap().contains("\"format\": \"pcbcraft-sheet/14\""));
+
+    apply(&mut s, DRAW, json!({"points":[point(0, 0), point(20 * G, 0)]}));
+    let both = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let saved = String::from_utf8(both[&path].clone()).unwrap();
+    assert!(saved.contains("\"format\": \"pcbcraft-sheet/15\""), "a bus selects sheet/15 beside a line break: {saved}");
+    assert!(saved.contains(r#""text":"First\nsecond""#), "{saved}");
+    let reopened = persistence::decode_documents(&both).unwrap();
+    assert_eq!(reopened.for_sheet(sheet).unwrap().buses(), s.project().unwrap().buses());
+    assert_eq!(persistence::encode_documents(reopened).unwrap(), both, "a no-op save keeps every byte");
+
+    let mut as_14 = both.clone();
+    as_14.insert(path.clone(), saved.replace("pcbcraft-sheet/15", "pcbcraft-sheet/14").into_bytes());
+    assert!(persistence::decode_documents(&as_14).unwrap_err().contains("require sheet format 15"), "sheet/14 refuses a bus");
+
+    apply(&mut s, crate::sheet_text::SET, json!({"sheet":sheet.id(),"id":note,"text":"First","x_nm":0,"y_nm":10 * G}));
+    let single = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(String::from_utf8(single[&path].clone()).unwrap().contains("\"format\": \"pcbcraft-sheet/15\""), "the bus keeps sheet/15");
+    assert_eq!(persistence::encode_documents(persistence::decode_documents(&single).unwrap()).unwrap(), single);
+    s.apply("edit.undo", &Value::Null).unwrap();
+
+    let bus = s.project().unwrap().buses()[0].object_id();
+    apply(&mut s, DELETE, json!({"id":bus}));
+    let cleared = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(cleared[&path], multi_line[&path], "deleting the bus writes sheet/14 and its earlier bytes");
+}
+
 /// The PDF draws a bus as a heavy line and an entry as a plain stroke.
 #[test]
 fn pdf_draws_buses_and_entries() {
