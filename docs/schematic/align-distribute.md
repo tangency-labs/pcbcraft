@@ -2,7 +2,9 @@
 
 Line selected symbols up on one coordinate, or space them evenly along one axis,
 without hand-planning the moves their wiring needs. Each command is one undo
-step and works on symbol origins, on the schematic grid.
+step and works on symbol origins, on the schematic grid: in the editor the view's
+snap grid spacing (also while snapping is turned off), and through MCP the
+`grid_nm` the request names, or the 1.27 mm (50 mil) grid when it names none.
 
 ## In the editor
 
@@ -57,7 +59,14 @@ request order), `axis` and either `anchor` or `at_nm`:
 - `anchor` is `first` (default) or `last`, the first or last listed symbol;
   `min` or `max`, the smallest or largest coordinate; or `center`, the grid line
   nearest the middle of the range.
-- `at_nm` is an explicit target coordinate on the 1.27 mm grid.
+- `at_nm` is an explicit target coordinate on the arrangement grid.
+
+Both commands take an optional `grid_nm`, the arrangement grid in nanometres,
+from 10,000 to 25,400,000 (the editor's grid range). The editor sends its active
+schematic grid, so on a 25 mil grid a center 25 mil off the 50 mil lines stays
+there. Without `grid_nm` the 1.27 mm grid applies, so a headless call gives the
+same result whatever any window shows. The `arrangement` report echoes
+`grid_nm`.
 
 `first`, `last`, `min` and `max` use the anchor symbol's exact coordinate, so
 symbols aligned to an off-grid symbol leave the grid with it.
@@ -66,7 +75,7 @@ symbols aligned to an off-grid symbol leave the grid with it.
 symbols in their order along the axis (ties keep request order) and spaces them
 by:
 
-- `pitch_nm`, a positive multiple of the 1.27 mm grid between neighbouring
+- `pitch_nm`, a positive multiple of the arrangement grid between neighbouring
   origins (when the fixed anchor is off the grid, the gap next to it differs from
   `pitch_nm` because the other targets are rounded to the grid); or
 - `span_nm`, the distance from the first to the last origin, with positions

@@ -480,3 +480,45 @@ fn a_stretched_wire_through_a_label_joins_with_consent() {
     run(&mut s, ALIGN_SYMBOLS, allowed);
     assert_eq!(position(s.project().unwrap(), &b).y_nm, 4 * G);
 }
+
+/// `grid_nm` sets the arrangement grid: on 25 mil a center halfway between two 50 mil lines
+/// stays put, an even spread lands on 25 mil steps, and a 25 mil `at_nm` or pitch is accepted.
+/// Without it the 1.27 mm grid applies; a value outside the editor's grid range is refused.
+#[test]
+fn a_finer_grid_keeps_centers_and_pitches_between_50_mil_lines() {
+    let half = G / 2;
+    let mut s = session();
+    let caps = [capacitor(&mut s, 0, 0, 0), capacitor(&mut s, 4 * G, G, 0), capacitor(&mut s, 8 * G, 0, 0)];
+    let preview = |s: &mut Session, command: &str, mut params: Value| -> Vec<Point> {
+        params["dry_run"] = json!(true);
+        let reply = run(s, command, params);
+        assert_eq!(reply["dry_run"], true);
+        reply["arrangement"]["symbols"].as_array().unwrap().iter().map(|row| serde_json::from_value(row["to"].clone()).unwrap()).collect()
+    };
+    let pair = json!([caps[0], caps[1]]);
+    let center = |grid: Option<i64>| {
+        let mut params = json!({"symbols":pair,"axis":"y","anchor":"center"});
+        if let Some(grid) = grid {
+            params["grid_nm"] = json!(grid);
+        }
+        params
+    };
+    assert_eq!(preview(&mut s, ALIGN_SYMBOLS, center(None))[0].y_nm, G, "the default grid rounds the center up");
+    assert_eq!(preview(&mut s, ALIGN_SYMBOLS, center(Some(half)))[0].y_nm, half);
+
+    let spread = preview(&mut s, DISTRIBUTE_SYMBOLS, json!({"symbols":caps,"axis":"x","span_nm":5 * G,"grid_nm":half}));
+    assert_eq!(spread.iter().map(|at| at.x_nm).collect::<Vec<_>>(), [0, 5 * half, 10 * half]);
+    let pitched = preview(&mut s, DISTRIBUTE_SYMBOLS, json!({"symbols":caps,"axis":"x","pitch_nm":half,"grid_nm":half}));
+    assert_eq!(pitched.iter().map(|at| at.x_nm).collect::<Vec<_>>(), [0, half, 2 * half]);
+    let error = refused(&mut s, DISTRIBUTE_SYMBOLS, json!({"symbols":caps,"axis":"x","pitch_nm":half}));
+    assert!(error.contains("1270000 nm arrangement grid"), "{error}");
+
+    let revision = s.revision();
+    run(&mut s, ALIGN_SYMBOLS, json!({"symbols":[caps[0]],"axis":"x","at_nm":half,"grid_nm":half}));
+    assert_eq!(s.revision(), revision + 1);
+    assert_eq!(position(s.project().unwrap(), &caps[0]).x_nm, half);
+    for grid in [0, 9_999, 25_400_001] {
+        let error = refused(&mut s, ALIGN_SYMBOLS, json!({"symbols":[caps[0]],"axis":"x","grid_nm":grid}));
+        assert!(error.contains("grid_nm"), "{error}");
+    }
+}

@@ -119,9 +119,10 @@ impl Arrange {
     }
 
     /// The shared command and its parameters for `symbols`, without the expected revision.
-    /// Edges are the smallest or largest origin coordinate; centers snap to the grid; a
-    /// distribution keeps the outer symbols and spreads the rest evenly on the grid.
-    pub(super) fn request(self, symbols: &std::collections::BTreeSet<String>) -> (&'static str, serde_json::Value) {
+    /// Edges are the smallest or largest origin coordinate; centers snap to `grid_nm`, the
+    /// view's active schematic grid; a distribution keeps the outer symbols and spreads the
+    /// rest evenly on that grid.
+    pub(super) fn request(self, symbols: &std::collections::BTreeSet<String>, grid_nm: i64) -> (&'static str, serde_json::Value) {
         let (axis, anchor) = match self {
             Self::Left => ("x", "min"),
             Self::Right => ("x", "max"),
@@ -133,9 +134,9 @@ impl Arrange {
             Self::DistributeY => ("y", "min"),
         };
         if self.distributes() {
-            (pcbcraft_engine::schematic::align::DISTRIBUTE_SYMBOLS, json!({"symbols":symbols,"axis":axis}))
+            (pcbcraft_engine::schematic::align::DISTRIBUTE_SYMBOLS, json!({"symbols":symbols,"axis":axis,"grid_nm":grid_nm}))
         } else {
-            (pcbcraft_engine::schematic::align::ALIGN_SYMBOLS, json!({"symbols":symbols,"axis":axis,"anchor":anchor}))
+            (pcbcraft_engine::schematic::align::ALIGN_SYMBOLS, json!({"symbols":symbols,"axis":axis,"anchor":anchor,"grid_nm":grid_nm}))
         }
     }
 }
@@ -572,7 +573,7 @@ impl PcbApp {
             }
             Action::CleanUp => self.begin_wire_cleanup(),
             Action::Arrange(arrange) => {
-                let (command, mut params) = arrange.request(&self.views.active.schematic.selection.symbols);
+                let (command, mut params) = arrange.request(&self.views.active.schematic.selection.symbols, self.views.active.camera.snap_nm());
                 params["expected_revision"] = json!(self.session.revision());
                 self.run(command, &params);
             }

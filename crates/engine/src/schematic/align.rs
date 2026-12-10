@@ -106,9 +106,26 @@ pub fn is_preview(command: &str, params: &Value) -> bool {
     matches!(command, ALIGN_SYMBOLS | DISTRIBUTE_SYMBOLS) && crate::board::transform::is_dry_run(params)
 }
 
-/// Round to the nearest schematic grid line; a value halfway between two lines rounds up.
-fn snap(value: i64) -> i64 {
-    (value + GRID_NM / 2).div_euclid(GRID_NM) * GRID_NM
+/// The finest arrangement grid `grid_nm` accepts: the editor's finest snap spacing.
+pub const MIN_GRID_NM: i64 = 10_000;
+/// The coarsest arrangement grid `grid_nm` accepts: the editor's coarsest snap spacing (1000 mil).
+pub const MAX_GRID_NM: i64 = 25_400_000;
+
+/// The arrangement grid: `grid_nm` when given (the editor passes its active schematic grid),
+/// otherwise the 1.27 mm schematic grid, so headless calls without it stay deterministic.
+fn grid(params: &Value) -> Result<i64, CommandError> {
+    match params.get("grid_nm") {
+        None => Ok(GRID_NM),
+        Some(value) => value
+            .as_i64()
+            .filter(|grid| (MIN_GRID_NM..=MAX_GRID_NM).contains(grid))
+            .ok_or_else(|| CommandError::InvalidParams(format!("grid_nm must be from {MIN_GRID_NM} to {MAX_GRID_NM} nm"))),
+    }
+}
+
+/// Round to the nearest line of `grid`; a value halfway between two lines rounds up.
+fn snap(value: i64, grid: i64) -> i64 {
+    (value + grid / 2).div_euclid(grid) * grid
 }
 
 /// Translate with checked arithmetic and the schematic coordinate bounds.
@@ -156,12 +173,13 @@ fn requested(project: &Project, params: &Value, axis: Axis, minimum: usize) -> R
 /// The default anchor is the first listed symbol, which then stays where it is.
 fn align_deltas(project: &Project, params: &Value, axis: Axis) -> Result<Vec<(u64, i64)>, CommandError> {
     let symbols = requested(project, params, axis, 1)?;
+    let grid = grid(params)?;
     let coordinates = || symbols.iter().map(|&(_, coordinate)| coordinate);
     let (min, max) = (coordinates().min().unwrap_or_default(), coordinates().max().unwrap_or_default());
     let target = match (params["anchor"].as_str(), params["at_nm"].as_i64()) {
         (Some(_), Some(_)) => return Err(CommandError::InvalidParams("give anchor or at_nm, not both".into())),
-        (None, Some(at)) if at.rem_euclid(GRID_NM) != 0 => {
-            return Err(CommandError::InvalidParams(format!("at_nm must lie on the {GRID_NM} nm schematic grid")));
+        (None, Some(at)) if at.rem_euclid(grid) != 0 => {
+            return Err(CommandError::InvalidParams(format!("at_nm must lie on the {grid} nm arrangement grid")));
         }
         (None, Some(at)) => at,
         (anchor, None) => match anchor.unwrap_or("first") {
@@ -169,7 +187,7 @@ fn align_deltas(project: &Project, params: &Value, axis: Axis) -> Result<Vec<(u6
             "last" => coordinates().next_back().unwrap_or_default(),
             "min" => min,
             "max" => max,
-            "center" => snap((min + max).div_euclid(2)),
+            "center" => snap((min + max).div_euclid(2), grid),
             _ => return Err(CommandError::InvalidParams("anchor must be first, last, min, max or center".into())),
         },
     };
@@ -184,12 +202,13 @@ fn align_deltas(project: &Project, params: &Value, axis: Axis) -> Result<Vec<(u6
 /// is rounded to the grid, so an off-grid anchor symbol does not pull the others off the grid.
 fn distribute_deltas(project: &Project, params: &Value, axis: Axis) -> Result<Vec<(u64, i64)>, CommandError> {
     let symbols = requested(project, params, axis, 2)?;
+    let grid = grid(params)?;
     let (pitch, span) = (params["pitch_nm"].as_i64(), params["span_nm"].as_i64());
     if pitch.is_some() && span.is_some() {
         return Err(CommandError::InvalidParams("give pitch_nm or span_nm, not both".into()));
     }
-    if pitch.is_some_and(|pitch| pitch <= 0 || pitch.rem_euclid(GRID_NM) != 0) {
-        return Err(CommandError::InvalidParams(format!("pitch_nm must be a positive multiple of the {GRID_NM} nm schematic grid")));
+    if pitch.is_some_and(|pitch| pitch <= 0 || pitch.rem_euclid(grid) != 0) {
+        return Err(CommandError::InvalidParams(format!("pitch_nm must be a positive multiple of the {grid} nm arrangement grid")));
     }
     if span.is_some_and(|span| span < 0) {
         return Err(CommandError::InvalidParams("span_nm must not be negative".into()));
@@ -202,30 +221,30 @@ fn distribute_deltas(project: &Project, params: &Value, axis: Axis) -> Result<Ve
     let offsets: Vec<i64> = (0..order.len() as i64)
         .map(|rank| match pitch {
             Some(pitch) => pitch.saturating_mul(rank),
-            None => snap(span.saturating_mul(rank) / gaps),
+            None => snap(span.saturating_mul(rank) / gaps, grid),
         })
         .collect();
     let last = offsets[offsets.len() - 1];
     let (base, fixed) = match params["anchor"].as_str().unwrap_or("min") {
         "min" => (min, Some(0)),
         "max" => (max.saturating_sub(last), Some(order.len() - 1)),
-        "center" => (snap((min + max).div_euclid(2)).saturating_sub(snap(last.div_euclid(2))), None),
+        "center" => (snap((min + max).div_euclid(2), grid).saturating_sub(snap(last.div_euclid(2), grid)), None),
         _ => return Err(CommandError::InvalidParams("anchor must be min, max or center".into())),
     };
     let mut targets: Vec<i64> = order
         .iter()
         .enumerate()
-        .map(|(rank, &index)| if fixed == Some(rank) { symbols[index].1 } else { snap(base.saturating_add(offsets[rank])) })
+        .map(|(rank, &index)| if fixed == Some(rank) { symbols[index].1 } else { snap(base.saturating_add(offsets[rank]), grid) })
         .collect();
     // Rounding next to an off-grid anchor must not swap two symbols, so walking away from the
     // anchor each target is held at or past the first grid line beyond its neighbour.
     if fixed == Some(order.len() - 1) && order.len() > 1 {
         for rank in (0..order.len() - 1).rev() {
-            targets[rank] = targets[rank].min(targets[rank + 1].div_euclid(GRID_NM) * GRID_NM);
+            targets[rank] = targets[rank].min(targets[rank + 1].div_euclid(grid) * grid);
         }
     } else {
         for rank in 1..order.len() {
-            let ceiling = (targets[rank - 1] + GRID_NM - 1).div_euclid(GRID_NM) * GRID_NM;
+            let ceiling = (targets[rank - 1] + grid - 1).div_euclid(grid) * grid;
             targets[rank] = targets[rank].max(ceiling);
         }
     }
@@ -725,6 +744,7 @@ impl Project {
         let selected: BTreeSet<u64> = deltas.iter().map(|&(id, _)| id).collect();
         let mut report = json!({
             "axis": axis.name(),
+            "grid_nm": grid(params)?,
             "symbols": positions,
             "following": {"symbols": [], "net_labels": [], "junctions": [], "wires": []},
             "landings": [],

@@ -536,7 +536,8 @@ operation. Selecting a group and the live rectangle remain window state.
 
 `schematic.align_symbols` and `schematic.distribute_symbols` move `symbols` along one
 `axis` so their origins line up or are evenly spaced, with attached wiring kept
-orthogonal and connected, as one undo step. `dry_run: true` reports the planned
+orthogonal and connected, as one undo step. Targets snap to `grid_nm` when given, as the
+editor passes its active schematic grid, and otherwise to the 1.27 mm grid. `dry_run: true` reports the planned
 positions, pins landing on other pins, wires or labels, and nets that would be joined,
 split or renamed; a move that changes connectivity is refused unless
 `allow_connectivity_change` is true. Before committing, check both `refusal` and

@@ -295,6 +295,8 @@ enum ParamKind {
     SymbolPitch,
     /// Distance from the first to the last symbol origin.
     SymbolSpan,
+    /// Schematic snap spacing for arranging symbols, within the editor's grid range.
+    SchematicGrid,
     BoardSide,
     RuleLength,
     /// A design-check page start in the canonical finding order, from 0.
@@ -578,6 +580,7 @@ impl ParamKind {
             Self::SymbolDistributeAnchor => json!({"type":"string","enum":schematic::align::DISTRIBUTE_ANCHORS}),
             Self::SymbolPitch => json!({"type":"integer","minimum":1,"maximum":2 * MAX_CENTER_NM}),
             Self::SymbolSpan => json!({"type":"integer","minimum":0,"maximum":2 * MAX_CENTER_NM}),
+            Self::SchematicGrid => json!({"type":"integer","minimum":schematic::align::MIN_GRID_NM,"maximum":schematic::align::MAX_GRID_NM}),
             Self::BoardSide => json!({"type":"string","enum":["front","back"]}),
             Self::BoardRules => board::rules::schema(),
             Self::HoleSpacing => board::rules::hole_spacing_schema(),
@@ -1254,6 +1257,10 @@ impl ParamKind {
             Self::SymbolPitch => Err("must be a positive whole number of nanometers within twice the schematic coordinate bounds"),
             Self::SymbolSpan if value.as_i64().is_some_and(|n| (0..=2 * MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::SymbolSpan => Err("must be a whole number of nanometers from zero to twice the schematic coordinate bounds"),
+            Self::SchematicGrid if value.as_i64().is_some_and(|n| (schematic::align::MIN_GRID_NM..=schematic::align::MAX_GRID_NM).contains(&n)) => {
+                Ok(())
+            }
+            Self::SchematicGrid => Err("must be a whole number of nanometers from 10,000 to 25,400,000 (1000 mil), the editor's grid range"),
             Self::LayerChanges => Err("must contain layer changes with a vertex index and a copper layer UUID"),
             Self::ViaDiameter => Err("must be a via pad diameter from 50001 to 10000000 nanometers"),
             Self::ViaDrill => Err("must be a via drill from 50000 to 9999999 nanometers"),
@@ -1683,6 +1690,12 @@ const ARRANGE_AXIS: Param = Param {
     name: "axis",
     summary: "The coordinate that changes: x moves symbols horizontally, y vertically. Align on x makes a column; distribute on x makes a row.",
     kind: ParamKind::SymbolAxis,
+};
+const ARRANGE_GRID: Param = Param {
+    required: false,
+    name: "grid_nm",
+    summary: "Snap spacing for the arrangement, as the editor's active schematic grid; default the 1.27 mm (50 mil) schematic grid",
+    kind: ParamKind::SchematicGrid,
 };
 const ARRANGE_DRY_RUN: Param = Param {
     required: false,
@@ -2910,9 +2923,10 @@ const CATALOG: &[Command] = &[
             Param {
                 required: false,
                 name: "at_nm",
-                summary: "Explicit target coordinate on the schematic grid, instead of an anchor",
+                summary: "Explicit target coordinate on the arrangement grid (grid_nm), instead of an anchor",
                 kind: ParamKind::Coordinate,
             },
+            ARRANGE_GRID,
             EXPECTED_REVISION,
             AUTO_HEAL,
             ARRANGE_DRY_RUN,
@@ -2934,7 +2948,7 @@ const CATALOG: &[Command] = &[
             Param {
                 required: false,
                 name: "pitch_nm",
-                summary: "Spacing between neighbouring symbol origins, a positive multiple of the 1.27 mm grid",
+                summary: "Spacing between neighbouring symbol origins, a positive multiple of the arrangement grid (grid_nm, default 1.27 mm)",
                 kind: ParamKind::SymbolPitch,
             },
             Param {
@@ -2949,6 +2963,7 @@ const CATALOG: &[Command] = &[
                 summary: "Which end stays in place: min (default) keeps the symbol with the smallest coordinate, max the largest, center the grid line nearest the middle",
                 kind: ParamKind::SymbolDistributeAnchor,
             },
+            ARRANGE_GRID,
             EXPECTED_REVISION,
             AUTO_HEAL,
             ARRANGE_DRY_RUN,
