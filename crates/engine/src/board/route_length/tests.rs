@@ -515,10 +515,13 @@ fn a_pour_at_one_pad_does_not_make_an_unrouted_pad_ambiguous() {
     assert_eq!(path["status"], "not_connected", "{path}");
 }
 
-/// A board outline and one same-net zone, given its `layer` or `layers` selector, as a
-/// 2 mm square centred on `at`, on the routed-path fixture. Zones are left unpoured.
-fn routed_path_with_zone(selector: Value, at: Point) -> (Session, Value, Value, Value) {
+/// A board outline and one same-net zone as a 2 mm square centred on `at`, on the
+/// routed-path fixture. `selector` gets this session's `[front, back]` copper layers and
+/// returns the zone's `layer` or `layers` parameter, since layer IDs differ per session.
+/// Zones are left unpoured.
+fn routed_path_with_zone(selector: impl Fn(&[uuid::Uuid]) -> Value, at: Point) -> (Session, Value, Value, Value) {
     let (mut session, from, to, target, _) = routed_path();
+    let selector = selector(&copper_layers(&session));
     let board = view(&session).target.board;
     let net: uuid::Uuid = target["net"].as_str().unwrap().parse().unwrap();
     let edge = view(&session).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
@@ -570,8 +573,7 @@ fn path_across_fill_states(session: &mut Session, from: &Value, to: &Value, targ
 fn zone_contact_is_ambiguous_with_or_without_a_fill() {
     let (session, from, to, _, _) = routed_path();
     let middle = bottom_middle(&session, &from, &to);
-    let layer = copper_layers(&session)[0];
-    let (mut session, from, to, target) = routed_path_with_zone(json!({"layer": layer}), middle);
+    let (mut session, from, to, target) = routed_path_with_zone(|layers| json!({"layer": layers[0]}), middle);
     let path = path_across_fill_states(&mut session, &from, &to, &target);
     assert_eq!(path["status"], "ambiguous", "{path}");
     assert!(path["reasons"][0].as_str().unwrap().contains("same-net zone"), "{path}");
@@ -580,9 +582,7 @@ fn zone_contact_is_ambiguous_with_or_without_a_fill() {
 /// A same-net zone the path does not touch leaves it `measured` in every fill state.
 #[test]
 fn zone_clear_of_the_path_is_measured_with_or_without_a_fill() {
-    let (session, ..) = routed_path();
-    let layer = copper_layers(&session)[0];
-    let (mut session, from, to, target) = routed_path_with_zone(json!({"layer": layer}), Point { x_nm: -18_000_000, y_nm: -18_000_000 });
+    let (mut session, from, to, target) = routed_path_with_zone(|layers| json!({"layer": layers[0]}), Point { x_nm: -18_000_000, y_nm: -18_000_000 });
     let path = path_across_fill_states(&mut session, &from, &to, &target);
     assert_eq!(path["status"], "measured", "{path}");
 }
@@ -593,14 +593,20 @@ fn zone_clear_of_the_path_is_measured_with_or_without_a_fill() {
 fn zone_outline_counts_only_on_its_layers() {
     let (session, from, to, _, _) = routed_path();
     let middle = bottom_middle(&session, &from, &to);
-    let layers = copper_layers(&session);
-    let (front, back) = (layers[0], layers[1]);
 
-    let (mut session, from, to, target) = routed_path_with_zone(json!({"layer": back}), middle);
+    let (mut session, from, to, target) = routed_path_with_zone(|layers| json!({"layer": layers[1]}), middle);
     let path = path_across_fill_states(&mut session, &from, &to, &target);
     assert_eq!(path["status"], "measured", "a back-only zone does not touch top copper: {path}");
 
-    let (mut session, from, to, target) = routed_path_with_zone(json!({"layers": [front, back]}), middle);
+    let (mut session, from, to, target) = routed_path_with_zone(
+        |layers| {
+            // Zones list their layers in ascending ID order.
+            let mut both = [layers[0], layers[1]];
+            both.sort();
+            json!({"layers": both})
+        },
+        middle,
+    );
     let path = path_across_fill_states(&mut session, &from, &to, &target);
     assert_eq!(path["status"], "ambiguous", "a zone on both layers touches the top path: {path}");
 }
