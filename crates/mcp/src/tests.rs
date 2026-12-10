@@ -3208,6 +3208,114 @@ fn fabrication_files_survive_suppressed_project_inspection() {
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 
+/// Running a saved output recipe through MCP `pcb.export_fabrication` writes captured
+/// `.CreationDate` and `.ProjectId` headers and returns provenance without editing the project;
+/// ordinary exports without `recipe` keep omitting those headers, combining `recipe` with
+/// `configuration` is refused, and unknown recipes are refused.
+#[test]
+fn fabrication_recipe_export_writes_captured_headers_through_mcp() {
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":setup.revision()})).unwrap();
+    let project = setup.project().unwrap();
+    let board = project.board_target().unwrap();
+    let layers = project.board_view(board).unwrap().layers();
+    let outline = layers.iter().find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline).unwrap().id;
+    let top = layers.iter().find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper).unwrap().id;
+    setup
+        .apply(
+            pcbcraft_engine::ADD_DRAWING,
+            &json!({"board":board.board,"layer":outline,"closed":true,"points":[{"x_nm":0,"y_nm":0},{"x_nm":10_000_000,"y_nm":0},{"x_nm":10_000_000,"y_nm":10_000_000},{"x_nm":0,"y_nm":10_000_000}],"expected_revision":setup.revision()}),
+        )
+        .unwrap();
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
+    let revision = body(&call(&mut server, "inspect_project", json!({})))["revision"].clone();
+    let recipe = "11111111-1111-4111-8111-111111111111";
+    let content = json!({
+        "name": "Prototype",
+        "board": board.board,
+        "units": "mm",
+        "file_stem": "proto",
+        "gerber_layers": [top, outline],
+        "drill": true
+    });
+    let saved = call(
+        &mut server,
+        "execute",
+        json!({
+            "command": pcbcraft_engine::SET_OUTPUT_RECIPE,
+            "params": {
+                "recipe": recipe,
+                "expected_revision": revision,
+                "content": content
+            }
+        }),
+    );
+    assert_ne!(saved["isError"], true, "{saved}");
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+
+    let response = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"recipe":recipe},"inspect":false}),
+    );
+    assert_ne!(response["isError"], true, "{response}");
+    let result = body(&response);
+    let run = &result["fabrication"]["run"];
+    assert_eq!(run["recipe"], recipe);
+    assert_eq!(result["fabrication"]["manifest"]["selected_outputs"], true);
+    assert!(!result["fabrication"]["outline"].is_null());
+    let captured_at = run["captured_at_utc"].as_str().unwrap();
+    let source_revision = run["source_revision"].as_str().unwrap();
+    let files = result["fabrication"]["files"].as_array().unwrap();
+    let gerbers: Vec<_> = files.iter().filter(|file| file["name"].as_str().unwrap().ends_with(".gbr")).collect();
+    assert_eq!(gerbers.len(), 2);
+    for file in gerbers {
+        let name = file["name"].as_str().unwrap();
+        let text = file["contents"].as_str().unwrap();
+        assert!(name.starts_with("proto-"), "{name}");
+        assert!(text.contains(&format!("%TF.CreationDate,{captured_at}*%\n")), "{text}");
+        assert!(text.contains(&format!(",{},", board.project)), "{text}");
+        assert!(text.contains(&format!(",{source_revision}*%\n")), "{text}");
+    }
+    assert!(files.iter().any(|file| file["name"] == "proto-PTH.drl"));
+    assert_eq!(result["revision"], before["revision"]);
+    assert!(result.get("project").is_none());
+
+    let ordinary =
+        call(&mut server, "execute", json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board},"inspect":false}));
+    assert_ne!(ordinary["isError"], true, "{ordinary}");
+    let ordinary_body = body(&ordinary);
+    assert!(ordinary_body["fabrication"].get("run").is_none());
+    for file in ordinary_body["fabrication"]["files"].as_array().unwrap() {
+        let text = file["contents"].as_str().unwrap();
+        assert!(!text.contains("%TF.CreationDate,") && !text.contains("%TF.ProjectId,"));
+    }
+
+    let conflict = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"recipe":recipe,"configuration":content},"inspect":false}),
+    );
+    assert_eq!(conflict["isError"], true, "{conflict}");
+
+    let null_configuration = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"recipe":recipe,"configuration":null},"inspect":false}),
+    );
+    assert_ne!(null_configuration["isError"], true, "{null_configuration}");
+    assert_eq!(body(&null_configuration)["fabrication"]["run"]["recipe"], recipe);
+
+    let missing = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"recipe":"22222222-2222-4222-8222-222222222222"},"inspect":false}),
+    );
+    assert_eq!(missing["isError"], true, "{missing}");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+}
+
 /// The Base BOM and placement files survive inspect:false and are the same through headless and
 /// live MCP, without changing the project, revision or history.
 #[test]
@@ -3578,6 +3686,58 @@ fn netlist_comparison_survives_suppressed_project_inspection() {
     assert_eq!(result["revision"], before["revision"]);
     assert!(result.get("project").is_none());
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+}
+
+/// Block matching with inspect:false still returns its result and leaves the project unchanged.
+#[test]
+fn block_matching_survives_suppressed_project_inspection() {
+    use pcbcraft_engine::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, board::replication::MATCH_BLOCK_TARGETS, board::update::INITIALIZE_BASELINE};
+    let mut s = server();
+    call(&mut s, "execute", json!({"command":"project.new","params":{"create_board":true}}));
+    for index in 0..2 {
+        let revision = body(&call(&mut s, "inspect_project", json!({})))["revision"].clone();
+        call(&mut s, "execute", json!({"command":PLACE_RESISTOR,"params":{"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":revision}}));
+    }
+    let before = body(&call(&mut s, "inspect_project", json!({})));
+    let package = before["footprint_catalog"].as_array().unwrap().iter().find(|p| p["id"] == "resistor-0402").unwrap().clone();
+    for index in 0..2 {
+        let component = before["project"]["components"][index]["id"].clone();
+        for (command, params) in [
+            (
+                ASSIGN_FOOTPRINT,
+                json!({"component":component,"library":package["library"],"definition":package["id"],"definition_revision":package["revision"],"mapping":{"1":"1","2":"2"}}),
+            ),
+            (PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":index * 8_000_000,"y_nm":0})),
+        ] {
+            let mut params = params;
+            params["expected_revision"] = body(&call(&mut s, "inspect_project", json!({})))["revision"].clone();
+            let response = call(&mut s, "execute", json!({"command":command,"params":params}));
+            assert_ne!(response["isError"], true, "{response}");
+        }
+    }
+    let revision = body(&call(&mut s, "inspect_project", json!({})))["revision"].clone();
+    let accepted = call(&mut s, "execute", json!({"command":INITIALIZE_BASELINE,"params":{"expected_revision":revision}}));
+    assert_ne!(accepted["isError"], true, "{accepted}");
+    let before = body(&call(&mut s, "inspect_project", json!({})));
+    let footprints = before["project"]["board"]["footprints"].clone();
+    let response = call(&mut s, "execute", json!({"command":MATCH_BLOCK_TARGETS,"params":{"footprints":[footprints[0]["id"]]},"inspect":false}));
+    assert_ne!(response["isError"], true, "{response}");
+    let result = body(&response);
+    assert_eq!(result["block"]["source"][0]["footprint"], footprints[0]["id"]);
+    // Two unconnected resistors share no net that decides a pairing, so there is no copy.
+    assert_eq!(result["block"]["targets"], json!([]));
+    assert_eq!(result["revision"], before["revision"]);
+    assert!(result.get("project").is_none());
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
+}
+
+/// The largest block-matching reply the engine accepts still fits the live editor's 16 MiB
+/// frame with its transport wrapper and warnings headroom.
+#[test]
+fn the_block_matching_reply_budget_fits_the_live_reply_limit() {
+    let wrapper = b"{\"result\":}".len();
+    assert!(pcbcraft_engine::board::replication::MAX_REPLY_BYTES + wrapper <= crate::live::MAX_REPLY_BYTES);
+    assert!(crate::live::MAX_REPLY_BYTES - (pcbcraft_engine::board::replication::MAX_REPLY_BYTES + wrapper) >= 512 << 10);
 }
 
 /// Board Copy/Cut return native payloads with inspect:false, and a same-project cut can relocate

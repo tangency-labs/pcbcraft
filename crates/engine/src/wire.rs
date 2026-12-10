@@ -1,6 +1,9 @@
 //! Authored wire geometry and atomic edits shared by the editor and MCP.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    sync::Arc,
+};
 
 use serde_json::{Value, json};
 
@@ -170,9 +173,10 @@ impl Project {
         wire_path(wire, from, to)
     }
 
-    /// Remove unused free points after deleting an edge or a connected symbol.
+    /// Remove unused free points after deleting an edge or a connected symbol. When every
+    /// point is still in use, nothing is copied, so drag frames keep sharing the sheet's points.
     pub(crate) fn prune_junctions(&mut self) {
-        let used: BTreeSet<_> = self
+        let mut used: Vec<u64> = self
             .wires
             .iter()
             .flat_map(|wire| wire.endpoints)
@@ -181,8 +185,14 @@ impl Project {
                 _ => None,
             })
             .collect();
-        Arc::make_mut(&mut self.sheet_mut().junctions).retain(|id, _| used.contains(id));
-        Arc::make_mut(&mut self.sheet_mut().no_connect_ends).retain(|id| used.contains(id));
+        used.sort_unstable();
+        used.dedup();
+        let is_used = |id: &u64| used.binary_search(id).is_ok();
+        if self.junctions.keys().all(is_used) && self.no_connect_ends.iter().all(is_used) {
+            return;
+        }
+        Arc::make_mut(&mut self.sheet_mut().junctions).retain(|id, _| is_used(id));
+        Arc::make_mut(&mut self.sheet_mut().no_connect_ends).retain(|id| is_used(id));
     }
 }
 
@@ -258,9 +268,20 @@ fn interior(piece: &[Point]) -> Result<Vec<Point>, CommandError> {
     Ok(bends)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Routes built on this thread, so tests can bound the work of one edit independently of timing.
+    pub(crate) static ROUTES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Box-intersection checks run by wire healing broad-phase queries (pin contacts and overlap
+    /// discovery) on this thread, including rejections.
+    pub(crate) static HEAL_BOX_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Produce a wire's display path at supplied endpoints, including disposable symbol-move previews.
 /// A direct terminal connection at one point has no segment to draw.
 pub fn wire_path(wire: &Wire, from: Point, to: Point) -> Vec<Point> {
+    #[cfg(test)]
+    ROUTES_BUILT.set(ROUTES_BUILT.get() + 1);
     if let Some(bends) = wire.bends() {
         crate::schematic::orthogonal_path(std::iter::once(from).chain(bends.iter().copied()).chain(std::iter::once(to)), true)
     } else if from == to {
@@ -363,13 +384,16 @@ impl Project {
             .map(|label| (WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at))
             .chain(self.power_terminals())
             .collect();
+        // A wire that is unchanged and whose ends cannot have moved keeps its route; only the
+        // rest are resolved and compared, so a drag frame does not route every wire twice.
+        let ends = MovedEnds::between(before, self);
         for wire in self.wires.iter().filter(|wire| !moved.contains(&wire.id())) {
+            let earlier = before.wires.binary_search_by_key(&wire.ordinal(), |wire| wire.ordinal()).ok().map(|index| &before.wires[index]);
+            if !ends.may_reroute(earlier, wire) {
+                continue;
+            }
             let path = self.wire_path(wire);
-            let old = before
-                .wires
-                .binary_search_by_key(&wire.ordinal(), |wire| wire.ordinal())
-                .map(|index| before.wire_path(&before.wires[index]))
-                .unwrap_or_default();
+            let old = earlier.map(|old| before.wire_path(old)).unwrap_or_default();
             if path == old {
                 continue;
             }
@@ -383,6 +407,119 @@ impl Project {
             }
         }
         Ok(())
+    }
+}
+
+/// The box holding every point of a wire's route between resolved ends: the ends and the
+/// authored bends. Elbows and the automatic middle only mix those coordinates.
+pub(crate) fn route_bounds(wire: &Wire, from: Point, to: Point) -> (Point, Point) {
+    bounds([from, to].into_iter().chain(wire.bends().unwrap_or_default().iter().copied())).unwrap_or((from, to))
+}
+
+/// Whether two closed boxes share at least one point.
+pub(crate) fn boxes_meet((low, high): (Point, Point), (min, max): (Point, Point)) -> bool {
+    low.x_nm <= max.x_nm && high.x_nm >= min.x_nm && low.y_nm <= max.y_nm && high.y_nm >= min.y_nm
+}
+
+/// The endpoints whose position may differ between two snapshots of one sheet: terminals of
+/// symbols whose placement changed, changed free points, and every hierarchy or named anchor
+/// when any of them changed. Anything else resolves to the same point in both snapshots, so
+/// an unchanged wire between such ends keeps its route without resolving it.
+pub(crate) struct MovedEnds {
+    symbols: HashSet<u64>,
+    junctions: HashSet<u64>,
+    hierarchy: bool,
+}
+
+/// Whether a symbol ordinal resolves to the same placement geometry in both snapshots (or to
+/// none in both), so each of its terminals keeps its position.
+pub(crate) fn same_placement(before: &Project, after: &Project, ordinal: u64) -> bool {
+    match (before.symbol_index(ordinal), after.symbol_index(ordinal)) {
+        (Some(a), Some(b)) => {
+            let (a, b) = (&before.symbols[a], &after.symbols[b]);
+            Arc::ptr_eq(&a.definition, &b.definition)
+                && a.unit_index == b.unit_index
+                && a.position == b.position
+                && a.rotation == b.rotation
+                && a.mirrored == b.mirrored
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Free points that differ between two point tables, in ascending ID order, with the later
+/// position (`None`: removed). One merge walk over both tables; shared tables differ nowhere.
+pub(crate) fn junction_changes(before: &Arc<BTreeMap<u64, Point>>, after: &Arc<BTreeMap<u64, Point>>) -> Vec<(u64, Option<Point>)> {
+    let mut changes = Vec::new();
+    if Arc::ptr_eq(before, after) {
+        return changes;
+    }
+    let (mut a, mut b) = (before.iter().peekable(), after.iter().peekable());
+    loop {
+        match (a.peek().copied(), b.peek().copied()) {
+            (Some((x, p)), Some((y, q))) => match x.cmp(y) {
+                std::cmp::Ordering::Equal => {
+                    if p != q {
+                        changes.push((*x, Some(*q)));
+                    }
+                    a.next();
+                    b.next();
+                }
+                std::cmp::Ordering::Less => {
+                    changes.push((*x, None));
+                    a.next();
+                }
+                std::cmp::Ordering::Greater => {
+                    changes.push((*y, Some(*q)));
+                    b.next();
+                }
+            },
+            (Some((x, _)), None) => {
+                changes.push((*x, None));
+                a.next();
+            }
+            (None, Some((y, q))) => {
+                changes.push((*y, Some(*q)));
+                b.next();
+            }
+            (None, None) => return changes,
+        }
+    }
+}
+
+impl MovedEnds {
+    /// Compare two snapshots of the same sheet. A shared symbol table moves no terminal;
+    /// otherwise each ordinal in either snapshot whose placement differs (or exists in only one)
+    /// marks its terminals. Free points are compared by ID. Hierarchy endpoints (contact net
+    /// labels, hierarchical labels and sheet pins) are compared as one ordered list: any
+    /// difference conservatively marks every non-terminal, non-junction endpoint as movable.
+    pub(crate) fn between(before: &Project, after: &Project) -> Self {
+        let mut symbols = HashSet::new();
+        if !Arc::ptr_eq(&before.symbols, &after.symbols) {
+            for ordinal in after.symbols.iter().chain(before.symbols.iter()).map(|symbol| symbol.ordinal) {
+                if !same_placement(before, after, ordinal) {
+                    symbols.insert(ordinal);
+                }
+            }
+        }
+        let junctions = junction_changes(&before.junctions, &after.junctions).into_iter().map(|(id, _)| id).collect();
+        let hierarchy = !before.hierarchy_endpoints().eq(after.hierarchy_endpoints());
+        Self { symbols, junctions, hierarchy }
+    }
+
+    /// Whether this endpoint may resolve to a different point (or exist in only one snapshot).
+    pub(crate) fn may_move(&self, end: WireEndpoint) -> bool {
+        match end {
+            WireEndpoint::Terminal(pin) => self.symbols.contains(&pin.symbol),
+            WireEndpoint::Junction(id) => self.junctions.contains(&id),
+            _ => self.hierarchy,
+        }
+    }
+
+    /// Whether a wire's route may differ from its earlier version (`None`: it is new).
+    pub(crate) fn may_reroute(&self, earlier: Option<&Wire>, wire: &Wire) -> bool {
+        earlier != Some(wire) || wire.endpoints.iter().any(|&end| self.may_move(end))
     }
 }
 

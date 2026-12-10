@@ -38,7 +38,7 @@ impl PinNumber {
 }
 
 /// An exact terminal on a symbol, including each member of a shared contact.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Terminal {
     pub(crate) symbol: u64,
     number: PinNumber,
@@ -82,7 +82,7 @@ impl Terminal {
 
 /// An explicit electrical endpoint. Ordinary coincident endpoints remain separate unless
 /// joined by a wire or an authored named contact marker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum WireEndpoint {
     Terminal(Terminal),
     Junction(u64),

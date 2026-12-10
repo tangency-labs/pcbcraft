@@ -763,6 +763,42 @@ fn assembly_cases(coverage: &mut Coverage) {
     );
 }
 
+/// Match one wired two-resistor source block against an identical accepted copy on the board.
+fn replication_cases(coverage: &mut Coverage) {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({"create_board":true})).unwrap();
+    let mut symbols = Vec::new();
+    let mut components = Vec::new();
+    for (index, (x_nm, y_nm)) in [(0, 0), (12_700_000, 0), (0, 10_160_000), (12_700_000, 10_160_000)].into_iter().enumerate() {
+        let state = seed(&mut s, "schematic.place_resistor", json!({"x_nm":x_nm,"y_nm":y_nm}));
+        symbols.push(state["project"]["schematic"]["symbols"][index]["id"].clone());
+        components.push(state["project"]["components"][index]["id"].clone());
+    }
+    seed(&mut s, "schematic.connect_pins", json!({"from":{"symbol":symbols[0],"terminal":"2"},"to":{"symbol":symbols[1],"terminal":"1"}}));
+    seed(&mut s, "schematic.connect_pins", json!({"from":{"symbol":symbols[2],"terminal":"2"},"to":{"symbol":symbols[3],"terminal":"1"}}));
+    let package = s.inspect()["footprint_catalog"].as_array().unwrap().iter().find(|package| package["id"] == "resistor-0402").unwrap().clone();
+    let mut footprints = Vec::new();
+    for (component, x_nm) in components.iter().zip([0_i64, 5_000_000, 10_000_000, 15_000_000]) {
+        let assign = json!({
+            "component":component,
+            "library":package["library"],
+            "definition":package["id"],
+            "definition_revision":package["revision"],
+            "mapping":{"1":"1","2":"2"},
+        });
+        seed(&mut s, "pcb.assign_footprint", assign);
+        let state = seed(&mut s, "pcb.place_assigned_footprint", json!({"component":component,"x_nm":x_nm,"y_nm":0}));
+        let placed = state["project"]["board"]["footprints"].as_array().unwrap();
+        footprints.push(placed.iter().find(|fp| fp["component"] == *component).unwrap()["id"].clone());
+    }
+    seed(&mut s, "pcb.initialize_update_baseline", json!({}));
+    let params = json!({"footprints":[footprints[0], footprints[1]]});
+    let expected = s.execute("pcb.match_block_targets", &params).unwrap();
+    assert_eq!(expected["block"]["targets"].as_array().unwrap().len(), 1);
+    assert_eq!(expected["block"]["targets"][0]["parts"].as_array().unwrap().len(), 2);
+    coverage.run(&s, &[("pcb.match_block_targets", Payload("block"), params)]);
+}
+
 /// Compare circular arc transforms on a seeded arc board without affecting straight-copper cases.
 fn arc_cases(coverage: &mut Coverage) {
     let mut s = Session::default();
@@ -1005,6 +1041,7 @@ fn command_parity_catalog_and_successful_cases() {
     arc_cases(&mut coverage);
     placement_cases(&mut coverage);
     assembly_cases(&mut coverage);
+    replication_cases(&mut coverage);
     for id in coverage.0 {
         assert!(uncovered.remove(id), "successful case {id} is not in the catalog");
     }
