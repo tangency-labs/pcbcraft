@@ -364,8 +364,8 @@ commands and headless/live MCP. Desired assignments and accepted geometry remain
 distinct across offline reopen; package choices can be assigned and saved before
 any board exists, then adopted by explicit first-board creation. Deleted schematic parts retain their footprints
 until acceptance. The [PCB ratsnest](../pcb/board-ratsnest.md) displays only accepted
-logical connections, with per-view visibility, live MCP control and explicit
-unavailable endpoints. The Update PCB dialog reviews those typed changes from
+logical connections, with per-view visibility, per-net hiding keyed by persistent
+net ID, live MCP control and explicit unavailable endpoints. The Update PCB dialog reviews those typed changes from
 either workspace in a scrollable change report, with category filters, unfiltered
 warning/error totals and clipboard export. Activating a review message highlights
 its affected symbols and existing footprints without approving the update or

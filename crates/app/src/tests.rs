@@ -26,6 +26,9 @@ mod board_nudge;
 mod board_outline_corners;
 mod board_properties;
 mod board_ratsnest;
+mod board_ratsnest_nets;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use board_ratsnest_nets::{ratsnest_nets, two_nets as two_nets_harness};
 mod board_tracks;
 mod board_update;
 mod board_via_nets;
