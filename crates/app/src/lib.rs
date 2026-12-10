@@ -532,6 +532,9 @@ pub struct PcbApp {
     startup_reports: Vec<String>,
     /// Why the last command failed, until the next one runs.
     message: Option<String>,
+    /// The revision an edit left a named net without any label or power symbol, and the
+    /// warning to show for it while that revision is current. See [`PcbApp::note_net_names_lost`].
+    net_warning: Option<(u64, String)>,
     /// Selection inspector visibility belongs to this native host.
     properties_open: bool,
     /// Set once closing the window has been answered for, so the next close request passes.
@@ -816,6 +819,7 @@ impl PcbApp {
         self.window_defaults(id, &mut params);
         #[cfg(not(target_arch = "wasm32"))]
         let (started, revision) = (std::time::Instant::now(), self.session.revision());
+        let revision_before = self.session.revision();
         let selected_pad = if id == pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES
             && let [source @ pcbcraft_engine::board::correspondence::Source::Pad(pad)] = self.views.active.inspection.as_slice()
         {
@@ -833,6 +837,10 @@ impl PcbApp {
             self.session.apply(id, &params)
         };
         self.message = result.err().map(|e| e.to_string());
+        let lost: Vec<_> = self.session.take_net_names_lost().iter().map(pcbcraft_engine::net_labels::name_loss::NetNameLoss::message).collect();
+        if self.session.revision() != revision_before {
+            self.note_net_names_lost(lost);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if self.session.revision() != revision {
             self.autosave.command_took(started.elapsed());
@@ -846,6 +854,35 @@ impl PcbApp {
         {
             let _ = self.select_inspection(view, vec![pad], "replace");
         }
+    }
+
+    /// Keep the warning for nets the latest edit left without any label or power symbol: the
+    /// first message, with a count of any others. An empty list clears the warning. It shows in
+    /// the status bar only while the current revision is the one the edit produced, so any later
+    /// edit, Undo or Redo hides it.
+    fn note_net_names_lost(&mut self, messages: Vec<String>) {
+        self.net_warning = messages.first().map(|first| {
+            let more = match messages.len() - 1 {
+                0 => String::new(),
+                1 => " (1 more net)".to_owned(),
+                count => format!(" ({count} more nets)"),
+            };
+            (self.session.revision(), format!("{first}{more}"))
+        });
+    }
+
+    /// Note the `net_names_lost` messages of an `execute` reply; see [`Self::note_net_names_lost`].
+    fn note_reply_net_names_lost(&mut self, reply: &Value) {
+        let messages = reply["net_names_lost"]
+            .as_array()
+            .map(|lost| lost.iter().filter_map(|entry| entry["message"].as_str().map(str::to_owned)).collect())
+            .unwrap_or_default();
+        self.note_net_names_lost(messages);
+    }
+
+    /// The net-name warning for the current revision, if the latest edit left one.
+    fn current_net_warning(&self) -> Option<&str> {
+        self.net_warning.as_ref().filter(|(revision, _)| *revision == self.session.revision()).map(|(_, text)| text.as_str())
     }
 
     /// Add the values the window's own controls give a project command in an object of
@@ -1929,6 +1966,7 @@ impl PcbApp {
         #[cfg(target_arch = "wasm32")]
         let location: Option<String> = None;
         let message = self.message.clone();
+        let net_warning = self.current_net_warning().map(str::to_owned);
         let cancelable = if matches!(self.dialog, Dialog::None) && !self.home && self.views.active.workspace == Workspace::Board {
             self.cancelable_pour()
         } else {
@@ -2027,6 +2065,8 @@ impl PcbApp {
                 }
                 if let Some(message) = message {
                     ui.label(shell::error(message));
+                } else if let Some(warning) = net_warning.as_deref() {
+                    pcbcraft_chrome::controls::warning(ui, "status:net_names_lost", warning);
                 } else if self.views.active.board.clipboard.active() {
                     ui.label(dim("Paste · Click to place · R rotate · Esc cancel"));
                 } else if self.views.active.workspace == Workspace::Board && self.views.active.board.placement.is_some() {

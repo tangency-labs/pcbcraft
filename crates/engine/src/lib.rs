@@ -5747,6 +5747,9 @@ pub struct Session {
     /// Wire lineage of the latest committed `schematic.draw_wire`, taken by its reply within
     /// the same command; never part of a document or history snapshot.
     wire_lineage: Option<wire::Lineage>,
+    /// Nets the latest [`Self::apply`] left without any authored name. Each `apply` replaces
+    /// it; `execute` replies take it and the editor reads it after its own commands.
+    net_names_lost: Vec<net_labels::name_loss::NetNameLoss>,
 }
 
 impl Default for Session {
@@ -5773,6 +5776,7 @@ impl Default for Session {
             defer_net_reconciliation: false,
             observer: None,
             wire_lineage: None,
+            net_names_lost: Vec::new(),
         }
     }
 }
@@ -6332,7 +6336,8 @@ impl Session {
     /// Board creation adds a `next` field naming `pcb.initialize_board_setup` while the new
     /// board has no setup. Wire cleanup adds `wire_cleanup.obstructed`, the selected wires
     /// still through or along a symbol body or over a pin after the cleanup. `schematic.place_part` adds
-    /// `placed_part`, naming the new part and each placed unit's symbol ID.
+    /// `placed_part`, naming the new part and each placed unit's symbol ID. An edit that leaves
+    /// a named net connected but without any label or power symbol adds `net_names_lost`.
     /// Authorized symbol-field dry runs, annotation previews and split previews return proposals without
     /// publishing edits. Failed commands leave the project intact. Scope refusals precede
     /// validation; otherwise a stale `expected_revision` is reported first unless the command
@@ -6344,7 +6349,17 @@ impl Session {
     /// Run a command as [`Self::execute`] does, building any post-edit project inspection through
     /// `inspect` so native callers can time inspection separately without introducing a clock in
     /// the engine crate.
-    pub fn execute_with_inspector(&mut self, id: &str, params: &Value, mut inspect: impl FnMut(&Self) -> Value) -> Result<Value, CommandError> {
+    /// A reply to an edit that left a named net connected but unnamed carries `net_names_lost`
+    /// (see [`Self::take_net_names_lost`]).
+    pub fn execute_with_inspector(&mut self, id: &str, params: &Value, inspect: impl FnMut(&Self) -> Value) -> Result<Value, CommandError> {
+        self.net_names_lost.clear();
+        let mut reply = self.route_execute(id, params, inspect)?;
+        self.attach_net_names_lost(&mut reply);
+        Ok(reply)
+    }
+
+    /// Route a command for [`Self::execute_with_inspector`], which adds `net_names_lost`.
+    fn route_execute(&mut self, id: &str, params: &Value, mut inspect: impl FnMut(&Self) -> Value) -> Result<Value, CommandError> {
         self.authorize_command(id)?;
         if board::relations::commands::handles(id) {
             return self.relation_command(id, params, usize::MAX);
@@ -6714,7 +6729,16 @@ impl Session {
     /// also returns `wire_cleanup.obstructed`. `schematic.place_part` adds `placed_part` (see
     /// [`Self::placed_part`]). Every other command returns the revision from [`Self::apply`].
     /// Scope and stale-revision refusals come first, as in `execute`.
+    /// A reply to an edit that left a named net connected but unnamed carries `net_names_lost`.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        self.net_names_lost.clear();
+        let mut reply = self.route_without_inspection(id, params)?;
+        self.attach_net_names_lost(&mut reply);
+        Ok(reply)
+    }
+
+    /// Route a command for [`Self::execute_without_inspection`], which adds `net_names_lost`.
+    fn route_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
         if id == DRAW_WIRE {
             return self.draw_wire_with_changes(params, false);
         }
@@ -6865,7 +6889,10 @@ impl Session {
     /// from their prepared publication path, which also serves direct prepared commits;
     /// `pcb.tune_track_length` is reported once, as the `pcb.replace_track_path` it commits.
     /// Board cut checks the encoded clipboard limit even though only the revision is returned.
+    /// A label, power symbol or selection edit that leaves a named net connected but unnamed
+    /// records it for [`Self::take_net_names_lost`]; every call first clears the earlier record.
     pub fn apply(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
+        self.net_names_lost.clear();
         if id == SET_BOARD_SETUP {
             return self.apply_board_setup_with_commit(params, || Ok(()));
         }
@@ -6906,12 +6933,36 @@ impl Session {
             return Ok(self.revision);
         }
         let before = self.revision;
+        let named = net_labels::name_loss::may_remove_names(id).then(|| self.project.clone()).flatten();
         let revision = self.apply_command(id, params)?;
+        if revision != before
+            && let (Some(old), Some(new)) = (&named, &self.project)
+        {
+            self.net_names_lost = net_labels::name_loss::lost_names(old, new);
+        }
         // Copper edits, a length tuning included, report from their prepared publication path.
         if revision != before && !board::track::preparation::can_prepare_copper_edit(id, params) {
             self.report_committed(id, params);
         }
         Ok(revision)
+    }
+
+    /// Take the nets the latest [`Self::apply`] left connected but without any label or power
+    /// symbol, leaving none behind. Empty after a failed, unchanged or unrelated command. The
+    /// editor shows these as a status warning; `execute` replies carry them as `net_names_lost`.
+    pub fn take_net_names_lost(&mut self) -> Vec<net_labels::name_loss::NetNameLoss> {
+        std::mem::take(&mut self.net_names_lost)
+    }
+
+    /// Add `net_names_lost` to an object reply when the command left named nets unnamed,
+    /// taking the record so a later reply cannot repeat it. Other replies are unchanged.
+    fn attach_net_names_lost(&mut self, reply: &mut Value) {
+        let lost = self.take_net_names_lost();
+        if !lost.is_empty()
+            && let Some(fields) = reply.as_object_mut()
+        {
+            fields.insert("net_names_lost".into(), lost.iter().map(net_labels::name_loss::NetNameLoss::to_json).collect());
+        }
     }
 
     /// Run a creating board command (see [`returns_created_ids`]) with the same scope, revision
@@ -7924,6 +7975,7 @@ impl Session {
     /// capture identities are provisional; a later Apply allocates its own identities.
     /// Ordinary validation precedes encoding; native size limits can still refuse the preview.
     /// An edit that publishes nothing changes no document, so it skips both project encodes.
+    /// A previewed edit that would leave a named net unnamed adds `net_names_lost`.
     fn preview_edit(&self, id: &str, params: &Value) -> Result<Value, CommandError> {
         let mut candidate = Self { project: self.project.clone(), revision: self.revision, ..Self::default() };
         let mut params = params.clone();
@@ -7953,7 +8005,9 @@ impl Session {
                 changes.push(json!({"path":path,"before":text(&before)?,"after":text(&after)?}));
             }
         }
-        Ok(json!({"revision":self.revision,"provisional":true,"changes":changes}))
+        let mut reply = json!({"revision":self.revision,"provisional":true,"changes":changes});
+        candidate.attach_net_names_lost(&mut reply);
+        Ok(reply)
     }
 
     /// Set component-owned fields through a placed unit. Reference and value are each optional:
