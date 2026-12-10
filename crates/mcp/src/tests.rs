@@ -1361,7 +1361,8 @@ fn list_commands_search_ranks_synonyms_and_expands_top_k_schemas() {
         ("ratnest", "pcb.placement_report"),
         ("airwire", "pcb.placement_report"),
         ("drc", "pcb.check_design"),
-        ("gerber", "pcb.export_fabrication"),
+        ("gerber export", "pcb.export_fabrication"),
+        ("gerber connectivity", "pcb.check_fabrication_connectivity"),
         ("ripup", "pcb.unroute_connection"),
     ] {
         let reply = call(&mut s, "list_commands", json!({"filter": query, "detail": false}));
@@ -5103,7 +5104,7 @@ fn describe_commands_validates_bounds_and_fetches_catalog_once() {
 
     let mut direct = CountingLiveBackend { fetches: Arc::clone(&fetches), fail: false };
     for bad in [json!({}), json!({"commands": []}), json!({"commands": [1]}), json!({"commands": too_many})] {
-        let refused = crate::call_tool(&mut direct, "describe_commands", &bad);
+        let refused = crate::call_tool(&mut direct, "describe_commands", &bad, None);
         assert_eq!(refused["isError"], true, "{bad} -> {refused}");
         assert_eq!(refused["structuredContent"]["error"]["code"], "invalid_params", "{bad} -> {refused}");
     }
