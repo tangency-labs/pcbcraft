@@ -1,13 +1,25 @@
 //! Cached catalog discovery and query membership; painting virtualizes the resulting rows.
 use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+
 /// All native rows and searchable metadata are captured once per source/filter generation.
 #[derive(Debug)]
 pub(super) struct Results {
     pub all: Vec<Entry>,
     pub sources: serde_json::Value,
     search: Vec<String>,
-    pub duplicates: std::collections::BTreeSet<String>,
-    pub library_counts: std::collections::BTreeMap<String, usize>,
+    pub duplicates: BTreeSet<String>,
+    pub library_counts: BTreeMap<String, usize>,
+    /// Row counts per category name, or none for Uncategorized: index 0 counts every row, index 1
+    /// only the rows that "Has manufacturer parts" keeps.
+    category_counts: [BTreeMap<Option<String>, usize>; 2],
+    /// Category names of every loaded category record, merged across libraries.
+    pub categories: BTreeSet<String>,
+}
+/// The "Has manufacturer parts" rule shared by category counts and results: off, every row is
+/// eligible; on, only a row with at least one eligible orderable option.
+fn eligible(entry: &Entry, manufacturer_only: bool) -> bool {
+    !manufacturer_only || !entry.3.is_empty()
 }
 impl PartsBrowser {
     /// Changing criteria discards only disposable choice state, not an authored project.
@@ -27,7 +39,15 @@ impl PartsBrowser {
         {
             return rows.clone();
         }
-        let all: Vec<_> = entries("", catalog).into_iter().filter(|e| native_parts::matches_filter(e, catalog, &self.filter)).collect();
+        // A row lists only the orderable options that meet the active placement filters, so
+        // neither search nor an exact MPN can reach an ineligible one.
+        let mut all: Vec<_> = entries("", catalog).into_iter().filter(|e| native_parts::matches_filter(e, catalog, &self.filter)).collect();
+        for entry in &mut all {
+            if let Some(part) = &entry.1 {
+                let options = catalog.manufacturers_for(&part.definition.reference());
+                entry.3 = options.into_iter().filter(|m| entry.option(m).is_some_and(|choice| self.filter.matches(&choice))).collect();
+            }
+        }
         let search = all
             .iter()
             .map(|e| {
@@ -37,51 +57,95 @@ impl PartsBrowser {
                     // Canonical search text: description and keywords only, never link labels or URLs.
                     text.push(' ');
                     text.push_str(&part.definition.search_text());
-                    for m in catalog.manufacturers_for(&part.definition.reference()) {
-                        let candidate = pcbcraft_engine::part_instances::Selection {
-                            resolved: part.clone(),
-                            package: Some(m.package.clone()),
-                            manufacturer: Some(m.clone()),
-                            requirements: Default::default(),
-                        };
-                        if self.filter.matches(&candidate) {
-                            text.push_str(&format!(" {} {}", m.manufacturer, m.mpn));
+                    for m in &e.3 {
+                        let package = part.definition.packages.get(&m.package).map_or("", |package| package.name.as_str());
+                        text.push_str(&format!(" {} {} {} {}", m.mpn, m.manufacturer, m.name, package));
+                        for value in m.specifications.values() {
+                            text.push(' ');
+                            text.push_str(&value.display());
                         }
                     }
                 }
                 text.to_lowercase()
             })
             .collect();
-        let mut names = std::collections::BTreeMap::<String, usize>::new();
-        let mut library_counts = std::collections::BTreeMap::<String, usize>::new();
+        let mut names = BTreeMap::<&str, usize>::new();
+        let mut library_counts = BTreeMap::<String, usize>::new();
+        let mut category_counts = [BTreeMap::<Option<String>, usize>::new(), BTreeMap::new()];
         for entry in &all {
-            *names.entry(entry.name().to_owned()).or_default() += 1;
-            let library = entry.1.as_ref().map_or(&entry.0.library, |p| &p.definition.library);
-            *library_counts.entry(library.clone()).or_default() += 1;
+            *names.entry(entry.name()).or_default() += 1;
+            *library_counts.entry(entry.library().to_owned()).or_default() += 1;
+            for manufacturer_only in [false, true] {
+                if eligible(entry, manufacturer_only) {
+                    *category_counts[usize::from(manufacturer_only)].entry(entry.category().map(str::to_owned)).or_default() += 1;
+                }
+            }
         }
-        let duplicates = names.into_iter().filter_map(|(name, count)| (count > 1).then_some(name)).collect();
-        let rows = Arc::new(Results { all, sources: catalog.inspect(), search, duplicates, library_counts });
+        let duplicates = names.into_iter().filter(|(_, count)| *count > 1).map(|(name, _)| name.to_owned()).collect();
+        let categories = catalog
+            .search("", Some(library::sources::Kind::Category))
+            .into_iter()
+            .filter_map(|(_, item)| item.category())
+            .map(|c| c.name.clone())
+            .collect();
+        let rows = Arc::new(Results { sources: catalog.inspect(), search, duplicates, library_counts, category_counts, categories, all });
         self.results = Some((catalog.cache_identity(), rows.clone()));
         self.query_results = None;
         rows
     }
-    /// Query and collection changes rebuild membership; scrolling and hovering reuse it.
+    /// All categories, then every loaded category name with rows sorted by name, then
+    /// Uncategorized when it has rows. Counts cover all libraries and count only the rows that
+    /// "Has manufacturer parts" keeps, as the results do. An empty category, Uncategorized
+    /// included, stays listed with a zero count only while it is the current choice, also after
+    /// the last library that defines it is removed.
+    pub(super) fn category_rows(&self, rows: &Results) -> Vec<(CategoryFilter, String, usize)> {
+        let counts = &rows.category_counts[usize::from(self.manufacturer_only)];
+        let mut tree = vec![(CategoryFilter::All, "All categories".to_owned(), counts.values().sum())];
+        let mut names: BTreeSet<&String> = rows.categories.iter().collect();
+        names.extend(counts.keys().flatten());
+        if let CategoryFilter::Named(name) = &self.category {
+            names.insert(name);
+        }
+        for name in names {
+            let count = counts.get(&Some(name.clone())).copied().unwrap_or(0);
+            let category = CategoryFilter::Named(name.clone());
+            if count > 0 || self.category == category {
+                tree.push((category, name.clone(), count));
+            }
+        }
+        let uncategorized = counts.get(&None).copied();
+        if uncategorized.is_some() || self.category == CategoryFilter::Uncategorized {
+            tree.push((CategoryFilter::Uncategorized, "Uncategorized".to_owned(), uncategorized.unwrap_or(0)));
+        }
+        tree
+    }
+    /// Query, library, category, "Has manufacturer parts" and sort changes rebuild membership;
+    /// scrolling and hovering reuse it.
     pub(super) fn query_results(&mut self, rows: &Results, query: &str) -> Arc<Vec<Entry>> {
-        if let Some((text, collection, entries)) = &self.query_results
-            && text == query
-            && collection == &self.collection
+        let scope = (query.to_owned(), self.collection.clone(), self.category.clone(), self.manufacturer_only, self.sort);
+        if let Some((cached, entries)) = &self.query_results
+            && *cached == scope
         {
             return entries.clone();
         }
-        let matches: Arc<Vec<Entry>> = Arc::new(
-            rows.all
-                .iter()
-                .zip(&rows.search)
-                .filter(|(e, text)| e.in_collection(&self.collection) && text.contains(query))
-                .map(|(e, _)| e.clone())
-                .collect(),
-        );
-        self.query_results = Some((query.to_owned(), self.collection.clone(), matches.clone()));
+        let mut matches: Vec<Entry> = rows
+            .all
+            .iter()
+            .zip(&rows.search)
+            .filter(|(e, text)| {
+                e.in_collection(&self.collection)
+                    && self.category.contains(e.category())
+                    && eligible(e, self.manufacturer_only)
+                    && text.contains(query)
+            })
+            .map(|(e, _)| e.clone())
+            .collect();
+        match self.sort {
+            Sort::Name => matches.sort_by_cached_key(|e| (e.name().to_lowercase(), e.library().to_owned())),
+            Sort::Library => matches.sort_by(|a, b| a.library().cmp(b.library())),
+        }
+        let matches = Arc::new(matches);
+        self.query_results = Some((scope, matches.clone()));
         matches
     }
 }
