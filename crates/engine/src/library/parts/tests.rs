@@ -859,6 +859,69 @@ fn package_map_review_bga_1024_done_test() {
     assert!(pkg["review"].get("truncated_notice").is_none());
     let decoded_review: PackageMapReview = serde_json::from_value(pkg["review"].clone()).unwrap();
     assert_eq!(decoded_review, review);
+
+    // One package at the footprint and symbol limits fits the inventory budget alone, with or
+    // without `package`; two such packages are refused as an aggregate before any inventory is
+    // built, the refusal names the `package` selector, and each package still reviews alone.
+    let mut both = part.clone();
+    both.packages.insert("bga-alt".into(), both.packages["bga"].clone());
+    let alone = session.execute(crate::library::sources::REVIEW_PACKAGE_MAP, &json!({"record": &part})).unwrap();
+    assert_eq!(alone, result);
+    let aggregate = session.execute(crate::library::sources::REVIEW_PACKAGE_MAP, &json!({"record": &both}));
+    assert!(
+        matches!(&aggregate, Err(crate::CommandError::InvalidParams(message))
+            if message == &format!("Reviewing all 2 packages needs 6134 inventory entries (footprint pads, symbol terminals and assigned pads); the limit is {MAX_MAP_REVIEW_INVENTORY_ENTRIES}. Name one `package` to review it alone.")),
+        "{aggregate:?}"
+    );
+    for package in ["bga", "bga-alt"] {
+        let named = session.execute(crate::library::sources::REVIEW_PACKAGE_MAP, &json!({"record": &both, "package": package})).unwrap();
+        assert_eq!(named["packages"][0]["pad_count"], 1024);
+        assert_eq!(named["packages"][0]["review"], result["packages"][0]["review"]);
+    }
+    assert_eq!(session.revision(), revision);
+}
+
+/// A draft over the part package limit, and a named draft package whose assigned pads overrun
+/// the inventory budget, are refused before any review or inventory is built.
+#[test]
+fn review_package_map_refuses_oversized_drafts() {
+    use crate::{CommandError, library::sources::REVIEW_PACKAGE_MAP};
+
+    let docs = documents();
+    let part = PartDefinition::read(&docs["parts/resistor.json"]).unwrap();
+    let mut session = crate::Session::default();
+    session.execute("library.load_source", &json!({"source":"parts-demo","documents": docs})).unwrap();
+    let revision = session.revision();
+
+    let mut at_limit = part.clone();
+    let template = at_limit.packages["0603"].clone();
+    for index in at_limit.packages.len()..crate::library::check::MAX_PACKAGES {
+        at_limit.packages.insert(format!("copy-{index}"), template.clone());
+    }
+    assert_eq!(at_limit.packages.len(), 64);
+    let accepted = session.execute(REVIEW_PACKAGE_MAP, &json!({"record": &at_limit})).unwrap();
+    assert_eq!(accepted["packages"].as_array().unwrap().len(), 64);
+
+    let mut oversized = at_limit.clone();
+    oversized.packages.insert("copy-64".into(), template.clone());
+    for selector in [json!({"record": &oversized}), json!({"record": &oversized, "package": "0603"})] {
+        let refused = session.execute(REVIEW_PACKAGE_MAP, &selector);
+        assert!(
+            matches!(&refused, Err(CommandError::InvalidParams(message)) if message == "A part supports at most 64 packages, not 65; review a smaller draft."),
+            "{refused:?}"
+        );
+    }
+
+    let mut flooded = part.clone();
+    let package = flooded.packages.get_mut("0603").unwrap();
+    package.mapping.insert("1".into(), vec!["1".into(); MAX_MAP_REVIEW_INVENTORY_ENTRIES]);
+    let refused = session.execute(REVIEW_PACKAGE_MAP, &json!({"record": &flooded, "package": "0603"}));
+    assert!(
+        matches!(&refused, Err(CommandError::InvalidParams(message))
+            if message.starts_with("Package 0603 needs ") && message.ends_with(&format!("the limit is {MAX_MAP_REVIEW_INVENTORY_ENTRIES}."))),
+        "{refused:?}"
+    );
+    assert_eq!(session.revision(), revision);
 }
 
 /// Package-map review collects every finding category, caps at `MAX_MAP_REVIEW_FINDINGS` with an

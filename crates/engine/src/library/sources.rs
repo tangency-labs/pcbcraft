@@ -218,7 +218,7 @@ pub(crate) const COMMANDS: [Command; 19] = [
     Command {
         id: REVIEW_PACKAGE_MAP,
         title: "Review part package map",
-        summary: "Review package terminal-to-pad maps for a loaded part or draft and inspect every pad and terminal in natural order with one bounded findings list. Read-only; no project edit or undo step.",
+        summary: "Review a part's package terminal-to-pad maps. Inspects every pad and terminal of a loaded part or draft in natural order with one bounded findings list per package. A draft holds at most 64 packages, and the selected packages share one inventory budget; name `package` to review a large package alone. Read-only; no project edit or undo step.",
         params: &[
             Param {
                 name: "library",
@@ -246,7 +246,7 @@ pub(crate) const COMMANDS: [Command; 19] = [
             },
             Param {
                 name: "package",
-                summary: "Optional package variant ID; omit to review every package on the part",
+                summary: "Optional package variant ID; omit to review every package on the part within one inventory budget",
                 required: false,
                 kind: ParamKind::LibrarySource,
             },
@@ -1016,7 +1016,20 @@ impl Catalog {
     }
     /// Review package terminal-to-pad maps for a part and return naturally sorted pad/terminal
     /// inventories alongside one bounded list of findings per package.
+    ///
+    /// The part may hold at most [`super::check::MAX_PACKAGES`] packages, the draft limit, and the
+    /// selected packages together may cost at most [`super::parts::MAX_MAP_REVIEW_INVENTORY_ENTRIES`]
+    /// inventory entries (footprint pads, symbol terminals and assigned pad entries). Both limits
+    /// are checked before any review or inventory is built; an all-packages request over the budget
+    /// is refused and names the `package` selector, under which one valid 1,024-pad package fits.
     pub fn review_part_packages(&self, part: &PartDefinition, package_filter: Option<&str>) -> Result<Value, CommandError> {
+        use super::{check::MAX_PACKAGES, parts::MAX_MAP_REVIEW_INVENTORY_ENTRIES};
+        if part.packages.len() > MAX_PACKAGES {
+            return Err(CommandError::InvalidParams(format!(
+                "A part supports at most {MAX_PACKAGES} packages, not {}; review a smaller draft.",
+                part.packages.len()
+            )));
+        }
         let symbol = part
             .symbol
             .as_ref()
@@ -1029,12 +1042,32 @@ impl Catalog {
         } else {
             part.packages.iter().collect()
         };
-        let mut reviewed = Vec::with_capacity(selected.len());
+        let mut resolved = Vec::with_capacity(selected.len());
+        let terminal_count = symbol.as_ref().map_or(0, |symbol| symbol.pins.len());
+        let mut cost = 0usize;
         for (pkg_id, package) in selected {
             let footprint = self
                 .exact(&package.footprint, Kind::Footprint)
                 .and_then(|item| item.footprint().ok_or_else(|| "Expected a footprint record.".to_owned()))
                 .map_err(CommandError::InvalidParams)?;
+            let assigned = package.mapping.values().map(Vec::len).fold(package.unconnected_pads.len(), usize::saturating_add);
+            cost = cost.saturating_add(footprint.pads.len()).saturating_add(terminal_count).saturating_add(assigned);
+            resolved.push((pkg_id, package, footprint));
+        }
+        if cost > MAX_MAP_REVIEW_INVENTORY_ENTRIES {
+            let message = match package_filter {
+                Some(pkg_id) => format!(
+                    "Package {pkg_id} needs {cost} review inventory entries (footprint pads, symbol terminals and assigned pads); the limit is {MAX_MAP_REVIEW_INVENTORY_ENTRIES}."
+                ),
+                None => format!(
+                    "Reviewing all {} packages needs {cost} inventory entries (footprint pads, symbol terminals and assigned pads); the limit is {MAX_MAP_REVIEW_INVENTORY_ENTRIES}. Name one `package` to review it alone.",
+                    resolved.len()
+                ),
+            };
+            return Err(CommandError::InvalidParams(message));
+        }
+        let mut reviewed = Vec::with_capacity(resolved.len());
+        for (pkg_id, package, footprint) in resolved {
             let review = if let Some(symbol) = &symbol { package.review_definitions(symbol, &footprint) } else { package.review_without_symbol() };
             let mut pad_claims: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
             let mut raw_claim_counts: BTreeMap<&str, usize> = BTreeMap::new();

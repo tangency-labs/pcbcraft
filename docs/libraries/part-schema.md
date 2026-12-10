@@ -216,7 +216,12 @@ another terminal also claims it, and an empty map under a symbol without
 terminals is reported as a package-level finding. The command takes either a
 draft `record` or the exact `library`, `definition` and `definition_revision`
 of a loaded part, never both, with an optional `package`; its published
-schema states the two forms as a `oneOf`. Save-time validation continues to enforce the complete mapping contract
+schema states the two forms as a `oneOf`. The reply is bounded before any
+inventory is built: a draft holds at most 64 packages, as on save, and the
+selected packages together may cost at most 3,072 inventory entries (footprint
+pads, symbol terminals and assigned pad entries), what one package at the
+1,024-pad and 1,024-terminal limits needs. A review of every package over that
+budget is refused and asks for one `package`, which reviews it alone. Save-time validation continues to enforce the complete mapping contract
 without changing its existing error messages.
 
 Physical assignments preserve a single-pad string or a multi-pad array per

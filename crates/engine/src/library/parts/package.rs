@@ -12,6 +12,12 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Maximum findings returned in one [`PackageMapReview`]; additional findings are counted in `truncated_count`.
 pub const MAX_MAP_REVIEW_FINDINGS: usize = 200;
 
+/// Inventory entries one package-map review may build: the footprint pads, the symbol terminals
+/// and the assigned pad entries (`mapping` lists plus `unconnected_pads`) of every selected
+/// package together. One valid package at the footprint and symbol limits costs exactly this much,
+/// so it always fits when it is named alone.
+pub const MAX_MAP_REVIEW_INVENTORY_ENTRIES: usize = MAX_PADS + MAX_TERMINALS + MAX_PADS;
+
 /// Category of one finding produced while reviewing a package's terminal-to-pad map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
