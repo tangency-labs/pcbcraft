@@ -938,13 +938,17 @@ fn via_node(v: BoardView<'_>, via: Uuid) -> usize {
     super::super::track::lands(v).len() + v.tracks().len() + v.vias().iter().position(|other| other.id == via).unwrap()
 }
 
-/// The via keeps its explicit net in the document, in fill membership and in copper nets.
-fn assert_via_keeps_its_net(v: BoardView<'_>, via: Uuid, zone_net: Uuid) {
+/// The via keeps its explicit net in the document, in fill membership and in copper nets. The
+/// expected copper-net name is the registry's display name for the zone's net.
+fn assert_via_keeps_its_net(s: &Session, via: Uuid, zone_net: Uuid) {
+    let v = view(s);
+    let rows = s.project().unwrap().inspect_net_registry().unwrap();
+    let name = rows["nets"].as_array().unwrap().iter().find(|row| row["id"] == json!(zone_net)).unwrap()["name"].as_str().unwrap().to_owned();
     let assigned = v.vias().iter().find(|other| other.id == via).unwrap().net_assignment.unwrap().net;
     assert_eq!(assigned, zone_net);
     let membership = obstacles(v, &BoardGeometry::new(v)).unwrap().into_iter().find(|o| o.object.name == via.to_string()).unwrap().net;
     assert_eq!(membership, Some(zone_net));
-    assert_eq!(v.copper_nets().unwrap().get(&via).map(String::as_str), Some("ACCEPTED"));
+    assert_eq!(v.copper_nets().unwrap().get(&via), Some(&name));
 }
 
 /// An explicitly assigned same-net via in a zone cutout keeps its net but gets no copper from
@@ -973,7 +977,7 @@ fn a_zone_cutout_isolates_an_assigned_same_net_via_and_keeps_its_airwire() {
     assert_eq!(fill.copper.vias[&vias[0]], fill.copper.vias[&vias[1]]);
     assert_ne!(fill.copper.vias[&isolated], fill.copper.vias[&vias[0]]);
     assert_eq!(v.ratsnest_with_copper(&fill.copper).unwrap().lines.len(), 2, "the isolated via's airwire stays");
-    assert_via_keeps_its_net(v, isolated, zone_net);
+    assert_via_keeps_its_net(&s, isolated, zone_net);
 }
 
 /// A cutout strip splits the zone into a lower island under all three vias and an upper island.
@@ -1001,7 +1005,7 @@ fn removing_the_island_under_assigned_same_net_vias_keeps_their_airwires() {
     assert!(removed.bounds_nm[3] <= 9_000_000.0, "{removed:?}");
     for &via in &vias {
         assert!(zone.islands[0].contacts.iter().all(|&node| node != via_node(v, via)));
-        assert_via_keeps_its_net(v, via, zone_net);
+        assert_via_keeps_its_net(&s, via, zone_net);
     }
     assert_ne!(fill.copper.vias[&vias[0]], fill.copper.vias[&vias[1]]);
     assert_ne!(fill.copper.vias[&vias[1]], fill.copper.vias[&vias[2]]);
