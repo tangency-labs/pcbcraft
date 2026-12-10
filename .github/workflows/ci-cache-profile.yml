@@ -1,4 +1,4 @@
-name: SolidCraft compiler cache across dependency updates
+name: Linux compiler and source cache restore
 
 on:
   push:
@@ -9,33 +9,10 @@ permissions:
   contents: read
 
 jobs:
-  cargo-sources:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: wasi-sources
-          path: ${{ runner.temp }}
-          run-id: 48583057077
-          github-token: ${{ github.token }}
-      - name: Unpack the shared Git and registry sources
-        run: |
-          mkdir -p "$RUNNER_TEMP/ci-cargo-sources"
-          tar --zstd -C "$RUNNER_TEMP/ci-cargo-sources" -xf "$RUNNER_TEMP/wasi-sources.tar.zst"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: cargo-sources
-          path: ${{ runner.temp }}/ci-cargo-sources
-          include-hidden-files: true
-          compression-level: 0
-          retention-days: 1
-
   compile:
-    name: ${{ matrix.platform }} SolidCraft update
-    needs: cargo-sources
+    name: ${{ matrix.platform }} compiler and source cache restore
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -43,119 +20,80 @@ jobs:
           - platform: Linux
             runner: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
             jobs: ${{ vars.CI_BUILD_JOBS || '4' }}
-          - platform: macOS
-            runner: ${{ vars.CI_RUNNER_MACOS || 'macos-latest' }}
-            jobs: ${{ vars.CI_BUILD_JOBS_MACOS || '2' }}
-          - platform: Windows
-            runner: ${{ vars.CI_RUNNER_WINDOWS || 'windows-latest' }}
-            jobs: ${{ vars.CI_BUILD_JOBS_WINDOWS || '2' }}
-          - platform: Web
-            runner: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
-            jobs: ${{ vars.CI_BUILD_JOBS || '4' }}
     env:
       CARGO_BUILD_JOBS: ${{ matrix.jobs }}
       CARGO_INCREMENTAL: '0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      SCCACHE_DIR: ${{ github.workspace }}/.ci-compiler-cache
       SCCACHE_CACHE_SIZE: 1G
-      SCCACHE_IDLE_TIMEOUT: '7200'
+      SCCACHE_IDLE_TIMEOUT: '9000'
     steps:
       - if: runner.os == 'Windows'
         run: git config --global core.autocrlf true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
-          path: cache-tools
-          sparse-checkout: |
-            scripts/ci/cache_rustc.rs
-            scripts/ci/setup_solidcraft_cache.py
-          sparse-checkout-cone-mode: false
+          ref: 94de587cd2fd09d391d1f5565225e5022cc6e6a4
           persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.12'
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.platform == 'Web' && 'wasm32-unknown-unknown' || '' }}
-      - name: Configure isolated Cargo build and source paths
-        shell: python
-        run: |
-          import os
-          from pathlib import Path
-
-          scratch = Path(os.environ["RUNNER_TEMP"])
-          paths = {
-              "cargo-home": Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).absolute(),
-              "target": scratch / "pcbcraft-cache-pilot-target",
-              "compiler-cache": scratch / "pcbcraft-cache-pilot-rustc",
-          }
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as outputs:
-              for name, value in paths.items():
-                  print(f"{name}={value}", file=outputs)
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
-              print(f"CARGO_TARGET_DIR={paths['target']}", file=env)
-              print(f"SCCACHE_DIR={paths['compiler-cache']}", file=env)
-        id: paths
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: cargo-sources
-          path: ${{ steps.paths.outputs.cargo-home }}
+          name: compiler-cache-${{ matrix.platform }}
+          path: .ci-compiler-cache
+          run-id: 48586670253
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wasi-sources
+          path: ${{ runner.temp }}
+          run-id: 48583057077
+          github-token: ${{ github.token }}
+      - name: Restore Cargo dependency sources
+        shell: bash
+        run: |
+          cargo_home=${CARGO_HOME:-$HOME/.cargo}
+          mkdir -p "$cargo_home"
+          tar --zstd -C "$cargo_home" -xf "$RUNNER_TEMP/wasi-sources.tar.zst"
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: v0.20.1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: 87c3867c04d2c37496b1b88bc887199c615f6f1e
-          path: source
-          persist-credentials: false
-      - name: Select the original SolidCraft Git packages
-        working-directory: source
-        run: python ../cache-tools/scripts/ci/setup_solidcraft_cache.py
-      - &native_build
-        name: Build the native libraries
+      - name: Compile native workspace tests
         if: matrix.platform != 'Web'
-        working-directory: source
-        run: cargo build --locked --profile ci --lib -p pcbcraft-app -p pcbcraft-engine --timings
-      - &web_build
-        name: Build the browser release binary
+        env:
+          RUSTC_WRAPPER: sccache
+        run: cargo test --locked --profile ci --workspace --no-run --timings
+      - name: Compile the WebAssembly release binary
         if: matrix.platform == 'Web'
-        working-directory: source
+        env:
+          RUSTC_WRAPPER: sccache
         run: cargo build --locked --release -p pcbcraft-web --target wasm32-unknown-unknown --timings
-      - name: Record the seed and reset Cargo build outputs
+      - name: Summarize compilation time by Cargo unit
+        if: always()
         shell: python
         run: |
+          import json
           import os
           from pathlib import Path
-          import shutil
-          import subprocess
 
-          subprocess.run(["sccache", "--show-stats"], check=True)
-          subprocess.run(["sccache", "--zero-stats"], check=True)
-          target = Path(os.environ["RUNNER_TEMP"]) / "pcbcraft-cache-pilot-target"
-          shutil.rmtree(target)
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: a683fd0f98efc6aa65381f14f6ede9a3053a6855
-          path: source
-          persist-credentials: false
-      - name: Select the SolidCraft packages after the SolidCore update
-        working-directory: source
-        run: python ../cache-tools/scripts/ci/setup_solidcraft_cache.py
-      - *native_build
-      - *web_build
-      - name: Verify compiler cache reuse and rebuilds
-        shell: python
-        run: |
-          import re
-          import subprocess
-
-          report = subprocess.check_output(["sccache", "--show-stats"], text=True)
-          print(report)
-          assert re.search(r"(?m)^Cache hits \(Rust\)[ \t]+[1-9]\d*$", report), "Expected reuse from the unchanged SolidCraft revision"
-          assert re.search(r"(?m)^Cache misses \(Rust\)[ \t]+[1-9]\d*$", report), "Expected recompilation after the SolidCore revision update"
+          report = Path("target/cargo-timings/cargo-timing.html")
+          if report.is_file():
+              start = report.read_text(encoding="utf-8").split("const UNIT_DATA = ", 1)[1]
+              units, _ = json.JSONDecoder().raw_decode(start)
+              lines = ["## Longest compile units", "", "| Crate and target | Seconds |", "|---|---:|"]
+              for unit in sorted(units, key=lambda item: item["duration"], reverse=True)[:20]:
+                  crate = f'{unit["name"]} {unit["version"]} {unit["target"]}'.strip()
+                  lines.append(f'| {crate} | {unit["duration"]:.2f} |')
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  print("\n".join(lines), file=summary)
+              print("\n".join(lines))
+      - name: Read compiler cache statistics
+        if: always()
+        run: sccache --show-stats
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
         with:
-          name: solidcraft-compiler-cache-${{ matrix.platform }}
-          path: ${{ steps.paths.outputs.compiler-cache }}
-          include-hidden-files: true
-          compression-level: 0
+          name: timing-${{ matrix.platform }}
+          path: target/cargo-timings/cargo-timing.html
           retention-days: 7
-          if-no-files-found: error
+          if-no-files-found: ignore
