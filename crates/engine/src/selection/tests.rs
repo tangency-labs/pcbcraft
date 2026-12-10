@@ -376,6 +376,10 @@ fn grab_keeps_a_label_when_the_kept_route_joins_through_a_junction() {
     }
 }
 
+/// A grab that stretches a wire into a U-shaped return must not let healing shorten the U if
+/// that takes a label off its route: here the `MID` label partway along the first leg and the
+/// `MID` label on the junction both stay on a wire, and the netlist stays the same. Both move
+/// commands run because group grabs and single-symbol moves reach healing by separate paths.
 #[test]
 fn grab_keeps_labels_when_healing_shortens_a_u_return() {
     let mut s = Session::default();
