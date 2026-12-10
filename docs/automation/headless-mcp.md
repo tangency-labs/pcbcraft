@@ -127,7 +127,10 @@ maximums downward. The report includes per-property `sources`. Kinds are `short`
 are set), `unconnected`,
 `no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap`,
 `zone_fabrication` and `silkscreen_clearance`. A `silkscreen_unavailable` finding indicates that an opening could
-not be resolved or measured. `short` and `unconnected` findings also carry `nets`: each
+not be resolved or measured. An `unconnected_unavailable` finding indicates that unrouted
+connections were not checked; its message gives the reason, such as a board with footprints
+but no [accepted connectivity](../pcb/board-ratsnest.md) yet (a board imported from KiCad,
+say). `short` and `unconnected` findings also carry `nets`: each
 entry has a snapshot-local `net` index (not a saved ID), a display `name` and the involved
 component `terminals`. An unrouted connection lists its one net and both endpoint terminals,
 and its message names the net, such as "Unrouted connection on net GND". When the net has no
