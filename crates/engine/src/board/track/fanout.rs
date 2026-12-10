@@ -25,11 +25,15 @@ use std::{
 #[cfg(test)]
 mod tests;
 
+/// A test-only zone-fill observer, given the count of zones filled so far.
+#[cfg(test)]
+type FillZoneHook = Option<Box<dyn FnMut(usize)>>;
+
 #[cfg(test)]
 thread_local! {
     /// Test-only observer of the fan-out's own zone fill, called on the planning thread with the
     /// count of zones filled so far.
-    static FILL_ZONE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(usize)>>> = const { std::cell::RefCell::new(None) };
+    static FILL_ZONE_HOOK: std::cell::RefCell<FillZoneHook> = const { std::cell::RefCell::new(None) };
 }
 
 /// Zone-fill progress of [`Planner::reaches_plane`]; only tests observe it.
