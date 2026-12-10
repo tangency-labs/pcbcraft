@@ -3,6 +3,8 @@
 The PCB canvas can display a ratsnest after the board has an accepted update
 baseline. Before the first accepted update, schematic connections do not produce
 airwires or a zero-connection status that could imply the board is synchronized.
+For the same reason, `pcb.check_design` on a board with footprints but no accepted
+baseline reports one `unconnected_unavailable` finding instead of `unconnected` findings.
 The Layers card's **Ratsnest** checkbox controls the overlay for that view;
 `view.set_ratsnest_visibility` exposes the same presentation change to live MCP.
 **Show all** and **Isolate active** preserve that overlay choice while changing physical layers.
