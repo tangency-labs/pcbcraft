@@ -391,4 +391,10 @@ height stands in for a missing model in a mechanical output.
    prepares inline STEP of up to 8 MiB without writing, and the desktop's
    `app.library_import_model` imports up to 64 MiB by path and publishes it).
 
-The 3D view, STEP export and `board/1` follow from these.
+6. Saved STEP geometry in the desktop Parts Library Preview (implemented):
+   exact asset size/hash verification, source-frame correction, fit on selection,
+   orbit/pan/zoom/Fit, and a recoverable missing/unreadable state. See the
+   [library preview controls](../libraries/library-workspace.md#how-to-import-a-3d-model).
+
+Placed component models in the board 3D view, STEP export and `board/1` follow
+from these. Library preview does not require project pinning or Link/Embed.

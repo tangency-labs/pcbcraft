@@ -5611,6 +5611,26 @@ impl Project {
         })
     }
 
+    /// Add `effective_fields` to each symbol of this sheet's [`Self::inspect_schematic`] reply:
+    /// every drawn field's sheet anchor, rotation and justification, including fields at their
+    /// automatic default, by the rule the canvas draws with. Computed only on request, so the
+    /// default inspection keeps its cost. A reply without `symbols` is left unchanged.
+    pub fn add_effective_fields(&self, schematic: &mut Value) {
+        let Some(symbols) = schematic.get_mut("symbols").and_then(Value::as_array_mut) else { return };
+        for (symbol, value) in self.symbols.iter().zip(symbols) {
+            value["effective_fields"] = json!(
+                self.component(symbol)
+                    .map(|part| {
+                        schematic::fields::drawn(symbol, &symbol.display_reference(part.reference()), &part.display_value(), &part.metadata)
+                            .iter()
+                            .map(|field| field.inspect(symbol.position))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            );
+        }
+    }
+
     /// Whether these snapshots belong to the same project, even across revisions.
     pub fn same_document(&self, other: &Self) -> bool {
         self.id == other.id
@@ -6261,6 +6281,22 @@ impl Session {
     /// compatibility copy, or under both. Every other field is the same for each projection.
     pub fn inspect_projected(&self, projection: board::projection::BoardProjection) -> Value {
         self.inspect_with_prepared_vias(projection, None)
+    }
+
+    /// Inspect as [`Self::inspect_projected`]; with `effective_fields`, each sheet's symbols also
+    /// report their drawn fields (see [`Project::add_effective_fields`]).
+    pub fn inspect_with(&self, projection: board::projection::BoardProjection, effective_fields: bool) -> Value {
+        let mut inspection = self.inspect_projected(projection);
+        if let (true, Some(p)) = (effective_fields, self.project.as_ref()) {
+            let sheets = &mut inspection["project"]["sheets"];
+            for (index, sheet) in p.sheets().enumerate() {
+                if let Some(sheet) = p.for_sheet(sheet.target) {
+                    sheet.add_effective_fields(&mut sheets[index]["schematic"]);
+                }
+            }
+            p.add_effective_fields(&mut inspection["project"]["schematic"]);
+        }
+        inspection
     }
 
     /// Use already inspected vias only for their matching committed board; all other fields
