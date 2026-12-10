@@ -40,6 +40,7 @@ mod board_update;
 mod board_voltage_drop;
 mod board_workspace;
 mod board_zones;
+mod bus;
 mod canvas_camera;
 mod canvas_scheme_files;
 mod clipboard;
@@ -73,8 +74,12 @@ mod library_workspace;
 #[cfg(not(target_arch = "wasm32"))]
 mod live_control;
 mod manufacturing;
+#[cfg(not(target_arch = "wasm32"))]
+mod model_preview;
 mod native_part_properties;
 mod native_sources;
+#[cfg(not(target_arch = "wasm32"))]
+mod native_viewport;
 mod net_appearance;
 mod net_class_editor;
 mod net_highlight;
@@ -468,6 +473,8 @@ pub struct PcbApp {
     manufacturing_files: manufacturing::Files,
     #[cfg(not(target_arch = "wasm32"))]
     render_worker: render_workspace::Worker,
+    #[cfg(not(target_arch = "wasm32"))]
+    model_preview_worker: model_preview::Worker,
     arrangements: arrangements::Arrangements,
     views: EditorViews,
     windows: EditorWindows,
@@ -718,6 +725,8 @@ impl PcbApp {
             renderer_label,
             #[cfg(not(target_arch = "wasm32"))]
             render_worker: render_workspace::Worker::new(cc.wgpu_render_state.clone()),
+            #[cfg(not(target_arch = "wasm32"))]
+            model_preview_worker: model_preview::Worker::new(cc.wgpu_render_state.clone()),
             #[cfg(not(target_arch = "wasm32"))]
             files: project_files::ProjectFiles::with_desktop_history(
                 cc.storage.and_then(|storage| storage.get_string(RECENT_PROJECTS_KEY)).as_deref(),
@@ -1562,7 +1571,7 @@ impl PcbApp {
         let entries = self.workspace_entries();
         let tabs: &[&str] = if board { &BOARD_RIBBON_TABS } else { &RIBBON_TABS };
         let has_project = self.session.project().is_some();
-        // Keep Fit beside Search commands when the active tab's commands scroll.
+        // Keep Fit beside Search commands when the active tab's commands fold away.
         let quick = [RibbonTool {
             icon: ToolIcon::Fit,
             label: "Fit",
@@ -1620,6 +1629,10 @@ impl PcbApp {
         let has_project = self.session.project().is_some();
         let schematic = self.views.active.workspace == Workspace::Schematic;
         let parts = schematic && self.session.available(PLACE_SYMBOL);
+        // PCB Layout lists a board's nets, so it needs a board this view can resolve.
+        let board_nets = self.views.active.workspace == Workspace::Board
+            && !self.views.active.auxiliary()
+            && self.session.project().zip(self.views.active.board.target).is_some_and(|(project, target)| project.board_view(target).is_some());
         let grid = [RibbonTool {
             icon: ToolIcon::Grid,
             label: "Grid",
@@ -1657,7 +1670,8 @@ impl PcbApp {
                 label: "Nets",
                 description: "Toggle Net Inspector",
                 shortcut: "",
-                enabled: has_project && schematic,
+                // PCB Layout lists the board's nets with their per-view ratsnest toggles.
+                enabled: has_project && (schematic || board_nets),
                 active: has_project && self.net_inspector.open,
                 menu_check: Some(CheckKind::Toggle),
             },
@@ -1981,8 +1995,18 @@ impl PcbApp {
             } else {
                 format!(" · {} missing endpoint{}", ratsnest.missing.len(), if ratsnest.missing.len() == 1 { "" } else { "s" })
             };
+            // The count stays unfiltered; a per-net filter says how many of them this view hides.
+            let board = &self.views.active.board;
+            let filtered = if board.ratsnest_nets.is_default() {
+                String::new()
+            } else {
+                board
+                    .airwire_nets
+                    .hidden(ratsnest, &board.ratsnest_nets)
+                    .map_or_else(|| " · ratsnest filtered".to_owned(), |n| format!(" · {n} hidden"))
+            };
             board_status = Some(format!(
-                "{} · {} airwire{}{missing}",
+                "{} · {} airwire{}{filtered}{missing}",
                 board_status.as_deref().unwrap_or("Board"),
                 ratsnest.lines.len(),
                 if ratsnest.lines.len() == 1 { "" } else { "s" }
@@ -2090,6 +2114,8 @@ impl PcbApp {
                     ui.label(dim(format!("{} items selected · Drag to move · Del delete", self.views.active.schematic.selection.len())));
                 } else if let (None, Some(reference)) = (&self.views.active.schematic.tool, self.selected_reference()) {
                     ui.label(dim(format!("{reference} selected · R rotate · E edit fields · Del delete")));
+                } else if let Some(status) = self.bus_status() {
+                    ui.label(dim(status));
                 } else if let Some(tool) = &self.views.active.schematic.tool {
                     ui.label(match tool {
                         Tool::NoConnect { .. } => dim("No connect · Esc cancel"),
@@ -2116,6 +2142,7 @@ impl PcbApp {
                         Tool::BoxSelect { .. } => dim("Select items · Esc to cancel"),
                         Tool::Wire { start: None, .. } => dim("Wire · Click a start point"),
                         Tool::Wire { start: Some(_), .. } => dim("Wire · Click corners · Enter finish · Space flip · Esc cancel"),
+                        Tool::Bus { .. } | Tool::BusEntry { .. } | Tool::BusMove { .. } => dim(""),
                     });
                 } else if self.views.active.schematic.selected_leg.is_some() {
                     ui.label(dim("Wire segment selected · Del delete"));
@@ -2370,6 +2397,7 @@ impl PcbApp {
                             self.views.active.schematic.selected_leg.as_ref(),
                             self.views.active.schematic.whole_wire_drag,
                             self.views.active.schematic.selected_hierarchy,
+                            self.views.active.schematic.selected_bus,
                             &highlight,
                             net.as_deref(),
                             &self.views.active.inspection,
@@ -2453,6 +2481,7 @@ impl PcbApp {
                 self.message = Some("No-connect marks attach to a pin lead or an open wire end.".into())
             }
             (_, Click::ToolAction(action, ctx)) => self.canvas_tool_action(&ctx, action),
+            (_, Click::Bus(event)) => self.bus_event(source, event),
             (None, Click::SplitNetLabel(id)) => self.begin_split_sheet_with_items(Selection::one_net_label(id)),
             (None, Click::GrabField(drag)) => {
                 self.select(Selection::one_symbol(drag.symbol.clone()));
@@ -2986,6 +3015,9 @@ impl PcbApp {
                 self.begin_hierarchy(hierarchy::Kind::Sheet);
             }
             self.consume_inspection_edit_keys(ctx);
+            if self.bus_keys(ctx) {
+                return;
+            }
             let selected_net_label =
                 self.views.active.schematic.selection.single_net_label().is_some() || self.views.active.schematic.selection.single_text().is_some();
             let selected_hierarchy = self.views.active.schematic.selected_hierarchy.is_some();
@@ -3676,6 +3708,7 @@ impl PcbApp {
         self.poll_remote_screenshots(ctx);
         // Finish library and zone fill workers a hidden window started, before the next request.
         self.poll_library_sources(ctx);
+        self.poll_model_previews(ctx);
         self.poll_zone_fills(ctx);
         self.poll_live_control_unpainted(ctx);
         self.assistant.poll_chat_events(ctx);
@@ -3699,6 +3732,8 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.update_tick(&ctx);
         self.poll_library_sources(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_model_previews(&ctx);
         let before = self.frame_state();
         self.sync_style(&ctx);
         // The window showing open command search draws it in place of its ribbon control.

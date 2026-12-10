@@ -20,7 +20,10 @@ Its **Across sheets** section lists every net that reaches more than one sheet:
 each sheet's page number and name, and the links that carry the net across sheets
 there (global label, power symbol, hierarchical label, sheet pin, or a shared
 terminal of a part whose units sit on several sheets). The active sheet is highlighted, and the search box
-also matches sheet names. The list is read-only and follows edits, Undo and
+also matches sheet names. Click a sheet row to show that sheet in the same pane
+with the net highlighted, so from the root you can follow a global label shared
+by child sheets without opening each child first. A global label row is derived
+connectivity, listed apart from authored sheet pins; nothing is added or renamed. The list is read-only and follows edits, Undo and
 reopening. Matching local names alone do not join sheets. The overview omits
 nets that stay on one sheet.
 Agents read the same list with `nets.sheet_overview`. Each entry names a sheet
