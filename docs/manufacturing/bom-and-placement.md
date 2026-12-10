@@ -63,15 +63,24 @@ Board-only placements, which have no schematic part, are not listed.
 ## Columns
 
 The per-part BOM has `Reference`, `Value`, `Footprint`, `Manufacturer`, `MPN`,
-`Datasheet`, `Description`, one column per custom field name, then `DNP`,
-`Component ID` and `Quantity` (always 1). `Manufacturer` and `MPN` are the
+`Datasheet`, `Description`, `Tolerance` when any listed part states one,
+`Required Tolerance` when a part with a selected orderable has a tolerance
+requirement, one column per custom field name, then `DNP`, `Component ID` and
+`Quantity` (always 1). `Tolerance` shows the
+[`pcbcraft:tolerance`](../libraries/part-schema.md#standard-tolerance-field) of
+the part to order as a percentage: the selected orderable's specification (empty
+when it states none), or for a part without a selected orderable its requirement
+(`1%` for an exact or at-most value, `>= 1%`, `0.5% to 1%` or `1% or 5%` for
+the other operators). `Required Tolerance` shows the requirement in the same
+form, so a selected 1% part under a 0.5% requirement lists `1%` and `0.5%`.
+A BOM with no stated tolerance has neither column, so its files are unchanged. `Manufacturer` and `MPN` are the
 component's **Manufacturer** and **Manufacturer part number** fields. `Footprint`
 is the assigned package's name; a placed part with no package assignment, as in an
 older project, shows its placed footprint's name instead, and a part with no package has
 it empty. Custom field columns are matched and sorted
 without regard to case and use the first spelling met in reference order; a
-custom field named like a fixed column, such as `Manufacturer`, is headed
-`Manufacturer (custom field)`. An empty cell means the part has no such value. A BOM that would need more than
+custom field named like a fixed column, such as `Manufacturer` (or `Tolerance`
+or `Required Tolerance` when that column is present), is headed `Manufacturer (custom field)`. An empty cell means the part has no such value. A BOM that would need more than
 4,194,304 custom field cells (BOM parts times distinct custom field names) is refused.
 
 The grouped BOM has `References`, the same columns from `Value` through the custom

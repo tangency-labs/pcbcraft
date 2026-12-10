@@ -13,7 +13,7 @@ use super::power::{
     pad_name, resolve_net_membership,
     voltage_drop::graph::{self, EdgeKind, Topology},
 };
-use crate::{CommandError, Session, nets::ClassTarget};
+use crate::{CommandError, Project, Session, nets::ClassTarget};
 use serde_json::{Value, json};
 use std::{
     cmp::{Ordering, Reverse},
@@ -439,6 +439,25 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
     }))
 }
 
+/// How many pieces of the addressed net's routed copper the track or arc `object` forms, by
+/// the same zone-free topology the measurement uses: `0` when it is not part of the net, `1`
+/// when other copper joins it only at its ends, and more when a pad, via or track meets it
+/// partway along, so that a path can walk only part of it. A net over the copper cap has no
+/// edges and is refused, since membership cannot be decided.
+pub(crate) fn net_pieces(
+    project: &crate::Project,
+    view: super::view::BoardView<'_>,
+    target: &ClassTarget,
+    object: Uuid,
+) -> Result<usize, CommandError> {
+    let (membership, persistent) = resolve_net_membership(project, view, target)?;
+    let topology = graph::topology(view, membership, persistent, false)?;
+    if topology.capped {
+        return Err(CommandError::Unavailable(topology.refusals().join("; ")));
+    }
+    Ok(topology.edges.iter().filter(|edge| edge.object == object).count())
+}
+
 /// A geometry pad name `footprint:pad` as a `{footprint, pad}` address.
 fn pad_value(name: &str) -> Value {
     let (footprint, pad) = name.split_once(':').unwrap_or((name, ""));
@@ -455,43 +474,45 @@ impl Session {
     /// `to` is refused. The result remains available when MCP suppresses
     /// ordinary project inspection.
     pub(crate) fn measure_routes_query(&self, params: &Value) -> Result<Value, CommandError> {
-        let project = self.open_project()?;
-        let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
-        let view = project.board_view(board).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-        let target = ClassTarget::parse(params.get("target").ok_or_else(|| CommandError::InvalidParams("A scoped net target is required.".into()))?)?;
-        let ends = match (params.get("from"), params.get("to")) {
-            (None, None) => None,
-            (Some(_), Some(_)) => Some((pad_name(params, "from")?, pad_name(params, "to")?)),
-            _ => return Err(CommandError::InvalidParams("Give both a from pad and a to pad, or neither.".into())),
-        };
-        let (membership, persistent) = resolve_net_membership(project, view, &target)?;
-        let name = view.net_membership_name(membership);
-        let mut topology = graph::topology(view, membership, persistent, false)?;
-        // Layer rows follow the stackup from the top; layers outside it keep board order after.
-        let mut layers: Vec<(Uuid, String)> = view.layers().into_iter().map(|layer| (layer.id, layer.name)).collect();
-        layers.sort_by_key(|(id, _)| topology.stackup.copper_position(*id).unwrap_or(usize::MAX));
-        let net = net_report(&topology, &layers);
-        let path = match &ends {
-            Some((from, to)) => {
-                let mut path = path_report(&mut topology, from, to, &layers)?;
-                path["from"] = params["from"].clone();
-                path["to"] = params["to"].clone();
-                path
-            }
-            None => Value::Null,
-        };
-        Ok(json!({
-            "revision": self.revision(),
-            "route_length": {
-                "version": REPORT_VERSION,
-                "board": board,
-                "net": {"target": params["target"], "name": name},
-                "totals": net,
-                "path": path,
-                "conventions": conventions()
-            }
-        }))
+        Ok(json!({"revision": self.revision(), "route_length": measure_routes(self.open_project()?, params)?}))
     }
+}
+
+/// The `route_length` report of [`Session::measure_routes_query`] for one project snapshot,
+/// so a background job can measure the snapshot it captured; errors are the same.
+pub(crate) fn measure_routes(project: &Project, params: &Value) -> Result<Value, CommandError> {
+    let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+    let view = project.board_view(board).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+    let target = ClassTarget::parse(params.get("target").ok_or_else(|| CommandError::InvalidParams("A scoped net target is required.".into()))?)?;
+    let ends = match (params.get("from"), params.get("to")) {
+        (None, None) => None,
+        (Some(_), Some(_)) => Some((pad_name(params, "from")?, pad_name(params, "to")?)),
+        _ => return Err(CommandError::InvalidParams("Give both a from pad and a to pad, or neither.".into())),
+    };
+    let (membership, persistent) = resolve_net_membership(project, view, &target)?;
+    let name = view.net_membership_name(membership);
+    let mut topology = graph::topology(view, membership, persistent, false)?;
+    // Layer rows follow the stackup from the top; layers outside it keep board order after.
+    let mut layers: Vec<(Uuid, String)> = view.layers().into_iter().map(|layer| (layer.id, layer.name)).collect();
+    layers.sort_by_key(|(id, _)| topology.stackup.copper_position(*id).unwrap_or(usize::MAX));
+    let net = net_report(&topology, &layers);
+    let path = match &ends {
+        Some((from, to)) => {
+            let mut path = path_report(&mut topology, from, to, &layers)?;
+            path["from"] = params["from"].clone();
+            path["to"] = params["to"].clone();
+            path
+        }
+        None => Value::Null,
+    };
+    Ok(json!({
+        "version": REPORT_VERSION,
+        "board": board,
+        "net": {"target": params["target"], "name": name},
+        "totals": net,
+        "path": path,
+        "conventions": conventions()
+    }))
 }
 
 #[cfg(test)]
