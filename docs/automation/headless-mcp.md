@@ -348,6 +348,9 @@ and zoom; `inspect_editor` reports `board.flipped` per view. It changes no proje
 `view.set_layer_visibility` takes `view` and `mode` (`all` or `active`) through the
 same handler as Show all / Isolate active. Isolation reveals the active layer,
 hides the others and cancels unfinished drawing in that view.
+`view.set_dim_inactive_layers` takes `view` and `dim` and uses the same handler as
+**Layers → Dim inactive layers**. It fades copper off the active layer in that view
+only, without changing project revision or undo; `inspect_editor` reports the choice in `board.dim_inactive_layers`.
 `view.set_layer_color` takes `view`, `layer` (a layer UUID) and `color`
 (`#RRGGBB`, or null to reset). It uses the swatch form's handler and shares the
 personal board/layer palette across all views. `inspect_editor` reports effective
@@ -372,7 +375,10 @@ unavailable copper sides before changing anything.
 To start the MCP server from the repository root, run
 `cargo run --locked -p pcbcraft-cli -- mcp`. To connect an MCP client, point it
 at `pcbcraft-cli mcp`. Pass
-`--project path/to/project.json` (or a folder or `.pc`) after `mcp` to start with a saved snapshot. The
+`--project path/to/project.json` (or a folder or `.pc`) after `mcp` to start with a saved snapshot.
+Set `PCBCRAFT_MCP_TIMING=<file>` to record opt-in per-phase call timing as JSON
+Lines, and run `pcbcraft-cli timing-summary <file>` to print the per-run
+summary ([per-phase call timing](../mcp.md#per-phase-call-timing)). The
 headless session is separate from the app window. Send `inspect: false` with
 `execute` to omit inspection and return the revision for ordinary edits.
 Commands that return their own data, such as exports, clipboard queries, library

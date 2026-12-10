@@ -211,6 +211,12 @@ pub(crate) struct Completion<T = Report, S = CheckSource> {
     pub source: S,
     pub report: Result<Option<T>, String>,
     pub schedule_failure: Option<ScheduleFailure>,
+    /// Time spent waiting from queue submission until the worker began running, in nanoseconds.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub queue_wait_ns: u64,
+    /// Time spent executing the job's steps and extracting its output, in nanoseconds.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub run_ns: u64,
 }
 impl<T, S> Completion<T, S> {
     /// Only scheduling failures may be retried by the owner without changing the command.
@@ -218,10 +224,24 @@ impl<T, S> Completion<T, S> {
         self.schedule_failure.is_some()
     }
 }
+
+/// Convert a monotonic duration to nanoseconds, saturating at `u64::MAX`.
+#[cfg(not(target_arch = "wasm32"))]
+fn duration_ns(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// A queued request waiting behind an active worker, tagged with when it entered the queue.
+struct Pending<J: Work> {
+    request: Request<J>,
+    #[cfg(not(target_arch = "wasm32"))]
+    queued_at: std::time::Instant,
+}
+
 /// Bounded scheduling retains one active and one replaceable pending request per owner.
 pub(crate) struct Queue<J: Work = CheckJob> {
     active: Option<Running<J>>,
-    pending: Option<Request<J>>,
+    pending: Option<Pending<J>>,
     #[cfg(all(test, feature = "performance-harness", not(target_arch = "wasm32")))]
     use_native: bool,
     pub replaced: u64,
@@ -253,28 +273,37 @@ impl<J: Work> Queue<J> {
     pub fn enable_native_worker(&mut self) {
         self.use_native = true;
     }
-    fn start_request(&self, request: Request<J>) -> Running<J> {
+    fn start_request(&self, pending: Pending<J>) -> Running<J> {
         #[cfg(all(test, feature = "performance-harness", not(target_arch = "wasm32")))]
         {
             if self.use_native {
-                Running::Native(Box::new(native::Running::start(request)))
+                Running::Native(Box::new(native::Running::start_at(pending.request, pending.queued_at)))
             } else {
-                Running::Incremental(Box::new(incremental::Running::start(request)))
+                Running::Incremental(Box::new(incremental::Running::start_at(pending.request, pending.queued_at)))
             }
         }
-        #[cfg(not(all(test, feature = "performance-harness", not(target_arch = "wasm32"))))]
+        #[cfg(all(not(target_arch = "wasm32"), not(all(test, feature = "performance-harness"))))]
         {
-            Running::start(request)
+            Running::start_at(pending.request, pending.queued_at)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Running::start(pending.request)
         }
     }
     /// Coalesce replacements without starting another worker until cancellation is acknowledged.
     pub fn submit(&mut self, request: Request<J>) {
+        let pending = Pending {
+            request,
+            #[cfg(not(target_arch = "wasm32"))]
+            queued_at: std::time::Instant::now(),
+        };
         if let Some(active) = &mut self.active {
             active.cancel();
             self.replaced += u64::from(self.pending.is_some());
-            self.pending = Some(request);
+            self.pending = Some(pending);
         } else {
-            self.active = Some(self.start_request(request));
+            self.active = Some(self.start_request(pending));
         }
     }
     /// Signal cancellation and discard queued work without waiting or joining.
@@ -291,8 +320,8 @@ impl<J: Work> Queue<J> {
         if result.is_some() {
             self.active = None;
             self.completed += 1;
-            if let Some(request) = self.pending.take() {
-                self.active = Some(self.start_request(request));
+            if let Some(pending) = self.pending.take() {
+                self.active = Some(self.start_request(pending));
             }
         }
         result
@@ -304,13 +333,13 @@ impl<J: Work> Queue<J> {
     /// Do not display a canceled predecessor's progress while its replacement waits.
     pub fn progress_for(&self, id: u64) -> Option<CheckProgress> {
         if let Some(pending) = &self.pending {
-            return (pending.id == id).then(|| pending.job.progress());
+            return (pending.request.id == id).then(|| pending.request.job.progress());
         }
         self.active.as_ref().filter(|running| running.id() == Some(id)).and_then(Running::progress)
     }
     /// Authority for the latest request, whether executing or queued.
     pub fn source(&self) -> Option<&J::Source> {
-        self.pending.as_ref().map(|r| r.job.source()).or_else(|| self.active.as_ref().and_then(Running::source))
+        self.pending.as_ref().map(|p| p.request.job.source()).or_else(|| self.active.as_ref().and_then(Running::source))
     }
     /// The retained queue has capacity two, including the executing request.
     pub fn busy(&self) -> bool {
@@ -389,6 +418,12 @@ mod incremental {
     pub(super) struct Running<J: Work> {
         request: Option<Request<J>>,
         canceled: bool,
+        #[cfg(not(target_arch = "wasm32"))]
+        queued_at: std::time::Instant,
+        #[cfg(not(target_arch = "wasm32"))]
+        queue_wait_ns: Option<u64>,
+        #[cfg(not(target_arch = "wasm32"))]
+        run_ns: u64,
         #[cfg(target_arch = "wasm32")]
         worker: Option<u32>,
         #[cfg(target_arch = "wasm32")]
@@ -396,26 +431,31 @@ mod incremental {
     }
     impl<J: Work> Running<J> {
         /// Retain incremental jobs directly; kernel jobs capture one same-build isolated request.
+        #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
         pub fn start(request: Request<J>) -> Self {
-            #[cfg(target_arch = "wasm32")]
-            let mut request = request;
-            #[cfg(target_arch = "wasm32")]
-            let (worker, failure) = match request.job.browser_request() {
-                Some(Ok(payload)) => match super::browser_worker::start(&payload) {
-                    Ok(id) => (Some(id), None),
-                    Err(error) => (None, Some(error)),
-                },
-                Some(Err(error)) => (None, Some(error)),
-                None => (None, None),
-            };
-            Self {
-                request: Some(request),
-                canceled: false,
-                #[cfg(target_arch = "wasm32")]
-                worker,
-                #[cfg(target_arch = "wasm32")]
-                failure,
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                Self::start_at(request, std::time::Instant::now())
             }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let mut request = request;
+                let (worker, failure) = match request.job.browser_request() {
+                    Some(Ok(payload)) => match super::browser_worker::start(&payload) {
+                        Ok(id) => (Some(id), None),
+                        Err(error) => (None, Some(error)),
+                    },
+                    Some(Err(error)) => (None, Some(error)),
+                    None => (None, None),
+                };
+                Self { request: Some(request), canceled: false, worker, failure }
+            }
+        }
+
+        /// Retain incremental jobs with the instant the queue first accepted the request.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn start_at(request: Request<J>, queued_at: std::time::Instant) -> Self {
+            Self { request: Some(request), canceled: false, queued_at, queue_wait_ns: None, run_ns: 0 }
         }
         /// Captured source, absent after an incremental request has been consumed.
         pub fn source(&self) -> Option<&J::Source> {
@@ -463,20 +503,41 @@ mod incremental {
                 if request.job.browser_prepares() && result.is_ok() {
                     self.request = Some(request);
                 } else {
-                    return Some(Completion { id: request.id, source: request.job.source().clone(), report: result, schedule_failure });
+                    return Some(Completion {
+                        id: request.id,
+                        source: request.job.source().clone(),
+                        report: result,
+                        schedule_failure,
+                        queue_wait_ns: 0,
+                        run_ns: 0,
+                    });
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            let batch_start = std::time::Instant::now();
+            #[cfg(not(target_arch = "wasm32"))]
+            let queued_at = self.queued_at;
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = self.queue_wait_ns.get_or_insert_with(|| duration_ns(batch_start.saturating_duration_since(queued_at)));
+
             let request = self.request.as_mut()?;
             if !self.canceled && !request.job.step_reporting(J::BROWSER_BATCH, &mut |_| {}) {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.run_ns = self.run_ns.saturating_add(duration_ns(batch_start.elapsed()));
+                }
                 return None;
             }
             let mut request = self.request.take()?;
-            Some(Completion {
-                id: request.id,
-                source: request.job.source().clone(),
-                report: if self.canceled { Ok(None) } else { request.job.take_output() },
-                schedule_failure: None,
-            })
+            let report = if self.canceled { Ok(None) } else { request.job.take_output() };
+            #[cfg(not(target_arch = "wasm32"))]
+            let (queue_wait_ns, run_ns) = {
+                self.run_ns = self.run_ns.saturating_add(duration_ns(batch_start.elapsed()));
+                (self.queue_wait_ns.unwrap_or(0), self.run_ns)
+            };
+            #[cfg(target_arch = "wasm32")]
+            let (queue_wait_ns, run_ns) = (0, 0);
+            Some(Completion { id: request.id, source: request.job.source().clone(), report, schedule_failure: None, queue_wait_ns, run_ns })
         }
 
         /// Yield after two browser milliseconds; tests use one deterministic batch per poll.
@@ -544,17 +605,25 @@ mod native {
             ACTIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
         }
     }
+    type WorkerOutcome<O> = (Result<Option<O>, String>, u64, u64);
+
     pub(super) struct Running<J: Work> {
         id: u64,
         source: J::Source,
         cancel: Arc<AtomicBool>,
         progress: Arc<Mutex<CheckProgress>>,
-        result: Receiver<Result<Option<J::Output>, String>>,
+        result: Receiver<WorkerOutcome<J::Output>>,
         schedule_failure: Option<ScheduleFailure>,
     }
     impl<J: Work> Running<J> {
         /// Own a snapshot on one worker; its one-result channel never blocks publication.
-        pub fn start(mut request: Request<J>) -> Self {
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub fn start(request: Request<J>) -> Self {
+            Self::start_at(request, std::time::Instant::now())
+        }
+
+        /// Own a snapshot on one worker, preserving the instant it entered the queue.
+        pub fn start_at(mut request: Request<J>, queued_at: std::time::Instant) -> Self {
             let cancel = request.job.cancellation().unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
             let progress = Arc::new(Mutex::new(request.job.progress()));
             let (tx, result) = mpsc::sync_channel(1);
@@ -562,11 +631,14 @@ mod native {
             let source = request.job.source().clone();
             let id = request.id;
             let Some(slot) = WorkerSlot::acquire() else {
-                let _ = tx.try_send(Err("Snapshot worker capacity reached; retry after a running job completes".into()));
+                let wait_ns = duration_ns(queued_at.elapsed());
+                let _ = tx.try_send((Err("Snapshot worker capacity reached; retry after a running job completes".into()), wait_ns, 0));
                 return Self { id, source, cancel, progress, result, schedule_failure: Some(ScheduleFailure::Capacity) };
             };
             let failed = tx.clone();
             let spawned = std::thread::Builder::new().name("pcbcraft-snapshot".into()).spawn(move || {
+                let started_at = std::time::Instant::now();
+                let queue_wait_ns = duration_ns(started_at.saturating_duration_since(queued_at));
                 let report = {
                     let _slot = slot;
                     loop {
@@ -583,11 +655,13 @@ mod native {
                         }
                     }
                 };
-                let _ = tx.try_send(report);
+                let run_ns = duration_ns(started_at.elapsed());
+                let _ = tx.try_send((report, queue_wait_ns, run_ns));
             });
             let schedule_failure = spawned.is_err().then_some(ScheduleFailure::Spawn);
             if let Err(error) = spawned {
-                let _ = failed.try_send(Err(format!("Could not start snapshot job: {error}")));
+                let wait_ns = duration_ns(queued_at.elapsed());
+                let _ = failed.try_send((Err(format!("Could not start snapshot job: {error}")), wait_ns, 0));
             }
             Self { id, source, cancel, progress, result, schedule_failure }
         }
@@ -609,12 +683,12 @@ mod native {
         }
         /// A stopped/panicked worker is a terminal failure, never an empty passing report.
         pub fn poll(&mut self) -> Option<Completion<J::Output, J::Source>> {
-            let report = match self.result.try_recv() {
-                Ok(result) => result,
+            let (report, queue_wait_ns, run_ns) = match self.result.try_recv() {
+                Ok(outcome) => outcome,
                 Err(TryRecvError::Empty) => return None,
-                Err(TryRecvError::Disconnected) => Err("Snapshot worker stopped before completing".into()),
+                Err(TryRecvError::Disconnected) => (Err("Snapshot worker stopped before completing".into()), 0, 0),
             };
-            Some(Completion { id: self.id, source: self.source.clone(), report, schedule_failure: self.schedule_failure })
+            Some(Completion { id: self.id, source: self.source.clone(), report, schedule_failure: self.schedule_failure, queue_wait_ns, run_ns })
         }
     }
 

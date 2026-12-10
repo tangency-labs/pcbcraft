@@ -705,6 +705,31 @@ fn board_group_m_moves_all_selected_categories() {
     }
 }
 
+/// View overlay toggles change presentation only, so a pending group Move survives them and
+/// still places; hiding a physical layer remains a cancellation (see the test below).
+#[test]
+fn board_group_move_survives_view_overlay_toggles() {
+    let mut h = two_zones();
+    h.state_mut().select_all_board();
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let start = at(&h, -5_080_000, -5_080_000);
+    let end = at(&h, 0, -2_540_000);
+    h.hover_at(start);
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "view.set_dim_inactive_layers", &json!({"view":view,"dim":true})).unwrap();
+    h.state_mut().views.active.board.set_net_colors_visible(false);
+    h.hover_at(end);
+    h.run();
+    assert!(h.state().views.active.board.movement.active(), "overlay toggles keep the pickup");
+    click_canvas_at(&mut h, end);
+    assert_ne!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "the move still places");
+}
+
 /// Cancellation and authority changes discard the whole pickup; a fresh M at the same revision
 /// captures its new pointer anchor rather than reusing the cancelled gesture's cached origin.
 #[test]

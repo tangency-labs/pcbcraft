@@ -89,7 +89,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.quick == 'true'
     runs-on: ${{ github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 15
+    # The first run may have to fetch the Cargo sources and compile cold.
+    timeout-minutes: 30
     env:
       CARGO_BUILD_JOBS: ${{ github.ref == 'refs/heads/release' && '8' || vars.CI_BUILD_JOBS || '4' }}
     steps:
@@ -99,12 +100,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: ./.github/actions/rust-build-cache
         with:
-          prefix-key: ci-profile-v2
-          shared-key: linux-native
-          cache-workspace-crates: false
-          save-if: false
+          target: native
+          publish: 'false'
       - run: cargo fmt --all --check
       - run: cargo check --locked --profile ci --workspace
 
@@ -112,7 +111,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.native == 'true'
     runs-on: ${{ github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: ${{ needs.changes.outputs.mode == 'full' && 150 || 45 }}
+    timeout-minutes: ${{ needs.changes.outputs.mode == 'full' && 150 || 90 }}
     env:
       CARGO_BUILD_JOBS: ${{ github.ref == 'refs/heads/release' && '8' || vars.CI_BUILD_JOBS || '4' }}
     steps:
@@ -123,12 +122,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: ./.github/actions/rust-build-cache
         with:
-          prefix-key: ci-profile-v2
-          shared-key: linux-native
-          cache-workspace-crates: false
-          save-if: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release') && github.event_name != 'pull_request' }}
+          target: native
+          publish-sources: 'true'
       - run: cargo fmt --all --check
       - name: Read command contract baseline
         if: github.event_name == 'pull_request'
@@ -169,15 +166,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      - uses: ./.github/actions/rust-build-cache
         with:
-          python-version: '3.12'
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          prefix-key: ci-profile-v2
-          shared-key: windows-native
-          cache-workspace-crates: false
-          save-if: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release') && github.event_name != 'pull_request' }}
+          target: native
       - run: python -m pip install 'jsonschema==4.23.0'
       - name: Windows script regressions
         run: python -B -m unittest discover -s scripts -p 'test_*.py'
@@ -227,12 +218,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: ./.github/actions/rust-build-cache
         with:
-          prefix-key: ci-profile-v2
-          shared-key: macos-native
-          cache-workspace-crates: false
-          save-if: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release') && github.event_name != 'pull_request' }}
+          target: native
       - name: Run macOS workspace tests
         run: cargo test --locked --profile ci --workspace
 

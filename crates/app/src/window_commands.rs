@@ -1364,6 +1364,12 @@ mod live {
             params: &[VIEW, Param { name: "visible", summary: "Use personal net colors", required: true, kind: Kind::Bool }],
         },
         WindowCommand {
+            id: "view.set_dim_inactive_layers",
+            title: "Dim Inactive Layers",
+            summary: "Dim copper that is not on the active layer in one PCB view, as the Layers card does. Dimmed copper stays visible and selectable; project data and undo are unchanged.",
+            params: &[VIEW, Param { name: "dim", summary: "Dim copper off the active layer", required: true, kind: Kind::Bool }],
+        },
+        WindowCommand {
             id: "view.set_net_color",
             title: "Net Color",
             summary: "Set or reset a personal color for an active persistent net's zones and connected copper on a board.",
@@ -2037,6 +2043,9 @@ mod live {
             Tool::MoveItems { .. } => "move_items",
             Tool::Move { .. } => "move_symbol",
             Tool::Reshape { .. } => "reshape_wire",
+            Tool::Bus { .. } => "bus",
+            Tool::BusEntry { .. } => "bus_entry",
+            Tool::BusMove { .. } => "move_bus_item",
         }
     }
 
@@ -2153,7 +2162,11 @@ mod live {
                 });
                 // Added outside the literal above, which is at serde_json's macro recursion limit.
                 entry["grid_snap"] = json!(view.camera.snap_enabled());
+                if let Some(board) = entry["board"].as_object_mut() {
+                    board.insert("dim_inactive_layers".into(), json!(view.board.dim_inactive_layers()));
+                }
                 entry["selected_hierarchy"] = json!(view.schematic.selected_hierarchy.map(|(kind, id)| json!({"kind": kind.name(), "id": kind.object_id(id)})));
+                entry["selected_bus"] = json!(view.schematic.selected_bus.map(crate::bus::Item::object_id));
                 if view.workspace == Workspace::Board && !view.auxiliary() {
                     entry["board"]["target"] = json!(view.board.target);
                     entry["board"]["selected_straight_track"] = json!(view.board.target
@@ -2521,6 +2534,11 @@ mod live {
                     let state =
                         self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
                     state.board.set_net_colors_visible(params["visible"].as_bool() == Some(true));
+                }
+                ("view.set_dim_inactive_layers", Some((view, _)), _) => {
+                    let state =
+                        self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
+                    state.board.set_dim_inactive_layers(params["dim"].as_bool() == Some(true));
                 }
                 ("view.set_net_color", Some((view, _)), _) => {
                     let net = uuid::Uuid::parse_str(params["net"].as_str().unwrap_or_default()).map_err(|_| "Expected a persistent net UUID")?;

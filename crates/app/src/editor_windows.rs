@@ -581,6 +581,9 @@ impl PcbApp {
             Dialog::OutlineCorners(edit) => {
                 self.views.bind(edit.source.view());
             }
+            Dialog::ViaZoneNet(choice) => {
+                self.views.bind(choice.source().view());
+            }
             _ => {}
         }
         self.dialogs(ctx);

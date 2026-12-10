@@ -51,7 +51,8 @@ center coordinates and clipped rectangles. Responses identify the contract as
 published geometry or input destination changes. An optional matching `layout`
 on an input call rejects coordinates obtained from an older layout.
 
-Names currently cover ribbon actions (`toolbar:Connect:Wire`), ribbon group
+Names currently cover ribbon actions (`toolbar:Connect:Wire`,
+`toolbar:Connect:Bus`, `toolbar:Connect:Bus entry`), ribbon group
 menus (`toolbar:Connect:menu`), ribbon tabs
 (`tab:View`), menu triggers/rows (`menu:File`), common button and checkbox adapters
 (`button:OK`, `checkbox:…`), named search/property fields (`field:…`) and the
@@ -85,7 +86,7 @@ In PCB Layout, `board_layer:VIEW_ID:LAYER_ID:activate` sets the active layer,
 Use the physical layer ID from board inspection, including when two layers
 have similar display names. The Layers card also publishes
 `board_layers:VIEW_ID:setup`, `net_names`, `net_colors`, `show_all`,
-`isolate_active`, and `ratsnest` when accepted connectivity is available.
+`isolate_active`, `dim_inactive`, and `ratsnest` when accepted connectivity is available.
 Groups expose `board_layers:VIEW_ID:group:KEY`, for example `group:copper`.
 
 In Board Setup, use `board_setup:page:KEY` to open a page. Open
