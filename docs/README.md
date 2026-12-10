@@ -76,7 +76,7 @@ supported versions and deferred work before extending a format or consumer.
 | Persistent net records and differential pairs | [Sparse net registry](formats/net-registry-storage.md) |
 | Length-matching groups | [Board-scoped groups, commands and storage](formats/matching-groups.md); authoring only, not evaluated against routed lengths |
 | KiCad interchange | [Schematic import](schematic/kicad-import.md) |
-| Altium interchange | [Altium ASCII reader](formats/altium-ascii-reader.md): schematic record framing, limits, property value decoders and inventory |
+| Altium interchange | [Altium ASCII reader](formats/altium-ascii-reader.md): schematic record framing, limits, property value decoders, inventory and single-sheet net membership |
 | Netlist export | [JSON netlist format](formats/netlist-format.md) · [Schema, format 1](schemas/netlist-v1.schema.json) · [Schema, format 2 (board)](schemas/netlist-v2.schema.json) |
 | Schematic document output | [Schematic PDF writer](manufacturing/schematic-pdf.md) |
 | Object identities | [Identity inventory](formats/object-identity.md) |

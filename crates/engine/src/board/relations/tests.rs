@@ -1882,6 +1882,12 @@ fn a_eco_compat_exact_base_command_contracts() {
         without_graphics(&mut now);
         let props = now["params"]["properties"].as_object_mut().unwrap();
         match name.as_str() {
+            crate::library::check::CHECK => {
+                // The optional mixed-contact warning (#968) adds one severity override. Only that
+                // rule is removed, so any other change to the check's contract still shows as drift.
+                let severity = props["severity"]["properties"].as_object_mut().unwrap();
+                assert!(severity.remove("symbol.contact.mixed").is_some());
+            }
             update::PREVIEW_UPDATE => {
                 assert!(props.remove("remap_choices").is_some());
             }
