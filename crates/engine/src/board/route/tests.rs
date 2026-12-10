@@ -12,7 +12,7 @@ use crate::{
         geometry::Contour,
         track::{SET_COPPER_LOCKED, tests::copper_layers, tests::routed_fixture, tests::view},
     },
-    persistence::encode_documents,
+    persistence::{decode_documents, encode_documents},
 };
 use std::collections::BTreeSet;
 
@@ -84,6 +84,80 @@ fn cached_planning_skips_cold_queries_and_resumes_exactly() {
     assert!(s.prepare_route_plan(&context, request, DEFAULT_BUDGET).is_err());
 }
 
+/// A diagonal encloses all same-layer tracks in its XY bounds without passing near
+/// their copper. Count the warm job's work rather than imposing a wall-clock CI limit.
+#[test]
+fn dense_warm_neck_down_probe_yields_and_can_be_superseded() {
+    use crate::board::{clearance::ROUTE_VISITS, track::Track};
+    use std::{sync::Arc, time::Instant};
+
+    for count in [10_000, 65_536] {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        add(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+        let layer = copper_layers(&s)[0];
+        let mut project = s.project().unwrap().clone();
+        Arc::make_mut(&mut project.board).tracks = (0..count)
+            .map(|i| {
+                let x = 35_000_000 + i64::from(i % 256) * 100_000;
+                let y = 5_000_000 + i64::from(i / 256) * 100_000;
+                Track { id: Uuid::from_u128(1 + u128::from(i as u32)), locked: false, layer, width_nm: 10_000, start: p(x, y), end: p(x + 25_000, y) }
+            })
+            .collect();
+        s.open_snapshot(Arc::new(project));
+        let before = s.snapshot().unwrap();
+        let revision = s.revision();
+        let mut diagonal = request(&s, p(0, 0), p(70_000_000, 70_000_000));
+        diagonal.width_nm = 300_000;
+        let short = request(&s, p(0, 0), p(3_000_000, 0));
+        let contour = Contour::capsule(diagonal.head, diagonal.target, 150_000.);
+        assert_eq!(query(&s).candidates(&contour, &[layer]).unwrap().len(), count as usize);
+
+        let context = s.route_planning(view(&s).target).unwrap();
+        let mut prepare = s.prepare_route_plan(&context, short.clone(), DEFAULT_BUDGET).unwrap();
+        for _ in 0..100_000 {
+            if prepare.step(256) {
+                break;
+            }
+        }
+        let expected = prepare.take_result().unwrap().unwrap();
+        assert_eq!(expected.outcome, Outcome::Reached);
+        let mut warm = context.try_prepare_cached(diagonal, DEFAULT_BUDGET).unwrap().unwrap();
+        ROUTE_VISITS.set(0);
+        let started = Instant::now();
+        assert!(!warm.step(8), "dense warm lookup must stay resumable on the inline path");
+        let elapsed = started.elapsed();
+        let first_visits = ROUTE_VISITS.get();
+        assert!((1..=8 * 32).contains(&first_visits));
+        assert_eq!(warm.progress().completed, 2, "the head probe finished and the straight speculative query is still in flight");
+        assert!(warm.take_result().unwrap().is_none());
+        for _ in 0..8 {
+            let before_slice = ROUTE_VISITS.get();
+            assert!(!warm.step(8), "browser/native job slices must also suspend");
+            assert!((1..=8 * 32).contains(&(ROUTE_VISITS.get() - before_slice)));
+        }
+        let canceled_at = ROUTE_VISITS.get();
+        assert!(canceled_at < count as usize);
+        drop(warm);
+        assert_eq!(ROUTE_VISITS.get(), canceled_at, "cancellation cannot drain the remaining traversal");
+        let mut replacement = context.try_prepare_cached(short, DEFAULT_BUDGET).unwrap().unwrap();
+        for _ in 0..100 {
+            if replacement.step(8) {
+                break;
+            }
+        }
+        assert_eq!(replacement.take_result().unwrap().unwrap(), expected);
+        assert!(ROUTE_VISITS.get() - canceled_at < 256, "the replacement must not replay the canceled search");
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert_eq!(revision, s.revision());
+        assert!(s.apply("edit.undo", &Value::Null).is_err());
+        eprintln!(
+            "tracks={count} operation=warm_step_8 first_visits={first_visits} canceled_at={canceled_at} elapsed_us={:.3}",
+            elapsed.as_secs_f64() * 1e6
+        );
+    }
+}
+
 fn p(x_nm: i64, y_nm: i64) -> Point {
     Point { x_nm, y_nm }
 }
@@ -139,7 +213,13 @@ fn assert_posture(plan: &Plan, posture: Posture) {
 /// Returns the new tracks' addresses.
 fn commit_and_agree(s: &mut Session, plan: &Plan, layer: Uuid, width_nm: i64) -> BTreeSet<String> {
     let before: BTreeSet<_> = view(s).tracks().iter().map(|t| t.id).collect();
-    add(s, ADD_TRACKS, json!({"layer":layer,"width_nm":width_nm,"points":plan.points}));
+    let mut params = json!({"layer":layer,"width_nm":width_nm,"points":plan.points});
+    if let Some(leg) = plan.narrowed {
+        let mut widths = vec![width_nm; plan.points.len() - 1];
+        widths[leg.index] = leg.width_nm;
+        params["segment_widths_nm"] = json!(widths);
+    }
+    add(s, ADD_TRACKS, params);
     let added: BTreeSet<String> = view(s).tracks().iter().filter(|t| !before.contains(&t.id)).map(|t| t.id.to_string()).collect();
     assert_eq!(added.len(), plan.points.len() - 1);
     let report = view(s).check_design(view(s).effective_rules().values);
@@ -706,6 +786,667 @@ fn previous_route_goes_around_new_unconnected_copper() {
         assert!(gap_to(&s, &replanned, &obstacle) >= 200000.);
         commit_and_agree(&mut s, &replanned, r.layer, r.width_nm);
     }
+}
+
+/// Two command-placed 0805s; the facing pads leave 0.25 mm of unoccupied copper span.
+fn neck_down_board(min_track_width_nm: i64, clearance_nm: i64) -> Session {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    for (i, x) in [-1_575_000, 1_575_000].into_iter().enumerate() {
+        add(&mut s, crate::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":(i as i64) * 10_000_000,"y_nm":0}));
+        let symbol = s.project().unwrap().symbols().last().unwrap().id();
+        add(&mut s, crate::PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0805","mapping":{"1":"1","2":"2"},"x_nm":x,"y_nm":0}));
+    }
+    add(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    let board = view(&s).target.board;
+    add(
+        &mut s,
+        crate::SET_RULES,
+        json!({"board":board,"rules":crate::board::rules::Values {
+            clearance_nm, min_track_width_nm, preferred_track_width_nm:300_000, ..Default::default()
+        }}),
+    );
+    s
+}
+
+/// At exact clearance on both pads, report only the constrained leg; widening the path one
+/// nanometre earlier or later would clip a rounded pad corner. The three legs are a single edit.
+#[test]
+fn command_necks_down_only_through_the_two_pad_gap() {
+    let mut s = neck_down_board(200_000, 25_000);
+    let rev = s.revision();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let layer = copper_layers(&s)[0];
+    let (from, to) = (p(0, -3_000_000), p(0, 3_000_000));
+    let params = json!({"layer":layer,"from":from,"to":to,"expected_revision":rev});
+    let report = s.execute(PLAN_ROUTE, &params).unwrap();
+    assert_eq!(report["route_plan"]["narrowed"], json!({"index":1,"width_nm":200_000}));
+    let mut req = request(&s, from, to);
+    req.width_nm = 300_000;
+    let planned = plan(&s, &req);
+    assert_eq!(planned.outcome, Outcome::Reached);
+    assert_eq!(planned.points, vec![from, p(0, -684_351), p(0, 684_351), to]);
+    assert_eq!(report["route_plan"]["points"], json!(planned.points));
+    let mut reverse = request(&s, to, from);
+    reverse.width_nm = req.width_nm;
+    assert_eq!(plan(&s, &reverse).points, planned.points.iter().copied().rev().collect::<Vec<_>>());
+    assert_eq!(s.revision(), rev);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    let after = commit_and_agree(&mut s, &planned, layer, req.width_nm);
+    assert_eq!(after.len(), 3);
+    let mut widths: Vec<_> = view(&s).tracks().iter().map(|track| (track.start.y_nm, track.width_nm)).collect();
+    widths.sort_unstable();
+    assert_eq!(widths.into_iter().map(|(_, width)| width).collect::<Vec<_>>(), vec![300_000, 200_000, 300_000]);
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(encode_documents(reopened.snapshot().unwrap()).unwrap(), saved);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// No narrowing is reported when the preferred width already clears, the minimum no longer
+/// fits by one nanometre per edge, or the caller cannot afford the extra probes.
+#[test]
+fn command_neck_down_does_not_relax_clearance_or_the_minimum() {
+    for (min, clearance, width, budget) in [
+        (200_000, 25_000, 200_000, DEFAULT_BUDGET),
+        (200_000, 25_001, 300_000, DEFAULT_BUDGET),
+        (200_001, 25_000, 300_000, DEFAULT_BUDGET),
+        (200_000, 25_000, 300_000, 1),
+    ] {
+        let mut s = neck_down_board(min, clearance);
+        let layer = copper_layers(&s)[0];
+        let response =
+            s.execute(PLAN_ROUTE, &json!({"layer":layer,"from":p(0,-3_000_000),"to":p(0,3_000_000),"width_nm":width,"budget":budget})).unwrap();
+        assert!(response["route_plan"].get("narrowed").is_none());
+        assert!(response["route_plan"]["probes"].as_u64().unwrap() <= budget as u64);
+    }
+}
+
+/// Two 0805 gap pads plus two endpoint 0805s whose pads at `(0, +-3 mm)` share a classed net.
+/// An optional second net class raises clearance on the left gap pad.
+fn classed_neck_down_board(
+    board_min_nm: i64,
+    board_clearance_nm: i64,
+    route_class_min_nm: i64,
+    route_class_clearance_nm: i64,
+    gap_pad_clearance_nm: Option<i64>,
+) -> (Session, Point, Point) {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let mut symbols = Vec::new();
+    for (i, (x, y)) in [(-1_575_000, 0), (1_575_000, 0), (-975_000, -3_000_000), (-975_000, 3_000_000)].into_iter().enumerate() {
+        add(&mut s, crate::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":(i as i64) * 10_160_000}));
+        let symbol = s.project().unwrap().symbols().last().unwrap().id();
+        add(&mut s, crate::PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0805","mapping":{"1":"1","2":"2"},"x_nm":x,"y_nm":y}));
+        symbols.push(symbol);
+    }
+    add(&mut s, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[2],"terminal":"2"},"to":{"symbol":symbols[3],"terminal":"2"}}));
+    if gap_pad_clearance_nm.is_some() {
+        add(&mut s, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"2"},"to":{"symbol":symbols[1],"terminal":"2"}}));
+    }
+    add(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    add(&mut s, crate::board::update::INITIALIZE_BASELINE, json!({}));
+    let board = view(&s).target.board;
+    add(
+        &mut s,
+        crate::SET_RULES,
+        json!({"board":board,"rules":crate::board::rules::Values {
+            clearance_nm: board_clearance_nm, min_track_width_nm: board_min_nm, preferred_track_width_nm: 300_000, ..Default::default()
+        }}),
+    );
+    let (from, to) = (p(0, -3_000_000), p(0, 3_000_000));
+    let footprint_with_pad2 =
+        |s: &Session, at: Point| view(s).footprints().find(|fp| fp.pads.iter().any(|pad| pad.number == "2" && pad.center == at)).unwrap().id;
+    let route_fp = footprint_with_pad2(&s, from);
+    let route_target = view(&s).net_class_target_for_copper(&format!("{route_fp}:2")).unwrap().unwrap();
+    add(
+        &mut s,
+        crate::net_classes::CREATE,
+        json!({"name":"Route class","rules":{
+            "clearance_nm":route_class_clearance_nm,
+            "min_track_width_nm":route_class_min_nm,
+            "preferred_track_width_nm":route_class_min_nm.max(300_000)
+        }}),
+    );
+    let route_class = s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "Route class").unwrap().id;
+    add(&mut s, crate::nets::SET_CLASSES, json!({"target":route_target,"classes":[route_class]}));
+    if let Some(gap_clearance) = gap_pad_clearance_nm {
+        let gap_fp = footprint_with_pad2(&s, p(-600_000, 0));
+        let gap_target = view(&s).net_class_target_for_copper(&format!("{gap_fp}:2")).unwrap().unwrap();
+        add(
+            &mut s,
+            crate::net_classes::CREATE,
+            json!({"name":"Gap pad class","rules":{
+                "clearance_nm":gap_clearance,
+                "min_track_width_nm":board_min_nm,
+                "preferred_track_width_nm":300_000
+            }}),
+        );
+        let gap_class = s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "Gap pad class").unwrap().id;
+        add(&mut s, crate::nets::SET_CLASSES, json!({"target":gap_target,"classes":[gap_class]}));
+    }
+    (s, from, to)
+}
+
+/// Neck-down on a classed net respects the net class minimum width and clearance rather than
+/// falling back to the board minimum, and refuses narrowing when class rules exclude it.
+#[test]
+fn command_neck_down_obeys_net_class_minimum_and_clearance() {
+    let (fixture, from, to) = classed_neck_down_board(150_000, 25_000, 200_000, 25_000, None);
+    let mut s = Session::default();
+    s.open_snapshot(fixture.snapshot().unwrap());
+    let rev = s.revision();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let layer = copper_layers(&s)[0];
+
+    let report = s.execute(PLAN_ROUTE, &json!({"layer":layer,"from":from,"to":to,"width_nm":300_000,"expected_revision":rev})).unwrap();
+    assert_eq!(report["route_plan"]["outcome"]["kind"], "reached");
+    assert_eq!(report["route_plan"]["narrowed"], json!({"index":1,"width_nm":200_000}));
+    assert_eq!(s.revision(), rev);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+
+    // The board minimum (150_000) is below the route net's class minimum (200_000), so a raw add
+    // must be refused without changing the board, revision, or empty Undo history.
+    let points = report["route_plan"]["points"].clone();
+    assert_eq!(points.as_array().unwrap().len(), 4);
+    let prior_ids: BTreeSet<_> = view(&s).tracks().iter().map(|track| track.id).collect();
+    let board_min = json!({"layer":layer,"points":points,"segment_widths_nm":[300_000,150_000,300_000],"expected_revision":rev});
+    assert!(s.execute(ADD_TRACKS, &board_min).is_err());
+    assert_eq!(s.revision(), rev);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    assert!(s.apply("edit.undo", &Value::Null).is_err());
+
+    // Committing the planner's class-minimum narrowed leg succeeds, passes DRC/exhaustive pairs,
+    // round-trips bytes, and Undo restores the exact pre-edit bytes.
+    s.execute(ADD_TRACKS, &json!({"layer":layer,"points":points,"segment_widths_nm":[300_000,200_000,300_000],"expected_revision":rev})).unwrap();
+    assert_eq!(s.revision(), rev + 1);
+    let added: BTreeSet<String> = view(&s).tracks().iter().filter(|track| !prior_ids.contains(&track.id)).map(|track| track.id.to_string()).collect();
+    assert_eq!(added.len(), 3);
+    let mut widths: Vec<_> = view(&s).tracks().iter().map(|track| (track.start.y_nm, track.width_nm)).collect();
+    widths.sort_unstable();
+    assert_eq!(widths.into_iter().map(|(_, width)| width).collect::<Vec<_>>(), vec![300_000, 200_000, 300_000]);
+    let drc = view(&s).check_design(view(&s).effective_rules().values);
+    for violation in &drc.violations {
+        if matches!(violation.kind, Kind::Clearance | Kind::Short | Kind::EdgeClearance | Kind::OutsideBoard | Kind::TrackWidth) {
+            assert!(!violation.items.iter().any(|item| added.contains(item)), "{violation:?}");
+        }
+    }
+    let q = query(&s);
+    for decision in &q.exhaustive_pairs().decisions {
+        if decision.clearance_violation || decision.conflicting_nets {
+            let first = decision.first.map(|i| q.objects()[i].name.as_str()).unwrap_or("");
+            let second = q.objects()[decision.second].name.as_str();
+            assert!(!added.contains(first) && !added.contains(second), "{first} / {second}");
+        }
+    }
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(encode_documents(reopened.snapshot().unwrap()).unwrap(), saved);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+
+    // No narrowing when the class minimum >= requested width, class minimum exceeds the gap by
+    // 1 nm, the routed net's class clearance exceeds the gap, or a gap pad's class clearance does.
+    for (class_min, class_clearance, gap_pad_clearance, width) in [
+        (300_000, 25_000, None, 300_000),
+        (200_001, 25_000, None, 300_000),
+        (200_000, 25_001, None, 300_000),
+        (200_000, 25_000, Some(25_001), 300_000),
+    ] {
+        let (fixture, from, to) = classed_neck_down_board(150_000, 25_000, class_min, class_clearance, gap_pad_clearance);
+        let mut s = Session::default();
+        s.open_snapshot(fixture.snapshot().unwrap());
+        let rev = s.revision();
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let layer = copper_layers(&s)[0];
+        let response = s.execute(PLAN_ROUTE, &json!({"layer":layer,"from":from,"to":to,"width_nm":width,"expected_revision":rev})).unwrap();
+        assert!(
+            response["route_plan"].get("narrowed").is_none(),
+            "class_min={class_min} class_clearance={class_clearance} gap_pad_clearance={gap_pad_clearance:?}: {response}"
+        );
+        assert_eq!(s.revision(), rev);
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+/// An explicit mixed-width route must have one width per leg, a current revision, and widths
+/// at least the board minimum. Refusals leave the formerly empty editor history untouched.
+#[test]
+fn command_refuses_invalid_segment_widths_without_an_edit() {
+    let fixture = neck_down_board(200_000, 25_000);
+    let mut s = Session::default();
+    s.open_snapshot(fixture.snapshot().unwrap());
+    let revision = s.revision();
+    let layer = copper_layers(&s)[0];
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let points = [p(0, -3_000_000), p(0, -684_351), p(0, 684_351), p(0, 3_000_000)];
+    for (widths, expected) in [
+        (json!([300_000, 200_000]), Some(revision)),
+        (json!([300_000, 199_999, 300_000]), Some(revision)),
+        (json!([300_000, 200_000.5, 300_000]), Some(revision)),
+        (json!([300_000, 200_000, 300_000]), Some(revision + 1)),
+        (json!([300_000, 200_000, 300_000]), None),
+    ] {
+        let mut params = json!({"layer":layer,"points":points,"segment_widths_nm":widths});
+        if let Some(expected) = expected {
+            params["expected_revision"] = json!(expected);
+        }
+        assert!(s.execute(ADD_TRACKS, &params).is_err());
+        assert_eq!(s.revision(), revision);
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+    assert!(s.apply("edit.undo", &Value::Null).is_err());
+    s.execute(ADD_TRACKS, &json!({"layer":layer,"points":points,"segment_widths_nm":[300_000,200_000.0,300_000],"expected_revision":revision}))
+        .unwrap();
+    assert!(view(&s).tracks().iter().any(|track| track.width_nm == 200_000));
+}
+
+/// Shared cases used by the Draft 2020-12 validator and the real edit command.
+#[test]
+fn command_segment_width_arity_matches_schema_cases() {
+    let cases: Value = serde_json::from_str(include_str!("../../../../../scripts/add_tracks_width_cases.json")).unwrap();
+    let fixture = neck_down_board(200_000, 25_000);
+    for case in cases.as_array().unwrap() {
+        let mut s = Session::default();
+        s.open_snapshot(fixture.snapshot().unwrap());
+        let revision = s.revision();
+        let layer = copper_layers(&s)[0];
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let points: Vec<_> = (0..case["points"].as_i64().unwrap()).map(|i| p(i * 1_000_000, 10_000_000)).collect();
+        let mut params = json!({"layer":layer,"points":points,"expected_revision":revision});
+        if let Some(count) = case["widths"].as_u64() {
+            params["segment_widths_nm"] = Value::Array(vec![case.get("width").cloned().unwrap_or(json!(200_000)); count as usize]);
+        }
+        if case["omit_revision"] == true {
+            params.as_object_mut().unwrap().remove("expected_revision");
+        }
+        let result = s.execute(ADD_TRACKS, &params);
+        if case["valid"] == true {
+            assert!(result.is_ok(), "{case}: {result:?}");
+            assert_eq!(view(&s).tracks().len(), points.len() - 1);
+            assert_eq!(s.revision(), revision + 1);
+            s.apply("edit.undo", &Value::Null).unwrap();
+        } else {
+            assert!(matches!(result, Err(CommandError::InvalidParams(_))), "{case}: {result:?}");
+            assert_eq!(s.revision(), revision);
+            assert!(s.apply("edit.undo", &Value::Null).is_err());
+        }
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+/// Planner certification and a fresh revision on an ordinary raw edit are distinct.
+#[test]
+fn command_raw_mixed_width_add_is_not_a_clearance_certificate() {
+    let fixture = neck_down_board(200_000, 25_001);
+    let mut s = Session::default();
+    s.open_snapshot(fixture.snapshot().unwrap());
+    let rev = s.revision();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let layer = copper_layers(&s)[0];
+    let points = [p(0, -3_000_000), p(0, -684_351), p(0, 684_351), p(0, 3_000_000)];
+    let planned = s.execute(PLAN_ROUTE, &json!({"layer":layer,"from":points[0],"to":points[3],"width_nm":300_000,"expected_revision":rev})).unwrap();
+    assert!(planned["route_plan"].get("narrowed").is_none());
+    assert_eq!(s.revision(), rev);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    assert!(s.apply("edit.undo", &Value::Null).is_err());
+
+    s.execute(ADD_TRACKS, &json!({"layer":layer,"points":points,"segment_widths_nm":[300_000,200_000,300_000],"expected_revision":rev})).unwrap();
+    let board = view(&s);
+    let middle = board.tracks().iter().find(|track| track.width_nm == 200_000).unwrap().id.to_string();
+    let drc = board.check_design(board.effective_rules().values);
+    assert!(drc.violations.iter().any(|v| v.kind == Kind::Clearance && v.items.contains(&middle)));
+    assert!(!drc.violations.iter().any(|v| v.kind == Kind::Short && v.items.contains(&middle)));
+    assert_eq!(s.revision(), rev + 1);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Failed neck-down attempts stay inside one eighth of the remaining budget (capped at 128)
+/// and skip completely on tighter budgets so ordinary detours are not starved.
+#[test]
+fn failed_neck_down_caps_budget_and_preserves_tight_detour() {
+    let s = neck_down_board(200_000, 25_001);
+    let q = query(&s);
+    let mut req = request(&s, p(0, -3_000_000), p(0, 3_000_000));
+    req.width_nm = 300_000;
+
+    // On a tight budget where the 1/8 allowance cannot fit neck-down's worst-case probes,
+    // neck-down is skipped with zero spend and ordinary walkaround reaches the target.
+    let tight = s.plan_route(&q, &req, 100, &|| false).unwrap();
+    assert_eq!(tight.outcome, Outcome::Reached, "{tight:?}");
+    assert!(tight.narrowed.is_none());
+    let at_exact = s.plan_route(&q, &req, tight.probes, &|| false).unwrap();
+    assert_eq!(at_exact.outcome, Outcome::Reached, "{at_exact:?}");
+    assert!(at_exact.narrowed.is_none());
+    assert_eq!(at_exact.probes, tight.probes);
+
+    // On a larger budget where neck-down runs and fails, its extra probes stay within
+    // min((budget - 1) / 8, 128) and ordinary walkaround still reaches the target.
+    let budget = 500;
+    let allowance = ((budget - 1) / 8).min(128);
+    let ample = s.plan_route(&q, &req, budget, &|| false).unwrap();
+    assert_eq!(ample.outcome, Outcome::Reached, "{ample:?}");
+    assert!(ample.narrowed.is_none());
+    assert!(ample.probes <= budget);
+    assert!(ample.probes <= tight.probes + allowance, "ample={} tight={} allowance={}", ample.probes, tight.probes, allowance);
+}
+
+/// A still-legal previous path is checked and kept before trying neck-down, preserving
+/// full-width detours and avoiding an extra probe before previous-path confirmation.
+#[test]
+fn legal_previous_path_wins_before_neck_down() {
+    let s = neck_down_board(200_000, 25_000);
+    let q = query(&s);
+    let (from, to) = (p(0, -3_000_000), p(0, 3_000_000));
+    let detour = vec![from, p(-5_000_000, -3_000_000), p(-5_000_000, 3_000_000), to];
+    let mut req = request(&s, from, to);
+    req.width_nm = 300_000;
+    req.previous = detour.clone();
+    let kept = s.plan_route(&q, &req, DEFAULT_BUDGET, &|| false).unwrap();
+    assert_eq!(kept.outcome, Outcome::Reached, "{kept:?}");
+    assert!(kept.narrowed.is_none());
+    assert_eq!(kept.points, detour);
+
+    // A 60-vertex straight previous path on a clear board fits in exactly 60 probes
+    // (1 head probe + 59 leg probes) without spending an extra neck-down probe first.
+    let mut clear = Session::default();
+    clear.apply("project.new", &json!({"create_board":true})).unwrap();
+    add(&mut clear, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    let board = view(&clear).target.board;
+    add(
+        &mut clear,
+        crate::SET_RULES,
+        json!({"board":board,"rules":crate::board::rules::Values {
+            min_track_width_nm: 200_000, preferred_track_width_nm: 300_000, ..Default::default()
+        }}),
+    );
+    let previous: Vec<_> = (0..60).map(|i| p(0, i * 100_000)).collect();
+    let mut straight = request(&clear, *previous.first().unwrap(), *previous.last().unwrap());
+    straight.width_nm = 300_000;
+    straight.previous = previous.clone();
+    let reused = clear.plan_route(&query(&clear), &straight, 60, &|| false).unwrap();
+    assert_eq!(reused.outcome, Outcome::Reached, "{reused:?}");
+    assert!(reused.narrowed.is_none());
+    assert_eq!(reused.points, previous);
+    assert_eq!(reused.probes, 60);
+}
+
+/// A continuation whose fixed prefix is narrower than the connected net's class minimum
+/// cannot be reported as Reached by either neck-down or ordinary walkaround fallback.
+#[test]
+fn fixed_prefix_narrower_than_class_minimum_is_rejected_by_neck_down_and_fallback() {
+    // Case 1: origin sits on the classed net (min 220_000) with a 200_000 nm fixed prefix.
+    // Planning rejects it; raising the fixed prefix to 220_000 nm restores neck-down.
+    let (mut fixture, from, to) = classed_neck_down_board(150_000, 15_000, 220_000, 15_000, None);
+    let layer = copper_layers(&fixture)[0];
+    let head = p(0, -1_400_000);
+    let mut req = request(&fixture, head, to);
+    req.width_nm = 300_000;
+    req.origin = Some((from, layer));
+    req.fixed = vec![FixedCopper::Segment { start: from, end: head, layer, width_nm: 200_000 }];
+    let rejected = fixture.plan_route(&query(&fixture), &req, DEFAULT_BUDGET, &|| false).unwrap();
+    assert_ne!(rejected.outcome, Outcome::Reached, "{rejected:?}");
+    assert!(rejected.narrowed.is_none());
+
+    req.fixed = vec![FixedCopper::Segment { start: from, end: head, layer, width_nm: 220_000 }];
+    let ok = fixture.plan_route(&query(&fixture), &req, DEFAULT_BUDGET, &|| false).unwrap();
+    assert_eq!(ok.outcome, Outcome::Reached, "{ok:?}");
+    assert_eq!(ok.narrowed, Some(NarrowedLeg { index: 1, width_nm: 220_000 }));
+    let mut ok_points = vec![from];
+    ok_points.extend_from_slice(&ok.points);
+    fixture
+        .execute(
+            ADD_TRACKS,
+            &json!({
+                "layer": layer,
+                "points": ok_points,
+                "segment_widths_nm": [220_000, 300_000, 220_000, 300_000],
+                "expected_revision": fixture.revision()
+            }),
+        )
+        .unwrap();
+
+    // Case 2: origin and head start in free space (legal under board minimum 150_000) and only
+    // contact the classed net (min 220_000) at the target pad boundary. Neither neck-down nor
+    // ordinary walkaround may report Reached with a 200_000 nm fixed prefix; raising the prefix
+    // to 220_000 nm restores neck-down and commits cleanly.
+    let (mut s, _, pad_center) = classed_neck_down_board(150_000, 0, 220_000, 0, None);
+    let layer = copper_layers(&s)[0];
+    let bottom_edge_y = view(&s)
+        .footprints()
+        .flat_map(|fp| fp.pads)
+        .find(|pad| pad.center == pad_center)
+        .unwrap()
+        .copper
+        .unwrap()
+        .iter()
+        .map(|pt| pt.y_nm)
+        .min()
+        .unwrap();
+    let tangent_to = p(0, bottom_edge_y - 150_000);
+    let origin = p(0, -1_800_000);
+    let head = p(0, -1_400_000);
+    let mut continuation = request(&s, head, tangent_to);
+    continuation.width_nm = 300_000;
+    continuation.origin = Some((origin, layer));
+    continuation.fixed = vec![FixedCopper::Segment { start: origin, end: head, layer, width_nm: 200_000 }];
+    let blocked = s.plan_route(&query(&s), &continuation, DEFAULT_BUDGET, &|| false).unwrap();
+    assert!(!blocked.start_blocked, "{blocked:?}");
+    assert_ne!(blocked.outcome, Outcome::Reached, "{blocked:?}");
+    assert!(blocked.narrowed.is_none());
+
+    continuation.fixed = vec![FixedCopper::Segment { start: origin, end: head, layer, width_nm: 220_000 }];
+    let reached = s.plan_route(&query(&s), &continuation, DEFAULT_BUDGET, &|| false).unwrap();
+    assert_eq!(reached.outcome, Outcome::Reached, "{reached:?}");
+    assert_eq!(reached.narrowed, Some(NarrowedLeg { index: 1, width_nm: 220_000 }));
+    let mut points = vec![origin];
+    points.extend_from_slice(&reached.points);
+    assert!(
+        s.execute(
+            ADD_TRACKS,
+            &json!({
+                "layer": layer,
+                "points": points,
+                "segment_widths_nm": [200_000, 300_000, 220_000, 300_000],
+                "expected_revision": s.revision()
+            }),
+        )
+        .is_err()
+    );
+    s.execute(
+        ADD_TRACKS,
+        &json!({
+            "layer": layer,
+            "points": points,
+            "segment_widths_nm": [220_000, 300_000, 220_000, 300_000],
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+}
+
+/// Fixed-prefix copper contacts (including interior segment contacts and joined vias) enter the
+/// middle-leg class-minimum lookup, reject net conflicts, and never grant starting-contact
+/// clearance exemptions to a free-space pickup.
+#[test]
+fn neck_down_includes_fixed_prefix_contacts_without_broadening_clearance_exemptions() {
+    // Case 1: origin and all three provisional legs sit in free space; a classed pad (min 220_000)
+    // touches only the interior of the 300_000 nm fixed-prefix segment. Middle leg must use
+    // 220_000 (not board min 150_000) and commit cleanly.
+    let (mut s, _, _) = classed_neck_down_board(150_000, 15_000, 220_000, 15_000, None);
+    let front = copper_layers(&s)[0];
+    let (origin, mid, head, to) = (p(0, -4_500_000), p(0, -3_000_000), p(0, -1_400_000), p(0, 1_400_000));
+    let mut req = request(&s, head, to);
+    req.width_nm = 300_000;
+    req.origin = Some((origin, front));
+    req.fixed = vec![FixedCopper::Segment { start: origin, end: head, layer: front, width_nm: 300_000 }];
+    let plan = s.plan_route(&query(&s), &req, DEFAULT_BUDGET, &|| false).unwrap();
+    assert_eq!(plan.outcome, Outcome::Reached, "{plan:?}");
+    assert_eq!(plan.narrowed, Some(NarrowedLeg { index: 1, width_nm: 220_000 }));
+    let mut points = vec![origin];
+    points.extend_from_slice(&plan.points);
+    assert!(
+        s.execute(
+            ADD_TRACKS,
+            &json!({
+                "layer": front,
+                "points": points,
+                "segment_widths_nm": [300_000, 300_000, 150_000, 300_000],
+                "expected_revision": s.revision()
+            }),
+        )
+        .is_err()
+    );
+    s.execute(
+        ADD_TRACKS,
+        &json!({
+            "layer": front,
+            "points": points,
+            "segment_widths_nm": [300_000, 300_000, 220_000, 300_000],
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    let drc = view(&s).check_design(view(&s).effective_rules().values);
+    assert!(!drc.violations.iter().any(|v| matches!(v.kind, Kind::TrackWidth | Kind::Clearance | Kind::Short)), "{drc:?}");
+
+    // Case 2: a multi-layer fixed prefix on back copper touches the front classed pad only through
+    // a joined fixed via at `mid`, transitioning back to front copper via a fixed via at `head`.
+    let (s_via, _, _) = classed_neck_down_board(150_000, 15_000, 220_000, 15_000, None);
+    let via_layers = copper_layers(&s_via);
+    let (via_front, via_back) = (via_layers[0], via_layers[1]);
+    let mut via_req = request(&s_via, head, to);
+    via_req.width_nm = 300_000;
+    via_req.layer = via_front;
+    via_req.origin = Some((origin, via_back));
+    via_req.fixed = vec![
+        FixedCopper::Segment { start: origin, end: mid, layer: via_back, width_nm: 300_000 },
+        FixedCopper::Segment { start: mid, end: head, layer: via_back, width_nm: 300_000 },
+        FixedCopper::Via { at: mid, diameter_nm: 600_000 },
+        FixedCopper::Via { at: head, diameter_nm: 600_000 },
+    ];
+    let via_plan = s_via.plan_route(&query(&s_via), &via_req, DEFAULT_BUDGET, &|| false).unwrap();
+    assert_eq!(via_plan.outcome, Outcome::Reached, "{via_plan:?}");
+    assert_eq!(via_plan.narrowed, Some(NarrowedLeg { index: 1, width_nm: 220_000 }));
+
+    // Case 2b: the same multi-layer prefix with a single unsplit back-layer segment passing over
+    // the fixed via at `mid` (and also with an off-centerline fixed via tangent to the segment)
+    // must still include that via in the class-minimum lookup; a disjoint via must not.
+    for via_at in [mid, p(450_000, -3_000_000)] {
+        via_req.fixed = vec![
+            FixedCopper::Segment { start: origin, end: head, layer: via_back, width_nm: 300_000 },
+            FixedCopper::Via { at: via_at, diameter_nm: 600_000 },
+            FixedCopper::Via { at: head, diameter_nm: 600_000 },
+        ];
+        let unsplit_plan = s_via.plan_route(&query(&s_via), &via_req, DEFAULT_BUDGET, &|| false).unwrap();
+        assert_eq!(unsplit_plan.outcome, Outcome::Reached, "{unsplit_plan:?}");
+        assert_eq!(unsplit_plan.narrowed, Some(NarrowedLeg { index: 1, width_nm: 220_000 }));
+    }
+    via_req.fixed = vec![
+        FixedCopper::Segment { start: origin, end: head, layer: via_back, width_nm: 300_000 },
+        FixedCopper::Via { at: p(0, 3_000_000), diameter_nm: 600_000 },
+        FixedCopper::Via { at: head, diameter_nm: 600_000 },
+    ];
+    let disjoint_plan = s_via.plan_route(&query(&s_via), &via_req, DEFAULT_BUDGET, &|| false).unwrap();
+    assert_eq!(disjoint_plan.outcome, Outcome::Reached, "{disjoint_plan:?}");
+    assert_eq!(disjoint_plan.narrowed, Some(NarrowedLeg { index: 1, width_nm: 150_000 }));
+
+    // Case 3: pickup on one net while the fixed-prefix interior crosses a different net must
+    // reject neck-down rather than sizing to board minimum.
+    let (s_conflict, _, _) = classed_neck_down_board(150_000, 15_000, 220_000, 15_000, Some(15_000));
+    let conflict_layer = copper_layers(&s_conflict)[0];
+    let other_net_pad = p(2_550_000, 0);
+    let mut conflict_req = request(&s_conflict, head, to);
+    conflict_req.width_nm = 300_000;
+    conflict_req.origin = Some((other_net_pad, conflict_layer));
+    conflict_req.fixed = vec![
+        FixedCopper::Segment { start: other_net_pad, end: origin, layer: conflict_layer, width_nm: 300_000 },
+        FixedCopper::Segment { start: origin, end: head, layer: conflict_layer, width_nm: 300_000 },
+    ];
+    let conflict_plan = s_conflict.plan_route(&query(&s_conflict), &conflict_req, DEFAULT_BUDGET, &|| false).unwrap();
+    assert!(conflict_plan.narrowed.is_none(), "{conflict_plan:?}");
+
+    // Case 4: starting-contact clearance exemptions stay separate from the fixed-prefix net union.
+    // Both gap pads share the classed net touched by the fixed-prefix interior, while pickup is in
+    // free space. At 25_000 nm clearance, a 220_000 nm leg leaves only 15_000 nm to each pad and
+    // must be rejected (no same-net exemption); at 15_000 nm clearance it fits and narrows to 220_000.
+    for (clearance_nm, expect_narrowed) in [(25_000, false), (15_000, true)] {
+        let mut s_same = Session::default();
+        s_same.apply("project.new", &json!({"create_board":true})).unwrap();
+        let mut symbols = Vec::new();
+        for (i, (x, y)) in [(-1_575_000, 0), (1_575_000, 0), (-975_000, -3_000_000)].into_iter().enumerate() {
+            add(&mut s_same, crate::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":(i as i64) * 10_160_000}));
+            let symbol = s_same.project().unwrap().symbols().last().unwrap().id();
+            add(
+                &mut s_same,
+                crate::PLACE_FOOTPRINT,
+                json!({"symbol":symbol,"definition":"resistor-0805","mapping":{"1":"1","2":"2"},"x_nm":x,"y_nm":y}),
+            );
+            symbols.push(symbol);
+        }
+        add(&mut s_same, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"2"},"to":{"symbol":symbols[2],"terminal":"2"}}));
+        add(&mut s_same, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[1],"terminal":"1"},"to":{"symbol":symbols[2],"terminal":"2"}}));
+        add(&mut s_same, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+        add(&mut s_same, crate::board::update::INITIALIZE_BASELINE, json!({}));
+        let board = view(&s_same).target.board;
+        add(
+            &mut s_same,
+            crate::SET_RULES,
+            json!({"board":board,"rules":crate::board::rules::Values {
+                clearance_nm, min_track_width_nm: 150_000, preferred_track_width_nm: 300_000, ..Default::default()
+            }}),
+        );
+        let fp = view(&s_same).footprints().find(|fp| fp.pads.iter().any(|pad| pad.number == "2" && pad.center == mid)).unwrap().id;
+        let target_net = view(&s_same).net_class_target_for_copper(&format!("{fp}:2")).unwrap().unwrap();
+        add(
+            &mut s_same,
+            crate::net_classes::CREATE,
+            json!({"name":"Route class","rules":{"clearance_nm":clearance_nm,"min_track_width_nm":220_000,"preferred_track_width_nm":300_000}}),
+        );
+        let class_id = s_same.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "Route class").unwrap().id;
+        add(&mut s_same, crate::nets::SET_CLASSES, json!({"target":target_net,"classes":[class_id]}));
+        let same_layer = copper_layers(&s_same)[0];
+        let mut same_req = request(&s_same, head, to);
+        same_req.width_nm = 300_000;
+        same_req.origin = Some((origin, same_layer));
+        same_req.fixed = vec![FixedCopper::Segment { start: origin, end: head, layer: same_layer, width_nm: 300_000 }];
+        let same_plan = s_same.plan_route(&query(&s_same), &same_req, DEFAULT_BUDGET, &|| false).unwrap();
+        if expect_narrowed {
+            assert_eq!(same_plan.outcome, Outcome::Reached, "{same_plan:?}");
+            assert_eq!(same_plan.narrowed, Some(NarrowedLeg { index: 1, width_nm: 220_000 }));
+        } else {
+            assert!(same_plan.narrowed.is_none(), "{same_plan:?}");
+        }
+    }
+
+    // Case 5: when both board and class minimums are below MIN_WIDTH_NM, neck-down floors the
+    // middle leg at MIN_WIDTH_NM rather than zero.
+    let s_floor = neck_down_board(0, 100_000);
+    let mut floor_req = request(&s_floor, p(0, -3_000_000), p(0, 3_000_000));
+    floor_req.width_nm = 300_000;
+    let floor_plan = s_floor.plan_route(&query(&s_floor), &floor_req, DEFAULT_BUDGET, &|| false).unwrap();
+    assert_eq!(floor_plan.outcome, Outcome::Reached, "{floor_plan:?}");
+    assert_eq!(floor_plan.narrowed, Some(NarrowedLeg { index: 1, width_nm: crate::board::track::MIN_WIDTH_NM }));
+
+    // Case 6: when a connected net class specifies a minimum below the board minimum, the
+    // resulting minimum width stays at the board minimum and rejects any narrower fixed prefix.
+    let (s_board_min, _, _) = classed_neck_down_board(220_000, 15_000, 150_000, 15_000, None);
+    let board_min_layer = copper_layers(&s_board_min)[0];
+    let mut board_min_req = request(&s_board_min, head, to);
+    board_min_req.width_nm = 300_000;
+    board_min_req.origin = Some((origin, board_min_layer));
+    board_min_req.fixed = vec![FixedCopper::Segment { start: origin, end: head, layer: board_min_layer, width_nm: 200_000 }];
+    let rejected = s_board_min.plan_route(&query(&s_board_min), &board_min_req, DEFAULT_BUDGET, &|| false).unwrap();
+    assert!(rejected.narrowed.is_none(), "{rejected:?}");
+    assert_ne!(rejected.outcome, Outcome::Reached, "{rejected:?}");
+    board_min_req.fixed = vec![FixedCopper::Segment { start: origin, end: head, layer: board_min_layer, width_nm: 220_000 }];
+    let accepted = s_board_min.plan_route(&query(&s_board_min), &board_min_req, DEFAULT_BUDGET, &|| false).unwrap();
+    assert_eq!(accepted.outcome, Outcome::Reached, "{accepted:?}");
+    assert_eq!(accepted.narrowed, Some(NarrowedLeg { index: 1, width_nm: 220_000 }));
 }
 
 /// A command-created 0805 pair and connected rails matching the pad-gap walkaround report.

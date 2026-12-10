@@ -26,6 +26,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | MOVE_TRACKS
             | RESHAPE_TRACKS
             | REPLACE_TRACK_PATH
+            | super::tune::TUNE_TRACK_LENGTH
             | SET_TRACK_WIDTH
             | SET_VIA_SIZE
             | DELETE_TRACKS
@@ -79,6 +80,8 @@ pub fn can_prepare_copper_edit(command: &str, params: &Value) -> bool {
 #[derive(Default)]
 struct BaseProjection {
     next: usize,
+    /// The accepted terminal index, built on the first projection batch and kept for the rest.
+    projection: crate::board::view::ProjectionIndex,
     lands: Vec<Land>,
     ready: Option<Arc<Vec<Land>>>,
 }
@@ -231,6 +234,8 @@ pub struct CopperEditJob {
     moved_footprints: BTreeSet<String>,
     carry: Option<CarryPass>,
     pitch_next: usize,
+    /// The candidate's accepted terminal index, built on the first pitch batch and kept for the rest.
+    pitch_projection: crate::board::view::ProjectionIndex,
     pitch_lands: Vec<Land>,
     lands: Option<Arc<Vec<Land>>>,
     builder: Option<IslandBuilder>,
@@ -261,12 +266,16 @@ pub struct CopperEditJob {
     contact_check: Option<super::replace_path::ContactCheck>,
     replacement_geometry: Option<Arc<crate::board::clearance::BoardGeometry>>,
     replacement_validation: Option<replacements::Validation>,
+    first_segment_width_nm: Option<i64>,
     class_rules: Option<crate::board::class_rules::Context>,
     /// The candidate's circular arcs were validated by [`CopperEditJob::advance_arc_route`].
     arc_checked: bool,
     inspect_vias: bool,
     inspection_copper: Option<Copper>,
     via_inspection: Option<crate::board::via_nets::RoutedInspection>,
+    /// A length tuning's report, set once [`super::tune::plan`] has turned the job into its
+    /// path replacement; the replacement's report is wrapped in it when the job finishes.
+    tune: Option<Value>,
 }
 
 /// A cooperative browser job runs on the editor thread. Refuse active intents before
@@ -372,6 +381,9 @@ impl Session {
         }
         self.validate_copper_admission(command, params)?;
         self.check_revision(params)?;
+        if command == ADD_TRACKS && params.get("segment_widths_nm").is_some() && params.get("expected_revision").is_none() {
+            return Err(CommandError::InvalidParams("Segment widths require expected_revision.".into()));
+        }
         if params["allow_copper_collisions"].as_bool() == Some(true) && (command != RESHAPE_TRACKS || params["mode"].as_str() != Some("highlight")) {
             return Err(CommandError::InvalidParams("Copper collision warnings require a connected Highlight collisions drag.".into()));
         }
@@ -420,6 +432,7 @@ impl Session {
             moved_footprints: BTreeSet::new(),
             carry: None,
             pitch_next: 0,
+            pitch_projection: Default::default(),
             pitch_lands: Vec::new(),
             lands: None,
             builder: None,
@@ -448,11 +461,13 @@ impl Session {
             contact_check: None,
             replacement_geometry: None,
             replacement_validation: None,
+            first_segment_width_nm: None,
             class_rules: None,
             arc_checked: false,
             inspect_vias: false,
             inspection_copper: None,
             via_inspection: None,
+            tune: None,
         }
     }
     /// Prepare one existing copper command without adopting any authored state. Headless callers
@@ -544,6 +559,16 @@ impl CopperEditJob {
     /// before the result so committing it changes no board, revision or history.
     fn is_replacement_dry_run(&self) -> bool {
         self.command == REPLACE_TRACK_PATH && self.params["dry_run"].as_bool() == Some(true)
+    }
+
+    /// Take the finished report, wrapped in the tune's envelope when this job is a planned
+    /// length tuning (see [`super::tune::wrap_report`]).
+    fn take_report(&mut self) -> Option<Value> {
+        let report = self.report.take();
+        match self.tune.take() {
+            Some(tune) => Some(super::tune::wrap_report(tune, report)),
+            None => report,
+        }
     }
 
     /// The session settings this job was made with, for a follow-up job of the same edit.
@@ -856,7 +881,7 @@ impl CopperEditJob {
             command: self.command,
             params: self.params.clone(),
             class_rules: self.class_rules.take(),
-            report: self.report.take(),
+            report: self.take_report(),
             via_inspection: self.via_inspection.take(),
             created: self.created.take(),
             checked_arcs: self.arc_checked,
@@ -938,6 +963,15 @@ impl CopperEditJob {
     /// Shared native/browser phases use exactly the synchronous command's geometry and short policy.
     /// Added tracks and vias are refused first when they enter a footprint rule area forbidding them.
     fn advance(&mut self, budget: usize) -> Result<bool, CommandError> {
+        // A length tuning plans on this worker against the captured snapshot, then continues as
+        // the path replacement it plans, yielding in between.
+        if self.command == super::tune::TUNE_TRACK_LENGTH {
+            let plan = super::tune::plan(&self.context.source, &self.params)?;
+            self.command = REPLACE_TRACK_PATH;
+            self.params = Arc::new(plan.replace);
+            self.tune = Some(plan.report);
+            return Ok(false);
+        }
         if self.command == unroute::UNROUTE_CONNECTION && self.phase == 0 {
             return self.advance_unroute(budget);
         }
@@ -984,7 +1018,7 @@ impl CopperEditJob {
                 if self.command == ADD_TRACKS {
                     self.displacements = replacements::Changes::from_params(&self.params)?;
                 }
-                let CandidateEdit { candidate, added, route, replacements, report, contact_check, created } =
+                let CandidateEdit { candidate, added, route, replacements, report, first_segment_width_nm, contact_check, created } =
                     edit_candidate(&self.context.source.snapshot, self.command, &self.params, self.displacements.as_ref())?;
                 self.created = created;
                 self.added = added;
@@ -992,6 +1026,7 @@ impl CopperEditJob {
                 self.report = report;
                 self.contact_check = contact_check;
                 self.replacement_origins = replacements;
+                self.first_segment_width_nm = first_segment_width_nm;
                 self.candidate = candidate.map(Arc::new);
                 if matches!(self.command, ADD_TRACKS | ADD_VIA | ADD_VIA_ARRAY | REPLACE_TRACK_PATH)
                     && let Some(candidate) = &self.candidate
@@ -1032,7 +1067,7 @@ impl CopperEditJob {
                 let view = candidate.board_view(self.context.source.target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
                 let next = self.pitch_next;
                 let count = budget.min(32);
-                self.pitch_lands.extend(lands_from_footprints(view.footprints_range(next, count)));
+                self.pitch_lands.extend(lands_from_footprints(view.footprints_batch(&mut self.pitch_projection, next, count)));
                 self.pitch_next = next.saturating_add(count);
                 if self.pitch_next < candidate.board.footprints.len() {
                     return Ok(false);
@@ -1053,7 +1088,8 @@ impl CopperEditJob {
                 if base.ready.is_none() {
                     let next = base.next;
                     let count = budget.min(32);
-                    base.lands.extend(lands_from_footprints(view.footprints_range(next, count)));
+                    let projected = lands_from_footprints(view.footprints_batch(&mut base.projection, next, count));
+                    base.lands.extend(projected);
                     base.next = base.next.saturating_add(count);
                     if base.next < source.snapshot.board.footprints.len() {
                         return Ok(false);
@@ -1414,9 +1450,12 @@ impl CopperEditJob {
                     let validation = replacements::Validation::new(
                         self.context.source.clone(),
                         self.context.replacement_source.clone(),
-                        geometry,
-                        origins,
-                        self.added.clone(),
+                        replacements::CandidateGeometry {
+                            geometry,
+                            origins,
+                            changed: self.added.clone(),
+                            first_segment_width_nm: self.first_segment_width_nm,
+                        },
                         &self.params,
                         self.displacements.as_ref().ok_or_else(|| CommandError::Unavailable("Missing compound displacements.".into()))?,
                     )?;
@@ -1531,7 +1570,7 @@ impl CopperEditJob {
                     command: self.command,
                     params: self.params.clone(),
                     class_rules: finalize.class_rules,
-                    report: self.report.take(),
+                    report: self.take_report(),
                     via_inspection,
                     created: self.created.take(),
                     checked_arcs: false,

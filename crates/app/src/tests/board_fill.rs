@@ -123,7 +123,7 @@ fn poured_triangles(h: &Harness<'_, PcbApp>) -> usize {
     let canvas = h.get_by_label("PCB canvas").rect();
     let project = h.state().session.project().unwrap();
     let view = project.board_view(project.board_target().unwrap()).unwrap();
-    let layer = view.layers().into_iter().find(|layer| layer.id == view.zones()[0].layer).unwrap();
+    let layer = view.layers().into_iter().find(|layer| layer.id == view.zones()[0].layers[0]).unwrap();
     let ink = h.state().board_appearance.color(view, &layer).gamma_multiply(0.32);
     h.output()
         .shapes
