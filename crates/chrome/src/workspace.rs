@@ -975,7 +975,8 @@ pub fn tree_row(ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>) -> TreeResponse {
 /// host paints the PCBcraft glyph in the row's icon slot, which stays reserved without a glyph
 /// so labels line up. The arrow is also a labelled disclosure ("Expand …" or "Collapse …");
 /// clicking it folds without clicking the row, and Left/Right fold a focused row. With a
-/// `handle`, the row is published as `handle` and its disclosure as `handle:fold`. Editable
+/// `handle`, the row is published as `handle` and its disclosure as `handle:fold`; a folding
+/// row's handle starts right of the arrow, so a named click on its centre never folds. Editable
 /// layer swatches are not supported; Layers keeps [`tree_row`].
 pub fn browser_row(ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, handle: Option<String>) -> TreeResponse {
     let t = Tokens::get();

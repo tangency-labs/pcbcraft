@@ -69,6 +69,7 @@ fn card_headers_keep_grips_near_the_edge_without_hover_fill() {
 /// background unchanged and tooltip-free while hovered; only the disclosure names its action.
 #[test]
 fn browser_headers_have_one_action_tooltip_and_no_hover_fill() {
+    /// Count the text shapes in the last frame whose whole text is `text`.
     fn painted(h: &Harness<'_, PcbApp>, text: &str) -> usize {
         h.output().shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == text)).count()
     }

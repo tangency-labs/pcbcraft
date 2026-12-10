@@ -776,11 +776,12 @@ selects and centers within its workspace; **Show in…** in its context menu ope
 it explicitly in another workspace. A net row selects one of its wires. With one view open, the document path and count
 sit directly on the canvas beside the Browser, without a tab strip.
 Split views have one closable header above each canvas showing its document path, such as
-**Power controller › Main**. Click the Browser's title to fold it. Browsing never changes the
+**Power controller › Main**. The chevron at the right of the Browser's header folds it.
+With a Browser row focused, the Left and Right arrow keys fold and unfold it. Browsing never changes the
 project, and the canvas keeps its full size; **Fit** keeps the drawing clear of
 the Browser. The ribbon's **View** tab shows or hides the Browser and Net Inspector,
-opens the Parts Catalog, and fits the view. The Net Inspector uses the same
-collapsible card and tree rows as the Browser, with expandable named nets, their
+opens the Parts Catalog, and fits the view. The Net Inspector is also a
+collapsible card of tree rows; click its title to fold it. It has expandable named nets, their
 individual pins and a separate unconnected-pin section. Search filters nets or
 pins; inspecting them does not change the project. Each ribbon group's caption, such as
 **Place ⌄**, opens a menu of the same actions.
