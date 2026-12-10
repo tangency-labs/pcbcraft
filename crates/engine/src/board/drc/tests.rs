@@ -26,6 +26,12 @@ fn count(report: &Report, kind: Kind) -> usize {
     report.counts.get(&kind).copied().unwrap_or(0)
 }
 
+/// The findings that name at least one board item, leaving out board-wide findings that name
+/// none (such as connections that could not be checked on a board without accepted connectivity).
+fn item_findings(report: &Report) -> Vec<&Violation> {
+    report.violations.iter().filter(|violation| !violation.items.is_empty()).collect()
+}
+
 /// The two pad centers of a footprint whose pads are on two different accepted nets.
 fn two_net_pads(s: &Session) -> (Point, Point) {
     let f = view(s).footprints().find(|f| f.pads.iter().all(|p| p.net.is_some()) && f.pads[0].net != f.pads[1].net).unwrap();
@@ -980,8 +986,10 @@ fn rounded_rectangle_arc_pad_edge_clearance_and_round_trip() {
     for report in [check(&s), job_report(&s)] {
         assert_eq!(count(&report, Kind::EdgeClearance), 1, "{report:#?}");
         assert_eq!(count(&report, Kind::OutsideBoard), 0, "{report:#?}");
-        assert_eq!(report.total, 1, "{report:#?}");
-        let finding = &report.violations[0];
+        let found = item_findings(&report);
+        assert_eq!(found.len(), 1, "{report:#?}");
+        let finding = found[0];
+        assert_eq!(finding.kind, Kind::EdgeClearance);
         assert_eq!(finding.items, vec![pad_item.clone()]);
         assert_eq!(finding.message, "Copper is 0.290 mm from the board edge, below the 0.300 mm rule");
         assert_eq!(finding.at, Point { x_nm: 38_713_000, y_nm: 716_000 });
@@ -1002,7 +1010,7 @@ fn rounded_rectangle_arc_pad_edge_clearance_and_round_trip() {
     for report in [check(&s), job_report(&s)] {
         assert_eq!(count(&report, Kind::EdgeClearance), 0, "{report:#?}");
         assert_eq!(count(&report, Kind::OutsideBoard), 0, "{report:#?}");
-        assert_eq!(report.total, 0, "{report:#?}");
+        assert!(item_findings(&report).is_empty(), "{report:#?}");
     }
 }
 
@@ -1036,7 +1044,10 @@ fn sharp_rectangular_pad_distinguishes_arc_tangency_from_interior_crossing() {
     for report in [check(&s), job_report(&s)] {
         assert_eq!(count(&report, Kind::OutsideBoard), 0, "{report:#?}");
         assert_eq!(count(&report, Kind::EdgeClearance), 1, "{report:#?}");
-        let finding = &report.violations[0];
+        let found = item_findings(&report);
+        assert_eq!(found.len(), 1, "{report:#?}");
+        let finding = found[0];
+        assert_eq!(finding.kind, Kind::EdgeClearance);
         assert_eq!(finding.items, vec![pad_item.clone()]);
         assert_eq!(finding.message, "Copper is 0.000 mm from the board edge, below the 0.300 mm rule");
         assert_eq!(finding.at, Point { x_nm: 25_000_000, y_nm: 15_000_000 });
@@ -1056,7 +1067,10 @@ fn sharp_rectangular_pad_distinguishes_arc_tangency_from_interior_crossing() {
     for report in [check(&s), job_report(&s)] {
         assert_eq!(count(&report, Kind::OutsideBoard), 0, "{report:#?}");
         assert_eq!(count(&report, Kind::EdgeClearance), 1, "{report:#?}");
-        let finding = &report.violations[0];
+        let found = item_findings(&report);
+        assert_eq!(found.len(), 1, "{report:#?}");
+        let finding = found[0];
+        assert_eq!(finding.kind, Kind::EdgeClearance);
         assert_eq!(finding.items, vec![pad_item.clone()]);
         assert_eq!(finding.message, "Copper crosses the Board Outline");
         assert_eq!(finding.at.x_nm, 24_900_000);
@@ -1065,7 +1079,9 @@ fn sharp_rectangular_pad_distinguishes_arc_tangency_from_interior_crossing() {
     let zero_crossing = view(&s).check_design(Rules { edge_clearance_nm: 0, ..Rules::default() });
     assert_eq!(count(&zero_crossing, Kind::OutsideBoard), 0, "{zero_crossing:#?}");
     assert_eq!(count(&zero_crossing, Kind::EdgeClearance), 1, "{zero_crossing:#?}");
-    assert_eq!(zero_crossing.violations[0].message, "Copper crosses the Board Outline");
+    let found = item_findings(&zero_crossing);
+    assert_eq!(found.len(), 1, "{zero_crossing:#?}");
+    assert_eq!((found[0].kind, found[0].message.as_str()), (Kind::EdgeClearance, "Copper crosses the Board Outline"));
 }
 
 /// Circular copper arcs are checked analytically against curved Board Outline edges (both sync
