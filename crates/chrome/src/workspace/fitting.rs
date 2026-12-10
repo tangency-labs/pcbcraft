@@ -810,7 +810,6 @@ mod tests {
         let recipe = tool("Output Setup", "Generate output recipe Output Setup");
         let entries = [Entry::group("Fabrication", &[setup], &[("recipe:first", recipe), ("recipe:second", recipe)])];
         for width in [600.0, 40.0] {
-            egui::Popup::open_id(&ctx, menu_id("Fabrication"));
             let mut output = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 400.0))), ..Default::default() },
                 |ui| {
@@ -825,18 +824,13 @@ mod tests {
             let targets = crate::automation::targets(&ctx);
             let folded = crate::automation::folded(&ctx, &targets);
             let named = |name: &str| targets.iter().filter(|t| t.name == name).count() + folded.iter().filter(|f| f.name == name).count();
-            // With the drop-down open the entries are visible rows; otherwise they are folded.
+            // Menu-only entries are reached as folded commands named by their keys at every width;
+            // their drop-down rows are covered by `named_menu_items_publish_distinct_handles_for_duplicate_labels`.
             for key in ["recipe:first", "recipe:second"] {
                 let command = format!("toolbar:Fabrication:{key}");
                 assert_eq!(named(&command), 1, "width {width}: {command} named once: {targets:?} {folded:?}");
             }
             assert_eq!(named("toolbar:Fabrication:Output Setup"), 1, "width {width}: only the button carries its label: {targets:?} {folded:?}");
-            if width > 100.0 {
-                for key in ["Output Setup", "recipe:first", "recipe:second"] {
-                    let row = format!("toolbar:Fabrication:menu:{key}");
-                    assert_eq!(targets.iter().filter(|t| t.name == row).count(), 1, "{row} published once: {targets:?}");
-                }
-            }
         }
     }
 }
