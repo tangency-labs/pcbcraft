@@ -4484,7 +4484,10 @@ fn routing_a_differential_pair_matches_over_headless_and_live() {
         .unwrap()
         .layers()
         .into_iter()
-        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+        .find(|layer| {
+            layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper
+                && layer.side == Some(pcbcraft_engine::board::setup::Side::Front)
+        })
         .unwrap()
         .id;
     let snapshot = setup.snapshot().unwrap();
