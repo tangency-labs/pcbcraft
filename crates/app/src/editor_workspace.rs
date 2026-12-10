@@ -1234,7 +1234,11 @@ impl EditorViews {
         if id != source {
             self.suspend();
         }
-        self.bind_main();
+        // Keep the painting host: a detached window that opens a sheet stays bound, so the
+        // outer host restore still exchanges its panels with the main window.
+        if let Some(host) = self.hosts.get(&self.host) {
+            self.bind(host.focused);
+        }
         Some(id)
     }
 

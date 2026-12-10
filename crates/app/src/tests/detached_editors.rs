@@ -2902,3 +2902,25 @@ fn chamfer_dialog_renders_in_detached_board_window() {
     assert!(h.query_by_label("Chamfer Outline Corners").is_none(), "dialog must not render in main libraries host");
     child_rect(&peer, "Chamfer Outline Corners");
 }
+
+/// Opening another sheet from a detached window keeps that window's panels with it: the Net
+/// Inspector opened there stays out of the root window when the root takes the render slot back.
+#[test]
+fn opening_a_sheet_from_a_detached_window_keeps_each_windows_panels() {
+    let (mut h, _peer) = multi_window();
+    let revision = h.state().session.revision();
+    h.state_mut().session.apply(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":"Power","expected_revision":revision})).unwrap();
+    let power = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+    h.run();
+    detach(&mut h);
+    let app = h.state_mut();
+    let source = app.views.hosts[&HostId(1)].focused;
+    app.bind_editor_host(HostId(1));
+    app.net_inspector.open = true;
+    let opened = app.views.open_document(source, crate::editor_view::DocumentTarget::Sheet(power), &app.session);
+    assert!(opened.is_some());
+    assert_eq!(app.views.host, HostId(1), "opening a sheet must not move the painting host");
+    app.bind_editor_host(HostId::ROOT);
+    assert!(!app.net_inspector.open, "the root window must keep its own closed Net Inspector");
+    assert!(app.saved_editor_panels(HostId(1)).nets, "the detached window keeps its open Net Inspector");
+}
