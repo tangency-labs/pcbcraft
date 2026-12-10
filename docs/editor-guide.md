@@ -143,11 +143,13 @@ form is closed. Neither action changes the open project.
 
 On the desktop, the **Search commands** control at the right end of the ribbon, **File → Search
 Commands…** or **Ctrl+K** (also in the Parts Library and the definition editors) expands the
-control in place into a field that finds any command by its name or ID, with the matches directly
+control in place into a field that finds any command by its name, ID, summary or EDA synonyms
+(such as `trace`, `pour`, `airwire`, `drc` or `gerber`), with the ranked matches directly
 below it. **Fit** stays beside the control in the schematic and PCB editors at every window width;
-the Net Inspector toggle is on **View → Panels**. It lists exactly what
-`list_commands` offers an AI assistant over the [live connection](mcp.md), view and window
-commands included. Type part of a name, move through the matches with **Up** and **Down**, then
+the Net Inspector toggle is on **View → Panels**. It shares the same ranked search core and
+command list that `list_commands` offers an AI assistant over the [live connection](mcp.md), view
+and window commands included. Type part of a name, move through the matches with **Up** and
+**Down**, then
 press **Enter** or click a match to run it; **Shift+Enter** runs it and keeps the box open, and
 **Tab** fills in the match's ID. **Esc** or a click outside closes the box without running
 anything, also when Enter arrives in the same frame. A
@@ -403,6 +405,12 @@ together; connections within the selection remain intact, and no-connect markers
 follow their selected owners. Unselected wires stay in place. **G** grabs the group
 while keeping external wires connected, as ordinary group dragging does. Click to
 place, or press **Esc** or right-click to cancel; placement is one undo step.
+
+To line selected symbols up or space them evenly, choose **Align to Left**, **Right**,
+**Top**, **Bottom**, a center line, or **Distribute Horizontally** or **Vertically** from
+the **Modify** menu. Ground stubs and labels hanging off a pin move with the symbol,
+T-junctions slide along their rail, and other wires stretch; a choice that would change
+connectivity is refused. See [align and distribute symbols](schematic/align-distribute.md).
 
 ## Drawing and editing wires
 
