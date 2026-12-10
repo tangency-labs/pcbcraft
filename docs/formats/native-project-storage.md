@@ -586,8 +586,11 @@ Unknown members and null values inside the record are refused.
 With no recipes, a save omits the field and keeps project/68. Output Setup can
 use this configuration to generate a metric Gerber and drill package, with one
 Gerber X3 [assembly layer](../manufacturing/fabrication-mcp.md#generate-fabrication-files)
-per populated side when `assembly_layers` is true. Export
-paths, generated files and release records are separate from the recipe.
+per populated side when `assembly_layers` is true, and `pcb.export_fabrication`
+runs a saved recipe when given its UUID in the optional `recipe` parameter
+through a [captured recipe run](../design/multiboard-assembly-and-outputs.md#captured-fabrication-recipe-runs).
+Running a recipe does not change this format: export paths, generated files,
+run records and release records are separate from the recipe.
 
 ### Assembly profiles and stack fields
 

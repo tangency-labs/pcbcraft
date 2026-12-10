@@ -2976,6 +2976,7 @@ fn named_catalog_filter_edits_are_applied_through_preferences() {
         assert_eq!(finish(&mut h)["state"], "completed");
         h.run();
         click_handle(&mut h, "catalog:filters");
+        click_handle(&mut h, "catalog:filters:preferences");
         assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"preferences:apply"})).unwrap_err().contains("disabled"));
 
         click_handle(&mut h, "catalog:filter:enabled");
@@ -3052,6 +3053,11 @@ fn named_catalog_controls_place_library_parts_through_the_ui() {
             click_handle(&mut h, "catalog:library");
         }
         click_handle(&mut h, library);
+        let category = "catalog:category:named:Resistor";
+        if command(&mut h, "ui.at", json!({"window":0,"handle":category})).is_err() {
+            click_handle(&mut h, "catalog:category");
+        }
+        click_handle(&mut h, category);
         click_handle(&mut h, "catalog:search");
         command(&mut h, "ui.text", json!({"window":0,"text":"Generic resistor"})).unwrap();
         assert_eq!(finish(&mut h)["state"], "completed");
@@ -3395,6 +3401,84 @@ fn named_item_edit_switches_to_the_open_symbol_the_second_time() {
     assert_eq!(crate::window_commands::inspect_editor(h.state())["library_editors"]["documents"].as_array().unwrap().len(), 1);
     assert_eq!(h.state().library_editors.active, Some(document));
     assert_eq!(h.state().library_editors.notice(), Some("Switched to the open symbol; its edits were kept."));
+    assert_eq!(h.state().message, None);
+}
+
+/// Saved recipes whose display names duplicate a built-in Fabrication menu action or another
+/// recipe keep distinct UUID-based menu handles while displaying their saved names unchanged.
+#[test]
+fn named_fabrication_menu_keeps_saved_recipe_identities_distinct() {
+    let mut h = ready_board();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
+    let (board, outline, top) = {
+        let project = h.state().session.project().unwrap();
+        let target = project.board_target().unwrap().board;
+        let view = project.boards().next().unwrap();
+        let layer_id = |name: &str| view.layers().into_iter().find(|layer| layer.name == name).unwrap().id.to_string();
+        (target, layer_id("Board Outline"), layer_id("Top"))
+    };
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_DRAWING,
+        &json!({
+            "layer": outline,
+            "points": [p(-5_000_000, -5_000_000), p(15_000_000, -5_000_000), p(15_000_000, 5_000_000), p(-5_000_000, 5_000_000)],
+            "closed": true,
+            "expected_revision": revision,
+        }),
+    );
+    let first = uuid::Uuid::from_u128(0x1111_2222_3333_4444_8555_6666_7777_8888);
+    let second = uuid::Uuid::from_u128(0x9999_aaaa_bbbb_4ccc_8ddd_eeee_ffff_0001);
+    for (recipe, stem) in [(first, "setup-a"), (second, "setup-b")] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::SET_OUTPUT_RECIPE,
+            &json!({
+                "recipe": recipe,
+                "expected_revision": revision,
+                "content": {
+                    "name": "Output Setup",
+                    "board": board,
+                    "units": "mm",
+                    "file_stem": stem,
+                    "gerber_layers": [top, outline],
+                    "drill": true
+                }
+            }),
+        );
+    }
+    h.run();
+    assert_eq!(h.state().message, None);
+
+    click_handle(&mut h, "tab:Manufacture");
+    click_handle(&mut h, "toolbar:Fabrication:menu");
+
+    let first_handle = format!("toolbar:Fabrication:menu:recipe:{first}");
+    let second_handle = format!("toolbar:Fabrication:menu:recipe:{second}");
+    for handle in ["toolbar:Fabrication:menu:Output Setup", "toolbar:Fabrication:menu:Manufacturing", first_handle.as_str(), second_handle.as_str()] {
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":handle})).is_ok(), "{handle} should resolve unambiguously");
+    }
+    assert_eq!(h.query_all_by_label("Output Setup").count(), 3, "built-in action and both recipes keep the visible Output Setup label");
+
+    click_handle(&mut h, &second_handle);
+    let (name, _) = h.state().fabrication_exports.captured.clone().expect("second recipe export started");
+    assert_eq!(name, "setup-b-fabrication.zip");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
+    h.run();
+
+    click_handle(&mut h, "toolbar:Fabrication:menu");
+    click_handle(&mut h, &first_handle);
+    let (name, _) = h.state().fabrication_exports.captured.clone().expect("first recipe export started");
+    assert_eq!(name, "setup-a-fabrication.zip");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
+    h.run();
+
+    click_handle(&mut h, "toolbar:Fabrication:menu");
+    click_handle(&mut h, "toolbar:Fabrication:menu:Output Setup");
+    assert!(matches!(h.state().dialog, crate::Dialog::OutputSetup(_)), "built-in Output Setup action still opens Output Setup");
     assert_eq!(h.state().message, None);
 }
 
