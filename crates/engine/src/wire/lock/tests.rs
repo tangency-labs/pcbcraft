@@ -151,6 +151,53 @@ fn older_formats_refuse_wire_locks() {
     assert!(persistence::encode_file(s.snapshot().unwrap(), persistence::Encoding::Json).unwrap_err().contains("wire locks"));
 }
 
+/// Sheet/12 carries sheet/14's vocabulary: a locked wire beside a multi-line note saves as
+/// sheet/12 and reopens to the same bytes, removing the last line break keeps sheet/12, and
+/// unlocking writes sheet/14 again with the bytes of the sheet saved before the lock. Sheet/14
+/// refuses a locked wire.
+#[test]
+fn locks_and_multi_line_notes_save_as_sheet_format_12() {
+    let mut s = session();
+    let wire = draw(&mut s, p(0, 0), &[], p(10, 0));
+    let sheet = s.project().unwrap().sheet_target();
+    let path = format!("sheets/{}.json", sheet.id());
+    let at = p(0, 4);
+    s.apply(
+        crate::sheet_text::ADD,
+        &json!({"sheet":sheet.id(),"text":"First\nsecond","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let note = s.project().unwrap().for_sheet(sheet).unwrap().inspect_schematic()["texts"][0]["id"].as_str().unwrap().to_owned();
+    let multi_line = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(String::from_utf8(multi_line[&path].clone()).unwrap().contains(r#""format": "pcbcraft-sheet/14""#));
+
+    set_locked(&mut s, &[&wire], true).unwrap();
+    let both = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let saved = String::from_utf8(both[&path].clone()).unwrap();
+    assert!(saved.contains(r#""format": "pcbcraft-sheet/12""#), "a lock selects sheet/12 beside a line break: {saved}");
+    assert!(saved.contains(r#""text":"First\nsecond""#), "{saved}");
+    let reopened = persistence::decode_documents(&both).unwrap();
+    assert!(reopened.wires().iter().find(|w| w.id() == wire).unwrap().locked());
+    assert_eq!(persistence::encode_documents(reopened).unwrap(), both, "a no-op save keeps every byte");
+
+    let mut as_14 = both.clone();
+    as_14.insert(path.clone(), saved.replace("pcbcraft-sheet/12", "pcbcraft-sheet/14").into_bytes());
+    assert!(persistence::decode_documents(&as_14).unwrap_err().contains("wire locks"), "sheet/14 refuses a locked wire");
+
+    s.apply(
+        crate::sheet_text::SET,
+        &json!({"sheet":sheet.id(),"id":note,"text":"First","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let single = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(String::from_utf8(single[&path].clone()).unwrap().contains(r#""format": "pcbcraft-sheet/12""#), "the lock keeps sheet/12");
+    assert_eq!(persistence::encode_documents(persistence::decode_documents(&single).unwrap()).unwrap(), single);
+    s.apply("edit.undo", &Value::Null).unwrap();
+
+    set_locked(&mut s, &[&wire], false).unwrap();
+    assert_eq!(persistence::encode_documents(s.snapshot().unwrap()).unwrap(), multi_line, "unlocking writes sheet/14 and its earlier bytes");
+}
+
 /// Copy and paste carry the lock to the pasted wire, which gets a new ID.
 #[test]
 fn pasted_copies_keep_the_lock() {
