@@ -228,6 +228,42 @@ fn locks_and_multi_line_notes_save_as_sheet_format_16() {
     assert_eq!(persistence::encode_documents(s.snapshot().unwrap()).unwrap(), multi_line, "unlocking writes sheet/14 and its earlier bytes");
 }
 
+/// No sheet format carries wire locks beside buses yet: saving a sheet with both is refused with
+/// a specific error, the bus alone still saves as sheet/15, and the reader refuses a lock in
+/// sheet/15 and a bus in sheet/12 or sheet/16.
+#[test]
+fn locks_beside_buses_are_refused_until_a_format_carries_both() {
+    let mut s = session();
+    let wire = draw(&mut s, p(0, 0), &[], p(10, 0));
+    let sheet = s.project().unwrap().sheet_target();
+    let path = format!("sheets/{}.json", sheet.id());
+    s.apply(crate::buses::DRAW, &json!({"points":[p(0, 20), p(20, 20)],"expected_revision":s.revision()})).unwrap();
+    let bus_only = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let bus_sheet = String::from_utf8(bus_only[&path].clone()).unwrap();
+    assert!(bus_sheet.contains("\"format\": \"pcbcraft-sheet/15\""), "{bus_sheet}");
+
+    set_locked(&mut s, &[&wire], true).unwrap();
+    let error = persistence::encode_documents(s.snapshot().unwrap()).unwrap_err();
+    assert!(error.contains("locked wires and buses"), "{error}");
+
+    // Relabelled or hand-merged documents are refused by the reader.
+    let relabel = |format: &str| {
+        let mut value: Value = serde_json::from_str(&bus_sheet).unwrap();
+        value["format"] = json!(format);
+        value["wires"][0]["locked"] = json!(true);
+        let mut docs = bus_only.clone();
+        docs.insert(path.clone(), serde_json::to_vec(&value).unwrap());
+        persistence::decode_documents(&docs).unwrap_err()
+    };
+    assert!(relabel("pcbcraft-sheet/15").contains("wire locks"), "sheet/15 refuses a lock");
+    for format in ["pcbcraft-sheet/12", "pcbcraft-sheet/16"] {
+        assert!(relabel(format).contains("require sheet format 15"), "{format} refuses a bus");
+    }
+
+    set_locked(&mut s, &[&wire], false).unwrap();
+    assert_eq!(persistence::encode_documents(s.snapshot().unwrap()).unwrap(), bus_only, "unlocking saves sheet/15 again");
+}
+
 /// Copy and paste carry the lock to the pasted wire, which gets a new ID.
 #[test]
 fn pasted_copies_keep_the_lock() {

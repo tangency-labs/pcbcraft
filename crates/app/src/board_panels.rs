@@ -40,10 +40,9 @@ impl PcbApp {
         let (mut show_all, mut isolate) = (false, false);
         let mut pick = None;
         let (browser, collapse) = if self.browser.open {
-            workspace::named_floating_card(
+            workspace::browser_card(
                 ui,
                 host.with("browser"),
-                "Browser",
                 browser_area,
                 state.browser_collapsed,
                 &format!("browser:{}:collapse", view_id.0),

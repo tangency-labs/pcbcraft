@@ -139,6 +139,8 @@ fn names(path: &Path) -> Result<BTreeSet<String>, String> {
 mod tests;
 
 #[cfg(test)]
+mod bus_tests;
+#[cfg(test)]
 mod net_registry_tests;
 #[cfg(test)]
 mod no_connect_tests;
