@@ -1793,7 +1793,7 @@ fn merge_refuses_moved_notes_reaching_sheet_parameters_through_project_values() 
     let mut s = Session::default();
     s.apply("project.new", &json!({})).unwrap();
     let main = s.project().unwrap().sheet_target();
-    let main_name = s.project().unwrap().sheets().find(|sheet| sheet.target == main).unwrap().name.clone();
+    let main_name = s.project().unwrap().sheets().find(|sheet| sheet.target == main).unwrap().name.to_owned();
     let refused = |s: &mut Session, sheet: SheetTarget, conflicts: Value, names: &str| {
         let before = s.snapshot().unwrap();
         let rev = s.revision();
