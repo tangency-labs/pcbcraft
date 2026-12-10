@@ -1201,6 +1201,8 @@ impl EditorViews {
 
     /// Switch the originating pane's document, retaining prior navigation privately. Views in
     /// other panes stay independent; switching adds no tab strip or named arrangement.
+    /// The painting host is kept, so a detached window that opens a sheet stays bound and the
+    /// outer host restore still exchanges its panels.
     pub(super) fn open_document(&mut self, source: ViewId, target: DocumentTarget, session: &Session) -> Option<ViewId> {
         if !target.available(session) {
             return None;
@@ -1702,6 +1704,8 @@ impl PcbApp {
     }
 
     /// Paint the source before delivering a same-frame click that followed its drop.
+    /// A net picked in the Net Inspector on another sheet opens that sheet in the same pane
+    /// before its net is highlighted.
     pub(super) fn editor_workspace_with_click(&mut self, ui: &mut Ui, workspace: Rect, click: Option<RoutedClick>) {
         let has_auxiliary = self
             .views
