@@ -47,6 +47,9 @@
 - M moves a selected whole wire or mixed group while disconnecting contacts to unselected objects
   and preserving internal connections/no-connect markers.
 - G and group dragging retain external connections.
+- Modify menu Align and Distribute line up or space selected symbols on the grid in one undo step,
+  moving ground stubs with their symbols, sliding T-junctions along rails and refusing connectivity
+  changes unless MCP allows them. See [align and distribute symbols](../schematic/align-distribute.md).
 - Drawing-bound overlap warnings with compact amber counts, reference tooltips and a right-click
   chooser for hidden symbols; agents read the same groups with
   [`schematic.check_overlaps`](../automation/board-commands.md#overlapping-symbols).

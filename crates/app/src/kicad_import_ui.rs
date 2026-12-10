@@ -4,6 +4,10 @@ use crate::{Dialog, PcbApp, project_files::KiCadInput, shell, unsaved};
 use pcbcraft_chrome::controls;
 use pcbcraft_engine::kicad_import::Report;
 
+/// The window command that closes a finished import report without UI input, so a live client
+/// whose editor window lacks focus is not left behind the modal report.
+pub(crate) const CLOSE_REPORT: &str = "file.close_import_report";
+
 #[derive(Debug)]
 pub(super) enum Status {
     Loading,
@@ -46,6 +50,19 @@ impl PcbApp {
         self.message = None;
         self.file_notice = Some("KiCad project imported".into());
         self.dialog = Dialog::KiCadImport(Status::Imported(report));
+    }
+
+    /// Close the completed or failed import report, as its Close button does. A loading import
+    /// is stopped with `file.abandon` instead, and any other dialog is left alone.
+    ///
+    /// # Errors
+    /// Returns a message when no completed or failed import report is open.
+    pub(super) fn close_kicad_import_report(&mut self) -> Result<(), String> {
+        if !matches!(self.dialog, Dialog::KiCadImport(Status::Imported(_) | Status::Failed(_))) {
+            return Err("No KiCad import report is open.".into());
+        }
+        self.dialog = Dialog::None;
+        Ok(())
     }
 
     /// Keep progress visible without blocking the editor. Cancel abandons the captured worker
