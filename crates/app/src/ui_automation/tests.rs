@@ -2453,6 +2453,52 @@ fn named_zone_priority_edits_the_selected_zone() {
     }
 }
 
+/// The zone Layers multi-select publishes one stable target per copper layer. Checking a second
+/// layer through named input fills the zone on both in one undoable edit (#1062).
+#[test]
+fn named_zone_layers_choose_several_copper_layers() {
+    use pcbcraft_engine::{board::setup::LayerPurpose, persistence::encode_documents};
+
+    for (width, theme) in [(1600., crate::ThemeChoice::Dark), (700., crate::ThemeChoice::Light)] {
+        let mut h = crate::tests::fill_harness();
+        h.set_size(egui::vec2(width, 850.));
+        h.state_mut().preferences.theme = theme;
+        let ctx = h.ctx.clone();
+        h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+        h.state_mut().automation.observing = true;
+        h.run();
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        let zone = board.zones()[0].clone();
+        let mut copper: Vec<_> = board.layers().into_iter().filter(|l| l.purpose == LayerPurpose::Copper).map(|l| l.id).collect();
+        copper.sort();
+        assert_eq!((zone.layers.len(), copper.len()), (1, 2));
+        let view = h.state().views.active.id().0;
+        let layers = format!("zone_properties:{view}:{}:layers", zone.id);
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let revision = h.state().session.revision();
+        click_handle(&mut h, "tab:Layout");
+        h.state_mut().views.active.board.zones.selected = Some(zone.id.to_string());
+        h.state_mut().views.active.board.properties_collapsed = false;
+        h.run();
+
+        click_handle(&mut h, &layers);
+        let listed = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{layers}:")})).unwrap();
+        let mut names: Vec<_> = listed["handles"].as_array().unwrap().iter().map(|handle| handle["name"].as_str().unwrap().to_owned()).collect();
+        names.sort();
+        let mut expected: Vec<_> = copper.iter().map(|layer| format!("{layers}:{layer}")).collect();
+        expected.sort();
+        assert_eq!(names, expected);
+        assert_eq!(h.state().session.revision(), revision, "opening the choice edits nothing");
+
+        let other = copper.iter().copied().find(|layer| !zone.on_layer(*layer)).unwrap();
+        click_handle(&mut h, &format!("{layers}:{other}"));
+        assert_eq!(h.state().session.revision(), revision + 1);
+        assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().zones()[0].layers, copper);
+        h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
 /// The footprint modal keeps side edits in its draft until the named Apply action.
 #[test]
 fn named_footprint_properties_apply_one_edit() {
@@ -2640,6 +2686,30 @@ fn named_definition_library_menu_reaches_pin_table_and_publish() {
     assert_eq!(finish(&mut h)["state"], "completed");
     h.run();
     click_handle(&mut h, &format!("{scope}:stage"));
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+}
+
+/// Footprint Editor exposes Check land pattern through the Library menu and publishes live
+/// automation handles for its inputs, presets and close action.
+#[test]
+fn named_definition_library_menu_reaches_land_pattern_checker() {
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"footprint"})).unwrap();
+    h.run();
+    click_handle(&mut h, "menu:Library");
+    click_handle(&mut h, "definition_library:land_pattern");
+    assert!(matches!(h.state().dialog, crate::Dialog::LibraryLandPattern(_)));
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"land_pattern:"})).unwrap();
+    let names: Vec<&str> = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
+    let close = names.iter().copied().find(|name| name.ends_with(":close")).expect("close handle");
+    let scope = close.strip_suffix(":close").unwrap();
+    for suffix in [":preset:chip_0603", ":preset:soic8", ":family", ":density", ":lead_span_min", ":tolerance"] {
+        let expected = format!("{scope}{suffix}");
+        assert!(names.contains(&expected.as_str()), "missing handle {expected} in {names:?}");
+    }
+    click_handle(&mut h, &format!("{scope}:preset:soic8"));
+    click_handle(&mut h, close);
     assert!(matches!(h.state().dialog, crate::Dialog::None));
 }
 
@@ -3517,7 +3587,7 @@ fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
     assert_eq!(h.state().preferences.theme, crate::ThemeChoice::Light);
     let themed = pcbcraft_chrome::Tokens::get();
     assert_ne!(themed.panel, plain.panel);
-    assert_eq!(themed.canvas, pcbcraft_chrome::Tokens::light().canvas, "the schematic keeps PCBCraft's light canvas");
+    assert_eq!(themed.canvas, themed.backdrop, "the schematic canvas takes the theme's backdrop");
     let followed = pcbcraft_chrome::canvas_scheme::follow_theme(Some(h.state().preferences.theme_id()), false);
     assert!(!followed.dark);
     assert_eq!(*pcbcraft_chrome::canvas_scheme::active(), *followed, "a light theme gets its own light board canvas");
@@ -3535,7 +3605,7 @@ fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
     assert_eq!(h.state().preferences.theme, crate::ThemeChoice::Dark);
     let nord = pcbcraft_chrome::Tokens::get();
     assert_ne!(nord.panel, plain.panel);
-    assert_eq!(nord.canvas, plain.canvas);
+    assert_ne!(nord.canvas, plain.canvas, "the schematic canvas follows the theme");
     assert_eq!(
         *pcbcraft_chrome::canvas_scheme::active(),
         *pcbcraft_chrome::canvas_scheme::follow_theme(Some(h.state().preferences.theme_id()), true)

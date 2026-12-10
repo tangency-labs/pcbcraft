@@ -304,8 +304,9 @@ pub struct Workspaces<'a> {
     pub footer: &'a str,
     pub native_windows: bool,
     /// The key that opens command search. `Some` puts the compact Search commands control at
-    /// the right end of the ribbon's tab row, showing this key; `None` leaves it out.
-    pub search: Option<egui::KeyboardShortcut>,
+    /// the right end of the ribbon's tab row, showing this key (or just the hint when empty);
+    /// `None` leaves it out.
+    pub search: Option<&'a str>,
 }
 
 /// How a chosen workspace is presented; document state remains owned by the application.
@@ -422,19 +423,13 @@ pub fn ribbon_with_controls(
     let t = Tokens::get();
     // Search and the quick controls share the tab row's right end; they always keep the room of
     // a compact search and every quick control, wrapping onto their own row when tabs take it.
-    let search_shortcut = workspaces.search.map(|shortcut| ui.ctx().format_shortcut(&shortcut));
+    let search_shortcut = workspaces.search;
     let quick_width = quick.len() as f32 * (t.space_24 + ui.spacing().item_spacing.x);
     let trailing_min = quick_width + if search_shortcut.is_some() { solidcraft_ui_kit::CommandSearch::compact_width(t.space_24) } else { 0.0 };
     let wide = ui.available_width() >= 600.0;
     let tab_gap = if wide { t.space_6 } else { t.space_2 };
     let tab_padding = if wide { t.space_8 } else { t.space_4 };
-    let tab_width = tabs
-        .iter()
-        .map(|title| {
-            ui.painter().layout_no_wrap((*title).to_owned(), FontId::proportional(t.font_body), t.text).size().x + 2.0 * tab_padding + tab_gap
-        })
-        .sum::<f32>()
-        + trailing_min;
+    let tab_width = tabs.iter().map(|title| ribbon_tab_label_width(ui, title) + 2.0 * tab_padding + tab_gap).sum::<f32>() + trailing_min;
     let tab_room = (ui.available_width() - if wide { WORKSPACE_WIDTH + t.space_8 * 5.0 } else { t.space_8 * 4.0 }).max(1.0);
     let extra_tab_rows = (tab_width / tab_room).ceil().max(1.0) - 1.0;
     let field_width = t.control_height * 6.0;
@@ -503,7 +498,7 @@ pub fn ribbon_with_controls(
                                 ui.end_row();
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if let Some(shortcut) = &search_shortcut {
+                                if let Some(shortcut) = search_shortcut {
                                     searched = ribbon_search(ui, shortcut, quick_width);
                                 }
                                 for (index, tool) in quick.iter().enumerate().rev() {
@@ -626,7 +621,7 @@ pub fn ribbon_with_controls(
 fn ribbon_search(ui: &mut Ui, shortcut: &str, reserved: f32) -> bool {
     use solidcraft_ui_kit::CommandSearch;
     let t = Tokens::get();
-    let full = CommandSearch::closed_width(ui.ctx(), Some(shortcut));
+    let full = CommandSearch::closed_width(ui.ctx(), (!shortcut.is_empty()).then_some(shortcut));
     let width = if ui.available_width() >= full + reserved { full } else { CommandSearch::compact_width(t.space_24) };
     let (_, rect) = ui.allocate_space(vec2(width, t.space_24));
     crate::controls::set_command_search_anchor(ui.ctx(), rect);
@@ -634,7 +629,8 @@ fn ribbon_search(ui: &mut Ui, shortcut: &str, reserved: f32) -> bool {
         return false;
     }
     let enabled = ui.is_enabled();
-    let response = ui.interact(rect, ui.scope_id().with("ribbon_search"), Sense::click()).on_hover_text(format!("Search commands ({shortcut})"));
+    let hover = if shortcut.is_empty() { "Search commands".to_owned() } else { format!("Search commands ({shortcut})") };
+    let response = ui.interact(rect, ui.scope_id().with("ribbon_search"), Sense::click()).on_hover_text(hover);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, "Search commands"));
     crate::controls::paint_command_search_closed(ui, rect, shortcut, enabled && (response.hovered() || response.has_focus()));
     crate::automation::publish(ui, &response, "toolbar:search");
@@ -883,12 +879,14 @@ fn workspace_row(ui: &mut Ui, entry: &Workspace<'_>, width: f32, native: bool) -
     (response, actions)
 }
 
-/// Draw one ribbon tab as PCBcraft Next does: a quiet 22 point button in regular text, with the
-/// selection fill on the tab shown.
+/// Draw one ribbon tab as PCBcraft Next does, a quiet button, with the selected one marked as in
+/// the shared toolkit's `ribbon::tabs`: a semibold label on the tab style's fill. The weight still
+/// tells it apart where the selected fill is the ribbon's own colour (1-bit). The style's outline
+/// is drawn too; the toolkit gives one only to contextual tabs.
 fn ribbon_tab(ui: &mut Ui, title: &str, selected: bool, wide: bool) -> Response {
     let t = Tokens::get();
-    let galley = ui.painter().layout_no_wrap(title.to_owned(), FontId::proportional(t.font_body), t.text);
-    let size = vec2(galley.size().x + 2.0 * if wide { t.space_8 } else { t.space_4 }, t.space_24);
+    let width = ribbon_tab_label_width(ui, title);
+    let size = vec2(width + 2.0 * if wide { t.space_8 } else { t.space_4 }, t.space_24);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| WidgetInfo::selected(Role::Tab, true, selected, title));
     crate::automation::publish(ui, &response, format!("tab:{title}"));
@@ -902,10 +900,22 @@ fn ribbon_tab(ui: &mut Ui, title: &str, selected: bool, wide: bool) -> Response 
             response.hovered() || response.has_focus(),
         );
         let p = ui.painter();
-        p.rect_filled(rect, t.radius_sm, style.fill);
-        p.galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, style.ink);
+        p.rect(rect, t.radius_sm, style.fill, Stroke::new(1.0, style.outline), egui::StrokeKind::Inside);
+        p.text(rect.center(), Align2::CENTER_CENTER, title, ribbon_tab_font(selected, t.font_body), style.ink);
     }
     response
+}
+
+/// The width of a ribbon tab's label, measured semibold whether or not the tab is selected: a tab
+/// keeps its width when selected, and the ribbon's height counts the rows the tabs really take.
+fn ribbon_tab_label_width(ui: &Ui, title: &str) -> f32 {
+    let t = Tokens::get();
+    ui.painter().layout_no_wrap(title.to_owned(), fonts::semibold(t.font_body), t.text).size().x
+}
+
+/// The face of a ribbon tab's label: semibold when the tab is selected, regular otherwise.
+fn ribbon_tab_font(selected: bool, size: f32) -> FontId {
+    if selected { fonts::semibold(size) } else { FontId::proportional(size) }
 }
 
 /// Draw one Browser row with a stable `id`, so a press and its release stay on the same row
@@ -1297,25 +1307,48 @@ pub(crate) fn paint_menu_glyph(p: &egui::Painter, icon: ToolIcon, center: Pos2, 
 /// Paint the sheet path beside the visible Browser, or at the canvas's left inset when the
 /// Browser rectangle is not finite. The sheet count sits at the right, as in PCBcraft Next.
 /// Paint after the canvas so the text overlays it without reserving space or taking input.
-pub fn sheet_heading(p: &egui::Painter, canvas: Rect, browser: Rect, title: &str, count: &str) {
+/// `backing` is the canvas colour the text sits on; see [`canvas_heading`].
+pub fn sheet_heading(p: &egui::Painter, canvas: Rect, browser: Rect, title: &str, count: &str, backing: Color32) {
     let t = Tokens::get();
-    canvas_heading(p, canvas, browser, Rect::NOTHING, title, count, [t.text, t.text_dim]);
+    canvas_heading(p, canvas, browser, Rect::NOTHING, title, count, [t.text, t.text_dim], Some(backing));
 }
 
 /// Keep document labels clear of edge panels, using the displayed workspace's canvas ink.
-pub fn canvas_heading(p: &egui::Painter, canvas: Rect, left_panel: Rect, right_panel: Rect, title: &str, count: &str, ink: [Color32; 2]) {
+/// With `backing`, each text gets a rounded patch of that colour first, so grid marks and
+/// drawing beneath never run through it; pass the canvas fill the ink was chosen for.
+/// Without it, the text is painted straight onto the canvas, for views without a grid.
+#[allow(clippy::too_many_arguments)]
+pub fn canvas_heading(
+    p: &egui::Painter,
+    canvas: Rect,
+    left_panel: Rect,
+    right_panel: Rect,
+    title: &str,
+    count: &str,
+    ink: [Color32; 2],
+    backing: Option<Color32>,
+) {
     let t = Tokens::get();
     let left = if left_panel.is_finite() { left_panel.right() + FLOATING_GAP } else { canvas.left() + FLOATING_GAP };
     let right = if right_panel.is_finite() { right_panel.left() - FLOATING_GAP } else { canvas.right() - FLOATING_GAP };
     // Centre on the Browser header, which sits at the edge gap of the current Panel style.
     let inset = if PanelStyle::compact(p.ctx()) { f32::from(COMPACT_MARGIN.top) } else { FLOATING_MARGIN };
     let y = canvas.top() + edge_gap(p.ctx()) + FLOATING_HEADER / 2.0 + inset;
-    let count_width = p.layout_no_wrap(count.to_owned(), FontId::proportional(t.font_body), ink[1]).size().x;
+    let count_galley = p.layout_no_wrap(count.to_owned(), FontId::proportional(t.font_body), ink[1]);
+    let count_width = count_galley.size().x;
     let width = (right - count_width - t.space_24 - left).max(0.0);
     let galley = elided(p, title, FontId::proportional(t.font_button + 1.0), ink[0], width);
-    p.galley(pos2(left, y - galley.size().y / 2.0), galley, ink[0]);
+    let back = |rect: Rect| {
+        if let Some(fill) = backing.filter(|_| rect.width() > 0.0) {
+            p.rect_filled(rect.expand2(vec2(t.space_6, t.space_3)), t.radius_sm, fill);
+        }
+    };
+    let title_pos = pos2(left, y - galley.size().y / 2.0);
+    back(Rect::from_min_size(title_pos, galley.size()));
+    p.galley(title_pos, galley, ink[0]);
     if right - count_width >= left {
-        p.text(pos2(right, y), Align2::RIGHT_CENTER, count, FontId::proportional(t.font_body), ink[1]);
+        back(Align2::RIGHT_CENTER.anchor_size(pos2(right, y), count_galley.size()));
+        p.galley(pos2(right - count_width, y - count_galley.size().y / 2.0), count_galley, ink[1]);
     }
 }
 
@@ -1958,6 +1991,57 @@ pub fn ribbon_licenses(ui: &mut Ui) {
 mod ribbon_tests {
     use super::*;
 
+    /// The selected ribbon tab stands out under PCBcraft's Dark and Light and every built-in theme,
+    /// 1-bit included, where its fill is the ribbon's own white: its label is semibold where the
+    /// others are regular, its ink reads on its fill, and selecting it does not change its width.
+    #[test]
+    fn selected_ribbon_tab_stands_out_under_every_built_in_theme() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let builtin = crate::theme::theme_files::builtin();
+        assert!(builtin.iter().any(|theme| theme.id == "1-bit"), "1-bit is built in");
+        let plain = [("Dark", true, None), ("Light", false, None)];
+        let themes = plain.into_iter().chain(builtin.iter().map(|theme| (theme.id.as_str(), theme.base.is_dark(), Some(theme))));
+        for (id, dark, theme) in themes {
+            crate::theme::apply_theme(&ctx, dark, theme);
+            let mut tabs = Vec::new();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for selected in [true, false] {
+                            tabs.push(ribbon_tab(ui, "Layout", selected, true).rect);
+                        }
+                    });
+                });
+            });
+            output.textures_delta.clear();
+            assert_eq!(tabs[0].size(), tabs[1].size(), "{id}: selecting a tab keeps its width");
+            let fill_of = |tab: Rect| {
+                output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                    Shape::Rect(rect) if rect.rect == tab => Some(rect.fill),
+                    _ => None,
+                })
+            };
+            let label_of = |tab: Rect| {
+                output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                    Shape::Text(text) if tab.contains(text.pos) => {
+                        let format = &text.galley.job.sections[0].format;
+                        Some((format.font_id.clone(), format.color))
+                    }
+                    _ => None,
+                })
+            };
+            let (font, ink) = label_of(tabs[0]).expect("the selected tab has a label");
+            let (idle_font, _) = label_of(tabs[1]).expect("the other tab has a label");
+            let size = Tokens::get().font_body;
+            assert_eq!(font, fonts::semibold(size), "{id}: the selected label is semibold");
+            assert_eq!(idle_font, FontId::proportional(size), "{id}: other labels stay regular");
+            let fill = fill_of(tabs[0]).expect("the selected tab has a fill");
+            assert!(solidcraft_theme::contrast_ratio(ink, fill) >= 4.5, "{id}: selected label {ink:?} on {fill:?}");
+        }
+        crate::theme::apply(&ctx, false);
+    }
+
     /// Extra window width must not expand the Board command group. Its tool pair and caption
     /// stay centered in their compact allocation beside the preceding command groups.
     #[test]
@@ -2142,5 +2226,46 @@ mod ribbon_tests {
             let count = targets.iter().filter(|target| target.name == expected).count();
             assert_eq!(count, 1, "{expected} should publish exactly once: {targets:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod heading_tests {
+    use super::*;
+
+    /// Paint a canvas heading and return the filled rectangles and text bounds it produced.
+    fn heading_shapes(backing: Option<Color32>) -> (Vec<(Rect, Color32)>, Vec<Rect>) {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800., 400.));
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let painter = ui.ctx().layer_painter(egui::LayerId::background());
+            canvas_heading(&painter, screen, Rect::NOTHING, Rect::NOTHING, "Untitled › Main", "1 / 2", [Color32::WHITE; 2], backing);
+        });
+        output.textures_delta.clear();
+        let (mut fills, mut texts) = (Vec::new(), Vec::new());
+        for clipped in output.shapes {
+            match clipped.shape {
+                Shape::Rect(rect) => fills.push((rect.rect, rect.fill)),
+                Shape::Text(text) => texts.push(text.visual_bounding_rect()),
+                _ => {}
+            }
+        }
+        (fills, texts)
+    }
+
+    /// With a backing colour the path and the count each sit on their own patch of it, so grid
+    /// marks painted earlier cannot run through the text; without one, nothing is filled.
+    #[test]
+    fn heading_text_sits_on_its_backing() {
+        let backing = Color32::from_rgb(12, 34, 56);
+        let (fills, texts) = heading_shapes(Some(backing));
+        assert_eq!(texts.len(), 2, "the path and the count");
+        assert_eq!(fills.len(), 2);
+        for text in &texts {
+            assert!(fills.iter().any(|(rect, fill)| *fill == backing && rect.contains_rect(*text)), "{text:?} in {fills:?}");
+        }
+        let (fills, texts) = heading_shapes(None);
+        assert_eq!((fills.len(), texts.len()), (0, 2));
     }
 }

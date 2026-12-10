@@ -32,7 +32,8 @@ window to close the dialog without applying it, or locate the dialog's own contr
 with `ui.handles`, then retry the command. Every dialog has a dismiss target except
 the Add library action menu, which Escape (`ui.key` in its window) closes, and a KiCad
 import while it loads: UI input waits for the file job, so stop it with `file.abandon`
-and the reported `abandon_operation`. Simple dialogs scope their buttons
+and the reported `abandon_operation`. A finished import report also gives `close_command`
+(`file.close_import_report`), which closes it without UI input when the window lacks focus. Simple dialogs scope their buttons
 by kind, such as `dialog:rename_project:ok` and `dialog:rename_project:cancel`, so
 `ui.handles` with prefix `dialog:<kind>:` lists them; dialogs bound to a view or
 document name their Cancel from that identity. See
@@ -177,8 +178,12 @@ A net key is its saved UUID or its JSON derived target. Choose
 New Zone exposes `new_zone:net` with choices under `new_zone:net:NET_KEY`,
 `new_zone:rectangle`, and `button:Draw`. Selected zones use
 `zone_properties:VIEW_ID:ZONE_ID:KEY`. Discover visible fields with
-`ui.handles`. Examples include `priority`, `layer`, `connection`, and
-`clearance_override`. Text edits follow the same commit and cancel rules
+`ui.handles`. Examples include `priority`, `layers`, `connection`, and
+`clearance_override`. The `layers` multi-select lists one checkbox per copper
+layer as `zone_properties:VIEW_ID:ZONE_ID:layers:LAYER_ID`, in stack order; each
+toggle commits one edit while the list stays open. A zone keeps at least one layer:
+clicking its only checked layer changes nothing and does not advance the revision,
+so check the new layer before clearing the old one. Text edits follow the same commit and cancel rules
 as manual input.
 
 For zone refill in PCB Layout, use `toolbar:Board:Pour copper` in the Layout
