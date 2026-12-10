@@ -1274,7 +1274,7 @@ mod substitution {
         let part = project.components().find(|part| part.id() == first).unwrap();
         let mut assignments = project.effective_package_assignments();
         let pending = assignments.get_mut(&part.ordinal).unwrap();
-        pending.mapping = pending.mapping.iter().map(|(terminal, _)| (terminal.clone(), "9".into())).collect();
+        pending.mapping = pending.mapping.keys().map(|terminal| (terminal.clone(), "9".into())).collect();
         let reason = mismatch(project, &assignments, part, &part.part.clone().unwrap()).unwrap();
         assert!(reason.contains("has a package change that Update PCB has not accepted yet"), "{reason}");
     }
