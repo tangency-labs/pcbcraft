@@ -290,7 +290,8 @@ fn many_arc_board() -> (Session, Vec<ArcTrack>) {
     let front = copper_layers(&s)[0];
     let arcs: Vec<_> =
         (0..64_i64).map(|k| semicircle(0x1000 + k as u128, front, p((1 + 2 * (k % 8)) * MM, (2 + 2 * (k / 8)) * MM), MM / 2)).collect();
-    add(&mut s, SET_ARCS, json!({"board":view(&s).target.board,"arcs":arcs}));
+    let board = view(&s).target.board;
+    add(&mut s, SET_ARCS, json!({"board":board,"arcs":arcs}));
     (s, arcs)
 }
 
