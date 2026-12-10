@@ -8,6 +8,9 @@ fn option_value<'a>(args: &'a [OsString], option: &str) -> Option<&'a str> {
     args.windows(2).find(|pair| pair[0] == option).and_then(|pair| pair[1].to_str())
 }
 
+/// Use sccache for a selected package from a SolidCraft Git checkout when
+/// rustc is compiling a `lib` or `rlib` without `--test`. Invoke the compiler
+/// directly for all other calls.
 fn compiler_command(compiler: &OsStr, args: &[OsString]) -> Command {
     let packages = env::var("PCBCRAFT_COMPILER_CACHE_PACKAGES").unwrap_or_default();
     let package_is_selected = env::var("CARGO_PKG_NAME").is_ok_and(|name| packages.split_whitespace().any(|selected| selected == name));
