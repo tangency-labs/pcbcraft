@@ -331,6 +331,9 @@ and zoom; `inspect_editor` reports `board.flipped` per view. It changes no proje
 `view.set_layer_visibility` takes `view` and `mode` (`all` or `active`) through the
 same handler as Show all / Isolate active. Isolation reveals the active layer,
 hides the others and cancels unfinished drawing in that view.
+`view.set_dim_inactive_layers` takes `view` and `dim` and uses the same handler as
+**Layers → Dim inactive layers**. It fades copper off the active layer in that view
+only, without changing project revision or undo; `inspect_editor` reports the choice in `board.dim_inactive_layers`.
 `view.set_layer_color` takes `view`, `layer` (a layer UUID) and `color`
 (`#RRGGBB`, or null to reset). It uses the swatch form's handler and shares the
 personal board/layer palette across all views. `inspect_editor` reports effective

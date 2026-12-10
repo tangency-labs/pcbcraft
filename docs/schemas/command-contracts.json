@@ -29018,6 +29018,26 @@
       },
       "scope": "window"
     },
+    "view.set_dim_inactive_layers": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dim": {
+            "type": "boolean"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "dim"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "view.set_grid": {
       "params": {
         "additionalProperties": false,
