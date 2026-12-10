@@ -322,3 +322,56 @@ fn grab_keeps_a_label_when_the_kept_route_doubles_back() {
         s.apply("edit.undo", &Value::Null).unwrap();
     }
 }
+
+/// A doubled-back kept route that ends at a straight-through junction keeps its label when
+/// healing joins it with the wire beyond that junction.
+#[test]
+fn grab_keeps_a_label_when_the_kept_route_joins_through_a_junction() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true,"name":"Junction grab"})).unwrap();
+    let gnd = s.libraries.latest_symbol("power", "gnd").unwrap();
+    let digest = crate::library::sources::symbol_digest(&gnd).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"library":"power","definition":"gnd","definition_revision":gnd.revision(),"definition_digest":digest,"x_nm":0,"y_nm":0,"expected_revision":s.revision()}))
+        .unwrap();
+    let pin = s.snapshot().unwrap().symbols()[0].pins()[0];
+    let at = |dx: i64, dy: i64| json!({"x_nm":pin.x_nm + dx * GRID_NM,"y_nm":pin.y_nm + dy * GRID_NM});
+    // Left from the pin, then down to a junction kept by drawing without healing, then on down.
+    s.apply(
+        DRAW_WIRE,
+        &json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":at(-6, 5),"bends":[at(-6, 0)],"auto_heal":false,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let junction = s.snapshot().unwrap().wires()[0].endpoints()[1].inspect();
+    s.apply(DRAW_WIRE, &json!({"from":junction,"to":at(-6, 9),"bends":[],"auto_heal":false,"expected_revision":s.revision()})).unwrap();
+    let label = Point { x_nm: pin.x_nm - 4 * GRID_NM, y_nm: pin.y_nm };
+    s.apply(crate::net_labels::ADD, &json!({"name":"MID","style":"local","x_nm":label.x_nm,"y_nm":label.y_nm,"expected_revision":s.revision()}))
+        .unwrap();
+    let before = s.snapshot().unwrap();
+    assert_eq!(before.wires().len(), 2);
+    assert_eq!(before.wires()[0].endpoints()[1], before.wires()[1].endpoints()[0]);
+    // Collapse retires the joining junction, so compare who connects to whom, not junction ids.
+    let connections = |project: &Project| {
+        let mut netlist = project.inspect_schematic()["netlist"].clone();
+        for net in netlist["nets"].as_array_mut().into_iter().flatten() {
+            net.as_object_mut().map(|net| net.remove("junctions"));
+        }
+        netlist
+    };
+    let netlist = connections(&before);
+    let delta = Point { x_nm: -10 * GRID_NM, y_nm: 0 };
+    let origin = before.symbols()[0].position;
+    let moves = [
+        (MOVE_ITEMS, json!({"items":Selection::one_symbol("symbol-2".to_owned()),"dx_nm":delta.x_nm,"dy_nm":delta.y_nm})),
+        (crate::MOVE_SYMBOL, json!({"symbol":"symbol-2","x_nm":origin.x_nm + delta.x_nm,"y_nm":origin.y_nm + delta.y_nm})),
+    ];
+    for (command, mut params) in moves {
+        params["expected_revision"] = json!(s.revision());
+        s.apply(command, &params).unwrap();
+        let moved = s.snapshot().unwrap();
+        let paths: Vec<_> = moved.wires().iter().map(|wire| moved.wire_path(wire)).collect();
+        assert_eq!(paths.len(), 1, "{command}: the junction joins the two wires");
+        assert!(paths.iter().any(|path| crate::wire::path_contains_point(path, label)), "{command}: {paths:?}");
+        assert_eq!(connections(&moved), netlist, "{command}");
+        s.apply("edit.undo", &Value::Null).unwrap();
+    }
+}

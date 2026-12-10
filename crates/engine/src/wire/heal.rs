@@ -875,10 +875,24 @@ impl Edit {
         Ok(())
     }
 
+    /// Where labels and power pins sit: the contacts a route passes. Loop removal and
+    /// straightening must keep each one on the route that carries it.
+    fn kept_points(&self) -> Vec<Point> {
+        self.project
+            .net_labels()
+            .iter()
+            .filter(|label| label.style.contact())
+            .map(|label| label.at)
+            .chain(self.project.power_terminals().map(|(_, _, at)| at))
+            .collect()
+    }
+
     /// Remove redundant straight-through degree-two junctions touched by the edit, retaining
     /// active-draw preference and both wires' lineage on the joined wire. Intentional corners
-    /// and branch points remain; untouched routes and their authored/automatic state stay.
+    /// and branch points remain; untouched routes and their authored/automatic state stay. A label
+    /// or power pin on a doubled-back stretch keeps that stretch.
     fn collapse(&mut self) -> Result<(), CommandError> {
+        let keep = self.kept_points();
         for _ in 0..128 {
             let mut joined = None;
             let mut adjacent = BTreeMap::<u64, Vec<&Wire>>::new();
@@ -923,7 +937,7 @@ impl Edit {
                     continue;
                 }
                 pa.extend(pb.into_iter().skip(1));
-                simplify(&mut pa);
+                simplify_keeping(&mut pa, &keep);
                 if !(2..=MAX_BENDS + 2).contains(&pa.len()) {
                     continue;
                 }
@@ -1041,15 +1055,7 @@ impl Edit {
     /// [`Lineage`]). Errors discard the candidate, as in `heal`.
     fn heal_with_lineage(mut self) -> Result<(Project, Lineage), CommandError> {
         let ids: Vec<_> = self.touched.iter().copied().collect();
-        // Labels and power pins on a route are its contacts; loop removal must keep them on it.
-        let keep: Vec<Point> = self
-            .project
-            .net_labels()
-            .iter()
-            .filter(|label| label.style.contact())
-            .map(|label| label.at)
-            .chain(self.project.power_terminals().map(|(_, _, at)| at))
-            .collect();
+        let keep = self.kept_points();
         for id in ids {
             let Some(index) = self.project.wires.iter().position(|w| w.ordinal == id) else {
                 continue;
