@@ -125,6 +125,7 @@ fn label(kind: Kind) -> &'static str {
         Kind::HoleToHole => "Hole to hole",
         Kind::HoleToCopper => "Hole to copper",
         Kind::Unconnected => "Unconnected",
+        Kind::UnconnectedUnavailable => "Unrouted connections not checked",
         Kind::NoOutline => "No outline",
         Kind::AmbiguousOutline => "Ambiguous outline",
         Kind::OutsideBoard => "Outside board",

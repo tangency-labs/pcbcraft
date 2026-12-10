@@ -9,6 +9,7 @@ use egui::{PointerButton, Pos2, Rect, Response, Ui};
 use pcbcraft_chrome::{
     MenuItem,
     menu::{self, MenuIcon},
+    units,
     workspace::ToolIcon,
 };
 use pcbcraft_engine::{
@@ -16,7 +17,7 @@ use pcbcraft_engine::{
     board::{
         arc::{ArcTrack, Direction, geometry::ArcGeometry},
         class_rules::Applied,
-        route::{Mode, ViaMove},
+        route::{Mode, NarrowedLeg, ViaMove},
         setup::{LayerPurpose, Side},
         track::replacements::Replacement,
         track::{DEFAULT_VIA_DIAMETER_NM, DEFAULT_VIA_DRILL_NM, DEFAULT_WIDTH_NM, MAX_PATH_POINTS, Track, Via},
@@ -75,6 +76,10 @@ struct Draft {
     /// The layer the next segment will run on.
     layer: String,
     points: Vec<Point>,
+    /// Captured widths once the path has a narrowed leg; one width per fixed segment.
+    segment_widths: Option<Vec<i64>>,
+    /// Final vertex of each auto-narrowed step, whose two generated splits are not clicks.
+    narrowed_steps: Vec<usize>,
     /// Vias at vertex indices, in increasing order, each switching to the given layer.
     changes: Vec<(usize, String)>,
     /// Captured class spacing for the preview, invalidated with the originating revision.
@@ -82,6 +87,47 @@ struct Draft {
     /// Source-contact via policy remains attached to this draft's revision. A track can start
     /// with unresolved via defaults, but each actual via must resolve them before changing layer.
     via_rules: Option<Arc<Applied>>,
+}
+
+impl Draft {
+    /// Extend this path's captured widths with the current width and any certified exception.
+    fn widths(&self, points: usize, width: i64, narrowed: Option<NarrowedLeg>) -> Option<Vec<i64>> {
+        if self.segment_widths.is_none() && narrowed.is_none() {
+            return None;
+        }
+        let prefix = self.points.len().saturating_sub(1);
+        let mut widths = self.segment_widths.clone().unwrap_or_else(|| vec![width; prefix]);
+        widths.resize(points.saturating_sub(1), width);
+        if let Some(leg) = narrowed {
+            widths[prefix + leg.index] = leg.width_nm;
+        }
+        Some(widths)
+    }
+
+    /// Adopt only the resolved planner geometry, retaining widths across later gestures.
+    fn adopt_path(&mut self, points: Vec<Point>, width: i64, narrowed: Option<NarrowedLeg>) {
+        self.segment_widths = self.widths(points.len(), width, narrowed);
+        if narrowed.is_some() {
+            self.narrowed_steps.push(points.len() - 1);
+        }
+        self.points = points;
+    }
+
+    /// Remove a clicked vertex and its automatic split vertices as a single routing step.
+    fn back_vertex(&mut self) {
+        if self.narrowed_steps.last().is_some_and(|end| *end + 1 == self.points.len()) {
+            self.narrowed_steps.pop();
+            self.points.truncate(self.points.len() - 3);
+        } else {
+            self.points.pop();
+        }
+        if let Some(widths) = &mut self.segment_widths {
+            widths.truncate(self.points.len().saturating_sub(1));
+        }
+        if self.narrowed_steps.is_empty() {
+            self.segment_widths = None;
+        }
+    }
 }
 
 /// The layer each segment of a `points`-vertex path runs on, starting on `start` and switching at
@@ -102,10 +148,9 @@ fn segment_layers<'a>(start: &'a str, changes: &'a [(usize, String)], points: us
 /// A route submitted this frame, painted until the next pass sees the engine's result.
 #[derive(Clone, Debug)]
 struct Committed {
-    width_nm: i64,
     via_diameter_nm: i64,
     via_drill_nm: i64,
-    segments: Vec<(String, Point, Point)>,
+    segments: Vec<(String, Point, Point, i64)>,
     vias: Vec<Point>,
 }
 
@@ -616,9 +661,11 @@ impl State {
     /// Reject a rule-invalid first click without disarming routing. A valid fixed prefix stays
     /// owned by its gesture even when the current head/target becomes obstructed. Revoking the
     /// planning and preparation generations prevents a late completion from adopting the click.
-    fn release_blocked_pickup(&mut self) -> bool {
-        if !self.draft.as_ref().is_some_and(|draft| draft.points.len() == 1) || !self.planning.start_blocked() {
-            return false;
+    /// Returns the blocker address for the host's message, empty when nothing is named.
+    fn release_blocked_pickup(&mut self) -> Option<String> {
+        let blocker = self.planning.start_blocker()?;
+        if !self.draft.as_ref().is_some_and(|draft| draft.points.len() == 1) {
+            return None;
         }
         self.draft = None;
         self.snap = None;
@@ -628,7 +675,22 @@ impl State {
         self.preparation.cancel();
         self.retry_route = None;
         self.committed = None;
-        true
+        Some(blocker)
+    }
+    /// Explain a refused route start. A blocked head usually means the current width and clearance
+    /// do not fit the copper around the click, so naming the point is misleading: name the width
+    /// and the copper in the way instead, and let the user narrow the track or lower the clearance.
+    fn blocked_start_message(blocker: &str, width_nm: i64, unit: pcbcraft_chrome::units::Unit) -> String {
+        let width = units::label(width_nm, unit);
+        if blocker.is_empty() {
+            format!(
+                "Track start is blocked: a {width} track cannot leave this point. Narrow the track, lower the clearance, or start from another point."
+            )
+        } else {
+            format!(
+                "Track start is blocked: a {width} track would be too close to {blocker}. Narrow the track, lower the clearance, or start from another point."
+            )
+        }
     }
     /// Whether a route is in progress, so layer keys should place a via instead.
     pub(super) fn routing(&self) -> bool {
@@ -644,7 +706,7 @@ impl State {
     /// Current displayed route path (fixed prefix plus previewed tail) for interactive tests.
     #[cfg(test)]
     pub(crate) fn preview_route_points(&self) -> Option<Vec<Point>> {
-        self.draft.as_ref().map(|draft| self.planning.preview(draft, self.width_nm))
+        self.draft.as_ref().map(|draft| self.planning.preview(draft, self.width_nm).0)
     }
 
     /// The contact at the start of the unfinished route, if it started on copper.
@@ -968,13 +1030,24 @@ fn add(state: &mut State, draft: Draft) -> Option<Command> {
     state.retry_route = Some(draft.clone());
     let layers = segment_layers(&draft.start, &draft.changes, draft.points.len());
     state.committed = Some(Committed {
-        width_nm: state.width_nm,
         via_diameter_nm: state.via_diameter_nm,
         via_drill_nm: state.via_drill_nm,
-        segments: draft.points.windows(2).zip(&layers).map(|(pair, layer)| ((*layer).to_owned(), pair[0], pair[1])).collect(),
+        segments: draft
+            .points
+            .windows(2)
+            .zip(&layers)
+            .enumerate()
+            .map(|(i, (pair, layer))| {
+                let width = draft.segment_widths.as_ref().map_or(state.width_nm, |widths| widths[i]);
+                ((*layer).to_owned(), pair[0], pair[1], width)
+            })
+            .collect(),
         vias: draft.changes.iter().map(|(at, _)| draft.points[*at]).collect(),
     });
     let mut params = json!({"layer":draft.start,"width_nm":state.width_nm,"points":draft.points,"expected_revision":draft.source.revision});
+    if let Some(widths) = draft.segment_widths {
+        params["segment_widths_nm"] = json!(widths);
+    }
     if draft.mode != Mode::Walkaround {
         params["replacements"] = json!(draft.replacements);
         if !draft.via_moves.is_empty() {
@@ -1198,13 +1271,8 @@ pub(super) fn interact(
                 out.error = Some(error.to_string());
                 return out;
             }
-            state.committed = Some(Committed {
-                width_nm: state.width_nm,
-                via_diameter_nm: state.via_diameter_nm,
-                via_drill_nm: state.via_drill_nm,
-                segments: Vec::new(),
-                vias: vec![at],
-            });
+            state.committed =
+                Some(Committed { via_diameter_nm: state.via_diameter_nm, via_drill_nm: state.via_drill_nm, segments: Vec::new(), vias: vec![at] });
             // Leave defaults to the engine, which can discover a zone net during placement.
             let mut params = json!({"at":at,"expected_revision":source.revision});
             if let Some(diameter) = state.via_diameter_override {
@@ -1298,7 +1366,7 @@ pub(super) fn interact(
                 draft.layer = draft.changes.last().map_or_else(|| draft.start.clone(), |(_, layer)| layer.clone());
                 out.switch_layer = Some(draft.layer.clone());
             } else {
-                draft.points.pop();
+                draft.back_vertex();
                 if draft.points.is_empty() {
                     state.draft = None;
                 }
@@ -1440,6 +1508,8 @@ pub(super) fn interact(
                             start: layer.to_owned(),
                             layer: layer.to_owned(),
                             points: vec![at],
+                            segment_widths: None,
+                            narrowed_steps: Vec::new(),
                             changes: Vec::new(),
                             clearance_nm,
                             via_rules,
@@ -2014,13 +2084,13 @@ pub(super) fn paint(
         }
     }
     if let Some(committed) = &state.committed {
-        for (layer, a, b) in &committed.segments {
+        for (layer, a, b, width) in &committed.segments {
             if !hidden.contains(layer) {
-                labels.cover_track([camera.screen(*a, rect), camera.screen(*b, rect)], width_px(camera, rect, committed.width_nm));
+                labels.cover_track([camera.screen(*a, rect), camera.screen(*b, rect)], width_px(camera, rect, *width));
                 pcbcraft_chrome::board::track(
                     &painter,
                     [camera.screen(*a, rect), camera.screen(*b, rect)],
-                    width_px(camera, rect, committed.width_nm),
+                    width_px(camera, rect, *width),
                     // Sent but not yet drawn by the engine: a muted label colour, as before schemes.
                     pcbcraft_chrome::canvas_scheme::active().text.gamma_multiply(0.6),
                     false,
@@ -2146,6 +2216,9 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
             && Some(draft.layer.as_str()) == active
         {
             let mut params = json!({"board":view.target.board,"layer":draft.start,"width_nm":state.width_nm,"points":path,"expected_revision":draft.source.revision});
+            if let Some(widths) = draft.widths(path.len(), state.width_nm, plan.narrowed) {
+                params["segment_widths_nm"] = json!(widths);
+            }
             if draft.mode != Mode::Walkaround {
                 params["replacements"] = json!(plan.replacements);
                 if !plan.via_moves.is_empty() {
@@ -2232,7 +2305,7 @@ fn paint_draft_groups(
     layers: &[&str],
     changes: &[(usize, String)],
     fixed_points: usize,
-    width: f32,
+    width_at: impl Fn(usize) -> f32,
     clearance: f32,
     via_width: f32,
     via_drill: f32,
@@ -2244,7 +2317,7 @@ fn paint_draft_groups(
 
     let paint_clearance_group = |p: &egui::Painter, segments: std::ops::Range<usize>, vias: &[usize]| {
         for index in segments {
-            pcbcraft_chrome::board::routing_clearance(p, [path[index], path[index + 1]], width, clearance);
+            pcbcraft_chrome::board::routing_clearance(p, [path[index], path[index + 1]], width_at(index), clearance);
         }
         for &index in vias {
             pcbcraft_chrome::board::routing_clearance(p, [path[index]; 2], via_width.max(4.0), clearance);
@@ -2256,7 +2329,7 @@ fn paint_draft_groups(
 
     let paint_copper_group = |p: &egui::Painter, segments: std::ops::Range<usize>, vias: &[usize]| {
         for index in segments {
-            pcbcraft_chrome::board::track(p, [path[index], path[index + 1]], width, color_of(layers[index]), false, true);
+            pcbcraft_chrome::board::track(p, [path[index], path[index + 1]], width_at(index), color_of(layers[index]), false, true);
         }
         for &index in vias {
             pcbcraft_chrome::board::via(p, path[index], via_width / 2., via_drill / 2., false, true, None);
@@ -2318,7 +2391,7 @@ pub(super) fn paint_draft(
         (pointer, at, contacted)
     });
     if let Some(draft) = &state.draft {
-        let path = state.planning.preview(draft, state.width_nm);
+        let (path, widths) = state.planning.preview(draft, state.width_nm);
         let mut changes = draft.changes.clone();
         if let Some(next) = state.planning.via_layer()
             && path.len() > 1
@@ -2330,12 +2403,12 @@ pub(super) fn paint_draft(
         }
         let layers = segment_layers(&draft.start, &changes, path.len());
         let path: Vec<_> = path.into_iter().map(|point| camera.screen(point, rect)).collect();
-        let width = width_px(camera, rect, state.width_nm);
+        let width_at = |i: usize| width_px(camera, rect, widths.as_ref().map_or(state.width_nm, |widths| widths[i]));
         let clearance = width_px(camera, rect, draft.clearance_nm);
         let via_width = width_px(camera, rect, state.via_diameter_nm);
         let via_drill = width_px(camera, rect, state.via_drill_nm);
         let dim_tail = painter.ctx().input(|input| input.modifiers.shift) || state.next_section_hovered || state.next_section_menu_hovered;
-        paint_draft_groups(painter, &path, &layers, &changes, draft.points.len(), width, clearance, via_width, via_drill, dim_tail, |layer| {
+        paint_draft_groups(painter, &path, &layers, &changes, draft.points.len(), width_at, clearance, via_width, via_drill, dim_tail, |layer| {
             layer_color(view, appearance, layer)
         });
     }
@@ -2499,6 +2572,20 @@ mod tests {
         assert_eq!(extended(&[p(0, 0)], p(0, 0), false), vec![p(0, 0)], "a repeated click adds nothing");
     }
 
+    /// A refused route start names the width and the copper in the way, so the user does not
+    /// chase another start point that cannot work either.
+    #[test]
+    fn blocked_start_message_names_the_width_and_blocker() {
+        assert_eq!(
+            State::blocked_start_message("footprint-601:1", 250_000, pcbcraft_chrome::units::Unit::Mm),
+            "Track start is blocked: a 0.25 mm track would be too close to footprint-601:1. Narrow the track, lower the clearance, or start from another point."
+        );
+        assert_eq!(
+            State::blocked_start_message("", 150_000, pcbcraft_chrome::units::Unit::Mil),
+            "Track start is blocked: a 5.9055 mil track cannot leave this point. Narrow the track, lower the clearance, or start from another point."
+        );
+    }
+
     /// Each segment takes the layer of the most recent via at or before its start vertex.
     #[test]
     fn segments_follow_their_layer_changes() {
@@ -2542,7 +2629,7 @@ mod tests {
 
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let painter = ui.painter();
-            paint_draft_groups(painter, &path, &layers, &changes, 2, 4.0, 4.0, 10.0, 5.0, true, |_| color);
+            paint_draft_groups(painter, &path, &layers, &changes, 2, |_| 4.0, 4.0, 10.0, 5.0, true, |_| color);
         });
         output.textures_delta.clear();
         let segment_color = |a: Pos2, b: Pos2| {

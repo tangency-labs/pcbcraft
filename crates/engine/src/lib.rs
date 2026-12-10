@@ -13,6 +13,7 @@ pub mod board;
 pub mod clipboard;
 pub mod clipboard_text;
 pub mod command_api;
+pub mod command_search;
 pub mod edits;
 pub mod erc;
 pub mod error_codes;
@@ -61,8 +62,8 @@ pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
-    ADD_TRACKS, ADD_VIA, DELETE_TRACKS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS, SET_COPPER_LOCKED, SET_TRACK_WIDTH,
-    SET_VIA_SIZE, UNROUTE_CONNECTION,
+    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS, SET_COPPER_LOCKED,
+    SET_TRACK_WIDTH, SET_VIA_SIZE, UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use board::via_protection::SET_VIA_PROTECTION;
@@ -238,6 +239,8 @@ enum ParamKind {
     JunctionId,
     /// A bounded point in nanometers.
     Point,
+    /// A displacement between any two bounded points in nanometers.
+    DisplacementPoint,
     Selection,
     BoardSetup,
     SilkscreenSettings,
@@ -273,6 +276,7 @@ enum ParamKind {
     TrackPath,
     PreviousRoute,
     TrackWidth,
+    TrackSegmentWidths,
     TrackId,
     TrackIds,
     LayerChanges,
@@ -356,6 +360,8 @@ enum ParamKind {
     NetPropertyChanges,
     ViaDiameter,
     ViaDrill,
+    ViaArrayCount,
+    ViaArrayRadius,
     Closed,
     Locked,
     BoardId,
@@ -399,6 +405,10 @@ enum ParamKind {
     PinTableDelimiter,
     /// Optional column-index mapping for pin-table preview.
     PinTableMapping,
+    /// IPC-7351 package dimensions and process tolerances for land pattern comparison.
+    LandPatternInput,
+    /// Non-negative nanometer tolerance limit for land pattern deviation checks.
+    LandPatternTolerance,
     /// `"all"` or distinct unit IDs of a new part, placed together.
     PartUnits,
     /// Units per row when several units are placed together.
@@ -498,6 +508,8 @@ impl ParamKind {
             Self::PinTableText => json!({"type":"string","maxLength":authoring::pin_table::MAX_BYTES}),
             Self::PinTableDelimiter => authoring::pin_table::delimiter_schema(),
             Self::PinTableMapping => authoring::pin_table::mapping_schema(),
+            Self::LandPatternInput => board::land_pattern::deviation::input_schema(),
+            Self::LandPatternTolerance => json!({"type":"integer","minimum":0,"maximum":i64::MAX}),
             Self::PartUnits => {
                 json!({"oneOf":[{"type":"string","enum":["all"]},{"type":"array","minItems":1,"maxItems":part_instances::units::MAX_PLACED_UNITS,"uniqueItems":true,"items":Self::LibrarySource.schema()}]})
             }
@@ -635,7 +647,12 @@ impl ParamKind {
             Self::FindingCursor => json!({"type":"string","pattern":"^[A-Za-z0-9_-]+$","maxLength":board::drc::MAX_CURSOR_LEN}),
             Self::ViaDiameter => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM + 1,"maximum":board::track::MAX_VIA_DIAMETER_NM}),
             Self::ViaDrill => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM,"maximum":board::track::MAX_VIA_DIAMETER_NM - 1}),
+            Self::ViaArrayCount => json!({"type":"integer","minimum":2,"maximum":board::track::MAX_VIAS}),
+            Self::ViaArrayRadius => json!({"type":"integer","minimum":1,"maximum":MAX_CENTER_NM}),
             Self::TrackWidth => json!({"type":"integer","minimum":board::track::MIN_WIDTH_NM,"maximum":board::track::MAX_WIDTH_NM}),
+            Self::TrackSegmentWidths => {
+                json!({"type":"array","minItems":1,"maxItems":board::track::MAX_PATH_POINTS - 1,"items":Self::TrackWidth.schema()})
+            }
             Self::TrackIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})
             }
@@ -740,6 +757,7 @@ impl ParamKind {
             }
             Self::WireBends => json!({"type": "array", "maxItems": wire::MAX_BENDS, "items": point_schema()}),
             Self::Point => point_schema(),
+            Self::DisplacementPoint => xy_schema(Self::Displacement),
             Self::Rotation => json!({"type": "integer", "enum": [0, 90, 180, 270]}),
             Self::MirrorAxis => json!({"type": "string", "enum": ["horizontal", "vertical"]}),
             Self::Revision => json!({"type": "integer", "minimum": 0}),
@@ -951,6 +969,10 @@ impl ParamKind {
             Self::PinTableDelimiter if value.as_str().and_then(authoring::pin_table::Delimiter::parse).is_some() => Ok(()),
             Self::PinTableDelimiter => Err("must be auto, comma, tab or semicolon"),
             Self::PinTableMapping => authoring::pin_table::validate_mapping_value(value).map(|_| ()),
+            Self::LandPatternInput if board::land_pattern::deviation::validate_input_value(value).is_ok() => Ok(()),
+            Self::LandPatternInput => Err("must contain valid IPC-7351 land pattern inputs"),
+            Self::LandPatternTolerance if board::assembly_profile::integer(value).is_some_and(|n| n >= 0) => Ok(()),
+            Self::LandPatternTolerance => Err("must be a non-negative integer nanometer tolerance"),
             Self::PartUnits if part_instances::units::valid_units(value) => Ok(()),
             Self::PartUnits => Err("must be \"all\" or 1 to 32 distinct unit IDs"),
             Self::UnitColumns if value.as_u64().is_some_and(|n| (1..=part_instances::units::MAX_PLACED_UNITS).contains(&n)) => Ok(()),
@@ -1016,6 +1038,14 @@ impl ParamKind {
                 Ok(())
             }
             Self::TrackWidth if value.as_i64().is_some_and(|n| (board::track::MIN_WIDTH_NM..=board::track::MAX_WIDTH_NM).contains(&n)) => Ok(()),
+            Self::TrackSegmentWidths
+                if value.as_array().is_some_and(|values| {
+                    (1..board::track::MAX_PATH_POINTS).contains(&values.len())
+                        && values.iter().all(|width| board::track::segment_width(width).is_some())
+                }) =>
+            {
+                Ok(())
+            }
             Self::TrackIds
                 if value.as_array().is_some_and(|ids| {
                     (1..=board::track::MAX_TRACKS).contains(&ids.len())
@@ -1258,9 +1288,14 @@ impl ParamKind {
             Self::LayerChanges => Err("must contain layer changes with a vertex index and a copper layer UUID"),
             Self::ViaDiameter => Err("must be a via pad diameter from 50001 to 10000000 nanometers"),
             Self::ViaDrill => Err("must be a via drill from 50000 to 9999999 nanometers"),
+            Self::ViaArrayCount if value.as_u64().is_some_and(|n| (2..=board::track::MAX_VIAS as u64).contains(&n)) => Ok(()),
+            Self::ViaArrayCount => Err("must be a whole number from 2 through the board via limit"),
+            Self::ViaArrayRadius if value.as_i64().is_some_and(|n| (1..=MAX_CENTER_NM).contains(&n)) => Ok(()),
+            Self::ViaArrayRadius => Err("must be a positive whole number of nanometers within the board coordinate range"),
             Self::TrackPath => Err("must contain 2–256 bounded vertices"),
             Self::PreviousRoute => Err("must contain at most 256 bounded vertices"),
             Self::TrackWidth => Err("must be a track width from 10000 to 10000000 nanometers"),
+            Self::TrackSegmentWidths => Err("must contain 1–255 track widths from 10000 to 10000000 nanometers"),
             Self::TrackIds if value.as_array().is_some_and(|ids| ids.len() > board::track::MAX_TRACKS) => Err("must list at most 65536 IDs"),
             Self::TrackIds => Err("must contain unique non-nil track UUIDs"),
             Self::DrawingPoints => Err("must contain 1–2048 bounded vertices"),
@@ -1377,6 +1412,13 @@ impl ParamKind {
             Self::WireEndpoint if matches!(wire::Anchor::parse(value), Some(wire::Anchor::Existing(_) | wire::Anchor::Split { .. })) => Ok(()),
             Self::WireBends if wire::parse_bends(value).is_some() => Ok(()),
             Self::Point if serde_json::from_value::<schematic::Point>(value.clone()).ok().is_some_and(|point| wire::valid_point(&point)) => Ok(()),
+            Self::DisplacementPoint
+                if value.as_object().is_some_and(|v| v.len() == 2)
+                    && value.get("x_nm").is_some_and(|x| Self::Displacement.validate(x).is_ok())
+                    && value.get("y_nm").is_some_and(|y| Self::Displacement.validate(y).is_ok()) =>
+            {
+                Ok(())
+            }
             Self::Rotation if matches!(value.as_u64(), Some(0 | 90 | 180 | 270)) => Ok(()),
             Self::MirrorAxis if value.as_str().and_then(schematic::MirrorAxis::parse).is_some() => Ok(()),
             Self::Terminal if Terminal::parse(value).is_some() => Ok(()),
@@ -1432,6 +1474,7 @@ impl ParamKind {
             Self::WireEndpoint => Err("must identify an existing terminal, junction or point on a wire"),
             Self::WireBends => Err("must contain at most 64 bounded points"),
             Self::Point => Err("must be a point with whole-nanometer x_nm and y_nm within the schematic bounds"),
+            Self::DisplacementPoint => Err("must have whole-nanometer x_nm and y_nm within twice the coordinate bounds"),
             Self::Rotation => Err("must be 0, 90, 180 or 270 degrees"),
             Self::MirrorAxis => Err("must be horizontal or vertical"),
             Self::Terminal => Err("must identify a symbol and one of its terminal numbers"),
@@ -1454,7 +1497,12 @@ fn canonical_non_nil_uuid_schema() -> Value {
 
 /// Publish the strict bounded point representation used by free wire endpoints and bends.
 fn point_schema() -> Value {
-    json!({"type": "object", "properties": {"x_nm": ParamKind::Coordinate.schema(), "y_nm": ParamKind::Coordinate.schema()}, "required": ["x_nm", "y_nm"], "additionalProperties": false})
+    xy_schema(ParamKind::Coordinate)
+}
+
+/// Give both nanometer axes the same scalar bounds and disallow extra keys.
+fn xy_schema(axis: ParamKind) -> Value {
+    json!({"type": "object", "properties": {"x_nm": axis.schema(), "y_nm": axis.schema()}, "required": ["x_nm", "y_nm"], "additionalProperties": false})
 }
 
 /// Publish a strict fixed interface endpoint alongside ordinary terminals and junctions.
@@ -1518,6 +1566,12 @@ impl Command {
         }
         let required: Vec<&str> = included().filter(|p| p.required).map(|p| p.name).collect();
         let mut schema = json!({"type": "object", "properties": params, "required": required, "additionalProperties": false});
+        if self.id == library::sources::CHECK_LAND_PATTERN_DEVIATION {
+            schema["oneOf"] = json!([
+                {"required":["item"],"properties":{"library":false,"definition":false,"definition_revision":false}},
+                {"required":["library","definition","definition_revision"],"properties":{"item":false}}
+            ]);
+        }
         if self.id == sheet_split::SPLIT {
             schema["dependentRequired"] = json!({"x_nm":["y_nm"], "y_nm":["x_nm"]});
         }
@@ -1535,6 +1589,10 @@ impl Command {
             })));
             schema["if"] = json!({"required":["mode"]});
             schema["then"] = json!({"properties":{"tracks":{"maxItems":board::track::MAX_PATH_POINTS}}});
+        }
+        if self.id == ADD_TRACKS {
+            schema["if"] = json!({"required":["segment_widths_nm"]});
+            schema["then"] = board::track::segment_width_arity_schema();
         }
         schema
     }
@@ -1593,6 +1651,7 @@ const SYMBOL_FIELD_EDITS: [&str; 8] = ["reference", "value", "designator_locked"
 /// Assign a pinned generic footprint and record its physical pad mapping.
 pub const PLACE_FOOTPRINT: &str = "pcb.place_footprint";
 pub use board::assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINTS};
+pub use board::back_annotation::PREVIEW_REFERENCE_RENAME;
 pub use board::near::PLACE_NEAR_PAD;
 pub use board::transform::{ALIGN_FOOTPRINTS, ALIGN_MODES, AlignMode};
 pub use board::update::INITIALIZE_BASELINE as INITIALIZE_UPDATE_BASELINE;
@@ -2721,6 +2780,17 @@ const CATALOG: &[Command] = &[
         params: &[BOARD, EXPECTED_REVISION, board::relations::commands::REMAP_CHOICES],
     },
     Command {
+        id: PREVIEW_REFERENCE_RENAME,
+        title: "Preview Board Reference Rename",
+        summary: "Preview a schematic reference rename for a placed footprint. Addresses the part by placed footprint identity and does not edit the project. Printed text is not a part reference.",
+        params: &[
+            Param { required: true, name: "board", summary: "UUID of the physical board from project inspection", kind: ParamKind::BoardId },
+            Param { required: true, name: "footprint", summary: "Placed footprint ID from the addressed board", kind: ParamKind::FootprintId },
+            Param { required: true, name: "reference", summary: "Proposed shared reference, such as R50", kind: ParamKind::Text },
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
         id: APPLY_UPDATE,
         title: "Apply Board Update",
         summary: "Accept one current preview atomically, preserving unchanged footprint placement. Stale, replaced or foreign-session tokens are refused.",
@@ -3033,6 +3103,7 @@ const CATALOG: &[Command] = &[
     library::sources::COMMANDS[15],
     library::sources::COMMANDS[16],
     library::sources::COMMANDS[17],
+    library::sources::COMMANDS[18],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -3259,6 +3330,12 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::TrackPath,
             },
             Param {
+                name: "segment_widths_nm",
+                required: false,
+                summary: "Exactly one width per consecutive point pair when present, overriding the uniform width",
+                kind: ParamKind::TrackSegmentWidths,
+            },
+            Param {
                 name: "merge_same_net",
                 required: false,
                 summary: "Allow displaced tracks to merge with their original net or copper island; defaults to preserving spacing",
@@ -3315,6 +3392,41 @@ const CATALOG: &[Command] = &[
                 name: "via_drill_nm",
                 required: false,
                 summary: "Via drill diameter in integer nanometers, smaller than the pad",
+                kind: ParamKind::ViaDrill,
+            },
+        ],
+    },
+    Command {
+        id: ADD_VIA_ARRAY,
+        title: "Place Via Array",
+        summary: "Place standalone through vias in a straight line or evenly around a circle. The whole array is one undo step; a bad position or new short refuses the whole array.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "origin", required: true, summary: "First linear position or circular center in board nanometers", kind: ParamKind::Point },
+            Param { name: "count", required: true, summary: "Number of new vias, including the first", kind: ParamKind::ViaArrayCount },
+            Param {
+                name: "step",
+                required: false,
+                summary: "Nonzero linear displacement in nanometers; give either step or radius_nm",
+                kind: ParamKind::DisplacementPoint,
+            },
+            Param {
+                name: "radius_nm",
+                required: false,
+                summary: "Circle radius in nanometers; starts at +X, advancing toward +Y. Give either radius_nm or step",
+                kind: ParamKind::ViaArrayRadius,
+            },
+            Param {
+                name: "via_diameter_nm",
+                required: true,
+                summary: "Pad diameter of every via in integer nanometers",
+                kind: ParamKind::ViaDiameter,
+            },
+            Param {
+                name: "via_drill_nm",
+                required: true,
+                summary: "Drill diameter of every via in integer nanometers, smaller than the pad",
                 kind: ParamKind::ViaDrill,
             },
         ],
@@ -4809,6 +4921,14 @@ impl Project {
         self.symbol_index(id).map(|index| &self.symbols[index])
     }
 
+    /// Reject a reference already owned by a different part instance in the project.
+    fn check_reference_available(&self, owner: u64, reference: &str) -> Result<(), CommandError> {
+        if self.components.values().any(|other| other.ordinal != owner && other.reference == reference) {
+            return Err(CommandError::InvalidParams(format!("another component is already {reference}")));
+        }
+        Ok(())
+    }
+
     /// Resolve a placement's owner in this snapshot. Foreign placements may have no component.
     pub fn component(&self, symbol: &SymbolPlacement) -> Option<&PartInstance> {
         self.components.get(&symbol.component)
@@ -5343,6 +5463,7 @@ impl Session {
             | library::sources::PREPARE_MODEL_IMPORT
             | library::sources::PREVIEW_PIN_REMAP
             | library::sources::PREVIEW_PIN_TABLE
+            | library::sources::CHECK_LAND_PATTERN_DEVIATION
             | library::check::CHECK
             | library::sources::lifecycle::LOOKUP => true,
             "project.new" => true,
@@ -5436,6 +5557,7 @@ impl Session {
             | ASSIGN_FOOTPRINT
             | INITIALIZE_UPDATE_BASELINE
             | PREVIEW_UPDATE
+            | PREVIEW_REFERENCE_RENAME
             | APPLY_UPDATE
             | APPLY_FOOTPRINT_REVISION
             | CANCEL_UPDATE
@@ -5493,6 +5615,7 @@ impl Session {
             | netlist::EXPORT_BOARD_NETLIST
             | ADD_TRACKS
             | ADD_VIA
+            | ADD_VIA_ARRAY
             | MOVE_TRACKS
             | RESHAPE_TRACKS
             | REPLACE_TRACK_PATH
@@ -5582,13 +5705,24 @@ impl Session {
     /// `project.board` (the default), under each `project.boards[]` entry without the
     /// compatibility copy, or under both. Every other field is the same for each projection.
     pub fn inspect_projected(&self, projection: board::projection::BoardProjection) -> Value {
+        self.inspect_with_prepared_vias(projection, None)
+    }
+
+    /// Use already inspected vias only for their matching committed board; all other fields
+    /// still describe the current session, including revision, history and pending board updates.
+    fn inspect_with_prepared_vias(
+        &self,
+        projection: board::projection::BoardProjection,
+        prepared: Option<(board::view::BoardTarget, board::via_nets::RoutedInspection)>,
+    ) -> Value {
+        let mut prepared = prepared;
         let project = self.project.as_ref().map(|p| {
             let mut inspected = json!({
                 "id": p.id(),
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
                 "boards": p.boards().map(|board| {
-                    let routed = board.inspect_routed();
+                    let routed = prepared.take_if(|(target, _)| *target == board.target).map_or_else(|| board.inspect_routed(), |(_, routed)| routed);
                     let mut value = json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()});
                     let groups = board.inspect_matching_groups();
                     if !groups.is_empty() { value["matching_groups"] = json!(groups); }
@@ -5711,6 +5845,10 @@ impl Session {
         if id == annotation::PREVIEW {
             self.validate_project_command(id, params)?;
             return self.preview_annotation(params);
+        }
+        if id == PREVIEW_REFERENCE_RENAME {
+            self.validate_project_command(id, params)?;
+            return self.preview_reference_rename(params);
         }
         if id == sheet_split::PREVIEW {
             self.validate_project_command(id, params)?;
@@ -6317,8 +6455,8 @@ impl Session {
     }
 
     /// Check catalog parameters, board identity and availability without generating query data
-    /// or changing the session. Layer-group inspection and output-recipe edits read or store only
-    /// metadata, the assembly check does not interpret stored copper arcs or teardrops (it
+    /// or changing the session. Layer-group inspection, output-recipe edits and reference-rename previews
+    /// read or store only metadata and identity, the assembly check does not interpret stored copper arcs or teardrops (it
     /// reads package definitions with their orientation statements, the board's silkscreen
     /// settings, and placements with their references and positions), and block matching reads
     /// only accepted parts, pins, nets and baseline references, so they can run regardless
@@ -6340,6 +6478,7 @@ impl Session {
                     | CHECK_ASSEMBLY
                     | EXPORT_FABRICATION
                     | EXPORT_ASSEMBLY
+                    | PREVIEW_REFERENCE_RENAME
                     | board::reference_check::CHECK
                     | board::replication::MATCH_BLOCK_TARGETS
             );
@@ -6390,6 +6529,7 @@ impl Session {
             id,
             INITIALIZE_UPDATE_BASELINE
                 | PREVIEW_UPDATE
+                | PREVIEW_REFERENCE_RENAME
                 | APPLY_UPDATE
                 | APPLY_FOOTPRINT_REVISION
                 | PLACE_ASSIGNED_FOOTPRINT
@@ -6440,6 +6580,7 @@ impl Session {
                 | netlist::EXPORT_BOARD_NETLIST
                 | ADD_TRACKS
                 | ADD_VIA
+                | ADD_VIA_ARRAY
                 | MOVE_TRACKS
                 | RESHAPE_TRACKS
                 | REPLACE_TRACK_PATH
@@ -6552,6 +6693,7 @@ impl Session {
                 | ASSIGN_FOOTPRINT
                 | INITIALIZE_UPDATE_BASELINE
                 | PREVIEW_UPDATE
+                | PREVIEW_REFERENCE_RENAME
                 | APPLY_UPDATE
                 | APPLY_FOOTPRINT_REVISION
                 | CANCEL_UPDATE
@@ -6814,6 +6956,9 @@ impl Session {
             ASSIGN_FOOTPRINT => self.assign_footprint(params)?,
             INITIALIZE_UPDATE_BASELINE => self.initialize_update_baseline(params)?,
             PREVIEW_UPDATE => self.preview_board_update(params)?,
+            PREVIEW_REFERENCE_RENAME => {
+                self.preview_reference_rename(params)?;
+            }
             APPLY_UPDATE => self.apply_board_update(params)?,
             APPLY_FOOTPRINT_REVISION => self.apply_footprint_revision(params)?,
             CANCEL_UPDATE => self.cancel_board_update(params)?,
@@ -6942,7 +7087,7 @@ impl Session {
             UNROUTE_CONNECTION => {
                 self.unroute_connection(params)?;
             }
-            ADD_TRACKS | ADD_VIA | MOVE_TRACKS | RESHAPE_TRACKS | SET_TRACK_WIDTH | SET_VIA_NET | SET_VIA_SIZE | DELETE_TRACKS => {
+            ADD_TRACKS | ADD_VIA | ADD_VIA_ARRAY | MOVE_TRACKS | RESHAPE_TRACKS | SET_TRACK_WIDTH | SET_VIA_NET | SET_VIA_SIZE | DELETE_TRACKS => {
                 self.edit_tracks(id, params)?;
             }
             "edit.undo" => self.step(false),
@@ -7227,9 +7372,7 @@ impl Session {
         }
         if supplied_reference.is_some() {
             schematic::check_reference(&reference).map_err(CommandError::InvalidParams)?;
-            if project.components.values().any(|other| other.ordinal != component.ordinal && other.reference == reference) {
-                return Err(CommandError::InvalidParams(format!("another component is already {reference}")));
-            }
+            project.check_reference_available(component.ordinal, &reference)?;
         }
         if supplied_value.is_some() {
             schematic::check_value(&value).map_err(CommandError::InvalidParams)?;
@@ -8065,8 +8208,15 @@ fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
         }
         let checked = if command.id == library::sources::PREVIEW_PIN_REMAP && param.name == "item" {
             value.is_object().then_some(()).ok_or_else(|| "Pin remap item must be an object.".into())
+        } else if command.id == library::sources::CHECK_LAND_PATTERN_DEVIATION && param.name == "definition_revision" {
+            board::assembly_profile::integer(value)
+                .filter(|n| (1..=i64::from(u32::MAX)).contains(n))
+                .map(|_| ())
+                .ok_or_else(|| "must be a positive 32-bit revision".to_owned())
         } else if matches!(param.kind, ParamKind::PinRemaps) {
             authoring::remap::decode(value).map(|_| ())
+        } else if matches!(param.kind, ParamKind::LandPatternInput) {
+            board::land_pattern::deviation::validate_input_value(value).map(|_| ())
         } else if matches!(param.kind, ParamKind::AnnotationOptions) {
             annotation::options::parse(value).map(|_| ())
         } else if matches!(param.kind, ParamKind::PartMetadata) {
