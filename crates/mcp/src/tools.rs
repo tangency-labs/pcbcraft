@@ -42,7 +42,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "list_commands",
             "List commands",
-            "Every available command, with its summary and parameters. Set `detail` to false for a compact list of IDs and opening summary sentences, with or without a filter. `describe_command` gives the full descriptor for one command, and `describe_commands` describes several in one call. `filter` runs ranked keyword and EDA-synonym search across command IDs, titles and summaries and returns hits in ranked order; unless `detail` is false, the top 5 hits carry full summaries and parameter schemas (compact summaries for further hits) so a discovered command can be invoked in one round trip. A command this session refuses with `out_of_scope` carries `\"allowed\": false`; set `allowed_only` to true to leave those out. A second part gives the command API version, the catalog revision, the session scope and the optional features this build offers. Set `if_none_match` to a catalog revision you already hold: while it is still current the reply is only `{\"unchanged\": true, \"catalog_revision\": ...}` (with `scope` in a scoped session), so reuse the list you have.",
+            "Every available command, with its summary and parameters. Set `detail` to false for a compact list of IDs and opening summary sentences, with or without a filter. `describe_command` gives the full descriptor for one command, and `describe_commands` describes several in one call. `filter` runs ranked keyword and EDA-synonym search across command IDs, titles and summaries and returns hits in ranked order; unless `detail` is false, the top 5 hits carry full summaries and parameter schemas (compact summaries for further hits) so a discovered command can be invoked in one round trip. A command this session refuses with `out_of_scope` carries `\"allowed\": false`; set `allowed_only` to true to leave those out. A second part gives the command API version, the catalog revision, the session scope and the optional features this build offers. Set `if_none_match` to a catalog revision you already hold: while it is still current and no `filter` is set, the reply is only `{\"unchanged\": true, \"catalog_revision\": ...}` (with `scope` in a scoped session), so reuse the list you have; a filtered search always returns its hits.",
             json!({"filter": {"type": "string"}, "detail": {"type": "boolean", "default": true}, "allowed_only": {"type": "boolean", "default": false}, "if_none_match": {"type": "string"}}),
             &[],
             Effect::ReadOnly,
@@ -290,12 +290,16 @@ fn unchanged(catalog: &Catalog, scope: Option<SessionScope>) -> Value {
     json!({"content": [{"type": "text", "text": about.to_string()}], "structuredContent": about})
 }
 
-/// `list_commands`: the unchanged reply when `if_none_match` names the current revision, else
-/// the [`listed_commands`] with their metadata, exactly as without `if_none_match`.
+/// `list_commands`: the unchanged reply when `if_none_match` names the current revision and no
+/// non-empty `filter` is given, else the [`listed_commands`] with their metadata, exactly as
+/// without `if_none_match`. A filtered search always answers its hits: the revision covers the
+/// catalog's descriptors, not the search core's ranking or synonyms, which can change while the
+/// catalog does not.
 fn list_commands(backend: &mut dyn Backend, args: &Value) -> Result<Value, Failure> {
     let catalog = backend.catalog()?;
     let scope = backend.scope();
-    if args["if_none_match"].as_str() == Some(catalog.revision()) {
+    let filtered = args["filter"].as_str().is_some_and(|filter| !filter.trim().is_empty());
+    if !filtered && args["if_none_match"].as_str() == Some(catalog.revision()) {
         return Ok(unchanged(&catalog, scope));
     }
     let listed = listed_commands(catalog.commands(), args, scope);

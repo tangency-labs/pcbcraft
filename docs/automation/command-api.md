@@ -63,9 +63,10 @@ These are three separate things:
   `{"unchanged": true, "catalog_revision": "..."}` (plus `scope` in a
   headless session, so you can confirm your cached list, with its
   `"allowed": false` marks, was read under the same scope), as its one text
-  part and `structuredContent`, whatever `filter`, `detail` or `allowed_only`
-  say. Any other value returns the same full or compact list as a call
-  without it.
+  part and `structuredContent`, whatever `detail` or `allowed_only` say. A
+  call with a non-empty `filter` always returns its search hits, because the
+  revision covers the catalog's descriptors, not search ranking or synonyms.
+  Any other value returns the same full or compact list as a call without it.
   The live MCP bridge keeps the editor's catalog for the connection, keyed by
   this revision: `list_commands`, `describe_command` and `describe_commands`
   ask the editor whether its revision is unchanged (raw live clients do the

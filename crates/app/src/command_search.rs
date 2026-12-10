@@ -30,7 +30,9 @@ struct Entry {
 }
 
 impl Entry {
-    /// Read a descriptor; one without an id is left out. A missing title shows the id.
+    /// Read a descriptor; one without an id is left out. A missing title shows the id. A missing
+    /// or non-string summary gives empty summary search text, so the command stays searchable by
+    /// its id and title only.
     fn from_descriptor(descriptor: &Value) -> Option<Self> {
         let id = descriptor["id"].as_str()?.to_owned();
         let title = descriptor["title"].as_str().unwrap_or(&id).to_owned();

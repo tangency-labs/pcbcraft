@@ -220,12 +220,17 @@ pub fn search_commands(commands: &[SearchableCommand<'_>], query: &str) -> Vec<S
         return all.into_iter().map(|(_, _, index)| SearchHit { index, score: 0 }).collect();
     }
 
-    let query_lower = trimmed.to_ascii_lowercase();
-    let query_norm = normalize_spaces(&query_lower);
-    let tokens = parse_query_tokens(&query_lower);
+    let mut query_lower = trimmed.to_ascii_lowercase();
+    let (tokens, admitted_end) = parse_query_tokens(&query_lower);
     if tokens.is_empty() {
         return Vec::new();
     }
+    // Tokens beyond the cap are discarded, so whole-query bonuses and phrase matching read the
+    // text only through the last admitted token; a query within the cap keeps its whole text.
+    if let Some(end) = admitted_end {
+        query_lower.truncate(end);
+    }
+    let query_norm = normalize_spaces(&query_lower);
 
     let mut scored: Vec<(MatchClass, u32, String, String, usize)> = commands
         .iter()
@@ -313,25 +318,51 @@ fn is_id_token(raw: &str) -> bool {
         && raw.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.')
 }
 
-/// Parse lowercased query text into up to [`MAX_QUERY_TOKENS`] typed tokens.
-fn parse_query_tokens(query_lower: &str) -> Vec<QueryToken> {
-    let mut tokens = Vec::new();
-    for raw in query_lower.split_whitespace() {
-        if tokens.len() >= MAX_QUERY_TOKENS {
-            break;
-        }
-        if is_id_token(raw) {
-            tokens.push(QueryToken::Id(raw.to_owned()));
-            continue;
-        }
-        for piece in split_words(raw) {
-            if tokens.len() >= MAX_QUERY_TOKENS {
-                break;
+/// Byte offset and text of each non-empty run of `text` between characters where `is_separator`
+/// holds.
+fn spans(text: &str, is_separator: impl Fn(char) -> bool) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for (offset, ch) in text.char_indices() {
+        if is_separator(ch) {
+            if let Some(begin) = start.take() {
+                out.push((begin, &text[begin..offset]));
             }
-            tokens.push(QueryToken::Word(piece));
+        } else if start.is_none() {
+            start = Some(offset);
         }
     }
-    tokens
+    if let Some(begin) = start {
+        out.push((begin, &text[begin..]));
+    }
+    out
+}
+
+/// Parse lowercased query text into up to [`MAX_QUERY_TOKENS`] typed tokens.
+///
+/// Also returns `Some(end)`, the byte offset just past the last admitted token, when the cap
+/// discarded a later token, or `None` when every token was admitted.
+fn parse_query_tokens(query_lower: &str) -> (Vec<QueryToken>, Option<usize>) {
+    let mut tokens = Vec::new();
+    let mut admitted_end = 0;
+    for (raw_start, raw) in spans(query_lower, char::is_whitespace) {
+        if is_id_token(raw) {
+            if tokens.len() >= MAX_QUERY_TOKENS {
+                return (tokens, Some(admitted_end));
+            }
+            tokens.push(QueryToken::Id(raw.to_owned()));
+            admitted_end = raw_start + raw.len();
+            continue;
+        }
+        for (piece_start, piece) in spans(raw, |ch| !ch.is_ascii_alphanumeric()) {
+            if tokens.len() >= MAX_QUERY_TOKENS {
+                return (tokens, Some(admitted_end));
+            }
+            tokens.push(QueryToken::Word(piece.to_owned()));
+            admitted_end = raw_start + piece_start + piece.len();
+        }
+    }
+    (tokens, None)
 }
 
 /// Split lowercased text into alphanumeric word tokens.
@@ -468,7 +499,9 @@ fn score_word_token(cmd: &IndexedCommand, word: &str) -> Option<(u32, MatchClass
     let synonym = synonym_word_score(cmd, word, &stem);
     // A direct hit that is also reinforced by a title-level EDA synonym (for example "Route Track"
     // matching "track" directly and "route" by synonym) ranks slightly above a plain direct hit.
-    let best = if direct > 0 && synonym >= 600 { direct.saturating_add(80) } else { direct.max(synonym) };
+    // The bonus applies only to a direct title or ID hit (>= 450), and never yields less than the
+    // synonym score, so a summary-only direct hit cannot lower a stronger title-synonym score.
+    let best = if direct >= 450 && synonym >= 600 { direct.saturating_add(80).max(synonym) } else { direct.max(synonym) };
     // Direct: exact, stem or prefix word hit in title or ID (`direct_word_score` >= 650).
     // Expanded: a title/ID substring hit (>= 450) or a title/ID synonym or phrase hit (>= 550).
     // Summary: anything weaker reaches the command only through its summary.
@@ -502,9 +535,11 @@ fn direct_word_score(cmd: &IndexedCommand, word: &str, stem: &str) -> u32 {
         750
     } else if matches_prefix(&cmd.id_tokens) {
         650
-    } else if word.len() >= 3 && cmd.title_lower.contains(word) {
+    } else if word.len() >= 2 && cmd.title_lower.contains(word) {
+        // Infix title/ID hits (two characters or more, e.g. `do` in "Undo") stay in the Expanded
+        // class (< 650) so they never outrank direct word matches.
         500
-    } else if word.len() >= 3 && cmd.id_lower.contains(word) {
+    } else if word.len() >= 2 && cmd.id_lower.contains(word) {
         450
     } else if matches_exact(&cmd.summary_tokens) {
         350
@@ -754,6 +789,63 @@ mod tests {
         // Ripup -> unroute
         let ripup = catalog_ids("ripup");
         assert_eq!(ripup.first().copied(), Some("pcb.unroute_connection"), "ripup top hits: {:?}", &ripup[..5.min(ripup.len())]);
+    }
+
+    #[test]
+    fn tokens_discarded_by_the_cap_do_not_change_ranking() {
+        let go16 = vec!["go"; MAX_QUERY_TOKENS].join(" ");
+        let short_title = go16.clone();
+        let long_title = format!("{go16} now");
+        let sample = [
+            SearchableCommand { id: "tools.short", title: &short_title, summary: "" },
+            SearchableCommand { id: "tools.long", title: &long_title, summary: "" },
+        ];
+        let within_cap = search_commands(&sample, &go16);
+        assert_eq!(within_cap.first().map(|hit| sample[hit.index].id), Some("tools.short"));
+        // A 17th token is discarded, so it must not change the order or the scores.
+        assert_eq!(search_commands(&sample, &format!("{go16} now")), within_cap);
+
+        // Within the cap the whole text is kept, punctuation included.
+        let (tokens, end) = parse_query_tokens("pcb.add_tracks route");
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(end, None);
+        let (tokens, end) = parse_query_tokens(&format!("{go16}  now"));
+        assert_eq!(tokens.len(), MAX_QUERY_TOKENS);
+        assert_eq!(end, Some(go16.len()));
+    }
+
+    #[test]
+    fn summary_match_never_lowers_a_title_synonym_score() {
+        let bare = [SearchableCommand { id: "tools.a", title: "Route", summary: "" }];
+        let with_summary = [SearchableCommand { id: "tools.a", title: "Route", summary: "Trace." }];
+        let bare_hits = search_commands(&bare, "trace");
+        let summary_hits = search_commands(&with_summary, "trace");
+        assert_eq!(bare_hits.len(), 1);
+        assert_eq!(summary_hits.len(), 1);
+        assert!(summary_hits[0].score >= bare_hits[0].score, "bare {bare_hits:?} vs summary {summary_hits:?}");
+
+        // Still in the Expanded class: a direct title hit outranks it.
+        let sample = [
+            SearchableCommand { id: "tools.a", title: "Route", summary: "Trace." },
+            SearchableCommand { id: "tools.b", title: "Trace Width", summary: "" },
+        ];
+        let ids: Vec<&str> = search_commands(&sample, "trace").into_iter().map(|hit| sample[hit.index].id).collect();
+        assert_eq!(ids, vec!["tools.b", "tools.a"]);
+    }
+
+    #[test]
+    fn two_character_fragments_find_titles_and_ids_below_direct_hits() {
+        let ids = catalog_ids("do");
+        assert!(ids.contains(&"edit.undo"), "`do` should find Undo: {ids:?}");
+
+        let sample = [
+            SearchableCommand { id: "edit.undo", title: "Undo", summary: "" },
+            SearchableCommand { id: "tools.do_it", title: "Do It", summary: "" },
+            SearchableCommand { id: "tools.other", title: "Other", summary: "Undo history." },
+        ];
+        let ranked: Vec<&str> = search_commands(&sample, "do").into_iter().map(|hit| sample[hit.index].id).collect();
+        // Direct word hit first, infix title/ID hit next; summary infix stays unmatched under 3 bytes.
+        assert_eq!(ranked, vec!["tools.do_it", "edit.undo"]);
     }
 
     #[test]
