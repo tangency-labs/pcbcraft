@@ -184,6 +184,9 @@ fn the_notes_fixture_keeps_its_texts_and_text_box_and_reports_its_drawings() {
     assert_eq!(styles, [crate::sheet_graphics::LineStyle::Dashed, crate::sheet_graphics::LineStyle::Solid]);
     let saved = encode_documents(imported.project).unwrap();
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    // Its multi-line notes beside drawings take the drawing format, which carries both.
+    let sheet = saved.iter().find(|(path, _)| path.starts_with("sheets/")).map(|(_, bytes)| String::from_utf8(bytes.clone()).unwrap()).unwrap();
+    assert!(sheet.contains("\"format\": \"pcbcraft-sheet/13\"") && sheet.contains(r"\n"), "{sheet}");
 }
 
 #[test]

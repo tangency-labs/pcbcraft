@@ -301,6 +301,44 @@ fn reader_refuses_misplaced_or_invalid_drawing_records() {
     );
 }
 
+/// Sheet/13 carries sheet/14's vocabulary: a drawing beside a multi-line note saves as sheet/13
+/// and reopens to the same bytes, removing the last line break keeps sheet/13, and deleting the
+/// drawing writes sheet/14 again with the bytes of the sheet saved before it. Sheet/14 refuses
+/// a drawing.
+#[test]
+fn drawings_and_multi_line_notes_save_as_sheet_format_13() {
+    let mut s = session();
+    let sheet = s.project().unwrap().sheet_target();
+    let path = format!("sheets/{}.json", sheet.id());
+    apply(&mut s, "schematic.place_text", json!({"sheet":sheet.id(),"text":"First\nsecond","x_nm":0,"y_nm":4 * G}));
+    let note = s.project().unwrap().for_sheet(sheet).unwrap().texts()[0].object_id();
+    let multi_line = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(String::from_utf8(multi_line[&path].clone()).unwrap().contains("\"format\": \"pcbcraft-sheet/14\""));
+
+    let id = draw(&mut s, sheet, json!({"kind":"line","points":[at(0, 0), at(3, 0)]}));
+    let both = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let saved = String::from_utf8(both[&path].clone()).unwrap();
+    assert!(saved.contains("\"format\": \"pcbcraft-sheet/13\""), "a drawing selects sheet/13 beside a line break: {saved}");
+    assert!(saved.contains(r#""text":"First\nsecond""#), "{saved}");
+    let reopened = persistence::decode_documents(&both).unwrap();
+    assert_eq!(reopened.for_sheet(sheet).unwrap().inspect_schematic()["graphics"], json!(graphics(&s, sheet)));
+    assert_eq!(persistence::encode_documents(reopened).unwrap(), both, "a no-op save keeps every byte");
+
+    let mut as_14 = both.clone();
+    as_14.insert(path.clone(), saved.replace("pcbcraft-sheet/13", "pcbcraft-sheet/14").into_bytes());
+    assert!(persistence::decode_documents(&as_14).unwrap_err().contains("drawings require sheet format 13"), "sheet/14 refuses a drawing");
+
+    apply(&mut s, "schematic.set_text", json!({"sheet":sheet.id(),"id":note,"text":"First","x_nm":0,"y_nm":4 * G}));
+    let single = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(String::from_utf8(single[&path].clone()).unwrap().contains("\"format\": \"pcbcraft-sheet/13\""), "the drawing keeps sheet/13");
+    assert_eq!(persistence::encode_documents(persistence::decode_documents(&single).unwrap()).unwrap(), single);
+    s.apply("edit.undo", &Value::Null).unwrap();
+
+    apply(&mut s, "schematic.delete_graphic", json!({"sheet":sheet.id(),"id":id}));
+    let cleared = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(cleared[&path], multi_line[&path], "deleting the drawing writes sheet/14 and its earlier bytes");
+}
+
 /// Move to New Sheet carries selected drawings with the circuitry; drawings alone are refused.
 #[test]
 fn move_to_new_sheet_carries_selected_drawings() {
