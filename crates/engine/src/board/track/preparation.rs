@@ -78,6 +78,8 @@ pub fn can_prepare_copper_edit(command: &str, params: &Value) -> bool {
 #[derive(Default)]
 struct BaseProjection {
     next: usize,
+    /// The accepted terminal index, built on the first projection batch and kept for the rest.
+    projection: crate::board::view::ProjectionIndex,
     lands: Vec<Land>,
     ready: Option<Arc<Vec<Land>>>,
 }
@@ -226,6 +228,8 @@ pub struct CopperEditJob {
     moved_footprints: BTreeSet<String>,
     carry: Option<CarryPass>,
     pitch_next: usize,
+    /// The candidate's accepted terminal index, built on the first pitch batch and kept for the rest.
+    pitch_projection: crate::board::view::ProjectionIndex,
     pitch_lands: Vec<Land>,
     lands: Option<Arc<Vec<Land>>>,
     builder: Option<IslandBuilder>,
@@ -409,6 +413,7 @@ impl Session {
             moved_footprints: BTreeSet::new(),
             carry: None,
             pitch_next: 0,
+            pitch_projection: Default::default(),
             pitch_lands: Vec::new(),
             lands: None,
             builder: None,
@@ -922,7 +927,7 @@ impl CopperEditJob {
                 let view = candidate.board_view(self.context.source.target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
                 let next = self.pitch_next;
                 let count = budget.min(32);
-                self.pitch_lands.extend(lands_from_footprints(view.footprints_range(next, count)));
+                self.pitch_lands.extend(lands_from_footprints(view.footprints_batch(&mut self.pitch_projection, next, count)));
                 self.pitch_next = next.saturating_add(count);
                 if self.pitch_next < candidate.board.footprints.len() {
                     return Ok(false);
@@ -943,7 +948,8 @@ impl CopperEditJob {
                 if base.ready.is_none() {
                     let next = base.next;
                     let count = budget.min(32);
-                    base.lands.extend(lands_from_footprints(view.footprints_range(next, count)));
+                    let projected = lands_from_footprints(view.footprints_batch(&mut base.projection, next, count));
+                    base.lands.extend(projected);
                     base.next = base.next.saturating_add(count);
                     if base.next < source.snapshot.board.footprints.len() {
                         return Ok(false);

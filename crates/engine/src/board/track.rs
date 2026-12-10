@@ -1631,6 +1631,10 @@ pub(super) struct CarryPass {
     moved: BTreeSet<String>,
     target: super::view::BoardTarget,
     footprint_next: usize,
+    /// Accepted terminal indexes of the board before and after the edit, built on the first
+    /// projection batch and kept for the rest.
+    old_projection: super::view::ProjectionIndex,
+    new_projection: super::view::ProjectionIndex,
     old_lands: Vec<(Land, PadContour)>,
     new_lands: BTreeMap<((String, String), usize), Land>,
     index: Option<CarryIndex>,
@@ -1646,6 +1650,8 @@ impl CarryPass {
             moved,
             target,
             footprint_next: 0,
+            old_projection: Default::default(),
+            new_projection: Default::default(),
             old_lands: Vec::new(),
             new_lands: BTreeMap::new(),
             index: None,
@@ -1674,7 +1680,7 @@ impl CarryPass {
             let count = budget.min(32);
             let moved = &self.moved;
             self.old_lands.extend(
-                lands_from_footprints(old_view.footprints_range(self.footprint_next, count))
+                lands_from_footprints(old_view.footprints_batch(&mut self.old_projection, self.footprint_next, count))
                     .into_iter()
                     .filter(|land| moved.contains(&land.key.0))
                     .map(|land| {
@@ -1682,8 +1688,9 @@ impl CarryPass {
                         (land, contour)
                     }),
             );
-            for land in
-                lands_from_footprints(new_view.footprints_range(self.footprint_next, count)).into_iter().filter(|land| moved.contains(&land.key.0))
+            for land in lands_from_footprints(new_view.footprints_batch(&mut self.new_projection, self.footprint_next, count))
+                .into_iter()
+                .filter(|land| moved.contains(&land.key.0))
             {
                 self.new_lands.insert((land.key.clone(), land.group), land);
             }
