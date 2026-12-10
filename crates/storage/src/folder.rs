@@ -225,11 +225,50 @@ pub(super) fn preflight(documents: &Documents) -> Result<(), String> {
 /// Stage and flush every changed payload and its backup before atomically publishing a
 /// recovery journal. Once published, recovery completes the transaction before any open.
 /// A checkpoint failure simulates interruption; committed journals remain available for recovery.
+/// `expected` is the folder's documents as last read or written (`None` for a new destination);
+/// a folder that no longer holds them refuses the save. See [`save_after`] for a retry.
 pub fn save(
     root: &Path,
     expected: Option<&Documents>,
     documents: &Documents,
     checkpoint: &mut impl FnMut(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    save_after(root, expected, None, documents, checkpoint).map_err(|failure| failure.message)
+}
+
+/// A failed folder save. `published` is true once the save's recovery journal was renamed into
+/// place: the folder then holds, or recovery completes, exactly the documents that save wrote,
+/// unless another writer changed them too.
+pub(crate) struct Failure {
+    pub(crate) message: String,
+    pub(crate) published: bool,
+}
+
+/// [`save`], also accepting a folder that holds exactly `committed`: the documents of this
+/// session's own earlier save that failed after publishing its journal (#1046). The comparison
+/// runs under the writer lock after that journal is recovered, so the session's own recovered
+/// write is not mistaken for an external change. Any other difference from `expected` is still
+/// refused. The failure reports whether this save published its own journal.
+pub(crate) fn save_after(
+    root: &Path,
+    expected: Option<&Documents>,
+    committed: Option<&Documents>,
+    documents: &Documents,
+    checkpoint: &mut impl FnMut(&str) -> Result<(), String>,
+) -> Result<(), Failure> {
+    let mut published = false;
+    publish(root, expected, committed, documents, checkpoint, &mut published).map_err(|message| Failure { message, published })
+}
+
+/// The body of [`save_after`]. Sets `published` once the journal rename succeeds; every later
+/// error leaves the journal for recovery.
+fn publish(
+    root: &Path,
+    expected: Option<&Documents>,
+    committed: Option<&Documents>,
+    documents: &Documents,
+    checkpoint: &mut impl FnMut(&str) -> Result<(), String>,
+    published: &mut bool,
 ) -> Result<(), String> {
     preflight(documents)?;
     let _lock = lock(root, false)?;
@@ -242,7 +281,8 @@ pub fn save(
     let baseline = read_documents(root, false)?;
     match expected {
         None if !baseline.is_empty() => return Err("That folder already contains a project. Choose a new or empty folder.".to_owned()),
-        Some(expected) if expected != &readable_documents(baseline.clone())? => {
+        // Exact bytes: a recovered journal of this session's failed save leaves `committed`.
+        Some(expected) if committed != Some(&baseline) && expected != &readable_documents(baseline.clone())? => {
             return Err("Project folder changed on disk. Use Save As to keep your edits in a separate folder.".to_owned());
         }
         _ => {}
@@ -284,6 +324,7 @@ pub fn save(
     }
     crate::layout::preflight_ownership(root, &readable_documents(baseline.clone())?, documents)?;
     fs::rename(stage.path(), root.join(TRANSACTION)).map_err(error)?;
+    *published = true;
     sync_dir(root)?;
     checkpoint("journal")?;
     recover(root, checkpoint)

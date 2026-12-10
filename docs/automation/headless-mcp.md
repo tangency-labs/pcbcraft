@@ -447,11 +447,11 @@ the opened one; use `file.save_as`. A session started without `--project` has no
 saved location, so `file.save` returns `unavailable`. `file.save_as` also returns `unavailable` until the session
 has a project, for example after `project.new`.
 
-If a folder save fails after publishing its recovery journal, a retry can replay
-the save and then report `Project folder changed on disk` because the session
-still has its previous baseline. Use `file.save_as` to keep any newer edits, then
-reopen the original folder in an editable session before saving to it again.
-The [shared retry fix is tracked in #1046](https://github.com/tangency-labs/pcbcraft/issues/1046).
+If a folder save fails after publishing its recovery journal, `file.save` returns
+`unavailable` and the files hold that journal. The next `file.save` in the same
+session completes the journal under the save lock, accepts that recovered write
+as the session's own, and writes any newer edits over it. A folder another
+program changed in the meantime is still refused.
 
 #### Save a headless copy
 

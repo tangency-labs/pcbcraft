@@ -103,7 +103,7 @@ fn save_refuses_a_project_changed_on_disk() {
         }
         let external = tree(&path);
         let refused = baseline.save(moved(&snapshot, 1_270_000), Some(&snapshot), &mut |_| Ok(()));
-        assert!(refused.err().unwrap().contains("changed on disk"), "{encoding:?}");
+        assert!(refused.unwrap_err().message().contains("changed on disk"), "{encoding:?}");
         assert_eq!(tree(&path), external, "{encoding:?}");
     }
 }
@@ -119,9 +119,92 @@ fn held_lock_refuses_an_unchanged_archive_save() {
     let other = crate::open_archive_save_lock(&path).unwrap();
     other.try_lock().unwrap();
     let refused = baseline.save(snapshot.clone(), Some(&snapshot), &mut |_| Err("a refused save must not stage".to_owned())).unwrap_err();
-    assert!(refused.contains("lock"), "{refused}");
+    assert!(refused.message().contains("lock"), "{refused}");
     assert_eq!(tree(&path), before);
     drop(other);
     baseline.save(snapshot.clone(), Some(&snapshot), &mut |_| Err("an unchanged save must not stage".to_owned())).unwrap();
     assert_eq!(tree(&path), before);
+}
+
+/// A checkpoint that fails, as an interruption would, at the first phase starting with `phase`.
+fn interrupt_at(phase: &'static str) -> impl FnMut(&str) -> Result<(), String> {
+    let mut done = false;
+    move |reached: &str| {
+        if !done && reached.starts_with(phase) {
+            done = true;
+            return Err(format!("simulated interruption at {reached}"));
+        }
+        Ok(())
+    }
+}
+
+/// A folder save that fails after publishing its journal hands back a retry baseline. With it,
+/// the next save recovers that journal under the writer lock, accepts the session's own
+/// recovered write and publishes newer edits; the baseline that was used would refuse (#1046).
+/// Covers a failure right after the journal rename, part-way through recovery and after it.
+#[test]
+fn retry_after_a_published_failure_saves_newer_edits() {
+    for phase in ["journal", "resolved:", "published:", "completed"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let (snapshot, baseline) = published(&root, Encoding::Json);
+        let first = moved(&snapshot, 1_270_000);
+        let failed = baseline.save(first.clone(), Some(&snapshot), &mut interrupt_at(phase)).unwrap_err();
+        assert!(failed.message().contains("simulated interruption"), "{phase}: {failed}");
+        let retry = failed.retry().expect("a published failure hands back a retry baseline").clone();
+        assert_eq!(retry.documents(), baseline.documents(), "{phase}: retained bytes still pair with the previous snapshot");
+        assert!(retry.committed.as_deref().is_some_and(|committed| Some(committed) != baseline.documents()), "{phase}");
+
+        // The baseline that was used sees the session's own recovered write as an external change.
+        let newer = moved(&first, 2_540_000);
+        let stale = baseline.save(newer.clone(), Some(&snapshot), &mut |_| Ok(())).unwrap_err();
+        assert!(stale.message().contains("changed on disk"), "{phase}: {stale}");
+        assert!(stale.retry().is_none(), "{phase}");
+
+        let (saved, next) = retry.save(newer, Some(&snapshot), &mut |_| Ok(())).unwrap();
+        assert!(!root.join(".pcbcraft-save").exists(), "{phase}");
+        assert_eq!(open(&root).unwrap().1.documents(), next.documents(), "{phase}");
+        assert_ne!(next.documents(), retry.committed.as_deref(), "{phase}: the newer edits were written");
+        assert!(next.committed.is_none(), "{phase}");
+
+        // The advanced baseline no longer carries the recovered save and keeps saving normally.
+        next.save(moved(&saved, 3_810_000), Some(&saved), &mut |_| Ok(())).unwrap();
+    }
+}
+
+/// A failure before the journal is published leaves the folder as it was and hands back no
+/// retry baseline: the baseline that was used still matches the disk.
+#[test]
+fn failure_before_publication_keeps_the_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    let (snapshot, baseline) = published(&root, Encoding::Json);
+    let before = tree(&root);
+    let failed = baseline.save(moved(&snapshot, 1_270_000), Some(&snapshot), &mut interrupt_at("staged")).unwrap_err();
+    assert!(failed.retry().is_none());
+    assert_eq!(tree(&root), before);
+    baseline.save(moved(&snapshot, 2_540_000), Some(&snapshot), &mut |_| Ok(())).unwrap();
+}
+
+/// The retry baseline accepts only the session's own recovered write: a folder another program
+/// changed after the failed save is still refused, and its bytes are kept.
+#[test]
+fn retry_refuses_an_independent_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    let (snapshot, baseline) = published(&root, Encoding::Json);
+    let first = moved(&snapshot, 1_270_000);
+    let retry = baseline.save(first.clone(), Some(&snapshot), &mut interrupt_at("journal")).unwrap_err().retry().unwrap().clone();
+
+    // Another program edits a document the interrupted save did not touch.
+    let mut entry = fs::read(root.join(ENTRY_POINT)).unwrap();
+    entry.extend_from_slice(b"\n");
+    fs::write(root.join(ENTRY_POINT), &entry).unwrap();
+
+    let refused = retry.save(moved(&first, 2_540_000), Some(&snapshot), &mut |_| Ok(())).unwrap_err();
+    assert!(refused.message().contains("changed on disk"), "{refused}");
+    assert!(refused.retry().is_none());
+    assert_eq!(fs::read(root.join(ENTRY_POINT)).unwrap(), entry);
+    // Recovery under the lock completed the session's own journal before the comparison.
+    assert!(!root.join(".pcbcraft-save").exists());
 }
