@@ -1,7 +1,7 @@
 //! Loop removal only follows existing electrical identities. Crossings between separate
 //! routes never acquire a connection, and no pin or intermediate branch may be discarded.
 
-use super::{Edit, on_segment, simplify};
+use super::{Edit, on_segment, simplify_keeping};
 use crate::{
     CommandError, Project,
     schematic::{Point, Wire, WireEndpoint},
@@ -46,7 +46,7 @@ pub(super) fn erase_path_loops(path: &mut Vec<Point>, keep: &[Point], budget: &m
         }
         let Some((earlier, later, at)) = found else { return Ok(()) };
         path.splice(earlier + 1..later + 1, [at]);
-        simplify(path);
+        simplify_keeping(path, keep);
     }
 }
 

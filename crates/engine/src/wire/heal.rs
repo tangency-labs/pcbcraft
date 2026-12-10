@@ -86,11 +86,18 @@ impl Lineage {
 
 /// Remove repeated, redundant collinear and doubled-back points without changing the endpoints.
 fn simplify(path: &mut Vec<Point>) {
+    simplify_keeping(path, &[]);
+}
+
+/// [`simplify`], except that a doubled-back point stays when removing it would take one of
+/// `keep` (a label or power pin on the route) off the path; straight-run points still go.
+fn simplify_keeping(path: &mut Vec<Point>, keep: &[Point]) {
     path.dedup();
     let mut i = 1;
     while i + 1 < path.len() {
         let (a, b, c) = (path[i - 1], path[i], path[i + 1]);
-        if (a.x_nm == b.x_nm && b.x_nm == c.x_nm) || (a.y_nm == b.y_nm && b.y_nm == c.y_nm) {
+        let drops = |p: Point| (on_segment(p, a, b) || on_segment(p, b, c)) && !on_segment(p, a, c);
+        if ((a.x_nm == b.x_nm && b.x_nm == c.x_nm) || (a.y_nm == b.y_nm && b.y_nm == c.y_nm)) && !keep.iter().any(|&p| drops(p)) {
             path.remove(i);
             path.dedup();
             i = i.saturating_sub(1).max(1);
@@ -1049,7 +1056,7 @@ impl Edit {
             };
             let original = self.project.wire_path(&self.project.wires[index]);
             let mut path = original.clone();
-            simplify(&mut path);
+            simplify_keeping(&mut path, &keep);
             loops::erase_path_loops(&mut path, &keep, &mut self.budget)?;
             let [a, b] = self.project.wires[index].endpoints;
             let fixed = |end: WireEndpoint| !matches!(end, WireEndpoint::Junction(_));

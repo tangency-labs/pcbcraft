@@ -281,3 +281,44 @@ fn grab_keeps_a_label_when_the_kept_route_loops_back_over_itself() {
         s.apply("edit.undo", &Value::Null).unwrap();
     }
 }
+
+/// A power symbol slid along its own wire past a label doubles the kept route back on itself.
+/// Cleaning up that retrace must not cut away the stretch that carries the label.
+#[test]
+fn grab_keeps_a_label_when_the_kept_route_doubles_back() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true,"name":"Retrace grab"})).unwrap();
+    let gnd = s.libraries.latest_symbol("power", "gnd").unwrap();
+    let digest = crate::library::sources::symbol_digest(&gnd).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"library":"power","definition":"gnd","definition_revision":gnd.revision(),"definition_digest":digest,"x_nm":0,"y_nm":0,"expected_revision":s.revision()}))
+        .unwrap();
+    let pin = s.snapshot().unwrap().symbols()[0].pins()[0];
+    // The resistor's first pin sits 16 grid steps to the right of the ground pin, on the same row.
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":pin.x_nm + 20 * GRID_NM,"y_nm":pin.y_nm,"expected_revision":s.revision()})).unwrap();
+    s.apply(
+        DRAW_WIRE,
+        &json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":{"symbol":"symbol-3","terminal":"1"},"bends":[],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let label = Point { x_nm: pin.x_nm + 8 * GRID_NM, y_nm: pin.y_nm };
+    s.apply(crate::net_labels::ADD, &json!({"name":"MID","style":"local","x_nm":label.x_nm,"y_nm":label.y_nm,"expected_revision":s.revision()}))
+        .unwrap();
+    let before = s.snapshot().unwrap();
+    let netlist = before.inspect_schematic()["netlist"].clone();
+    assert!(crate::wire::path_contains_point(&before.wire_path(&before.wires()[0]), label));
+    let delta = Point { x_nm: 11 * GRID_NM, y_nm: 0 };
+    let at = before.symbols()[0].position;
+    let moves = [
+        (MOVE_ITEMS, json!({"items":Selection::one_symbol("symbol-2".to_owned()),"dx_nm":delta.x_nm,"dy_nm":delta.y_nm})),
+        (crate::MOVE_SYMBOL, json!({"symbol":"symbol-2","x_nm":at.x_nm + delta.x_nm,"y_nm":at.y_nm + delta.y_nm})),
+    ];
+    for (command, mut params) in moves {
+        params["expected_revision"] = json!(s.revision());
+        s.apply(command, &params).unwrap();
+        let moved = s.snapshot().unwrap();
+        let path = moved.wire_path(&moved.wires()[0]);
+        assert!(crate::wire::path_contains_point(&path, label), "{command}: {path:?}");
+        assert_eq!(moved.inspect_schematic()["netlist"], netlist, "{command}");
+        s.apply("edit.undo", &Value::Null).unwrap();
+    }
+}
