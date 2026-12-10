@@ -2093,3 +2093,5 @@ fn curved_board_76_coexists_with_63_through_67_and_downgrades_cleanly() {
     let step_63 = Arc::new(step_63);
     verify_format(&step_63, super::documents::ZONE_HOLES_BOARD_FORMAT);
 }
+
+mod solder_mask_format;

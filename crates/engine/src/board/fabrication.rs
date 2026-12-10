@@ -21,7 +21,7 @@
 //! Mounting-side pads follow the placement side; silkscreen follows the top or bottom legend.
 //! X2 aperture functions describe the emitted features without changing their geometry.
 //! Copper object attributes describe intended nets and component pins.
-//! Track and Board Outline strokes remain linear. Each island of the board's current copper
+//! Circular tracks use native Gerber arcs; routed net attributes are omitted on boards with arcs. Each island of the board's current copper
 //! zone fill is a dark region on its copper layer, with its zone's net; see [`pours`] for the
 //! contour form and its error bound. Export refuses a board whose pours were removed, are
 //! still being poured or failed, rather than writing stale or missing copper.
@@ -36,6 +36,7 @@ pub use self::drill_chart::{DrillChart, DrillChartRow};
 use self::object_attributes::{Object, RoutedNets};
 pub use self::outline_view::OutlineView;
 use super::{
+    arc::{ArcTrack, Direction},
     definition::{GraphicPurpose, PadShape},
     origin::{Frame, Resolved},
     output_recipe::{self, Content, Units},
@@ -64,6 +65,8 @@ pub(super) const DEFAULT_SILK_NM: i64 = 120_000;
 pub(super) const OUTLINE_NM: i64 = 100_000;
 /// Segments per corner for rounded pads that cannot use a macro.
 const CORNER_SEGMENTS: usize = 6;
+/// Conservative minimum endpoint separation for Gerber arcs (Ucamco 2026.05 §4.7.2).
+const MIN_ARC_CHORD_NM: i64 = 2_000;
 /// Allow 1 nm of radius error when comparing the emitted and authored diameters.
 const ROUNDED_DIAMETER_TOLERANCE_NM: u64 = 2;
 /// Two coordinates can move toward each other by 1 µm under Gerber §4.14.2.
@@ -275,11 +278,13 @@ struct Gerber {
     body: String,
     current: Option<usize>,
     frame: Frame,
+    has_arcs: bool,
 }
 
 impl Gerber {
+    /// Start a linear plot with no selected aperture in the supplied output frame.
     fn new(frame: Frame) -> Self {
-        Self { apertures: BTreeMap::new(), body: String::new(), current: None, frame }
+        Self { apertures: BTreeMap::new(), body: String::new(), current: None, frame, has_arcs: false }
     }
 
     /// Select an aperture by shape, size and function. Untagged geometry does not share
@@ -315,6 +320,34 @@ impl Gerber {
         for point in &points[1..] {
             let _ = writeln!(self.body, "{}D01*", xy(self.frame, *point));
         }
+    }
+
+    /// Stroke a validated circular track with its exact endpoints and start-relative center.
+    /// Split near-full sweeps into native circular plots; refuse instead of flattening if a
+    /// plotted segment's endpoints remain too close for stable interpolation.
+    fn arc(&mut self, track: &ArcTrack) -> Result<(), String> {
+        self.has_arcs = true;
+        self.aperture(Aperture::Circle(track.width_nm), Some(ApertureFunction::Conductor));
+        let mut start = self.frame.to_output(track.start);
+        let center = self.frame.to_output(track.center);
+        // Board clockwise from +X goes towards board +Y, i.e. toward Gerber -Y.
+        let mode = match track.direction {
+            Direction::Clockwise => "G02",
+            Direction::Counterclockwise => "G03",
+        };
+        let _ = writeln!(self.body, "X{}Y{}D02*\n{mode}*", start.x_nm, start.y_nm);
+        for endpoint in near_full_arc_split(track).into_iter().chain(std::iter::once(track.end)) {
+            let end = self.frame.to_output(endpoint);
+            let (dx, dy) = (i128::from(end.x_nm - start.x_nm), i128::from(end.y_nm - start.y_nm));
+            if dx * dx + dy * dy < i128::from(MIN_ARC_CHORD_NM).pow(2) {
+                return Err(format!("Cannot export circular track {}: plot endpoints are less than 2 µm apart.", track.id));
+            }
+            let (i, j) = (center.x_nm - start.x_nm, center.y_nm - start.y_nm);
+            let _ = writeln!(self.body, "X{}Y{}I{i}J{j}D01*", end.x_nm, end.y_nm);
+            start = end;
+        }
+        self.body.push_str("G01*\n");
+        Ok(())
     }
 
     /// Emit a closed region path. A collapsed pad can produce a retraced, zero-area path.
@@ -452,6 +485,8 @@ impl Gerber {
     /// Wrap one layer in a Gerber header and footer. Only a coordinated export supplies a frame
     /// identity (§5.6.5). Tagged AD commands capture the current dictionary entry, then TD clears
     /// it so later untagged apertures stay untagged (§§5.3, 5.5).
+    /// Enable multi-quadrant mode after aperture definitions only for files that contain circular
+    /// strokes.
     fn finish_in_frame(self, function: &str, polarity: &str, same_coordinates: Option<&str>) -> String {
         let mut text = String::new();
         let _ = writeln!(text, "G04 PCBcraft fabrication output*");
@@ -494,6 +529,9 @@ impl Gerber {
                 text.push_str(DELETE_APERTURE_FUNCTION);
             }
         }
+        if self.has_arcs {
+            text.push_str("G75*\n");
+        }
         text.push_str(&self.body);
         text.push_str("M02*\n");
         text
@@ -531,6 +569,48 @@ fn write_polygon_macro(text: &mut String, code: usize, vertices: &[MacroPoint], 
         }
     }
     text.push_str("%\n");
+}
+
+/// Split a directed sweep greater than 270° at the exact antipode of the start. This leaves a
+/// semicircle and a sweep in (90°, 180°), avoiding the near-full instability described by Ucamco
+/// Gerber 2026.05 §4.7.2. With bounded board points and origin, even the transformed antipode
+/// stays within ±4 m, inside the four-integer-digit millimetre output range.
+fn near_full_arc_split(track: &ArcTrack) -> Option<Point> {
+    let radial = |point: Point| (i128::from(point.x_nm - track.center.x_nm), i128::from(point.y_nm - track.center.y_nm));
+    let ((sx, sy), (ex, ey)) = (radial(track.start), radial(track.end));
+    let cross = sx * ey - sy * ex;
+    // In board coordinates positive cross product turns toward +Y (clockwise).
+    let major = match track.direction {
+        Direction::Clockwise => cross < 0,
+        Direction::Counterclockwise => cross > 0,
+    };
+    (major && sx * ex + sy * ey > 0)
+        .then_some(Point { x_nm: 2 * track.center.x_nm - track.start.x_nm, y_nm: 2 * track.center.y_nm - track.start.y_nm })
+}
+
+// Test-only count of arc partition and emission visits on this thread, so a test can pin that one
+// export groups circular tracks once across all copper layers rather than rescanning per layer.
+#[cfg(test)]
+thread_local! {
+    static ARC_EXPORT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Return and reset the arc export visit count recorded on this thread.
+#[cfg(test)]
+fn take_arc_export_visits() -> usize {
+    ARC_EXPORT_VISITS.with(|count| count.replace(0))
+}
+
+/// Partition UUID-ordered circular tracks by copper layer once per export, preserving per-layer
+/// UUID order so copper emission never rescans all arcs for each selected layer.
+fn group_arcs_by_layer(arcs: &[ArcTrack]) -> BTreeMap<Uuid, Vec<&ArcTrack>> {
+    let mut by_layer: BTreeMap<Uuid, Vec<&ArcTrack>> = BTreeMap::new();
+    for arc in arcs {
+        #[cfg(test)]
+        ARC_EXPORT_VISITS.with(|count| count.set(count.get() + 1));
+        by_layer.entry(arc.layer).or_default().push(arc);
+    }
+    by_layer
 }
 
 /// Add a strip along each edge and a circle at each vertex, and fill the inner polygon unless
@@ -821,15 +901,16 @@ impl Selection<'_> {
 impl BoardView<'_> {
     /// Build every fabrication file for this board, in a fixed order. See [`Self::fabrication`].
     pub fn fabrication_outputs(self) -> Result<Vec<Output>, String> {
-        self.require_linear_copper()?;
         self.fabrication().map(|fabrication| fabrication.files)
     }
 
     /// Build every fabrication file for this board, in a fixed order, measured from the board's
-    /// placement origin, and name that origin. Requires a board setup with copper layers and a
-    /// closed Board Outline; returns why when either is missing or the origin cannot be resolved.
+    /// placement origin, and name that origin. Requires a board setup with copper layers, a
+    /// closed Board Outline, a resolvable origin and exportable arcs; returns why when any is
+    /// missing. A failure returns no partial outputs.
     /// The Gerber profile includes the closed outline loops and omits open outline paths.
-    /// Refuses circular copper before generating any output files. Copper zones are written from
+    /// Refuses teardrops for copper export, and circular tracks whose layer is no longer a copper
+    /// layer of the setup. Copper zones are written from
     /// the current fill DRC uses; a removed, pending or failed fill, or a zone left without fill
     /// because its net is unavailable, is refused before any output file is generated.
     /// Outputs include an independent non-plated drill file only when the board has circular
@@ -838,7 +919,8 @@ impl BoardView<'_> {
     /// Refuses boards containing curved drawings until native arc Gerber output is supported.
     /// Sanitized layer names are disambiguated against all outputs, preserving fixed file names.
     /// X2 attributes describe pad, track and via functions and intended copper membership.
-    /// Ambiguous routed copper does not acquire an arbitrary net name.
+    /// Ambiguous routed copper and routed copper on boards with circular tracks omit .N rather
+    /// than acquiring an arbitrary or incomplete net name.
     /// Straight slots are routed in the drill file for their plating.
     pub fn fabrication(self) -> Result<Fabrication, String> {
         self.fabrication_selection(Selection::default())
@@ -871,7 +953,7 @@ impl BoardView<'_> {
         }
         let has_copper = layers.iter().any(|layer| layer.purpose == LayerPurpose::Copper && selection.layer(layer.id));
         if selection.0.is_none() || has_copper {
-            self.require_linear_copper()?;
+            self.require_no_teardrops()?;
         }
         let etched_copper = if has_copper { self.etched_footprint_copper()? } else { Vec::new() };
         let board = &self.project().board;
@@ -887,6 +969,17 @@ impl BoardView<'_> {
             .iter()
             .filter_map(|stratum| if let Stratum::Copper { layer, .. } = stratum { Some(*layer) } else { None })
             .collect();
+        // Copper export visits only the setup's copper layers. Edits and open keep arcs on them;
+        // should a snapshot still hold an arc elsewhere, refuse rather than silently drop it.
+        if has_copper {
+            let emitted: BTreeSet<Uuid> = order.iter().copied().filter(|id| copper.iter().any(|layer| layer.id == *id)).collect();
+            if let Some(arc) = self.arc_tracks().iter().find(|arc| !emitted.contains(&arc.layer)) {
+                return Err(format!(
+                    "Cannot export circular track {}: its layer {} is not a copper layer of the board setup; no files were generated.",
+                    arc.id, arc.layer
+                ));
+            }
+        }
         let profile_selected = selection.purpose(&layers, LayerPurpose::Outline, None);
         let closed_outline: Vec<_> =
             self.profile_drawings()?.into_iter().filter(|drawing| drawing.closed && selection.layer(drawing.layer)).collect();
@@ -955,6 +1048,7 @@ impl BoardView<'_> {
         } else {
             Vec::new()
         };
+        let arcs_by_layer = if has_copper { group_arcs_by_layer(self.arc_tracks()) } else { BTreeMap::new() };
         let mut files = Vec::new();
 
         for (index, layer_id) in order.iter().enumerate() {
@@ -986,6 +1080,11 @@ impl BoardView<'_> {
                 gerber.object(routed_nets.object(track.id), |gerber| {
                     gerber.stroke(&[track.start, track.end], track.width_nm, Some(ApertureFunction::Conductor));
                 });
+            }
+            for &arc in arcs_by_layer.get(&layer.id).into_iter().flatten() {
+                #[cfg(test)]
+                ARC_EXPORT_VISITS.with(|count| count.set(count.get() + 1));
+                gerber.object(routed_nets.object(arc.id), |gerber| gerber.arc(arc))?;
             }
             for via in self.vias() {
                 gerber.object(routed_nets.object(via.id), |gerber| gerber.stroke(&[via.at], via.diameter_nm, Some(ApertureFunction::ViaPad)));

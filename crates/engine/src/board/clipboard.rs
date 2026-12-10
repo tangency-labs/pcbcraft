@@ -1026,8 +1026,8 @@ impl BoardFragment {
             board.vias = vias;
         }
         let added = selected.tracks.union(&selected.vias).chain(&selected.arcs).copied().collect();
-        if check_copper && let Some((a, b)) = super::track::short_for_copper_edit(&next, &added, &selected.footprints).map_err(invalid)? {
-            return Err(invalid(format!("pasted copper would connect nets {a} and {b}")));
+        if check_copper && let Some(join) = super::track::short_for_copper_edit(&next, &added, &selected.footprints).map_err(invalid)? {
+            return Err(join.refuse(|a, b| format!("pasted copper would connect nets {a} and {b}"), &Default::default()));
         }
         if !self.footprints.is_empty() {
             next.numeric_id_high_water = Some(next.allocation_high_water().max(cursor.saturating_sub(1)));

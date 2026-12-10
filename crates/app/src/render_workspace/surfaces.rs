@@ -415,6 +415,34 @@ mod tests {
         assert!(contained_polygon_mesh(&off_edge, &stock, &empty, 0).unwrap().is_none());
     }
 
+    /// Round thermal pads that touch the squares of an exposed pad at one point each, as in a
+    /// module's exposed-pad lattice, open the mask instead of failing the 3D view.
+    #[test]
+    fn mask_opens_round_pads_touching_square_pads() {
+        let stock = Regions::polygon(&[[-5_000_000, -2_000_000], [2_000_000, -2_000_000], [2_000_000, 6_000_000], [-5_000_000, 6_000_000]]).unwrap();
+        let (xs, ys) = ([-2_900_000, -1_500_000, -100_000], [1_050_000, 2_450_000, 3_850_000]);
+        let square = |x: i64, y: i64| {
+            Regions::polygon(&[[x - 450_000, y - 450_000], [x + 450_000, y - 450_000], [x + 450_000, y + 450_000], [x - 450_000, y + 450_000]])
+                .unwrap()
+        };
+        let mut openings: Vec<_> = xs.iter().flat_map(|&x| ys.iter().map(move |&y| square(x, y))).collect();
+        let centres: Vec<_> =
+            ys.iter().flat_map(|&y| [[-2_200_000, y], [-800_000, y]]).chain(xs.iter().flat_map(|&x| [[x, 1_750_000], [x, 3_150_000]])).collect();
+        for centre in centres {
+            openings.push(Regions::circle(centre, 500_000).unwrap());
+            openings.push(Regions::circle(centre, 300_000).unwrap());
+        }
+        let mask = cut(&stock, &openings).expect("touching pads cut the mask");
+        let opened = 9. * 0.81 + 12. * std::f64::consts::PI * 0.0625;
+        assert!((mask.area().unwrap().value_nm2 / 1e12 - (56. - opened)).abs() < 1e-6);
+        for (point, covered) in
+            [([-2_900_000, 1_050_000], false), ([-2_200_000, 1_050_000], false), ([-2_200_000, 1_750_000], true), ([-2_200_000, 700_000], true)]
+        {
+            assert_eq!(mask.contains(point).unwrap(), Some(covered), "{point:?}");
+        }
+        assert!(!mask.display_mesh(copper::CHORD_NM).unwrap().triangles.is_empty());
+    }
+
     /// Clipping ink locally must still remove drills and the portion outside the outline.
     #[test]
     fn silkscreen_stays_inside_stock_and_outside_drills() {

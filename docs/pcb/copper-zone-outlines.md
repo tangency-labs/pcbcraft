@@ -97,11 +97,16 @@ class or zone minimum, with a 2 nm numerical reserve. Higher-priority zones are
 filled first; equal-priority foreign zones clear each other's authored outlines.
 Thermal connections use up to four board-axis spokes, retaining only spokes that
 reach the remaining material. Solid connects pads directly; None leaves gaps.
-Minimum-area removal reports affected pad islands in DRC. **Remove unconnected
-islands** in zone Properties also removes any island that touches no pad, via or
-track of the zone's net, whatever its size; it is off by default. Fill inspection
-lists every removed island with its reason (`minimum_area` or `unconnected`),
-area and bounds. Retired or ambiguous
+A spoke counts toward its pad only when one unbroken piece of it touches the pad
+and reaches past the thermal gap into copper that survives minimum-area removal.
+A pad that one spoke reaches still joins the zone, and DRC reports it as
+`thermal_spokes` with the found and required counts. A pad that no spoke reaches
+gets no copper from the zone, and its airwire stays. Minimum-area removal reports
+affected pad islands in DRC. **Remove unconnected islands** in zone Properties
+also removes any island that touches no pad, via or track of the zone's net,
+whatever its size; it is off by default. Fill inspection lists every removed
+island with its reason (`minimum_area` or `unconnected`), area and bounds.
+Retired or ambiguous
 net identities produce no conductive fill and remain explicit findings.
 
 Connectivity and airwires use actual retained islands, so disconnected pieces of
@@ -297,8 +302,8 @@ is a polygon in board coordinates. Pass an empty array to clear existing holes.
 
 ## Storage and limits
 
-Current board files use [formats 59–68 and 76](../formats/native-project-storage.md#current-board-records)
-(59 by default, 60 with pad overrides, 61 with board-only footprints, 62 with filled silkscreen polygons, 63 with zone holes, 64 with copper-pour keepouts, 65 with standalone silkscreen text, 66 with local nets, 67 with windowed paste openings, 68 with via protection, or 76 with drawing arcs).
+Current board files use [formats 59–68, 71, 72 and 76](../formats/native-project-storage.md#current-board-records)
+(59 by default, 60 with pad overrides, 61 with board-only footprints, 62 with filled silkscreen polygons, 63 with zone holes, 64 with copper-pour keepouts, 65 with standalone silkscreen text, 66 with local nets, 67 with windowed paste openings, 68 with via protection, 71 with length-matching groups, 72 with solder mask entries, or 76 with drawing arcs).
 When a board has several of these features, the highest applicable format
 applies: a board with via protection and drawing arcs uses 76, because 68
 rejects drawing arcs.

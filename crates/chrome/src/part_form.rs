@@ -33,6 +33,7 @@ pub fn mapping(ui: &mut Ui, pads: &[String], selected: &mut Option<String>, mut 
             if table
                 .row_visible(ui, pad, selected.as_ref() == Some(pad), false, |row| {
                     row.cell(|ui| {
+                        crate::theme::selected_row_text(ui, selected.as_ref() == Some(pad));
                         ui.label(pad);
                     });
                     row.cell(|ui| edit(ui, pad));
@@ -141,6 +142,7 @@ pub fn reference_results(ui: &mut Ui, rows: &[crate::library_workspace::TableEnt
             let response = table.row_visible(ui, &entry.key, entry.selected, entry.selected && reveal, |row| {
                 for cell in &entry.cells {
                     row.cell(|ui| {
+                        crate::theme::selected_row_text(ui, entry.selected);
                         ui.add(egui::Label::new(cell).selectable(false).truncate()).on_hover_text(cell);
                     });
                 }
