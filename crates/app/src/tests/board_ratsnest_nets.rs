@@ -404,3 +404,112 @@ fn nets_without_copper_setup_still_list_and_resolve() {
     let names: std::collections::BTreeSet<_> = ratsnest_nets(&mut h).into_iter().map(|(_, name, _)| name).collect();
     assert_eq!(names, ["NA".to_owned(), "NB".to_owned()].into());
 }
+
+/// Two PCB panes of one board keep their own per-net ratsnest filters across the presentation
+/// refreshes that follow a project edit and a refill, on a board whose copper zone spans both
+/// copper layers. Each pane keeps drawing only the airwires its own filter allows.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn split_panes_keep_their_ratsnest_filters_across_multilayer_zone_refreshes() {
+    use pcbcraft_engine::{
+        ADD_DRAWING,
+        board::{
+            setup::{LayerPurpose, Side},
+            zones::ADD_ZONE,
+        },
+    };
+    let (mut h, _) = two_nets();
+    let nets = ratsnest_nets(&mut h);
+    let net = |name: &str| nets.iter().find(|(_, net, _)| net == name).cloned().unwrap();
+    let ((na, _, na_pad), (nb, _, nb_pad)) = (net("NA"), net("NB"));
+    let ctx = h.ctx.clone();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout beside current view");
+    let panes: Vec<u64> = crate::window_commands::inspect_editor(h.state())["views"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["workspace"] == "board")
+        .map(|entry| entry["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(panes.len(), 2);
+    let (first, second) = (panes[0], panes[1]);
+    let window = |h: &mut Harness<'_, PcbApp>, id: &str, params: Value| {
+        h.state_mut().run_window_command(&ctx, id, &params).unwrap();
+        h.run();
+    };
+    for pane in [first, second] {
+        window(&mut h, "view.fit", json!({"view":pane}));
+    }
+    window(&mut h, "view.set_ratsnest_net", json!({"view":first,"action":"hide","net":na}));
+    window(&mut h, "view.set_ratsnest_net", json!({"view":second,"action":"only","net":na}));
+    let filter_of = |h: &Harness<'_, PcbApp>, pane: u64| h.state().views.view(ViewId(pane)).unwrap().board.ratsnest_nets.clone();
+    let filters = (filter_of(&h, first), filter_of(&h, second));
+
+    // Each pane draws exactly the one airwire its own filter allows, at that pane's camera.
+    let check = |h: &Harness<'_, PcbApp>, stage: &str| {
+        assert_eq!((filter_of(h, first), filter_of(h, second)), filters, "{stage}: each pane keeps its filter");
+        for (pane, kept) in [(first, nb_pad), (second, na_pad)] {
+            let canvas = h.get_by_label(&format!("PCB canvas {}", pane + 1)).rect();
+            let drawn: Vec<_> = h
+                .output()
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::LineSegment { points, stroke }
+                        if shape.clip_rect == canvas
+                            && stroke.width == 1.
+                            && stroke.color == pcbcraft_chrome::canvas_scheme::active().ratsnest.gamma_multiply(0.55) =>
+                    {
+                        Some(*points)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let at = h.state().views.view(ViewId(pane)).unwrap().camera.screen(kept, canvas);
+            assert_eq!(drawn.len(), 1, "{stage}: pane {pane} draws one airwire: {drawn:?}");
+            assert!(drawn[0].contains(&at), "{stage}: pane {pane} draws its own net's airwire: {drawn:?} {at:?}");
+        }
+    };
+    check(&h, "before");
+
+    // A board outline and a copper zone on both copper layers, away from the pads: two edits whose
+    // presentation rebuild runs over a multi-layer zone and its automatic fill.
+    let (front, back, outline, target) = {
+        let project = h.state().session.project().unwrap();
+        let board = project.board_view(project.board_target().unwrap()).unwrap();
+        let copper = |side: Side| board.layers().iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(side)).unwrap().id;
+        (
+            copper(Side::Front),
+            copper(Side::Back),
+            board.layers().iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id,
+            project.board_target().unwrap(),
+        )
+    };
+    let edit = |h: &mut Harness<'_, PcbApp>, id: &str, mut params: Value| {
+        params["expected_revision"] = json!(h.state().session.revision());
+        h.state_mut().run(id, &params);
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    };
+    let rectangle = |[x0, y0, x1, y1]: [i64; 4]| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    edit(&mut h, ADD_DRAWING, json!({"layer":outline,"points":rectangle([-4_000_000, -4_000_000, 34_000_000, 14_000_000]),"closed":true}));
+    edit(&mut h, ADD_ZONE, json!({"net":na,"layers":[front, back],"points":rectangle([20_000_000, -2_000_000, 30_000_000, 12_000_000])}));
+    h.run();
+    h.run();
+    let fill = |h: &Harness<'_, PcbApp>| {
+        let project = h.state().session.project().unwrap();
+        let board = project.board_view(target).unwrap();
+        assert_eq!(board.zones().len(), 1);
+        assert_eq!(board.zones()[0].layers.len(), 2, "the zone spans both copper layers");
+        board.filled_zones().expect("the zone has a fill").expect("the fill succeeds")
+    };
+    let filled = fill(&h);
+    check(&h, "after the zone edit");
+
+    // Refilling replaces the derived fill without an edit; both panes rebuild their presentation.
+    click(&mut h, "Layout");
+    click(&mut h, "Fill zone outlines with copper");
+    h.run();
+    assert!(!std::sync::Arc::ptr_eq(&filled, &fill(&h)), "the refill publishes a new fill");
+    check(&h, "after the refill");
+}

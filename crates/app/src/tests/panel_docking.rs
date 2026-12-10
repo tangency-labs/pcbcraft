@@ -498,12 +498,9 @@ fn live_card_collapse_matches_the_header_toggles_and_leaves_the_document_alone()
         let history = (h.state().session.available("edit.undo"), h.state().session.available("edit.redo"));
         let ctx = h.ctx.clone();
         let window = h.state().views.main.0;
-        let cards: &[(&str, &str)] = if board {
-            &[("Browser", "browser"), ("Properties", "properties")]
-        } else {
-            &[("Browser", "browser"), ("Properties", "properties"), ("Net Inspector", "nets")]
-        };
-        for &(title, key) in cards {
+        // PCB Layout has its own board Net Inspector, so both workspaces collapse all three cards.
+        let cards = [("Browser", "browser"), ("Properties", "properties"), ("Net Inspector", "nets")];
+        for (title, key) in cards {
             if key == "nets" {
                 h.state_mut().net_inspector.open = true;
                 h.run();

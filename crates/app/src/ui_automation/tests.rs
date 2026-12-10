@@ -3796,6 +3796,18 @@ fn named_ratsnest_net_controls_reach_the_view_filter() {
     click_handle(&mut h, &format!("net_inspector:{view}:ratsnest:all"));
     assert!(h.state().views.active.board.ratsnest_nets.is_default());
 
+    // Collapsing the card through `window.set_panel` withdraws its rows; expanding republishes them.
+    let eye = format!("net_inspector:{view}:ratsnest:{net}");
+    let published = |h: &mut Harness<'_, PcbApp>| {
+        let handles = command(h, "ui.handles", json!({"window":0,"prefix":format!("net_inspector:{view}:")})).unwrap();
+        handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == eye.as_str())
+    };
+    for collapsed in [true, false] {
+        command(&mut h, "window.set_panel", json!({"window":0,"panel":"nets","collapsed":collapsed})).unwrap();
+        h.run();
+        assert_eq!(published(&mut h), !collapsed, "collapsed {collapsed}");
+    }
+
     h.state_mut().net_inspector.open = false;
     h.run();
     let at = project(&mut h, view, pad.x_nm, pad.y_nm).unwrap();
