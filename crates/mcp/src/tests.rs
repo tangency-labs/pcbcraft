@@ -1317,7 +1317,8 @@ fn list_commands_search_ranks_synonyms_and_expands_top_k_schemas() {
         ("ratnest", "pcb.placement_report"),
         ("airwire", "pcb.placement_report"),
         ("drc", "pcb.check_design"),
-        ("gerber", "pcb.export_fabrication"),
+        ("gerber export", "pcb.export_fabrication"),
+        ("gerber connectivity", "pcb.check_fabrication_connectivity"),
         ("ripup", "pcb.unroute_connection"),
     ] {
         let reply = call(&mut s, "list_commands", json!({"filter": query, "detail": false}));
@@ -3577,6 +3578,72 @@ fn assembly_files_match_through_headless_and_live_mcp() {
     assert_eq!(call_editor(&mut editor, &request).unwrap()["assembly"], lite);
 }
 
+/// The assembly drawing PDF survives inspect:false and is the same through headless and live
+/// MCP, without changing the project or revision.
+#[test]
+fn assembly_drawing_matches_through_headless_and_live_mcp() {
+    use crate::live::{Editor, call_editor};
+    use pcbcraft_engine::{
+        ADD_DRAWING, ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT,
+        board::{assembly::drawing::EXPORT_ASSEMBLY_DRAWING, setup::LayerPurpose},
+    };
+    struct OpenEditor(Session);
+    impl Editor for OpenEditor {
+        fn session(&mut self) -> &mut Session {
+            &mut self.0
+        }
+        fn refusal(&self, _command: &str) -> Option<String> {
+            None
+        }
+        fn window_commands(&self) -> Vec<Value> {
+            vec![]
+        }
+        fn inspect(&self) -> Value {
+            json!({})
+        }
+        fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), crate::Failure> {
+            Err("not a window operation".into())
+        }
+    }
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
+    let component = setup.inspect()["project"]["components"][0]["id"].clone();
+    let definition = setup.project().unwrap().footprint_catalog().into_iter().find(|definition| definition.id == "resistor-0402").unwrap();
+    setup.apply(ASSIGN_FOOTPRINT, &json!({"component":component,"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":setup.revision()})).unwrap();
+    setup
+        .apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":2_000_000,"y_nm":1_000_000,"expected_revision":setup.revision()}))
+        .unwrap();
+    let project = setup.project().unwrap();
+    let edge = project
+        .board_view(project.board_target().unwrap())
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == LayerPurpose::Outline)
+        .unwrap()
+        .id;
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    setup.apply(ADD_DRAWING, &json!({"layer":edge,"points":[p(0,0),p(5_000_000,0),p(5_000_000,3_000_000),p(0,3_000_000)],"closed":true,"expected_revision":setup.revision()})).unwrap();
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let response = call(&mut server, "execute", json!({"command":EXPORT_ASSEMBLY_DRAWING,"params":{},"inspect":false}));
+    assert_ne!(response["isError"], true, "{response}");
+    let result = body(&response);
+    assert_eq!(result["sides"], json!(["front"]));
+    assert_eq!(result["file"]["encoding"], "base64");
+    assert!(result["file"]["name"].as_str().unwrap().ends_with("-Assembly_Drawing.pdf"), "{result}");
+    assert!(result["file"]["contents"].as_str().unwrap().starts_with("JVBERi0xLjQK"), "a PDF 1.4 header");
+    assert_eq!(result["revision"], before["revision"]);
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+    let mut live = Session::default();
+    live.open_snapshot(setup.snapshot().unwrap());
+    let mut editor = OpenEditor(live);
+    let request = json!({"method":"engine.execute","params":{"command":EXPORT_ASSEMBLY_DRAWING,"params":{},"inspect":false}});
+    let reply = call_editor(&mut editor, &request).unwrap();
+    assert_eq!([&reply["file"], &reply["sides"]], [&result["file"], &result["sides"]]);
+}
+
 /// A project with no board answers the BOM rows and files through headless MCP, also in a
 /// read-only session, and the same through live MCP. A variant made through MCP marks its part
 /// DNP and names the files; nothing is edited by either read.
@@ -5040,7 +5107,7 @@ fn describe_commands_validates_bounds_and_fetches_catalog_once() {
 
     let mut direct = CountingLiveBackend { fetches: Arc::clone(&fetches), fail: false };
     for bad in [json!({}), json!({"commands": []}), json!({"commands": [1]}), json!({"commands": too_many})] {
-        let refused = crate::call_tool(&mut direct, "describe_commands", &bad);
+        let refused = crate::call_tool(&mut direct, "describe_commands", &bad, None);
         assert_eq!(refused["isError"], true, "{bad} -> {refused}");
         assert_eq!(refused["structuredContent"]["error"]["code"], "invalid_params", "{bad} -> {refused}");
     }

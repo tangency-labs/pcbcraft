@@ -376,6 +376,19 @@ same historical records.
 
 ### Current board records
 
+Boards with a zone that sets a fill
+[minimum width](../pcb/copper-zone-outlines.md#shared-commands) use
+`pcbcraft-board/69` unless another feature needs a newer header, and store
+`min_width_nm` in that zone's options. Format 69 also accepts every format 68
+record. A board that also has a zone on several copper layers,
+[length-matching groups](matching-groups.md#storage) or a solder mask entry
+uses `pcbcraft-board/75`, which accepts every format 79 record plus zone
+minimum widths; formats 70, 71, 72 and 79 themselves refuse the field. Format
+75 requires a minimum width and at least one multi-layer zone, group or solder
+mask entry. The field is omitted when the width is 0, so boards that do not use
+it keep their earlier format and bytes. An older header that carries the field,
+a stored 0, and format 69 or 75 without a minimum width are refused.
+
 Boards with a [copper zone on several layers](../pcb/copper-zone-outlines.md#several-copper-layers)
 use `pcbcraft-board/70` unless another feature needs a newer header. Such a zone
 stores a `layers` array of two or more distinct copper layer UUIDs in ascending
@@ -385,22 +398,25 @@ explicit null is refused. Format 70 requires at least one such zone and accepts
 every format 68 record. A board that also has
 [matching groups](#matching-groups) or a solder mask entry uses
 `pcbcraft-board/79`, which accepts every format 72 record and requires such a
-zone plus at least one group or mask entry. Every other format, including
-formats 71 and 72, refuses `layers`. Boards whose zones each have one layer keep
-their earlier format and bytes, and returning the last multi-layer zone to one
-layer returns the board to it. A release that predates format 70 refuses the
-board as newer rather than dropping layers.
+zone plus at least one group or mask entry; with a zone minimum width it uses
+format 75 instead. Every other format, including formats 69, 71 and 72, refuses
+`layers`. Boards whose zones each have one layer keep their earlier format and
+bytes, and returning the last multi-layer zone to one layer returns the board to
+it. A release that predates format 70 refuses the board as newer rather than
+dropping layers.
 
 Boards whose stackup records a
 [solder mask entry](../pcb/board-materials.md#solder-mask-entries) use
-`pcbcraft-board/72`, or `pcbcraft-board/79` with a multi-layer zone. The entries
+`pcbcraft-board/72`, `pcbcraft-board/79` with a multi-layer zone, or
+`pcbcraft-board/75` with a zone minimum width. The entries
 are `front_solder_mask` and `back_solder_mask`
 in `setup.stackup`. Format 72 requires at least one of them and accepts all format
 71 records, including via protection and length-matching groups. Boards without an
 entry retain their existing storage format, and clearing both entries returns the
-board to it. Formats 59 through 68, 70 and 71 also accept the entries,
+board to it. Formats 59 through 71 also accept the entries,
 because earlier releases saved them under those headers; such a board opens
-unchanged and its next save writes format 72 (79 with a multi-layer zone).
+unchanged and its next save writes format 72 (79 with a multi-layer zone, 75
+with a zone minimum width).
 Headers before 59 refuse the entries. Builds that predate format 72
 refuse a format 72 board as saved by a newer release.
 
@@ -750,10 +766,11 @@ the last group omits it, so a board without groups keeps its exact bytes.
 A board with groups uses `pcbcraft-board/71`, or `pcbcraft-board/72` when its
 stackup also records a solder mask entry; its zones keep a single `layer`. A
 board with groups and a multi-layer zone uses `pcbcraft-board/79` (the format 72
-records plus the format 70 `layers` record). Format 71 also accepts the format
-68 records, including via protection. Earlier headers, including format 70,
-refuse `matching_groups`, and format 71 requires at least one group; formats 72
-and 79 accept groups without requiring them. Builds that predate format 71
+records plus the format 70 `layers` record), and a board with groups and a zone
+minimum width uses `pcbcraft-board/75`. Format 71 also accepts the format 68
+records, including via protection. Earlier headers, including formats 69 and 70,
+refuse `matching_groups`, and format 71 requires at least one group; formats
+72, 75 and 79 accept groups without requiring them. Builds that predate format 71
 identify a grouped board as a newer board format.
 
 ## Document ownership
@@ -770,7 +787,7 @@ so saving a project does not advance the format of an existing pinned footprint.
 | `variants/<variant-uuid>.json` | `pcbcraft-variant/1` | One named assembly variant of the project and its fitted choices. See [assembly variants](#assembly-variants). |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/12` | Board UUID, one circuit use and one occurrence per sheet, optional net registry and either membership representation. See [board instance records](#board-instance-records). |
 | `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` (`/11` with explicit parent pin positions, `/14` with multi-line text notes, `/12` with a locked wire) | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
-| `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59` (also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy; version 70 adds copper zones on several layers; version 71 adds length-matching groups; version 72 versions solder mask stackup entries; version 79 carries multi-layer zones with length-matching groups or solder mask entries |
+| `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59` (also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy; version 69 adds the zone fill minimum width; version 70 adds copper zones on several layers; version 71 adds length-matching groups; version 72 versions solder mask stackup entries; version 75 adds zone fill minimum widths to version 79, for boards that also have multi-layer zones, length-matching groups or solder mask entries; version 79 carries multi-layer zones with length-matching groups or solder mask entries |
 | `library/symbols/<library>/<symbol>.r<revision>.json` | `pcbcraft-symbol/1` | One full pinned symbol copy, including its library ID |
 | `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance, and any authored assembly orientation statement or assembly label settings |
 | `library/lifecycle.json` | No own `format` field; optional, and accepted only with `project.json` format `pcbcraft-project/68` | Adopted publisher lifecycle assertions (full content) and project lifecycle policies; see the [lifecycle schema](../schemas/lifecycle-v1.schema.json) |
