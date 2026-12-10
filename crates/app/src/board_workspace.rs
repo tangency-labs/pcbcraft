@@ -1042,6 +1042,10 @@ impl PcbApp {
                 self.views.set_net_probe(id, &self.session, net.map(crate::net_highlight::Source::Board), self.preferences.selection_follow).err();
             self.repaint_editors(ui.ctx());
         }
+        // A successful context-menu ratsnest change clears a stale message, as the inspector does.
+        if pick.ratsnest_applied.is_some_and(|source| self.views.active.accepts(source, &self.session)) {
+            self.message = None;
+        }
         if (pick.properties.is_some()
             || pick.inspection.is_some()
             || pick.clipboard.is_some()

@@ -43,11 +43,15 @@ pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_DOCUMENTS_BYTES: usize = 48 * 1024 * 1024;
 /// Bound directory metadata as well as payload allocation.
 pub const MAX_DOCUMENTS: usize = 4096;
-/// The sole project entry-point version emitted by the native writer.
+/// The base project entry-point version emitted by the native writer.
 pub const CURRENT_PROJECT_FORMAT: &str = "pcbcraft-project/68";
 /// The current vocabulary plus registered project assembly variants. Written only when a variant
-/// exists, so projects without variants keep project/68 and their bytes.
+/// exists without pinned 3D model records, so projects without variants keep project/68 and their bytes.
 pub const VARIANT_PROJECT_FORMAT: &str = "pcbcraft-project/69";
+/// The current vocabulary (with assembly variants optional) plus pinned 3D model records under
+/// `library/models/<library>/<model>.r<revision>.json`. Written only when at least one placed
+/// part pins a model record, so projects without pinned models keep project/68 or project/69.
+pub const MODEL_PROJECT_FORMAT: &str = "pcbcraft-project/70";
 const PRE_INTENT_PROJECT_FORMAT: &str = "pcbcraft-project/63";
 const PRE_RECIPE_PROJECT_FORMAT: &str = "pcbcraft-project/61";
 const PRE_APPEARANCE_PROJECT_FORMAT: &str = "pcbcraft-project/62";
@@ -256,9 +260,42 @@ pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> b
         })
 }
 
-/// Select the entry-point writer generation: project/69 only while a variant exists.
+/// Whether a native project entry point owns the top-level `variants` folder:
+/// `pcbcraft-project/69` always does, and `pcbcraft-project/70` does when it carries a non-null
+/// `assembly_variants` field.
+pub fn project_owns_variants(entry: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Header {
+        format: String,
+        #[serde(default)]
+        assembly_variants: Option<serde::de::IgnoredAny>,
+    }
+    serde_json::from_slice::<Header>(entry).ok().is_some_and(|header| {
+        header.format == VARIANT_PROJECT_FORMAT || (header.format == MODEL_PROJECT_FORMAT && header.assembly_variants.is_some())
+    })
+}
+
+/// Whether any placed part in the project pins a 3D model record.
+fn has_pinned_models(project: &Project) -> bool {
+    project.components.values().any(|component| component.part.as_ref().is_some_and(|part| !part.resolved.models.is_empty()))
+}
+
+/// Select the entry-point writer generation from pre-scanned facts: project/70 when any placed
+/// part pins a 3D model record, project/69 when assembly variants exist without pinned models,
+/// and project/68 otherwise.
+fn project_write_format_for(has_variants: bool, has_pinned_models: bool) -> &'static str {
+    if has_pinned_models {
+        MODEL_PROJECT_FORMAT
+    } else if has_variants {
+        VARIANT_PROJECT_FORMAT
+    } else {
+        CURRENT_PROJECT_FORMAT
+    }
+}
+
+/// Select the entry-point writer generation for a snapshot.
 fn project_write_format(project: &Project) -> &'static str {
-    if project.assembly_variants().is_empty() { CURRENT_PROJECT_FORMAT } else { VARIANT_PROJECT_FORMAT }
+    project_write_format_for(!project.assembly_variants().is_empty(), has_pinned_models(project))
 }
 
 /// The registered document of one variant, in the project's `variants` folder.
@@ -374,7 +411,8 @@ impl ProjectDocument {
             | LEGACY_APPEARANCE_PROJECT_FORMAT
             | PRE_INTENT_PROJECT_FORMAT
             | CURRENT_PROJECT_FORMAT
-            | VARIANT_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | VARIANT_PROJECT_FORMAT
+            | MODEL_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -604,7 +642,7 @@ pub fn is_document_path(path: &str) -> bool {
     let pieces: Vec<_> = path.split('/').collect();
     match pieces.as_slice() {
         ["sheets", name] => name.strip_suffix(".json").and_then(|name| Uuid::parse_str(name).ok()).is_some(),
-        ["library", "symbols" | "footprints" | "parts" | "categories" | "manufacturer-parts", library, name] => {
+        ["library", "symbols" | "footprints" | "parts" | "categories" | "manufacturer-parts" | "models", library, name] => {
             let id = |text: &str| {
                 (1..=64).contains(&text.len())
                     && text.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
@@ -668,9 +706,12 @@ pub fn is_document_path(path: &str) -> bool {
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
-    // Project/69 is the current vocabulary plus a required, nonempty variant registry.
-    let variant_ids = match (project.format == VARIANT_PROJECT_FORMAT, project.assembly_variants.take()) {
-        (true, Some(ids)) if !ids.is_empty() => {
+    // Project/70 is the current vocabulary with pinned 3D model records and optional assembly
+    // variants; project/69 requires a nonempty variant registry and forbids pinned model records.
+    let model_format = project.format == MODEL_PROJECT_FORMAT;
+    let variant_format = project.format == VARIANT_PROJECT_FORMAT;
+    let variant_ids = match (variant_format, model_format, project.assembly_variants.take()) {
+        (true, _, Some(ids)) | (_, true, Some(ids)) if !ids.is_empty() => {
             // Bound the registry before any variant document is decoded for it.
             if ids.len() > crate::board::assembly::variants::MAX_VARIANTS || ids.windows(2).any(|pair| pair[0] >= pair[1]) {
                 return Err(format!(
@@ -681,13 +722,20 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             project.format = CURRENT_PROJECT_FORMAT.into();
             ids
         }
-        (false, None) => Vec::new(),
+        (false, true, None) => {
+            project.format = CURRENT_PROJECT_FORMAT.into();
+            Vec::new()
+        }
+        (false, false, None) => Vec::new(),
         _ => {
             return Err(format!(
-                "{ENTRY_POINT}: assembly_variants requires {VARIANT_PROJECT_FORMAT} and a nonempty list; {VARIANT_PROJECT_FORMAT} requires it."
+                "{ENTRY_POINT}: assembly_variants requires {VARIANT_PROJECT_FORMAT} or {MODEL_PROJECT_FORMAT} and a nonempty list; {VARIANT_PROJECT_FORMAT} requires it."
             ));
         }
     };
+    if !model_format && let Some(path) = documents.keys().find(|path| path.starts_with("library/models/")) {
+        return Err(format!("{path}: pinned model records require {MODEL_PROJECT_FORMAT}."));
+    }
     let mut compact_part_groups = project.format == COMPACT_PART_GROUP_PROJECT_FORMAT;
     let current_format = project.format == CURRENT_PROJECT_FORMAT;
     let lifecycle = match documents.get(LIFECYCLE_PATH) {
@@ -2372,7 +2420,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = VARIANT_PROJECT_FORMAT;
+    const NEWEST: &'static str = MODEL_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2572,6 +2620,7 @@ struct ProjectHeaderFacts {
     has_bindings: bool,
     has_numbers: bool,
     missing_numbers: bool,
+    has_pinned_models: bool,
     marker_count: usize,
 }
 
@@ -2754,6 +2803,7 @@ impl DocumentsEncoder {
                     let p = &self.project;
                     if let Some((&id, part)) = p.components.range((std::ops::Bound::Excluded(self.cursor), std::ops::Bound::Unbounded)).next() {
                         self.header.part_validation.row(p, part)?;
+                        self.header.has_pinned_models |= part.part.as_ref().is_some_and(|selection| !selection.resolved.models.is_empty());
                         if !crate::no_connect::valid_terminal_markers(part) {
                             return Err("No-connect intent exceeds its terminal or project limits.".into());
                         }
@@ -2877,7 +2927,7 @@ impl DocumentsEncoder {
                     for variant in p.assembly_variants() {
                         self.documents.insert(variant_path(variant.id), variant.encode()?);
                     }
-                    let format = project_write_format(p);
+                    let format = project_write_format_for(!p.assembly_variants().is_empty(), self.header.has_pinned_models);
                     write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
                     let high_water = p.numeric_id_high_water.ok_or("missing numeric ID watermark")?;
