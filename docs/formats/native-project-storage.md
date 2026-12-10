@@ -383,7 +383,8 @@ Boards with a zone that sets a fill
 record. A board that also has a zone on several copper layers,
 [length-matching groups](matching-groups.md#storage) or a solder mask entry
 uses `pcbcraft-board/75`, which accepts every format 79 record plus zone
-minimum widths; formats 70, 71, 72 and 79 themselves refuse the field. Format
+minimum widths (format 80 also accepts them alongside driving relations);
+formats 70, 71, 72 and 79 themselves refuse the field. Format
 75 requires a minimum width and at least one multi-layer zone, group or solder
 mask entry. The field is omitted when the width is 0, so boards that do not use
 it keep their earlier format and bytes. An older header that carries the field,
@@ -399,8 +400,8 @@ every format 68 record. A board that also has
 [matching groups](#matching-groups) or a solder mask entry uses
 `pcbcraft-board/79`, which accepts every format 72 record and requires such a
 zone plus at least one group or mask entry; with a zone minimum width it uses
-format 75 instead. Every other format, including formats 69, 71 and 72, refuses
-`layers`. Boards whose zones each have one layer keep their earlier format and
+format 75 instead, and with a driving relation it uses format 80. Every other
+format, including formats 69, 71 and 72, refuses `layers`. Boards whose zones each have one layer keep their earlier format and
 bytes, and returning the last multi-layer zone to one layer returns the board to
 it. A release that predates format 70 refuses the board as newer rather than
 dropping layers.
@@ -727,6 +728,17 @@ Readers without relation support reject the unknown field rather than dropping
 it. The single-document diagnostic encoder also refuses relations. As with other
 non-teardrop board edits, relation edits are refused while teardrops exist.
 
+Board format `pcbcraft-board/80` accepts every format 75 and 79 record (zone
+minimum widths, multi-layer zones, matching groups and solder mask entries each
+optional) and adds driving relations: rows with `driving: true`. It is written
+only when at least one relation is driving, and it requires one. Earlier
+headers, including formats 75 and 79, refuse a driving row. Only `horizontal`
+and `vertical` rows can be driving, each placement axis takes at most one live
+driving row as its second pick, and the live driving rows of an axis must not
+form a loop. A driving row in the lost state does not count for either rule.
+Making the last driving row a reference returns the board to its earlier
+header. See [Placement dimensions](../pcb/placement-dimensions.md).
+
 ### Test-point records
 
 Board format `pcbcraft-board/43` introduced an optional `test_points` array
@@ -770,7 +782,7 @@ records plus the format 70 `layers` record), and a board with groups and a zone
 minimum width uses `pcbcraft-board/75`. Format 71 also accepts the format 68
 records, including via protection. Earlier headers, including formats 69 and 70,
 refuse `matching_groups`, and format 71 requires at least one group; formats
-72, 75 and 79 accept groups without requiring them. Builds that predate format 71
+72, 75, 79 and 80 accept groups without requiring them. Builds that predate format 71
 identify a grouped board as a newer board format.
 
 ## Document ownership
