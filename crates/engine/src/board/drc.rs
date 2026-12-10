@@ -1682,7 +1682,7 @@ pub(super) use move_outline::MoveOutline;
 pub(super) use move_outline::{RELEASED as MOVE_OUTLINE_RELEASED, STEPS as MOVE_OUTLINE_STEPS};
 
 mod job;
-pub use job::{CheckJob, CheckProgress, CheckSource};
+pub use job::{CheckJob, CheckProgress, CheckSource, CompletedCheck};
 
 pub mod dirty;
 pub use dirty::{ChangeKind, DirtyRegion, EditDelta, ObjectChange, RegionFootprint};
