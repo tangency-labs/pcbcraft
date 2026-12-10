@@ -110,7 +110,14 @@ read, and Preferences › Appearance composes the kit's theme browser parts
 interface colours (`Tokens::themed`), including the workspace backdrop behind
 the panels and around a schematic sheet, which takes the theme's viewport colour
 (`Tokens::backdrop`). Selected table rows draw their text in an ink that reads on
-the theme's selection (`theme::row_ink`). The PCB canvas, footprint editor and
+the theme's selection (`theme::row_ink`). The app bar keeps the theme's bar colour
+with the body inks when body text reads on it at 4.5:1. Otherwise, when the theme's
+`app_bar_text` reads there (SolidCraft 95's white on navy), the bar's own contents
+draw in the theme's app bar inks and translucent hovers, as SolidCraft's bar does
+(`Tokens::app_bar_ink`); failing both, the bar uses the panel header colour. The
+bar tags its `Ui` tree so its widgets pick these inks up (`Tokens::for_ui`); menus,
+dropdown lists and tooltips opened from it are separate egui root `Ui`s and keep
+the body palette. The PCB canvas, footprint editor and
 board thumbnails draw with a PCBcraft canvas colour scheme
 (`crates/chrome/src/canvas_scheme.rs`), not `Tokens`: under **Follow interface
 theme** it is the scheme made for the theme in use (Nord's for Nord, for
