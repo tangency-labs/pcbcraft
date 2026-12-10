@@ -7,7 +7,10 @@ and live MCP; there is no canvas tool yet.
 
 In the live editor the command runs in the background copper-edit job. It plans
 one candidate via spot per work unit, so cancelling a long request stops between
-candidates instead of after every pad.
+candidates instead of after every pad. When the plane check needs a zone fill
+and the board has none cached, the request computes one inside a work unit;
+cancelling stops that fill between zones, and the cancelled request changes
+nothing.
 
 Address the pads in one of two ways:
 

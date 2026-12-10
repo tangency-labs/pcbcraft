@@ -476,9 +476,15 @@ pub fn compute(view: BoardView<'_>) -> Result<Arc<Fill>, String> {
     compute_cancellable(view, None, &mut |_| {})
 }
 
-/// Worker calculation samples cancellation before preparation and between indivisible kernel
-/// operations. Aborted calculations return no partial physical connectivity or display mesh.
-fn compute_cancellable(view: BoardView<'_>, canceled: Option<&AtomicBool>, report: &mut dyn FnMut(usize)) -> Result<Arc<Fill>, String> {
+/// Worker calculation samples cancellation before preparation, between zones and between
+/// indivisible kernel operations, and calls `report` with the count of zones completed so far.
+/// A set flag returns the "Zone fill canceled." error: aborted calculations return no partial
+/// physical connectivity or display mesh, and nothing is written to the fill cache.
+pub(in crate::board) fn compute_cancellable(
+    view: BoardView<'_>,
+    canceled: Option<&AtomicBool>,
+    report: &mut dyn FnMut(usize),
+) -> Result<Arc<Fill>, String> {
     check_cancel(canceled)?;
     view.require_pad_group_drc_support()?;
     view.require_no_teardrops()?;

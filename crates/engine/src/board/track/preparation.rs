@@ -8,7 +8,10 @@ use crate::board::{
     view::BoardTarget,
     work::{Progress, Source},
 };
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{
+    Arc, Mutex, TryLockError,
+    atomic::{AtomicBool, Ordering},
+};
 
 mod shove_cursor;
 mod stop_cursor;
@@ -255,6 +258,9 @@ pub struct CopperEditJob {
     replacement_geometry: Option<Arc<crate::board::clearance::BoardGeometry>>,
     replacement_validation: Option<replacements::Validation>,
     class_rules: Option<crate::board::class_rules::Context>,
+    /// Host cancellation shared with indivisible work inside a step, such as the zone fill a
+    /// fan-out computes for its plane check. Once set, the job finishes without a result.
+    canceled: Arc<AtomicBool>,
 }
 
 /// A cooperative browser job runs on the editor thread. Refuse active intents before
@@ -435,6 +441,7 @@ impl Session {
             replacement_geometry: None,
             replacement_validation: None,
             class_rules: None,
+            canceled: Arc::new(AtomicBool::new(false)),
         }
     }
     /// Prepare one existing copper command without adopting any authored state. Headless callers
@@ -590,7 +597,7 @@ impl CopperEditJob {
             };
             let Some(query) = query else { return Ok(false) };
             let source = &self.context.source;
-            self.fanout = Some(fanout::Planning::new(source.snapshot.clone(), source.target(), query, self.params.clone()));
+            self.fanout = Some(fanout::Planning::new(source.snapshot.clone(), source.target(), query, self.params.clone(), self.canceled.clone()));
             return Ok(false);
         }
         let Some(planning) = self.fanout.as_mut() else { return Ok(false) };
@@ -679,8 +686,27 @@ impl CopperEditJob {
             total,
         }
     }
+    /// Shared cooperative cancellation. A host sets it to stop the job; work that cannot yield
+    /// mid-step, such as a fan-out's zone fill, samples it too. Once it is set, the next step
+    /// (or the one in progress) finishes the job with no result and no candidate.
+    pub fn cancellation(&self) -> Arc<AtomicBool> {
+        self.canceled.clone()
+    }
+    /// Finish a cancelled job: drop pending work and any result, so `take_result` returns
+    /// `Ok(None)` like other cancelled snapshot jobs.
+    fn finish_canceled(&mut self) -> bool {
+        self.fanout = None;
+        self.regeneration = None;
+        self.finalize = None;
+        self.replacement_validation = None;
+        self.result = None;
+        self.phase = PHASE_DONE;
+        true
+    }
     /// Advance bounded contact/placement batches, yielding between preparation phases. Errors
-    /// terminate the job without a candidate; a zero budget performs no work.
+    /// terminate the job without a candidate; a zero budget performs no work. A set
+    /// [`Self::cancellation`] finishes the job without a result, including when it was set while
+    /// this step ran and the step failed or completed.
     pub fn step(&mut self, budget: usize) -> bool {
         if self.phase == PHASE_DONE {
             return true;
@@ -688,10 +714,17 @@ impl CopperEditJob {
         if budget == 0 {
             return false;
         }
+        if self.canceled.load(Ordering::Acquire) {
+            return self.finish_canceled();
+        }
         if let Some(search) = self.stop.take() {
             return search.step(self, budget);
         }
-        let done = match self.advance(budget) {
+        let advanced = self.advance(budget);
+        if self.canceled.load(Ordering::Acquire) {
+            return self.finish_canceled();
+        }
+        let done = match advanced {
             Ok(done) => done,
             Err(error) => {
                 self.regeneration = None;

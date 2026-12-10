@@ -18,12 +18,31 @@ use crate::board::{
 use std::{
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     task::{Context, Poll, Waker},
 };
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only observer of the fan-out's own zone fill, called on the planning thread with the
+    /// count of zones filled so far.
+    static FILL_ZONE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(usize)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Zone-fill progress of [`Planner::reaches_plane`]; only tests observe it.
+fn fill_progress(zones: usize) {
+    #[cfg(test)]
+    FILL_ZONE_HOOK.with_borrow_mut(|hook| {
+        if let Some(hook) = hook {
+            hook(zones);
+        }
+    });
+    #[cfg(not(test))]
+    let _ = zones;
+}
 
 /// Add a stub and a through via from each addressed pad to its net's inner-layer plane.
 pub const FANOUT_PADS: &str = "pcb.fanout_pads";
@@ -263,11 +282,14 @@ struct Planner<'q> {
     values: super::super::rules::Values,
     /// The zone fill of the snapshot, resolved on first use by [`Planner::reaches_plane`].
     fill: Option<Arc<super::super::fill::Fill>>,
+    /// The copper-edit job's cancellation, sampled inside the fill computed for this request.
+    canceled: &'q AtomicBool,
 }
 
 impl<'q> Planner<'q> {
     /// Capture the outline, layers, planes and pad objects of the query's own board snapshot.
-    fn new(query: &'q ClearanceQuery, view: BoardView<'_>) -> Result<Self, CommandError> {
+    /// `canceled` is the job's cancellation, sampled while computing a missing zone fill.
+    fn new(query: &'q ClearanceQuery, view: BoardView<'_>, canceled: &'q AtomicBool) -> Result<Self, CommandError> {
         let copper: Vec<_> = view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
         let inner: BTreeSet<_> =
             view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper && layer.side.is_none()).map(|layer| layer.id).collect();
@@ -300,6 +322,7 @@ impl<'q> Planner<'q> {
             transitions,
             values: view.effective_rules().values,
             fill: None,
+            canceled,
         })
     }
 
@@ -307,8 +330,9 @@ impl<'q> Planner<'q> {
     /// the `planes` zones (by index into the board's zones), lies inside its outline and touches
     /// its poured copper. A transition elsewhere on the net, or one in a gap of the fill such as a
     /// keepout cutout, is not evidence of a plane connection. The fill is the current cached
-    /// result when it matches the snapshot and is otherwise computed once; a fill that cannot be
-    /// computed fails the request as unavailable.
+    /// result when it matches the snapshot and is otherwise computed once per request, sampling
+    /// the job's cancellation between zones and kernel operations. A fill that cannot be computed,
+    /// or one cancelled part-way, fails the request as unavailable with no partial fill kept.
     fn reaches_plane(&mut self, view: BoardView<'_>, island: usize, planes: &[usize]) -> Result<bool, CommandError> {
         let candidates: Vec<(usize, Uuid)> = self
             .transitions
@@ -330,7 +354,7 @@ impl<'q> Planner<'q> {
             None => {
                 let fill = match view.filled_zones() {
                     Some(Ok(fill)) => fill,
-                    _ => super::super::fill::compute(view).map_err(CommandError::Unavailable)?,
+                    _ => super::super::fill::compute_cancellable(view, Some(self.canceled), &mut fill_progress).map_err(CommandError::Unavailable)?,
                 };
                 self.fill.insert(fill).clone()
             }
@@ -607,10 +631,17 @@ fn direction_name(direction: [i64; 2]) -> &'static str {
 /// an all-or-nothing request with a refused pad, or a request with no accepted pad returns no
 /// candidate. The report names each fanned pad's via and stub, and each refused pad's reason;
 /// created IDs are reported only when the edit is applied. Each candidate spot is one yielded
-/// work unit.
-async fn prepare(project: &Project, target: BoardTarget, query: &ClearanceQuery, params: &Value) -> Result<Prepared, CommandError> {
+/// work unit; a zone fill computed for the plane check runs inside one unit and stops early when
+/// `canceled` is set.
+async fn prepare(
+    project: &Project,
+    target: BoardTarget,
+    query: &ClearanceQuery,
+    params: &Value,
+    canceled: &AtomicBool,
+) -> Result<Prepared, CommandError> {
     let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-    let mut planner = Planner::new(query, view)?;
+    let mut planner = Planner::new(query, view, canceled)?;
     if planner.outline.polygons.is_empty() {
         return Err(CommandError::Unavailable("Fan-out needs a closed Board Outline.".into()));
     }
@@ -689,9 +720,17 @@ pub(super) struct Planning {
 }
 
 impl Planning {
-    /// Capture only owned inputs; the first planning unit runs when polled.
-    pub(super) fn new(snapshot: Arc<Project>, target: BoardTarget, query: Arc<ClearanceQuery>, params: Arc<Value>) -> Self {
-        Self { work: Box::pin(async move { prepare(&snapshot, target, &query, &params).await }), completed: 0 }
+    /// Capture only owned inputs; the first planning unit runs when polled. `canceled` is the
+    /// owning job's cancellation: a set flag stops a zone fill computed inside a planning unit,
+    /// which then returns an unavailable error for the job to discard.
+    pub(super) fn new(
+        snapshot: Arc<Project>,
+        target: BoardTarget,
+        query: Arc<ClearanceQuery>,
+        params: Arc<Value>,
+        canceled: Arc<AtomicBool>,
+    ) -> Self {
+        Self { work: Box::pin(async move { prepare(&snapshot, target, &query, &params, &canceled).await }), completed: 0 }
     }
 
     /// Consume at most `budget` units (candidate spots), keeping planning state between calls.

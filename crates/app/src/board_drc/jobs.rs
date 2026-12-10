@@ -122,6 +122,10 @@ impl Work for pcbcraft_engine::board::track::preparation::CopperEditJob {
     fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
         Ok(self.take_result().transpose())
     }
+    /// Share the job's own flag, so a host cancel also stops a fan-out's zone fill mid-step.
+    fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.cancellation())
+    }
 }
 
 impl Work for pcbcraft_engine::board::route::PlanningJob {
@@ -885,6 +889,10 @@ mod native {
                 }
                 fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
                     Work::take_output(&mut self.job)
+                }
+                /// Forward the job's own flag, as the production worker uses it.
+                fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+                    Work::cancellation(&self.job)
                 }
             }
             let _lock = TEST_LOCK.lock().unwrap();

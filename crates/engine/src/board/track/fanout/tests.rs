@@ -433,3 +433,44 @@ fn fanout_planning_yields_between_candidates() {
     drop(job);
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
+
+/// With no cached fill, a pad joined by a track to a GND via inside the plane's outline makes
+/// planning compute the board's zone fill for the `already_connected` check. Cancelling the
+/// copper-edit job while that fill is in progress stops it between zones, inside one planning
+/// step: the job finishes without a result, and the project and revision are unchanged.
+#[test]
+fn cancelling_during_the_plane_fill_stops_the_job_without_a_result() {
+    let (mut s, footprints) = decoupling_board();
+    let b = board(&s);
+    let gnd = net_target(&s, "GND");
+    let pad = pad_center(&s, &footprints[0], "2");
+    let above = Point { x_nm: pad.x_nm, y_nm: pad.y_nm - 3_000_000 };
+    run(&mut s, crate::ADD_VIA, json!({"at":above,"target":gnd}));
+    let top = copper(&s)[0];
+    run(&mut s, crate::ADD_TRACKS, json!({"layer":top,"width_nm":250_000,"points":[pad, above]}));
+    assert_eq!(view(&s).zones().len(), 2);
+    let params = json!({"board":b,"pads":[{"footprint":footprints[0],"pad":"2"}],"expected_revision":s.revision()});
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+
+    let mut job = s.prepare_copper_edit(FANOUT_PADS, &params).unwrap();
+    let token = job.cancellation();
+    let zones = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let filled = zones.clone();
+    // Trip the job's own flag from inside the fill, after its first zone.
+    FILL_ZONE_HOOK.set(Some(Box::new(move |_| {
+        filled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        token.store(true, std::sync::atomic::Ordering::Release);
+    })));
+    let mut steps = 0;
+    while !job.step(1) {
+        steps += 1;
+        assert!(steps < 100_000, "the cancelled job never finished");
+    }
+    FILL_ZONE_HOOK.set(None);
+    assert_eq!(zones.load(std::sync::atomic::Ordering::SeqCst), 1, "the fill stops after its first of two zones");
+    assert!(job.take_result().unwrap().is_none());
+    assert!(job.step(1));
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(s.revision(), revision);
+}

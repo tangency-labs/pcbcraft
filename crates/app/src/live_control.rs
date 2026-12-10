@@ -540,6 +540,15 @@ impl crate::board_drc::jobs::Work for RemoteEditJob {
         }
         .transpose())
     }
+
+    /// Copper edits share their own cancellation so a live cancel also stops indivisible work
+    /// inside a step, such as a fan-out's zone fill; other edits cancel between steps.
+    fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        match self {
+            Self::Copper(job) => Some(job.cancellation()),
+            Self::Footprint(_) | Self::MatchingGroup(_) => None,
+        }
+    }
 }
 
 impl PreparedRemoteEdit {
