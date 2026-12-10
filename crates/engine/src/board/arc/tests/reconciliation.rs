@@ -203,7 +203,7 @@ fn arc_report_superset_retains_header_and_material_validation() {
     let saved = encode_documents(snapshot.clone()).unwrap();
     let board: Value = serde_json::from_slice(&saved[&path]).unwrap();
     assert_eq!(board["format"], crate::persistence::CURRENT_BOARD_FORMAT);
-    let reports_refusal = "reports require board format 25, 26, 34, 35, 41, 42, 43, 59–72, 75, 76 or 79";
+    let reports_refusal = "reports require board format 25, 26, 34, 35, 41, 42, 43, 59–72, 75, 76, 79 or 80";
     let mut invalid = Vec::new();
     plain_board["format"] = json!("pcbcraft-board/25");
     invalid.push((plain_board, "format 25 requires at least one of them"));

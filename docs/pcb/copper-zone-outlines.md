@@ -361,11 +361,11 @@ is a polygon in board coordinates. Pass an empty array to clear existing holes.
 
 ## Storage and limits
 
-Current board files use [formats 59–72, 75, 76 and 79](../formats/native-project-storage.md#current-board-records)
-(59 by default, 60 with pad overrides, 61 with board-only footprints, 62 with filled silkscreen polygons, 63 with zone holes, 64 with copper-pour keepouts, 65 with standalone silkscreen text, 66 with local nets, 67 with windowed paste openings, 68 with via protection, 69 with a zone minimum width, 70 with a zone on several copper layers, 71 with length-matching groups, 72 with solder mask entries, 75 with a zone minimum width together with a zone on several copper layers, length-matching groups or a solder mask entry, 76 with drawing arcs, or 79 with a zone on several copper layers together with length-matching groups or a solder mask entry).
+Current board files use [formats 59–72, 75, 76, 79 and 80](../formats/native-project-storage.md#current-board-records)
+(59 by default, 60 with pad overrides, 61 with board-only footprints, 62 with filled silkscreen polygons, 63 with zone holes, 64 with copper-pour keepouts, 65 with standalone silkscreen text, 66 with local nets, 67 with windowed paste openings, 68 with via protection, 69 with a zone minimum width, 70 with a zone on several copper layers, 71 with length-matching groups, 72 with solder mask entries, 75 with a zone minimum width together with a zone on several copper layers, length-matching groups or a solder mask entry, 76 with drawing arcs, 79 with a zone on several copper layers together with length-matching groups or a solder mask entry, or 80 with a driving placement dimension).
 A board with drawing arcs uses 76, which accepts every other record; otherwise,
 when a board has several of these features, the format that accepts all of
-them applies (75 before 79, then 72, 71, 70, 69 and the lower numbers). For
+them applies (80 first, then 75 before 79, then 72, 71, 70, 69 and the lower numbers). For
 example, a board with via protection and drawing arcs uses 76, because 68
 rejects drawing arcs. A one-layer zone stores
 `layer`; a zone on several layers stores `layers` instead, so projects whose

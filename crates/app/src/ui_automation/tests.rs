@@ -8,6 +8,7 @@ mod native;
 mod native_detached;
 #[cfg(not(target_arch = "wasm32"))]
 mod reference_cold;
+mod ribbon_fit;
 mod screenshot;
 mod window_size;
 
