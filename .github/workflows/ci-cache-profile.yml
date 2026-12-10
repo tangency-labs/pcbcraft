@@ -1,4 +1,4 @@
-name: Windows compiler and source cache restore
+name: macOS compiler and source cache restore
 
 on:
   push:
@@ -17,9 +17,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: Windows
-            runner: ${{ vars.CI_RUNNER_WINDOWS || 'windows-latest' }}
-            jobs: ${{ vars.CI_BUILD_JOBS_WINDOWS || '2' }}
+          - platform: macOS
+            runner: ${{ vars.CI_RUNNER_MACOS || 'macos-latest' }}
+            jobs: ${{ vars.CI_BUILD_JOBS_MACOS || '2' }}
     env:
       CARGO_BUILD_JOBS: ${{ matrix.jobs }}
       CARGO_INCREMENTAL: '0'
