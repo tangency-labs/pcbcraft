@@ -2385,6 +2385,7 @@ impl PcbApp {
                             self.views.active.id(),
                             &mut self.views.active.camera,
                             &mut self.views.active.schematic.overlap_cache,
+                            &mut self.views.active.schematic.preview_cache,
                             self.views.active.schematic.tool.clone(),
                             &self.views.active.schematic.selection,
                             self.views.active.schematic.selected_leg.as_ref(),
@@ -2746,6 +2747,7 @@ impl PcbApp {
             ToolAction::Cancel => {
                 self.views.active.schematic.tool = None;
                 self.views.active.schematic.wire_draft = schematic_canvas::Draft::default();
+                self.views.active.schematic.preview_cache.clear();
                 self.message = None;
             }
         }
