@@ -259,6 +259,7 @@ pub struct CopperEditJob {
     contact_check: Option<super::replace_path::ContactCheck>,
     replacement_geometry: Option<Arc<crate::board::clearance::BoardGeometry>>,
     replacement_validation: Option<replacements::Validation>,
+    first_segment_width_nm: Option<i64>,
     class_rules: Option<crate::board::class_rules::Context>,
     inspect_vias: bool,
     inspection_copper: Option<Copper>,
@@ -370,6 +371,9 @@ impl Session {
         }
         self.validate_copper_admission(command, params)?;
         self.check_revision(params)?;
+        if command == ADD_TRACKS && params.get("segment_widths_nm").is_some() && params.get("expected_revision").is_none() {
+            return Err(CommandError::InvalidParams("Segment widths require expected_revision.".into()));
+        }
         if params["allow_copper_collisions"].as_bool() == Some(true) && (command != RESHAPE_TRACKS || params["mode"].as_str() != Some("highlight")) {
             return Err(CommandError::InvalidParams("Copper collision warnings require a connected Highlight collisions drag.".into()));
         }
@@ -446,6 +450,7 @@ impl Session {
             contact_check: None,
             replacement_geometry: None,
             replacement_validation: None,
+            first_segment_width_nm: None,
             class_rules: None,
             inspect_vias: false,
             inspection_copper: None,
@@ -947,7 +952,7 @@ impl CopperEditJob {
                 if self.command == ADD_TRACKS {
                     self.displacements = replacements::Changes::from_params(&self.params)?;
                 }
-                let CandidateEdit { candidate, added, route, replacements, report, contact_check, created } =
+                let CandidateEdit { candidate, added, route, replacements, report, first_segment_width_nm, contact_check, created } =
                     edit_candidate(&self.context.source.snapshot, self.command, &self.params, self.displacements.as_ref())?;
                 self.created = created;
                 self.added = added;
@@ -955,6 +960,7 @@ impl CopperEditJob {
                 self.report = report;
                 self.contact_check = contact_check;
                 self.replacement_origins = replacements;
+                self.first_segment_width_nm = first_segment_width_nm;
                 self.candidate = candidate.map(Arc::new);
                 if matches!(self.command, ADD_TRACKS | ADD_VIA | ADD_VIA_ARRAY | REPLACE_TRACK_PATH)
                     && let Some(candidate) = &self.candidate
@@ -1377,9 +1383,12 @@ impl CopperEditJob {
                     let validation = replacements::Validation::new(
                         self.context.source.clone(),
                         self.context.replacement_source.clone(),
-                        geometry,
-                        origins,
-                        self.added.clone(),
+                        replacements::CandidateGeometry {
+                            geometry,
+                            origins,
+                            changed: self.added.clone(),
+                            first_segment_width_nm: self.first_segment_width_nm,
+                        },
                         &self.params,
                         self.displacements.as_ref().ok_or_else(|| CommandError::Unavailable("Missing compound displacements.".into()))?,
                     )?;

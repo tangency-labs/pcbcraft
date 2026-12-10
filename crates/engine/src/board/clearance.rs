@@ -20,7 +20,9 @@ use uuid::Uuid;
 pub(super) mod index;
 mod overlay;
 mod routing;
-pub(super) use routing::{RouteFragments, RouteObstacles};
+#[cfg(test)]
+pub(super) use routing::ROUTE_VISITS;
+pub(super) use routing::{RouteBatch, RouteFragments, RouteObstacles};
 pub(crate) mod preparation;
 pub use overlay::{ObstacleId, Overlay, OverlayDecision, OverlayResults};
 
@@ -617,15 +619,12 @@ impl ClearanceQuery {
                 (*item, unchanged && independent)
             }),
         );
+        let probe = ProbeContext { contour, connected: &connected, bridge_net, incoming_pad };
         let decisions = gaps
             .into_iter()
             .map(|(index, item, gap)| {
                 let required = self.obstacle_clearance(&connected, item);
-                let gap = contour.clearance_gap(&item.contour, gap, required as f64);
-                let mut decision = decision(None, index, gap, &connected, self.probe_contact_nets(item), false, required);
-                let unchanged = self.geometry.tie_probe_source && self.objects().get(index).is_some_and(|source| std::ptr::eq(source, item));
-                policy.apply_probe(&mut decision, item, bridge_net, incoming_pad, unchanged);
-                if item.mechanical { decision.mechanical_clearance() } else { decision }
+                self.probe_decision(&probe, index, item, gap, required)
             })
             .collect();
         Ok(Results { authority: self.authority.clone(), decisions, probe_rules: self.probe_policy(&connected)? })
@@ -1418,6 +1417,25 @@ impl Decision {
         self.clearance_violation |= self.touches;
         self.conflicting_nets = false;
         self
+    }
+}
+
+/// Shared inputs for finalizing each disposable probe decision against captured tie rules.
+struct ProbeContext<'a> {
+    contour: &'a Contour,
+    connected: &'a [usize],
+    bridge_net: Option<usize>,
+    incoming_pad: Option<&'a Object>,
+}
+
+impl ClearanceQuery {
+    /// Finalize one disposable probe decision for either a synchronous or resumable caller.
+    fn probe_decision(&self, probe: &ProbeContext<'_>, index: usize, item: &Object, gap: f64, required: i64) -> Decision {
+        let gap = probe.contour.clearance_gap(&item.contour, gap, required as f64);
+        let mut result = decision(None, index, gap, probe.connected, self.probe_contact_nets(item), false, required);
+        let unchanged = self.geometry.tie_probe_source && self.objects().get(index).is_some_and(|source| std::ptr::eq(source, item));
+        self.geometry.tie_clearance.apply_probe(&mut result, item, probe.bridge_net, probe.incoming_pad, unchanged);
+        if item.mechanical { result.mechanical_clearance() } else { result }
     }
 }
 

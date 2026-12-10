@@ -1963,6 +1963,8 @@ struct CandidateEdit {
     /// Where each added track and via sits on a requested `pcb.add_tracks` route.
     route: RouteIndex,
     replacements: Option<BTreeMap<Uuid, Uuid>>,
+    /// The first new track's width, the guard for a fixed-prefix neck-down's contacts.
+    first_segment_width_nm: Option<i64>,
     /// The command's own reply, for commands that answer with one instead of the inspection.
     report: Option<Value>,
     /// A path replacement's contact check, run later in the copper job's budgeted phases.
@@ -1976,6 +1978,28 @@ struct RouteAddition {
     layer: Uuid,
     points: Vec<Point>,
     changes: Vec<LayerChange>,
+    segment_widths_nm: Option<Vec<i64>>,
+}
+
+/// Normalize an integer-valued JSON number in the native track-width range. JSON Schema's
+/// `integer` includes representations such as `200000.0`.
+pub(crate) fn segment_width(value: &Value) -> Option<i64> {
+    let width = value.as_f64()?;
+    (width.fract() == 0. && (MIN_WIDTH_NM as f64..=MAX_WIDTH_NM as f64).contains(&width)).then_some(width as i64)
+}
+
+/// JSON Schema has no array-length reference. Enumerate native path lengths under the
+/// caller's optional-width guard; uniform submissions retain the original path schema.
+pub(crate) fn segment_width_arity_schema() -> Value {
+    let lengths: Vec<_> = (2..=MAX_PATH_POINTS)
+        .map(|points| {
+            json!({"properties": {
+                "points": {"minItems": points, "maxItems": points},
+                "segment_widths_nm": {"minItems": points - 1, "maxItems": points - 1},
+            }})
+        })
+        .collect();
+    json!({"anyOf": lengths})
 }
 
 /// Explain why layer change `number` (zero-based) at vertex `at` is misplaced on a route of `count`
@@ -2023,8 +2047,26 @@ fn route_addition(project: &Project, params: &Value) -> Result<RouteAddition, Co
         }
         (previous, current) = (change.at, change.layer);
     }
+    let segment_widths_nm = params
+        .get("segment_widths_nm")
+        .map(|value| {
+            value
+                .as_array()
+                .and_then(|widths| widths.iter().map(segment_width).collect::<Option<Vec<_>>>())
+                .ok_or_else(|| CommandError::InvalidParams("Invalid segment widths.".into()))
+        })
+        .transpose()?;
+    if let Some(widths) = &segment_widths_nm {
+        if widths.len() != points.len() - 1 {
+            return Err(CommandError::InvalidParams("Give one segment width per consecutive point pair.".into()));
+        }
+        let min = project.board.rules.as_ref().map_or_else(super::rules::Values::default, |rules| rules.values).min_track_width_nm;
+        if widths.iter().any(|&width| width < min) {
+            return Err(CommandError::InvalidParams("Segment widths cannot weaken the board minimum.".into()));
+        }
+    }
     validate_counts(project.board.tracks.len() + points.len() - 1, project.board.vias.len() + changes.len()).map_err(CommandError::InvalidParams)?;
-    Ok(RouteAddition { layer, points, changes })
+    Ok(RouteAddition { layer, points, changes, segment_widths_nm })
 }
 
 /// Return an unpublished candidate and its fragment-to-source mapping. A reshape row with
@@ -2053,7 +2095,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     let effective = project.board.rules.as_ref().map_or_else(super::rules::Values::default, |rules| rules.values);
     let needs_defaults = match command {
         ADD_TRACKS => {
-            params.get("width_nm").is_none()
+            (params.get("width_nm").is_none() && params.get("segment_widths_nm").is_none())
                 || (params.get("layer_changes").and_then(Value::as_array).is_some_and(|changes| !changes.is_empty())
                     && (params.get("via_diameter_nm").is_none() || params.get("via_drill_nm").is_none()))
         }
@@ -2091,15 +2133,22 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     let mut fragments = None;
     let mut contact_check = None;
     let mut bent_drags = BTreeSet::new();
+    let mut first_segment_width_nm = None;
     let mut created = matches!(command, ADD_TRACKS | ADD_VIA)
         .then(|| CreatedCopper { command: if command == ADD_VIA { ADD_VIA } else { ADD_TRACKS }, ..CreatedCopper::default() });
     let mut route_index = RouteIndex::new();
-    if let Some(RouteAddition { mut layer, points, changes }) = route {
-        let explicit_width = params.get("width_nm").map(|_| param(params, "width_nm")).transpose()?;
-        let width_nm = match &policy {
-            Some(policy) => policy.track_width(explicit_width)?,
-            None => explicit_width.unwrap_or(effective.preferred_track_width_nm),
+    if let Some(RouteAddition { mut layer, points, changes, segment_widths_nm }) = route {
+        let widths = if let Some(widths) = segment_widths_nm {
+            widths
+        } else {
+            let explicit_width = params.get("width_nm").map(|_| param(params, "width_nm")).transpose()?;
+            let width = match &policy {
+                Some(policy) => policy.track_width(explicit_width)?,
+                None => explicit_width.unwrap_or(effective.preferred_track_width_nm),
+            };
+            vec![width; points.len() - 1]
         };
+        first_segment_width_nm = widths.first().copied();
         let size = |name| -> Result<i64, CommandError> {
             if params.get(name).is_none() {
                 Ok(match name {
@@ -2121,7 +2170,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             (size("via_diameter_nm")?, size("via_drill_nm")?)
         };
         let mut changes = changes.iter().peekable();
-        for (index, pair) in points.windows(2).enumerate() {
+        for (index, (pair, width_nm)) in points.windows(2).zip(widths).enumerate() {
             if let Some(change) = changes.next_if(|change| change.at == index) {
                 layer = change.layer;
                 let id = crate::fresh_id()?;
@@ -2210,6 +2259,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                 route: RouteIndex::new(),
                 replacements: None,
                 report: None,
+                first_segment_width_nm: None,
                 contact_check: None,
                 created: None,
             });
@@ -2223,6 +2273,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             route: RouteIndex::new(),
             replacements: None,
             report: None,
+            first_segment_width_nm: None,
             contact_check: None,
             created: None,
         });
@@ -2320,7 +2371,16 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     };
     validate(project, &mut tracks, &mut vias).map_err(CommandError::InvalidParams)?;
     if tracks == project.board.tracks && vias == project.board.vias {
-        return Ok(CandidateEdit { candidate: None, added, route: route_index, replacements, report, contact_check, created: None });
+        return Ok(CandidateEdit {
+            candidate: None,
+            added,
+            route: route_index,
+            replacements,
+            report,
+            first_segment_width_nm,
+            contact_check,
+            created: None,
+        });
     }
     let mut next = project.clone();
     let board = std::sync::Arc::make_mut(&mut next.board);
@@ -2340,7 +2400,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         size_from_zone_net(&mut next, via, address, params)?;
     }
     protect_locked(project, &next)?;
-    Ok(CandidateEdit { candidate: Some(next), added, route: route_index, replacements, report, contact_check, created })
+    Ok(CandidateEdit { candidate: Some(next), added, route: route_index, replacements, report, first_segment_width_nm, contact_check, created })
 }
 
 /// Give a via that took a zone's net the default dimensions of that net's class policy, as an
