@@ -23,7 +23,7 @@ struct SymbolChoices {
 mod tests;
 
 pub(crate) use crate::canvas_camera::Camera;
-pub(crate) use wires::{Draft, JoinTarget, LegTarget, ReshapeDrag};
+pub(crate) use wires::{Draft, JoinTarget, LegTarget, PreviewCache, ReshapeDrag};
 
 use crate::{canvas_camera::pointer_release, preferences::Navigation};
 use egui::{Align2, FontId, Key, Painter, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, pos2, vec2};
@@ -243,7 +243,7 @@ pub(crate) fn paint_preview_transformed(
         0,
         false,
         Stroke::new(theme::SCHEMATIC_PREVIEW_STROKE, color),
-        Tokens::get().canvas,
+        Tokens::plain().canvas,
     );
 }
 
@@ -333,6 +333,7 @@ pub(crate) fn show(
     view_id: crate::editor_view::ViewId,
     camera: &mut Camera,
     overlap_cache: &mut OverlapCache,
+    preview_cache: &mut PreviewCache,
     tool: Option<Tool>,
     selected: &Selection,
     selected_leg: Option<&LegTarget>,
@@ -409,22 +410,23 @@ pub(crate) fn show(
             .filter(|(_, point)| valid_position(*point)),
         _ => None,
     };
+    // Building a drag candidate runs the engine's drag validation and optional healing, so reuse it while the snapped inputs are unchanged.
     let group_preview = match (&tool, group_delta, reshape_target) {
         (Some(Tool::Move { symbol, turns, disconnect, .. }), _, _) => moved.as_ref().and_then(|(_, point)| {
-            project
-                .transformed_symbol(
-                    &symbol.id(),
-                    *point,
-                    Some((symbol.turns() + turns) % 4),
-                    Some(symbol.is_mirrored()),
-                    *disconnect,
-                    revision,
-                    auto_heal,
-                )
-                .ok()
+            let (id, turns, mirrored) = (symbol.id(), (symbol.turns() + turns) % 4, symbol.is_mirrored());
+            let key = wires::PreviewKey::Symbol { id: id.clone(), to: *point, turns, mirrored, disconnect: *disconnect, auto_heal };
+            preview_cache.get(project, revision, key, || {
+                project.transformed_symbol(&id, *point, Some(turns), Some(mirrored), *disconnect, revision, auto_heal).ok()
+            })
         }),
-        (Some(Tool::MoveItems { items, disconnect, .. }), Some(delta), _) => items.transformed(project, delta, *disconnect, revision, auto_heal).ok(),
-        (Some(Tool::Reshape { drag, .. }), _, Some(to)) => drag.preview(project, to, revision, auto_heal),
+        (Some(Tool::MoveItems { items, disconnect, .. }), Some(delta), _) => {
+            let key = wires::PreviewKey::Items { items: items.clone(), delta, disconnect: *disconnect, auto_heal };
+            preview_cache.get(project, revision, key, || items.transformed(project, delta, *disconnect, revision, auto_heal).ok())
+        }
+        (Some(Tool::Reshape { drag, .. }), _, Some(to)) => {
+            let key = wires::PreviewKey::Reshape { edit: drag.edit.clone(), to, connection_ends: drag.connection_ends(), auto_heal };
+            preview_cache.get(project, revision, key, || drag.preview(project, to, revision, auto_heal))
+        }
         _ => None,
     };
     let hierarchy_preview = if let Some(Tool::Hierarchy { kind, id: Some(id), offset, .. }) = &tool {
@@ -486,7 +488,7 @@ pub(crate) fn show(
         .or(group_preview.as_ref())
         .unwrap_or(project);
     let painter = ui.painter_at(rect);
-    let tokens = Tokens::get();
+    let tokens = Tokens::plain();
     let overlap_index = overlap_cache.get(project, revision, &painter, camera.unit_step());
     let screen = |point| camera.screen(point, rect);
     let unit_step = camera.unit_step();
@@ -853,7 +855,8 @@ pub(crate) fn show(
 
     if tool.is_none() && (input_enabled || response.context_menu_opened()) {
         // A right-click names its symbol this frame; afterwards the menu follows the selection.
-        let pressed = response.secondary_clicked().then(|| response.interact_pointer_pos()).flatten();
+        let routed = input_enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
+        let pressed = routed.or_else(|| response.secondary_clicked().then(|| response.interact_pointer_pos()).flatten());
         let choices_key = response.id.with("symbol_choices");
         if let Some(pointer) = pressed {
             let hits = if filters.symbols {
@@ -971,7 +974,7 @@ pub(crate) fn show(
             (_, Some(leg)) => format!("canvas_menu:{}:schematic:wire:{}:{}", view_id.0, leg.wire, leg.leg),
             _ => format!("canvas_menu:{}:schematic", view_id.0),
         };
-        let picked = menu::named_context(&response, scope.clone(), |ui| {
+        let picked = menu::named_context_with_click(&response, scope.clone(), routed, |ui| {
             if let Some((_, _, target, marked)) = &pin {
                 if (!marked || !group)
                     && MenuItem::new(if *marked { "Delete" } else { "Mark no connect" }).shortcut(if *marked { "Del" } else { "Q" }).show(ui)
@@ -1600,7 +1603,7 @@ fn text_anchor(align: TextAlign, turns: u8, mirrored: bool) -> Align2 {
 /// Use the same zoom cutoff and clamped font for native drawing text and its overlap bounds.
 fn drawing_text_font(step: f32) -> Option<FontId> {
     (step >= theme::SCHEMATIC_MIN_GRID_SPACING)
-        .then(|| FontId::proportional((step * 1.1).clamp(Tokens::get().font_small * 0.8, Tokens::get().font_button)))
+        .then(|| FontId::proportional((step * 1.1).clamp(Tokens::plain().font_small * 0.8, Tokens::plain().font_button)))
 }
 
 /// The grabbable area of a symbol in grid steps around its center, after its turns: a 5 by 4
@@ -1638,7 +1641,7 @@ fn paint_symbol(
     let is_background =
         |shape: &&Shape| matches!(shape, Shape::Graphic(graphic) if graphic.fill == pcbcraft_engine::library_graphics::Fill::Background);
     // Body fills sit behind the symbol's ink even when the source lists them later.
-    let fill = Tokens::get().symbol_body;
+    let fill = Tokens::plain().symbol_body;
     let ordered = || graphics.iter().filter(is_background).chain(graphics.iter().filter(|shape| !is_background(shape)));
     let fills = pcbcraft_engine::library_graphics::LetteringFills::new(ordered().filter_map(|shape| match shape {
         Shape::Graphic(graphic) => Some(graphic),
@@ -1849,10 +1852,10 @@ pub(crate) fn paint_part_preview(
     let extent = bounds.size().max(theme::SCHEMATIC_PREVIEW_EXTENT);
     let step = (rect.width() / extent.x).min(rect.height() / extent.y).min(theme::SCHEMATIC_PREVIEW_MAX_STEP) * zoom;
     let center = rect.center() + pan - bounds.center().to_vec2() * step;
-    let t = pcbcraft_chrome::Tokens::get();
+    let t = pcbcraft_chrome::Tokens::plain();
     paint_symbol(painter, unit.graphics(), center, step, 0, false, Stroke::new(theme::SCHEMATIC_PREVIEW_STROKE, t.canvas_ink), t.canvas);
     if let Some(pin) = terminal.and_then(|terminal| unit.pins().iter().find(|pin| pin.number == terminal)) {
         let at = center + egui::vec2(pin.offset.x_nm as f32, pin.offset.y_nm as f32) * (step / pcbcraft_engine::schematic::GRID_NM as f32);
-        painter.circle_stroke(at, 6., Stroke::new(2., pcbcraft_chrome::Tokens::get().accent));
+        painter.circle_stroke(at, 6., Stroke::new(2., pcbcraft_chrome::Tokens::plain().accent));
     }
 }

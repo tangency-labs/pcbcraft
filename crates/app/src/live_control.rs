@@ -15,7 +15,9 @@ use craft_control::loopback::{AcceptedPeer, Listener, Token};
 use pcbcraft_engine::{
     APPLY_FOOTPRINT_REVISION, CommandError, Session,
     board::{
+        drc,
         matching_groups::{self, MatchingGroupEditJob, PreparedMatchingGroupEdit},
+        reference_check,
         track::preparation::{CopperEditJob, PreparedCopperEdit, can_prepare_copper_edit},
         work::{Progress, Source},
     },
@@ -29,9 +31,16 @@ use pcbcraft_mcp::{
 };
 use serde_json::{Value, json};
 
-use crate::{Dialog, PcbApp, board_drc::jobs, ui_automation::Owner, window_commands};
+use crate::{
+    Dialog, PcbApp,
+    board_drc::jobs::{self, Work},
+    ui_automation::Owner,
+    window_commands,
+};
 
 mod connection_file;
+#[cfg(test)]
+mod reference_tests;
 #[cfg(test)]
 mod setup_upload_tests;
 #[cfg(windows)]
@@ -39,8 +48,8 @@ pub(crate) use connection_file::restrict_to_user;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const EDITOR_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long the copied-configuration endpoint waits for a design check, prepared copper edit,
-/// footprint revision or package completion. These run on a background worker while the window
+/// How long the copied-configuration endpoint waits for a design or reference check, prepared
+/// copper edit, footprint revision or package completion. These run on a background worker while the window
 /// keeps responding, so they are not held to [`EDITOR_TIMEOUT`] (#794).
 const DEFERRED_JOB_TIMEOUT: Duration = Duration::from_secs(600);
 /// The `--wait` written into the copied configuration. It outlasts [`DEFERRED_JOB_TIMEOUT`] so the
@@ -290,8 +299,52 @@ impl Waits {
     }
 }
 
-fn is_design_check(body: &Value) -> bool {
-    body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::CHECK_DESIGN
+/// The read-only checks admitted to the same bounded native live slot.
+#[derive(Clone, Copy, Debug)]
+enum CheckKind {
+    Design,
+    Reference,
+}
+
+impl CheckKind {
+    /// Recognize normalized execute calls independently of their parameters, including invalid ones.
+    fn from_request(body: &Value) -> Option<Self> {
+        if body["method"] != "engine.execute" {
+            return None;
+        }
+        match body["params"]["command"].as_str()? {
+            pcbcraft_engine::CHECK_DESIGN => Some(Self::Design),
+            reference_check::CHECK => Some(Self::Reference),
+            _ => None,
+        }
+    }
+
+    /// The catalog ID for the ordinary editor and version checks.
+    fn command(self) -> &'static str {
+        match self {
+            Self::Design => pcbcraft_engine::CHECK_DESIGN,
+            Self::Reference => reference_check::CHECK,
+        }
+    }
+
+    /// Identify the operation in a cancellation or stale reply.
+    fn subject(self) -> &'static str {
+        match self {
+            Self::Design => "Design check",
+            Self::Reference => "Reference copper check",
+        }
+    }
+
+    /// Capture engine-owned authority and inputs; never execute the check in this frame.
+    fn capture(self, session: &mut Session, params: &Value) -> Result<RemoteCheckJob, CommandError> {
+        match self {
+            Self::Design => {
+                session.apply(self.command(), params)?;
+                session.design_check_job(params).map(|job| RemoteCheckJob::Design(Box::new(job)))
+            }
+            Self::Reference => session.reference_check_job(params).map(|job| RemoteCheckJob::Reference(Box::new(job))),
+        }
+    }
 }
 
 /// Copper edits, footprint revisions and matching-group edits (dry runs included) share the
@@ -329,7 +382,7 @@ fn check_pair_reply_size(reply: &Value) -> Result<(), Failure> {
 /// frame that receives it. Such a job publishes only through its commit grant or is read-only, so
 /// an expired one has changed nothing.
 fn is_deferred_job(body: &Value) -> bool {
-    is_design_check(body) || is_copper_job(body) || is_package_completion(body) || is_pair_job(body)
+    CheckKind::from_request(body).is_some() || is_copper_job(body) || is_package_completion(body) || is_pair_job(body)
 }
 
 impl std::fmt::Debug for LiveControl {
@@ -455,8 +508,96 @@ impl LiveControl {
 /// another check is refused while this slot is occupied, rather than growing a queue.
 #[derive(Debug, Default)]
 pub(super) struct RemoteCheck {
-    queue: crate::board_drc::jobs::Queue,
-    request: Option<(Request, bool, u16)>,
+    queue: jobs::Queue<RemoteCheckJob>,
+    request: Option<PendingCheck>,
+}
+
+#[derive(Debug)]
+struct PendingCheck {
+    request: Request,
+    kind: CheckKind,
+    chat: bool,
+    port: u16,
+}
+
+impl PendingCheck {
+    /// Retain the same deadline and endpoint/turn checks until the completed report is answered.
+    fn valid(&self, app: &PcbApp) -> bool {
+        !self.request.expired()
+            && if self.chat {
+                app.assistant.turn_open() && app.assistant.generation() == Some(self.request.generation())
+            } else {
+                app.live_control
+                    .as_ref()
+                    .is_some_and(|live| !live.stop.load(Ordering::Acquire) && live.port() == self.port && live.current() == self.request.generation())
+            }
+    }
+}
+
+/// Select the engine work without introducing another live queue or worker budget.
+enum RemoteCheckJob {
+    Design(Box<drc::CheckJob>),
+    Reference(Box<reference_check::Job>),
+}
+
+enum RemoteCheckReport {
+    Design(Box<drc::Report>),
+    Reference(reference_check::Report),
+}
+
+impl RemoteCheckReport {
+    /// Preserve each check's established reply, with the source from which it was computed.
+    fn reply(self, source: &Source) -> Value {
+        match self {
+            Self::Design(report) => json!({"revision":source.revision(),"design_check":report.as_ref()}),
+            Self::Reference(report) => report.reply(source),
+        }
+    }
+}
+
+impl Work for RemoteCheckJob {
+    type Output = RemoteCheckReport;
+    type Source = Source;
+
+    /// Both job types make the shared snapshot authority available to the queue.
+    fn source(&self) -> &Source {
+        match self {
+            Self::Design(job) => Work::source(job.as_ref()),
+            Self::Reference(job) => Work::source(job.as_ref()),
+        }
+    }
+
+    /// Expose the active engine job's progress unchanged.
+    fn progress(&self) -> Progress {
+        match self {
+            Self::Design(job) => Work::progress(job.as_ref()),
+            Self::Reference(job) => Work::progress(job.as_ref()),
+        }
+    }
+
+    /// Advance the active engine job with the same budget as other snapshot work.
+    fn step(&mut self, budget: usize) -> bool {
+        match self {
+            Self::Design(job) => Work::step(job.as_mut(), budget),
+            Self::Reference(job) => Work::step(job.as_mut(), budget),
+        }
+    }
+
+    /// Preserve cancellation and worker failure separately from a completed report.
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        match self {
+            Self::Design(job) => Work::take_output(job.as_mut()).map(|report| report.map(|report| RemoteCheckReport::Design(Box::new(report)))),
+            Self::Reference(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::Reference)),
+        }
+    }
+
+    /// Forward the engine token so reference geometry observes queue cancellation inside its work.
+    fn cancellation(&self) -> Option<Arc<AtomicBool>> {
+        match self {
+            Self::Design(job) => Work::cancellation(job.as_ref()),
+            Self::Reference(job) => Work::cancellation(job.as_ref()),
+        }
+    }
 }
 
 /// Live requests whose `ui.screenshot` was accepted, waiting for the picture: the request,
@@ -504,7 +645,7 @@ enum PreparedRemoteEdit {
     MatchingGroup(Box<PreparedMatchingGroupEdit>),
 }
 
-impl crate::board_drc::jobs::Work for RemoteEditJob {
+impl Work for RemoteEditJob {
     type Output = Result<PreparedRemoteEdit, CommandError>;
     type Source = Source;
 
@@ -571,9 +712,13 @@ impl PreparedRemoteEdit {
         }
     }
 
-    /// Consume the opaque engine edit; no project reconstruction happens on the editor here.
-    fn commit(self, session: &mut Session) -> Result<(u64, Option<Value>), CommandError> {
+    /// Publish the opaque engine edit and reuse the worker's via projection when requested.
+    fn commit(self, session: &mut Session, inspect_via_array: bool) -> Result<(u64, Option<Value>), CommandError> {
         match self {
+            Self::Copper(edit) if inspect_via_array => {
+                let report = session.commit_copper_edit_with_via_inspection(*edit)?;
+                Ok((session.revision(), Some(report)))
+            }
             Self::Copper(edit) => session.commit_copper_edit_with_report(*edit),
             Self::Footprint(edit) => session.commit_footprint_revision(*edit).map(|revision| (revision, None)),
             Self::MatchingGroup(edit) => session.commit_matching_group_edit(*edit),
@@ -735,37 +880,41 @@ impl PcbApp {
         }
     }
 
-    /// Recognize the existing read-only command while preserving the live dispatcher's policy.
+    /// Recognize read-only checks that must run on the shared snapshot worker.
     pub(super) fn defer_design_check(&mut self, _ctx: &egui::Context, body: &Value) -> bool {
-        is_design_check(body)
+        CheckKind::from_request(body).is_some()
     }
 
-    /// Validate through the shared command path, then hand only the captured job to the queue.
+    /// Validate policy and version before capturing immutable check inputs and retaining the request.
     pub(super) fn start_remote_check(&mut self, ctx: &egui::Context, request: Request, chat: bool) {
-        use pcbcraft_mcp::live::Editor as _;
+        let Some(kind) = CheckKind::from_request(request.body()) else {
+            request.answer(Err(Failure::new(ErrorCode::InvalidRequest, "Expected a deferred board check")));
+            return;
+        };
+        let subject = kind.subject();
         if request.expired() {
-            request.answer(Err(Failure::new(ErrorCode::Cancelled, "Design check request expired")));
+            request.answer(Err(Failure::new(ErrorCode::Cancelled, format!("{subject} request expired"))));
             return;
         }
         if self.remote_check.queue.busy() {
-            request.answer(Err(Failure::new(ErrorCode::Busy, "A design check is already running; retry after it completes")));
+            request.answer(Err(Failure::new(ErrorCode::Busy, "A board check is already running; retry after it completes")));
             return;
         }
-        if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::CHECK_DESIGN) {
+        let command = kind.command();
+        if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(command) {
             request.answer(Err(failure));
             return;
         }
-        if let Err(failure) = check_deferred_version(pcbcraft_engine::CHECK_DESIGN, &request.body()["params"]) {
+        let call = &request.body()["params"];
+        if let Err(failure) = check_deferred_version(command, call) {
             request.answer(Err(failure));
             return;
         }
-        let params = &request.body()["params"]["params"];
-        let job = self.session.apply(pcbcraft_engine::CHECK_DESIGN, params).and_then(|_| self.session.design_check_job(params));
-        match job {
+        match kind.capture(&mut self.session, &call["params"]) {
             Ok(job) => {
                 let port = self.live_control.as_ref().map_or(0, LiveControl::port);
-                self.remote_check.queue.submit(crate::board_drc::jobs::Request { id: 0, job });
-                self.remote_check.request = Some((request, chat, port));
+                self.remote_check.queue.submit(jobs::Request { id: 0, job });
+                self.remote_check.request = Some(PendingCheck { request, kind, chat, port });
                 ctx.request_repaint();
             }
             Err(error) => request.answer(Err(error.into())),
@@ -773,36 +922,34 @@ impl PcbApp {
     }
 
     /// Retire expired/revoked/stale checks without blocking other MCP edits or window input.
+    /// In particular, explicit fill invalidation can make a check stale even at the same revision.
     pub(super) fn poll_remote_check(&mut self, ctx: &egui::Context) {
-        let valid = self.remote_check.request.as_ref().is_some_and(|(request, chat, port)| {
-            !request.expired()
-                && if *chat {
-                    self.assistant.turn_open() && self.assistant.generation() == Some(request.generation())
-                } else {
-                    self.live_control.as_ref().is_some_and(|live| live.port() == *port && live.current() == request.generation())
+        if let Some(pending) = self.remote_check.request.as_ref() {
+            let valid = pending.valid(self);
+            // The captured source validates its board; MCP does not depend on the focused view.
+            if !valid || !self.remote_check.queue.authority_current(&self.session) {
+                self.remote_check.queue.cancel();
+                if let Some(pending) = self.remote_check.request.take() {
+                    let subject = pending.kind.subject();
+                    pending.request.answer(Err(obsolete(valid, &format!("{subject} canceled or request expired"), self.session.revision())));
                 }
-        });
-        // The captured source validates its own board; no focused-view dependency is imposed on MCP.
-        if !valid || !self.remote_check.queue.authority_current(&self.session) {
-            self.remote_check.queue.cancel();
-            if let Some((request, _, _)) = self.remote_check.request.take() {
-                request.answer(Err(obsolete(valid, "Design check canceled or request expired", self.session.revision())));
             }
         }
         if let Some(completion) = self.remote_check.queue.poll()
-            && let Some((request, _, _)) = self.remote_check.request.take()
+            && let Some(pending) = self.remote_check.request.take()
         {
-            let result = if !completion.source.is_current(&self.session) {
-                Err(Failure::new(ErrorCode::StaleRevision, "Project changed during design check; retry against the current revision")
-                    .with_details(serde_json::Map::from_iter([("current_revision".into(), self.session.revision().into())])))
+            let valid = pending.valid(self);
+            let subject = pending.kind.subject();
+            let result = if !valid || !completion.source.is_current(&self.session) {
+                Err(obsolete(valid, &format!("{subject} canceled or its source changed"), self.session.revision()))
             } else {
                 completion.report.map_err(|message| snapshot_worker_failure(completion.schedule_failure, message)).and_then(|report| {
                     report
-                        .map(|report| json!({"revision":completion.source.revision(),"design_check":report}))
-                        .ok_or_else(|| Failure::new(ErrorCode::Cancelled, "Design check canceled"))
+                        .map(|report| report.reply(&completion.source))
+                        .ok_or_else(|| Failure::new(ErrorCode::Cancelled, format!("{subject} canceled")))
                 })
             };
-            request.answer(result);
+            pending.request.answer(result);
         }
         if self.remote_check.queue.busy() {
             ctx.request_repaint_after(Duration::from_millis(8));
@@ -813,6 +960,12 @@ impl PcbApp {
     /// edits (dry runs included). Parameter and policy checks remain shared.
     pub(super) fn defer_copper(&self, body: &Value) -> bool {
         is_copper_job(body)
+    }
+
+    /// Bulk arrays with the default response need via inspection from the worker's contacts.
+    fn inspect_via_array(command: &str, request: &Request) -> bool {
+        command == pcbcraft_engine::ADD_VIA_ARRAY
+            && request.body().get("params").and_then(|params| params.get("inspect")).and_then(Value::as_bool) != Some(false)
     }
 
     /// Capture a read-only preparation job after policy checks, without executing a mutation.
@@ -849,7 +1002,10 @@ impl PcbApp {
             } else {
                 self.session.prepare_copper_edit(&command, &request.body()["params"]["params"])
             };
-            prepared.map(|job| RemoteEditJob::Copper(Box::new(job)))
+            prepared.map(|job| {
+                let job = if Self::inspect_via_array(&command, &request) { job.with_via_inspection() } else { job };
+                RemoteEditJob::Copper(Box::new(job))
+            })
         };
         match job {
             Ok(job) => {
@@ -904,7 +1060,7 @@ impl PcbApp {
                         return Err(Failure::new(ErrorCode::Cancelled, format!("{subject} request expired or disconnected before publication")));
                     }
                     let created = edit.created_report();
-                    let (revision, report) = edit.commit(&mut self.session)?;
+                    let (revision, report) = edit.commit(&mut self.session, Self::inspect_via_array(command, &request))?;
                     let mut reply = if let Some(report) = report {
                         report
                     } else if request.body()["params"]["inspect"].as_bool() == Some(false) {
@@ -2338,6 +2494,92 @@ mod copper_tests {
         expected["dry_run"] = json!(false);
         assert_eq!(reply.try_recv().unwrap()["result"], expected);
         assert_eq!(app.session.revision(), revision + 1);
+        assert!(!app.remote_copper.queue.busy());
+    }
+
+    /// A live via array publishes all sites in one undoable revision, but a stale snapshot or
+    /// canceled client cannot publish any part of the array.
+    #[test]
+    fn live_via_array_commits_once_and_drops_stale_or_canceled_work() {
+        use pcbcraft_engine::persistence::encode_documents;
+
+        for refusal in [None, Some("stale_revision"), Some("cancelled")] {
+            let (mut app, ctx, _) = fixture();
+            let initial = encode_documents(app.session.snapshot().unwrap()).unwrap();
+            let revision = app.session.revision();
+            let board = app.session.project().unwrap().board_target().unwrap().board;
+            let body = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::ADD_VIA_ARRAY,"inspect":false,"params":{
+                "board":board,"origin":{"x_nm":0,"y_nm":0},"step":{"x_nm":1_000_000,"y_nm":0},"count":3,
+                "via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":revision}}});
+            assert!(app.defer_copper(&body));
+            let (r, reply, authority) = request(&app, body);
+            app.start_remote_copper(&ctx, r, false);
+            assert!(app.remote_copper.queue.busy());
+            assert_eq!(app.session.revision(), revision);
+            if refusal == Some("stale_revision") {
+                app.session.apply("project.rename", &json!({"name":"Concurrent via array edit"})).unwrap();
+            } else if refusal == Some("cancelled") {
+                authority.cancel();
+            }
+            let before = app.session.snapshot().unwrap();
+            let before_inspect = app.session.inspect();
+            for _ in 0..100 {
+                app.poll_remote_copper(&ctx);
+            }
+            let result = reply.try_recv().unwrap();
+            if let Some(code) = refusal {
+                assert_eq!(result["code"], code, "{result}");
+                assert!(Arc::ptr_eq(&app.session.snapshot().unwrap(), &before));
+                assert_eq!(app.session.inspect(), before_inspect);
+            } else {
+                assert_eq!(result["result"], json!({"revision":revision+1}));
+                assert_eq!(app.session.revision(), revision + 1);
+                let board = app.session.project().unwrap().boards().next().unwrap();
+                assert_eq!(board.vias().len(), 3);
+                assert!(board.vias().iter().all(|via| via.at.y_nm == 0));
+                let mut x: Vec<_> = board.vias().iter().map(|via| via.at.x_nm).collect();
+                x.sort_unstable();
+                assert_eq!(x, [0, 1_000_000, 2_000_000]);
+                app.session.apply("edit.undo", &Value::Null).unwrap();
+                assert_eq!(encode_documents(app.session.snapshot().unwrap()).unwrap(), initial);
+            }
+            assert!(app.session.project().unwrap().boards().next().unwrap().vias().is_empty());
+            assert!(!app.remote_copper.queue.busy());
+            assert!(app.remote_copper.request.is_none());
+        }
+    }
+
+    /// A large live array returns default inspection without a second contact preparation.
+    #[test]
+    fn live_large_via_array_returns_default_inspection_in_one_preparation() {
+        use pcbcraft_engine::board::track::take_synchronous_contact_builds;
+
+        let (mut app, ctx, _) = fixture();
+        let revision = app.session.revision();
+        let board = app.session.project().unwrap().board_target().unwrap().board;
+        let body = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::ADD_VIA_ARRAY,"params":{
+            "board":board,"origin":{"x_nm":-600_000_000,"y_nm":0},"step":{"x_nm":500_000,"y_nm":0},"count":2048,
+            "via_diameter_nm":400_000,"via_drill_nm":200_000,"expected_revision":revision}}});
+        assert!(app.defer_copper(&body));
+        let (r, reply, _) = request(&app, body);
+        app.start_remote_copper(&ctx, r, false);
+        // Under the deterministic test runner, each poll advances at most 256 pairs.
+        // This 2,048-via array needs fewer than 8,300 polls for one contact pass.
+        take_synchronous_contact_builds();
+        for _ in 0..8_300 {
+            if !app.remote_copper.queue.busy() {
+                break;
+            }
+            assert_eq!(app.session.revision(), revision);
+            app.poll_remote_copper(&ctx);
+        }
+        let result = reply.try_recv().unwrap();
+        let response = &result["result"];
+        assert_eq!(response["revision"], revision + 1);
+        assert_eq!(response["project"]["boards"][0]["vias"].as_array().unwrap().len(), 2048);
+        assert_eq!(take_synchronous_contact_builds(), 0, "live completion must not drain a full contact traversal on the editor thread");
+        assert_eq!(*response, app.session.inspect());
+        assert_eq!(take_synchronous_contact_builds(), 1, "ordinary inspection proves the synchronous traversal oracle is active");
         assert!(!app.remote_copper.queue.busy());
     }
 

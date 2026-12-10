@@ -7,16 +7,21 @@
 //! not. Do-not-populate parts stay in the per-part BOM marked `DNP` and are left out of the grouped
 //! quantities and the placement file. The placement file lists the placed parts with a schematic
 //! owner that are populated and not `exclude_from_position_files`, in the generic
-//! `viewed_from_top` frame of [`super::origin::Frame::place`]. Assembly profiles are not applied.
+//! `viewed_from_top` frame of [`super::origin::Frame::place`]. When the request names an
+//! assembly profile the board adopts, each row instead carries that revision's bottom-side
+//! convention and centroid and rotation corrections, computed by the same function as
+//! [`super::assembly_profile::PREVIEW_ASSEMBLY_PROFILE`]'s affected rows.
 //!
 //! Every file is UTF-8 CSV with CRLF line ends, RFC 4180 quoting (only cells holding a comma,
 //! a double quote or a line break are quoted) and rows in natural reference order. A cell a
 //! spreadsheet would read as a formula gets a leading single quote (see [`cell`]).
 use super::{
     Footprint,
+    assembly_profile::AssemblyProfile,
     assignment::Assignment,
     fabrication::{Archive, Manifest, Output, file_part, mm},
-    origin::{BottomSide, Resolved},
+    origin::Resolved,
+    view::BoardView,
 };
 use crate::{CommandError, Project, Session, schematic::PartInstance};
 use serde_json::{Value, json};
@@ -32,6 +37,9 @@ pub const EXPORT_ASSEMBLY: &str = "pcb.export_assembly";
 
 /// Standard fields with their own columns, after Manufacturer and MPN.
 const NAMED: [(&str, &str); 2] = [("datasheet", "Datasheet"), ("description", "Description")];
+/// The header of the column that shows each part's `pcbcraft:tolerance`.
+const TOLERANCE_HEADER: &str = "Tolerance";
+const REQUIRED_TOLERANCE_HEADER: &str = "Required Tolerance";
 /// Standard fields that are the Manufacturer and MPN columns.
 const ORDERING: [&str; 2] = ["manufacturer", "manufacturer_part_number"];
 
@@ -52,7 +60,9 @@ pub(crate) fn stem(project: &str, variant: Option<&str>) -> String {
 impl Session {
     /// Generate the addressed board's BOM, grouped BOM and placement file without editing: for
     /// Base when `variant` is absent or null, else for that variant of the board. An unknown
-    /// variant or one with stale choices is refused.
+    /// variant or one with stale choices is refused. An `assembly_profile` UUID applies that
+    /// profile's revision adopted by the board to the placement rows; a profile the board has
+    /// not adopted is refused. Without it the placement rows are the generic ones.
     pub fn export_assembly(&self, params: &Value) -> Result<Vec<Output>, CommandError> {
         self.assembly(params).map(|(_, files)| files)
     }
@@ -69,16 +79,25 @@ impl Session {
         Ok(json!({"files": files, "origin": origin, "manifest": manifest}))
     }
 
+    /// Resolve the board, its placement origin, the build and the optional adopted profile, then
+    /// generate the three files from that one snapshot. Edits nothing.
     fn assembly(&self, params: &Value) -> Result<(Resolved, Vec<Output>), CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let profile = match params.get("assembly_profile") {
+            Some(value) => {
+                let id = serde_json::from_value(value.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+                Some(view.adopted_profile(id).map_err(CommandError::InvalidParams)?)
+            }
+            None => None,
+        };
         let origin = view.placement_origin().map_err(CommandError::Unavailable)?;
         let project = view.project();
         let variant = project.selected_variant(params)?;
         unsynchronized(project)?;
         let stem = stem(&project.name, variant.map(|variant| variant.name.as_str()));
-        let files = Tables::new(project, variant)?.files(&stem, origin);
+        let files = Tables::new(project, variant)?.files(&stem, origin, profile);
         Ok((origin, files))
     }
 }
@@ -180,6 +199,11 @@ impl Grid {
 pub(crate) struct Tables<'a> {
     /// Parts that belong on the board, in natural reference order.
     parts: Vec<&'a PartInstance>,
+    /// Whether a BOM part states a tolerance, which adds the Tolerance column after Description.
+    tolerance: bool,
+    /// Whether a BOM part with a selected manufacturer part has a tolerance requirement, which
+    /// adds the Required Tolerance column after Tolerance.
+    required: bool,
     /// Custom field columns: lower-case name to its header, the spelling first seen.
     custom: BTreeMap<String, String>,
     /// Each part's placement; board-only placements have no part.
@@ -205,9 +229,19 @@ impl<'a> Tables<'a> {
             }
         }
         custom_cell_budget(parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom).count(), custom.len())?;
+        let listed = || parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom);
+        let tolerance = listed().any(|part| tolerance(part).is_some() || required_tolerance(part).is_some());
+        let required =
+            listed().any(|part| part.part.as_ref().is_some_and(|selection| selection.manufacturer.is_some()) && required_tolerance(part).is_some());
         // Mark a custom header as in the component table until no fixed or earlier header is
         // written the same, comparing the cells as written (after the formula guard).
         let mut headers: BTreeSet<_> = FIXED.iter().map(|fixed| fixed.to_lowercase()).collect();
+        if tolerance {
+            headers.insert(TOLERANCE_HEADER.to_lowercase());
+        }
+        if required {
+            headers.insert(REQUIRED_TOLERANCE_HEADER.to_lowercase());
+        }
         for header in custom.values_mut() {
             while !headers.insert(cell(header).to_lowercase()) {
                 header.push_str(" (custom field)");
@@ -230,7 +264,7 @@ impl<'a> Tables<'a> {
                 project.board.definition_for(footprint).map_or_else(|| footprint.definition.clone(), |definition| definition.name.clone())
             });
         }
-        Ok(Self { parts, custom, placed, footprints, variant })
+        Ok(Self { parts, tolerance, required, custom, placed, footprints, variant })
     }
 
     /// Whether the exported build fits `part`: the variant's choice, else Base DNP.
@@ -238,11 +272,12 @@ impl<'a> Tables<'a> {
         self.variant.map_or(!part.metadata.attributes.do_not_populate, |variant| variant.fitted(part))
     }
 
-    fn files(&self, stem: &str, origin: Resolved) -> Vec<Output> {
+    /// The per-part BOM, grouped BOM and placement file; `profile` affects only the placement.
+    fn files(&self, stem: &str, origin: Resolved, profile: Option<&AssemblyProfile>) -> Vec<Output> {
         vec![
             Output { name: format!("{stem}-BOM.csv"), contents: self.grid(false).csv() },
             Output { name: format!("{stem}-BOM_Grouped.csv"), contents: self.grid(true).csv() },
-            Output { name: format!("{stem}-Placement.csv"), contents: self.placement(origin) },
+            Output { name: format!("{stem}-Placement.csv"), contents: self.placement(origin, profile) },
         ]
     }
 
@@ -252,7 +287,8 @@ impl<'a> Tables<'a> {
         if grouped { self.grouped(&bom) } else { self.bom(&bom) }
     }
 
-    /// Value, Footprint, Manufacturer, MPN, then the named and custom field cells.
+    /// Value, Footprint, Manufacturer, MPN, then the named, tolerance and required tolerance
+    /// (when the BOM has those columns) and custom field cells.
     fn bom_part(&self, part: &'a PartInstance) -> Part<'a> {
         let field = |id: &str| part.metadata.fields.get(id).map_or("", |field| field.value.as_str()).to_owned();
         // Each custom name's first field, looked up once per column below.
@@ -262,6 +298,12 @@ impl<'a> Tables<'a> {
         }
         let mut cells = vec![part.display_value().into_owned(), self.footprint(part)];
         cells.extend(ORDERING.iter().chain(NAMED.iter().map(|(id, _)| id)).map(|id| field(id)));
+        if self.tolerance {
+            cells.push(tolerance(part).unwrap_or_default());
+        }
+        if self.required {
+            cells.push(required_tolerance(part).unwrap_or_default());
+        }
         cells.extend(self.custom.keys().map(|name| named.get(name).copied().unwrap_or_default().to_owned()));
         Part { part, cells }
     }
@@ -270,10 +312,14 @@ impl<'a> Tables<'a> {
         self.footprints.get(&part.ordinal).cloned().unwrap_or_default()
     }
 
+    /// The headers from Value through the custom fields; Tolerance only when a part states one,
+    /// Required Tolerance only when a part with a selected manufacturer part has a requirement.
     fn columns(&self) -> impl Iterator<Item = &str> {
         ["Value", "Footprint", "Manufacturer", "MPN"]
             .into_iter()
             .chain(NAMED.iter().map(|(_, header)| *header))
+            .chain(self.tolerance.then_some(TOLERANCE_HEADER))
+            .chain(self.required.then_some(REQUIRED_TOLERANCE_HEADER))
             .chain(self.custom.values().map(String::as_str))
     }
 
@@ -312,13 +358,15 @@ impl<'a> Tables<'a> {
         Grid { header, rows }
     }
 
-    /// Placed, populated parts measured from the origin in millimeters, X right and Y up.
-    fn placement(&self, origin: Resolved) -> String {
+    /// Placed, populated parts measured from the origin in millimeters, X right and Y up: the
+    /// generic `viewed_from_top` rows, or with `profile` its convention and corrections, exactly
+    /// as its adoption preview reports them.
+    fn placement(&self, origin: Resolved, profile: Option<&AssemblyProfile>) -> String {
         let frame = origin.frame();
         let header = "Reference,Value,Footprint,X (mm),Y (mm),Rotation (deg),Side,Component ID".to_owned();
         let rows = self.parts.iter().filter(|part| self.fitted(part) && !part.metadata.attributes.exclude_from_position_files).filter_map(|part| {
             let footprint = self.placed.get(&part.ordinal)?;
-            let placed = frame.place(footprint.reference_point(), footprint.rotation, footprint.bottom, BottomSide::ViewedFromTop);
+            let placed = BoardView::profile_row(footprint, profile, frame);
             let side = if footprint.bottom { "bottom" } else { "top" };
             let row = [
                 part.reference().to_owned(),
@@ -334,6 +382,20 @@ impl<'a> Tables<'a> {
         });
         csv(std::iter::once(header).chain(rows))
     }
+}
+
+/// A part's `pcbcraft:tolerance` as percent text, from its library part selection.
+/// The Tolerance cell: the rating of the part to order. With a selected manufacturer part
+/// that is its specification (empty when it states none), never the requirement, so the cell
+/// beside its MPN can't claim a tolerance the part doesn't have; otherwise the requirement.
+fn tolerance(part: &PartInstance) -> Option<String> {
+    let selection = part.part.as_ref()?;
+    if selection.manufacturer.is_some() { selection.specified_tolerance() } else { selection.required_tolerance() }
+}
+
+/// The Required Tolerance cell: the effective requirement, shown beside a selected part's rating.
+fn required_tolerance(part: &PartInstance) -> Option<String> {
+    part.part.as_ref()?.required_tolerance()
 }
 
 /// Whether a field ID is a custom field rather than one with a fixed column.

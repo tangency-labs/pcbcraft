@@ -13,6 +13,8 @@ enum Aperture {
 #[derive(Default)]
 struct Plot {
     role: Option<LayerRole>,
+    /// The X2 copper layer number from the file function, for copper plots.
+    copper: Option<u8>,
     polarity: Option<bool>,
     format: bool,
     metric: bool,
@@ -85,7 +87,7 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
     if lines.next().is_some() || plot.region.is_some() || plot.pour.is_some() || !plot.ready() || plot.polarity != Some(!is_mask) {
         return Err("Incomplete or unsupported PCBcraft Gerber plot".into());
     }
-    Ok((Layer { name: String::new(), role, marks: plot.marks, tools: Vec::new() }, frame))
+    Ok((Layer { name: String::new(), role, copper: plot.copper, marks: plot.marks, tools: Vec::new() }, frame))
 }
 
 impl Plot {
@@ -158,8 +160,11 @@ impl Plot {
                 if self.role.replace(role(r)?).is_some() {
                     return Err("Duplicate Gerber file function".into());
                 }
+                self.copper = copper_number(r);
             }
-            r if ["%TF.GenerationSoftware,", "%TA.", "%TO.", "%TD"].iter().any(|prefix| r.starts_with(prefix))
+            r if ["%TF.GenerationSoftware,", "%TF.CreationDate,", "%TF.ProjectId,", "%TA.", "%TO.", "%TD"]
+                .iter()
+                .any(|prefix| r.starts_with(prefix))
                 && r[1..].strip_suffix("*%").is_some_and(|attribute| !attribute.contains(['*', '%'])) =>
             {
                 if r.starts_with("%TA.AperFunction,") || r == "%TD.AperFunction*%" || r == "%TD*%" {
@@ -317,6 +322,14 @@ impl Aperture {
         };
         add(marks, mark, budget)
     }
+}
+
+/// The `Ln` number of an X2 copper file function, or `None` for any other function.
+fn copper_number(record: &str) -> Option<u8> {
+    let value = record.strip_prefix("%TF.FileFunction,")?.strip_suffix("*%")?;
+    let mut fields = value.split(',');
+    (fields.next()? == "Copper").then_some(())?;
+    fields.next()?.strip_prefix('L')?.parse().ok()
 }
 
 /// Map X2 and X3 file-function tokens to fabrication roles without inferring them from filenames.

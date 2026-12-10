@@ -335,8 +335,8 @@ impl PcbApp {
                 tracks.planning.cancel();
             } else {
                 tracks.planning.poll_preview(&self.session, source, layer.as_deref(), (tracks.width_nm, tracks.via_diameter_nm, tracks.via_drill_nm));
-                if tracks.release_blocked_pickup() {
-                    self.message = Some("Track start is blocked; choose another point.".into());
+                if let Some(blocker) = tracks.release_blocked_pickup() {
+                    self.message = Some(State::blocked_start_message(&blocker, tracks.width_nm, self.preferences.units));
                 }
             }
         }
@@ -379,6 +379,8 @@ impl PcbApp {
                             draft.replacements = replacements;
                             draft.via_moves = via_moves;
                             draft.shove_prefix_dirty = false;
+                            tracks.last_preview = None;
+                            self.message = None;
                             match action {
                                 planning::Action::Vertex { finish: true } => {
                                     if let Some(mut edit) = add(tracks, draft) {
@@ -390,7 +392,7 @@ impl PcbApp {
                                         }
                                     }
                                 }
-                                planning::Action::Vertex { finish: false } => tracks.draft = Some(draft),
+                                planning::Action::Vertex { finish: false } | planning::Action::NextSection { .. } => tracks.draft = Some(draft),
                                 planning::Action::Via(next) => {
                                     let index = draft.points.len() - 1;
                                     if index > 0 && !view.board.hidden_layers.contains(&next) && !draft.changes.iter().any(|(at, _)| *at == index) {
@@ -407,8 +409,8 @@ impl PcbApp {
                 }
                 ctx.request_repaint();
             }
-            if tracks.release_blocked_pickup() {
-                self.message = Some("Track start is blocked; choose another point.".into());
+            if let Some(blocker) = tracks.release_blocked_pickup() {
+                self.message = Some(State::blocked_start_message(&blocker, tracks.width_nm, self.preferences.units));
                 ctx.request_repaint();
             }
             let awaiting_preview = (tracks.segment.is_some() || tracks.planning.validation_current())
@@ -442,6 +444,7 @@ impl PcbApp {
             }
             if tracks.preparation.busy()
                 || tracks.planning.busy()
+                || tracks.planning.committing()
                 || awaiting_preview && (tracks.preparation.ready() || tracks.preparation.refusal().is_some())
             {
                 ctx.request_repaint();

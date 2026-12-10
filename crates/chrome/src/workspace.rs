@@ -57,6 +57,8 @@ pub enum ToolIcon {
     Pad,
     Line,
     Rectangle,
+    /// Chamfered outline corner glyph (two straight edges joined by a bevel).
+    Chamfer,
     Circle,
     Subsheet,
     Power,
@@ -1079,6 +1081,13 @@ pub fn ribbon_group_with_menu(ui: &mut Ui, title: &str, tools: &[RibbonTool<'_>]
     ribbon_group_with_popups(ui, title, tools, menu_tools, |_, _, _| {})
 }
 
+/// Draw a ribbon group with additional menu-only options whose automation identities are supplied
+/// separately from their display labels, keeping user-named items distinct from built-in actions
+/// and from other menu items sharing the same label.
+pub fn ribbon_group_with_named_menu(ui: &mut Ui, title: &str, tools: &[RibbonTool<'_>], menu_tools: &[(&str, RibbonTool<'_>)]) -> Option<usize> {
+    ribbon_group_inner(ui, title, tools, menu_tools, |_, _, _| {})
+}
+
 /// Attach host-owned choice menus to actual shared ribbon button responses. The host
 /// renders menu rows through chrome and handles choices after the ribbon pass.
 pub fn ribbon_group_with_popups(
@@ -1086,6 +1095,31 @@ pub fn ribbon_group_with_popups(
     title: &str,
     tools: &[RibbonTool<'_>],
     menu_tools: &[RibbonTool<'_>],
+    popup: impl FnMut(&mut Ui, usize, &Response),
+) -> Option<usize> {
+    let menu_tools: Vec<_> = menu_tools.iter().map(|&tool| (tool.label, tool)).collect();
+    ribbon_group_inner(ui, title, tools, &menu_tools, popup)
+}
+
+/// Shared body of the public ribbon-group helpers: draws `tools` as ribbon buttons and lists them,
+/// followed by `menu_tools` after a separator, in the group's caption menu.
+///
+/// The returned index addresses the visible tools first (`0..tools.len()`), then the menu-only
+/// entries (`tools.len() + i` for `menu_tools[i]`), whether the pick came from a button or a menu row.
+///
+/// Each menu row's automation handle is `toolbar:{title}:menu:{key}` and its egui id is salted with
+/// `key`, where a visible tool's key is its label and a menu-only tool's key is the first element
+/// of its pair. Callers keep these keys unique within the group (user-named items take keys distinct
+/// from built-in labels and from each other), or handles and row ids collide.
+///
+/// `popup` runs once per visible button with its index and response, so the host owns any choice
+/// popup it attaches to that button and handles the choice after the ribbon pass; chrome owns only
+/// the group's caption menu.
+fn ribbon_group_inner(
+    ui: &mut Ui,
+    title: &str,
+    tools: &[RibbonTool<'_>],
+    menu_tools: &[(&str, RibbonTool<'_>)],
     mut popup: impl FnMut(&mut Ui, usize, &Response),
 ) -> Option<usize> {
     use solidcraft_ui_kit::ribbon as shared;
@@ -1127,7 +1161,7 @@ pub fn ribbon_group_with_popups(
             })
             .collect(),
         cells: Vec::new(),
-        commands: tools.iter().chain(menu_tools).map(|tool| tool.description).collect(),
+        commands: tools.iter().map(|tool| tool.description).chain(menu_tools.iter().map(|(_, tool)| tool.description)).collect(),
         icon: None,
         enabled: true,
         open: false,
@@ -1186,16 +1220,17 @@ pub fn ribbon_group_with_popups(
         egui::Popup::menu(response).frame(crate::menu::frame()).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_min_width(t.control_height * 7.0);
             ui.spacing_mut().item_spacing.y = 0.0;
-            for (index, tool) in tools.iter().chain(menu_tools).enumerate() {
+            let entries = tools.iter().map(|tool| (tool.label, tool)).chain(menu_tools.iter().map(|(key, tool)| (*key, tool)));
+            for (index, (key, tool)) in entries.enumerate() {
                 if index == tools.len() && index > 0 {
                     ui.separator();
                 }
-                let handle = format!("toolbar:{title}:menu:{}", tool.label);
+                let handle = format!("toolbar:{title}:menu:{key}");
                 let mut item = crate::MenuItem::new(tool.label).named(&handle).tool_icon(tool.icon).shortcut(tool.shortcut).enabled(tool.enabled);
                 if let Some(kind) = tool.menu_check {
                     item = item.with_check(kind, tool.active);
                 }
-                if item.show(ui) {
+                if ui.push_id(key, |ui| item.show(ui)).inner {
                     picked = Some(index);
                 }
             }
@@ -1466,6 +1501,22 @@ pub fn floating_card_width(
     add: impl FnOnce(&mut Ui),
 ) -> (Rect, bool) {
     floating_card_body(ui, id, title, area, collapsed, right, width, None, add)
+}
+
+/// Anchor a sized workspace card with a named collapse/expand action in either orientation.
+#[allow(clippy::too_many_arguments)]
+pub fn named_floating_card_width(
+    ui: &Ui,
+    id: egui::Id,
+    title: &str,
+    area: Rect,
+    collapsed: bool,
+    right: bool,
+    width: f32,
+    header: &str,
+    add: impl FnOnce(&mut Ui),
+) -> (Rect, bool) {
+    floating_card_body(ui, id, title, area, collapsed, right, width, Some(header), add)
 }
 
 /// Share the layout and collapse response between ordinary and named floating cards.
@@ -1757,6 +1808,13 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
             for (x, y) in [(10.0, 16.0), (54.0, 16.0), (54.0, 48.0), (10.0, 48.0)] {
                 p.rect_filled(Rect::from_center_size(at(x, y), vec2(7.0, 7.0) * (size / 64.0)), 0, accent);
             }
+        }
+        ToolIcon::Chamfer => {
+            line(&[(12.0, 50.0), (12.0, 26.0)], stroke(4.0, ink));
+            line(&[(26.0, 12.0), (52.0, 12.0)], stroke(4.0, ink));
+            line(&[(12.0, 26.0), (26.0, 12.0)], stroke(4.2, accent));
+            p.circle_filled(at(12.0, 26.0), 3.6 * size / 64.0, accent);
+            p.circle_filled(at(26.0, 12.0), 3.6 * size / 64.0, accent);
         }
         ToolIcon::Select => {
             line(&[(18.0, 8.0), (18.0, 52.0), (30.0, 39.0), (40.0, 56.0), (47.0, 51.0), (36.0, 34.0), (54.0, 32.0), (18.0, 8.0)], stroke(3.5, ink));
@@ -2108,5 +2166,66 @@ mod ribbon_tests {
         }
         assert!((panel_min_height(true) - 34.0).abs() < f32::EPSILON);
         assert!((panel_min_height(false) - (card_header_height() + 2.0 * FLOATING_GAP)).abs() < f32::EPSILON);
+    }
+
+    /// Named menu items keep their visible labels independent of their automation identities,
+    /// so entries sharing a label with a built-in action or with each other publish distinct handles.
+    #[test]
+    fn named_menu_items_publish_distinct_handles_for_duplicate_labels() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let setup = RibbonTool {
+            icon: ToolIcon::Outputs,
+            label: "Output Setup",
+            description: "Configure fabrication outputs",
+            shortcut: "",
+            enabled: true,
+            active: false,
+            menu_check: None,
+        };
+        let recipe = RibbonTool {
+            icon: ToolIcon::Outputs,
+            label: "Output Setup",
+            description: "Generate output recipe Output Setup",
+            shortcut: "",
+            enabled: true,
+            active: false,
+            menu_check: None,
+        };
+        let draw = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0))),
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    crate::automation::begin(ui.ctx(), true);
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ribbon_group_with_named_menu(ui, "Fabrication", &[setup], &[("recipe:first", recipe), ("recipe:second", recipe)]);
+                    });
+                },
+            );
+            output.textures_delta.clear();
+        };
+        draw(Vec::new());
+        let trigger =
+            crate::automation::targets(&ctx).into_iter().find(|target| target.name == "toolbar:Fabrication:menu").expect("menu trigger handle");
+        let pos = trigger.rect.center();
+        draw(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        ]);
+        draw(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ]);
+        draw(Vec::new());
+        let targets = crate::automation::targets(&ctx);
+        for expected in ["toolbar:Fabrication:menu:Output Setup", "toolbar:Fabrication:menu:recipe:first", "toolbar:Fabrication:menu:recipe:second"] {
+            let count = targets.iter().filter(|target| target.name == expected).count();
+            assert_eq!(count, 1, "{expected} should publish exactly once: {targets:?}");
+        }
     }
 }
