@@ -11469,6 +11469,23 @@
         "type": "object"
       }
     },
+    "pcb.export_assembly_drawing": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "notes_layer": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "pcb.export_fabrication": {
       "params": {
         "additionalProperties": false,
