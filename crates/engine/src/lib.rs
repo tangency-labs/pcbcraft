@@ -112,8 +112,12 @@ const PASTE_STYLE: Param = Param {
 };
 const NET_OBJECT: Param = Param { name: "id", kind: ParamKind::NetLabelId, required: true, summary: "Stable label ID from inspection." };
 const TEXT_OBJECT: Param = Param { name: "id", kind: ParamKind::SheetTextId, required: true, summary: "Stable text ID from inspection." };
-const TEXT_BODY: Param =
-    Param { name: "text", kind: ParamKind::Text, required: true, summary: "One line of 1–128 characters without control characters." };
+const TEXT_BODY: Param = Param {
+    name: "text",
+    kind: ParamKind::Text,
+    required: true,
+    summary: "1–2048 characters in up to 64 lines of up to 128 characters, split by \\n (\\r\\n is read as \\n); blank lines at either end are dropped; no other control characters.",
+};
 const TEXT_ROTATION: Param = Param {
     name: "rotation",
     kind: ParamKind::Rotation,
@@ -2325,7 +2329,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: sheet_text::ADD,
         title: "Place Text",
-        summary: "Place one line of free text on a sheet. Text has no electrical meaning. Undoable.",
+        summary: "Place a free text note of one or more lines on a sheet. Text has no electrical meaning. Undoable.",
         params: &[TEXT_BODY, ANCHOR_X, ANCHOR_Y, TEXT_ROTATION, TEXT_HEIGHT, TEXT_ALIGN, EXPECTED_REVISION],
     },
     Command {
@@ -2818,13 +2822,19 @@ const CATALOG: &[Command] = &[
     Command {
         id: annotation::PREVIEW,
         title: "Preview schematic annotation",
-        summary: "Review reference designators without editing. Choose drawing order, anchor and sheet numbering; fill placeholders or renumber unlocked parts.",
+        summary: "Review reference designators without editing. Limit to a sheet or chosen parts; choose drawing order, anchor and sheet numbering; fill placeholders or renumber unlocked parts.",
         params: &[
             Param {
                 required: false,
                 name: "sheet",
                 summary: "Limit to this sheet UUID; omission previews the whole project",
                 kind: ParamKind::SheetId,
+            },
+            Param {
+                required: false,
+                name: "part_instances",
+                summary: "Limit to these part instance IDs on any sheet; not combined with sheet",
+                kind: ParamKind::PartIds,
             },
             Param {
                 required: false,
@@ -4253,6 +4263,22 @@ const CATALOG: &[Command] = &[
             },
             Param { name: "from", required: false, summary: "Pad the measured path starts at; give with to", kind: ParamKind::PadAddress },
             Param { name: "to", required: false, summary: "Pad the measured path ends at; give with from", kind: ParamKind::PadAddress },
+        ],
+    },
+    Command {
+        id: board::route_length::MEASURE_SIGNAL_PATH,
+        title: "Measure Signal Path",
+        summary: "Report the routed length of one pad-to-pad signal path through series parts, without editing. The path crosses two-terminal series parts on different nets; the reply gives each net's segment with its layers, vias and stubs, each series part's pad-centre span, and the total. Without through, the only shortest chain of two-pad parts is used. Ambiguous, branching or unrouted paths are statuses with reasons naming the segment.",
+        params: &[
+            BOARD,
+            Param { name: "from", required: true, summary: "Pad the signal path starts at", kind: ParamKind::PadAddress },
+            Param { name: "to", required: true, summary: "Pad the signal path ends at, usually on another net", kind: ParamKind::PadAddress },
+            Param {
+                name: "through",
+                required: false,
+                summary: "Placed footprint IDs of the two-pad series parts the path crosses, in any order; omit to find them",
+                kind: ParamKind::FootprintIds,
+            },
         ],
     },
     Command {
@@ -5981,6 +6007,7 @@ impl Session {
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_report::PLACEMENT_REPORT
             | board::route_length::MEASURE_ROUTES
+            | board::route_length::MEASURE_SIGNAL_PATH
             | board::route::PLAN_ROUTE
             | board::route_quality::ROUTE_QUALITY
             | EXPORT_FABRICATION
@@ -6384,6 +6411,10 @@ impl Session {
         if id == board::route_length::MEASURE_ROUTES {
             self.validate_project_command(id, params)?;
             return self.measure_routes_query(params);
+        }
+        if id == board::route_length::MEASURE_SIGNAL_PATH {
+            self.validate_project_command(id, params)?;
+            return self.measure_signal_path_query(params);
         }
         if id == board::route::PLAN_ROUTE {
             self.validate_project_command(id, params)?;
@@ -6892,6 +6923,7 @@ impl Session {
                     | board::placement_report::PLACEMENT_REPORT
                     | board::region::INSPECT_REGION
                     | board::route_length::MEASURE_ROUTES
+                    | board::route_length::MEASURE_SIGNAL_PATH
             )
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
         {
@@ -6963,6 +6995,7 @@ impl Session {
                 | board::power::VOLTAGE_DROP_CONTEXT
                 | board::placement_report::PLACEMENT_REPORT
                 | board::route_length::MEASURE_ROUTES
+                | board::route_length::MEASURE_SIGNAL_PATH
                 | board::route::PLAN_ROUTE
                 | board::route_quality::ROUTE_QUALITY
                 | EXPORT_FABRICATION
@@ -7182,11 +7215,14 @@ impl Session {
                 self.erc = None;
             }
             "project.rename" => {
+                // The name is metadata: publish it without preparing connectivity, so the
+                // candidate keeps every shared board, sheet and net collection and a completed
+                // copper pour stays current.
                 let name = name_param(params)?;
                 let mut project = self.open_project()?.clone();
                 if project.name != name {
                     project.name = name;
-                    self.change(project)?;
+                    self.publish_prepared_change(project, 0);
                 }
             }
             board::identity::CREATE_BOARD => self.create_board(params)?,
@@ -7457,6 +7493,9 @@ impl Session {
             }
             board::route_length::MEASURE_ROUTES => {
                 self.measure_routes_query(params)?;
+            }
+            board::route_length::MEASURE_SIGNAL_PATH => {
+                self.measure_signal_path_query(params)?;
             }
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;

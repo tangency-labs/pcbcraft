@@ -135,16 +135,16 @@
 ### Available
 
 - [`annotate.preview` and `annotate.apply`](../schematic/annotation.md) in the engine and live/headless MCP, with
-  sheet or project scope, Browser page order, selectable within-sheet traversal and part-center or
+  sheet, project or part-instance scope, Browser page order, selectable within-sheet traversal and part-center or
   designator-anchor ordering, lock-aware gap filling or full renumbering of unlocked parts, per-sheet start numbers
   and literal suffixes, start-collision and duplicate diagnostics, stale-token refusal and one-step undo.
-- **Analyze → Annotate** [review](../schematic/annotation.md#review-in-the-editor) for the project or the current
-  sheet, with ordering, reference point, renumbering and per-sheet numbering controls, listing proposed designators
+- **Analyze → Annotate** [review](../schematic/annotation.md#review-in-the-editor) for the project, the current
+  sheet or the parts selected on the canvas, with ordering, reference point, renumbering and per-sheet numbering controls, listing proposed designators
   and diagnostics and applying them as one undo step.
 
 ### Remaining scope
 
-- Selection and sheet-set scope, duplicate repair, repeated block occurrences, ranges and board-position annotation
+- Sheet-set scope, duplicate repair, repeated block occurrences, ranges and board-position annotation
   remain in [#45](https://github.com/tangency-labs/pcbcraft/issues/45).
 
 ## Sheet split

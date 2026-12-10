@@ -14,7 +14,7 @@
 //! body style than the normal one. Buses, bus entries and bus labels join no net and are drawn
 //! after the wiring. The finished project
 //! is checked against KiCad's nets, worked out from the file alone. Sheet text and text boxes
-//! become text notes, one per line. Drawings and other appearance the native model doesn't hold
+//! become text notes, one per KiCad text. Drawings and other appearance the native model doesn't hold
 //! are left out and listed in the [`Report`].
 
 pub mod board;

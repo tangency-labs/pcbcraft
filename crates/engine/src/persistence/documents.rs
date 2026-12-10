@@ -94,11 +94,18 @@ const PAGE_SHEET_FORMAT: &str = "pcbcraft-sheet/9";
 /// Current sheet write format. Raw snapshots may omit paper until opened for editing.
 pub const CURRENT_SHEET_FORMAT: &str = "pcbcraft-sheet/10";
 pub(super) const SHEET_PIN_FORMAT: &str = "pcbcraft-sheet/11";
-/// Sheet format 15: format 11 plus buses and bus entries. Written only when a sheet has a bus
-/// or an entry, so sheets without them keep their format 10 or 11 bytes and stay readable by
-/// builds that know only those; older builds refuse bus records by version. (Formats 12–14 are
-/// reserved for wire locks, #1055, drawings, #1104, and multi-line notes, #1105.)
+/// Sheet format 15: sheet format 14's vocabulary (format 11 plus multi-line notes, both
+/// optional) plus buses and bus entries. Written whenever a sheet has a bus or an entry, so
+/// sheets without them keep format 10, 11 or 14 and stay readable by builds that know only
+/// those; older builds refuse bus records by version. Format 15 requires a bus or an entry.
+/// (Formats 12 and 13 are reserved for wire locks, #1055, and drawings, #1104.)
 pub(super) const BUS_SHEET_FORMAT: &str = "pcbcraft-sheet/15";
+/// Sheet format 14: format 11 plus text notes with line breaks. Written only when a sheet has
+/// a multi-line note and no bus records, so sheets with single-line notes keep their format 10
+/// or 11 bytes and stay readable by builds that know only those; older builds refuse a
+/// multi-line note by version. A sheet that also has a bus or an entry is written as format 15.
+/// (Formats 12 and 13 are reserved for wire locks, #1055, and drawings, #1104.)
+pub(super) const MULTILINE_SHEET_FORMAT: &str = "pcbcraft-sheet/14";
 const MIRROR_SHEET_FORMAT: &str = "pcbcraft-sheet/6";
 const TEXT_LAYOUT_FORMAT: &str = "pcbcraft-sheet/5";
 const FIELDS_SHEET_FORMAT: &str = "pcbcraft-sheet/4";
@@ -210,7 +217,11 @@ pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> b
         })
         && snapshot.instances_document_path().is_none_or(|path| has_format(&path, CURRENT_INSTANCES_FORMAT))
         && snapshot.sheets.iter().all(|sheet| {
-            let format = sheet_write_format(sheet.labels.iter().any(|label| label.parent_pin.is_some()), has_bus_records(sheet));
+            let format = sheet_write_format(
+                sheet.labels.iter().any(|label| label.parent_pin.is_some()),
+                has_multiline_note(&sheet.texts),
+                has_bus_records(sheet),
+            );
             has_format(&format!("sheets/{}.json", sheet.sheet_id), format)
         })
 }
@@ -226,10 +237,14 @@ fn variant_path(id: Uuid) -> String {
 }
 
 /// Select the sheet writer generation: format 15 when the sheet has a bus or bus entry (it also
-/// carries parent-pin positions), else format 11 when a parent-pin position is authored, else 10.
-fn sheet_write_format(has_parent_pin: bool, has_bus_records: bool) -> &'static str {
+/// carries multi-line notes and parent-pin positions), else format 14 when the sheet has a
+/// multi-line note (it also carries parent-pin positions), else format 11 when a parent-pin
+/// position is authored, else 10.
+fn sheet_write_format(has_parent_pin: bool, has_multiline_note: bool, has_bus_records: bool) -> &'static str {
     if has_bus_records {
         BUS_SHEET_FORMAT
+    } else if has_multiline_note {
+        MULTILINE_SHEET_FORMAT
     } else if has_parent_pin {
         SHEET_PIN_FORMAT
     } else {
@@ -240,6 +255,11 @@ fn sheet_write_format(has_parent_pin: bool, has_bus_records: bool) -> &'static s
 /// Whether a sheet holds a bus or a bus entry, which only sheet format 15 may carry.
 fn has_bus_records(sheet: &crate::sheets::SchematicSheet) -> bool {
     !sheet.buses.is_empty() || !sheet.bus_entries.is_empty()
+}
+
+/// Whether any note holds a line break, which only sheet formats 14 and 15 may carry.
+fn has_multiline_note(texts: &[crate::sheet_text::Text]) -> bool {
+    texts.iter().any(|text| text.text.contains('\n'))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1030,12 +1050,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         let mut sheet: SheetDocument = parse_versioned(documents, &reference.file)?;
         let explicit_pins = sheet.format == SHEET_PIN_FORMAT;
         let bus_format = sheet.format == BUS_SHEET_FORMAT;
-        let current = explicit_pins || bus_format || sheet.format == CURRENT_SHEET_FORMAT;
+        let multiline = sheet.format == MULTILINE_SHEET_FORMAT;
+        let current = explicit_pins || bus_format || multiline || sheet.format == CURRENT_SHEET_FORMAT;
         let has_pin_positions = sheet.labels.as_ref().is_some_and(|labels| labels.iter().any(|label| label.parent_pin.is_some()));
         // Buses and bus entries have their own format so older builds refuse them by version, not
-        // by an unknown field. Format 15 requires at least one of them; neither list is written
-        // empty. Checked before the pin rule so a bus sheet labelled with an older format reports
-        // the bus requirement.
+        // by an unknown field. Format 15 requires at least one of them, format 14 refuses them,
+        // and neither list is written empty. Checked before the pin rule so a bus sheet labelled
+        // with an older format reports the bus requirement.
         let has_buses = sheet.buses.as_ref().is_some_and(|buses| !buses.is_empty());
         let has_entries = sheet.bus_entries.as_ref().is_some_and(|entries| !entries.is_empty());
         if bus_format != (has_buses || has_entries)
@@ -1044,15 +1065,24 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         {
             return Err(format!("{}: buses and bus entries require sheet format 15, and format 15 requires a bus or bus entry", reference.file));
         }
-        if !bus_format && explicit_pins != has_pin_positions {
+        // Notes are an optional record of the current formats; the writer omits an empty one.
+        if sheet.texts.as_ref().is_some_and(|texts| !current || texts.is_empty()) {
+            return Err(format!("{}: text notes require sheet format 10, 11, 14 or 15 and at least one note", reference.file));
+        }
+        // Line breaks have their own format so older builds refuse them by version. Format 15
+        // carries format 14's vocabulary, so it may hold them too, but format 14 requires one.
+        let has_line_break = sheet.texts.as_deref().is_some_and(has_multiline_note);
+        if (has_line_break && !(multiline || bus_format)) || (multiline && !has_line_break) {
             return Err(format!(
-                "{}: explicit parent pin positions require sheet format 11 or 15, and format 11 requires a position",
+                "{}: multi-line text notes require sheet format 14 (or 15 with a bus or bus entry), and format 14 requires one",
                 reference.file
             ));
         }
-        // Notes are an optional record of the current formats; the writer omits an empty one.
-        if sheet.texts.as_ref().is_some_and(|texts| !current || texts.is_empty()) {
-            return Err(format!("{}: text notes require sheet format 10, 11 or 15 and at least one note", reference.file));
+        if !bus_format && !multiline && explicit_pins != has_pin_positions {
+            return Err(format!(
+                "{}: explicit parent pin positions require sheet format 11, 14 or 15, and format 11 requires a position",
+                reference.file
+            ));
         }
         match (sheet.format.as_str(), sheet.labels.is_some(), sheet.subsheets.is_some(), sheet.net_labels.is_some()) {
             (SHEET_FORMAT, false, false, false)
@@ -1063,7 +1093,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             | (MIRROR_SHEET_FORMAT, true, true, true)
             | (GENERATED_SHEET_FORMAT, true, true, true)
             | (WIRE_END_SHEET_FORMAT, true, true, true)
-            | (PAGE_SHEET_FORMAT | CURRENT_SHEET_FORMAT | SHEET_PIN_FORMAT | BUS_SHEET_FORMAT, true, true, true) => {}
+            | (PAGE_SHEET_FORMAT | CURRENT_SHEET_FORMAT | SHEET_PIN_FORMAT | MULTILINE_SHEET_FORMAT | BUS_SHEET_FORMAT, true, true, true) => {}
             _ => return Err(format!("{}: incompatible sheet format and hierarchy fields", reference.file)),
         }
         if !current
@@ -3452,8 +3482,9 @@ impl DocumentsEncoder {
     /// Write the current sheet header and continue with its net labels.
     fn write_sheet_header(&mut self) -> Result<(), String> {
         self.cursor = 0;
-        let format = sheet_write_format(self.sheet_has_parent_pin, has_bus_records(&self.project.sheets[self.sheet_cursor]));
-        sheet_header(&mut self.bytes, &self.project.sheets[self.sheet_cursor], format)?;
+        let sheet = &self.project.sheets[self.sheet_cursor];
+        let format = sheet_write_format(self.sheet_has_parent_pin, has_multiline_note(&sheet.texts), has_bus_records(sheet));
+        sheet_header(&mut self.bytes, sheet, format)?;
         self.phase = 12;
         Ok(())
     }
