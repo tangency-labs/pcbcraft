@@ -139,9 +139,8 @@ fn sheet_overview_is_shared_by_live_and_headless_clients() {
     assert!(!editor.session.available("edit.undo"));
 }
 
-/// Over MCP, `nets.sheet_overview` keeps its response shape and reports only links that actually
-/// carry a net across sheets: an unmatched global label on the parent is omitted until a matching
-/// global label appears on the child.
+/// Over MCP, `nets.sheet_overview` omits an unmatched parent label from the crossing links until
+/// a matching global label appears on the child. It also omits the editor's navigation fields.
 #[test]
 fn sheet_overview_mcp_reports_only_crossing_via_links() {
     use pcbcraft_engine::{

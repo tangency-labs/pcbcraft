@@ -330,7 +330,8 @@ struct Rows {
 
 impl Rows {
     /// Record that the net holding `end`, when it has one, reaches `sheet`. `part` is the part
-    /// owning a terminal endpoint and zero otherwise.
+    /// owning a terminal endpoint and zero otherwise. Keep the lowest endpoint in the existing
+    /// endpoint order as the editor's navigation anchor for this net on this sheet.
     fn mark(&mut self, electrical: &Connectivity, sheet: SheetTarget, end: WireEndpoint, part: u64) -> Option<usize> {
         let row = electrical.overview_net_index(end)?;
         self.endpoints.entry(row).or_default().insert((sheet.id(), end, part));
