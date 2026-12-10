@@ -281,6 +281,38 @@ fn a_removed_part_is_reported_and_cleared_in_the_variants_table() {
     assert!(h.state_mut().session.execute(EXPORT_ASSEMBLY, &json!({"variant":id})).is_ok());
 }
 
+/// A field override for a deleted part, with no fitted choice, is named apart from stale choices:
+/// the table offers no Clear removed parts for it and points to the engine command that clears
+/// it, after which the variant exports again.
+#[test]
+fn a_removed_part_override_points_to_its_clear_command() {
+    let mut h = live_harness();
+    let (component, _) = first_component(&h);
+    let id = "00000000-0000-0000-0000-000000000085";
+    edit(&mut h, pcbcraft_engine::CREATE_VARIANT, json!({"variant":id,"name":"Lite"}));
+    edit(
+        &mut h,
+        pcbcraft_engine::SET_VARIANT_OVERRIDES,
+        json!({"variant":id,"overrides":{component.as_str():{"description":"Lite build"}}}),
+    );
+    let symbols: Vec<String> = h.state().session.project().unwrap().symbols().iter().map(|symbol| symbol.id().to_string()).collect();
+    for symbol in symbols {
+        edit(&mut h, pcbcraft_engine::DELETE_SYMBOL, json!({"symbol":symbol}));
+    }
+
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:Variants");
+    let label = format!("Field overrides or substituted parts for removed parts: {component}");
+    assert!(h.query_by_label_contains(&label).is_some());
+    assert!(h.query_by_label_contains(pcbcraft_engine::SET_VARIANT_OVERRIDES).is_some());
+    assert!(h.query_by_label_contains("Choices for removed parts").is_none());
+    assert!(h.query_by_label("Clear removed parts").is_none(), "the button clears fitted choices only");
+    assert!(h.state_mut().session.execute(EXPORT_ASSEMBLY, &json!({"variant":id})).is_err());
+    edit(&mut h, pcbcraft_engine::SET_VARIANT_OVERRIDES, json!({"variant":id,"overrides":{component.as_str():null}}));
+    assert!(variants(&h)[0].overrides.is_empty());
+    assert!(h.state_mut().session.execute(EXPORT_ASSEMBLY, &json!({"variant":id})).is_ok());
+}
+
 /// A project with only a schematic: R1 and R2 valued 10k, R3 valued 4k7, no board.
 fn schematic_harness<'a>() -> Harness<'a, PcbApp> {
     let mut h = harness();

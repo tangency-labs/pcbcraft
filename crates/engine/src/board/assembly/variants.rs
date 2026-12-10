@@ -79,8 +79,10 @@ pub struct Variant {
     pub name: String,
     /// Fitted (`true`) or not fitted (`false`) by component ordinal; absent follows Base.
     pub population: BTreeMap<u64, bool>,
-    /// Overridden `value` and component field values (by field ID) by component ordinal.
-    pub overrides: BTreeMap<u64, BTreeMap<String, String>>,
+    /// Overridden `value` and component field values (by field ID) by component ordinal. Each
+    /// part's map is shared, so an edit copies only the maps of the parts it changes and the undo
+    /// history keeps one copy of every unchanged part's overrides.
+    pub overrides: BTreeMap<u64, Arc<BTreeMap<String, String>>>,
     /// The substituted orderable part by component ordinal, checked against Base's package.
     pub substitutions: BTreeMap<u64, Selection>,
 }
@@ -100,7 +102,20 @@ impl Variant {
     /// `project`, in ordinal order.
     pub fn stale(&self, project: &Project) -> Vec<String> {
         let ordinals: BTreeSet<u64> = self.population.keys().chain(self.overrides.keys()).chain(self.substitutions.keys()).copied().collect();
-        ordinals.into_iter().filter(|ordinal| !project.components.contains_key(ordinal)).map(component_id).collect()
+        stale_ids(ordinals, project)
+    }
+
+    /// Component IDs of fitted choices whose part no longer exists in `project`, in ordinal
+    /// order: what [`SET_VARIANT_POPULATION`] with null clears.
+    pub fn stale_choices(&self, project: &Project) -> Vec<String> {
+        stale_ids(self.population.keys().copied().collect(), project)
+    }
+
+    /// Component IDs of field overrides and substitutions whose part no longer exists in
+    /// `project`, in ordinal order: what [`SET_VARIANT_OVERRIDES`] and
+    /// [`SET_VARIANT_SUBSTITUTION`] with null clear.
+    pub fn stale_entries(&self, project: &Project) -> Vec<String> {
+        stale_ids(self.overrides.keys().chain(self.substitutions.keys()).copied().collect(), project)
     }
 
     /// The highest component ordinal any entry names, so a stale one keeps its ID reserved.
@@ -135,7 +150,7 @@ impl Variant {
         if let Some(substitute) = substitute {
             substitute_into(&mut effective, substitute)?;
         }
-        for (key, value) in overrides.into_iter().flatten() {
+        for (key, value) in overrides.into_iter().flat_map(|fields| fields.iter()) {
             override_into(&mut effective, part, key, value);
         }
         Ok(Cow::Owned(effective))
@@ -205,10 +220,21 @@ impl Variant {
 /// skip every identity the part already holds, so the same variant always lists the same cells
 /// and never replaces a Base field.
 ///
+/// The manufacturer and MPN fields the substitute does not list are removed before its library
+/// fields are added, so they make room under the 64-field limit for those fields.
+///
 /// :raises: when one of the substitute's library fields cannot be stored on the part (for
-/// example a new custom field past the 64-field limit, or a value field validation refuses),
-/// so the substitution is refused rather than listed without that field.
+/// example a new custom field past the 64-field limit once the removed fields are gone, or a
+/// value field validation refuses), so the substitution is refused rather than listed without
+/// that field.
 fn substitute_into(part: &mut PartInstance, substitute: &Selection) -> Result<(), String> {
+    let record = substitute.manufacturer.as_ref();
+    let ordering = [("manufacturer", record.map(|record| &record.manufacturer)), ("manufacturer_part_number", record.map(|record| &record.mpn))];
+    for (id, value) in ordering {
+        if value.is_none_or(|value| value.is_empty()) {
+            part.metadata.fields.remove(id);
+        }
+    }
     let previous = part.part.take();
     let taken: BTreeSet<String> = part.metadata.fields.keys().cloned().collect();
     let mut next = 0u128;
@@ -225,8 +251,7 @@ fn substitute_into(part: &mut PartInstance, substitute: &Selection) -> Result<()
     if let Some((name, error)) = filled.skipped.first() {
         return Err(format!("the part cannot also hold the substitute's library field {name}: {error}"));
     }
-    let record = substitute.manufacturer.as_ref();
-    for (id, value) in [("manufacturer", record.map(|record| &record.manufacturer)), ("manufacturer_part_number", record.map(|record| &record.mpn))] {
+    for (id, value) in ordering {
         match value.filter(|value| !value.is_empty()) {
             Some(value) => {
                 let standard = STANDARD.iter().find(|(key, _)| *key == id).map_or(id, |(_, name)| *name);
@@ -298,19 +323,56 @@ fn override_into(part: &mut PartInstance, base: &PartInstance, key: &str, value:
     }
 }
 
-/// The first way `substitute` differs from the Base part's accepted package, checked in order:
-/// the package (its footprint), the terminal functions (each terminal's name and electrical type,
-/// and the alternate function `choices` selects on the Base part, which the substitute must declare
-/// with the same type), then the terminal-to-pad map and unconnected pads. None means mapping-compatible; electrical suitability is not checked.
+/// The package a substitute of `part` is checked against, given the project's effective package
+/// choices `assignments`. On a board with an accepted update baseline, a board-eligible part is
+/// checked against the package Update PCB accepted for it (the placed one), never a pending
+/// choice; while its package choice differs from the accepted one, no package is returned, so a
+/// verdict on the accepted package is never listed beside another, pending footprint. Without a
+/// baseline, or for a part the board does not hold, it is the part's effective package choice.
+///
+/// :raises: a `package:` mismatch when there is no such package or a package change is pending.
+fn base_package(project: &Project, assignments: &BTreeMap<u64, Assignment>, part: &PartInstance) -> Result<Assignment, String> {
+    let none = || format!("package: {} has no accepted package in Base to compare the substitute with", part.reference());
+    let chosen = assignments.get(&part.ordinal);
+    let Some(baseline) = project.board.baseline.as_ref().filter(|_| project.component_is_board_eligible(part.ordinal)) else {
+        return chosen.cloned().ok_or_else(none);
+    };
+    let accepted = baseline.components.get(&part.ordinal).and_then(|state| state.package.as_ref()).ok_or_else(none)?;
+    if chosen.map(crate::board::update::Package::from_assignment).as_ref() != Some(accepted) {
+        return Err(format!(
+            "package: {} has a package change that Update PCB has not accepted yet; a substitute is checked against the accepted package, so apply or undo the change first",
+            part.reference()
+        ));
+    }
+    let library = accepted.library.clone().ok_or_else(none)?;
+    Ok(Assignment {
+        component: part.ordinal,
+        library,
+        definition: accepted.definition.clone(),
+        definition_revision: accepted.revision,
+        mapping: accepted.mapping.clone(),
+        unconnected_pads: accepted.unconnected_pads.clone(),
+    })
+}
+
+/// The first way `substitute` differs from the Base part's accepted package (see
+/// [`base_package`]; `assignments` are the project's effective package choices), checked in
+/// order: the package (its footprint key, then its footprint content, which must equal the
+/// footprint pinned in the project), the terminal functions (each terminal's name and electrical
+/// type, and the alternate function selected on the Base part, which the substitute must declare
+/// with the same type), then the terminal-to-pad map and unconnected pads. None means
+/// mapping-compatible; electrical suitability is not checked.
 pub(crate) fn mismatch(
+    project: &Project,
+    assignments: &BTreeMap<u64, Assignment>,
     part: &PartInstance,
-    choices: Option<&BTreeMap<String, String>>,
-    accepted: Option<&Assignment>,
     substitute: &Selection,
 ) -> Option<String> {
-    let Some(accepted) = accepted else {
-        return Some(format!("package: {} has no accepted package in Base to compare the substitute with", part.reference()));
+    let accepted = match base_package(project, assignments, part) {
+        Ok(accepted) => accepted,
+        Err(reason) => return Some(reason),
     };
+    let choices = project.pin_functions.owner(part.ordinal);
     let Some(id) = &substitute.package else { return Some("package: the substitute names no package".into()) };
     let Some(package) = substitute.resolved.definition.packages.get(id) else {
         return Some(format!("package: the substitute has no package {id}"));
@@ -322,6 +384,15 @@ pub(crate) fn mismatch(
         return Some(format!(
             "package: the substitute's package {id} uses footprint {}/{} revision {}, Base uses {}/{} revision {}",
             footprint.library, footprint.id, footprint.revision, accepted.library, accepted.definition, accepted.definition_revision
+        ));
+    }
+    // The same key can resolve to other content (a library source removed and added again), so
+    // the substitute's footprint must equal the one the project pinned and the board uses.
+    let pinned = project.assignment_definition(&accepted.key());
+    if pinned.is_none() || substitute.resolved.footprints.get(id) != pinned {
+        return Some(format!(
+            "package: the substitute's footprint {}/{} revision {} differs in content from the footprint pinned in this project",
+            footprint.library, footprint.id, footprint.revision
         ));
     }
     let symbol = match substitute.resolved.schematic_symbol() {
@@ -403,6 +474,11 @@ fn pads(pads: &[String]) -> BTreeSet<&str> {
     pads.iter().map(String::as_str).collect()
 }
 
+/// The component IDs of `ordinals` whose part no longer exists in `project`, in ordinal order.
+fn stale_ids(ordinals: BTreeSet<u64>, project: &Project) -> Vec<String> {
+    ordinals.into_iter().filter(|ordinal| !project.components.contains_key(ordinal)).map(component_id).collect()
+}
+
 /// The public ID of a component ordinal.
 fn component_id(ordinal: u64) -> String {
     format!("component-{ordinal}")
@@ -467,7 +543,7 @@ impl Project {
             let assignments = self.effective_package_assignments();
             for (ordinal, substitute) in &variant.substitutions {
                 let part = &self.components[ordinal];
-                if let Some(reason) = mismatch(part, self.pin_functions.owner(*ordinal), assignments.get(ordinal), substitute) {
+                if let Some(reason) = mismatch(self, &assignments, part, substitute) {
                     return Err(CommandError::Unavailable(format!(
                         "Variant {} substitutes {} ({}), which no longer matches its Base part: {reason}. Clear it with {SET_VARIANT_SUBSTITUTION} (null), then export again.",
                         variant.name,
@@ -674,7 +750,7 @@ impl Session {
             )));
         }
         let assignments = project.effective_package_assignments();
-        if let Some(reason) = mismatch(part, project.pin_functions.owner(ordinal), assignments.get(&ordinal), &substitute) {
+        if let Some(reason) = mismatch(project, &assignments, part, &substitute) {
             return Err(CommandError::InvalidParams(format!(
                 "{component} ({}): the substitute is not mapping-compatible with the Base part: {reason}. The project is unchanged.",
                 part.reference()
@@ -740,7 +816,7 @@ fn entry(project: &Project, variant: &Variant, assignments: &BTreeMap<u64, Assig
         .map(|(ordinal, substitute)| {
             let mapping = match project.components.get(ordinal) {
                 None => json!({"mapping": "stale", "mismatch": null}),
-                Some(part) => match mismatch(part, project.pin_functions.owner(*ordinal), assignments.get(ordinal), substitute) {
+                Some(part) => match mismatch(project, assignments, part, substitute) {
                     None => json!({"mapping": MAPPING_COMPATIBLE, "mismatch": null}),
                     Some(reason) => json!({"mapping": "not mapping-compatible", "mismatch": reason}),
                 },
@@ -786,10 +862,7 @@ fn override_fields(variant: &mut Variant, changes: &Value, project: &Project) ->
         }
         let Some(part) = project.components.get(&ordinal) else {
             if fields.values().all(Value::is_null) {
-                if let Some(stored) = variant.overrides.get_mut(&ordinal) {
-                    stored.retain(|key, _| !fields.contains_key(key));
-                }
-                retain_nonempty(variant, ordinal);
+                clear_fields(variant, ordinal, fields);
                 continue;
             }
             return Err(fail("no such component; a stale override can only be cleared with null.".into()));
@@ -802,7 +875,13 @@ fn override_fields(variant: &mut Variant, changes: &Value, project: &Project) ->
 /// Check and store one part's override edits.
 fn set_part_overrides(variant: &mut Variant, part: &PartInstance, fields: &Map<String, Value>) -> Result<(), String> {
     let ordinal = part.ordinal;
-    let mut stored = variant.overrides.get(&ordinal).cloned().unwrap_or_default();
+    // A patch that only clears overrides needs no check: clearing never adds a field, and the
+    // export still refuses the variant while its substitute or other overrides do not fit.
+    if fields.values().all(Value::is_null) {
+        clear_fields(variant, ordinal, fields);
+        return Ok(());
+    }
+    let mut stored = variant.overrides.get(&ordinal).map(|stored| BTreeMap::clone(stored)).unwrap_or_default();
     // The part this build lists before its own overrides: Base or the substitute.
     let listed = match variant.substitutions.get(&ordinal) {
         Some(substitute) => {
@@ -846,7 +925,8 @@ fn set_part_overrides(variant: &mut Variant, part: &PartInstance, fields: &Map<S
         return Err(format!("a variant overrides at most {MAX_OVERRIDES} fields of one part"));
     }
     let mut trial = Variant::default();
-    trial.overrides.insert(ordinal, stored.clone());
+    let stored = Arc::new(stored);
+    trial.overrides.insert(ordinal, Arc::clone(&stored));
     if let Some(substitute) = variant.substitutions.get(&ordinal) {
         trial.substitutions.insert(ordinal, substitute.clone());
     }
@@ -856,9 +936,20 @@ fn set_part_overrides(variant: &mut Variant, part: &PartInstance, fields: &Map<S
     Ok(())
 }
 
+/// Clear the overrides `fields` names for the part `ordinal`, copying its map only when one of
+/// them is set, and drop the map once it holds nothing.
+fn clear_fields(variant: &mut Variant, ordinal: u64, fields: &Map<String, Value>) {
+    if let Some(stored) = variant.overrides.get_mut(&ordinal)
+        && fields.keys().any(|key| stored.contains_key(key))
+    {
+        Arc::make_mut(stored).retain(|key, _| !fields.contains_key(key));
+    }
+    retain_nonempty(variant, ordinal);
+}
+
 /// Drop a part's override map once it holds nothing.
 fn retain_nonempty(variant: &mut Variant, ordinal: u64) {
-    if variant.overrides.get(&ordinal).is_some_and(BTreeMap::is_empty) {
+    if variant.overrides.get(&ordinal).is_some_and(|fields| fields.is_empty()) {
         variant.overrides.remove(&ordinal);
     }
 }

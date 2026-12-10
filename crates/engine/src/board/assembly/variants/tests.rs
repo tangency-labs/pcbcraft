@@ -587,6 +587,11 @@ mod substitution {
             part
         };
         put("parts/resistor-alt.json", part("resistor-alt"));
+        // The same resistor with a library description.
+        let mut described = part("resistor-described");
+        described["format"] = json!("pcbcraft-part/6");
+        described["description"] = json!("Described resistor");
+        put("parts/resistor-described.json", described);
         // The same resistor with its resistance fixed by the library part.
         let mut fixed = part("resistor-fixed");
         fixed["fixed_parameters"] = json!({"pcbcraft:resistance":{"type":"quantity","value":"0.1","unit":"Ohm"}});
@@ -1197,6 +1202,82 @@ mod substitution {
             assert!(message.contains("Technology") && message.contains(SET_VARIANT_SUBSTITUTION), "{message}");
         }
         assert!(s.execute(crate::BOM, &json!({})).is_ok(), "Base still exports");
+    }
+
+    /// A Base part at the 64-field limit with a typed Manufacturer and no Description takes a
+    /// substitute that names no manufacturer record but has a library Description: the
+    /// Manufacturer the substitute drops makes room for it.
+    #[test]
+    fn a_dropped_manufacturer_makes_room_for_a_substitute_field() {
+        let (mut s, component) = fixture();
+        set_base_fields(&mut s, &component, json!({"manufacturer":{"name":"Manufacturer","value":"Hand typed"}}));
+        let count = |s: &Session| s.project().unwrap().components().next().unwrap().metadata.fields.len();
+        let extra: serde_json::Map<String, Value> = (0..64 - count(&s))
+            .map(|n| (format!("aaaaaaaa-0000-4000-8000-{:012x}", n + 1), json!({"name":format!("Field {n}"),"value":"x"})))
+            .collect();
+        set_base_fields(&mut s, &component, Value::Object(extra));
+        assert_eq!(count(&s), 64);
+        assert!(!s.project().unwrap().components().next().unwrap().metadata.fields.contains_key("description"));
+        let described = request(&s, "resistor-described", None);
+        substitute(&mut s, &component, described).unwrap();
+        let row = &rows(&mut s)[0];
+        assert_eq!(row["Description"], "Described resistor", "{row:?}");
+        assert_eq!(row.get("Manufacturer").map_or("", String::as_str), "", "{row:?}");
+    }
+
+    /// A substitute whose footprint has the pinned library, ID and revision but other content
+    /// (a moved pad) is not mapping-compatible; the pinned content itself is.
+    #[test]
+    fn a_footprint_with_the_pinned_key_but_other_content_is_refused() {
+        use crate::board::assembly::variants::mismatch;
+        let (s, _) = fixture();
+        let project = s.project().unwrap();
+        let part = project.components().next().unwrap();
+        let assignments = project.effective_package_assignments();
+        let mut changed = part.part.clone().unwrap();
+        assert_eq!(mismatch(project, &assignments, part, &changed), None);
+        let package = changed.package.clone().unwrap();
+        let resolved = std::sync::Arc::make_mut(&mut changed.resolved);
+        let footprint = std::sync::Arc::make_mut(resolved.footprints.get_mut(&package).unwrap());
+        footprint.pads[0].center.x_nm += 100_000;
+        let reason = mismatch(project, &assignments, part, &changed).unwrap();
+        assert!(reason.starts_with("package:") && reason.contains("differs in content"), "{reason}");
+    }
+
+    /// A request that only clears overrides is applied while the part's substitute no longer
+    /// fits it: the named override goes and the others stay, while setting a value is still
+    /// refused and the exports stay refused until the substitute fits again.
+    #[test]
+    fn an_override_clears_while_the_substitute_does_not_fit() {
+        let (mut s, component) = fixture();
+        let alternative = request(&s, "resistor", Some("test-resistor-alt"));
+        let count = |s: &Session| s.project().unwrap().components().next().unwrap().metadata.fields.len();
+        let base = count(&s);
+        substitute(&mut s, &component, alternative).unwrap();
+        let part = s.project().unwrap().components().next().unwrap();
+        let added = s.project().unwrap().assembly_variants[0].effective(part).unwrap().metadata.fields.len() - base;
+        let id = |n: usize| format!("aaaaaaaa-0000-4000-8000-{n:012x}");
+        let extra: serde_json::Map<String, Value> =
+            (0..64 - added - base).map(|n| (id(n + 1), json!({"name":format!("Field {n}"),"value":"x"}))).collect();
+        set_base_fields(&mut s, &component, Value::Object(extra));
+        assert_eq!(count(&s) + added, 64);
+        apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {id(2): "y", id(3): "z"}}}));
+        // Base drops the overridden field 2 and gains two, so the substitute no longer fits.
+        set_base_fields(
+            &mut s,
+            &component,
+            json!({id(2): null, id(0xfe): {"name":"Late 1","value":"x"}, id(0xff): {"name":"Late 2","value":"x"}}),
+        );
+        assert_eq!(inspect(&mut s)[0]["overrides"][0]["missing_fields"], json!([id(2)]));
+        apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {id(2): null}}}));
+        assert_eq!(inspect(&mut s)[0]["overrides"][0]["fields"], json!({id(3): "z"}));
+        let error = s.execute(crate::BOM, &json!({"variant":LITE})).unwrap_err();
+        assert!(matches!(error, CommandError::Unavailable(_)) && error.to_string().contains("Technology"), "{error:?}");
+        let revision = s.revision();
+        let set = json!({"variant":LITE,"overrides":{component.clone(): {id(3): "w"}}});
+        assert!(try_apply(&mut s, SET_VARIANT_OVERRIDES, set).is_err());
+        assert_eq!(s.revision(), revision);
+        assert_eq!(inspect(&mut s)[0]["overrides"][0]["fields"], json!({id(3): "z"}));
     }
 
     /// Selecting the Base part itself (the same library part and manufacturer record) is

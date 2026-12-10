@@ -170,7 +170,12 @@ is accepted only when its package uses the same footprint, its terminal function
 are the same (each terminal's name and electrical type, and any alternate pin
 function selected on the part, which the substitute must declare with the same
 type), and each terminal lands on the same pads as the part's accepted package;
-matching the footprint alone is not enough. A refused
+matching the footprint alone is not enough. The substitute's footprint must also have
+the same content as the footprint pinned in the project, not only the same name and
+revision. On a board with reviewed updates, the accepted package is the one Update PCB
+last accepted: while a package change of the part waits for Update PCB, every
+substitute is refused, and a variant that already substitutes the part cannot be
+exported, until the change is applied or undone. A refused
 substitution names the first difference (package, terminal function or pad) and
 changes nothing, as does choosing the part itself (the same library part and
 manufacturer record). The BOM lists the substitute's manufacturer, MPN and other library
@@ -199,7 +204,11 @@ variant's export is refused, naming the field, until the override is cleared wit
 `null`.
 
 Overrides and substitutions of a deleted part are kept and reported like its
-choice, and refuse that variant's export until cleared. This version cannot save
+choice, and refuse that variant's export until cleared. The Variants table lists them
+apart from removed parts' choices, because **Clear removed parts** clears choices only;
+clear them with `project.set_variant_overrides` and `project.set_variant_substitution`
+(`null`). A request that only clears overrides always succeeds, even while the part's
+substitute no longer fits it. This version cannot save
 them yet: saving a project whose variants hold overrides or substitutions is
 refused, naming the variant, until they are cleared. Desktop recovery keeps recording
 your other edits while a variant holds them; it cannot keep the overrides and

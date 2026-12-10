@@ -215,8 +215,15 @@ pub(crate) struct Tables<'a> {
 }
 
 impl<'a> Tables<'a> {
-    /// Collect the parts, columns and packages of `project` for Base or `variant`. A project
-    /// with no board has no placements, so its footprints come from the package choices alone.
+    /// Collect the parts, columns and packages of `project` for Base or `variant`. With a
+    /// variant, each part is listed as that build lists it ([`Variant::effective`]: Base, then its
+    /// substitute, then its field overrides), and a substituted part adds the substitution
+    /// columns. A project with no board has no placements, so its footprints come from the
+    /// package choices alone.
+    ///
+    /// :raises: [`CommandError::Unavailable`] when [`Variant::effective`] cannot list a part (a
+    /// substitute's library field the part cannot hold), or when the custom field cells exceed
+    /// the table budget.
     pub(crate) fn new(project: &'a Project, variant: Option<&'a Variant>) -> Result<Self, CommandError> {
         let mut parts: Vec<_> = project.components.values().filter(|part| !part.metadata.attributes.exclude_from_board).collect();
         parts.sort_by(|a, b| reference_order(a.reference(), b.reference()).then(a.ordinal.cmp(&b.ordinal)));

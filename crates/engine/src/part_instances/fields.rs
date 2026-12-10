@@ -122,6 +122,14 @@ pub(crate) fn typed_override(part: &mut schematic::PartInstance, value: &str) ->
     set_value(part, value, true)
 }
 
+/// Store `value`, trimmed, as `part`'s Value. When `always_parse` is set, or the text differs
+/// from the current Value, a selection that declares a primary quantity parses it and the
+/// canonical text is stored; `always_parse` is false for a Base edit (unchanged text is kept
+/// unparsed) and true for a variant's explicit override. The result must pass the Value check.
+///
+/// :raises: the parser's or the Value check's message. The parser can already have updated the
+/// selection's quantity when the final Value check refuses, so callers must discard `part` (a
+/// candidate copy) on error.
 fn set_value(part: &mut schematic::PartInstance, value: &str, always_parse: bool) -> Result<(), String> {
     let mut value = value.trim().to_owned();
     if (always_parse || value != part.value)
