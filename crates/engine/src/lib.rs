@@ -404,6 +404,10 @@ enum ParamKind {
     PinTableDelimiter,
     /// Optional column-index mapping for pin-table preview.
     PinTableMapping,
+    /// IPC-7351 package dimensions and process tolerances for land pattern comparison.
+    LandPatternInput,
+    /// Non-negative nanometer tolerance limit for land pattern deviation checks.
+    LandPatternTolerance,
     /// `"all"` or distinct unit IDs of a new part, placed together.
     PartUnits,
     /// Units per row when several units are placed together.
@@ -503,6 +507,8 @@ impl ParamKind {
             Self::PinTableText => json!({"type":"string","maxLength":authoring::pin_table::MAX_BYTES}),
             Self::PinTableDelimiter => authoring::pin_table::delimiter_schema(),
             Self::PinTableMapping => authoring::pin_table::mapping_schema(),
+            Self::LandPatternInput => board::land_pattern::deviation::input_schema(),
+            Self::LandPatternTolerance => json!({"type":"integer","minimum":0,"maximum":i64::MAX}),
             Self::PartUnits => {
                 json!({"oneOf":[{"type":"string","enum":["all"]},{"type":"array","minItems":1,"maxItems":part_instances::units::MAX_PLACED_UNITS,"uniqueItems":true,"items":Self::LibrarySource.schema()}]})
             }
@@ -959,6 +965,10 @@ impl ParamKind {
             Self::PinTableDelimiter if value.as_str().and_then(authoring::pin_table::Delimiter::parse).is_some() => Ok(()),
             Self::PinTableDelimiter => Err("must be auto, comma, tab or semicolon"),
             Self::PinTableMapping => authoring::pin_table::validate_mapping_value(value).map(|_| ()),
+            Self::LandPatternInput if board::land_pattern::deviation::validate_input_value(value).is_ok() => Ok(()),
+            Self::LandPatternInput => Err("must contain valid IPC-7351 land pattern inputs"),
+            Self::LandPatternTolerance if board::assembly_profile::integer(value).is_some_and(|n| n >= 0) => Ok(()),
+            Self::LandPatternTolerance => Err("must be a non-negative integer nanometer tolerance"),
             Self::PartUnits if part_instances::units::valid_units(value) => Ok(()),
             Self::PartUnits => Err("must be \"all\" or 1 to 32 distinct unit IDs"),
             Self::UnitColumns if value.as_u64().is_some_and(|n| (1..=part_instances::units::MAX_PLACED_UNITS).contains(&n)) => Ok(()),
@@ -1543,6 +1553,12 @@ impl Command {
         }
         let required: Vec<&str> = included().filter(|p| p.required).map(|p| p.name).collect();
         let mut schema = json!({"type": "object", "properties": params, "required": required, "additionalProperties": false});
+        if self.id == library::sources::CHECK_LAND_PATTERN_DEVIATION {
+            schema["oneOf"] = json!([
+                {"required":["item"],"properties":{"library":false,"definition":false,"definition_revision":false}},
+                {"required":["library","definition","definition_revision"],"properties":{"item":false}}
+            ]);
+        }
         if self.id == sheet_split::SPLIT {
             schema["dependentRequired"] = json!({"x_nm":["y_nm"], "y_nm":["x_nm"]});
         }
@@ -3070,6 +3086,7 @@ const CATALOG: &[Command] = &[
     library::sources::COMMANDS[15],
     library::sources::COMMANDS[16],
     library::sources::COMMANDS[17],
+    library::sources::COMMANDS[18],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -5423,6 +5440,7 @@ impl Session {
             | library::sources::PREPARE_MODEL_IMPORT
             | library::sources::PREVIEW_PIN_REMAP
             | library::sources::PREVIEW_PIN_TABLE
+            | library::sources::CHECK_LAND_PATTERN_DEVIATION
             | library::check::CHECK
             | library::sources::lifecycle::LOOKUP => true,
             "project.new" => true,
@@ -8167,8 +8185,15 @@ fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
         }
         let checked = if command.id == library::sources::PREVIEW_PIN_REMAP && param.name == "item" {
             value.is_object().then_some(()).ok_or_else(|| "Pin remap item must be an object.".into())
+        } else if command.id == library::sources::CHECK_LAND_PATTERN_DEVIATION && param.name == "definition_revision" {
+            board::assembly_profile::integer(value)
+                .filter(|n| (1..=i64::from(u32::MAX)).contains(n))
+                .map(|_| ())
+                .ok_or_else(|| "must be a positive 32-bit revision".to_owned())
         } else if matches!(param.kind, ParamKind::PinRemaps) {
             authoring::remap::decode(value).map(|_| ())
+        } else if matches!(param.kind, ParamKind::LandPatternInput) {
+            board::land_pattern::deviation::validate_input_value(value).map(|_| ())
         } else if matches!(param.kind, ParamKind::AnnotationOptions) {
             annotation::options::parse(value).map(|_| ())
         } else if matches!(param.kind, ParamKind::PartMetadata) {
