@@ -543,8 +543,10 @@ impl PcbApp {
             ..Default::default()
         };
         if let Ok(mapping) = placement.fragment.layer_mapping(self.session.project().ok_or("Project unavailable.")?, &o.layers) {
+            // Reveal through the ordinary handler, so a pasted layer also leaves any side record
+            // and a pending side offer is withdrawn.
             for layer in mapping.values() {
-                self.views.active.board.hidden_layers.remove(&layer.to_string());
+                self.views.active.board.set_layer(&layer.to_string(), false, Some(true));
             }
         }
         self.select_board_items(selected);
