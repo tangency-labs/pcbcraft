@@ -24,6 +24,7 @@ pub(crate) use board_fill::board as fill_harness;
 mod board_layers;
 mod board_nudge;
 mod board_outline_corners;
+mod board_outline_dimensions;
 mod board_properties;
 mod board_ratsnest;
 mod board_tracks;

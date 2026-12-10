@@ -38,7 +38,7 @@ both PCB Layout and the 3D viewer for that layer.
 | --- | --- | --- |
 | Set up | Copper count, stackup and materials, silkscreen settings | Layout › Board › Setup |
 | Place | Assign packages, place, move (M or drag), rotate (R), flip to the bottom side (F), exact X/Y/rotation/side in Properties, align and distribute | Layout › Place / Modify, Properties |
-| Draw | Active-layer lines and rectangle outlines: conductive copper segments or non-copper graphics with physical strokes; Board Outline vertex, segment, whole-shape and corner chamfer edits | Draw |
+| Draw | Active-layer lines and rectangle outlines: conductive copper segments or non-copper graphics with physical strokes; Board Outline vertex, segment, whole-shape, corner chamfer and numeric dimension edits | Draw, Properties |
 | Route | Tracks with an explicit width and clearance-aware 45° walkaround, **Shift+Left Click** or **Place next section** (with dimmed-tail preview while holding **Shift** or hovering the button, and **Ctrl+Shift+Click** for off-grid placement) to commit only the first previewed leg. Stable snapping to pads, track ends and vias. Through vias with V or PgUp/PgDn mid-route, plus standalone vias | Layout › Route |
 | Modify | Click, box and U (connected) selection. Selection filters for tracks and vias. M and selection moves, held track drags and D with the [active router policy](pcb/route-planning.md#track-shove), width and via size in Properties, per-track/via locks, Delete | Layout › Modify, Properties |
 | Inspect | Net highlight (`), ruler (Ctrl+Shift+M), DRC with canvas markers, [DC voltage drop](pcb/voltage-drop.md#check-a-routed-net-in-pcb-layout) for a selected track's network, board summary when nothing is selected | Analyze, Properties |
@@ -65,6 +65,20 @@ distance does not fit an adjoining edge, two chamfers on one edge would overlap,
 a selected corner is not between two straight edges, or the outline is not a
 closed chain. The [zone editing guide](pcb/copper-zone-outlines.md#drawing-and-editing)
 describes the shared axis alignment and vertex controls.
+
+While one closed outline is selected, the canvas shows its overall width and
+height outside the shape and the length of each edge, numbered from 0, in the
+board's display units. Edit them in **Properties**: **Width** keeps the left
+side (the right side in a flipped view) and moves everything past the middle on
+the other side, and **Height** keeps the top and moves everything past the
+middle below it, so corner chamfers near the moving side keep their size. **Edge _n_ length** moves only that edge's second
+corner along the edge, and **Corner _n_ X/Y** moves one corner to an exact
+position. Each entry is one undo step. A value that would cross the outline over
+itself, collapse an edge, or touch, cross or swallow another outline or cut-out
+is refused with the reason, and the outline stays as it was. Outlines with more
+than 64 corners show only width and height. The values are applied to the
+outline's corners; the dimensions are not stored as constraints, so a later drag
+does not keep them.
 
 Copper connectivity is derived from overlap on shared layers. Track edits and
 footprint transforms refuse new shorts in the copper they touch. DRC separately

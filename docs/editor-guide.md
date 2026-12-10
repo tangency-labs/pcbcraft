@@ -1118,7 +1118,11 @@ right-click a selected corner or edge. Each chosen corner is replaced by a strai
 segment at the entered distance in the board's display units (remembered locally
 for the next use), with live preview before commit and one undo step; invalid
 distances, overlapping chamfers on one edge, non-straight corners and open chains
-are refused without editing the board.
+are refused without editing the board. To size an outline numerically, select it: the
+canvas shows its width, height and edge lengths, and **Properties** edits them
+and each corner position, one undo step per entry. Edits that would make the
+outline cross itself or another outline are refused, keeping the last accepted
+outline.
 
 To route copper, select a copper layer such as **Top** and press **X** or use
 **Layout → Route → Track**. Set **Track / line width** in the persistent controls in the display units

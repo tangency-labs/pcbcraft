@@ -26,6 +26,7 @@ mod board_measure;
 mod board_move;
 mod board_nudge;
 mod board_outline_corners;
+mod board_outline_dimensions;
 mod board_outputs;
 mod board_panels;
 mod board_presets;
