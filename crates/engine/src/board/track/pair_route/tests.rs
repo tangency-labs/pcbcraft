@@ -285,3 +285,27 @@ fn dry_run_reports_the_route_and_edits_nothing() {
         assert_eq!(preview["route_pair"][member]["routed"], applied["route_pair"][member]["routed"], "{member}");
     }
 }
+
+/// A net class's edge clearance applies to its member's track, as DRC applies it: a route that
+/// clears the board's own edge clearance is refused once the positive net's class asks for more.
+#[test]
+fn refuses_a_track_inside_its_net_class_edge_clearance() {
+    let mut f = fixture();
+    // A 40 mm square board from the origin: the routed copper stays at least 5.4 mm inside it.
+    crate::board::drc::tests::outline_square(&mut f.s, 0, 0, 40);
+    let params = request(&f, &[p(7 * MM, 6 * MM), p(23 * MM, 6 * MM)]);
+    let mut preview = params.clone();
+    preview["dry_run"] = json!(true);
+    route(&mut f.s, preview).expect("the board's own edge clearance is met");
+
+    apply(&mut f.s, crate::net_classes::CREATE, json!({"name":"Edge","rules":{"edge_clearance_nm":6 * MM}}));
+    let project = f.s.project().unwrap();
+    let class = project.net_classes().definitions[0].id;
+    let positive = project.differential_pairs().iter().find(|pair| pair.id == f.pair).unwrap().positive;
+    let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: positive };
+    apply(&mut f.s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]}));
+    let revision = f.s.revision();
+    let error = route(&mut f.s, params).unwrap_err();
+    assert!(error.contains("positive track") && error.contains("6000000 nm edge clearance"), "{error}");
+    assert_eq!(f.s.revision(), revision);
+}

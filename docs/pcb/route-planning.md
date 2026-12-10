@@ -547,8 +547,9 @@ The command refuses, with the board, revision and history unchanged:
   itself, or a bend too tight for the pitch (the segment and the centerline length it needs);
 - a fan that would turn back into the coupled run, or tracks of the pair that come within their
   clearance of each other;
-- either track coming within clearance of other copper or the board edge, naming the obstacle
-  as `pcb.tune_track_length` does, and copper that would join two nets.
+- either track coming within clearance of other copper or the board edge (its net class's edge
+  clearance when one applies), naming the obstacle as `pcb.tune_track_length` does, and copper
+  that would join two nets.
 
 The tracks are then validated together with the same copper job as `pcb.add_tracks`: contacts,
 shorts, net-class track widths and footprint rule areas. The reply's `route_pair` report gives

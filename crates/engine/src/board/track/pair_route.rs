@@ -194,7 +194,8 @@ fn measured(candidate: &Project, board: Uuid, target: &Value, member: &Member) -
 /// copper on the layer, or is not on its member's net; the centerline is malformed (see
 /// [`geometry::check_centerline`]) or a bend is too tight for the pitch; a fan would turn back;
 /// the two tracks come within their clearance of each other; or either track would come within
-/// clearance of other copper or the board edge, the obstacle named.
+/// clearance of other copper or the board edge (the net class's edge clearance when one
+/// applies, as DRC resolves it), the obstacle named.
 pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit, CommandError> {
     let project = source.snapshot.as_ref();
     let view = project.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
@@ -315,13 +316,15 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
         }
     }
 
-    // Both tracks against all other copper and the board edge, as DRC checks them.
+    // Both tracks against all other copper and the board edge, as DRC checks them: the edge
+    // clearance is the net class's when one applies to the copper the segment joins.
     let outline = view.outline_edges();
-    let edge_clearance = rules.edge_clearance_nm;
     for (member, (points, _, _)) in members.iter().zip(&tracks) {
         for pair in points.windows(2) {
             let contour = PadContour::capsule(pair[0], pair[1], radius);
-            for decision in query.probe_membership(&contour, &[layer], &[member.membership], None)?.decisions {
+            let probe = query.probe_membership(&contour, &[layer], &[member.membership], None)?;
+            let edge_clearance = probe.probe_rules.as_ref().map_or(rules, |applied| applied.hard_values(rules)).edge_clearance_nm;
+            for decision in probe.decisions {
                 if decision.conflicting_nets || decision.clearance_violation {
                     let object = &query.objects()[decision.second];
                     return Err(CommandError::InvalidParams(format!(
