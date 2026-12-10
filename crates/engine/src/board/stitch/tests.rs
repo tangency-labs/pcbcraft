@@ -273,34 +273,98 @@ fn stitch_groups_coexist_with_zone_holes() {
     assert_eq!(board_document(&after_remove).1["format"], ZONE_HOLES_BOARD_FORMAT);
 }
 
-/// Format 77 carries stitch groups together with a format 70 zone on several copper layers, and
-/// steps back down to 70 when the last stitch group is cleared or removed.
-#[test]
-fn stitch_groups_coexist_with_multi_layer_zones() {
-    let mut s = routed_fixture();
-    let vias = place_vias(&mut s, 2, 0);
-    let group = Uuid::from_u128(0x7077);
+/// Add a derived zone on every copper layer of the fixture (a zone on several copper layers).
+fn add_multi_layer_zone(s: &mut Session) -> Uuid {
     let copper: Vec<Uuid> =
-        view(&s).layers().into_iter().filter(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper).map(|layer| layer.id).collect();
+        view(s).layers().into_iter().filter(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper).map(|layer| layer.id).collect();
     assert!(copper.len() >= 2);
     let nets = s.project().unwrap().inspect_net_registry().unwrap();
     let outer = [[0, 0], [10_000_000, 0], [10_000_000, 10_000_000], [0, 10_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let before: BTreeSet<Uuid> = s.project().unwrap().board.zones.iter().map(|zone| zone.id).collect();
     run(
-        &mut s,
+        s,
         crate::board::zones::ADD_ZONE,
         json!({"layers": copper, "points": outer, "target": {"kind": "derived", "anchor": nets["nets"][0]["anchor"]}}),
     )
     .unwrap();
+    s.project().unwrap().board.zones.iter().find(|zone| !before.contains(&zone.id)).unwrap().id
+}
+
+/// Whether any zone record of a saved board document stores a `layers` list.
+fn stores_zone_layers(board: &Value) -> bool {
+    board["zones"].as_array().is_some_and(|zones| zones.iter().any(|zone| zone.get("layers").is_some()))
+}
+
+/// Whether any via record of a saved board document stores a `stitch_group`.
+fn stores_stitch_group(board: &Value) -> bool {
+    board["vias"].as_array().is_some_and(|vias| vias.iter().any(|via| via.get("stitch_group").is_some()))
+}
+
+/// Single feature: a board with a via stitch group and only one-layer zones saves as format 77,
+/// round-trips byte for byte, and stores no zone `layers` list.
+#[test]
+fn stitch_group_alone_keeps_format_77_without_zone_layers() {
+    let mut s = routed_fixture();
+    let vias = place_vias(&mut s, 2, 0);
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": Uuid::from_u128(0x7701)})).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let (_, board) = board_document(&saved);
+    assert_eq!(board["format"], STITCH_GROUP_BOARD_FORMAT);
+    assert!(stores_stitch_group(&board) && !stores_zone_layers(&board));
+    assert!(has_current_write_formats(&saved, &s.snapshot().unwrap()));
+    let reopened = decode_documents(&saved).unwrap();
+    assert!(reopened.board.zones.iter().all(|zone| zone.layers.len() < 2));
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+}
+
+/// Single feature: a board with a zone on several copper layers and no stitch group keeps
+/// format 70, round-trips byte for byte, and stores no via `stitch_group`.
+#[test]
+fn multi_layer_zone_alone_keeps_format_70_without_stitch_groups() {
+    let mut s = routed_fixture();
+    place_vias(&mut s, 2, 0);
+    add_multi_layer_zone(&mut s);
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let (_, board) = board_document(&saved);
+    assert_eq!(board["format"], MULTI_LAYER_ZONE_BOARD_FORMAT);
+    assert!(stores_zone_layers(&board) && !stores_stitch_group(&board));
+    assert!(has_current_write_formats(&saved, &s.snapshot().unwrap()));
+    let reopened = decode_documents(&saved).unwrap();
+    assert!(reopened.board.vias.iter().all(|via| via.stitch_group.is_none()));
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+}
+
+/// Both features: a board with a via stitch group AND a zone on several copper layers saves as
+/// format 77 with both records, round-trips byte for byte, and steps back down to 70 when the
+/// last stitch group is cleared or removed (or to 77 alone when the zone returns to one layer).
+#[test]
+fn stitch_groups_and_multi_layer_zones_round_trip_together() {
+    let mut s = routed_fixture();
+    let vias = place_vias(&mut s, 2, 0);
+    let group = Uuid::from_u128(0x7077);
+    let zone = add_multi_layer_zone(&mut s);
     let with_multi_layer = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(board_document(&with_multi_layer).1["format"], MULTI_LAYER_ZONE_BOARD_FORMAT);
 
     run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group})).unwrap();
     let combined = encode_documents(s.snapshot().unwrap()).unwrap();
-    assert_eq!(board_document(&combined).1["format"], STITCH_GROUP_BOARD_FORMAT);
+    let (_, board) = board_document(&combined);
+    assert_eq!(board["format"], STITCH_GROUP_BOARD_FORMAT);
+    assert!(stores_zone_layers(&board) && stores_stitch_group(&board));
     assert!(has_current_write_formats(&combined, &s.snapshot().unwrap()));
     let reopened = decode_documents(&combined).unwrap();
     assert_eq!(encode_documents(reopened.clone()).unwrap(), combined);
     assert!(reopened.board.zones.iter().any(|zone| zone.layers.len() > 1));
+    assert!(vias.iter().all(|id| reopened.board.vias.iter().find(|via| via.id == *id).unwrap().stitch_group == Some(group)));
+
+    // The multi-layer zone alone back to one layer: the stitch group keeps format 77.
+    s.open_snapshot(reopened.clone());
+    let single = s.project().unwrap().board.zones.iter().find(|z| z.id == zone).unwrap().layers[0];
+    run(&mut s, crate::board::zones::SET_ZONE, json!({"zone": zone, "layers": [single]})).unwrap();
+    let grouped_only = encode_documents(s.snapshot().unwrap()).unwrap();
+    let (_, board) = board_document(&grouped_only);
+    assert_eq!(board["format"], STITCH_GROUP_BOARD_FORMAT);
+    assert!(!stores_zone_layers(&board) && stores_stitch_group(&board));
 
     s.open_snapshot(reopened);
     run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": true})).unwrap();
