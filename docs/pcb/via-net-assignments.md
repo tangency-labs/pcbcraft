@@ -114,7 +114,8 @@ query reports `revision`, `board`, `fill_state`, and one `vias` row per requeste
 UUID. Each row contains `id` and `connected_to_pad`, plus `geometry_error` if
 the geometry cannot be resolved. The physical model requires an authored or
 footprint-owned Board Outline, clips copper to the resolved stock, subtracts
-non-plated bores and certifies plated annuli, so a bridge severed by a profile
+non-plated bores and certifies plated annuli. Arc clipping and bore subtraction
+include the authored end cap even when it lies off the sweep circle. A bridge severed by a profile
 cutout reports `false` even when a bypass would repair it, and a bridge that
 survives only as a fragment still reports `true`. Three row shapes exist: `true`
 or `false` for proven contact or severance, `null` without `geometry_error` for
@@ -124,8 +125,8 @@ disconnected. The query also reports disconnection when the omitted copper
 has no plausible path from the via to a pad. The reply uses
 `null` with `geometry_error` when the
 physical geometry cannot be resolved: an open or crossing outline, an
-unconfigured stackup, teardrops, unsupported footprint cuts, bore subtraction on
-an arc with an off-circle end cap, boards past the source budget, or a failed
+unconfigured stackup, teardrops, unsupported footprint cuts, boards past the
+source budget, or a failed
 zone pour slot, whose message says why the pour broke
 instead of reading as a merely unfilled board. Use ordinary inspection for the
 via's resolved `net`. Ratsnest and design checks keep the authored

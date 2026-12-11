@@ -1,13 +1,16 @@
 //! Layer-local copper after applying a strict board profile and supported through openings.
 //! This adapter does not read or produce copper islands, assign nets, or schedule fill work.
 
-use super::{BoardView, CopperLayers, PadContour, profile_pieces::fragments};
+use super::{
+    BoardView, CopperLayers, PadContour,
+    profile_pieces::{arc_copper, fragments},
+};
 use crate::{
     board::{
         clearance::index::Tree,
         definition::PadShape,
         fill::{Fill, ProblemKind, ZoneFill},
-        setup::Stratum,
+        setup::{LayerPurpose, Stratum},
     },
     schematic::Point,
 };
@@ -225,6 +228,19 @@ fn ready_zones<'a>(view: BoardView<'_>, fill: Option<&'a Fill>) -> Result<(Vec<&
 /// pad and cutter expansion before asking the view to resolve placements and their artwork.
 fn preflight_placements(view: BoardView<'_>, sources: &mut usize, check: &mut impl FnMut() -> Result<(), String>) -> Result<(), String> {
     let board = &view.project().board;
+    let outline_layers: BTreeSet<_> =
+        view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id).collect();
+    let mut profile_points = 0;
+    if let Some(drawings) = &board.drawings {
+        for drawing in &drawings.items {
+            check()?;
+            if outline_layers.contains(&drawing.layer) {
+                charge(&mut profile_points, drawing.points.len(), MAX_PROFILE_POINTS)?;
+            }
+        }
+    } else if let Some(drawing) = view.legacy_outline_drawing() {
+        charge(&mut profile_points, drawing.points.len(), MAX_PROFILE_POINTS)?;
+    }
     for placement in board.footprints() {
         check()?;
         let Some(definition) = board.definition_for(placement) else {
@@ -234,6 +250,12 @@ fn preflight_placements(view: BoardView<'_>, sources: &mut usize, check: &mut im
             return Err(format!("Could not resolve the pinned definition of footprint-{}.", placement.id));
         };
         charge(sources, definition.pads.len() + definition.non_plated_holes.len(), MAX_SOURCES)?;
+        if !outline_layers.is_empty() {
+            for path in definition.outline_cutouts.iter().chain(&definition.outline_segments) {
+                check()?;
+                charge(&mut profile_points, path.len(), MAX_PROFILE_POINTS)?;
+            }
+        }
         if !definition.mechanical_slots.is_empty()
             || definition.non_plated_holes.iter().any(|hole| !hole.machining.is_empty())
             || placement.projected_pads(Some(definition)).any(|(_, _, pad)| pad.is_some_and(|p| p.plated_slot.is_some() || !p.machining.is_empty()))
@@ -247,12 +269,8 @@ fn preflight_placements(view: BoardView<'_>, sources: &mut usize, check: &mut im
     Ok(())
 }
 
-/// Project the authored profile and footprint-owned paths through the one shared resolver,
-/// then bound the resolved path total before the strict material resolution. An open or
-/// ambiguous profile is rejected here rather than using the older closed-only DRC/fill
-/// compatibility representation. A profile above the point limit refuses with the shared
-/// resolver's own diagnostic when footprint-owned paths take part, and with this module's
-/// material-budget refusal otherwise; both are bounded and fail closed.
+/// Project the authored and footprint-owned paths through the shared resolver and bound
+/// its output before resolving material. Open and ambiguous profiles fail closed.
 fn strict_stock(view: BoardView<'_>, check: &mut impl FnMut() -> Result<(), String>) -> Result<Regions, String> {
     let outline = view.profile_drawings()?;
     let mut points = 0;
@@ -403,8 +421,7 @@ impl Candidate {
 
     /// Apply the board profile before same-layer joins. Round openings remove material from
     /// every intersected layer, including track or fill extending into a plated drill bore.
-    /// An off-circle authored arc end cap makes bore subtraction unavailable because the
-    /// planar sweep alone cannot preserve that cap.
+    /// Arc bore subtraction uses both the circular sweep and the authored end cap.
     fn add_surface(&mut self, layer: Uuid, label: &str, contour: &PadContour, check: &mut impl FnMut() -> Result<(), String>) -> Result<(), String> {
         for fragment in fragments(&self.stock, contour).map_err(|error| format!("Cannot clip {label} to the Board Outline: {error}"))? {
             check()?;
@@ -431,18 +448,7 @@ impl Candidate {
                     self.add_node(layer, fragment)?;
                     continue;
                 }
-                let mut sweep = geometry.stroke_regions(0.0).map_err(|error| format!("Cannot resolve {label} material: {error}"))?;
-                // The authored end cap is part of the copper: an endpoint a rounding step off
-                // the sweep circle still carries its cap, so include it before the bore
-                // subtraction exactly as the fill obstacle path treats it. The union only
-                // adds material, so an on-circle arc is unchanged.
-                if geometry.has_off_circle_end() {
-                    let end = geometry.end_point();
-                    let diameter = (2.0 * geometry.half_width()) as i64;
-                    let cap = Regions::circle([end.x_nm, end.y_nm], diameter).map_err(|error| format!("Cannot resolve {label} material: {error}"))?;
-                    sweep = sweep.boolean(&cap, Operation::Union).map_err(|error| format!("Cannot resolve {label} material: {error}"))?;
-                }
-                sweep
+                arc_copper(geometry).map_err(|error| format!("Cannot resolve {label} material: {error}"))?
             } else {
                 planar_copper(&fragment).map_err(|error| format!("Cannot resolve {label} material: {error}"))?
             };

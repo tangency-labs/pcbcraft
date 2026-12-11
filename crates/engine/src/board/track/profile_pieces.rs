@@ -1,6 +1,9 @@
 //! Clip one conductor to resolved board stock, without assigning electrical connectivity.
 
-use crate::{board::geometry::Contour, schematic::Point};
+use crate::{
+    board::{arc::geometry::ArcGeometry, geometry::Contour},
+    schematic::Point,
+};
 use pcbcraft_geometry::{
     ErrorCode, GeometryError, Result,
     planar::{Operation, Regions},
@@ -15,8 +18,8 @@ use std::{cmp::Ordering, sync::Arc};
 ///
 /// The caller handles missing or unresolvable stock; an empty region set is empty stock.
 /// An unresolvable copper profile or refused clip is an error, not missing copper. A native
-/// arc is preserved or rejected by box proofs when possible, but is not clipped until an
-/// exact material recipe is available for its potentially off-circle authored cap.
+/// arc is preserved or rejected by box proofs when possible. Otherwise the analytic
+/// sweep and its authored end cap are clipped together.
 pub(super) fn fragments(stock: &Regions, contour: &Contour) -> Result<Vec<Contour>> {
     let resolved = contour.resolved_regions();
     if resolved.is_some_and(Regions::is_empty) {
@@ -43,18 +46,27 @@ pub(super) fn fragments(stock: &Regions, contour: &Contour) -> Result<Vec<Contou
     if !stock.may_intersect_box(bounds)? {
         return Ok(Vec::new());
     }
-    if contour.arc_geometry().is_some() {
-        return Err(GeometryError::new(
-            ErrorCode::OperationFailed,
-            "Board profile clipping of native arc copper requires an exact recipe for its authored end cap",
-        ));
-    }
-    let clipped = if let Some(material) = resolved {
-        material.boolean(stock, Operation::Intersection)?
+    let material = if let Some(material) = resolved {
+        material.clone()
+    } else if let Some(geometry) = contour.arc_geometry() {
+        arc_copper(geometry)?
     } else {
-        contour.planar_region(|p| [p.x_nm, p.y_nm], 0)?.boolean(stock, Operation::Intersection)?
+        contour.planar_region(|p| [p.x_nm, p.y_nm], 0)?
     };
+    let clipped = material.boolean(stock, Operation::Intersection)?;
     Ok(region_fragments(&clipped, anchor))
+}
+
+/// Resolve the analytic circular sweep and preserve any cap off the projected circle.
+pub(super) fn arc_copper(geometry: &ArcGeometry) -> Result<Regions> {
+    let sweep = geometry.stroke_regions(0.0)?;
+    if !geometry.has_off_circle_end() {
+        return Ok(sweep);
+    }
+    let end = geometry.end_point();
+    let diameter = (2.0 * geometry.half_width()) as i64;
+    let cap = Regions::circle([end.x_nm, end.y_nm], diameter)?;
+    sweep.boolean(&cap, Operation::Union)
 }
 
 /// A validated convex core has positive area iff it has three noncollinear vertices.
@@ -199,7 +211,7 @@ mod tests {
     /// The authored endpoint is 1 nm outside its projected circle. A stock sliver meets the
     /// authored cap but not the projected cap; reporting zero or clipping only the sweep is wrong.
     #[test]
-    fn native_arcs_are_preserved_or_pruned_but_never_clipped_without_the_cap() {
+    fn native_arcs_are_clipped_with_the_authored_cap() {
         let arc = Contour::circular(&ArcTrack {
             id: Uuid::from_u128(1),
             layer: Uuid::from_u128(2),
@@ -216,10 +228,28 @@ mod tests {
         assert!(fragments(&exterior, &arc).unwrap().is_empty());
         let crosses_sweep = stock_rectangle(2_000_000, -1_000_000, 4_000_000, 4_000_000);
         let sliver_at_authored_cap = stock_rectangle(-250_000, 3_100_001, 250_000, 3_200_000);
-        for stock in [crosses_sweep, sliver_at_authored_cap] {
-            let err = fragments(&stock, &arc).unwrap_err();
-            assert_eq!(err.code(), ErrorCode::OperationFailed);
-            assert!(err.message().contains("authored end cap"));
-        }
+        assert_eq!(fragments(&crosses_sweep, &arc).unwrap().len(), 1);
+        assert_eq!(fragments(&sliver_at_authored_cap, &arc).unwrap().len(), 1);
+    }
+
+    /// This quarter arc is inside the diagonal even though one corner of its box is outside.
+    #[test]
+    fn a_diagonal_stock_edge_does_not_refuse_an_interior_arc() {
+        let arc = Contour::circular(&ArcTrack {
+            id: Uuid::from_u128(1),
+            layer: Uuid::from_u128(2),
+            center: at(0, 0),
+            start: at(-1_000_000, 0),
+            end: at(0, 1_000_000),
+            width_nm: 200_000,
+            direction: Direction::Counterclockwise,
+        })
+        .unwrap();
+        let stock = Regions::polygon(&[[-2_000_000, -2_000_000], [2_000_000, 2_000_000], [-2_000_000, 2_000_000]]).unwrap();
+        assert!(!stock.covers_box(arc.bounds()).unwrap());
+        let pieces = fragments(&stock, &arc).unwrap();
+        let [piece] = pieces.as_slice() else { panic!("expected one piece: {pieces:?}") };
+        assert!(piece.touches(&capsule([-1_000_000, 0], [-1_000_000, 0], 20_000)));
+        assert!(piece.touches(&capsule([0, 1_000_000], [0, 1_000_000], 20_000)));
     }
 }
