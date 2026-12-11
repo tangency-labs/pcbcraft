@@ -244,6 +244,13 @@ fn a_long_project_name_does_not_hide_the_manufacturing_message() {
     h.run();
     let error = h.get_by_label("Manufacturing test error").rect();
     assert!(error.width() > 100. && error.right() <= 760., "the error stays visible in the bar: {error:?}");
+    let name = h.state().session.project().map(|project| project.name.clone()).unwrap();
+    let before = h.query_all_by_label(&name).count();
+    let in_bar = h.query_all_by_label(&name).find(|node| node.rect().top() > 560. - 48.).expect("the name is in the status bar");
+    in_bar.hover();
+    h.run();
+    h.run();
+    assert_eq!(h.query_all_by_label(&name).count(), before + 1, "the truncated name shows in full on hover");
 }
 
 /// A truncated status message shows its full text on hover even inside a disabled frame.
