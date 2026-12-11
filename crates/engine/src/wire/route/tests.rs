@@ -41,6 +41,16 @@ fn resistors_around_capacitor() -> (Session, [(Terminal, Point); 2]) {
     (s, pins)
 }
 
+/// The saved documents of the session's current project.
+fn documents(s: &Session) -> crate::persistence::Documents {
+    documents_of(&s.snapshot().unwrap())
+}
+
+/// The saved documents of `project`, for comparing states that Undo rebuilds as a new snapshot.
+fn documents_of(project: &Arc<crate::Project>) -> crate::persistence::Documents {
+    crate::persistence::encode_documents(project.clone()).unwrap()
+}
+
 /// The bodies and foreign pins the wire with `id` passes through or along.
 fn obstructions(s: &Session, id: &str) -> Vec<crate::wire::cleanup::Obstruction> {
     let items = Selection::parse(&json!({"symbols":[],"wires":[id]})).unwrap();
@@ -61,7 +71,7 @@ fn a_routed_wire_goes_around_a_symbol_body_that_connect_pins_crosses() {
     let crossing = s.project().unwrap().wires().last().unwrap().id();
     assert!(!obstructions(&s, &crossing).is_empty(), "the derived route crosses the capacitor");
     s.apply("edit.undo", &Value::Null).unwrap();
-    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(documents(&s), documents_of(&before), "undo restores the sheet");
 
     let mut dry = request.clone();
     dry["dry_run"] = json!(true);
@@ -92,7 +102,7 @@ fn a_routed_wire_goes_around_a_symbol_body_that_connect_pins_crosses() {
     assert_eq!(net.len(), 2, "only the two requested pins join");
 
     s.apply("edit.undo", &Value::Null).unwrap();
-    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(documents(&s), documents_of(&before), "undo restores the sheet");
 }
 
 /// A long free wire between the resistors cannot be avoided within the search window, so the
