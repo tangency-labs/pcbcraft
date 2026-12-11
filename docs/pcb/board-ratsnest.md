@@ -127,8 +127,10 @@ The reply's `placement_report` holds:
   nearest pad on the same net of each IC there, farthest first, with the `net`,
   `distance_nm` and both pads (`capacitor` and `ic`: footprint, reference, pad number and
   position). A supply net is an accepted net that reaches a `power_in` terminal of a part
-  that is not a capacitor, and each such part is an IC. A capacitor is a part whose
-  symbol's reference prefix is `C`. A capacitor with one pad on a supply and one on
+  that is not a capacitor, and each such part is an IC; a pin counts as `power_in` when
+  its selected pin function is. A capacitor is a part whose symbol's reference prefix is
+  `C`; one whose symbol was deleted stays a capacitor, by its saved reference, until
+  Update PCB removes its footprint, but a deleted IC is no longer listed. A capacitor with one pad on a supply and one on
   ground gets a row for each pad. Pads are where the ratsnest draws them; unplaced or
   unmapped terminals are left out.
 - `missing_endpoints`: terminals left out because they are unplaced or unmapped.

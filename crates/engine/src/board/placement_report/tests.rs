@@ -349,3 +349,89 @@ fn decoupling_lists_capacitor_pads_on_supply_nets_by_distance_to_each_ic() {
     let scoped: Vec<_> = scoped["decoupling"]["rows"].as_array().unwrap().iter().map(|row| row["capacitor"]["reference"].clone()).collect();
     assert_eq!(scoped, [json!("C1"), json!("C1")]);
 }
+
+/// Deleting a capacitor's symbol after the baseline is accepted keeps its footprint and
+/// airwires until Update PCB accepts the removal, so its decoupling rows stay too.
+#[test]
+fn a_capacitor_retired_from_the_schematic_keeps_its_decoupling_rows_until_update_pcb() {
+    let mut session = decoupled_amplifier();
+    let before = report(&mut session, json!({}))["decoupling"].clone();
+    let symbol = {
+        let project = session.project().unwrap();
+        project.symbols.iter().find(|symbol| project.reference(symbol) == "C1").unwrap().id()
+    };
+    session.apply(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
+    assert_eq!(report(&mut session, json!({}))["decoupling"], before);
+}
+
+/// A one-pin part whose primary function is an input and whose alternate `PWR` is a power
+/// input, published through the shared symbol-edit transaction; returns its symbol ID.
+fn switchable_supply_part(session: &mut Session) -> String {
+    use crate::authoring::{Action, Item, Kind, Primitive};
+    let item = Item::new(Kind::Symbol).unwrap();
+    let mut primitive = item.objects[&1].clone();
+    let Primitive::Pin { name, electrical_type, alternates, .. } = &mut primitive else { panic!("expected starter pin") };
+    *name = Some("IN".into());
+    *electrical_type = crate::schematic::ElectricalType::Input;
+    *alternates = vec![crate::schematic::AlternatePinFunction { name: "PWR".into(), electrical_type: crate::schematic::ElectricalType::PowerIn }];
+    let mut editor = crate::authoring::Session::new(item, false).unwrap();
+    editor.execute(0, Action::Replace { object: 1, primitive }).unwrap();
+    let manifest = crate::authoring::publishing::new_library("synthetic", "Synthetic", "MIT OR Apache-2.0").unwrap();
+    let published = crate::authoring::publishing::prepare_copy(editor.snapshot(), &manifest).unwrap();
+    let item = published.item();
+    let mut documents = published.documents().clone();
+    documents.insert("library.json".into(), manifest);
+    session.execute("library.load_source", &json!({"source":"supply","documents":documents})).unwrap();
+    let definition = session.libraries.symbol(&item.library, &item.id, item.revision).unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+    session
+        .apply(
+            PLACE_SYMBOL,
+            &json!({"library":item.library,"definition":item.id,"definition_revision":item.revision,"definition_digest":digest,
+            "x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session.project().unwrap().symbols().last().unwrap().id()
+}
+
+/// A part whose pin is an input by default but is switched to its power-input alternate
+/// before the baseline is accepted counts as an IC on that supply net.
+#[test]
+fn a_selected_power_input_alternate_makes_the_part_an_ic() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let ic = switchable_supply_part(&mut session);
+    session.apply(PLACE_SYMBOL, &json!({"definition":"capacitor","x_nm":25_400_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    let chip = super::super::definition::basic_components("capacitor-0402").unwrap();
+    for ((_, component), (mapping, unconnected, x_nm)) in
+        symbols.iter().zip([(json!({"1":"1","2":"2"}), json!([]), 0), (json!({"1":"1","2":"2"}), json!([]), 3_000_000)])
+    {
+        session
+            .apply(
+                super::super::assignment::ASSIGN_FOOTPRINT,
+                &json!({"component":format!("component-{component}"),"library":chip.library,"definition":chip.id,
+                "definition_revision":chip.revision,"mapping":mapping,"unconnected_pads":unconnected,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        session
+            .apply(
+                super::super::assignment::PLACE_ASSIGNED_FOOTPRINT,
+                &json!({"component":format!("component-{component}"),"x_nm":x_nm,"y_nm":0,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    session
+        .apply(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":symbols[1].0,"terminal":"1"},"to":{"symbol":ic,"terminal":"1"},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let part = session.project().unwrap().symbols().iter().find(|symbol| symbol.id() == ic).unwrap().component_id();
+    session
+        .apply(crate::pin_functions::SET, &json!({"target":{"part":part,"terminal":"1"},"function":"PWR","expected_revision":session.revision()}))
+        .unwrap();
+    session.apply(super::super::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+    let rows = report(&mut session, json!({}))["decoupling"]["rows"].clone();
+    assert_eq!(rows.as_array().map(Vec::len), Some(1), "{rows}");
+}

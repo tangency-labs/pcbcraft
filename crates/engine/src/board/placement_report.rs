@@ -402,7 +402,7 @@ impl BoardView<'_> {
             footprints: Ranked::cut(part_rows.into_iter().map(|(_, row)| row).collect(), limit),
             crossing_net_pairs: Ranked::cut(rank_net_pairs(pairs, net_name), limit),
             longest_airwires: Ranked { omitted: lines.len() - longest.len(), rows: longest_rows },
-            decoupling: Ranked::cut(self.decoupling_rows(footprints), limit),
+            decoupling: self.decoupling_rows(footprints, limit),
         })
     }
 
@@ -413,31 +413,40 @@ impl BoardView<'_> {
     /// straight to the nearest pad the IC has on the net, at the pad positions the ratsnest
     /// uses. Unplaced or unmapped terminals are left out. `footprints` keeps rows whose
     /// capacitor or IC is one of those placements. Ties rank by capacitor reference and pad,
-    /// then IC reference, then footprint IDs and net index.
-    fn decoupling_rows(self, footprints: Option<&BTreeSet<u64>>) -> Vec<DecouplingRow> {
+    /// then IC reference, then footprint IDs and net index. A part whose symbol was deleted
+    /// keeps its accepted footprint until Update PCB, but its definition is gone: its saved
+    /// reference still shows it is a capacitor, while nothing shows it is an IC. Only the
+    /// best `limit` rows are kept while the pairs are counted, so a large board never holds
+    /// every capacitor and IC pair at once.
+    fn decoupling_rows(self, footprints: Option<&BTreeSet<u64>>, limit: usize) -> Ranked<DecouplingRow> {
         let project = self.project();
         let board = &project.board;
-        let Some(baseline) = board.baseline.as_ref() else { return Vec::new() };
+        let Some(baseline) = board.baseline.as_ref() else { return Ranked { rows: Vec::new(), omitted: 0 } };
         let reference = |footprint: u64| board.placement(footprint).and_then(|placement| placement.reference_on(project)).map(str::to_owned);
-        // (distance, capacitor reference, capacitor pad, IC reference, capacitor ID, IC ID, net, row)
         let mut ranked = Vec::new();
+        let mut total = 0usize;
         for (net, state) in baseline.nets.iter().enumerate() {
             // Placed pads of each footprint on this net, and whether that part is a capacitor
             // or has a supply pin here.
             let mut parts = BTreeMap::<u64, (bool, bool, Vec<(String, Point)>)>::new();
             for key in &state.terminals {
-                let (Some(footprint), Some(part)) =
-                    (board.by_component.get(&key.component).and_then(|&index| board.footprints.get(index)), project.components.get(&key.component))
-                else {
-                    continue;
+                let Some(footprint) = board.by_component.get(&key.component).and_then(|&index| board.footprints.get(index)) else { continue };
+                let (capacitor, supply) = match project.components.get(&key.component) {
+                    Some(part) => (
+                        part.definition.reference_prefix() == "C",
+                        part.definition
+                            .pins()
+                            .iter()
+                            .any(|pin| pin.number == key.terminal && project.effective_pin(part, pin).1 == crate::schematic::ElectricalType::PowerIn),
+                    ),
+                    None => match baseline.components.get(&key.component) {
+                        Some(retired) => (retired.reference.split(|c: char| !c.is_ascii_alphabetic()).next() == Some("C"), false),
+                        None => continue,
+                    },
                 };
                 let entry = parts.entry(footprint.id).or_default();
-                entry.0 = part.definition.reference_prefix() == "C";
-                entry.1 |= part
-                    .definition
-                    .pins()
-                    .iter()
-                    .any(|pin| pin.number == key.terminal && pin.electrical_type == crate::schematic::ElectricalType::PowerIn);
+                entry.0 = capacitor;
+                entry.1 |= supply;
                 for number in footprint.pads_for(&key.terminal) {
                     if let Some(position) = footprint.pad_position(number, board) {
                         entry.2.push((number.as_str().to_owned(), position));
@@ -470,23 +479,31 @@ impl BoardView<'_> {
                             capacitor: end(capacitor, pad),
                             ic: end(ic, nearest),
                         };
+                        total += 1;
                         ranked.push((
-                            Reverse(distance_nm),
-                            row.capacitor.reference.clone(),
-                            pad.0.clone(),
-                            row.ic.reference.clone(),
-                            capacitor,
-                            ic,
-                            net,
+                            (Reverse(distance_nm), row.capacitor.reference.clone(), pad.0.clone(), row.ic.reference.clone(), capacitor, ic, net),
                             row,
                         ));
+                        if ranked.len() >= limit.saturating_mul(2).max(64) {
+                            settle_decoupling(&mut ranked, limit);
+                        }
                     }
                 }
             }
         }
-        ranked.sort_by(|a, b| (&a.0, &a.1, &a.2, &a.3, a.4, a.5, a.6).cmp(&(&b.0, &b.1, &b.2, &b.3, b.4, b.5, b.6)));
-        ranked.into_iter().map(|entry| entry.7).collect()
+        settle_decoupling(&mut ranked, limit);
+        Ranked { omitted: total - ranked.len(), rows: ranked.into_iter().map(|entry| entry.1).collect() }
     }
+}
+
+/// Ranking key of one decoupling row: distance (farthest first), capacitor reference and pad,
+/// IC reference, then capacitor ID, IC ID and net index.
+type DecouplingKey = (Reverse<i64>, Option<String>, String, Option<String>, u64, u64, usize);
+
+/// Sort ranked decoupling entries and drop all but the best `limit`.
+fn settle_decoupling(ranked: &mut Vec<(DecouplingKey, DecouplingRow)>, limit: usize) {
+    ranked.sort_by(|a, b| a.0.cmp(&b.0));
+    ranked.truncate(limit);
 }
 
 impl crate::Session {
