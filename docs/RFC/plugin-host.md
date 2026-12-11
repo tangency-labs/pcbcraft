@@ -40,13 +40,12 @@ PCBCraft piece that would serve each step.
 
 ## 3. Adapter boundary
 
-**Where it lives (proposal).** An engine module, `crates/engine/src/plugin_host.rs`, behind a
-new `plugins` Cargo feature, implementing `craft_plugin::PluginHost` over `Session`. Runtime glue
+**Where it lives (proposal).** An engine module, `crates/engine/src/plugin_host.rs`, behind a new
+`plugins` feature, implementing `craft_plugin::PluginHost` over `Session`, as SolidCraft's engine
+does behind its own `plugins` feature ([`plugin-runtime.md` L371][runtime-platforms]). Runtime glue
 (the worker, Stop, the `plugin.*` commands) goes in `crates/app` for the live editor and in
-`crates/mcp` and `apps/pcbcraft-cli` for headless use. SolidCraft's engine implements the trait
-the same way, behind its own `plugins` feature ([`plugin-runtime.md` L371][runtime-platforms]).
-*Alternative:* a small `crates/plugin-host` crate on top of `pcbcraft-engine` and `craft-plugin`,
-which keeps the feature out of the engine entirely (question 1).
+`crates/mcp` and `apps/pcbcraft-cli` for headless use. *Alternative:* a small `crates/plugin-host`
+crate over `pcbcraft-engine` and `craft-plugin`, so the engine has no feature (question 1).
 
 **What it owns.**
 
@@ -75,12 +74,17 @@ which keeps the feature out of the engine entirely (question 1).
   with the same options (`crates/app/src/annotation_review.rs:78-116,165-174`); only its selection
   scope is one sheet's (`annotation_review.rs:151-164`): a guest's cross-sheet `part_instances` is not (question 9).
 - **Adoption.** `commit_transaction` (L443) publishes the scratch's final snapshot as one history
-  entry, only when the live session still has the base revision and catalog: `generation()` equal
-  and `cache_identity()` (`library/sources.rs:1110-1116`) the same `Arc` by `Arc::ptr_eq` (as
-  `crates/app/src/parts_browser/results.rs:38`; `==` on `Arc<()>` is always true) to those taken
-  at `begin_transaction`. Every live catalog change (source load, refresh, library publish,
-  removal, failed refresh, bundled library off) moves the generation (`sources.rs:1085`, `1172`,
-  `1208`, `1216`), not the revision. Every run is checked; a mismatch fails `stale_revision`, nothing changes.
+  entry (`publish_change_checked`) only if, since `begin_transaction`, the live `Arc<Project>` is
+  still the base by `Arc::ptr_eq` (a save swaps in the saved name and layout without moving the
+  revision, `adopt_saved_metadata`, `lib.rs:5924-5983`; publishing over it would drop them), the
+  revision and `generation()` are unchanged, and `cache_identity()` (`library/sources.rs:1110-1116`)
+  is the same `Arc` by `Arc::ptr_eq` (as the app's `parts_browser/results.rs:38`; `==` on `Arc<()>`
+  is always true). Every live catalog change (source load, refresh, library publish, removal, failed
+  refresh, bundled library off) moves the generation (`sources.rs:1085`, `1172`, `1208`, `1216`), not
+  the revision. Any mismatch fails `stale_revision` and changes nothing. Neither
+  `publish_change_checked` nor the scratch (`lib.rs:5825`) tells an edit observer, so the host then
+  calls `report_committed` (`lib.rs:7063`) once as `plugin.run` with the package hash, and recovery
+  (`crates/app/src/autosave.rs:62-66`) journals the adopted documents.
 - **Rollback.** `rollback_transaction` (L453) drops the scratch.
 - **Cancellation.** `is_cancelled` (L512) reads a flag that Stop in the editor, or the MCP
   caller's cancellation, sets. `progress` (L497) goes to the status bar or an MCP progress
@@ -113,13 +117,11 @@ use outside tests); a later `file` group would get its own grants, never the cal
    (the runtime's `failed` slot, [`native.rs` L336-L343][native-fail]).
 3. A guest error, trap, cancel, exhausted fuel, memory, host calls or deadline, or invalid result
    JSON rolls back ([`native.rs` L1240-L1262][native-commit]): project, revision and history stay as they were.
-4. A human edit during the run moves the live revision; adoption then fails with `stale_revision`
-   and the project is unchanged. So does any change to the live library catalog during the run
-   (section 3, Adoption). The run is never repeated on the UI thread.
+4. A human edit, a save or a live library catalog change during the run fails adoption with
+   `stale_revision` (section 3): the project is unchanged; the run is never repeated on the UI thread.
 5. Runs execute off the UI thread; only the adoption touches the live session.
-6. Reads never add history: a run whose scratch revision did not move commits nothing. Its
-   session-only effects (review tokens, an ERC report) are dropped with the scratch; commands
-   whose only effect is session state, the library source loads, are not in the catalog.
+6. Reads never add history: a run whose scratch revision did not move commits nothing; review
+   tokens and ERC reports die with the scratch, and library source loads are not in the catalog.
 
 ## 6. Discovery gap
 
@@ -134,9 +136,8 @@ can cache. PCBCraft would serve it from what MCP already has, batched `describe_
 (#1094; `crates/mcp/src/tools.rs:279`, at most 64 ids, L23) and `catalog_revision` (#1140;
 `crates/engine/src/command_api.rs:104`), and, once it lands, from the paged compact catalog that
 the still-open #1114 proposes; until then `list` pages over the filtered catalog in the adapter.
-Being additive, it would
-be a new minor WIT version. Where should that change be reviewed: in SolidCraft, or in the crates'
-own repository once they move there (RFC 0002 6b.5)? (question 5)
+Being additive, it would be a new minor WIT version. Where should that change be reviewed: in
+SolidCraft, or in the crates' own repository once they move there (RFC 0002 6b.5)? (question 5)
 
 ## 7. Dependency plan
 
@@ -173,8 +174,8 @@ Each is a focused pull request after this note is reviewed.
 1. **Dependency:** the two crates at the agreed revision, the `plugins` feature, ATTRIBUTION.md,
    `cargo deny` clean, the web build unchanged.
 2. **Adapter and transaction,** tested from Rust with no guest: two edits make one Undo/Redo step,
-   a refused command poisons, a concurrent edit gives `stale_revision`, cancel leaves the project
-   unchanged, a read-only scope refuses edits, reads add no history.
+   a refused command poisons, an edit or save meanwhile gives `stale_revision`, cancel changes
+   nothing, a read-only scope refuses edits, reads add no history, recovery hears an adoption once.
 3. **Proof tool:** `plugin.inspect` and `plugin.run` over MCP, the CLI and the live editor, with
    original fixture components (one read, one two-edit run; exhaustion, trap, forbidden call,
    stale hash, cancel). SolidCraft's fixtures are a model, not copied.
@@ -212,7 +213,7 @@ Each with our proposed default.
 3. **Revision.** One SolidCraft revision for the `de3c68956eeb` group (the app's
    `solidcore-record` pin included) and the plugin crates, or a second revision? *Default: one revision, bumped in the dependency PR.*
 4. **Adoption.** One history entry of the existing `HistoryEntry::Project` kind, refused when the
-   revision or the library catalog moved? *Default: yes.*
+   project snapshot, revision or library catalog moved? *Default: yes.*
 5. **Discovery.** Is an additive `catalog` interface wanted in the shared WIT, and where is it
    reviewed? *Default: yes, reviewed in SolidCraft.*
 6. **Packages.** In the first version, `plugin.run` takes an explicit package path and hash, with
@@ -221,9 +222,8 @@ Each with our proposed default.
 8. **Batch.** The ordered-batch tool's name and step bound? *Default: `engine.execute_batch`, at
    most 256 steps.*
 9. **Review across runs.** Review tokens stay inside one run; the editor can repeat a project-scope
-   preview, not a guest's selection spanning sheets (section 3). Library source loads and removals
-   are commands kept out of the plugin catalog (section 3), so a run cannot make them. Should a
-   later version carry review state out of a run? *Default: no; reconsider with phase 3's host forms.*
+   preview, not a guest's cross-sheet selection (section 3). Should a later version carry review
+   state out of a run? *Default: no; reconsider with phase 3's host forms.*
 
 [sc]: https://github.com/tangency-labs/solidcraft/tree/c8d28cfcfd7d682e6f6e97ad0e74e3eb128b4247
 [sc-cargo]: https://github.com/tangency-labs/solidcraft/blob/c8d28cfcfd7d682e6f6e97ad0e74e3eb128b4247/Cargo.toml#L11
