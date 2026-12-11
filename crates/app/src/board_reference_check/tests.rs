@@ -58,7 +58,7 @@ fn saved_profile_drives_the_check_from_the_card() {
     h.set_size(egui::vec2(1600., 1050.));
     let target = h.state().views.active.board.target.unwrap();
     let board = h.state().session.project().unwrap().board_view(target).unwrap();
-    let (layer, net) = (board.zones()[0].layer, board.zones()[0].net);
+    let (layer, net) = (board.zones()[0].layers[0], board.zones()[0].net);
     let signal = board.setup().unwrap().copper_stack().last().unwrap().layer;
     let session = &mut h.state_mut().session;
     session
