@@ -341,9 +341,9 @@ mod tests {
     (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3))
     (polygon (pts (xy 2 13) (xy 28 13) (xy 28 18) (xy 2 18) (xy 2 13)))))"#;
 
-    /// A root schematic refused for its bus, with nothing else in it.
-    const BUS_SCHEMATIC: &str = r#"(kicad_sch (version 20231120) (paper "A4") (lib_symbols)
-       (uuid "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee") (bus (pts (xy 0 20) (xy 5 20)))
+    /// A root schematic refused for its diagonal bus, with nothing else in it.
+    const DIAGONAL_BUS_SCHEMATIC: &str = r#"(kicad_sch (version 20231120) (paper "A4") (lib_symbols)
+       (uuid "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee") (bus (pts (xy 0 20) (xy 5 25)))
        (sheet_instances (path "/" (page "1"))))"#;
     /// A board with a mounting hole's offset drill and a via to a layer it doesn't have.
     const TWO_PROBLEM_BOARD: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/board-text-two-problems.kicad_pcb"));
@@ -355,7 +355,7 @@ mod tests {
     fn schematic_and_board_problems_are_refused_together() {
         let source = tempfile::tempdir().unwrap();
         let folder = source.path();
-        std::fs::write(folder.join("Board.kicad_sch"), BUS_SCHEMATIC).unwrap();
+        std::fs::write(folder.join("Board.kicad_sch"), DIAGONAL_BUS_SCHEMATIC).unwrap();
         std::fs::write(folder.join("Board.kicad_pcb"), TWO_PROBLEM_BOARD).unwrap();
         std::fs::write(folder.join("Board.kicad_pro"), "{}").unwrap();
         let alongside = import_project(&folder.join("Board.kicad_sch"), Some(&folder.join("Board.kicad_pcb"))).err().unwrap();
@@ -364,7 +364,7 @@ mod tests {
             let schematic = message.find("This KiCad schematic can't be imported exactly:").expect(&message);
             let board = message.find("Board.kicad_pcb: This KiCad board can't be imported exactly:").expect(&message);
             assert!(schematic < board, "{message}");
-            assert!(message[schematic..board].contains("\n- it uses buses"), "{message}");
+            assert!(message[schematic..board].contains("\n- a bus from (0.00 mm, 20.00 mm) to (5.00 mm, 25.00 mm) is diagonal"), "{message}");
             let board_part = &message[board..];
             assert!(
                 board_part
@@ -391,10 +391,10 @@ mod tests {
         let source = tempfile::tempdir().unwrap();
         let schematic = source.path().join("demo.kicad_sch");
         let board = source.path().join("demo.kicad_pcb");
-        std::fs::write(&schematic, BUS_SCHEMATIC).unwrap();
+        std::fs::write(&schematic, DIAGONAL_BUS_SCHEMATIC).unwrap();
         std::fs::write(&board, DEMO_BOARD).unwrap();
         let message = import_project(&schematic, Some(&board)).err().unwrap();
-        assert!(message.contains("\n- it uses buses"), "{message}");
+        assert!(message.contains("\n- a bus from (0.00 mm, 20.00 mm) to (5.00 mm, 25.00 mm) is diagonal"), "{message}");
         assert!(message.ends_with(&format!("demo.kicad_pcb: {}", pcbcraft_engine::kicad_import::board::CHECKED_ALONE)), "{message}");
     }
 

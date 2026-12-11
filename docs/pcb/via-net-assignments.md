@@ -107,6 +107,32 @@ assignment and registry state remain inspectable, but `net` and `connected_to_pa
 are null with a `geometry_error`. Neither a false disconnection nor a partial
 membership is reported.
 
+Use `pcb.inspect_via_contacts` with `vias` (UUIDs from board inspection), and an
+optional `board` and `expected_revision`, for board-profile-clipped pad contact.
+Ordinary inspection and edit replies use the authored island answer. The opt-in
+query reports `revision`, `board`, `fill_state`, and one `vias` row per requested
+UUID. Each row contains `id` and `connected_to_pad`, plus `geometry_error` if
+the geometry cannot be resolved. The physical model requires an authored or
+footprint-owned Board Outline, clips copper to the resolved stock, subtracts
+non-plated bores and certifies plated annuli. Arc clipping and bore subtraction
+include the authored end cap even when it lies off the sweep circle. A bridge severed by a profile
+cutout reports `false` even when a bypass would repair it, and a bridge that
+survives only as a fragment still reports `true`. Three row shapes exist: `true`
+or `false` for proven contact or severance, `null` without `geometry_error` for
+an unknown (boundary-sensitive contact such as a point pinch or a disconnect
+that omitted zone copper could heal). A via wholly outside the stock stays
+disconnected. For omitted pours, the query uses each zone's bounds on its
+authored layers, clipped to the board stock. A distant unfilled zone leaves a
+proven disconnection intact. Refill to resolve cases where these bounds leave
+contact possible. The reply uses `null` with `geometry_error` when the
+physical geometry cannot be resolved: an open or crossing outline, an
+unconfigured stackup, teardrops, unsupported footprint cuts, boards past the
+source budget, or a failed
+zone pour slot, whose message says why the pour broke
+instead of reading as a merely unfilled board. Use ordinary inspection for the
+via's resolved `net`. Ratsnest and design checks keep the authored
+island model during this transition, so a severed bridge may report `false`
+while drawing no airwire; the two will converge as the shared model migrates.
 Saves use the [current board format](../formats/native-project-storage.md#current-board-records).
 A via's optional `net_assignment` contains `project`, `scope` and `net`.
 Automatic mode omits the address and keeps the same board header. Explicit

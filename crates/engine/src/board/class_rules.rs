@@ -204,8 +204,10 @@ impl BoardView<'_> {
     /// Resolve classes of copper actually touching a point on an addressed copper layer. No
     /// assignments means no geometry preparation. Unknown free space has board defaults only;
     /// through-via queries omit the layer and combine contacts across all copper layers.
+    /// Circular arcs contribute their exact swept contact; an invalid arc or stored teardrop
+    /// intents refuse rather than omitting copper.
     pub fn route_rules_at(self, at: crate::schematic::Point, layer: Option<Uuid>) -> Result<Option<Applied>, CommandError> {
-        self.require_linear_copper().map_err(CommandError::Unavailable)?;
+        self.require_no_teardrops().map_err(CommandError::Unavailable)?;
         if !crate::wire::valid_point(&at) {
             return Err(CommandError::InvalidParams("Route contact is out of range.".into()));
         }
@@ -215,7 +217,11 @@ impl BoardView<'_> {
             return Err(CommandError::InvalidParams("Route rules require a copper layer of the addressed board.".into()));
         }
         let Some(rules) = NetRules::new(self, self.effective_rules())? else { return Ok(None) };
-        let geometry = BoardGeometry::new(self);
+        let geometry = if self.arc_tracks().is_empty() {
+            BoardGeometry::new(self)
+        } else {
+            BoardGeometry::try_with_arcs(self).map_err(CommandError::Unavailable)?
+        };
         let contact = super::geometry::Contour::capsule(at, at, 0.);
         let members: Vec<_> = geometry
             .items

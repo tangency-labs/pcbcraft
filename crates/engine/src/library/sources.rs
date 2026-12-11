@@ -395,7 +395,7 @@ pub(crate) const COMMANDS: [Command; 20] = [
             },
             Param {
                 name: "mapping",
-                summary: "Optional complete column mapping replacing header auto-detection: zero-based indices for number, name, electrical_type, unit and side; omitted fields and indices past the last column are unmapped, and the reply echoes the mapping used",
+                summary: "Optional complete column mapping replacing header auto-detection: zero-based indices for number (single index or list of 1-8 indices with optional number_separator), name, electrical_type, unit and side; omitted or out-of-range fields stay unmapped, and the reply echoes mapping and guessed_columns",
                 required: false,
                 kind: ParamKind::PinTableMapping,
             },

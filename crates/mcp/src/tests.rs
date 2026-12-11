@@ -2846,9 +2846,56 @@ fn mcp_previews_and_applies_wire_cleanup() {
     assert_eq!(body(&call(&mut server, "inspect_project", json!({})))["project"], drawn["project"]);
     let cleaned = body(&call(&mut server, "execute", json!({"command":clean,"params":{"items":items,"expected_revision":drawn["revision"]}})));
     assert_eq!(cleaned["project"]["schematic"]["wires"][0]["bends"], json!([]));
-    assert_eq!(cleaned["wire_cleanup"], json!({"obstructed":[]}));
+    assert_eq!(cleaned["wire_cleanup"], json!({"obstructed":[],"skipped_locked_wires":[]}));
     let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
     assert_eq!(undone["project"], drawn["project"]);
+}
+
+/// MCP discovers the wire lock command, locks a wire in one undo step, and cleanup skips and
+/// reports it; an unknown wire ID refuses the lock without changing the project.
+#[test]
+fn mcp_locks_wires_and_cleanup_skips_them() {
+    let mut server = server();
+    let (lock, preview, clean) =
+        (pcbcraft_engine::wire::lock::SET_WIRES_LOCKED, pcbcraft_engine::wire::cleanup::PREVIEW, pcbcraft_engine::wire::cleanup::CLEAN_UP);
+    assert_eq!(
+        body(&call(&mut server, "describe_command", json!({"command":lock})))["params"]["required"],
+        json!(["items", "locked", "expected_revision"])
+    );
+    body(&call(&mut server, "execute", json!({"command":"project.new","params":{"name":"Locks"}})));
+    let p = |x: i64, y: i64| json!({"x_nm":x*1_270_000,"y_nm":y*1_270_000});
+    let mut ids = Vec::new();
+    for y in [0, 6] {
+        let revision = body(&call(&mut server, "inspect_project", json!({})))["revision"].clone();
+        let params = json!({"from":p(0,y),"to":p(10,y),"bends":[p(4,y),p(4,y+2),p(6,y+2),p(6,y)],"auto_heal":false,"expected_revision":revision});
+        let drawn = body(&call(&mut server, "execute", json!({"command":pcbcraft_engine::DRAW_WIRE,"params":params})));
+        ids.push(drawn["project"]["schematic"]["wires"].as_array().unwrap().last().unwrap()["id"].clone());
+    }
+    let start = body(&call(&mut server, "inspect_project", json!({})));
+    let unknown = call(
+        &mut server,
+        "execute",
+        json!({"command":lock,"params":{"items":{"symbols":[],"wires":[ids[0], "wire-999"]},"locked":true,"expected_revision":start["revision"]}}),
+    );
+    assert_eq!(unknown["isError"], true, "{unknown}");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({})))["project"], start["project"]);
+    let locked = body(&call(
+        &mut server,
+        "execute",
+        json!({"command":lock,"params":{"items":{"symbols":[],"wires":[ids[1]]},"locked":true,"expected_revision":start["revision"]}}),
+    ));
+    assert_eq!(locked["project"]["schematic"]["wires"][1]["locked"], true);
+    let items = json!({"symbols":[],"wires":ids});
+    let report = body(&call(&mut server, "execute", json!({"command":preview,"params":{"items":items},"inspect":false})));
+    assert_eq!(report["wire_cleanup"]["skipped_locked_wires"], json!([ids[1]]));
+    let cleaned =
+        body(&call(&mut server, "execute", json!({"command":clean,"params":{"items":items,"expected_revision":locked["revision"]},"inspect":false})));
+    assert_eq!(cleaned["wire_cleanup"]["skipped_locked_wires"], json!([ids[1]]));
+    let after = body(&call(&mut server, "inspect_project", json!({})));
+    assert_eq!(after["project"]["schematic"]["wires"][0]["bends"], json!([]));
+    assert_eq!(after["project"]["schematic"]["wires"][1], locked["project"]["schematic"]["wires"][1]);
+    let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
+    assert_eq!(undone["project"], locked["project"]);
 }
 
 /// MCP discovers the wire slice, break and segment deletion through the shared catalog and runs
@@ -5336,4 +5383,46 @@ fn describe_commands_marks_read_only_refusals_and_matches_describe_command() {
             }
         }
     }
+}
+
+#[test]
+fn preview_pin_table_composed_number_and_guessed_columns_over_mcp() {
+    let mut s = server();
+    let initial = body(&call(&mut s, "execute", json!({"command":"project.new","params":{}})));
+    let tsv = "Conn\tPin\tName\tBank\nA\t1\tGND\t0\nA\t2\tIO_1\t3\nB\t1\tGND\t0\n";
+
+    let auto = call(&mut s, "execute", json!({"command": "library.preview_pin_table", "params": {"text": tsv, "has_header": true}}));
+    assert_ne!(auto["isError"], true, "{auto}");
+    let auto_body = body(&auto);
+    assert_eq!(auto_body["mapping"]["unit"], Value::Null);
+    assert_eq!(
+        auto_body["guessed_columns"],
+        json!({
+            "number": {"column": 1, "header": "Pin"},
+            "name": {"column": 2, "header": "Name"},
+        })
+    );
+
+    let composed = call(
+        &mut s,
+        "execute",
+        json!({
+            "command": "library.preview_pin_table",
+            "params": {
+                "text": tsv,
+                "has_header": true,
+                "mapping": {"number": [0, 1], "number_separator": "-", "name": 2}
+            }
+        }),
+    );
+    assert_ne!(composed["isError"], true, "{composed}");
+    let composed_body = body(&composed);
+    assert_eq!(composed_body["can_accept"], true);
+    assert_eq!(composed_body["findings"], json!([]));
+    assert_eq!(composed_body["guessed_columns"], json!({}));
+    assert_eq!(composed_body["mapping"]["number"], json!([0, 1]));
+    assert_eq!(composed_body["mapping"]["number_separator"], "-");
+    assert_eq!(composed_body["rows"][0]["number"], "A-1");
+    assert_eq!(composed_body["rows"][2]["number"], "B-1");
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), initial);
 }
