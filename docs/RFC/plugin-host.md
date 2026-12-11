@@ -117,8 +117,10 @@ use outside tests); a later `file` group would get its own grants, never the cal
    (the runtime's `failed` slot, [`native.rs` L336-L343][native-fail]).
 3. A guest error, trap, cancel, exhausted fuel, memory, host calls or deadline, or invalid result
    JSON rolls back ([`native.rs` L1240-L1262][native-commit]): project, revision and history stay as they were.
-4. A human edit, a save or a live library catalog change during the run fails adoption with
-   `stale_revision` (section 3): the project is unchanged; the run is never repeated on the UI thread.
+4. A human edit, a live library catalog change or a save that replaces the snapshot during the run
+   fails adoption with `stale_revision` (section 3): the project is unchanged; the run is never
+   repeated on the UI thread. A save that changes nothing returns and keeps the same `Arc`
+   (`crates/storage/src/layout.rs:55-56`, `lib.rs:5934-5935`), so the run is still adopted.
 5. Runs execute off the UI thread; only the adoption touches the live session.
 6. Reads never add history: a run whose scratch revision did not move commits nothing; review
    tokens and ERC reports die with the scratch, and library source loads are not in the catalog.
@@ -174,8 +176,9 @@ Each is a focused pull request after this note is reviewed.
 1. **Dependency:** the two crates at the agreed revision, the `plugins` feature, ATTRIBUTION.md,
    `cargo deny` clean, the web build unchanged.
 2. **Adapter and transaction,** tested from Rust with no guest: two edits make one Undo/Redo step,
-   a refused command poisons, an edit or save meanwhile gives `stale_revision`, cancel changes
-   nothing, a read-only scope refuses edits, reads add no history, recovery hears an adoption once.
+   a refused command poisons, an edit or a snapshot-replacing save meanwhile gives `stale_revision`,
+   a save that keeps the snapshot `Arc` still adopts, cancel changes nothing, a read-only scope
+   refuses edits, reads add no history, recovery hears an adoption once.
 3. **Proof tool:** `plugin.inspect` and `plugin.run` over MCP, the CLI and the live editor, with
    original fixture components (one read, one two-edit run; exhaustion, trap, forbidden call,
    stale hash, cancel). SolidCraft's fixtures are a model, not copied.
