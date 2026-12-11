@@ -5365,3 +5365,56 @@ fn preview_pin_table_composed_number_and_guessed_columns_over_mcp() {
     assert_eq!(composed_body["rows"][2]["number"], "B-1");
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), initial);
 }
+
+/// The schematic-to-PCB guide is a Markdown resource that `initialize` points to. Every command
+/// it names is in the engine catalog, so a renamed or removed command fails here. Its
+/// `describe_commands` calls describe exactly those commands, each command once, and every reply
+/// fits the tool output budget of clients that cannot open long results (#636).
+#[test]
+fn workflow_guide_names_catalog_commands_that_its_bounded_describe_calls_fetch() {
+    let uri = "pcbcraft://guides/schematic-to-pcb";
+    let mut s = server();
+    let init = rpc(&mut s, "initialize", json!({"protocolVersion": crate::PROTOCOL_VERSION}));
+    assert!(init["result"]["instructions"].as_str().unwrap().contains(uri), "{init}");
+    let listed = rpc(&mut s, "resources/list", json!({}));
+    let entry = listed["result"]["resources"].as_array().unwrap().iter().find(|r| r["uri"] == uri).cloned();
+    assert_eq!(entry.map(|r| r["mimeType"].clone()), Some(json!("text/markdown")), "{listed}");
+
+    let read = rpc(&mut s, "resources/read", json!({"uri": uri}));
+    assert_eq!(read["result"]["contents"][0]["uri"], uri, "{read}");
+    assert_eq!(read["result"]["contents"][0]["mimeType"], "text/markdown");
+    let guide = read["result"]["contents"][0]["text"].as_str().unwrap();
+    for topic in ["part", "wir", "footprint", "board", "rout", "check"] {
+        assert!(guide.to_lowercase().contains(topic), "guide covers {topic}: {guide}");
+    }
+
+    let is_command = |span: &&str| span.split_once('.').is_some_and(|(ns, name)| !ns.is_empty() && !name.is_empty() && !span.contains(' '));
+    let named: Vec<&str> = guide.split('`').skip(1).step_by(2).filter(is_command).collect();
+    assert!(named.len() >= 10, "{guide}");
+    for id in &named {
+        assert!(pcbcraft_engine::command(id).is_some(), "the guide names `{id}`, which the catalog lacks");
+    }
+
+    let calls: Vec<Value> =
+        guide.lines().filter_map(|line| line.strip_prefix("describe_commands ")).map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert!(!calls.is_empty(), "{guide}");
+    let mut fetched = Vec::new();
+    for arguments in calls {
+        let batch: Vec<String> = arguments["commands"].as_array().unwrap().iter().map(|id| id.as_str().unwrap().to_owned()).collect();
+        assert!(batch.len() <= crate::MAX_DESCRIBE_COMMANDS);
+        let described = call(&mut s, "describe_commands", arguments);
+        assert_ne!(described["isError"], true, "{described}");
+        let chars: usize = described["content"].as_array().unwrap().iter().map(|part| part["text"].as_str().unwrap().chars().count()).sum();
+        assert!(chars <= crate::COMPACT_LIST_BUDGET, "{batch:?} reply holds {chars} characters");
+        for (id, entry) in batch.iter().zip(body(&described).as_array().unwrap()) {
+            assert_eq!(entry["id"], id.as_str());
+            assert!(entry.get("error").is_none() && entry["params"].is_object(), "{entry}");
+        }
+        fetched.extend(batch);
+    }
+    let mut unique: Vec<String> = named.iter().map(|id| (*id).to_owned()).collect();
+    unique.sort_unstable();
+    unique.dedup();
+    fetched.sort_unstable();
+    assert_eq!(fetched, unique, "the calls fetch exactly the commands the guide names, each once");
+}

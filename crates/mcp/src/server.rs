@@ -17,6 +17,7 @@ use pcbcraft_engine::error_codes::ErrorCode;
 use crate::timing::{CallRecord, CallStart, PhaseDetails, SessionKind, duration_ns, elapsed_ns};
 use crate::{
     Failure,
+    guide::{WORKFLOW_GUIDE_URI, workflow_guide},
     timing::TimingSink,
     tools::{call_tool, check_arguments, failure, tool_definitions},
 };
@@ -46,7 +47,7 @@ const MAX_LINE: usize = 16 << 20;
 
 /// What every MCP client is told at `initialize`.
 const INSTRUCTIONS: &str = "PCBCraft is an electronics design app, and these tools drive it through the same commands its menus run. \
-`list_commands` shows what exists. Set `detail` to false when browsing the whole catalog, use `describe_commands` in small batches to fetch full summaries and parameters for several commands in one call, or `describe_command` for a single command. `execute` runs a command and `inspect_project` shows the result. Changes are undoable with `edit.undo`. \
+`list_commands` shows what exists. Set `detail` to false when browsing the whole catalog, use `describe_commands` in small batches to fetch full summaries and parameters for several commands in one call, or `describe_command` for a single command. For a schematic-to-PCB design, read the `pcbcraft://guides/schematic-to-pcb` resource first: it names the usual commands of each step and gives the `describe_commands` calls that fetch them. `execute` runs a command and `inspect_project` shows the result. Changes are undoable with `edit.undo`. \
 Project files are never edited directly. Inspect the project to read its current revision before making an edit. \
 With a live editor, view., window., arrangement., app. and file. commands change its views, windows, arrangements and settings without editing the project; \
 `inspect_editor` gives the view and window IDs they take. With a live editor, unless the user requests otherwise, keep the area you are editing visible \
@@ -408,14 +409,14 @@ impl Server {
                 }
                 Ok(call_tool(self.backend.as_mut(), name, &args, None))
             }
-            "resources/list" => Ok(json!({"resources": [
-                {"uri": "pcbcraft://project", "name": "Open project", "description": "The project's state", "mimeType": "application/json"},
-                {"uri": "pcbcraft://commands", "name": "Command catalog", "description": "Every command with its parameters", "mimeType": "application/json"},
-            ]})),
+            "resources/list" => Ok(resource_list()),
             "resources/templates/list" => Ok(json!({"resourceTemplates": []})),
             "prompts/list" => Ok(json!({"prompts": []})),
             "resources/read" => {
                 let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+                if uri == WORKFLOW_GUIDE_URI {
+                    return Ok(workflow_guide_contents());
+                }
                 let v = match uri {
                     "pcbcraft://project" => self.backend.call("project.inspect", json!({})),
                     "pcbcraft://commands" => self.backend.call("engine.commands", json!({})),
@@ -814,10 +815,7 @@ impl Server {
             }
             "resources/list" => {
                 let started = Instant::now();
-                let value = json!({"resources": [
-                    {"uri": "pcbcraft://project", "name": "Open project", "description": "The project's state", "mimeType": "application/json"},
-                    {"uri": "pcbcraft://commands", "name": "Command catalog", "description": "Every command with its parameters", "mimeType": "application/json"},
-                ]});
+                let value = resource_list();
                 details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(started));
                 Ok((value, true))
             }
@@ -836,6 +834,13 @@ impl Server {
             "resources/read" => {
                 let dispatch_start = Instant::now();
                 let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+                if uri == WORKFLOW_GUIDE_URI {
+                    details.check_args_ns = details.check_args_ns.saturating_add(elapsed_ns(dispatch_start));
+                    let format_start = Instant::now();
+                    let value = workflow_guide_contents();
+                    details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(format_start));
+                    return Ok((value, true));
+                }
                 let backend_method = match uri {
                     "pcbcraft://project" => "project.inspect",
                     "pcbcraft://commands" => "engine.commands",
@@ -862,6 +867,21 @@ impl Server {
             _ => Err((METHOD_NOT_FOUND, format!("method `{method}` not found"))),
         }
     }
+}
+
+/// The resources `resources/list` offers: the project, the command catalog and the
+/// schematic-to-PCB guide.
+fn resource_list() -> Value {
+    json!({"resources": [
+        {"uri": "pcbcraft://project", "name": "Open project", "description": "The project's state", "mimeType": "application/json"},
+        {"uri": "pcbcraft://commands", "name": "Command catalog", "description": "Every command with its parameters", "mimeType": "application/json"},
+        {"uri": WORKFLOW_GUIDE_URI, "name": "Schematic to PCB guide", "description": "The usual commands for each step of a small design, and the describe_commands calls that fetch them", "mimeType": "text/markdown"},
+    ]})
+}
+
+/// The `resources/read` reply for the schematic-to-PCB guide, which needs no backend call.
+fn workflow_guide_contents() -> Value {
+    json!({"contents": [{"uri": WORKFLOW_GUIDE_URI, "mimeType": "text/markdown", "text": workflow_guide()}]})
 }
 
 /// Inspect raw wire JSON for duplicate remap or electrical intent keys.

@@ -50,6 +50,15 @@ the same `"allowed": false` annotations and API/scope metadata, and reports
 unknown, headless-only or live-only IDs per entry (`{"id", "error"}`) without
 failing unrelated valid IDs.
 
+For a new design, the MCP resource `pcbcraft://guides/schematic-to-pcb` is a short
+Markdown guide from parts to a checked board: placing parts, wiring, footprint
+assignment, board setup, the board update, placement, routing and checks. Each step
+names its usual commands, and the guide ends with the `describe_commands` calls that
+fetch their parameters: as few calls as keep each reply within the 40,000-character
+list budget. The server instructions and the built-in Assistant instructions point
+agents to it. Its command IDs come from the engine catalog, and a test fails if one
+of them is renamed or removed.
+
 Projects from the previous split layout can be copied into the current format
 with `pcbcraft-cli convert SOURCE DESTINATION` before starting MCP. A `.pc`
 destination creates a ZIP; other destinations create a new working folder. See
