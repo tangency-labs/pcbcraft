@@ -667,8 +667,11 @@ fn stitch_groups_coexist_with_curved_drawings() {
         .id;
     let arc = json!({"edge": 0, "center": {"x_nm": 0, "y_nm": 0}, "direction": "clockwise"});
     let points = json!([{"x_nm": 5_000_000, "y_nm": 0}, {"x_nm": 0, "y_nm": 5_000_000}]);
-    s.apply(crate::ADD_DRAWING, &json!({"layer": silk, "points": points, "arcs": [arc], "closed": false, "expected_revision": s.revision()}))
-        .unwrap();
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({"layer": silk, "points": points, "arcs": [arc], "closed": false, "stroke_nm": 150_000, "expected_revision": s.revision()}),
+    )
+    .unwrap();
     let has_arcs = |project: &crate::Project| project.board.drawings.as_ref().is_some_and(|data| data.items.iter().any(|item| !item.arcs.is_empty()));
     let stored_arcs = |board: &Value| board["graphics"]["items"].as_array().unwrap().iter().find_map(|item| item.get("arcs").cloned()).unwrap();
 
