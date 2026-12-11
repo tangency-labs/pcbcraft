@@ -866,7 +866,7 @@ fn prepared_group_edits_are_bounded_and_refused_when_stale() {
     assert_eq!(session.prepare_matching_group_edit(CREATE, &args).err(), Some(CommandError::StaleRevision { current: revision }));
 }
 
-/// A board with authored matching groups and ordinary reference intent saves under format 72,
+/// A board with authored matching groups and ordinary reference intent saves under format 83,
 /// whose vocabulary carries both feature kinds, and reopens byte-identically; clearing the
 /// intent restores the exact groups-only format-71 bytes. Format 71 itself stays as #978
 /// shipped it, so a groups-only board never references the new records.
@@ -903,7 +903,7 @@ fn groups_plus_reference_intent_round_trip_on_one_header() {
 }
 
 /// A board whose reference intent carries an exact lineage review and authored matching groups
-/// saves under format 73 and reopens with both records intact; format 71 still refuses the
+/// saves under format 84 and reopens with both records intact; format 71 still refuses the
 /// reference fields outright.
 #[test]
 fn groups_plus_exact_lineage_round_trip_on_one_header() {

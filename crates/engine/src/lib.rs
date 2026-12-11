@@ -1719,8 +1719,8 @@ pub struct Command {
 impl Command {
     /// Describe the command and its required inputs for discovery by MCP clients. Sheet-scoped
     /// commands gain an optional `sheet`. Connected reshape flags describe which drag mode accepts them.
-    /// `schematic.set_no_connect` publishes a top-level `oneOf` so exactly one of `target` and
-    /// `targets` is given, the same rule its handler enforces.
+    /// `schematic.set_no_connect` and `pcb.check_reference_copper` publish a top-level `oneOf`
+    /// so exactly one of their exclusive inputs is given, the same rule their handlers enforce.
     pub fn to_json(&self) -> Value {
         json!({"id": self.id, "title": self.title, "summary": self.summary, "params": self.parameter_schema(None)})
     }
@@ -1773,6 +1773,10 @@ impl Command {
         }
         if self.id == no_connect::SET {
             schema["oneOf"] = json!([{"required":["target"]}, {"required":["targets"]}]);
+        }
+        if self.id == board::reference_check::CHECK {
+            // Exactly one selection source: a saved profile or explicit manual references.
+            schema["oneOf"] = json!([{"required":["profile"]}, {"required":["references"]}]);
         }
         if self.id == board::fabrication::review::connectivity::CHECK_CONNECTIVITY {
             schema["oneOf"] = json!([{"required":["package"]}, {"required":["files"]}]);
@@ -8411,6 +8415,9 @@ impl Session {
         Self::needs_board_size_check_for(source, project, true)
     }
 
+    /// Decide whether a changed board needs the native byte-size check. Beyond routed copper,
+    /// package mapping, test points and relations, nonempty reference intent also triggers the
+    /// check: the persisted `reference_intent` object changes board bytes without any copper.
     fn needs_board_size_check_for(source: Option<&Project>, project: &Project, relations: bool) -> bool {
         source.is_none_or(|previous| !Arc::ptr_eq(&previous.board, &project.board))
             && (!project.board.tracks.is_empty()

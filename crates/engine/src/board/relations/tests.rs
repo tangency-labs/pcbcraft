@@ -1877,8 +1877,9 @@ fn a_eco_compat_exact_base_command_contracts() {
     }
     let changes = crate::command_api::compare_snapshots(&base, &current).unwrap();
     assert!(!changes.is_empty());
-    // The zone layer selectors (#1062) raised the API version from the retained base's 2.
-    assert_eq!((base["command_api_version"].as_u64(), current["command_api_version"].as_u64()), (Some(2), Some(3)));
+    // The zone layer selectors (#1062) raised the API version from the retained base's 2, and
+    // the check command's exclusive-selection oneOf raised it again to 4.
+    assert_eq!((base["command_api_version"].as_u64(), current["command_api_version"].as_u64()), (Some(2), Some(4)));
     for (name, prior) in base["commands"].as_object().unwrap() {
         let mut now = current["commands"][name].clone();
         if name.as_str() == crate::ADD_TRACKS {

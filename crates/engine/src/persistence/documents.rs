@@ -4321,6 +4321,11 @@ impl BoardHeaderSteps {
 
 /// Emit the optional board fields after accepted history and before matching groups and the
 /// streamed arrays.
+/// Write the optional board records that follow the streamed arrays. The sticky
+/// pad-override compatibility marker is emitted only when it is set, no override records
+/// remain to restore it from, and the reference-intent headers 83 or 84 hide the format-60
+/// slot it would otherwise occupy; the reader restores the flag from that record so a
+/// flagged board keeps its exact /60 bytes after clearing the intent.
 fn board_metadata_tail(bytes: &mut impl Write, project: &Project) -> Result<(), String> {
     let board = &project.board;
     // The sticky pad-override compatibility marker picks format 60 on its own, but the

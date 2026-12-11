@@ -699,6 +699,18 @@ fn surviving_uuid_requires_explicit_per_binding_reaffirmation() {
     assert_eq!(pair(&split), (Split, Split));
     let split_bytes = encode_documents(split.clone()).unwrap();
     assert_eq!(split_bytes[&board_path], before[&board_path], "an electrical edit does not rewrite board intent");
+    // A layer-only move that keeps the binding's net UUID does not reaffirm the split: the
+    // saved review stays, so the copper check keeps reporting the review state.
+    {
+        let mut moved = intent.clone();
+        let other = if json!(moved["profiles"][0]["signals"][0]["below"]["layer"]) == json!(layers[1]) { layers[2] } else { layers[1] };
+        moved["profiles"][0]["signals"][0]["below"]["layer"] = json!(other);
+        edit(&mut s, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"reference_intent":moved}));
+        assert_eq!(pair(s.project().unwrap()), (Split, Split), "a layer move alone does not reaffirm a split net");
+        s.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &split), "undo returns to the split snapshot");
+    }
+
     let reopened = decode_documents(&split_bytes).unwrap();
     assert_eq!(pair(&reopened), (Split, Split));
     assert_eq!(encode_documents(reopened).unwrap(), split_bytes);

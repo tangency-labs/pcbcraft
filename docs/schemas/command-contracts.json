@@ -1,5 +1,5 @@
 {
-  "command_api_version": 3,
+  "command_api_version": 4,
   "commands": {
     "annotate.apply": {
       "params": {
@@ -9228,6 +9228,18 @@
     "pcb.check_reference_copper": {
       "params": {
         "additionalProperties": false,
+        "oneOf": [
+          {
+            "required": [
+              "profile"
+            ]
+          },
+          {
+            "required": [
+              "references"
+            ]
+          }
+        ],
         "properties": {
           "board": {
             "format": "uuid",
