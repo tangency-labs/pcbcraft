@@ -1274,7 +1274,8 @@ checked for required copper, outline and plated drill files. Select an open
 outline finding to center on an endpoint.
 
 The review uses the exported coordinates and checks that frame identifiers agree
-when present. The workspace is read-only. The manifest records
+when present. The workspace is read-only. Its bottom status bar names the project
+and shows errors and notices, as in Schematic and PCB Layout. The manifest records
 the generator version and file hashes. It cannot identify the source board
 revision or tell whether it matches a board currently open in the editor. The
 viewer supports PCBcraft’s bare-board exports, including round drill hits and

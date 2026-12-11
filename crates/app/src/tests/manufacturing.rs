@@ -209,3 +209,60 @@ fn output_setup_is_shared_and_generates_only_the_saved_selection() {
     assert_eq!(h.state().session.revision(), saved_revision);
     assert!(matches!(h.state().dialog, Dialog::None));
 }
+
+/// Manufacturing shows its notices and errors in the same bottom status bar as Schematic and
+/// PCB Layout, not in a label under the ribbon.
+#[test]
+fn manufacturing_messages_are_in_the_bottom_status_bar() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400.0, 900.0));
+    resistor_at_origin(&mut h);
+    let ctx = h.ctx.clone();
+    h.state_mut().place_manufacturing(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.state_mut().file_notice = Some("Undo through MCP".into());
+    h.run();
+    let notice = h.get_by_label("Undo through MCP").rect();
+    assert!(notice.top() > 900. - 48., "notice drawn at {notice:?}, not in the bottom status bar");
+    h.state_mut().message = Some("Manufacturing test error".into());
+    h.run();
+    let error = h.get_by_label("Manufacturing test error").rect();
+    assert!(error.top() > 900. - 48., "error drawn at {error:?}, not in the bottom status bar");
+    assert!(h.query_by_label("Undo through MCP").is_none(), "the error replaces the notice");
+}
+
+/// A project name as long as the status bar must not push the message out of view.
+#[test]
+fn a_long_project_name_does_not_hide_the_manufacturing_message() {
+    let mut h = harness();
+    h.set_size(egui::vec2(760.0, 560.0));
+    resistor_at_origin(&mut h);
+    h.state_mut().run("project.rename", &json!({"name":"A deliberately long project name that fills the status bar ".repeat(3).trim()}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let ctx = h.ctx.clone();
+    h.state_mut().place_manufacturing(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.state_mut().message = Some("Manufacturing test error".into());
+    h.run();
+    let error = h.get_by_label("Manufacturing test error").rect();
+    assert!(error.width() > 100. && error.right() <= 760., "the error stays visible in the bar: {error:?}");
+    let name = h.state().session.project().map(|project| project.name.clone()).unwrap();
+    let before = h.query_all_by_label(&name).count();
+    let in_bar = h.query_all_by_label(&name).find(|node| node.rect().top() > 560. - 48.).expect("the name is in the status bar");
+    in_bar.hover();
+    h.run();
+    h.run();
+    assert_eq!(h.query_all_by_label(&name).count(), before + 1, "the truncated name shows in full on hover");
+}
+
+/// A truncated status message shows its full text on hover even inside a disabled frame.
+#[test]
+fn a_disabled_status_message_still_shows_its_full_text_on_hover() {
+    const TEXT: &str = "A long notice that does not fit in the narrow status bar of a busy window";
+    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(120.0, 40.0)).build_ui(|ui| {
+        ui.add_enabled_ui(false, |ui| pcbcraft_chrome::shell::status_message(ui, None, Some(TEXT)));
+    });
+    h.run();
+    h.get_by_label(TEXT).hover();
+    h.run();
+    h.run();
+    assert_eq!(h.query_all_by_label(TEXT).count(), 2, "label plus its hover text");
+}
