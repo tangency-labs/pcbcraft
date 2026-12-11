@@ -618,11 +618,7 @@ fn merge_keeps_the_lock_of_moved_child_wires() {
     connect(&mut s, child, pin(&r2, "2"), pin(&r3, "1"));
     let ids: Vec<String> = s.project().unwrap().for_sheet(child).unwrap().wires().iter().map(Wire::id).collect();
     assert_eq!(ids.len(), 2, "{ids:?}");
-    apply(
-        &mut s,
-        crate::wire::lock::SET_WIRES_LOCKED,
-        json!({"sheet":child.id(),"items":{"symbols":[],"wires":[&ids[0]]},"locked":true}),
-    );
+    apply(&mut s, crate::wire::lock::SET_WIRES_LOCKED, json!({"sheet":child.id(),"items":{"symbols":[],"wires":[&ids[0]]},"locked":true}));
 
     apply(&mut s, MERGE, json!({"sheet":child.id()}));
     let locks = |project: &Project| -> Vec<(String, bool)> {
