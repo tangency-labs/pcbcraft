@@ -225,6 +225,36 @@ fn the_sign_across_a_45_degree_edge_does_not_depend_on_end_rounding() {
     }
 }
 
+/// Two parallel pads turned 45 degrees measure the gap between their edges with one sign when the
+/// pads grow by a nanometre, in either pick order.
+#[test]
+fn a_gap_between_parallel_pads_at_45_degrees_keeps_its_sign_for_a_one_nanometre_size_change() {
+    let mut s = fixture(false);
+    turn(&mut s, 0, 45);
+    turn(&mut s, 1, 45);
+    for (first, second) in [(Side::Right, Side::Left), (Side::Left, Side::Right)] {
+        let mut signs = Vec::new();
+        for extra in 0..40 {
+            let p = with_pad(s.project().unwrap(), |pad| {
+                (pad.shape, pad.width_nm, pad.height_nm, pad.corner_radius_nm, pad.rotation) =
+                    (PadShape::Rectangle, 1_000_000 + extra, 1_000_000 + extra, 0, 0);
+            });
+            let resolver = catalog::Resolver::new(&p);
+            let edge = |fp: usize, side: Side| {
+                catalog::features(&p, &p.board.footprints()[fp])
+                    .into_iter()
+                    .find(|(r, _)| matches!(r, Reference::PadEdge { pad, side: s, .. } if pad == "1" && *s == side))
+                    .unwrap()
+                    .0
+            };
+            let measured = catalog::measure(&resolver, Kind::Gap, &[edge(0, first), edge(1, second)]);
+            let Some(Measure::Perpendicular { signed_nm, .. }) = measured else { panic!("{first:?} {extra}: {measured:?}") };
+            signs.push(signed_nm.signum());
+        }
+        assert!(signs.iter().all(|sign| *sign != 0 && *sign == signs[0]), "{first:?}: {signs:?}");
+    }
+}
+
 /// A perpendicular distance between two valid placements can exceed the axis limit by the
 /// diagonal of the witness envelope; it adds, saves and reopens.
 #[test]
