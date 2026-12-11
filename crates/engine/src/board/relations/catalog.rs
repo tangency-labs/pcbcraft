@@ -127,8 +127,9 @@ fn courtyard<'a>(board: &'a Board, fp: &Footprint) -> Option<(usize, &'a Graphic
 
 /// Select the pad-local side and trim its endpoints by the corner radius along the side, to the
 /// finite straight flat. Axis sides trim exactly; slanted sides round the trimmed ends to whole
-/// nanometres. A side no longer than both radii has no flat.
-fn segment(corners: [Point; 4], side: Side, radius: i64) -> Option<Witness> {
+/// nanometres. A side no longer than both radii has no flat: that is decided on the unturned
+/// `width` and `height`, never on the rounded length of a turned side.
+fn segment(corners: [Point; 4], side: Side, radius: i64, (width, height): (i64, i64)) -> Option<Witness> {
     let (a, b) = match side {
         Side::Left => (corners[0], corners[3]),
         Side::Right => (corners[1], corners[2]),
@@ -137,16 +138,22 @@ fn segment(corners: [Point; 4], side: Side, radius: i64) -> Option<Witness> {
     };
     let (dx, dy) = ((b.x_nm - a.x_nm) as f64, (b.y_nm - a.y_nm) as f64);
     let length = dx.hypot(dy);
-    if length <= 2. * radius as f64 {
+    let local = match side {
+        Side::Left | Side::Right => height,
+        Side::Top | Side::Bottom => width,
+    };
+    if local <= 2 * radius || length == 0. {
         return None;
     }
     let (x, y) = ((dx * radius as f64 / length).round() as i64, (dy * radius as f64 / length).round() as i64);
-    Some(Witness::Segment { a: Point { x_nm: a.x_nm + x, y_nm: a.y_nm + y }, b: Point { x_nm: b.x_nm - x, y_nm: b.y_nm - y } })
+    let (a, b) = (Point { x_nm: a.x_nm + x, y_nm: a.y_nm + y }, Point { x_nm: b.x_nm - x, y_nm: b.y_nm - y });
+    (a != b).then_some(Witness::Segment { a, b })
 }
 
 /// Project the one effective land once; catalog enumeration and individual picks share eligibility.
 struct PadOutline {
     corners: [Point; 4],
+    size: (i64, i64),
     rectangle: bool,
     edge_radius: i64,
 }
@@ -160,6 +167,7 @@ impl PadOutline {
         }
         Some(Self {
             corners: rectangle_points(fp, center, land.width_nm, land.height_nm, land.rotation),
+            size: (land.width_nm, land.height_nm),
             rectangle,
             edge_radius: land.corner_radius_nm,
         })
@@ -176,7 +184,7 @@ impl PadOutline {
     }
 
     fn edge(&self, side: Side) -> Option<Witness> {
-        segment(self.corners, side, self.edge_radius)
+        segment(self.corners, side, self.edge_radius, self.size)
     }
 }
 
@@ -200,7 +208,12 @@ pub(super) fn resolve(resolver: &Resolver<'_>, reference: &Reference) -> Option<
             if *rect != index {
                 return None;
             }
-            segment(rectangle_points(fp, graphic.center, graphic.width_nm, graphic.height_nm, graphic.rotation), *side, 0)
+            segment(
+                rectangle_points(fp, graphic.center, graphic.width_nm, graphic.height_nm, graphic.rotation),
+                *side,
+                0,
+                (graphic.width_nm, graphic.height_nm),
+            )
         }
         Reference::BoardOrigin {} => None,
     }
@@ -233,7 +246,7 @@ pub(super) fn features(project: &Project, fp: &Footprint) -> Vec<(Reference, Wit
     if let Some((rect, graphic)) = courtyard(board, fp) {
         let corners = rectangle_points(fp, graphic.center, graphic.width_nm, graphic.height_nm, graphic.rotation);
         for side in sides {
-            if let Some(w) = segment(corners, side, 0) {
+            if let Some(w) = segment(corners, side, 0, (graphic.width_nm, graphic.height_nm)) {
                 features.push((Reference::CourtyardEdge { fp: id, def: def.clone(), rect, side }, w));
             }
         }
@@ -270,12 +283,15 @@ pub(super) fn parallel(first: Witness, second: Witness) -> bool {
 /// Measure across a slanted edge: second pick minus first along the edge's unit normal, rounded
 /// to whole nanometres. Of the two normals, the one with a positive x + y is used (on a tie, the
 /// one with a positive y), so the sign follows the axis rule of a near-vertical edge (+x) and a
-/// near-horizontal one (+y). An edge pick contributes its first end; for parallel edges any point
-/// of the second edge gives the same distance.
+/// near-horizontal one (+y). An edge at 45 degrees within the rounding of its ends is a tie, so
+/// one nanometre of end rounding never reverses the sign. An edge pick contributes its first end;
+/// for parallel edges any point of the second edge gives the same distance.
 fn perpendicular(edge: Witness, witnesses: [Witness; 2]) -> Option<Measure> {
     let Witness::Segment { a, b } = edge else { return None };
     let (dx, dy) = (b.x_nm - a.x_nm, b.y_nm - a.y_nm);
-    let sign = if dy != dx { (dy - dx).signum() } else { -dx.signum() };
+    // shortcut: the ends round by under a nanometre each, so a 4 nm slack covers the corners and the
+    // trimmed ends; whole-degree turns keep any other edge of a real land far outside it.
+    let sign = if (dy - dx).abs() > 4 { (dy - dx).signum() } else { -dx.signum() };
     let length = (dx as f64).hypot(dy as f64);
     if sign == 0 || length == 0. {
         return None;

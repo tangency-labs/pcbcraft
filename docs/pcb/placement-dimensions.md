@@ -8,16 +8,22 @@ measures. `pcb.relations` lists each one with its live measure.
 ## Slanted edges
 
 A footprint or pad turned by any whole degree offers its pad and courtyard
-edges, not only at quarter turns. A point-to-edge (`point_edge`) or
-edge-to-edge (`gap`) dimension on a slanted edge measures the signed
-perpendicular distance, rounded to whole nanometres. `pcb.relations` reports it
+edges, not only at quarter turns. Pad edges come from rectangle and rounded
+rectangle pads (a rounded pad offers the straight part of each side, and none
+when a side has no straight part). Round, oval and polygon pads offer none.
+Courtyard edges come from a courtyard drawn as one rectangle with no courtyard
+artwork. A point-to-edge (`point_edge`) or edge-to-edge (`gap`) dimension on a
+slanted edge measures the signed perpendicular distance, rounded to whole
+nanometres. `pcb.relations` reports it
 as `{"kind": "perpendicular", "signed_nm": N, "witnesses": [...]}`. On an edge
 along a board axis the measure stays a `projection` on `x` or `y`.
 
 - The sign is second pick minus first along the edge normal whose x + y is
-  positive (on a 45-degree tie, the one with a positive y). A near-vertical
-  edge therefore measures along +x and a near-horizontal edge along +y, as the
-  axis edges do. An edge-to-edge dimension uses the normal of its first edge.
+  positive (on a 45-degree tie, the one with a positive y). An edge whose
+  whole-nanometre ends put it within a few nanometres of 45 degrees counts as a
+  tie, so rounding never reverses the sign. A near-vertical edge therefore
+  measures along +x and a near-horizontal edge along +y, as the axis edges do.
+  An edge-to-edge dimension uses the normal of its first edge.
 - An edge-to-edge dimension needs parallel edges. A turn that takes one edge
   out of parallel loses the dimension, and a new one between edges that are not
   parallel is refused (`lost_reference`).
@@ -86,8 +92,9 @@ moves, locks and DRC are unchanged.
 
 ## Storage
 
-A board with a driving dimension saves as board format `pcbcraft-board/80`, or
-`pcbcraft-board/82` when a zone also sets an unconnected-island area limit.
-Boards with reference dimensions only keep their earlier format and bytes. A
-board where a dimension stores a slanted edge saves as `pcbcraft-board/83`. See
+A board where a dimension stores a slanted edge saves as `pcbcraft-board/83`,
+even when it also has a driving dimension. Otherwise a board with a driving
+dimension saves as board format `pcbcraft-board/80`, or `pcbcraft-board/82`
+when a zone also sets an unconnected-island area limit.
+Boards with reference dimensions only keep their earlier format and bytes. See
 [native project storage](../formats/native-project-storage.md#reference-only-board-relations).

@@ -1,12 +1,19 @@
 //! Point-to-edge and edge-to-edge dimensions on slanted edges: a signed perpendicular distance
 //! that only measures, saved as its own board format.
 
-use super::{commands::*, tests::*};
+use super::{
+    Kind, Reference, Side,
+    catalog::{self, Measure},
+    commands::*,
+    tests::*,
+};
 use crate::{
     Session,
+    board::definition::PadShape,
     persistence::{decode_documents, encode_documents, test_board_path},
 };
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 /// Turn one placement in place through the native transform command.
 fn turn(s: &mut Session, index: usize, rotation: u16) {
@@ -157,4 +164,91 @@ fn a_slanted_edge_witness_saves_as_its_own_board_format() {
     let error = decode_documents(&axis_only).err().unwrap();
     assert!(error.contains("format 83 requires"), "{error}");
     assert!(row(&mut s, &square)["measure"]["kind"] == "projection");
+}
+
+/// Replace the shape of pad 1 on the first footprint of a copy of the project.
+fn with_pad(project: &crate::Project, edit: impl FnOnce(&mut crate::board::definition::RectPad)) -> crate::Project {
+    let mut p = project.clone();
+    let board = Arc::make_mut(&mut p.board);
+    let key = board.footprints[0].key().unwrap();
+    edit(&mut Arc::make_mut(board.definitions.get_mut(&key).unwrap()).pads[0]);
+    p
+}
+
+/// How many edges the catalog offers for pad 1 of the first footprint.
+fn offered_edges(p: &crate::Project) -> usize {
+    catalog::features(p, &p.board.footprints()[0]).iter().filter(|(r, _)| matches!(r, Reference::PadEdge { pad, .. } if pad == "1")).count()
+}
+
+/// A rounded square whose side is twice its corner radius has no straight part at any whole-degree
+/// turn, so no edge is offered; a side with a flat keeps all four at every turn.
+#[test]
+fn a_rounded_square_without_a_flat_offers_no_edge_at_any_turn() {
+    let s = fixture(false);
+    for turn in 0..360 {
+        for (radius_nm, edges) in [(617_284, 0), (100_000, 4)] {
+            let p = with_pad(s.project().unwrap(), |pad| {
+                (pad.shape, pad.width_nm, pad.height_nm, pad.corner_radius_nm, pad.rotation) =
+                    (PadShape::RoundedRectangle, 1_234_568, 1_234_568, radius_nm, turn);
+            });
+            assert_eq!(offered_edges(&p), edges, "turn {turn} radius {radius_nm}");
+        }
+    }
+}
+
+/// A physically 45-degree edge measures with one sign however its whole-nanometre ends round.
+#[test]
+fn the_sign_across_a_45_degree_edge_does_not_depend_on_end_rounding() {
+    let s = fixture(false);
+    for turn in [45, 135, 225, 315] {
+        for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
+            let mut signs = Vec::new();
+            for extra in 0..40 {
+                let p = with_pad(s.project().unwrap(), |pad| {
+                    (pad.shape, pad.width_nm, pad.height_nm, pad.corner_radius_nm, pad.rotation) =
+                        (PadShape::Rectangle, 1_000_000 + extra, 1_000_000 + extra, 0, turn);
+                });
+                let features = catalog::features(&p, &p.board.footprints()[0]);
+                let find = |wanted: &dyn Fn(&Reference) -> bool| features.iter().find(|(r, _)| wanted(r)).unwrap().0.clone();
+                let point =
+                    catalog::features(&p, &p.board.footprints()[1]).into_iter().find(|(r, _)| matches!(r, Reference::Origin { .. })).unwrap().0;
+                let edge = find(&|r| matches!(r, Reference::PadEdge { pad, side: s, .. } if pad == "1" && *s == side));
+                let resolver = catalog::Resolver::new(&p);
+                let measured = catalog::measure(&resolver, Kind::PointEdge, &[point, edge]);
+                let Some(Measure::Perpendicular { signed_nm, .. }) = measured else {
+                    panic!("turn {turn} {side:?} width {extra}: not a perpendicular measure: {measured:?}")
+                };
+                signs.push(signed_nm.signum());
+            }
+            assert!(signs.iter().all(|sign| *sign != 0 && *sign == signs[0]), "turn {turn} {side:?}: {signs:?}");
+        }
+    }
+}
+
+/// A perpendicular distance between two valid placements can exceed the axis limit by the
+/// diagonal of the witness envelope; it adds, saves and reopens.
+#[test]
+fn a_perpendicular_distance_across_the_whole_envelope_adds_and_reopens() {
+    let mut s = fixture(false);
+    let mut p = s.project().unwrap().clone();
+    let board = Arc::make_mut(&mut p.board);
+    for (index, (x, y, rotation)) in [(-987_000_000, 987_000_000, 0), (987_000_000, -987_000_000, 45)].into_iter().enumerate() {
+        let f = &mut board.footprints[index];
+        (f.x_nm, f.y_nm, f.rotation, f.bottom) = (x, y, rotation, false);
+        let key = f.key().unwrap();
+        let pad = &mut Arc::make_mut(board.definitions.get_mut(&key).unwrap()).pads[0];
+        (pad.center, pad.shape, pad.width_nm, pad.height_nm, pad.corner_radius_nm, pad.rotation) =
+            (crate::schematic::Point { x_nm: 0, y_nm: 0 }, PadShape::Rectangle, 1_000_000, 1_000_000, 0, 0);
+    }
+    s.project = Some(Arc::new(p));
+    let point = pick(&mut s, 0, "pad.center", Some("1"));
+    for side in ["left", "right", "top", "bottom"] {
+        let edge = pad_edge(&mut s, 1, side);
+        add(&mut s, "point_edge", point.clone(), edge);
+    }
+    let rows = run(&mut s, LIST, json!({})).unwrap()["relations"].as_array().unwrap().clone();
+    let far = rows.iter().filter(|r| r["measure"]["signed_nm"].as_i64().unwrap().abs() > 2_774_600_000).count();
+    assert_eq!(far, 2, "two parallel edges lie beyond the axis limit: {rows:?}");
+    let saved = bytes(&s);
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
 }

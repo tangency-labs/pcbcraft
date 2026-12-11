@@ -23,6 +23,10 @@ use uuid::Uuid;
 pub(crate) const MAX_RELATIONS: usize = 2048;
 // Two rotations, a bounded local center and two half dimensions fit well inside this envelope.
 const MAX_WITNESS_NM: i64 = MAX_CENTER_NM + 4 * super::definition::MAX_OFFSET_NM;
+/// The farthest two witnesses can lie apart across a slanted edge: the diagonal of the witness
+/// envelope, `2 * sqrt(2) * MAX_WITNESS_NM`, rounded up. Axis distances and driving values keep
+/// `2 * MAX_WITNESS_NM`.
+const MAX_PERPENDICULAR_NM: i64 = 3 * MAX_WITNESS_NM;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -323,9 +327,10 @@ impl Relations {
             {
                 return Err("invalid board relation identity, picks, datum, label, state or display witness".into());
             }
+            let limit = if row.last_resolved.into_iter().any(Witness::slanted) { MAX_PERPENDICULAR_NM } else { 2 * MAX_WITNESS_NM };
             let valid_value = match row.kind {
                 Kind::AlignH | Kind::AlignV | Kind::Aligned => row.value.is_none() && row.side.is_none(),
-                _ => row.value.is_some_and(|v| (1..=2 * MAX_WITNESS_NM).contains(&v)) && matches!(row.side, Some(-1 | 1)),
+                _ => row.value.is_some_and(|v| (1..=limit).contains(&v)) && matches!(row.side, Some(-1 | 1)),
             };
             if !valid_value {
                 return Err("invalid board relation literal or side".into());
