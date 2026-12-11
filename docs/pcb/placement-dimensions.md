@@ -95,8 +95,10 @@ moves, locks and DRC are unchanged.
 ## Storage
 
 A board where a dimension stores a slanted edge saves as `pcbcraft-board/85`,
-even when it also has a driving dimension. Otherwise a board with a driving
-dimension saves as board format `pcbcraft-board/80`, or `pcbcraft-board/82`
-when a zone also sets an unconnected-island area limit.
+even when it also has a driving dimension, reference intent or exact lineage.
+Without a slanted edge, reference intent saves as `pcbcraft-board/83` (or
+`pcbcraft-board/84` with exact lineage), ahead of the driving formats. Otherwise a
+board with a driving dimension saves as board format `pcbcraft-board/80`, or
+`pcbcraft-board/82` when a zone also sets an unconnected-island area limit.
 Boards with reference dimensions only keep their earlier format and bytes. See
 [native project storage](../formats/native-project-storage.md#reference-only-board-relations).
