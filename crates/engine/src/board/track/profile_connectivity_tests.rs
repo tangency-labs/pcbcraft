@@ -320,10 +320,13 @@ fn an_arc_ending_at_its_own_via_connects_through_the_land() {
             "center":center,"start":VIA_AT,"end":point(PAD_AT.x_nm,PAD_AT.y_nm+1),"direction":"clockwise"
         }]}),
     );
+    // The end now sits one nanometer off the sweep circle. The authored cap is included in
+    // the material before the bore subtraction, so the arc still reaches the pad instead of
+    // refusing the whole report.
     let reply = session.execute(crate::board::via_nets::INSPECT_VIA_CONTACTS, &json!({"board":board,"vias":[via]})).unwrap();
     let row = &reply["vias"][0];
-    assert_eq!(row["connected_to_pad"], Value::Null);
-    assert!(row["geometry_error"].as_str().unwrap().contains("off-circle authored end cap"));
+    assert_eq!(row["connected_to_pad"], json!(true), "the off-circle end cap reaches the pad");
+    assert!(row.get("geometry_error").is_none());
 }
 
 /// A bottom track that overshoots the board edge still connects the pad and via inside its

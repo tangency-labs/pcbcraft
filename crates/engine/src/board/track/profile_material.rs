@@ -431,10 +431,18 @@ impl Candidate {
                     self.add_node(layer, fragment)?;
                     continue;
                 }
+                let mut sweep = geometry.stroke_regions(0.0).map_err(|error| format!("Cannot resolve {label} material: {error}"))?;
+                // The authored end cap is part of the copper: an endpoint a rounding step off
+                // the sweep circle still carries its cap, so include it before the bore
+                // subtraction exactly as the fill obstacle path treats it. The union only
+                // adds material, so an on-circle arc is unchanged.
                 if geometry.has_off_circle_end() {
-                    return Err(format!("Cannot subtract a through opening from {label} and preserve its off-circle authored end cap."));
+                    let end = geometry.end_point();
+                    let diameter = (2.0 * geometry.half_width()) as i64;
+                    let cap = Regions::circle([end.x_nm, end.y_nm], diameter).map_err(|error| format!("Cannot resolve {label} material: {error}"))?;
+                    sweep = sweep.boolean(&cap, Operation::Union).map_err(|error| format!("Cannot resolve {label} material: {error}"))?;
                 }
-                geometry.stroke_regions(0.0).map_err(|error| format!("Cannot resolve {label} material: {error}"))?
+                sweep
             } else {
                 planar_copper(&fragment).map_err(|error| format!("Cannot resolve {label} material: {error}"))?
             };
