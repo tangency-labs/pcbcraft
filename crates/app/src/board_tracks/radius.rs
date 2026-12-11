@@ -44,9 +44,9 @@ impl Radius {
         self.error = None;
     }
     /// Keep a circular guide selected after placement, continuing free-ended arcs.
-    pub(crate) fn placed(&mut self, source: ViewInput) {
+    pub(crate) fn placed(&mut self, source: ViewInput, continuation: Option<Point>) {
         if self.guided {
-            self.guide.placed(source);
+            self.guide.placed(source, continuation);
         } else {
             self.reset();
         }
@@ -54,14 +54,17 @@ impl Radius {
     pub(super) fn temporary(&self) -> bool {
         self.guided && self.guide.temporary
     }
+    /// Choose the nearest visible guide with room to preserve this route head and width.
     pub(super) fn auto_candidate(
         &mut self,
         input: Input<'_>,
         camera: &Camera,
         rect: Rect,
         pointer: Pos2,
+        head: Point,
+        width: i64,
     ) -> Option<pcbcraft_engine::board::circular_guide::Circle> {
-        self.guide.candidate(input, camera, rect, pointer, true)
+        self.guide.candidate(input, camera, rect, pointer, Some((head, width)))
     }
     pub(super) fn select_automatic(&mut self, source: ViewInput, layer: &str, circle: pcbcraft_engine::board::circular_guide::Circle) {
         self.guide.select(source, layer, circle);
@@ -70,6 +73,8 @@ impl Radius {
     pub(super) fn preserve_radius(&mut self, head: Point, width: i64) -> Result<(), String> {
         self.guide.preserve_radius(head, width)
     }
+    /// Numeric mode returns the arc preview end; guided mode returns its candidate landing.
+    /// Capture this endpoint with its requested edit; it does not prove publication.
     pub(super) fn landing(&self) -> Option<(String, Point)> {
         if self.guided { self.guide.landing() } else { Some((self.start.as_ref()?.1.clone(), self.preview.as_ref()?.end)) }
     }
@@ -216,8 +221,17 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         }
         return out;
     };
-    // Invalid text cannot reuse an older valid number for a placement.
+    // The panel may be closed and Escape may have cleared its error. Parse persisted text
+    // at the geometry boundary so an older valid number cannot authorize a new sweep.
+    state.radius.error = match units::parse_length(&state.radius.text, state.radius.unit) {
+        Ok(radius) if (1..=pcbcraft_engine::schematic::MAX_CENTER_NM).contains(&radius) => {
+            state.radius.radius_nm = radius;
+            None
+        }
+        _ => Some("Enter a positive radius.".into()),
+    };
     if state.radius.error.is_some() {
+        state.radius.preview = None;
         state.preparation.cancel();
         if clicked {
             out.error.clone_from(&state.radius.error);
@@ -248,7 +262,10 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         "start":start,"tangent":tangent,"toward":point,"radius_nm":spec.radius_nm,"width_nm":spec.width_nm,"clockwise":spec.clockwise});
     let sizes = (state.width_nm, state.via_diameter_nm, state.via_drill_nm);
     let command = Command::new(captured, radius_route::ROUTE_RADIUS, params);
-    if let Err(error) = state.preparation.request(command, Some(layer.to_owned()), sizes, clicked) {
+    let Some(landing) = state.radius.landing() else { return out };
+    if let Err(error) =
+        state.preparation.request_route(command, layer.to_owned(), sizes, clicked, preparation::RoutePublication { landing, continuation: None })
+    {
         out.error = Some(error.into());
     }
     out

@@ -994,11 +994,17 @@ impl PcbApp {
 
     /// Start the optional explicit-radius arc construction tool.
     pub(super) fn start_radius_route(&mut self) {
+        if self.views.active.board.tracks.committing() {
+            return;
+        }
         if self.views.active.workspace != Workspace::Board || self.views.active.board.editing_footprint() || !self.can_route() {
             return;
         }
-        self.start_route();
         let board = &mut self.views.active.board;
+        board.drawing.cancel();
+        board.zones.cancel();
+        board.measure.cancel();
+        board.tracks.cancel();
         board.tracks.tool = false;
         board.tracks.radius.active = true;
         board.tracks.radius.guided = false;

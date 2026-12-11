@@ -233,8 +233,9 @@ fn paint_reference_location(
 /// layer changes display priority for spanning lands without rebinding any geometry.
 /// Selection filters suppress picking and transform shortcuts, without hiding rendered geometry.
 /// Net highlighting shares derived connectivity keyed to the view's board/revision authority.
-/// Circular copper admits the Track tool through its validated route job, while other
-/// canvas gestures keep their ordinary circular-copper refusal.
+/// Circular copper supports ordinary selection, context actions and straight-track/via edits
+/// through validated commands; Track placement publishes only through the checked copper job.
+/// Unsupported transforms retain command-specific guards.
 /// Pad presses cannot start footprint/track drags; captured reference moves retain their
 /// ordinary source, enabled-input and focus checks while crossing pad copper.
 /// Eligible pad presses take priority over owner/track picks, and idle Shift+Space cycles
@@ -644,25 +645,29 @@ pub(super) fn show(
                 state.movement.request_drag(source, camera.snap(press, rect), items);
                 ui.ctx().request_repaint();
             } else if let Some(footprint) = picked {
-                state.drawing.select(None);
-                out.selection = Some(BTreeSet::from([footprint.id.clone()]));
-                let anchor = drag_origin.map_or(footprint.position, |p| camera.unsnapped(p, rect));
-                let draft = Draft {
-                    source,
-                    footprint: footprint.id.clone(),
-                    position: footprint.position,
-                    origin: footprint.position,
-                    anchor,
-                    rotation: footprint.rotation,
-                    bottom: footprint.bottom,
-                    drag: footprint_drag,
-                };
-                if moving || footprint_drag {
-                    state.draft = Some(draft);
-                } else if rotating {
-                    out.edit = Some(Draft { rotation: (draft.rotation + rotation) % 360, ..draft });
-                } else if flipping {
-                    out.edit = Some(Draft { bottom: !draft.bottom, ..draft });
+                if !project.arc_tracks().is_empty() {
+                    out.error = Some((source, "Footprint transforms on boards with circular tracks are not supported.".into()));
+                } else {
+                    state.drawing.select(None);
+                    out.selection = Some(BTreeSet::from([footprint.id.clone()]));
+                    let anchor = drag_origin.map_or(footprint.position, |p| camera.unsnapped(p, rect));
+                    let draft = Draft {
+                        source,
+                        footprint: footprint.id.clone(),
+                        position: footprint.position,
+                        origin: footprint.position,
+                        anchor,
+                        rotation: footprint.rotation,
+                        bottom: footprint.bottom,
+                        drag: footprint_drag,
+                    };
+                    if moving || footprint_drag {
+                        state.draft = Some(draft);
+                    } else if rotating {
+                        out.edit = Some(Draft { rotation: (draft.rotation + rotation) % 360, ..draft });
+                    } else if flipping {
+                        out.edit = Some(Draft { bottom: !draft.bottom, ..draft });
+                    }
                 }
             }
         }

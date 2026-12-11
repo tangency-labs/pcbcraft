@@ -196,6 +196,10 @@ fn circular_guide_inherits_endpoint_class_for_the_whole_route() {
     let error = s.execute(ROUTE_GUIDE, &req).unwrap_err().to_string();
     assert!(error.contains("width") || error.contains("Width"), "{error}");
     assert_eq!(before, encode_documents(s.snapshot().unwrap()).unwrap());
+    req["prefix"] = json!({"layer":req["layer"],"width_nm":400_000,"points":[point(from.x_nm,from.y_nm-1_000_000),from]});
+    let error = s.execute(ROUTE_GUIDE, &req).unwrap_err().to_string();
+    assert!(error.to_lowercase().contains("width"), "{error}");
+    assert_eq!(before, encode_documents(s.snapshot().unwrap()).unwrap());
 }
 
 /// Contact authority belongs to the operand attached to a picked endpoint. An entry track
@@ -313,7 +317,7 @@ fn circular_offset_prefix_is_atomic_and_rejects_crossings() {
         req["from"] = json!(head);
         req["to"] = json!(pointer_endpoint(&circle, &spec, point(12 * MM, -6 * MM)).unwrap());
         req["clearance_nm"] = json!(clearance);
-        req["prefix"] = json!({"layer":req["layer"],"width_nm":250_000,"points":[point(0,8*MM),head]});
+        req["prefix"] = json!({"layer":req["layer"].as_str().unwrap().to_uppercase(),"width_nm":250_000,"points":[point(0,8*MM),head]});
         let before = encode_documents(s.snapshot().unwrap()).unwrap();
         req["dry_run"] = json!(true);
         let result = s.execute(ROUTE_GUIDE, &req);
@@ -323,6 +327,12 @@ fn circular_offset_prefix_is_atomic_and_rejects_crossings() {
             continue;
         }
         let report = result.unwrap();
+        let mut narrow = req.clone();
+        narrow["width_nm"] = json!(50_000);
+        narrow["clearance_nm"] = json!(clearance + 100_000);
+        let error = s.execute(ROUTE_GUIDE, &narrow).unwrap_err().to_string();
+        assert!(error.to_lowercase().contains("width"), "{error}");
+        assert_eq!(before, encode_documents(s.snapshot().unwrap()).unwrap());
         assert_eq!(report["guide_route"]["arc"]["start"], json!(head));
         assert_eq!(report["guide_route"]["tracks"].as_array().unwrap().len(), 0);
         req["dry_run"] = json!(false);
@@ -408,4 +418,62 @@ fn circular_prefix_can_land_on_accepted_pad_copper() {
     s.execute(ROUTE_GUIDE, &req).unwrap();
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(before, encode_documents(s.snapshot().unwrap()).unwrap());
+}
+
+/// Clockwise wins symmetric tangent ties regardless of the incoming posture preference.
+#[test]
+fn circular_guide_ties_and_native_pickup_rounding() {
+    let circle = Circle {
+        board: crate::board::view::BoardTarget { project: Uuid::nil(), board: Uuid::nil() },
+        address: Address::Drawing { drawing: Uuid::nil() },
+        center: point(0, 0),
+        radius_nm: 3_000_000.,
+        physical_hole: false,
+        material_inside: None,
+        label: String::new(),
+        layer: None,
+    };
+    let mut spec = Spec {
+        from: point(-6 * MM, 0),
+        to: point(6 * MM, 0),
+        clearance_nm: 500_000,
+        inside: false,
+        clockwise: false,
+        layer: Uuid::from_u128(1),
+        width_nm: 250_000,
+    };
+    assert_eq!(plan_best(&circle, &spec).unwrap().arc.direction, super::super::arc::Direction::Clockwise);
+    spec.clockwise = true;
+    assert_eq!(plan_best(&circle, &spec).unwrap().arc.direction, super::super::arc::Direction::Clockwise);
+    spec.from = point(0, 0);
+    assert_eq!(pointer_pickup(&circle, &spec, point(MM, 0)).unwrap(), point(3_625_000, 0));
+    spec.from = point(3_625_001, 0);
+    spec.to = pointer_endpoint(&circle, &spec, point(MM, MM)).unwrap();
+    let plan = plan(&circle, &spec).unwrap();
+    assert_eq!(plan.arc.start, spec.from);
+    assert_eq!(plan.arc.end, spec.to);
+}
+
+/// Boundary intersections can miss four radial samples; outline topology is authoritative.
+#[test]
+fn circular_guide_excludes_intersecting_outline_drawings() {
+    let mut s = crate::Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    let v = s.project().unwrap().boards().next().unwrap();
+    let layer = v.layers().into_iter().find(|l| l.purpose == super::super::setup::LayerPurpose::Outline).unwrap().id;
+    for (center, radius) in [(point(0, 0), 10 * MM), (point(7 * MM, 7 * MM), 2 * MM)] {
+        s.apply(
+            super::super::drawing::ADD_DRAWING,
+            &json!({"layer":layer,"closed":true,"stroke_nm":100_000,"expected_revision":s.revision(),
+        "points":[point(center.x_nm-radius,center.y_nm),point(center.x_nm+radius,center.y_nm)],
+        "arcs":[{"edge":0,"center":center,"direction":"clockwise"},{"edge":1,"center":center,"direction":"clockwise"}]}),
+        )
+        .unwrap();
+    }
+    let v = s.project().unwrap().boards().next().unwrap();
+    assert!(circles(v).is_empty());
+    for d in v.drawings() {
+        assert!(resolve(v, &Address::Drawing { drawing: d.id }).is_err());
+    }
 }

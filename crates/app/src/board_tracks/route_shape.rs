@@ -17,13 +17,18 @@ impl State {
             return Ok(false);
         }
         let held = modifiers.alt && !modifiers.ctrl && !modifiers.shift && !modifiers.command;
+        let exit_follow = self.radius.temporary() && self.follow_exit_requested(held);
         if !input.enabled || response.context_menu_opened() || egui::Popup::is_any_open(ui.ctx()) {
             return Ok(false);
         }
         let (Some(source), Some(layer)) = (input.source, input.active) else { return Ok(false) };
         if self.radius.temporary() {
-            if (!held || !self.auto_follow_circle || self.auto_follow_suppressed) && !self.committing() {
-                return self.resume_route(input.view, source, layer);
+            if exit_follow {
+                let resumed = self.resume_route(input.view, source, layer)?;
+                if held {
+                    self.auto_follow_suppressed = false;
+                }
+                return Ok(resumed);
             }
             return Ok(false);
         }
@@ -44,7 +49,7 @@ impl State {
             .or_else(|| self.last_route_head.as_ref().filter(|(captured, l, _)| *captured == source && l == layer).map(|(_, _, p)| *p));
         let Some(head) = head else { return Ok(false) };
         let Some(pointer) = response.hover_pos() else { return Ok(false) };
-        if let Some(circle) = self.radius.auto_candidate(input, camera, response.rect, pointer) {
+        if let Some(circle) = self.radius.auto_candidate(input, camera, response.rect, pointer, head, self.width_nm) {
             self.follow_circle();
             self.radius.select_automatic(source, layer, circle);
             if let Err(error) = self.radius.preserve_radius(head, self.width_nm) {
@@ -53,6 +58,13 @@ impl State {
             }
         }
         Ok(false)
+    }
+
+    /// Remember modifier release across an accepted worker commit, including a new Alt press
+    /// before publication. The pending edit retains ownership until its completion.
+    fn follow_exit_requested(&mut self, held: bool) -> bool {
+        self.auto_follow_released |= !held;
+        (self.auto_follow_released || !self.auto_follow_circle || self.auto_follow_suppressed) && !self.committing()
     }
 
     /// Construct both fresh pickups and resumed arc endpoints through the same class defaults.
@@ -85,8 +97,8 @@ impl State {
         })
     }
 
-    /// Suspend only pointer work; clicked vertices, layer changes and displacement intent stay
-    /// in the draft until the normal planner validates its approach to the selected circle.
+    /// Leave the previous pointer/Via tool while retaining an ordinary route's clicked vertices,
+    /// layer changes and displacement intent until its approach to the circle is validated.
     pub(crate) fn follow_circle(&mut self) {
         if self.committing() {
             return;
@@ -96,10 +108,28 @@ impl State {
         self.preview_target = None;
         self.last_preview = None;
         self.radius.reset();
+        self.auto_follow_released = false;
+        self.via_tool = false;
+        self.via_target = None;
+        self.via_choices = None;
         self.radius.active = true;
         self.radius.guided = true;
         self.radius.set_approaching(self.draft.is_some());
         self.tool = false;
+    }
+
+    /// Retain the clicked prefix while its adopted approach is unpublished. Cancellation and
+    /// refusal restore the original endpoint; only the captured entry commit advances it.
+    pub(super) fn prepare_circle_entry(&mut self, original: Draft, adopted: Draft) -> Option<Command> {
+        if let Some(point) = adopted.points.last().copied() {
+            self.radius.entry_prepared(point);
+        }
+        self.draft = Some(original.clone());
+        let edit = add(self, adopted);
+        if edit.is_some() {
+            self.retry_route = Some(original);
+        }
+        edit
     }
 
     /// Resume at the last committed curve endpoint, or restore an uncommitted approach draft.
@@ -159,8 +189,9 @@ mod tests {
         draft.points.push(Point { x_nm: 4_000_000, y_nm: 8_000_000 });
         state.draft = Some(draft.clone());
         state.follow_circle();
-        state.radius.entry_prepared(*draft.points.last().unwrap());
-        let edit = add(&mut state, draft.clone()).unwrap();
+        let mut adopted = draft.clone();
+        adopted.points.push(Point { x_nm: 6_000_000, y_nm: 8_000_000 });
+        let edit = state.prepare_circle_entry(draft.clone(), adopted).unwrap();
         state.preparation.request(edit, Some(layer), (state.width_nm, state.via_diameter_nm, state.via_drill_nm), true).unwrap();
         assert!(state.committing());
         assert!(state.escape());
@@ -171,5 +202,51 @@ mod tests {
         assert!(state.committed.is_none());
         assert!(state.retry_route.is_none());
         assert_eq!(before, pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap());
+    }
+    /// A release during a pending commit survives a second Alt press, and switching from
+    /// Via to Follow circle leaves only one tool armed.
+    #[test]
+    fn circular_follow_latches_release_and_replaces_via_tool() {
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let mut view = EditorView::new(ViewId(778));
+        view.bind_opened_project(&session);
+        view.switch(Workspace::Board, &session);
+        let layer = session
+            .project()
+            .unwrap()
+            .boards()
+            .next()
+            .unwrap()
+            .layers()
+            .into_iter()
+            .find(|l| l.purpose == LayerPurpose::Copper)
+            .unwrap()
+            .id
+            .to_string();
+        let mut state = State::default();
+        state.start_via();
+        state.follow_circle();
+        assert!(!state.via_tool);
+        assert!(state.radius.active && state.radius.guided);
+        let source = view.input(&session).unwrap();
+        state
+            .preparation
+            .request(
+                Command::new(
+                    source,
+                    pcbcraft_engine::ADD_TRACKS,
+                    json!({"layer":layer,"points":[{"x_nm":0,"y_nm":0},{"x_nm":1_000_000,"y_nm":0}],"expected_revision":session.revision()}),
+                ),
+                Some(layer),
+                (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
+                true,
+            )
+            .unwrap();
+        assert!(!state.follow_exit_requested(false));
+        assert!(!state.follow_exit_requested(true));
+        state.preparation.cancel();
+        assert!(state.follow_exit_requested(true));
     }
 }

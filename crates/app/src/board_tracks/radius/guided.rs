@@ -59,8 +59,16 @@ impl Guide {
         self.error = None;
     }
     /// The same visible source picker serves explicit selection and optional Alt pickup.
+    /// Automatic pickup first filters by route-head clearance; manual picking has no head constraint.
     /// Catalog geometry is captured once per revision, never projected afresh per pointer frame.
-    pub(super) fn candidate(&mut self, input: Input<'_>, camera: &Camera, rect: Rect, pointer: egui::Pos2, automatic: bool) -> Option<Circle> {
+    pub(super) fn candidate(
+        &mut self,
+        input: Input<'_>,
+        camera: &Camera,
+        rect: Rect,
+        pointer: egui::Pos2,
+        automatic: Option<(Point, i64)>,
+    ) -> Option<Circle> {
         let source = input.source?;
         if self.catalog.as_ref().is_none_or(|(old, _)| *old != source) {
             self.catalog = Some((source, circular_guide::circles(input.view)));
@@ -72,14 +80,17 @@ impl Guide {
             .iter()
             .filter(|c| c.physical_hole && c.layer.is_none() || c.layer.is_some_and(|l| !input.hidden.contains(&l.to_string())))
             .filter_map(|c| {
+                if let Some((head, width)) = automatic {
+                    Self::offset_for(c, head, width).ok()?;
+                }
                 let center = camera.screen(c.center, rect);
                 let radius = c.radius_nm as f32 * scale;
-                if automatic && !rect.intersects(Rect::from_center_size(center, egui::vec2(radius * 2., radius * 2.))) {
+                if automatic.is_some() && !rect.intersects(Rect::from_center_size(center, egui::vec2(radius * 2., radius * 2.))) {
                     return None;
                 }
                 let radial = pointer.distance(center);
                 let distance = (radial - radius).abs();
-                (automatic || distance <= 10.).then_some((distance, c))
+                (automatic.is_some() || distance <= 10.).then_some((distance, c))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, c)| c.clone())
@@ -96,6 +107,8 @@ impl Guide {
         let clearance = gap - width as f64 / 2.;
         (clearance >= 0. && clearance <= pcbcraft_engine::schematic::MAX_CENTER_NM as f64).then_some(clearance.round() as i64)
     }
+    /// Return the current arc candidate endpoint, falling back to a prepared straight entry
+    /// when no arc endpoint exists. Neither proves publication; capture it with the requested edit.
     pub(super) fn landing(&self) -> Option<(String, Point)> {
         let (_, layer, _) = self.selected.as_ref()?;
         self.landing.or(self.next_start).map(|point| (layer.clone(), point))
@@ -104,6 +117,14 @@ impl Guide {
     /// explicit manual clearance and the physical side forced by another guide.
     pub(super) fn preserve_radius(&mut self, head: Point, width: i64) -> Result<(), String> {
         let (_, _, circle) = self.selected.as_ref().ok_or("Select a guide first.")?;
+        let (inside, radius) = Self::offset_for(circle, head, width)?;
+        self.offset = Some((inside, radius));
+        self.from = Some(head);
+        self.approaching = false;
+        Ok(())
+    }
+    /// Reject automatic guides that cannot preserve the route head on their physical copper side.
+    fn offset_for(circle: &Circle, head: Point, width: i64) -> Result<(bool, f64), String> {
         let radius = ((head.x_nm - circle.center.x_nm) as f64).hypot((head.y_nm - circle.center.y_nm) as f64);
         let inside = circle.material_inside.unwrap_or(radius < circle.radius_nm);
         let gap = if inside { circle.radius_nm - radius } else { radius - circle.radius_nm };
@@ -111,19 +132,17 @@ impl Guide {
         if !clearance.is_finite() || clearance < 0. || clearance > pcbcraft_engine::schematic::MAX_CENTER_NM as f64 {
             return Err("The route endpoint must be on the copper side of the guide with room for its width.".into());
         }
-        self.offset = Some((inside, radius));
-        self.from = Some(head);
-        self.approaching = false;
-        Ok(())
+        Ok((inside, radius))
     }
     /// Only this view's successful publication advances the captured revision. Other edits
     /// still invalidate the source in `interact`, rather than silently retaining authority.
-    pub(super) fn placed(&mut self, source: ViewInput) {
+    pub(super) fn placed(&mut self, source: ViewInput, continuation: Option<Point>) {
         if let Some((captured, _, _)) = &mut self.selected {
             *captured = source;
         }
         self.catalog = None;
-        self.from = self.next_start.take();
+        self.from = continuation;
+        self.next_start = None;
         self.approaching = false;
         self.preview = None;
         self.error = None;
@@ -258,7 +277,7 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
     let (Some(source), Some(layer), Some(pointer)) = (source, active, response.hover_pos()) else { return out };
     let clicked = response.clicked_by(PointerButton::Primary);
     if guide.selected.is_none() {
-        let candidate = guide.candidate(input, camera, response.rect, pointer, false);
+        let candidate = guide.candidate(input, camera, response.rect, pointer, None);
         guide.hovered = candidate.clone();
         if clicked {
             if let Some(circle) = candidate {
@@ -278,6 +297,10 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         units::parse_length(&guide.text, guide.unit).ok().filter(|n| (0..=pcbcraft_engine::schematic::MAX_CENTER_NM).contains(n))
     };
     let Some(clearance_nm) = clearance else {
+        guide.preview = None;
+        guide.landing = None;
+        guide.next_start = None;
+        state.preview_target = None;
         state.preparation.cancel();
         if clicked {
             out.error = Some(
@@ -297,7 +320,8 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         width_nm: state.width_nm,
     };
     if contact.is_none() || guide.approaching {
-        match circular_guide::pointer_endpoint(circle, &spec, camera.unsnapped(pointer, response.rect)) {
+        let project = if guide.from.is_some() && !guide.approaching { circular_guide::pointer_endpoint } else { circular_guide::pointer_pickup };
+        match project(circle, &spec, camera.unsnapped(pointer, response.rect)) {
             Ok(point) => spec.to = point,
             Err(error) => {
                 guide.preview = None;
@@ -373,9 +397,14 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         params["prefix"] = prefix;
     }
     let command = Command::new(*captured, circular_guide::ROUTE_GUIDE, params);
-    if let Err(error) =
-        state.preparation.request(command, Some(layer.to_owned()), (state.width_nm, state.via_diameter_nm, state.via_drill_nm), clicked)
-    {
+    let Some(landing) = guide.landing() else { return out };
+    if let Err(error) = state.preparation.request_route(
+        command,
+        layer.to_owned(),
+        (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
+        clicked,
+        preparation::RoutePublication { landing, continuation: guide.next_start },
+    ) {
         out.error = Some(error.into());
     }
     out
@@ -409,5 +438,48 @@ pub(super) fn paint(p: &egui::Painter, response: &Response, camera: &Camera, vie
             false,
             true,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor_view::{EditorView, ViewId, Workspace};
+
+    /// Automatic pickup skips a nearer circle with no room at the head; manual selection
+    /// continues to choose by pointer distance without imposing an existing route head.
+    #[test]
+    fn circular_automatic_pickup_filters_infeasible_heads_before_ranking() {
+        let mut s = pcbcraft_engine::Session::default();
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        s.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+        let mut editor = EditorView::new(ViewId(779));
+        editor.bind_opened_project(&s);
+        editor.switch(Workspace::Board, &s);
+        let source = editor.input(&s).unwrap();
+        let view = s.project().unwrap().board_view(editor.board.target.unwrap()).unwrap();
+        let layer = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
+        let circle = |id, x, r| Circle {
+            board: view.target,
+            address: circular_guide::Address::Drawing { drawing: Uuid::from_u128(id) },
+            center: Point { x_nm: x, y_nm: 0 },
+            radius_nm: r,
+            physical_hole: false,
+            material_inside: None,
+            label: String::new(),
+            layer: Some(layer),
+        };
+        let near = circle(1, 0, 1_000_000.);
+        let feasible = circle(2, 2_000_000, 500_000.);
+        let mut guide = Guide { catalog: Some((source, vec![near.clone(), feasible.clone()])), ..Default::default() };
+        let layer = layer.to_string();
+        let hidden = BTreeSet::new();
+        let input = Input { view, active: Some(&layer), hidden: &hidden, source: Some(source), enabled: true };
+        let camera = Camera::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 1000.));
+        let head = Point { x_nm: 1_000_000, y_nm: 0 };
+        let pointer = camera.screen(head, rect);
+        assert_eq!(guide.candidate(input, &camera, rect, pointer, Some((head, 250_000))).unwrap().address, feasible.address);
+        assert_eq!(guide.candidate(input, &camera, rect, pointer, None).unwrap().address, near.address);
     }
 }

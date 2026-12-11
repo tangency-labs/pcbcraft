@@ -131,6 +131,11 @@ pub(super) fn candidate(source: &Source, query: &ClearanceQuery, params: &Value)
     if !view.layers().iter().any(|l| l.id == arc.layer && l.purpose == super::setup::LayerPurpose::Copper) {
         return Err(CommandError::InvalidParams("Circular routes need a copper layer of their board.".into()));
     }
+    // Compound routes defer obstacle and class checks to the final candidate, but the board
+    // minimum applies to every arc even when no net class exists at its endpoints.
+    if arc.width_nm < source.effective.values.min_track_width_nm {
+        return Err(CommandError::InvalidParams("Track width cannot weaken the board minimum.".into()));
+    }
     let contours = std::iter::once(Contour::circular(&arc)?)
         .chain(leads.iter().map(|t| Contour::capsule(t.start, t.end, t.width_nm as f64 / 2.)))
         .collect::<Vec<_>>();

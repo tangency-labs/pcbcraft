@@ -55,7 +55,12 @@ pub struct Circle {
 /// Enumerate native footprint circles and addressed complete circular board drawings
 /// without fitting tessellated paths or duplicating drawing authoring.
 pub fn circles(view: BoardView<'_>) -> Vec<Circle> {
-    view.drawings().iter().filter_map(|d| drawing_circle(view, d)).chain(view.footprint_ids().flat_map(|id| circles_for(view, &id))).collect()
+    let mut outline = None;
+    view.drawings()
+        .iter()
+        .filter_map(|d| drawing_circle(view, d, &mut outline))
+        .chain(view.footprint_ids().flat_map(|id| circles_for(view, &id)))
+        .collect()
 }
 
 /// Resolve exact circles only for the addressed placement, without projecting other footprints.
@@ -119,7 +124,7 @@ pub fn resolve(view: BoardView<'_>, address: &Address) -> Result<Circle, Command
         return view
             .drawings_for_ids(&std::collections::BTreeSet::from([*drawing]))
             .iter()
-            .find_map(|d| drawing_circle(view, d))
+            .find_map(|d| drawing_circle(view, d, &mut None))
             .ok_or_else(|| invalid("The selected circular drawing is unavailable."));
     }
     let id = match address {
@@ -230,24 +235,47 @@ pub fn plan_best(circle: &Circle, spec: &Spec) -> Result<Plan, CommandError> {
                 p.arc.length_nm().map_or(f64::INFINITY, |n| n as f64)
                     + p.leads.iter().map(|t| ((t.end.x_nm - t.start.x_nm) as f64).hypot((t.end.y_nm - t.start.y_nm) as f64)).sum::<f64>()
             };
-            Ok(if length(&a) <= length(&b) { a } else { b })
+            let ordering = length(&a).total_cmp(&length(&b));
+            Ok(if ordering.is_lt() || ordering.is_eq() && spec.clockwise { a } else { b })
         }
         (Ok(p), Err(_)) | (Err(_), Ok(p)) => Ok(p),
         (Err(error), Err(_)) => Err(error),
     }
 }
 
-/// Project a free routing pointer onto the width-aware offset circle. Copper destinations
-/// can instead retain their exact positions and use `plan`'s tangent connection.
+/// Project a free routing endpoint onto the represented pickup circle, using the same
+/// native-rounded tangent start as `plan`. Copper destinations can retain their exact positions.
 pub fn pointer_endpoint(circle: &Circle, spec: &Spec, pointer: Point) -> Result<Point, CommandError> {
+    let nominal = offset_radius(circle, spec)?;
+    let start = tangent(circle.center, nominal, spec.from, spec.clockwise, true)?;
+    let radius = ((start.x_nm - circle.center.x_nm) as f64).hypot((start.y_nm - circle.center.y_nm) as f64);
+    project_pointer(circle.center, radius, pointer)
+}
+
+/// Select the initial free pickup on the nominal width-aware circle, before a route start
+/// exists. Its pointer can lie inside the circle and is not an incoming tangent constraint.
+pub fn pointer_pickup(circle: &Circle, spec: &Spec, pointer: Point) -> Result<Point, CommandError> {
+    project_pointer(circle.center, offset_radius(circle, spec)?, pointer)
+}
+
+/// Validate a width-aware offset before tangent construction or pointer projection.
+fn offset_radius(circle: &Circle, spec: &Spec) -> Result<f64, CommandError> {
     let radius = circle.radius_nm + if spec.inside { -1. } else { 1. } * (spec.clearance_nm as f64 + spec.width_nm as f64 / 2.);
-    let x = (pointer.x_nm - circle.center.x_nm) as f64;
-    let y = (pointer.y_nm - circle.center.y_nm) as f64;
-    let distance = x.hypot(y);
-    if !distance.is_finite() || distance < 1. || !(1. ..=crate::schematic::MAX_CENTER_NM as f64).contains(&radius) {
-        return Err(invalid("Move the pointer away from the guide center and choose a valid clearance."));
+    if !(1. ..=crate::schematic::MAX_CENTER_NM as f64).contains(&radius) {
+        return Err(invalid("Choose a valid guide clearance."));
     }
-    quantize(circle.center, radius, (circle.center.x_nm as f64 + x * radius / distance, circle.center.y_nm as f64 + y * radius / distance))
+    Ok(radius)
+}
+
+/// Quantize a radial pointer projection while refusing the undefined center direction.
+fn project_pointer(center: Point, radius: f64, pointer: Point) -> Result<Point, CommandError> {
+    let x = (pointer.x_nm - center.x_nm) as f64;
+    let y = (pointer.y_nm - center.y_nm) as f64;
+    let distance = x.hypot(y);
+    if !distance.is_finite() || distance < 1. {
+        return Err(invalid("Move the pointer away from the guide center."));
+    }
+    quantize(center, radius, (center.x_nm as f64 + x * radius / distance, center.y_nm as f64 + y * radius / distance))
 }
 
 /// Select an analytic tangent with orientation, then quantize to a bounded native point.
@@ -335,11 +363,14 @@ pub fn drawing_geometry(d: &super::drawing::Drawing) -> Option<(Point, f64)> {
 
 /// Resolve physical material at the circumference, which also handles concentric cutouts
 /// whose centers lie in a void. Ambiguous/intersecting outlines are not routing guides.
-fn drawing_circle(view: BoardView<'_>, d: &super::drawing::Drawing) -> Option<Circle> {
+fn drawing_circle(view: BoardView<'_>, d: &super::drawing::Drawing, outline: &mut Option<super::drc::Outline>) -> Option<Circle> {
     let (center, radius) = drawing_geometry(d)?;
     let layer = view.layers().into_iter().find(|l| l.id == d.layer)?;
     let material_inside = if layer.purpose == super::setup::LayerPurpose::Outline {
-        let edges = view.outline_edges();
+        let edges = outline.get_or_insert_with(|| view.outline_edges());
+        if edges.ambiguous_drawing(d.id) {
+            return None;
+        }
         let r = (radius - (radius * 0.001).clamp(2., 1000.)).max(0.);
         let sides = [(r, 0.), (0., r), (-r, 0.), (0., -r)].map(|(x, y)| {
             let p = Point { x_nm: (center.x_nm as f64 + x).round() as i64, y_nm: (center.y_nm as f64 + y).round() as i64 };

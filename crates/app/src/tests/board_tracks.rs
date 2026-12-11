@@ -304,6 +304,12 @@ fn circular_copper_paints_native_tracks_and_keeps_ordinary_editing_enabled() {
         })
     };
     assert!(arc_visible(&h), "the arc is painted as a curve");
+    let end = hold_drag(&mut h, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 2_000_000, y_nm: 0 });
+    assert!(h.state().views.active.board.draft.is_none(), "unsupported footprint drag never creates a transform draft");
+    assert!(arc_visible(&h), "a refused footprint gesture does not blank the canvas");
+    h.event(egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run();
+    h.state_mut().views.active.board.selection.clear();
     let painted_tracks = tracks(&h);
     let [track] = painted_tracks.as_slice() else { panic!("expected one track") };
     assert!(track_has_color(&h, [track.start, track.end], pcbcraft_chrome::board::copper_color(Some(true))));
@@ -330,6 +336,7 @@ fn circular_copper_paints_native_tracks_and_keeps_ordinary_editing_enabled() {
     assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().arc_tracks(), arcs.as_slice());
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
+    assert_eq!(pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
     assert!(h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().is_empty());
@@ -485,7 +492,7 @@ fn teardrop_copper_explains_how_to_resume_board_editing() {
     h.get_by_label("PCB canvas");
 }
 
-/// Browser selection remains view-local on arc-bearing boards while canvas picking is disabled.
+/// Browser footprint selection remains view-local on arc-bearing boards without authored mutation.
 #[test]
 fn circular_copper_keeps_browser_footprint_picks_available() {
     for theme in [ThemeChoice::Dark, ThemeChoice::Light] {
@@ -9449,4 +9456,94 @@ fn circular_hover_modifiers(h: &mut Harness<'_, PcbApp>, point: Point, modifiers
     let pos = at(h, point);
     h.hover_at(pos);
     h.run_steps(100);
+}
+
+/// Clearing the displayed error with Escape cannot restore an older valid radius while
+/// the panel is closed. The same gesture remains usable once a valid value is entered.
+#[test]
+fn radius_closed_panel_rechecks_text_after_escape() {
+    let mut h = routable();
+    h.state_mut().start_radius_route();
+    h.run();
+    click(&mut h, "Centerline radius");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.get_by_label("Centerline radius").type_text("0 mm");
+    h.run();
+    click(&mut h, "Close");
+    h.state_mut().views.active.camera.center_on(Point { x_nm: 3_810_000, y_nm: -5_080_000 });
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    click_route(&mut h, Point { x_nm: 1_270_000, y_nm: -7_620_000 });
+    click_route(&mut h, Point { x_nm: 2_540_000, y_nm: -7_620_000 });
+    h.key_press(Key::Escape);
+    h.run();
+    click_route(&mut h, Point { x_nm: 2_540_000, y_nm: -7_620_000 });
+    click_route(&mut h, Point { x_nm: 3_810_000, y_nm: -5_080_000 });
+    h.run_steps(100);
+    assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
+}
+
+/// An unrelated property publication cannot adopt the arc endpoint being hovered. A radius
+/// tool request during that publication must also leave the accepted property edit intact.
+#[test]
+fn circular_hover_does_not_advance_after_property_publication() {
+    let source = guide_fixture::demo().unwrap();
+    let target = source.project().unwrap().board_target().unwrap();
+    let board = source.project().unwrap().board_view(target).unwrap();
+    let layer = board
+        .layers()
+        .into_iter()
+        .find(|l| l.purpose == engine::board::setup::LayerPurpose::Copper && l.side == Some(engine::board::setup::Side::Front))
+        .unwrap()
+        .id;
+    let track = board.tracks()[0].id;
+    let mut h = routable();
+    h.state_mut().session.open_snapshot(source.snapshot().unwrap());
+    h.state_mut().views.active.board.target = Some(target);
+    h.state_mut().views.active.board.active_layer = Some(layer.to_string());
+    h.run();
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+    h.state_mut().start_circle_route();
+    h.run();
+    click(&mut h, "Close");
+    click_route(&mut h, Point { x_nm: 23_000_000, y_nm: 20_000_000 });
+    click_route(&mut h, Point { x_nm: 10_000_000, y_nm: 20_000_000 });
+    let end = at(&h, Point { x_nm: 30_000_000, y_nm: 20_000_000 });
+    h.hover_at(end);
+    h.run_steps(100);
+    for (text, visible) in [("invalid", false), ("0.5 mm", true)] {
+        h.state_mut().views.active.board.router_settings_open = true;
+        h.run();
+        click(&mut h, "Guide clearance");
+        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        h.get_by_label("Guide clearance").type_text(text);
+        h.run();
+        click(&mut h, "Close");
+        h.hover_at(end);
+        h.run_steps(100);
+        let curve = h.output().shapes.iter().any(|shape| {
+            matches!(&shape.shape,
+            egui::Shape::Path(path) if path.points.len() > 2 && path.stroke.color == egui::epaint::ColorMode::Solid(pcbcraft_chrome::board::copper_color(Some(true))))
+        });
+        assert_eq!(curve, visible, "invalid clearance clears the previous curve and valid clearance rebuilds it");
+    }
+    let input = h.state().views.active.input(&h.state().session).unwrap();
+    h.state_mut().prepare_canvas_copper(crate::board_drawing::Command::new(
+        input,
+        engine::SET_TRACK_WIDTH,
+        json!({"tracks":[track],"width_nm":300_000,"expected_revision":input.revision}),
+    ));
+    assert!(h.state().views.active.board.tracks.committing());
+    h.state_mut().start_radius_route();
+    assert!(h.state().views.active.board.tracks.radius.guided);
+    assert!(h.state().views.active.board.tracks.committing());
+    h.run_steps(120);
+    assert_eq!(h.state().message, None);
+    assert!(!h.state().views.active.board.tracks.radius.active);
+    let board = h.state().session.project().unwrap().board_view(target).unwrap();
+    assert!(board.arc_tracks().is_empty());
+    assert_eq!(board.tracks().iter().find(|t| t.id == track).unwrap().width_nm, 300_000);
+    h.state_mut().start_route();
+    assert!(h.state().views.active.board.tracks.fixed_route_points().is_none());
 }

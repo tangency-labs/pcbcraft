@@ -276,6 +276,7 @@ pub(super) struct State {
     /// Opt-in, view-local routing preference; Ctrl retains its existing free-position meaning.
     pub(super) auto_follow_circle: bool,
     auto_follow_suppressed: bool,
+    auto_follow_released: bool,
     pub(super) tool: bool,
     /// Place › Via: each click places one standalone via until Esc or right-click.
     pub(super) via_tool: bool,
@@ -343,6 +344,7 @@ impl Default for State {
             radius: Default::default(),
             auto_follow_circle: true,
             auto_follow_suppressed: false,
+            auto_follow_released: false,
             tool: false,
             via_tool: false,
             via_target: None,
@@ -1207,8 +1209,8 @@ fn menu_anchor(response: &Response) -> Option<Pos2> {
 /// frame and ignored while input is disabled. `over_pad` gives actual pad copper priority for picks.
 /// Selection and connected copper selection honor `kinds`; routing uses the full board geometry.
 /// The route popup owns input through dismissal and uses its opening point for via placement.
-/// On an arc board the canvas gives input only to the Track tool. Delete is consumed without
-/// an edit even when an old straight-track selection is still present.
+/// Arc-bearing boards support ordinary straight-track/via selection, routing and edits;
+/// command-specific guards retain restrictions on unsupported circular transformations.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn interact(
     ui: &mut Ui,

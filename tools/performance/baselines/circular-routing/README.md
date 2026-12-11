@@ -37,3 +37,6 @@ workloads through `pcbcraft-app`'s `board_perf` example and the engine's
 fixtures through those examples; do not hand-edit native project files. The
 current fixture/query schema and UUIDs may differ when regenerated, so those
 runs are new observations rather than identical archived-input comparisons.
+
+The [guide-catalog review replay](review-followup/README.md) records a separate,
+bounded before/after observation for the later request-local outline reuse fix.

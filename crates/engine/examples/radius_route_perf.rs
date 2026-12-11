@@ -35,13 +35,11 @@ fn sample(
 /// against fresh and reused query contexts. Output paths must be new.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
-    let (output, guided) = match args.as_slice() {
-        [_, output] => (output, false),
-        [_, mode, output] if mode == "guide" || mode == "board" || mode == "offset" => (output, true),
+    let (output, guided, board_mode, offset_mode) = match args.as_slice() {
+        [_, output] => (output, false, false, false),
+        [_, mode, output] if mode == "guide" || mode == "board" || mode == "offset" => (output, true, mode != "guide", mode == "offset"),
         _ => return Err("usage: radius_route_perf [guide|board|offset] NEW_OUTPUT_DIRECTORY".into()),
     };
-    let offset_mode = args.get(1).is_some_and(|m| m == "offset");
-    let board_mode = offset_mode || args.get(1).is_some_and(|m| m == "board");
     let command = if guided { engine::board::circular_guide::ROUTE_GUIDE } else { ROUTE_RADIUS };
     let output = Path::new(output);
     std::fs::create_dir(output)?;

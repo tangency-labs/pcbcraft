@@ -885,6 +885,9 @@ impl CopperEditJob {
                     if let Ok(index) = view.tracks().binary_search_by_key(&id, |track| track.id) {
                         policy.track_width(Some(view.tracks()[index].width_nm))?;
                     }
+                    if let Ok(index) = view.arc_tracks().binary_search_by_key(&id, |arc| arc.id) {
+                        policy.track_width(Some(view.arc_tracks()[index].width_nm))?;
+                    }
                     if let Ok(index) = view.vias().binary_search_by_key(&id, |via| via.id) {
                         let via = &view.vias()[index];
                         policy.via_sizes(Some(via.diameter_nm), Some(via.drill_nm))?;
@@ -1069,7 +1072,9 @@ impl CopperEditJob {
             });
         }
         let items = CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
-        if let Some(join) = short_from_members(&candidate, items, logical, &self.added, &BTreeSet::new(), None, pad_ties.as_ref(), &RouteIndex::new())
+        if !self.allows_copper_collisions()
+            && let Some(join) =
+                short_from_members(&candidate, items, logical, &self.added, &BTreeSet::new(), None, pad_ties.as_ref(), &RouteIndex::new())
         {
             let error = join.refuse(|a, b| format!("This copper would connect nets {a} and {b}."), &self.route);
             reject_short(defer_short, &mut self.deferred_short, error)?;
@@ -1131,7 +1136,10 @@ impl CopperEditJob {
                 }
                 let last = prefix["points"].as_array().and_then(|p| p.last());
                 let last_layer = prefix["layer_changes"].as_array().and_then(|c| c.last()).map(|c| &c["layer"]).unwrap_or(&prefix["layer"]);
-                if last != Some(&self.params["from"]) || last_layer != &self.params["layer"] {
+                let parse_layer = |value: &Value| value.as_str().and_then(|s| Uuid::parse_str(s).ok());
+                let prefix_layer = parse_layer(last_layer);
+                let arc_layer = parse_layer(&self.params["layer"]);
+                if last != Some(&self.params["from"]) || prefix_layer.is_none() || prefix_layer != arc_layer {
                     return Err(CommandError::InvalidParams("The ordinary prefix must end at the arc pickup on its layer.".into()));
                 }
                 self.displacements =
