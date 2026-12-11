@@ -50,8 +50,9 @@
   resolution and canonical quantity normalization.
 - [3D model records](../design/3d-model-records.md) load from `models/` and appear in search
   and the library list. A part's package can bind one with an alignment, or be marked
-  as having no body, in `pcbcraft-part/7`. Projects do not pin model records yet and
-  no geometry is read. A STEP file can be
+  as having no body, in `pcbcraft-part/7`. A placed part pins the bound record that was
+  loaded when it was placed, as the record only; a record loaded later is not added to
+  parts already placed. No geometry is read or saved. A STEP file can be
   [prepared as a model record](../libraries/native-library-sources.md#importing-a-3d-model).
 - Native part placement and typed requirements.
 - External footprint assignment.
@@ -116,7 +117,16 @@ pins as one undo step; changed numbers go to the pin remap review. See
 [Edit pins in a table](../libraries/properties-and-library-editors.md#edit-pins-in-a-table).
 Symbol **Library → Preview pin table…** and read-only `library.preview_pin_table` parse, column-map and validate CSV/TSV pin
 tables (up to 256 KiB, 4096 rows, 1024 pins, 32 units) with per-row findings and
-grid-aligned unit body estimates. Staging keeps the validated plan in memory with the
+grid-aligned unit body estimates. In `library.preview_pin_table`, `mapping.number` accepts either
+a single zero-based column index or a list of 1 to 8 indices joined in order with optional
+`mapping.number_separator` (empty by default, up to 8 characters), validated like a single
+column. Auto-detection maps the first explicit `Unit` or `Subpart` header to `unit`, ahead of
+any ambiguous header, so its values are normalized and checked. Without one, an ambiguous
+header maps by a value heuristic: a `Bank` column maps only when its values look like unit
+names (a numeric `Bank` column never maps), and a `Part`, `Section` or `Group` column maps when
+its values look like unit names or small 1-based contiguous counts such as `1,2`, even when
+they are really I/O banks. The reply includes `guessed_columns` (each auto-detected field mapped
+to its column index and header) so clients can override guesses. Staging keeps the validated plan in memory with the
 open symbol, without creating pins, altering symbol history or writing to disk; it is
 the input for multi-unit symbol generation, which with re-import diffing remains a
 subsequent step.

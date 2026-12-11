@@ -365,7 +365,8 @@ impl Edit {
             let mut mutated = false;
             if pins.len() == 2 && pins[0].1 != pins[1].1 {
                 // A route can span or overlap the pins' run only when its box meets that run's box.
-                let run = super::route_bounds(&Wire { ordinal: 0, endpoints: [pins[0].0, pins[1].0], bends: None }, pins[0].1, pins[1].1);
+                let run =
+                    super::route_bounds(&Wire { ordinal: 0, endpoints: [pins[0].0, pins[1].0], bends: None, locked: false }, pins[0].1, pins[1].1);
                 self.wires_meeting(run, &mut query);
                 let mut spans = Vec::new();
                 let mut crosses_branch = false;
@@ -440,7 +441,7 @@ impl Edit {
             return Err(CommandError::CapExceeded("the schematic wire limit has been reached".into()));
         }
         let ordinal = self.id()?;
-        Arc::make_mut(&mut self.project.sheet_mut().wires).push(Wire { ordinal, endpoints: [a.min(b), a.max(b)], bends: None });
+        Arc::make_mut(&mut self.project.sheet_mut().wires).push(Wire { ordinal, endpoints: [a.min(b), a.max(b)], bends: None, locked: false });
         Ok(())
     }
 
@@ -836,7 +837,7 @@ impl Edit {
         }
         let ordinal = self.id()?;
         let bends = super::interior(path)?;
-        Arc::make_mut(&mut self.project.sheet_mut().wires).push(Wire { ordinal, endpoints, bends: Some(bends) });
+        Arc::make_mut(&mut self.project.sheet_mut().wires).push(Wire { ordinal, endpoints, bends: Some(bends), locked: false });
         self.touched.insert(ordinal);
         self.preferred.insert(ordinal);
         Ok(())
@@ -869,7 +870,7 @@ impl Edit {
         let wires = Arc::make_mut(&mut self.project.sheet_mut().wires);
         wires[index].endpoints[1] = node;
         wires[index].bends = Some(super::interior(&left)?);
-        wires.push(Wire { ordinal, endpoints: [node, wire.endpoints[1]], bends: Some(super::interior(&right)?) });
+        wires.push(Wire { ordinal, endpoints: [node, wire.endpoints[1]], bends: Some(super::interior(&right)?), locked: wire.locked });
         self.touched.extend([id, ordinal]);
         self.lineage.split(id, ordinal);
         if self.preferred.contains(&id) {

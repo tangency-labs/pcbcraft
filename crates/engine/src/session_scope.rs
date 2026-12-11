@@ -102,6 +102,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::class_rules::ROUTE_RULES
             | board::replication::MATCH_BLOCK_TARGETS
             | board::region::INSPECT_REGION
+            | board::via_nets::INSPECT_VIA_CONTACTS
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
@@ -133,6 +134,7 @@ pub fn is_read_command(id: &str) -> bool {
             | part_groups::INSPECT
             | part_groups::INSPECT_GROUPS
             | board::matching_groups::INSPECT
+            | board::matching_groups::report::REPORT
             | part_instances::INSPECT_FIELDS
             | sources::LIST
             | sources::SEARCH

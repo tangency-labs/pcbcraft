@@ -2,7 +2,7 @@
 use super::{Record, Selection};
 use crate::{
     library::{
-        parts::{Category, ManufacturerPart, PartDefinition, Reference},
+        parts::{Category, ManufacturerPart, ModelRecord, PartDefinition, Reference},
         sources::ResolvedPart,
     },
     persistence::Documents,
@@ -53,6 +53,7 @@ fn write<T: serde::Serialize>(documents: &mut Documents, kind: &str, reference: 
 pub(crate) struct DependencyEncoding {
     phase: u8,
     footprint: Option<String>,
+    model: Option<Reference>,
 }
 
 impl DependencyEncoding {
@@ -79,6 +80,18 @@ impl DependencyEncoding {
                 }
             }
             3 => {
+                let models = &selection.resolved.models;
+                let next = self.model.as_ref().map_or_else(
+                    || models.first_key_value(),
+                    |key| models.range((std::ops::Bound::Excluded(key.clone()), std::ops::Bound::Unbounded)).next(),
+                );
+                if let Some((reference, model)) = next {
+                    insert(documents, path("models", reference)?, model.encode()?.into_bytes())?;
+                    self.model = Some(reference.clone());
+                    return Ok(false);
+                }
+            }
+            4 => {
                 if let Some(manufacturer) = &selection.manufacturer {
                     write(documents, "manufacturer-parts", &manufacturer.reference(), manufacturer.as_ref())?;
                 }
@@ -99,8 +112,18 @@ fn text<'a>(documents: &'a Documents, used: &mut BTreeSet<String>, kind: &str, r
     used.insert(path);
     Ok(text)
 }
+/// Read a pinned model record. A missing, unreadable or foreign record is not pinned: it never
+/// blocks the open, the binding stays, and the next save that re-encodes leaves the file out.
+fn pinned_model(documents: &Documents, used: &mut BTreeSet<String>, reference: &Reference) -> Option<Arc<ModelRecord>> {
+    let path = path("models", reference).ok()?;
+    let bytes = documents.get(&path)?;
+    used.insert(path);
+    let record = ModelRecord::read(std::str::from_utf8(bytes).ok()?).ok()?;
+    (record.reference() == *reference).then(|| Arc::new(record))
+}
 impl Reader {
-    /// Rebuild exact relationships from native files. Missing, foreign or conflicting records reject the project.
+    /// Rebuild exact relationships from native files. Missing, foreign or conflicting records reject the
+    /// project, apart from bound model records, which are pinned only when readable.
     pub(crate) fn selection(
         &mut self,
         record: Record,
@@ -133,7 +156,13 @@ impl Reader {
                 package.validate_definitions(&symbol, &footprint)?;
                 footprints.insert(id.clone(), footprint);
             }
-            let resolved = Arc::new(ResolvedPart { definition: part, symbol: Some(symbol), category, footprints });
+            let models = part
+                .packages
+                .values()
+                .filter_map(|package| package.model.as_ref()?.definition())
+                .filter_map(|reference| Some((reference.clone(), pinned_model(documents, used, reference)?)))
+                .collect();
+            let resolved = Arc::new(ResolvedPart { definition: part, symbol: Some(symbol), category, footprints, models });
             self.parts.insert(record.definition, resolved.clone());
             resolved
         };
