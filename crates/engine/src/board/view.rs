@@ -649,7 +649,7 @@ impl<'a> BoardView<'a> {
                         return false;
                     }
                     let layers = CopperLayers::resolve(self.setup(), pad.copper, footprint.bottom);
-                    resolve_pad_stack(footprint, pad, &layers, ProjectionArtwork::PadCopper)
+                    resolve_pad_stack_with_artwork(footprint, pad, &layers, ProjectionArtwork::PadCopper)
                         .is_some_and(|stack| stack.copper.into_iter().filter_map(|(_, land)| land).any(|land| bounds_meet(land.contour().bounds())))
                 })
             })
@@ -735,7 +735,7 @@ impl<'a> BoardView<'a> {
                         let stack = physical
                             .and_then(|physical| {
                                 let membership = copper_layers.as_ref()?;
-                                let stack = resolve_pad_stack(footprint, physical, membership, artwork);
+                                let stack = resolve_pad_stack_with_artwork(footprint, physical, membership, artwork);
                                 if matches!(artwork, ProjectionArtwork::PadCopper) {
                                     return stack;
                                 }
@@ -1181,10 +1181,18 @@ fn reference_graphics(project: &Project, footprint: &super::Footprint, reference
         .collect()
 }
 
-/// Resolve both legacy and general stacks into the same physical-layer representation.
-/// Resolve explicit per-layer lands in the installed board stack. Only the full projection
-/// resolves authored mask, paste and window overrides.
-fn resolve_pad_stack(
+/// Resolve a physical pad's complete copper, mask and paste stack.
+pub(super) fn resolve_pad_stack(
+    footprint: &super::Footprint,
+    pad: &super::definition::RectPad,
+    membership: &CopperLayers,
+) -> Option<ResolvedPadStack> {
+    resolve_pad_stack_with_artwork(footprint, pad, membership, ProjectionArtwork::All)
+}
+
+/// Resolve explicit per-layer lands. Only the full projection resolves authored mask,
+/// paste and window overrides.
+fn resolve_pad_stack_with_artwork(
     footprint: &super::Footprint,
     pad: &super::definition::RectPad,
     membership: &CopperLayers,
