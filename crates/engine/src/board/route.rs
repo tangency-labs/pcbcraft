@@ -9,8 +9,9 @@
 //! DRC uses. The search is deterministic and bounded by a probe budget and a cancellation flag.
 //! Both shove modes return track replacements for atomic placement. The via-enabled mode can
 //! also move a through via and its attached track endpoints when the incoming copper hits it.
-//! Pads and locked copper stay fixed. Each through-via move is checked on every copper layer.
-//! A via touching current filled copper of its own net stays fixed (see the `pours` module).
+//! Pads, circular arcs and locked copper stay fixed. Each through-via move is checked on every
+//! copper layer. A via touching current filled copper of its own net stays fixed (see the
+//! `pours` module).
 use super::clearance::ClearanceQuery;
 use crate::{CommandError, Session, schematic::Point};
 use serde::Serialize;
@@ -182,10 +183,12 @@ pub fn walkaround(query: &ClearanceQuery, request: &Request, budget: usize, canc
     search::complete(query, request, budget, cancel)
 }
 
-/// Reject malformed requests before any search work or asynchronous capture.
+/// Reject malformed requests before any search work or asynchronous capture. Circular copper
+/// arcs are fixed obstacles checked by the query's exact sweep predicates; stored teardrop
+/// intents still refuse, because the query does not project their copper.
 fn validate(query: &ClearanceQuery, request: &Request, budget: usize) -> Result<(), CommandError> {
     if let Some(view) = query.authority().view() {
-        view.require_linear_copper().map_err(CommandError::Unavailable)?;
+        view.require_no_teardrops().map_err(CommandError::Unavailable)?;
     }
     if !crate::wire::valid_point(&request.head)
         || !crate::wire::valid_point(&request.target)
