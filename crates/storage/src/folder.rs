@@ -343,8 +343,10 @@ fn publish(
 /// staged payload is checked before the first mutation. Unrelated changes stop recovery.
 /// Before the journal is retired, every directory on a replaced document's path and the root
 /// are synced once each, reporting `synced-directory:<prefix>` (empty for the root), so an
-/// entry an earlier interrupted recovery created but never synced is made durable. Any failure,
-/// including a failed sync, returns the error and leaves the journal active for a later retry.
+/// entry an earlier interrupted recovery created but never synced is made durable. A failure
+/// before retirement, including a failed sync, returns the error and leaves the journal active
+/// for a later retry. A failure after retirement, such as a later sync or the `completed`
+/// checkpoint, returns the error with the journal already moved out of its active location.
 fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>) -> Result<(), String> {
     let transaction = root.join(TRANSACTION);
     match fs::symlink_metadata(&transaction) {
