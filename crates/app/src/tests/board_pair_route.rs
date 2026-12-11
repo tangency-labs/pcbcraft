@@ -20,10 +20,11 @@ fn p(x_nm: i64, y_nm: i64) -> Point {
     Point { x_nm, y_nm }
 }
 
-/// The persistent net IDs the registry lists.
+/// The persistent net IDs the registry stores. Read from `records`, where `nets::PROMOTE` adds
+/// each ID; the derived `nets` rows need not carry it (the MCP pair test reads them the same way).
 fn net_ids(h: &Harness<'_, PcbApp>) -> BTreeSet<String> {
     let registry = h.state().session.project().unwrap().inspect_net_registry().unwrap();
-    registry["nets"].as_array().unwrap().iter().filter_map(|net| net["id"].as_str().map(str::to_owned)).collect()
+    registry["records"].as_array().unwrap().iter().filter_map(|net| net["id"].as_str().map(str::to_owned)).collect()
 }
 
 /// Promote the net at `anchor` and return its new persistent ID.
