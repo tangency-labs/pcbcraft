@@ -449,9 +449,9 @@ impl PcbApp {
         let Some(project) = self.session.snapshot() else { return };
         let Some(view) = self.views.view_mut(id) else { return };
         let Some(mut placement) = view.board.clipboard.paste.clone() else { return };
-        let rotation = if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::R)) {
+        let rotation = if self.keymap.consume(ui.ctx(), crate::keymap::BOARD_ROTATE_CW) {
             270
-        } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::R)) {
+        } else if self.keymap.consume(ui.ctx(), crate::keymap::BOARD_ROTATE_CCW) {
             90
         } else {
             0
@@ -473,6 +473,8 @@ impl PcbApp {
             target: view.board.target,
             active_layer: view.board.active_layer.clone(),
             hidden_layers: view.board.hidden_layers.clone(),
+            // Previews draw the same airwires the view does, per-net filter included.
+            ratsnest_nets: view.board.ratsnest_nets.clone(),
             selection: selected.footprints.clone(),
             ..Default::default()
         };
@@ -505,6 +507,7 @@ impl PcbApp {
             &[],
             Default::default(),
             self.preferences.units,
+            &self.keymap,
             None,
         );
         if pointer.is_some() {
@@ -544,8 +547,10 @@ impl PcbApp {
             ..Default::default()
         };
         if let Ok(mapping) = placement.fragment.layer_mapping(self.session.project().ok_or("Project unavailable.")?, &o.layers) {
+            // Reveal through the ordinary handler, so a pasted layer also leaves any side record
+            // and a pending side offer is withdrawn.
             for layer in mapping.values() {
-                self.views.active.board.hidden_layers.remove(&layer.to_string());
+                self.views.active.board.set_layer(&layer.to_string(), false, Some(true));
             }
         }
         self.select_board_items(selected);

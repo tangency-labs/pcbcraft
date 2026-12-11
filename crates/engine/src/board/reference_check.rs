@@ -180,7 +180,7 @@ fn saved_binding_blocker(view: BoardView<'_>, profile: Option<Uuid>, signal_laye
 /// A retired or ambiguous authored zone is not an empty layer, even if the fill worker
 /// omitted it. This does not determine the identity of the requested reference.
 fn physical_layer_basis(view: BoardView<'_>, layer: Uuid) -> LayerBasis {
-    let mut zones = view.zones().iter().filter(|zone| zone.layer == layer);
+    let mut zones = view.zones().iter().filter(|zone| zone.layers.contains(&layer));
     let Some(first) = zones.next() else { return LayerBasis::NoAuthoredZones };
     if std::iter::once(first).chain(zones).any(|zone| view.zone_net_state(zone.net) != "active") {
         LayerBasis::Unresolved("An authored zone on the reference layer has an unresolved net; review the zone before interpreting coverage.".into())
@@ -205,7 +205,7 @@ fn capture_from_fill(view: BoardView<'_>, layer: Uuid, observation: &FillObserva
             let zones = view.zones();
             if fill.problems.iter().any(|problem| {
                 matches!(problem.kind, ProblemKind::NetUnavailable | ProblemKind::Unavailable)
-                    && zones.binary_search_by_key(&problem.zone, |zone| zone.id).ok().is_none_or(|index| zones[index].layer == layer)
+                    && zones.binary_search_by_key(&problem.zone, |zone| zone.id).ok().is_none_or(|index| zones[index].layers.contains(&layer))
             }) {
                 Basis::Observation(Evidence::Unavailable {
                     reason: "Current fill has an unresolved zone on the reference layer; review the zone before interpreting coverage.".into(),

@@ -524,7 +524,7 @@ impl<'a> BoardView<'a> {
     /// List authored zones on the target layer whose exact net UUID differs from the
     /// supplied default. This advisory does not inspect fill, geometry, or net authority.
     pub fn plane_default_zone_differences(self, target: ReferenceTarget) -> impl Iterator<Item = &'a super::zones::Zone> + 'a {
-        self.zones().iter().filter(move |zone| zone.layer == target.layer && zone.net != target.net)
+        self.zones().iter().filter(move |zone| zone.layers.contains(&target.layer) && zone.net != target.net)
     }
 
     /// Check the exact saved binding against the current registry; `None` means no such binding.

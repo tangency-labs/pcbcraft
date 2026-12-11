@@ -1,7 +1,7 @@
 //! Movable contextual cards share the workspace frame and Parts' edge-docking gestures.
 use super::{FLOATING_GAP, FLOATING_HEADER, FLOATING_RADIUS};
 use crate::{MenuItem, Tokens, menu};
-use egui::{Align2, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Id, Pos2, Rect, Response, Stroke, StrokeKind, Ui, pos2, vec2};
 
 /// Hosts below this width stack a full-width inspector beneath Browser.
 pub const COMPACT_HOST_WIDTH: f32 = 600.0;
@@ -391,12 +391,25 @@ impl Panel {
                         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), format!("Move {title}")));
                         self.drag_header(&response, Rect::from_min_size(at, vec2(width, height)), canvas);
                         response.on_hover_cursor(egui::CursorIcon::Grab);
-                        let (more_rect, more) = ui.allocate_exact_size(vec2(22.0, FLOATING_HEADER), Sense::click());
-                        if more.hovered() || more.has_focus() {
-                            ui.painter().rect_filled(more_rect, t.radius_sm, t.hover);
-                        }
-                        ui.painter().text(more_rect.center(), Align2::CENTER_CENTER, "…", egui::FontId::proportional(t.font_button), t.text_dim);
-                        more.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), format!("{title} position")));
+                        let (more_id, more_rect) = ui.allocate_space(vec2(22.0, FLOATING_HEADER));
+                        let more_label = format!("{title} position");
+                        let more = solidcraft_ui_kit::panel_host_control(
+                            ui,
+                            more_id,
+                            more_rect,
+                            solidcraft_ui_kit::HostChrome {
+                                label: &more_label,
+                                icon: Some("dots"),
+                                icon_only: true,
+                                attention: false,
+                                selected: false,
+                                enabled: ui.is_enabled(),
+                                drag: false,
+                                title: false,
+                                grip_only: false,
+                                rtl: false,
+                            },
+                        );
                         crate::automation::publish(ui, &more, format!("{scope}:position"));
                         egui::Popup::menu(&more).frame(menu::frame()).show(|ui| {
                             for (position, label, key) in [

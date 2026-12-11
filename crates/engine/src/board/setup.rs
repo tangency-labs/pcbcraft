@@ -26,7 +26,7 @@ pub use solder_mask::SolderMask;
 
 /// Resource limits for the first format, not identities or fixed layer-number assignments.
 const MAX_LAYERS: usize = 128;
-pub(super) const MAX_COPPER: usize = 64;
+pub(crate) const MAX_COPPER: usize = 64;
 pub(super) const MAX_NAME: usize = 80;
 /// Maximum supported laminate thickness, in nanometers (100 mm).
 const MAX_THICKNESS_NM: i64 = 100_000_000;

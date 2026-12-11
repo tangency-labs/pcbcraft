@@ -193,6 +193,7 @@ impl PcbApp {
     /// Use the standard picker and layout tools in the read-only workspace ribbon.
     fn manufacturing_ribbon(&mut self, ui: &mut egui::Ui) {
         let entries = self.workspace_entries();
+        let search = self.command_search_shortcut();
         let id = self.views.active.id();
         let setup = self.output_setup_tool();
         let Some(state) = self.views.active.manufacturing.as_mut() else { return };
@@ -225,7 +226,7 @@ impl PcbApp {
             "Manufacturing",
             &["Review", "View"],
             &mut tab,
-            workspace::Workspaces { entries: &entries, ..crate::WORKSPACES },
+            workspace::Workspaces { entries: &entries, search: search.as_deref(), ..crate::WORKSPACES },
             &[],
             |ui, shown| {
                 if shown == 0 {

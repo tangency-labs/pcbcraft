@@ -16,7 +16,7 @@ fn two_tracks() -> (Harness<'static, crate::PcbApp>, BoardTarget, [Selection; 2]
     h.set_size(egui::vec2(1600., 1050.));
     let target = h.state().views.active.board.target.unwrap();
     let board = h.state().session.project().unwrap().board_view(target).unwrap();
-    let (layer, net) = (board.zones()[0].layer, board.zones()[0].net);
+    let (layer, net) = (board.zones()[0].layers[0], board.zones()[0].net);
     let signal = board.setup().unwrap().copper_stack().last().unwrap().layer;
     for y_nm in [-2_000_000, 2_000_000] {
         let points = [Point { x_nm: 2_000_000, y_nm }, Point { x_nm: 5_000_000, y_nm }];
@@ -304,7 +304,7 @@ fn wrong_net_ranges_keep_exact_locator_and_zone_identity() {
     let bounds = [[0., 0., 100., 100.], [200., 200., 300., 300.]];
     let row = ResultRow {
         side: Side::Above,
-        reference: ReferenceTarget { layer: zone.layer, net: Uuid::from_u128(1) },
+        reference: ReferenceTarget { layer: zone.layers[0], net: Uuid::from_u128(1) },
         evidence: Evidence::Evaluated {
             geometry: Coverage {
                 method: Method::ProjectedTrackCapsuleZoneFill,
@@ -320,7 +320,7 @@ fn wrong_net_ranges_keep_exact_locator_and_zone_identity() {
     row_h.run();
     row_h.get_by_label("Reveal GND zone · range 2 of 2").click();
     row_h.run();
-    assert_eq!(*row_h.state(), Some(Location { bounds_nm: bounds[1], layer: zone.layer, zone: Some(zone.id), marker: Marker::Finding }));
+    assert_eq!(*row_h.state(), Some(Location { bounds_nm: bounds[1], layer: zone.layers[0], zone: Some(zone.id), marker: Marker::Finding }));
 }
 
 /// Equal counts (or equal numeric IDs from different namespaces) cannot stand in for a group.

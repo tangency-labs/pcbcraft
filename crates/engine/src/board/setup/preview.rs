@@ -321,8 +321,9 @@ fn changes(
         }
     }
     for zone in &project.board.zones {
-        if changed.contains(&zone.layer) {
-            append(&mut objects, &mut budget, "zone", zone.id.to_string(), &[zone.layer])?;
+        // A change to any one of a zone's layers lists the zone with its whole authored layer list.
+        if zone.layers.iter().any(|layer| changed.contains(layer)) {
+            append(&mut objects, &mut budget, "zone", zone.id.to_string(), &zone.layers)?;
         }
     }
     if let Some(drawings) = &project.board.drawings {

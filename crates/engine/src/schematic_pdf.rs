@@ -2,9 +2,9 @@
 
 mod navigation;
 mod occurrences;
-mod pdf;
+pub(crate) mod pdf;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::BTreeMap;
 
@@ -136,6 +136,7 @@ fn draw_page(
         page.pdf.set_ink(WIRE_INK);
     }
     draw_wires(sheet, &mut page);
+    draw_buses(sheet, &mut page);
     if style == PrintStyle::Color {
         page.pdf.set_ink(SYMBOL_INK);
     }
@@ -150,11 +151,24 @@ fn draw_page(
     Ok(page.pdf)
 }
 
-/// Draw the sheet's free text notes as searchable text, upright like the canvas.
+/// Draw buses as heavy lines and bus entries as plain diagonal strokes.
+fn draw_buses(sheet: &Project, page: &mut Drawing) {
+    for bus in sheet.buses() {
+        page.path(bus.points.iter().copied(), 3 * STROKE_NM, false, Fill::None);
+    }
+    for entry in sheet.bus_entries() {
+        page.path([entry.at, entry.wire_end()], STROKE_NM, false, Fill::None);
+    }
+}
+
+/// Draw the sheet's free text notes as searchable text, upright like the canvas, each line of
+/// a multi-line note where the canvas draws it.
 fn draw_texts(sheet: &Project, page: &mut Drawing) -> Result<(), PdfError> {
     for text in sheet.texts() {
         let (degrees, align) = text.drawn();
-        page.text(text.at, text.height_nm, degrees, align, &text.text)?;
+        for (at, line) in text.lines() {
+            page.text(at, text.height_nm, degrees, align, line)?;
+        }
     }
     Ok(())
 }
