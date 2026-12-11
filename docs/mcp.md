@@ -583,6 +583,19 @@ revision it belongs to, so a page from an older revision is refused with
 its result with `inspect: false`. See
 [region inspection](automation/board-commands.md#region-inspection).
 
+## Sheet inspection
+
+`schematic.inspect_sheet` lists one schematic sheet's symbols, wires,
+junctions, net labels, hierarchical labels, sheet symbols, buses, bus entries
+and texts, optionally only those meeting a rectangle and of chosen kinds. Each
+object carries, unchanged as `record`, the record project inspection reports
+for that sheet, beside its `kind` and, with `bounds`, its `relation`. Use it to work on one sheet without reading
+every sheet's schematic. Pages and continuations follow the same rules as
+`pcb.inspect_region`. A symbol record's `id` can be passed to
+`library.read_symbol` for its definition. The command is read-only, works
+headless and live, and keeps its result with `inspect: false`. See
+[sheet inspection](automation/board-commands.md#sheet-inspection).
+
 ## Placement report
 
 `pcb.placement_report` sums up the airwires the ratsnest draws: total airwire

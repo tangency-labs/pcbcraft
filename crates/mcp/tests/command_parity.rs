@@ -489,6 +489,11 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("schematic.delete_wire", CaptureEdit, json!({"wire":wire,"expected_revision":null})),
             ("schematic.distribute_symbols", Edit, json!({"symbols":[a, b, isolated],"axis":"x","pitch_nm":15_240_000,"expected_revision":null})),
             ("schematic.inspect_buses", Read, json!({})),
+            (
+                "schematic.inspect_sheet",
+                Read,
+                json!({"bounds":{"min":{"x_nm":-5_080_000,"y_nm":-5_080_000},"max":{"x_nm":5_080_000,"y_nm":12_700_000}},"limit":3}),
+            ),
             ("schematic.mirror_symbol", Edit, json!({"symbol":a,"axis":"horizontal","expected_revision":null})),
             ("schematic.move_items", Edit, json!({"items":symbols,"dx_nm":0,"dy_nm":5_080_000,"expected_revision":null})),
             ("schematic.move_symbol", Revision, json!({"symbol":a,"x_nm":0,"y_nm":5_080_000,"expected_revision":null})),
@@ -746,6 +751,14 @@ fn board_cases(coverage: &mut Coverage) {
     coverage.run(&s, &[("pcb.measure_signal_path", Payload("signal_path"), json!({"from":pad(0),"to":pad(2),"through":[series]}))]);
     // A board without matching groups still answers with the full report envelope.
     coverage.run(&s, &[("pcb.matching_group_report", Payload("matching_group_report"), json!({}))]);
+
+    let state =
+        seed(&mut s, "pcb.add_via", json!({"board":board,"at":{"x_nm":5_000_000,"y_nm":5_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let via = &state["project"]["boards"][0]["vias"][0]["id"];
+    coverage.run(
+        &s,
+        &[(pcbcraft_engine::board::via_nets::INSPECT_VIA_CONTACTS, Payload("vias"), json!({"board":board,"vias":[via],"expected_revision":null}))],
+    );
 }
 
 /// Fill the assignment and placement cases without relying on any installed library source.

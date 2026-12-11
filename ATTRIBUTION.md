@@ -1503,6 +1503,15 @@ The #658 pin moves the shared UI and kernel crates to `de3c68956eebed3aa0ac0ba26
 The retained Brand and Interface Licence and icon parser hashes are unchanged.
 The shared UI kit now also depends on `solidcraft-panel-layout` (MIT OR Apache-2.0).
 
+Generic ribbon commands (#1163), such as Select, Line, Rectangle, Circle,
+Chamfer, Delete, Fit, Grid, Settings, Browser, New window, Measure, Align and
+Outputs, draw the pinned look's own masters (`select`, `line`, `rect`, `circle`,
+`sketch_chamfer`, `delete`, `fit`, `grid`, `settings`, `document_browser`,
+`window_other`, `measure`, `align`, `export_tray`) through the toolkit's icon
+renderer at the revision above. No artwork was copied into PCBcraft; the
+retained Brand and Interface notice continues to apply. EDA-specific glyphs keep
+PCBcraft's original artwork.
+
 ## UI automation adapter
 
 The native UI automation adapter uses the existing pinned
