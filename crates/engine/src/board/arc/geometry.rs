@@ -24,8 +24,11 @@ use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, SQRT_2, TAU};
 /// Gaps `<= 1e-6` nm count as contact; linear [`Contour::gap`] predicates use no epsilon.
 pub const CONTACT_TOLERANCE_NM: f64 = 1e-6;
 
-/// Validated circular arc centerline with round copper expansion in board nanometers
-/// (X right, Y down). Always constructed through [`ArcGeometry::from_track`].
+/// Validated circular arc centerline with round expansion in board nanometers
+/// (X right, Y down), where `half_width` is copper expansion or drawing stroke
+/// half-width (0 for unexpanded outline edges). Always constructed through
+/// [`ArcGeometry::from_track`], [`ArcGeometry::from_stroke`], [`ArcGeometry::from_edge`],
+/// or [`ArcGeometry::from_edge_with_radius`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ArcGeometry {
     center: (f64, f64),
@@ -52,9 +55,35 @@ impl ArcGeometry {
     /// coordinates/widths, and endpoints more than 1 nm off the start circle.
     pub fn from_track(arc: &ArcTrack) -> Result<Self, String> {
         arc.validate()?;
-        let center = (arc.center.x_nm as f64, arc.center.y_nm as f64);
-        let start = (arc.start.x_nm as f64, arc.start.y_nm as f64);
-        let end = (arc.end.x_nm as f64, arc.end.y_nm as f64);
+        Self::from_validated(arc.center, arc.start, arc.end, arc.direction, arc.width_nm as f64 / 2.0)
+    }
+
+    /// Derive exact circular geometry with a caller-supplied stroke width (in nanometers) from
+    /// validated arc endpoints, center, and traversal direction.
+    pub fn from_stroke(center: Point, start: Point, end: Point, direction: Direction, width_nm: i64) -> Result<Self, String> {
+        if !(MIN_WIDTH_NM..=MAX_WIDTH_NM).contains(&width_nm) {
+            return Err(format!("an arc stroke width must lie between {MIN_WIDTH_NM} and {MAX_WIDTH_NM} nm"));
+        }
+        super::validate_arc_geometry(center, start, end)?;
+        Self::from_validated(center, start, end, direction, width_nm as f64 / 2.0)
+    }
+
+    /// Derive exact unexpanded circular geometry from a validated drawing [`ArcEdge`].
+    pub(in crate::board) fn from_edge(arc: crate::board::geometry::ArcEdge) -> Result<Self, String> {
+        Self::from_edge_with_radius(arc, 0.0)
+    }
+
+    /// Derive exact circular geometry with a caller-supplied stroke half-width from a validated [`ArcEdge`].
+    pub(in crate::board) fn from_edge_with_radius(arc: crate::board::geometry::ArcEdge, half_width: f64) -> Result<Self, String> {
+        super::validate_arc_geometry(arc.center, arc.start, arc.end)?;
+        Self::from_validated(arc.center, arc.start, arc.end, arc.direction, half_width)
+    }
+
+    /// Build exact circular sweep geometry after endpoint and center validation.
+    fn from_validated(center_pt: Point, start_pt: Point, end_pt: Point, direction: Direction, half_width: f64) -> Result<Self, String> {
+        let center = (center_pt.x_nm as f64, center_pt.y_nm as f64);
+        let start = (start_pt.x_nm as f64, start_pt.y_nm as f64);
+        let end = (end_pt.x_nm as f64, end_pt.y_nm as f64);
         let radius = (start.0 - center.0).hypot(start.1 - center.1);
         if !(radius > 0.0 && radius.is_finite()) {
             return Err("an arc needs a nonzero finite radius".into());
@@ -64,7 +93,7 @@ impl ArcGeometry {
         let end_angle = ey.atan2(ex);
         let scale = radius / ex.hypot(ey);
         let circular_end = (center.0 + ex * scale, center.1 + ey * scale);
-        let mut sweep = match arc.direction {
+        let mut sweep = match direction {
             Direction::Clockwise => (end_angle - start_angle).rem_euclid(TAU),
             Direction::Counterclockwise => (start_angle - end_angle).rem_euclid(TAU),
         };
@@ -72,13 +101,13 @@ impl ArcGeometry {
         // Near 0 or TAU, `atan2` subtraction can round to 0 or flip order across adjacent ULPs.
         // Decide tiny sweep vs near-full circle from exact integer cross and dot products.
         if sweep <= 1e-12 || sweep >= TAU - 1e-12 {
-            let (sx, sy) = (arc.start.x_nm as i128 - arc.center.x_nm as i128, arc.start.y_nm as i128 - arc.center.y_nm as i128);
-            let (ex, ey) = (arc.end.x_nm as i128 - arc.center.x_nm as i128, arc.end.y_nm as i128 - arc.center.y_nm as i128);
+            let (sx, sy) = (start_pt.x_nm as i128 - center_pt.x_nm as i128, start_pt.y_nm as i128 - center_pt.y_nm as i128);
+            let (ex, ey) = (end_pt.x_nm as i128 - center_pt.x_nm as i128, end_pt.y_nm as i128 - center_pt.y_nm as i128);
             let cross = sx * ey - sy * ex;
             let dot = sx * ex + sy * ey;
             if dot > 0 {
                 let delta = (cross.unsigned_abs() as f64).atan2(dot as f64).max(f64::MIN_POSITIVE);
-                let is_tiny = match arc.direction {
+                let is_tiny = match direction {
                     Direction::Clockwise => cross > 0,
                     Direction::Counterclockwise => cross < 0,
                 };
@@ -93,14 +122,14 @@ impl ArcGeometry {
             start,
             end,
             circular_end,
-            start_point: arc.start,
-            end_point: arc.end,
+            start_point: start_pt,
+            end_point: end_pt,
             start_angle,
             end_angle,
             sweep,
             complement,
-            direction: arc.direction,
-            half_width: arc.width_nm as f64 / 2.0,
+            direction,
+            half_width,
         })
     }
 
@@ -122,6 +151,12 @@ impl ArcGeometry {
     /// Authored end point `(x, y)` in floating-point board nanometers.
     pub fn end(&self) -> (f64, f64) {
         self.end
+    }
+
+    /// Point on the start-radius circle along the ray to the authored end, where the sweep
+    /// ends and the radial join to the authored end begins.
+    pub fn circular_end(&self) -> (f64, f64) {
+        self.circular_end
     }
 
     /// Exact integer start point.
@@ -160,7 +195,8 @@ impl ArcGeometry {
         self.direction
     }
 
-    /// Copper half-width (`width_nm / 2.0`) in board nanometers.
+    /// Round expansion half-width (copper or drawing stroke half-width, or 0 for unexpanded edges)
+    /// in board nanometers.
     pub fn half_width(&self) -> f64 {
         self.half_width
     }

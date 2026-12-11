@@ -948,6 +948,150 @@ fn board_edge_tools_share_layer_geometry_and_undo() {
     assert_eq!(undone["project"], updated["project"]);
 }
 
+/// Real wire input, not `json!`, must retain repeated drawing arc members until refusal.
+#[test]
+fn drawing_arc_wire_refuses_duplicate_members_without_editing() {
+    use pcbcraft_engine::{ADD_DRAWING, SET_DRAWING, persistence::encode_documents};
+    use std::{cell::RefCell, rc::Rc};
+
+    struct Fixture(Rc<RefCell<Session>>);
+    impl crate::backend::Backend for Fixture {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, crate::Failure> {
+            crate::backend::call_session(&mut self.0.borrow_mut(), method, &params)
+        }
+        fn describe(&self) -> String {
+            "drawing arc test session".into()
+        }
+    }
+
+    let session = Rc::new(RefCell::new(Session::default()));
+    let mut server = Server::new(Box::new(Fixture(session.clone())));
+    let opened = body(&call(&mut server, "execute", json!({"command":"project.new","params":{"create_board":true}})));
+    let layer = &opened["project"]["boards"][0]["layers"][0]["id"];
+    let points = json!([{"x_nm":5_000_000,"y_nm":0},{"x_nm":0,"y_nm":5_000_000}]);
+    let arcs = json!([{"edge":0,"center":{"x_nm":0,"y_nm":0},"direction":"clockwise"}]);
+    let initial = call(
+        &mut server,
+        "execute",
+        json!({"command":ADD_DRAWING,"params":{"layer":layer,"points":points,"arcs":arcs,
+        "closed":false,"expected_revision":opened["revision"]}}),
+    );
+    assert_ne!(initial["isError"], true, "{initial}");
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let drawing = &before["project"]["boards"][0]["drawings"][0]["id"];
+    assert_eq!(&body(&initial)["drawing_id"], drawing);
+    let bytes = encode_documents(session.borrow().snapshot().unwrap()).unwrap();
+    let reply = |server: &mut Server, wire: &str| serde_json::from_str::<Value>(&server.handle_line(wire).unwrap()).unwrap();
+    for (command, identity_key, id) in [(ADD_DRAWING, "layer", layer), (SET_DRAWING, "drawing", drawing)] {
+        // An accepted Set would change direction, so silently ignoring the duplicates cannot
+        // satisfy the unchanged-revision assertion even when it is not a second Add.
+        let mut valid_arcs = arcs.clone();
+        valid_arcs[0]["direction"] = json!("counterclockwise");
+        let mut params = json!({"points":points,"arcs":valid_arcs,"closed":false,"expected_revision":before["revision"]});
+        params[identity_key] = id.clone();
+        let request =
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"execute","arguments":{"command":command,"params":params}}});
+        let wire = request.to_string();
+        for (prefix, repeated) in [
+            (r#""arcs":["#, r#""arcs":[],"arcs":["#),
+            (r#""edge":0"#, r#""edge":1,"edge":0"#),
+            (r#""center":{"x_nm":0,"y_nm":0}"#, r#""center":{"x_nm":1,"y_nm":0},"center":{"x_nm":0,"y_nm":0}"#),
+            (r#""direction":"counterclockwise"#, r#""direction":"clockwise","direction":"counterclockwise"#),
+            (r#""center":{"x_nm":0"#, r#""center":{"x_nm":1,"x_nm":0"#),
+            (r#""center":{"x_nm":0,"y_nm":0}"#, r#""center":{"x_nm":0,"y_nm":1,"y_nm":0}"#),
+        ] {
+            let duplicate = wire.replacen(prefix, repeated, 1);
+            assert_ne!(duplicate, wire);
+            assert_eq!(serde_json::from_str::<Value>(&duplicate).unwrap(), request, "the normalized request would look valid");
+            let refused = reply(&mut server, &duplicate);
+            assert_eq!(refused["id"], 1);
+            assert!(refused.get("error").is_none(), "{refused}");
+            assert_eq!(refused["result"]["isError"], true);
+            assert_eq!(refused["result"]["structuredContent"]["error"]["code"], "invalid_params");
+            assert!(refused["result"]["content"][0]["text"].as_str().unwrap().contains("duplicate field"), "{refused}");
+            let batch = reply(&mut server, &format!(r#"[{{"jsonrpc":"2.0","id":2,"method":"ping"}},{duplicate}]"#));
+            assert_eq!(batch, json!([{"jsonrpc":"2.0","id":2,"result":{}},refused]));
+            assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+            assert_eq!(encode_documents(session.borrow().snapshot().unwrap()).unwrap(), bytes);
+        }
+        let mut empty_last = request.clone();
+        empty_last["params"]["arguments"]["params"]["arcs"] = json!([]);
+        let replaced = empty_last.to_string().replacen(r#""arcs":[]"#, &format!(r#""arcs":{},"arcs":[]"#, valid_arcs), 1);
+        assert_eq!(serde_json::from_str::<Value>(&replaced).unwrap(), empty_last);
+        let refused = reply(&mut server, &replaced);
+        assert_eq!(refused["result"]["structuredContent"]["error"]["code"], "invalid_params");
+        assert_eq!(reply(&mut server, &format!("[{replaced}]")), json!([refused]));
+        assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+        assert_eq!(encode_documents(session.borrow().snapshot().unwrap()).unwrap(), bytes);
+
+        // A valid wire command reaches the ordinary dispatcher, unlike its repeated variant.
+        let ctrl = Rc::new(RefCell::new(Session::default()));
+        ctrl.borrow_mut().open_snapshot(session.borrow().snapshot().unwrap());
+        let mut request = request;
+        request["params"]["arguments"]["params"]["expected_revision"] = json!(ctrl.borrow().revision());
+        let accepted = reply(&mut Server::new(Box::new(Fixture(ctrl))), &request.to_string());
+        assert_ne!(accepted["result"]["isError"], true, "{accepted}");
+    }
+}
+
+/// A drawing intent inside `pcb.preview_relation` gets the same raw arc check as the direct
+/// command, so a preview token never carries an arc list with repeated members dropped.
+#[test]
+fn relation_preview_drawing_intent_refuses_duplicate_arc_members() {
+    use pcbcraft_engine::{ADD_DRAWING, persistence::encode_documents};
+    use std::{cell::RefCell, rc::Rc};
+
+    struct Fixture(Rc<RefCell<Session>>);
+    impl crate::backend::Backend for Fixture {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, crate::Failure> {
+            crate::backend::call_session(&mut self.0.borrow_mut(), method, &params)
+        }
+        fn describe(&self) -> String {
+            "relation preview drawing arc test session".into()
+        }
+    }
+
+    let session = Rc::new(RefCell::new(Session::default()));
+    let mut server = Server::new(Box::new(Fixture(session.clone())));
+    let opened = body(&call(&mut server, "execute", json!({"command":"project.new","params":{"create_board":true}})));
+    let layer = &opened["project"]["boards"][0]["layers"][0]["id"];
+    let points = json!([{"x_nm":5_000_000,"y_nm":0},{"x_nm":0,"y_nm":5_000_000}]);
+    let arcs = json!([{"edge":0,"center":{"x_nm":0,"y_nm":0},"direction":"counterclockwise"}]);
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let bytes = encode_documents(session.borrow().snapshot().unwrap()).unwrap();
+    let intent = json!({"command":ADD_DRAWING,"params":{"layer":layer,"points":points,"arcs":arcs,"closed":false}});
+    let params = json!({"intent":intent,"expected_revision":before["revision"]});
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"execute","arguments":{"command":"pcb.preview_relation","params":params}}});
+    let wire = request.to_string();
+    let reply = |server: &mut Server, wire: &str| serde_json::from_str::<Value>(&server.handle_line(wire).unwrap()).unwrap();
+    for (prefix, repeated) in [
+        (r#""arcs":["#, r#""arcs":[],"arcs":["#),
+        (r#""edge":0"#, r#""edge":1,"edge":0"#),
+        (r#""center":{"x_nm":0,"y_nm":0}"#, r#""center":{"x_nm":1,"y_nm":0},"center":{"x_nm":0,"y_nm":0}"#),
+        (r#""direction":"counterclockwise"#, r#""direction":"clockwise","direction":"counterclockwise"#),
+        (r#""center":{"x_nm":0"#, r#""center":{"x_nm":1,"x_nm":0"#),
+    ] {
+        let duplicate = wire.replacen(prefix, repeated, 1);
+        assert_ne!(duplicate, wire);
+        assert_eq!(serde_json::from_str::<Value>(&duplicate).unwrap(), request, "the normalized request would look valid");
+        let refused = reply(&mut server, &duplicate);
+        assert_eq!(refused["id"], 1);
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        assert_eq!(refused["result"]["structuredContent"]["error"]["code"], "invalid_params");
+        assert!(refused["result"]["content"][0]["text"].as_str().unwrap().contains("duplicate field"), "{refused}");
+        let batch = reply(&mut server, &format!(r#"[{{"jsonrpc":"2.0","id":2,"method":"ping"}},{duplicate}]"#));
+        assert_eq!(batch, json!([{"jsonrpc":"2.0","id":2,"result":{}},refused]));
+        assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+        assert_eq!(encode_documents(session.borrow().snapshot().unwrap()).unwrap(), bytes);
+    }
+    // The valid wire preview still reaches the relation preview, alone and in a batch.
+    let accepted = reply(&mut server, &wire);
+    assert_ne!(accepted["result"]["isError"], true, "{accepted}");
+    let batch = reply(&mut server, &format!("[{}]", wire.replacen(r#""id":1"#, r#""id":3"#, 1)));
+    assert_ne!(batch[0]["result"]["isError"], true, "{batch}");
+}
+
 #[test]
 fn initialize_offers_a_version_the_client_can_speak() {
     let mut s = server();

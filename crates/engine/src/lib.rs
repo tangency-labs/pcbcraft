@@ -310,6 +310,7 @@ enum ParamKind {
     /// The most findings and net rows one route-quality report lists.
     RouteQualityLimit,
     DrawingPoints,
+    DrawingArcs,
     BoardDrawingText,
     DrawingId,
     /// Corner treatment style for closed outline editing (`chamfer`; extensible to future styles).
@@ -641,6 +642,7 @@ impl ParamKind {
                 schema["minItems"] = json!(1);
                 schema
             }
+            Self::DrawingArcs => board::drawing::arcs_schema(),
             Self::BoardDrawingText => {
                 json!({"type":"object","additionalProperties":false,"required":["content","height_nm","width_nm","rotation_mdeg","horizontal","vertical","mirrored"],"properties":{
                     "content":{"type":"string","minLength":1,"maxLength":128},
@@ -1142,6 +1144,26 @@ impl ParamKind {
                 }) =>
             {
                 Ok(())
+            }
+            Self::DrawingArcs => {
+                let Some(items) = value.as_array() else {
+                    return Err("must contain at most 256 circular arc edge records");
+                };
+                if items.len() > board::drawing::MAX_POINTS {
+                    return Err("must contain at most 256 circular arc edge records");
+                }
+                if !items.iter().all(|item| item.is_object() && item.get("center").is_some_and(|center| Self::Point.validate(center).is_ok())) {
+                    return Err("must contain circular arc edge objects with valid centers");
+                }
+                serde_json::from_value::<Vec<board::drawing::DrawingArc>>(value.clone())
+                    .map_err(|_| "must contain circular arc edge records")
+                    .and_then(|arcs| {
+                        if arcs.iter().all(|arc| arc.edge < board::drawing::MAX_POINTS && crate::wire::valid_point(&arc.center)) {
+                            Ok(())
+                        } else {
+                            Err("must contain circular arc edges with valid indices and bounded centers")
+                        }
+                    })
             }
             Self::DrawingId | Self::TrackId | Self::ReferenceProfileId
                 if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) =>
@@ -3643,6 +3665,7 @@ const CATALOG: &[Command] = &[
                 summary: "Physical stroke in nanometers; required outside Board Outline",
                 kind: ParamKind::TrackWidth,
             },
+            Param { name: "arcs", required: false, summary: "Optional circular-arc edges keyed by segment index", kind: ParamKind::DrawingArcs },
             Param { name: "closed", required: true, summary: "Join the last vertex to the first", kind: ParamKind::Closed },
             Param { name: "filled", required: false, summary: "Solid fill for a closed silkscreen polygon", kind: ParamKind::Closed },
             Param {
@@ -3667,6 +3690,12 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Physical stroke in nanometers; omitted retains the current width",
                 kind: ParamKind::TrackWidth,
+            },
+            Param {
+                name: "arcs",
+                required: false,
+                summary: "Optional circular-arc edges keyed by segment index; omitted leaves straight edges",
+                kind: ParamKind::DrawingArcs,
             },
             Param { name: "closed", required: true, summary: "Join the last vertex to the first", kind: ParamKind::Closed },
             Param { name: "filled", required: false, summary: "Solid fill for a closed silkscreen polygon", kind: ParamKind::Closed },

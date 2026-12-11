@@ -129,6 +129,103 @@ impl Regions {
             }))
         })
     }
+
+    /// Return the closed circular arc's closest separation from material in nanometres.
+    /// Contact and overlap return zero, and empty material returns `None`.
+    pub fn arc_gap_nm(&self, center_nm: [f64; 2], radius_nm: f64, start: f64, sweep: f64) -> Result<Option<f64>> {
+        let center = fractional_point_mm(center_nm)?;
+        if !radius_nm.is_finite() || radius_nm <= 0.0 || !start.is_finite() || !sweep.is_finite() || sweep == 0.0 {
+            return Err(invalid("arc gap needs a finite positive radius and nonzero sweep"));
+        }
+        if self.is_empty() {
+            return Ok(None);
+        }
+        guard("planar material arc gap", || {
+            let edges = self.boundary_edges()?;
+            let arc = Arc { center, radius: radius_nm / NM_PER_MM as f64, start, sweep };
+            let query = BoundaryEdge::Arc(arc);
+            let tolerance = roundoff(edges, &[query]);
+            let gap = edges.iter().map(|&edge| edge_gap(query, edge, tolerance)).fold(f64::INFINITY, f64::min);
+            Ok(Some(if gap <= tolerance || strictly_contains(self, arc.at(arc.start)) { 0.0 } else { gap * NM_PER_MM as f64 }))
+        })
+    }
+
+    /// Whether the open circular arc meets the strict interior of this material.
+    pub fn arc_penetrates(&self, center_nm: [f64; 2], radius_nm: f64, start: f64, sweep: f64) -> Result<bool> {
+        let center = fractional_point_mm(center_nm)?;
+        if !radius_nm.is_finite() || radius_nm <= 0.0 || !start.is_finite() || !sweep.is_finite() {
+            return Err(invalid("arc penetration needs a finite positive radius and angle"));
+        }
+        if sweep == 0.0 || self.is_empty() {
+            return Ok(false);
+        }
+        guard("planar material arc penetration", || {
+            let edges = self.boundary_edges()?;
+            let arc = Arc { center, radius: radius_nm / NM_PER_MM as f64, start, sweep };
+            let span = sweep.abs();
+            let sign = sweep.signum();
+            let mut cuts = vec![0.0, span];
+            let mut push_radial = |radial: Vec2| {
+                let angle = radial.y.atan2(radial.x);
+                let delta = ((angle - start) * sign).rem_euclid(TAU);
+                if delta > 0.0 && delta < span {
+                    cuts.push(delta);
+                }
+            };
+            for &edge in edges {
+                match edge {
+                    BoundaryEdge::Line(a, b) => {
+                        let along = b - a;
+                        let length = norm(along);
+                        if length == 0.0 {
+                            continue;
+                        }
+                        let unit = along / length;
+                        let offset = arc.center - a;
+                        for t in line_arc_contacts(unit, dot(offset, unit), cross(unit, offset), arc, 0.0).into_iter().flatten() {
+                            if (0.0..=length).contains(&t) {
+                                push_radial(a + unit * t - arc.center);
+                            }
+                        }
+                    }
+                    BoundaryEdge::Arc(other) => {
+                        let offset = other.center - arc.center;
+                        let center_gap = norm(offset);
+                        if center_gap == 0.0 {
+                            for endpoint in [other.at(other.start), other.at(other.start + other.sweep)] {
+                                let radial = endpoint - arc.center;
+                                if arc.accepts(radial) {
+                                    push_radial(radial);
+                                }
+                            }
+                            continue;
+                        }
+                        let sum = arc.radius + other.radius;
+                        let difference = (arc.radius - other.radius).abs();
+                        if (difference..=sum).contains(&center_gap) {
+                            let unit = offset / center_gap;
+                            let along = (center_gap + (arc.radius - other.radius) * sum / center_gap) * 0.5;
+                            let height = ((arc.radius - along.abs()).max(0.0) * (arc.radius + along.abs())).sqrt();
+                            for side in [-1.0, 1.0] {
+                                let from_a = unit * along + perpendicular(unit) * (height * side);
+                                if arc.accepts(from_a) && other.accepts(from_a - offset) {
+                                    push_radial(from_a);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cuts.sort_unstable_by(f64::total_cmp);
+            Ok(cuts.windows(2).any(|pair| {
+                if pair[1] - pair[0] <= 1e-12 {
+                    return false;
+                }
+                let angle = start + sign * pair[0].midpoint(pair[1]);
+                strictly_contains(self, arc.at(angle))
+            }))
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
