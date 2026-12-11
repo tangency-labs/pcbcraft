@@ -1318,7 +1318,8 @@ mod reply_size_tests {
             let (headless_before, live_before) = (headless.snapshot().unwrap(), editor.0.snapshot().unwrap());
             let request_headless = request(headless.revision());
             let answer = call_session(&mut headless, "engine.execute", &request_headless["params"]).unwrap();
-            let live_answer = call_editor(&mut editor, &request(editor.0.revision())).unwrap();
+            let live_revision = editor.0.revision();
+            let live_answer = call_editor(&mut editor, &request(live_revision)).unwrap();
             assert_eq!(answer["net_changes"]["connectivity"], live_answer["net_changes"]["connectivity"], "{answer} {live_answer}");
             assert!(answer["net_changes"]["connectivity"]["count"].as_u64().unwrap() > 0, "{answer}");
             assert_eq!(ids(&answer), ids(&live_answer));
