@@ -353,10 +353,14 @@ impl ColumnMapping {
     }
 }
 
-/// Whether the sampled cell values of `column` look like symbol unit names or small 1-based
-/// contiguous unit counts (`1..=k`), rather than unrelated numeric columns such as I/O bank numbers.
+/// Whether a unit-alias column maps to the unit field. An explicit `Unit` or `Subpart` header
+/// always maps, so unit normalization and its findings run on every value. An ambiguous header
+/// (`Bank`, `Part`, `Section`, `Group`) maps only when its sampled values look like symbol unit
+/// names or small 1-based contiguous unit counts (`1..=k`), not unrelated numbers such as I/O banks.
 fn looks_like_unit_column(header_norm: &str, data_records: &[ParsedRecord], column: usize) -> bool {
-    let explicit_unit_header = matches!(header_norm, "unit" | "subpart");
+    if matches!(header_norm, "unit" | "subpart") {
+        return true;
+    }
     let mut saw_value = false;
     let mut all_have_letter = true;
     let mut any_valid_unit_id = false;
@@ -390,9 +394,9 @@ fn looks_like_unit_column(header_norm: &str, data_records: &[ParsedRecord], colu
     }
 
     if !saw_value {
-        return explicit_unit_header;
+        return false;
     }
-    if all_have_letter && (explicit_unit_header || any_valid_unit_id) {
+    if all_have_letter && any_valid_unit_id {
         return true;
     }
     if header_norm == "bank" {
@@ -1967,14 +1971,18 @@ mod tests {
         assert_eq!(counts_reply["mapping"]["unit"], 2);
         assert_eq!(counts_reply["guessed_columns"]["unit"], json!({"column": 2, "header": "Unit"}));
 
-        // Unit column with 0-based or gapped/large numbers does not map to unit.
-        let unit_zero = "Pin\tName\tUnit\n1\tIO_1\t0\n2\tIO_2\t3\n";
-        let zero_reply = session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": unit_zero, "has_header": true})).unwrap();
+        // An ambiguous Group column with 0-based or gapped/large numbers does not map to unit.
+        let group_zero = "Pin\tName\tGroup\n1\tIO_1\t0\n2\tIO_2\t3\n";
+        let zero_reply = session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": group_zero, "has_header": true})).unwrap();
         assert_eq!(zero_reply["mapping"]["unit"], Value::Null);
 
-        let unit_large = "Pin\tName\tUnit\n1\tIO_1\t34\n2\tIO_2\t35\n";
-        let large_reply = session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": unit_large, "has_header": true})).unwrap();
+        let group_large = "Pin\tName\tGroup\n1\tIO_1\t34\n2\tIO_2\t35\n";
+        let large_reply = session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": group_large, "has_header": true})).unwrap();
         assert_eq!(large_reply["mapping"]["unit"], Value::Null);
+
+        let group_counts = "Pin\tName\tGroup\n1\tIO_1\t1\n2\tIO_2\t2\n";
+        let group_reply = session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": group_counts, "has_header": true})).unwrap();
+        assert_eq!(group_reply["mapping"]["unit"], 2);
 
         // Skipping numeric Bank lets a later valid Unit column win auto-detection.
         let bank_then_unit = "Pin\tName\tBank\tUnit\n1\tVCC\t0\tpower\n2\tIO_1\t3\tio\n";
@@ -2000,6 +2008,36 @@ mod tests {
         );
         let explicit = session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": unit_counts, "mapping": {"number": 0, "name": 1}})).unwrap();
         assert_eq!(explicit["guessed_columns"], json!({}));
+    }
+
+    /// Explicit `Unit` and `Subpart` headers always map, whatever their values: mixed valid unit
+    /// IDs keep their units, numeric IDs are normalized, and malformed cells keep a blocking finding.
+    #[test]
+    fn explicit_unit_headers_always_map_and_keep_unit_findings() {
+        let mut session = Session::default();
+        let preview = |session: &mut Session, text: &str| {
+            session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": text, "delimiter": "comma", "has_header": true})).unwrap()
+        };
+
+        let mixed = preview(&mut session, "Pin,Name,Unit\n1,IN,1\n2,OUT,B\n");
+        assert_eq!(mixed["mapping"]["unit"], 2);
+        assert_eq!(mixed["guessed_columns"]["unit"], json!({"column": 2, "header": "Unit"}));
+        assert_eq!(mixed["rows"][0]["unit"], "1");
+        assert_eq!(mixed["rows"][1]["unit"], "b");
+
+        for (text, units) in [("Pin,Name,Unit\n1,IO_1,0\n2,IO_2,3\n", ["0", "3"]), ("Pin,Name,Unit\n1,IO_1,34\n2,IO_2,35\n", ["34", "35"])] {
+            let reply = preview(&mut session, text);
+            assert_eq!(reply["mapping"]["unit"], 2, "{text}");
+            assert_eq!([reply["rows"][0]["unit"].clone(), reply["rows"][1]["unit"].clone()], units.map(Value::from), "{text}");
+        }
+
+        for header in ["Unit", "Subpart"] {
+            let reply = preview(&mut session, &format!("Number,{header}\n1,A\n2,/\n"));
+            assert_eq!(reply["mapping"]["unit"], 1, "{header}");
+            assert_eq!(reply["rows"][0]["unit"], "a", "{header}");
+            assert_eq!(reply["can_accept"], false, "{header}");
+            assert!(reply["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "invalid_unit_name"), "{header}: {}", reply["findings"]);
+        }
     }
 
     /// Repro + red test for #916 slice 1: composed pin numbers combine multiple columns with an

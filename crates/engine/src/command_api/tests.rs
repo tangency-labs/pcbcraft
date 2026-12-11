@@ -1246,6 +1246,9 @@ fn exclusive_required_forms_added_beside_an_old_form_are_compatible() {
     assert!(changes.iter().any(|change| change.starts_with("breaking:") && change.contains("params.oneOf")), "changed oneOf: {changes:?}");
 }
 
+/// Widening an integer column field to `oneOf [old, array]` is compatible only while the old arm
+/// is kept unchanged and the new arm's type is disjoint from it; each listed case (overlapping or
+/// untyped arm, tightened or duplicated old arm, extra sibling keyword) must stay breaking.
 #[test]
 fn disjoint_type_one_of_widening_is_compatible_only_when_old_arm_is_preserved_and_disjoint() {
     let old_col = json!({"type": "integer", "minimum": 0, "maximum": 63});
