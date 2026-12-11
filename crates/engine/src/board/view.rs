@@ -649,7 +649,7 @@ impl<'a> BoardView<'a> {
                         return false;
                     }
                     let layers = CopperLayers::resolve(self.setup(), pad.copper, footprint.bottom);
-                    resolve_pad_stack(footprint, pad, &layers)
+                    resolve_pad_stack(footprint, pad, &layers, ProjectionArtwork::PadCopper)
                         .is_some_and(|stack| stack.copper.into_iter().filter_map(|(_, land)| land).any(|land| bounds_meet(land.contour().bounds())))
                 })
             })
@@ -735,7 +735,10 @@ impl<'a> BoardView<'a> {
                         let stack = physical
                             .and_then(|physical| {
                                 let membership = copper_layers.as_ref()?;
-                                let stack = resolve_pad_stack(footprint, physical, membership);
+                                let stack = resolve_pad_stack(footprint, physical, membership, artwork);
+                                if matches!(artwork, ProjectionArtwork::PadCopper) {
+                                    return stack;
+                                }
                                 let definition = definition?;
                                 let authored = if footprint.pad_overrides.contains_key(&physical.number) {
                                     definition
@@ -1007,6 +1010,8 @@ enum ProjectionArtwork {
 }
 
 /// Project owned paths to physical layers and retain their source ownership.
+/// The pad-copper projection emits only pad-owned outlines without triangles or generated
+/// profile paths. The full projection includes all visible artwork and outline paths.
 fn user_graphics(
     project: &Project,
     footprint: &super::Footprint,
@@ -1017,28 +1022,48 @@ fn user_graphics(
 ) -> Vec<UserGraphicView> {
     let Some(definition) = definition else { return Vec::new() };
     let resolve = user_artwork_layers(project, footprint, definition);
-    let include = |layer: &super::user_artwork::LayerRef| {
-        (matches!(artwork, ProjectionArtwork::All)
-            || matches!(layer, super::user_artwork::LayerRef::Copper { owner: super::user_artwork::CopperOwner::Pad { .. }, .. }))
-            && resolve(layer).is_some()
-    };
-    let mut graphics: Vec<_> = super::user_artwork::paths(&definition.layer_artwork, &definition.fields, Some((reference, value)), include)
-        .filter_map(|(local_layer, path)| {
-            Some(UserGraphicView {
-                layer: resolve(local_layer)?,
-                copper_owner: match local_layer {
-                    super::user_artwork::LayerRef::Copper { owner, .. } => Some(owner.clone()),
-                    _ => None,
-                },
-                points: path.points.into_iter().map(|point| footprint.point(point)).collect(),
-                closed: path.closed,
-                stroke_nm: path.stroke_nm,
-                triangles: path.triangles,
+    if matches!(artwork, ProjectionArtwork::PadCopper) {
+        use super::user_artwork::{Artwork, CopperOwner, LayerRef, copper_outline};
+        return definition
+            .layer_artwork
+            .iter()
+            .filter_map(|item| {
+                let Artwork::Shape { layer: layer @ LayerRef::Copper { owner: owner @ CopperOwner::Pad { .. }, .. }, shape } = item else {
+                    return None;
+                };
+                let layer = resolve(layer)?;
+                let mut points = copper_outline(shape)?;
+                if points.first() == points.last() {
+                    points.pop();
+                }
+                Some(UserGraphicView {
+                    layer,
+                    copper_owner: Some(owner.clone()),
+                    points: points.into_iter().map(|point| footprint.point(point)).collect(),
+                    closed: true,
+                    stroke_nm: 0,
+                    triangles: Vec::new(),
+                })
             })
-        })
-        .collect();
-    if matches!(artwork, ProjectionArtwork::All)
-        && (!definition.outline_cutouts.is_empty() || !definition.outline_segments.is_empty())
+            .collect();
+    }
+    let mut graphics: Vec<_> =
+        super::user_artwork::paths(&definition.layer_artwork, &definition.fields, Some((reference, value)), |layer| resolve(layer).is_some())
+            .filter_map(|(local_layer, path)| {
+                Some(UserGraphicView {
+                    layer: resolve(local_layer)?,
+                    copper_owner: match local_layer {
+                        super::user_artwork::LayerRef::Copper { owner, .. } => Some(owner.clone()),
+                        _ => None,
+                    },
+                    points: path.points.into_iter().map(|point| footprint.point(point)).collect(),
+                    closed: path.closed,
+                    stroke_nm: path.stroke_nm,
+                    triangles: path.triangles,
+                })
+            })
+            .collect();
+    if (!definition.outline_cutouts.is_empty() || !definition.outline_segments.is_empty())
         && let Some(layer) =
             project.boards().next().and_then(|board| board.layers().into_iter().find(|layer| layer.purpose == super::setup::LayerPurpose::Outline))
     {
@@ -1055,7 +1080,8 @@ fn user_graphics(
     graphics
 }
 
-/// Reuse saved technical paths for identical immutable board/component inputs. The short cache
+/// Cache only full artwork projections for identical immutable board/component inputs.
+/// Copper-only callers bypass this cache. The short cache
 /// lock only captures a slot; generation and cloning happen outside it. Contention or poisoning
 /// falls back to uncached geometry. Cold readers may duplicate work instead of waiting for
 /// another worker's geometry generation, without changing the pinned definition.
@@ -1156,11 +1182,13 @@ fn reference_graphics(project: &Project, footprint: &super::Footprint, reference
 }
 
 /// Resolve both legacy and general stacks into the same physical-layer representation.
-/// Resolve explicit per-layer lands and aperture overrides in the installed board stack.
-pub(super) fn resolve_pad_stack(
+/// Resolve explicit per-layer lands in the installed board stack. Only the full projection
+/// resolves authored mask, paste and window overrides.
+fn resolve_pad_stack(
     footprint: &super::Footprint,
     pad: &super::definition::RectPad,
     membership: &CopperLayers,
+    artwork: ProjectionArtwork,
 ) -> Option<ResolvedPadStack> {
     if let Some(stack) = &pad.pad_stack {
         let mut resolved = ResolvedPadStack::default();
@@ -1169,6 +1197,9 @@ pub(super) fn resolve_pad_stack(
                 let id = entry.layer.resolve(layers, footprint.bottom)?;
                 Some((id, entry.feature.place_on(pad.center, footprint)))
             }));
+        }
+        if matches!(artwork, ProjectionArtwork::PadCopper) {
+            return Some(resolved);
         }
         resolved.apertures = [&stack.mounting_mask, &stack.opposite_mask, &stack.mounting_paste, &stack.opposite_paste]
             .map(|feature| feature.as_ref().map(|feature| feature.place_on(pad.center, footprint)));

@@ -11,7 +11,9 @@ use crate::{
         definition::PadShape,
         fill::{Fill, ProblemKind, ZoneFill},
         setup::{LayerPurpose, Stratum},
+        user_artwork::{Artwork, CopperOwner, LayerRef},
     },
+    library_graphics::Geometry,
     schematic::Point,
 };
 use pcbcraft_geometry::{
@@ -276,6 +278,17 @@ fn preflight_placements(view: BoardView<'_>, sources: &mut usize, check: &mut im
             return Err(format!("Could not resolve the pinned definition of footprint-{}.", placement.id));
         };
         charge(sources, definition.pads.len() + definition.non_plated_holes.len(), MAX_SOURCES)?;
+        for artwork in &definition.layer_artwork {
+            if let Artwork::Shape { layer: LayerRef::Copper { owner: CopperOwner::Pad { .. }, .. }, shape } = artwork {
+                check()?;
+                let vertices = match &shape.geometry {
+                    Geometry::Rectangle { .. } => 4,
+                    Geometry::Polyline { points, closed: true } => points.len(),
+                    _ => return Err(format!("Cannot resolve pad-owned copper artwork on footprint-{}.", placement.id)),
+                };
+                charge(sources, vertices.saturating_add(1), MAX_SOURCES)?;
+            }
+        }
         if !outline_layers.is_empty() {
             for path in definition.outline_cutouts.iter().chain(&definition.outline_segments) {
                 check()?;
