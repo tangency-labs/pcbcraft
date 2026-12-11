@@ -1,5 +1,5 @@
 use super::*;
-use crate::{CONNECT_PINS, PLACE_RESISTOR, SET_FOOTPRINT_TRANSFORM, Session, error_codes::ErrorCode};
+use crate::{CONNECT_PINS, PLACE_RESISTOR, PLACE_SYMBOL, SET_FOOTPRINT_TRANSFORM, Session, error_codes::ErrorCode};
 use serde_json::json;
 
 /// Two resistors, R2 directly above R1, with pin 1 joined to pin 1 and pin 2 to pin 2, placed
@@ -260,4 +260,92 @@ fn tied_net_pairs_rank_by_name_not_index() {
     let ranked: Vec<_> = rows.iter().map(|row| (row.nets.clone(), row.crossings)).collect();
     let pair = |a: &str, b: &str| [a.to_owned(), b.to_owned()];
     assert_eq!(ranked, [(pair("Z", "Z"), 5), (pair("A", "M"), 2), (pair("A", "Z"), 2), (pair("M", "Z"), 2)]);
+}
+
+/// An op-amp U1 whose supply pins V+ and V- sit on SOIC-8 pads 8 and 4, two 0402 capacitors
+/// across V+ and V- in line with pad 8, and a third capacitor between the signal pins + and
+/// OUT, placed and accepted through the shared production commands.
+fn decoupled_amplifier() -> Session {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    for (index, definition) in ["op-amp", "capacitor", "capacitor", "capacitor"].into_iter().enumerate() {
+        session
+            .apply(PLACE_SYMBOL, &json!({"definition":definition,"x_nm":index as i64 * 25_400_000,"y_nm":0,"expected_revision":session.revision()}))
+            .unwrap();
+    }
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    let soic = super::super::definition::basic_components("soic8").unwrap();
+    let chip = super::super::definition::basic_components("capacitor-0402").unwrap();
+    let pins = json!({"1":"1","2":"2"});
+    let parts = [
+        (&soic, json!({"+":"3","-":"2","OUT":"1","V+":"8","V-":"4"}), json!(["5", "6", "7"]), (0, 0)),
+        (&chip, pins.clone(), json!([]), (5_000_000, -1_905_000)),
+        (&chip, pins.clone(), json!([]), (10_000_000, -1_905_000)),
+        (&chip, pins, json!([]), (0, 10_000_000)),
+    ];
+    for ((_, component), (definition, mapping, unconnected, (x_nm, y_nm))) in symbols.iter().zip(parts) {
+        session
+            .apply(
+                super::super::assignment::ASSIGN_FOOTPRINT,
+                &json!({"component":format!("component-{component}"),"library":definition.library,"definition":definition.id,
+                "definition_revision":definition.revision,"mapping":mapping,"unconnected_pads":unconnected,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        session
+            .apply(
+                super::super::assignment::PLACE_ASSIGNED_FOOTPRINT,
+                &json!({"component":format!("component-{component}"),"x_nm":x_nm,"y_nm":y_nm,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    for (capacitor, terminal, pin) in [(1, "1", "V+"), (2, "1", "V+"), (1, "2", "V-"), (2, "2", "V-"), (3, "1", "+"), (3, "2", "OUT")] {
+        session
+            .apply(
+                CONNECT_PINS,
+                &json!({"from":{"symbol":symbols[capacitor].0,"terminal":terminal},"to":{"symbol":symbols[0].0,"terminal":pin},
+                "expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    session.apply(super::super::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+    session
+}
+
+/// Every capacitor pad on a net that reaches an IC supply pin is listed with its straight
+/// distance to the nearest pad of that IC on the same net, worst first. A capacitor between
+/// signal pins is not listed; `limit` and `footprints` cut the list like the other rankings.
+#[test]
+fn decoupling_lists_capacitor_pads_on_supply_nets_by_distance_to_each_ic() {
+    let mut session = decoupled_amplifier();
+    let reply = report(&mut session, json!({}));
+    assert!(reply["decoupling"].is_object(), "no decoupling section: {reply}");
+    let rows = reply["decoupling"]["rows"].as_array().unwrap();
+    let summary: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let end = |side: &str| format!("{}.{}", row[side]["reference"].as_str().unwrap(), row[side]["pad"].as_str().unwrap());
+            (end("capacitor"), end("ic"), row["distance_nm"].as_i64().unwrap())
+        })
+        .collect();
+    let far = |dx: f64, dy: f64| dx.hypot(dy).round() as i64;
+    let row = |capacitor: &str, ic: &str, distance_nm| (capacitor.to_owned(), ic.to_owned(), distance_nm);
+    assert_eq!(
+        summary,
+        [
+            row("C2.2", "U1.4", far(13_100_000., 3_810_000.)),
+            row("C1.2", "U1.4", far(8_100_000., 3_810_000.)),
+            row("C2.1", "U1.8", 6_900_000),
+            row("C1.1", "U1.8", 1_900_000),
+        ]
+    );
+    assert_eq!(reply["decoupling"]["omitted"], 0);
+    assert_eq!(rows[2]["net"], rows[3]["net"]);
+    assert_ne!(rows[0]["net"], rows[2]["net"]);
+    assert_eq!(report(&mut session, json!({})), reply);
+    let first = report(&mut session, json!({"limit":1}));
+    assert_eq!((first["decoupling"]["rows"][0].clone(), first["decoupling"]["omitted"].clone()), (rows[0].clone(), json!(3)));
+    let near = rows[3]["capacitor"]["footprint"].clone();
+    let scoped = report(&mut session, json!({"footprints":[near]}));
+    let scoped: Vec<_> = scoped["decoupling"]["rows"].as_array().unwrap().iter().map(|row| row["capacitor"]["reference"].clone()).collect();
+    assert_eq!(scoped, [json!("C1"), json!("C1")]);
 }

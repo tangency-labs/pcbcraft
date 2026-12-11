@@ -73,6 +73,16 @@ pub struct FootprintRow {
     pub length_nm: i64,
 }
 
+/// Straight distance from one capacitor pad on a supply net to the nearest pad of one IC on
+/// that net.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DecouplingRow {
+    pub net: String,
+    pub distance_nm: i64,
+    pub capacitor: ReportEndpoint,
+    pub ic: ReportEndpoint,
+}
+
 /// Crossings between the airwires of two nets, or of one net with itself.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct NetPairRow {
@@ -114,6 +124,8 @@ pub struct PlacementReport {
     pub footprints: Ranked<FootprintRow>,
     pub crossing_net_pairs: Ranked<NetPairRow>,
     pub longest_airwires: Ranked<LongAirwire>,
+    /// Capacitor pads on supply nets by distance to each IC on the same net, farthest first.
+    pub decoupling: Ranked<DecouplingRow>,
 }
 
 /// Straight pad-to-pad length of one airwire, rounded to the nearest nanometre.
@@ -390,7 +402,90 @@ impl BoardView<'_> {
             footprints: Ranked::cut(part_rows.into_iter().map(|(_, row)| row).collect(), limit),
             crossing_net_pairs: Ranked::cut(rank_net_pairs(pairs, net_name), limit),
             longest_airwires: Ranked { omitted: lines.len() - longest.len(), rows: longest_rows },
+            decoupling: Ranked::cut(self.decoupling_rows(footprints), limit),
         })
+    }
+
+    /// Distances from capacitor pads to the ICs they may decouple, farthest first. A supply net
+    /// is an accepted net that reaches a `power_in` terminal of a part that is not a capacitor;
+    /// every such part on it is an IC. A capacitor is a part whose symbol's reference prefix
+    /// is `C`. Each capacitor pad on a supply net gets one row per IC on that net, measured
+    /// straight to the nearest pad the IC has on the net, at the pad positions the ratsnest
+    /// uses. Unplaced or unmapped terminals are left out. `footprints` keeps rows whose
+    /// capacitor or IC is one of those placements. Ties rank by capacitor reference and pad,
+    /// then IC reference, then footprint IDs and net index.
+    fn decoupling_rows(self, footprints: Option<&BTreeSet<u64>>) -> Vec<DecouplingRow> {
+        let project = self.project();
+        let board = &project.board;
+        let Some(baseline) = board.baseline.as_ref() else { return Vec::new() };
+        let reference = |footprint: u64| board.placement(footprint).and_then(|placement| placement.reference_on(project)).map(str::to_owned);
+        // (distance, capacitor reference, capacitor pad, IC reference, capacitor ID, IC ID, net, row)
+        let mut ranked = Vec::new();
+        for (net, state) in baseline.nets.iter().enumerate() {
+            // Placed pads of each footprint on this net, and whether that part is a capacitor
+            // or has a supply pin here.
+            let mut parts = BTreeMap::<u64, (bool, bool, Vec<(String, Point)>)>::new();
+            for key in &state.terminals {
+                let (Some(footprint), Some(part)) =
+                    (board.by_component.get(&key.component).and_then(|&index| board.footprints.get(index)), project.components.get(&key.component))
+                else {
+                    continue;
+                };
+                let entry = parts.entry(footprint.id).or_default();
+                entry.0 = part.definition.reference_prefix() == "C";
+                entry.1 |= part
+                    .definition
+                    .pins()
+                    .iter()
+                    .any(|pin| pin.number == key.terminal && pin.electrical_type == crate::schematic::ElectricalType::PowerIn);
+                for number in footprint.pads_for(&key.terminal) {
+                    if let Some(position) = footprint.pad_position(number, board) {
+                        entry.2.push((number.as_str().to_owned(), position));
+                    }
+                }
+            }
+            let end = |footprint: u64, (pad, position): &(String, Point)| ReportEndpoint {
+                footprint: format!("footprint-{footprint}"),
+                reference: reference(footprint),
+                pad: pad.clone(),
+                position: *position,
+            };
+            let ics: Vec<_> = parts.iter().filter(|(_, (capacitor, supply, pads))| !capacitor && *supply && !pads.is_empty()).collect();
+            for (&capacitor, (_, _, pads)) in parts.iter().filter(|(_, (capacitor, _, _))| *capacitor) {
+                for pad in pads {
+                    for &(&ic, (_, _, ic_pads)) in &ics {
+                        if footprints.is_some_and(|set| !set.contains(&capacitor) && !set.contains(&ic)) {
+                            continue;
+                        }
+                        let Some((distance_nm, nearest)) = ic_pads
+                            .iter()
+                            .map(|other| (airwire_length_nm(pad.1, other.1), other))
+                            .min_by_key(|(distance, other)| (*distance, &other.0))
+                        else {
+                            continue;
+                        };
+                        let row = DecouplingRow {
+                            net: baseline.net_name(net).unwrap_or_else(|| "Unresolved net".into()),
+                            distance_nm,
+                            capacitor: end(capacitor, pad),
+                            ic: end(ic, nearest),
+                        };
+                        ranked.push((
+                            Reverse(distance_nm),
+                            row.capacitor.reference.clone(),
+                            pad.0.clone(),
+                            row.ic.reference.clone(),
+                            capacitor,
+                            ic,
+                            net,
+                            row,
+                        ));
+                    }
+                }
+            }
+        }
+        ranked.sort_by(|a, b| (&a.0, &a.1, &a.2, &a.3, a.4, a.5, a.6).cmp(&(&b.0, &b.1, &b.2, &b.3, b.4, b.5, b.6)));
+        ranked.into_iter().map(|entry| entry.7).collect()
     }
 }
 
