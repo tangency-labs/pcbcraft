@@ -1546,8 +1546,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             && board.matching_groups.is_some())
     {
         return Err(
-            "board.json: matching_groups require board format 71, 72, 73, 75, 77, 79, 80, 81 or 82, and format 71 requires matching_groups"
-                .into(),
+            "board.json: matching_groups require board format 71, 72, 73, 75, 77, 79, 80, 81 or 82, and format 71 requires matching_groups".into()
         );
     }
     // Formats 69 and 75 require a zone minimum width; formats 77, 80 and 82 accept one without

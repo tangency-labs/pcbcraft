@@ -539,7 +539,9 @@ fn stitch_groups_with_island_area_limits_save_as_format_82() {
     let reopened = decode_documents(&combined).unwrap();
     assert_eq!(encode_documents(reopened.clone()).unwrap(), combined);
     assert!(vias.iter().all(|id| reopened.board.vias.iter().find(|via| via.id == *id).unwrap().stitch_group == Some(group)));
-    assert!(matches!(relabel(&combined, STITCH_GROUP_BOARD_FORMAT), Err(error) if error.contains("min_unconnected_island_area_nm2 requires board format 73, 81 or 82")));
+    assert!(
+        matches!(relabel(&combined, STITCH_GROUP_BOARD_FORMAT), Err(error) if error.contains("min_unconnected_island_area_nm2 requires board format 73, 81 or 82"))
+    );
     assert!(matches!(relabel(&combined, "pcbcraft-board/73"), Err(error) if error.contains("via stitch groups require board format")));
     s.open_snapshot(reopened);
     run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": true})).unwrap();
