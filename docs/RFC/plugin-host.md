@@ -77,10 +77,10 @@ which keeps the feature out of the engine entirely (question 1).
 - **Adoption.** `commit_transaction` (L443) publishes the scratch's final snapshot as one history
   entry, and only when the live session still matches the base: the same revision, and the same
   library catalog, its `generation()` and `cache_identity()` (`library/sources.rs:1110-1116`)
-  equal to those taken at `begin_transaction`. A source load, removal or refresh during the run
-  moves the generation (`sources.rs:1172`, `1208`, `1216`) but not the revision, so without this
-  check a guest could adopt a symbol placed from a source the live session no longer has.
-  Otherwise it fails with `stale_revision` and nothing changes.
+  equal to those taken at `begin_transaction`. Every live catalog change (source load, refresh,
+  library publish, removal, failed refresh, bundled library switched off) moves the generation
+  (`sources.rs:1085`, `1172`, `1208`, `1216`) but not the revision. The check covers every run,
+  not only catalog-dependent edits; on a mismatch it fails with `stale_revision`, nothing changes.
 - **Rollback.** `rollback_transaction` (L453) drops the scratch.
 - **Cancellation.** `is_cancelled` (L512) reads a flag that Stop in the editor, or the MCP
   caller's cancellation, sets. `progress` (L497) goes to the status bar or an MCP progress
@@ -114,8 +114,8 @@ use outside tests); a later `file` group would get its own grants, never the cal
 3. A guest error, trap, cancel, exhausted fuel, memory, host calls or deadline, or invalid result
    JSON rolls back ([`native.rs` L1240-L1262][native-commit]): project, revision and history stay as they were.
 4. A human edit during the run moves the live revision; adoption then fails with `stale_revision`
-   and the project is unchanged. So does a library source loaded, removed or refreshed in the
-   live session during the run (section 3, Adoption). The run is never repeated on the UI thread.
+   and the project is unchanged. So does any change to the live library catalog during the run
+   (section 3, Adoption). The run is never repeated on the UI thread.
 5. Runs execute off the UI thread; only the adoption touches the live session.
 6. Reads never add history: a run whose scratch revision did not move commits nothing. Its
    session-only effects (review tokens, an ERC report) are dropped with the scratch; commands
@@ -212,7 +212,7 @@ Each with our proposed default.
 3. **Revision.** One SolidCraft revision for the `de3c68956eeb` group (the app's
    `solidcore-record` pin included) and the plugin crates, or a second revision? *Default: one revision, bumped in the dependency PR.*
 4. **Adoption.** One history entry of the existing `HistoryEntry::Project` kind, refused when the
-   revision moved? *Default: yes.*
+   revision or the library catalog moved? *Default: yes.*
 5. **Discovery.** Is an additive `catalog` interface wanted in the shared WIT, and where is it
    reviewed? *Default: yes, reviewed in SolidCraft.*
 6. **Packages.** In the first version, `plugin.run` takes an explicit package path and hash, with
