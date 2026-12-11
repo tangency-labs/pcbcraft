@@ -144,6 +144,7 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::RESOLVE_PART
             | sources::READ_SYMBOL
             | sources::PARSE_QUANTITY
+            | sources::COMPARE_PARTS
             | sources::PREVIEW_PIN_REMAP
             | sources::PREVIEW_PIN_TABLE
             | sources::CHECK_LAND_PATTERN_DEVIATION
