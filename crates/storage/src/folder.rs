@@ -343,7 +343,8 @@ fn publish(
 /// staged payload is checked before the first mutation. Unrelated changes stop recovery.
 /// Before the journal is retired, every directory on a replaced document's path and the root
 /// are synced once each, reporting `synced-directory:<prefix>` (empty for the root), so an
-/// entry an earlier interrupted recovery created but never synced is made durable. A failure
+/// entry an earlier interrupted recovery created but never synced is made durable on Unix
+/// (directory syncs do nothing on Windows; see the storage manual). A failure
 /// before retirement, including a failed sync, returns the error and leaves the journal active
 /// for a later retry. A failure after retirement, such as a later sync or the `completed`
 /// checkpoint, returns the error with the journal already moved out of its active location.
