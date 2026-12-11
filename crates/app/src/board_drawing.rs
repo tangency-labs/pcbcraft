@@ -656,6 +656,16 @@ pub(super) fn paint(
             }
             continue;
         }
+        if let Some((center, radius)) = pcbcraft_engine::board::circular_guide::drawing_geometry(&drawing) {
+            let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+            let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
+            painter.circle_stroke(
+                camera.screen(center, rect),
+                radius as f32 * scale,
+                egui::Stroke::new(drawing.stroke_nm.map_or(1., |w| w as f32 * scale).max(1.), color),
+            );
+            continue;
+        }
         let screen: Vec<_> = drawing.points.iter().map(|point| camera.screen(*point, rect)).collect();
         if state.zone {
             let holes: Vec<Vec<_>> = view
