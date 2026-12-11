@@ -333,7 +333,7 @@ impl Fragment {
     /// Serialize just the fragment; no paths, credentials, unused definitions or source files travel.
     /// Feature envelopes preserve ratings and hole definitions, including their combination.
     pub fn to_text(&self) -> Result<String, CommandError> {
-        let documents = crate::persistence::encode_documents(self.project.clone())
+        let documents = crate::persistence::encode_work_documents(self.project.clone())
             .map_err(invalid)?
             .into_iter()
             .map(|(path, bytes)| String::from_utf8(bytes).map(|text| (path, text)).map_err(invalid))
@@ -731,7 +731,7 @@ pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, Comman
     board.matching_groups = Arc::default();
     // The outer transaction validates the retained relations after reconciliation.
     board.relations = None;
-    let documents = crate::persistence::encode_documents(Arc::new(geometry)).map_err(invalid)?;
+    let documents = crate::persistence::encode_work_documents(Arc::new(geometry)).map_err(invalid)?;
     crate::persistence::decode_documents(&documents).map_err(invalid)?;
     Ok(project)
 }

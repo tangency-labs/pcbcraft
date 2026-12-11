@@ -665,7 +665,7 @@ impl crate::Session {
         }
         let mut next = project.clone();
         Arc::make_mut(&mut next.board).baseline = Some(Arc::new(baseline));
-        crate::persistence::encode_documents(Arc::new(next.clone())).map_err(crate::CommandError::InvalidParams)?;
+        crate::persistence::check_documents(Arc::new(next.clone())).map_err(crate::CommandError::InvalidParams)?;
         self.change(next)?;
         Ok(())
     }
@@ -678,7 +678,7 @@ pub(crate) fn capture_source(project: &Project) -> Result<SourceCapture, crate::
     use sha2::{Digest, Sha256};
     #[cfg(test)]
     super::relations::probes::hit(super::relations::probes::Op::SourceEncode);
-    let documents = crate::persistence::encode_documents(Arc::new(project.clone())).map_err(crate::CommandError::InvalidParams)?;
+    let documents = crate::persistence::encode_work_documents(Arc::new(project.clone())).map_err(crate::CommandError::InvalidParams)?;
     #[cfg(test)]
     super::relations::probes::hit(super::relations::probes::Op::SourceDigest);
     let mut digest = Sha256::new();

@@ -153,7 +153,7 @@ pub(crate) struct Prepared {
 pub(crate) fn certify(snapshot: Arc<Project>) -> Result<String, CommandError> {
     #[cfg(test)]
     super::probes::hit(super::probes::Op::CandidateEncode);
-    let documents = crate::persistence::encode_documents(snapshot).map_err(crate::board::relations::commands::invalid)?;
+    let documents = crate::persistence::encode_work_documents(snapshot).map_err(crate::board::relations::commands::invalid)?;
     #[cfg(test)]
     super::probes::hit(super::probes::Op::CandidateDigest);
     let mut digest = Sha256::new();

@@ -307,7 +307,7 @@ impl Session {
                 let (next, _) = apply_candidate(&plan.base.snapshot, &plan.accepted, &plan.proposed).map_err(CommandError::InvalidParams)?;
                 #[cfg(test)]
                 relations::probes::hit(relations::probes::Op::CandidateEncode);
-                crate::persistence::encode_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
+                crate::persistence::check_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
                 self.change(next)?;
             }
             Payload::NoOp => {

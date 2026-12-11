@@ -264,8 +264,8 @@ impl Project {
             .max(self.net_registry.highest_object_id())
             .max(self.board.baseline.as_ref().and_then(|baseline| baseline.components.keys().next_back().copied()).unwrap_or(0))
             .max(self.board.footprints().last().map_or(0, |f| f.id))
-            // A stale variant choice keeps its component ID reserved.
-            .max(self.assembly_variants.iter().filter_map(|variant| variant.population.keys().next_back().copied()).max().unwrap_or(0))
+            // A stale variant choice, override or substitution keeps its component ID reserved.
+            .max(self.assembly_variants.iter().map(crate::board::assembly::variants::Variant::highest_component).max().unwrap_or(0))
     }
 }
 

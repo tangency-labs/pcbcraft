@@ -113,8 +113,45 @@ fn ordinal(text: &str) -> Option<u64> {
     text.strip_prefix("component-").and_then(|id| id.parse::<u64>().ok()).filter(|id| *id > 0 && text == format!("component-{id}"))
 }
 
+/// Set a part's Value as a Base edit does: the text is trimmed; a part whose selection declares
+/// a primary quantity parses it with that quantity and stores the canonical value; the result
+/// must be a valid Value. Text equal to the current Value is kept without parsing, so an
+/// unchanged field never re-stores or refuses what the part already holds. A refusal leaves
+/// `part` as it was only in its value; callers discard the part on error.
+pub(crate) fn typed_value(part: &mut schematic::PartInstance, value: &str) -> Result<(), String> {
+    set_value(part, value, false)
+}
+
+/// Check a variant's explicit value override as [`typed_value`] does, but always with the
+/// listed part's typed parser, also when the text equals the Value the part inherits: an
+/// override is the variant's own text, so a substitute's quantity must accept it.
+pub(crate) fn typed_override(part: &mut schematic::PartInstance, value: &str) -> Result<(), String> {
+    set_value(part, value, true)
+}
+
+/// Store `value`, trimmed, as `part`'s Value. When `always_parse` is set, or the text differs
+/// from the current Value, a selection that declares a primary quantity parses it and the
+/// canonical text is stored; `always_parse` is false for a Base edit (unchanged text is kept
+/// unparsed) and true for a variant's explicit override. The result must pass the Value check.
+///
+/// :raises: the parser's or the Value check's message. The parser can already have updated the
+/// selection's quantity when the final Value check refuses, so callers must discard `part` (a
+/// candidate copy) on error.
+fn set_value(part: &mut schematic::PartInstance, value: &str, always_parse: bool) -> Result<(), String> {
+    let mut value = value.trim().to_owned();
+    if (always_parse || value != part.value)
+        && let Some(selection) = &mut part.part
+        && let Some(canonical) = selection.set_primary_value(&value)?
+    {
+        value = canonical;
+    }
+    schematic::check_value(&value)?;
+    part.value = value;
+    Ok(())
+}
+
 /// Name the row in a parameter or lookup error, so a table can point at it.
-fn row_error(component: &str, error: CommandError) -> CommandError {
+pub(crate) fn row_error(component: &str, error: CommandError) -> CommandError {
     match error {
         CommandError::InvalidParams(message) => CommandError::InvalidParams(format!("{component}: {message}")),
         CommandError::NotFound(message) => CommandError::NotFound(format!("{component}: {message}")),
@@ -150,7 +187,7 @@ impl Session {
             None
         } else {
             let prepared = self.prepare_change(candidate)?;
-            crate::persistence::encode_documents(prepared.snapshot.clone()).map_err(CommandError::InvalidParams)?;
+            crate::persistence::check_documents(prepared.snapshot.clone()).map_err(CommandError::InvalidParams)?;
             (params["dry_run"].as_bool() != Some(true)).then_some(prepared)
         };
         let revision = prepared.as_ref().map_or(self.revision, |prepared| (self.revision + 1).max(prepared.highest));
@@ -185,15 +222,7 @@ impl Session {
                 reference.clone_into(&mut part.reference);
             }
             if let Some(value) = &edit.value {
-                let mut value = value.trim().to_owned();
-                if value != part.value
-                    && let Some(selection) = &mut part.part
-                    && let Some(canonical) = selection.set_primary_value(&value).map_err(fail)?
-                {
-                    value = canonical;
-                }
-                schematic::check_value(&value).map_err(fail)?;
-                part.value = value;
+                typed_value(part, value).map_err(fail)?;
             }
             if let Some(text) = &edit.tolerance {
                 match &mut part.part {

@@ -36,6 +36,50 @@ pub use packed::{
     PackedEncoder, PackedProject, decode_legacy_packed, decode_packed, encode_deflated_packed_documents, encode_packed, encode_packed_documents,
 };
 pub use power_migration::migrate_power_markers;
+
+/// Check that the native writer can save `project`, as an edit's pre-check does, leaving out
+/// variant field overrides and substitutions: they have no native storage yet, and only the save
+/// itself refuses them, so other edits stay possible while a variant holds them.
+pub(crate) fn check_documents(project: Arc<Project>) -> Result<(), String> {
+    encode_work_documents(project).map(|_| ())
+}
+
+/// Encode `project` for work that is not a save (edit pre-checks, previews, digests, clipboard
+/// text and fill worker requests): the native documents without variant field overrides and
+/// substitutions, which have no native storage yet. [`encode_documents`] refuses them so a save
+/// never drops them silently; this keeps every other operation working while a variant holds them.
+pub fn encode_work_documents(project: Arc<Project>) -> Result<Documents, String> {
+    encode_documents(without_unsaved_variant_entries(project))
+}
+
+/// What [`encode_work_documents`] leaves out of `project`, for a recovery record to report:
+/// None when no variant holds field overrides or substitutions, else a sentence naming each
+/// variant that does. Desktop recovery records the rest of the project, so Base edits made
+/// while a variant holds them are still recovered.
+pub fn unrecorded_variant_entries(project: &Project) -> Option<String> {
+    let names: Vec<&str> =
+        project.assembly_variants.iter().filter(|variant| variant.has_unsaved_entries()).map(|variant| variant.name.as_str()).collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "Recovery keeps your other edits but not the field overrides or substituted parts of variant {}, which this version cannot store yet.",
+            names.join(", ")
+        )
+    })
+}
+
+/// `project` without variant field overrides and substitutions, for the native writer's checks
+/// that are not a save. A project without them is returned as it is.
+pub(crate) fn without_unsaved_variant_entries(project: Arc<Project>) -> Arc<Project> {
+    if !project.assembly_variants.iter().any(crate::board::assembly::variants::Variant::has_unsaved_entries) {
+        return project;
+    }
+    let mut stripped = Project::clone(&project);
+    for variant in Arc::make_mut(&mut stripped.assembly_variants) {
+        variant.overrides.clear();
+        variant.substitutions.clear();
+    }
+    Arc::new(stripped)
+}
 mod retention;
 pub(crate) use power_migration::reject_duplicate_json_keys;
 pub use retention::retain_unchanged_documents;

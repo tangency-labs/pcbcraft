@@ -52,7 +52,9 @@ pub mod sheets;
 pub mod wire;
 pub use board::assembly::EXPORT_ASSEMBLY;
 pub use board::assembly::bom::{BOM, EXPORT_BOM};
-pub use board::assembly::variants::{CREATE_VARIANT, DELETE_VARIANT, INSPECT_VARIANTS, RENAME_VARIANT, SET_VARIANT_POPULATION};
+pub use board::assembly::variants::{
+    CREATE_VARIANT, DELETE_VARIANT, INSPECT_VARIANTS, RENAME_VARIANT, SET_VARIANT_OVERRIDES, SET_VARIANT_POPULATION, SET_VARIANT_SUBSTITUTION,
+};
 pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFILE, SET_ASSEMBLY_PROFILE};
 pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, EDIT_OUTLINE_CORNERS, SET_DRAWING};
 pub use board::drc::CHECK_DESIGN;
@@ -398,6 +400,12 @@ enum ParamKind {
     BomFormat,
     /// Fitted choices by component ID: true, false, or null to follow Base again.
     VariantPopulation,
+    /// Field overrides by component ID: an object of field ID to text or null, or null to clear.
+    VariantOverrides,
+    /// One part instance as `component-N`.
+    ComponentId,
+    /// The exact library part, package and manufacturer record a variant substitutes, or null.
+    VariantSubstitute,
     ClassRules,
     ClassSet,
     ClassId,
@@ -716,6 +724,16 @@ impl ParamKind {
             Self::BomFormat => json!({"type":"string","enum":board::assembly::bom::FORMATS}),
             Self::VariantPopulation => json!({"type":"object","minProperties":1,
                 "propertyNames":{"pattern":"^component-[1-9][0-9]*$"},"additionalProperties":{"type":["boolean","null"]}}),
+            Self::VariantOverrides => json!({"type":"object","minProperties":1,"maxProperties":MAX_SYMBOLS,
+                "propertyNames":{"pattern":"^component-[1-9][0-9]*$"},"additionalProperties":{"oneOf":[{"type":"null"},{"type":"object",
+                    "maxProperties":board::assembly::variants::MAX_OVERRIDES,"additionalProperties":{"type":["string","null"],"maxLength":2048}}]}}),
+            Self::ComponentId => json!({"type":"string","pattern":"^component-[1-9][0-9]*$"}),
+            Self::VariantSubstitute => json!({"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,
+                "required":["library","definition","definition_revision","definition_digest"],
+                "properties":{"library":Self::LibrarySource.schema(),"definition":Self::LibrarySource.schema(),
+                    "definition_revision":Self::DefinitionRevision.schema(),"definition_digest":Self::LibraryDigest.schema(),
+                    "package":Self::LibrarySource.schema(),"manufacturer":Self::NativeReference.schema(),"manufacturer_digest":Self::LibraryDigest.schema()},
+                "if":{"required":["manufacturer"],"properties":{"manufacturer":{"type":"object"}}},"then":{"required":["manufacturer_digest"]}}]}),
             Self::OutputRecipeContent => board::output_recipe::schema(),
             Self::AssemblyProfile => board::assembly_profile::schema(),
             Self::AssemblyProfileRevision => json!({"type":["integer","null"],"minimum":1,"maximum":u32::MAX}),
@@ -1413,6 +1431,54 @@ impl ParamKind {
                 Ok(())
             }
             Self::VariantPopulation => Err("must map one or more component IDs to true, false or null"),
+            Self::VariantOverrides
+                if value.as_object().is_some_and(|parts| {
+                    (1..=MAX_SYMBOLS).contains(&parts.len())
+                        && parts.iter().all(|(component, fields)| {
+                            schematic::wiring::parse_id(component, "component-").is_some()
+                                && (fields.is_null()
+                                    || fields.as_object().is_some_and(|fields| {
+                                        fields.len() <= board::assembly::variants::MAX_OVERRIDES
+                                            && fields
+                                                .values()
+                                                .all(|text| text.is_null() || text.as_str().is_some_and(|text| text.chars().count() <= 2048))
+                                    }))
+                        })
+                }) =>
+            {
+                Ok(())
+            }
+            Self::VariantOverrides => Err("must map one or more component IDs to null or an object of field IDs to text or null"),
+            Self::ComponentId if value.as_str().is_some_and(|id| schematic::wiring::parse_id(id, "component-").is_some()) => Ok(()),
+            Self::ComponentId => Err("must be a component ID such as component-1"),
+            Self::VariantSubstitute if value.is_null() => Ok(()),
+            Self::VariantSubstitute => {
+                let Some(fields) = value.as_object() else { return Err("must be null or an object naming the substitute part") };
+                let known = ["library", "definition", "definition_revision", "definition_digest", "package", "manufacturer", "manufacturer_digest"];
+                if fields.keys().any(|key| !known.contains(&key.as_str())) {
+                    return Err("takes library, definition, definition_revision, definition_digest, package, manufacturer and manufacturer_digest");
+                }
+                for (key, kind) in [
+                    ("library", Self::LibrarySource),
+                    ("definition", Self::LibrarySource),
+                    ("definition_revision", Self::DefinitionRevision),
+                    ("definition_digest", Self::LibraryDigest),
+                ] {
+                    let field = fields.get(key).ok_or("needs library, definition, definition_revision and definition_digest")?;
+                    kind.validate(field)?;
+                }
+                for (key, kind) in
+                    [("package", Self::LibrarySource), ("manufacturer", Self::NativeReference), ("manufacturer_digest", Self::LibraryDigest)]
+                {
+                    if let Some(field) = fields.get(key) {
+                        kind.validate(field)?;
+                    }
+                }
+                if fields.get("manufacturer").is_some_and(|record| !record.is_null()) && !fields.contains_key("manufacturer_digest") {
+                    return Err("needs manufacturer_digest with a manufacturer record");
+                }
+                Ok(())
+            }
             Self::OutputRecipeContent if board::output_recipe::valid_content(value) => Ok(()),
             Self::OutputRecipeContent => Err("must be valid output recipe content or null"),
             Self::AssemblyProfileId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
@@ -4844,6 +4910,49 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: SET_VARIANT_OVERRIDES,
+        title: "Set Variant Field Overrides",
+        summary: "Set or clear field overrides of a variant's parts. The variant lists them in its BOM. A value override also changes the placement file. One undo step: a text replaces value or a component field (a standard field ID or one of the part's custom field IDs) in this variant only; null clears one override, and null for a part clears all of its overrides. value takes the same typed check as a Base edit and is refused with the same error, except that an explicit override is always parsed with the listed part's typed parser (the substitute's, else Base's), even when its text equals the inherited value, which a Base edit keeps unparsed. A request that only clears overrides is applied without checking the rest. reference and footprint cannot be overridden. Overrides win over a substitute's own fields. An override for a deleted part is kept as stale and can only be cleared. Base fields, the board and connectivity are not changed. dry_run checks the edit and returns the variant as it would be, without editing. Saving a project whose variants hold overrides is refused until they are cleared.",
+        params: &[
+            Param { required: true, ..EXPECTED_REVISION },
+            Param { name: "variant", required: true, summary: "Variant UUID from project.inspect_variants", kind: ParamKind::VariantId },
+            Param {
+                name: "overrides",
+                required: true,
+                summary: "Object of component IDs from project inspection to null or an object of field IDs (value, datasheet, description, manufacturer, manufacturer_part_number or a custom field ID) to text or null",
+                kind: ParamKind::VariantOverrides,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Check and return the variant as it would be, without editing",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
+        id: SET_VARIANT_SUBSTITUTION,
+        title: "Set Variant Substitution",
+        summary: "Set or clear one part's substitute in a variant. Substitute another orderable part, or clear it with null, in one undo step. The substitute is an exact library part revision with its digest, an optional package and an optional manufacturer record with its manufacturer_digest: a manufacturer alternative of the same library part or another pinned library part. It is accepted only when its package footprint, its terminal functions (each terminal's name and electrical type, and any alternate pin function selected on the Base part, which the substitute must declare with the same type) and its terminal-to-pad map equal those of the Base part and its accepted package (on a board with reviewed updates, the package Update PCB accepted; while a package change awaits Update PCB, every substitute is refused), and its footprint content equals the footprint pinned in the project; otherwise the first mismatch (package, terminal function or pad) is named and nothing changes. The Base part itself (the same library part and manufacturer record) is refused. The substituted row lists the substitute's manufacturer and MPN. A stored value override of the part must fit the part listed after the edit (the substitute, or the Base part when cleared). This is a mapping check only: inspection and the BOM report the substitution as mapping-compatible and its electrical suitability as not verified. The board, routing and connectivity are not changed. dry_run checks the edit and returns the variant as it would be, without editing. Saving a project whose variants hold substitutions is refused until they are cleared.",
+        params: &[
+            Param { required: true, ..EXPECTED_REVISION },
+            Param { name: "variant", required: true, summary: "Variant UUID from project.inspect_variants", kind: ParamKind::VariantId },
+            Param { name: "component", required: true, summary: "Component ID from project inspection", kind: ParamKind::ComponentId },
+            Param {
+                name: "substitute",
+                required: true,
+                summary: "library, definition, definition_revision and definition_digest from library.resolve_part or library.search, with optional package, manufacturer and manufacturer_digest; null clears the substitution",
+                kind: ParamKind::VariantSubstitute,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Check and return the variant as it would be, without editing",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
         id: DELETE_VARIANT,
         title: "Delete Assembly Variant",
         summary: "Delete an assembly variant. Its choices go with it, in one undo step.",
@@ -6419,6 +6528,8 @@ impl Session {
             | CREATE_VARIANT
             | RENAME_VARIANT
             | SET_VARIANT_POPULATION
+            | SET_VARIANT_OVERRIDES
+            | SET_VARIANT_SUBSTITUTION
             | DELETE_VARIANT
             | INSPECT_VARIANTS
             | BOM
@@ -6817,6 +6928,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.inspect_variants();
         }
+        if matches!(id, SET_VARIANT_OVERRIDES | SET_VARIANT_SUBSTITUTION) && params["dry_run"].as_bool() == Some(true) {
+            self.validate_project_command(id, params)?;
+            return self.preview_variant(id, params);
+        }
         if id == BOM || id == EXPORT_BOM {
             self.validate_project_command(id, params)?;
             return self.bom_report(id, params);
@@ -7085,9 +7200,14 @@ impl Session {
     /// adds `placed_part` (see [`Self::placed_part`]). `pcb.add_tracks` with `remove_loops` or
     /// `dry_run` set to `true` returns the revision plus `loop_removal`: an applied edit also
     /// returns the published `track_ids`, `via_ids` and `replacement_track_ids`, while a preview
-    /// publishes nothing and returns no created IDs. Every other command returns the revision from
-    /// [`Self::apply`]. Scope and stale-revision refusals come first, as in `execute`.
+    /// publishes nothing and returns no created IDs. A dry run of `project.set_variant_overrides` or
+    /// `project.set_variant_substitution` returns its preview as `execute` does, which carries no
+    /// project inspection. Every other command returns the revision from [`Self::apply`].
+    /// Scope and stale-revision refusals come first, as in `execute`.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        if matches!(id, SET_VARIANT_OVERRIDES | SET_VARIANT_SUBSTITUTION) && params["dry_run"].as_bool() == Some(true) {
+            return self.execute(id, params);
+        }
         if id == ADD_TRACKS
             && (params.get("remove_loops").and_then(Value::as_bool) == Some(true) || params.get("dry_run").and_then(Value::as_bool) == Some(true))
         {
@@ -8016,7 +8136,9 @@ impl Session {
             SET_PLACEMENT_ORIGIN => self.set_placement_origin(params)?,
             SET_ASSEMBLY_PROFILE => self.set_assembly_profile(params)?,
             SET_OUTPUT_RECIPE => self.set_output_recipe(params)?,
-            CREATE_VARIANT | RENAME_VARIANT | SET_VARIANT_POPULATION | DELETE_VARIANT => self.edit_variant(id, params)?,
+            CREATE_VARIANT | RENAME_VARIANT | SET_VARIANT_POPULATION | SET_VARIANT_OVERRIDES | SET_VARIANT_SUBSTITUTION | DELETE_VARIANT => {
+                self.edit_variant(id, params)?
+            }
             INSPECT_VARIANTS => {
                 self.inspect_variants()?;
             }
@@ -8359,11 +8481,12 @@ impl Session {
             return Ok(json!({"revision":self.revision,"provisional":true,"changes":[]}));
         }
         let before =
-            persistence::encode_documents(self.snapshot().ok_or_else(|| CommandError::Unavailable("Create or open a project first.".into()))?)
+            persistence::encode_work_documents(self.snapshot().ok_or_else(|| CommandError::Unavailable("Create or open a project first.".into()))?)
                 .map_err(CommandError::InvalidParams)?;
-        let after =
-            persistence::encode_documents(candidate.snapshot().ok_or_else(|| CommandError::Unavailable("Create or open a project first.".into()))?)
-                .map_err(CommandError::InvalidParams)?;
+        let after = persistence::encode_work_documents(
+            candidate.snapshot().ok_or_else(|| CommandError::Unavailable("Create or open a project first.".into()))?,
+        )
+        .map_err(CommandError::InvalidParams)?;
         let paths: std::collections::BTreeSet<_> = before.keys().chain(after.keys()).collect();
         let mut changes = Vec::new();
         for path in paths {

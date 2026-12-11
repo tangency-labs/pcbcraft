@@ -1,6 +1,11 @@
 //! Assembly outputs: a per-part BOM, a grouped BOM and a placement file, generated from one
 //! project snapshot for one physical board, for Base or one named [`variants`] build.
-//! A variant's fitted choice replaces Base DNP below; it changes nothing else.
+//! A variant's fitted choice replaces Base DNP below. Its field overrides and substituted parts
+//! replace the Base cells of the parts they name (see [`Variant::effective`]), so they also decide
+//! which parts share a grouped row; a variant with substituted parts adds a Substitution and an
+//! Electrical suitability column, which say each substitution is mapping-compatible only and that
+//! its electrical suitability is not verified. A not-fitted part keeps its overrides but stays
+//! DNP, out of the grouped quantities and out of the placement file.
 //!
 //! The BOM counts physical part instances, so a multi-unit part is one row. It lists every part
 //! that belongs on the board (not `exclude_from_board`) and is not `exclude_from_bom`, placed or
@@ -30,7 +35,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
 };
-use variants::Variant;
+use variants::{MAPPING_COMPATIBLE, NOT_VERIFIED, SUBSTITUTION_COLUMNS, Variant};
 
 /// Generate the BOM and placement files of a board, for Base or one variant, without editing it.
 pub const EXPORT_ASSEMBLY: &str = "pcb.export_assembly";
@@ -176,8 +181,8 @@ fn natural_list(mut references: Vec<&str>) -> String {
 }
 
 /// One BOM part: its row cells after the reference, and how it is populated.
-struct Part<'a> {
-    part: &'a PartInstance,
+struct Part<'s> {
+    part: &'s PartInstance,
     cells: Vec<String>,
 }
 
@@ -197,8 +202,9 @@ impl Grid {
 /// The three tables of one snapshot, sharing one column set. The BOM needs only the schematic;
 /// the placement file also needs the board's placements and origin.
 pub(crate) struct Tables<'a> {
-    /// Parts that belong on the board, in natural reference order.
-    parts: Vec<&'a PartInstance>,
+    /// Parts that belong on the board, in natural reference order, as the exported build lists
+    /// them (with the variant's overrides and substitutes).
+    parts: Vec<Cow<'a, PartInstance>>,
     /// Whether a BOM part states a tolerance, which adds the Tolerance column after Description.
     tolerance: bool,
     /// Whether a BOM part with a selected manufacturer part has a tolerance requirement, which
@@ -212,14 +218,31 @@ pub(crate) struct Tables<'a> {
     footprints: BTreeMap<u64, String>,
     /// The exported variant; none exports Base.
     variant: Option<&'a Variant>,
+    /// Whether a listed part is substituted, which adds the substitution columns.
+    substituted: bool,
 }
 
 impl<'a> Tables<'a> {
-    /// Collect the parts, columns and packages of `project` for Base or `variant`. A project
-    /// with no board has no placements, so its footprints come from the package choices alone.
+    /// Collect the parts, columns and packages of `project` for Base or `variant`. With a
+    /// variant, each part is listed as that build lists it ([`Variant::effective`]: Base, then its
+    /// substitute, then its field overrides), and a substituted part adds the substitution
+    /// columns. A project with no board has no placements, so its footprints come from the
+    /// package choices alone.
+    ///
+    /// :raises: [`CommandError::Unavailable`] when [`Variant::effective`] cannot list a part (a
+    /// substitute's library field the part cannot hold), or when the custom field cells exceed
+    /// the table budget.
     pub(crate) fn new(project: &'a Project, variant: Option<&'a Variant>) -> Result<Self, CommandError> {
         let mut parts: Vec<_> = project.components.values().filter(|part| !part.metadata.attributes.exclude_from_board).collect();
         parts.sort_by(|a, b| reference_order(a.reference(), b.reference()).then(a.ordinal.cmp(&b.ordinal)));
+        let parts = parts
+            .into_iter()
+            .map(|part| variant.map_or(Ok(Cow::Borrowed(part)), |variant| variant.effective(part)))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(CommandError::Unavailable)?;
+        let substituted = variant.is_some_and(|variant| {
+            parts.iter().any(|part| !part.metadata.attributes.exclude_from_bom && variant.substitutions.contains_key(&part.ordinal))
+        });
         let mut custom = BTreeMap::new();
         for part in parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom) {
             for (id, field) in &part.metadata.fields {
@@ -235,7 +258,8 @@ impl<'a> Tables<'a> {
             listed().any(|part| part.part.as_ref().is_some_and(|selection| selection.manufacturer.is_some()) && required_tolerance(part).is_some());
         // Mark a custom header as in the component table until no fixed or earlier header is
         // written the same, comparing the cells as written (after the formula guard).
-        let mut headers: BTreeSet<_> = FIXED.iter().map(|fixed| fixed.to_lowercase()).collect();
+        let added = SUBSTITUTION_COLUMNS.iter().filter(|_| substituted);
+        let mut headers: BTreeSet<_> = FIXED.iter().chain(added).map(|fixed| fixed.to_lowercase()).collect();
         if tolerance {
             headers.insert(TOLERANCE_HEADER.to_lowercase());
         }
@@ -264,7 +288,7 @@ impl<'a> Tables<'a> {
                 project.board.definition_for(footprint).map_or_else(|| footprint.definition.clone(), |definition| definition.name.clone())
             });
         }
-        Ok(Self { parts, tolerance, required, custom, placed, footprints, variant })
+        Ok(Self { parts, tolerance, required, custom, placed, footprints, variant, substituted })
     }
 
     /// Whether the exported build fits `part`: the variant's choice, else Base DNP.
@@ -288,8 +312,9 @@ impl<'a> Tables<'a> {
     }
 
     /// Value, Footprint, Manufacturer, MPN, then the named, tolerance and required tolerance
-    /// (when the BOM has those columns) and custom field cells.
-    fn bom_part(&self, part: &'a PartInstance) -> Part<'a> {
+    /// (when the BOM has those columns) and custom field cells, then the substitution cells when
+    /// the table has them.
+    fn bom_part<'s>(&self, part: &'s PartInstance) -> Part<'s> {
         let field = |id: &str| part.metadata.fields.get(id).map_or("", |field| field.value.as_str()).to_owned();
         // Each custom name's first field, looked up once per column below.
         let mut named = BTreeMap::new();
@@ -305,6 +330,10 @@ impl<'a> Tables<'a> {
             cells.push(required_tolerance(part).unwrap_or_default());
         }
         cells.extend(self.custom.keys().map(|name| named.get(name).copied().unwrap_or_default().to_owned()));
+        if self.substituted {
+            let substitute = self.variant.is_some_and(|variant| variant.substitutions.contains_key(&part.ordinal));
+            cells.extend(if substitute { [MAPPING_COMPATIBLE, NOT_VERIFIED] } else { ["", ""] }.map(str::to_owned));
+        }
         Part { part, cells }
     }
 
@@ -313,7 +342,8 @@ impl<'a> Tables<'a> {
     }
 
     /// The headers from Value through the custom fields; Tolerance only when a part states one,
-    /// Required Tolerance only when a part with a selected manufacturer part has a requirement.
+    /// Required Tolerance only when a part with a selected manufacturer part has a requirement,
+    /// then the substitution columns when the table has them.
     fn columns(&self) -> impl Iterator<Item = &str> {
         ["Value", "Footprint", "Manufacturer", "MPN"]
             .into_iter()
@@ -321,6 +351,7 @@ impl<'a> Tables<'a> {
             .chain(self.tolerance.then_some(TOLERANCE_HEADER))
             .chain(self.required.then_some(REQUIRED_TOLERANCE_HEADER))
             .chain(self.custom.values().map(String::as_str))
+            .chain(SUBSTITUTION_COLUMNS.into_iter().filter(|_| self.substituted))
     }
 
     fn bom(&self, parts: &[Part]) -> Grid {
