@@ -1664,7 +1664,8 @@ impl PcbApp {
     }
 
     /// Run one chat request through the live dispatcher and answer it. An expired request is
-    /// dropped unrun: its caller has already given up.
+    /// dropped unrun: its caller has already given up. An edit that leaves a named net
+    /// unlabelled shows its `net_names_lost` status warning, as an editor edit does.
     fn run_chat_request(&mut self, ctx: &egui::Context, request: Request) {
         if request.expired() {
             return;
@@ -1696,6 +1697,7 @@ impl PcbApp {
             self.message = None;
             self.file_notice = Some(format!("{title} by the Assistant"));
             self.assistant.note(format!("Edited: {title}. Undo reverts it."));
+            self.note_reply_net_names_lost(result.as_ref().unwrap_or(&Value::Null));
         }
         self.answer_or_hold(request, result, true);
         self.repaint_editors(ctx);

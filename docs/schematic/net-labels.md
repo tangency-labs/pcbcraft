@@ -55,7 +55,8 @@ The edit is not refused. Its reply carries `net_names_lost`, one record per net
 left unnamed: the old display name `net`, its authored `names`, its persistent
 `id`, the generated `new_net`, the continuing net's `new_id` and a `message`.
 The editor shows the message as a warning in the status bar, without a dialog,
-until the next edit, Undo or Redo. Deleting or moving a text or hierarchical label, deleting a
+until the next edit, Undo or Redo. It does so for its own edits and for edits
+made through live MCP or the Assistant. Deleting or moving a text or hierarchical label, deleting a
 power symbol or a selection, and Cut report it. A `dry_run` of
 `schematic.delete_net_label` or `schematic.set_net_label` includes the same
 records. Nothing is reported when another label keeps one of the net's names, when

@@ -2078,6 +2078,7 @@ mod live_mcp {
     mod coordinate_properties;
     mod describe_commands;
     mod file_commands;
+    mod net_names_lost;
     mod sheet_pins;
 
     use std::{

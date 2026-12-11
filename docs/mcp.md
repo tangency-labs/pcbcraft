@@ -268,7 +268,10 @@ Inspection includes each sheet's own schematic, while the legacy top-level
 The live connection runs every project command in `list_commands`, such as
 `schematic.delete_wire` or `edit.undo`, in the window's own session, so the
 editor and the agent share one undo history and the status bar names each edit
-(for example **Delete Wire through MCP**). `project.new` waits until the open
+(for example **Delete Wire through MCP**). An edit whose reply carries
+`net_names_lost` also shows the editor's
+[last-label warning](schematic/net-labels.md#removing-the-last-label) there.
+`project.new` waits until the open
 project's unsaved changes are saved or discarded in the editor. Headless-only
 commands, such as the [KiCad schematic import](schematic/kicad-import.md), are not in the
 live `list_commands` and fail with `unavailable` there. Commands normally

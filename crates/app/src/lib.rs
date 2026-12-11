@@ -872,6 +872,8 @@ impl PcbApp {
     }
 
     /// Note the `net_names_lost` messages of an `execute` reply; see [`Self::note_net_names_lost`].
+    /// Live MCP and Assistant edits pass their reply here too, so they warn as editor edits do;
+    /// a reply without the field, or a failure, clears the warning.
     fn note_reply_net_names_lost(&mut self, reply: &Value) {
         let messages = reply["net_names_lost"]
             .as_array()
@@ -3604,6 +3606,7 @@ impl PcbApp {
     }
 
     /// Dispatch an authenticated live request, deferring expensive snapshot work before execution.
+    /// An edit that leaves a named net unlabelled shows its `net_names_lost` status warning.
     #[cfg(not(target_arch = "wasm32"))]
     fn run_live_request(&mut self, ctx: &egui::Context, request: live_control::Request) {
         if self.defer_design_check(ctx, request.body()) {
@@ -3632,6 +3635,7 @@ impl PcbApp {
             let title = request.body()["params"]["command"].as_str().and_then(command).map_or("Edit", |command| command.title);
             self.message = None;
             self.file_notice = Some(format!("{title} through MCP"));
+            self.note_reply_net_names_lost(result.as_ref().unwrap_or(&Value::Null));
         }
         self.answer_or_hold(request, result, false);
         self.repaint_editors(ctx);
