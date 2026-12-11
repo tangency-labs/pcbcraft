@@ -1889,6 +1889,16 @@ fn a_eco_compat_exact_base_command_contracts() {
         }
         let props = now["params"]["properties"].as_object_mut().unwrap();
         match name.as_str() {
+            // Composed pin-number column list and optional separator (#916).
+            crate::library::sources::PREVIEW_PIN_TABLE => {
+                let mapping = props["mapping"]["properties"].as_object_mut().unwrap();
+                assert_eq!(mapping.remove("number_separator"), Some(json!({"type": "string", "maxLength": 8})));
+                let col = json!({"type": "integer", "minimum": 0, "maximum": 63});
+                assert_eq!(
+                    mapping.insert("number".into(), col.clone()),
+                    Some(json!({"oneOf": [col.clone(), {"type": "array", "minItems": 1, "maxItems": 8, "items": col}]}))
+                );
+            }
             crate::library::check::CHECK => {
                 // The optional mixed-contact warning (#968) adds one severity override. Only that
                 // rule is removed, so any other change to the check's contract still shows as drift.
