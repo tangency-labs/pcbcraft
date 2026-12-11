@@ -183,3 +183,31 @@ fn incomparable_candidates_and_requirements_are_refused() {
     let missing = json!([orderable("cap-50v"), orderable("cap-none")]);
     assert!(session.execute(COMPARE, &json!({"candidates":missing})).is_err());
 }
+
+/// Two parts without a category do not belong to one category: the comparison is refused, not empty.
+#[test]
+fn candidates_without_a_category_are_refused() {
+    let mut session = Session::default();
+    let mut documents = Documents::from([("library.json".into(), new_library(LIBRARY, "Synthetic uncategorised parts", LICENSE).unwrap())]);
+    load(&mut session, &documents);
+    for id in ["plain-a", "plain-b"] {
+        let mut draft = Draft::new_part(Reference { library: "basic-components".into(), id: "capacitor".into(), revision: 3 }).unwrap();
+        let Draft::Part(part) = &mut draft else { panic!("expected generic draft") };
+        part.id = id.into();
+        part.name = id.into();
+        part.packages.insert(
+            "test".into(),
+            Package {
+                model: None,
+                name: "Synthetic test package".into(),
+                footprint: Reference { library: "basic-components".into(), id: "capacitor-0603".into(), revision: 4 },
+                mapping: BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]),
+                unconnected_pads: Vec::new(),
+            },
+        );
+        publish(&mut session, &mut documents, &draft);
+    }
+    let plain = |id: &str| json!({"kind":"part","library":LIBRARY,"id":id,"revision":1});
+    let error = session.execute(COMPARE, &json!({"candidates":[plain("plain-a"),plain("plain-b")]})).unwrap_err();
+    assert!(error.to_string().contains("category"), "{error}");
+}

@@ -78,15 +78,14 @@ pub(super) fn compare(catalog: &Catalog, keys: &[Key], requirements: &BTreeMap<S
     if candidates[0].category != candidates[1].category {
         return Err("Candidates must share one category.".into());
     }
-    let category = candidates[0].category.as_deref();
-    let fields = category.map(|category| &category.fields);
+    let Some(category) = candidates[0].category.as_deref() else { return Err("Candidates must belong to a category.".into()) };
+    let fields = &category.fields;
     for (id, requirement) in requirements {
-        let field = fields.and_then(|fields| fields.get(id)).ok_or_else(|| format!("Requirement field {id} is not in the candidates' category."))?;
+        let field = fields.get(id).ok_or_else(|| format!("Requirement field {id} is not in the candidates' category."))?;
         requirement.validate(field).map_err(|error| format!("{id}: {error}"))?;
     }
     let rows: Vec<Value> = fields
-        .into_iter()
-        .flatten()
+        .iter()
         .map(|(id, field)| {
             let values = candidates.each_ref().map(|candidate| candidate.values.get(id));
             let same = match values {
@@ -109,5 +108,5 @@ pub(super) fn compare(catalog: &Catalog, keys: &[Key], requirements: &BTreeMap<S
                 "packages":candidate.packages,"suitability":suitability})
         })
         .collect();
-    Ok(json!({"category":category.map(Category::reference),"candidates":summaries,"fields":rows}))
+    Ok(json!({"category":category.reference(),"candidates":summaries,"fields":rows}))
 }
