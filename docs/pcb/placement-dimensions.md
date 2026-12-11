@@ -10,7 +10,7 @@ measures. `pcb.relations` lists each one with its live measure.
 A footprint or pad turned by any whole degree offers its pad and courtyard
 edges, not only at quarter turns. Pad edges come from rectangle and rounded
 rectangle pads (a rounded pad offers the straight part of each side, and none
-when a side has no straight part). Round, oval and polygon pads offer none.
+when a side has no straight part, or, on a turned pad, a straight part under a micrometre). Round, oval and polygon pads offer none.
 Courtyard edges come from a courtyard drawn as one rectangle with no courtyard
 artwork. A point-to-edge (`point_edge`) or edge-to-edge (`gap`) dimension on a
 slanted edge measures the signed perpendicular distance, rounded to whole

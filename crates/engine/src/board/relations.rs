@@ -327,7 +327,8 @@ impl Relations {
             {
                 return Err("invalid board relation identity, picks, datum, label, state or display witness".into());
             }
-            let limit = if row.last_resolved.into_iter().any(Witness::slanted) { MAX_PERPENDICULAR_NM } else { 2 * MAX_WITNESS_NM };
+            // A kept literal outlives the turn that made it, so the cap follows the kind, not the latest witnesses.
+            let limit = if matches!(row.kind, Kind::PointEdge | Kind::Gap) { MAX_PERPENDICULAR_NM } else { 2 * MAX_WITNESS_NM };
             let valid_value = match row.kind {
                 Kind::AlignH | Kind::AlignV | Kind::Aligned => row.value.is_none() && row.side.is_none(),
                 _ => row.value.is_some_and(|v| (1..=limit).contains(&v)) && matches!(row.side, Some(-1 | 1)),

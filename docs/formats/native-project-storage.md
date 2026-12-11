@@ -883,7 +883,7 @@ The writer picks by feature precedence, not numeric order: a slanted relation
 witness first (`pcbcraft-board/85`, which accepts every record below it), then
 exact lineage, then reference intent, then island area limits, driving relations, zone minimum
 widths, multi-layer zones, matching groups and solder mask. A board with several
-of those features therefore saves under 84 or 83, which accept every record below
+of those features therefore saves under 85, 84 or 83, which accept every record below
 them; formats through 82 stay exactly as shipped, and format 83 or 84 requires a
 nonempty `reference_intent` object. Clearing the intent restores the exact
 earlier bytes of whatever the remaining features require.

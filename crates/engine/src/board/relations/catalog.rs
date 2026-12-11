@@ -125,6 +125,11 @@ fn courtyard<'a>(board: &'a Board, fp: &Footprint) -> Option<(usize, &'a Graphic
     rects.next().is_none().then_some((index, rect))
 }
 
+/// The shortest flat a turned pad offers as an edge. The parallel test tolerates 4 nm of rounding
+/// per unit of length, so a flat under a micrometre could pass for the edge of a pad turned one
+/// degree more or less.
+const MIN_SLANTED_FLAT_NM: i64 = 1_000;
+
 /// Select the pad-local side and trim its endpoints by the corner radius along the side, to the
 /// finite straight flat. Axis sides trim exactly; slanted sides round the trimmed ends to whole
 /// nanometres. A side no longer than both radii has no flat: that is decided on the unturned
@@ -147,7 +152,8 @@ fn segment(corners: [Point; 4], side: Side, radius: i64, (width, height): (i64, 
     }
     let (x, y) = ((dx * radius as f64 / length).round() as i64, (dy * radius as f64 / length).round() as i64);
     let (a, b) = (Point { x_nm: a.x_nm + x, y_nm: a.y_nm + y }, Point { x_nm: b.x_nm - x, y_nm: b.y_nm - y });
-    (a != b).then_some(Witness::Segment { a, b })
+    let witness = Witness::Segment { a, b };
+    (a != b && !(witness.slanted() && local - 2 * radius < MIN_SLANTED_FLAT_NM)).then_some(witness)
 }
 
 /// Project the one effective land once; catalog enumeration and individual picks share eligibility.

@@ -256,7 +256,8 @@ fn a_gap_between_parallel_pads_at_45_degrees_keeps_its_sign_for_a_one_nanometre_
 }
 
 /// A perpendicular distance between two valid placements can exceed the axis limit by the
-/// diagonal of the witness envelope; it adds, saves and reopens.
+/// diagonal of the witness envelope; it adds, saves, reopens, and stays valid when a turn back to
+/// the axis replaces its witnesses.
 #[test]
 fn a_perpendicular_distance_across_the_whole_envelope_adds_and_reopens() {
     let mut s = fixture(false);
@@ -281,6 +282,23 @@ fn a_perpendicular_distance_across_the_whole_envelope_adds_and_reopens() {
     assert_eq!(far, 2, "two parallel edges lie beyond the axis limit: {rows:?}");
     let saved = bytes(&s);
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    turn(&mut s, 1, 0);
+    let saved = bytes(&s);
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+}
+
+/// A flat shorter than a micrometre cannot be told from a turn of one degree less or more once its
+/// ends round to whole nanometres, so a turned pad offers no edge there; an unturned one still does.
+#[test]
+fn a_turned_flat_too_short_to_tell_one_degree_apart_is_not_offered() {
+    let s = fixture(false);
+    for turn in 0..360 {
+        let p = with_pad(s.project().unwrap(), |pad| {
+            (pad.shape, pad.width_nm, pad.height_nm, pad.corner_radius_nm, pad.rotation) =
+                (PadShape::RoundedRectangle, 1_000_300, 1_000_300, 500_000, turn);
+        });
+        assert_eq!(offered_edges(&p), if turn % 90 == 0 { 4 } else { 0 }, "turn {turn}");
+    }
 }
 
 /// A board with a driving dimension and a slanted edge saves as format 85, reopens byte for byte,
