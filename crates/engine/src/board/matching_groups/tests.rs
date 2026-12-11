@@ -972,3 +972,73 @@ fn layer(session: &Session) -> Uuid {
         .unwrap()
         .id
 }
+
+/// Matching groups with a zone's unconnected-island area limit keep the shipped headers: 73 on
+/// one layer, 82 with a zone minimum width and 81 on a multi-layer zone. Each saves and reopens
+/// byte for byte. A via stitch group on that board saves as format 85; clearing the group
+/// restores the exact format 81 bytes, and removing it leaves a board that saves as 81 again
+/// and reopens byte for byte.
+#[test]
+fn groups_with_island_area_limits_keep_formats_73_81_and_82() {
+    use crate::board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
+    use crate::board::zones::{ADD_ZONE, Connection, Options, SET_ZONE};
+    let (mut session, nets, _) = board_with_nets(2);
+    apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let layers = crate::board::track::tests::copper_layers(&session);
+    let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":5_000_000,"y_nm":0},{"x_nm":5_000_000,"y_nm":5_000_000},{"x_nm":0,"y_nm":5_000_000}]);
+    let limited = Options {
+        connection: Connection::Solid,
+        remove_unconnected_islands: false,
+        min_unconnected_island_area_nm2: 2_000_000_000_000,
+        ..Options::default()
+    };
+    apply(&mut session, ADD_ZONE, json!({"layer":layers[0],"net":nets[0],"points":points,"options":limited}));
+    let zone = session.project().unwrap().board.zones[0].id;
+    session.execute(CREATE, &group(&session, &nets)).unwrap();
+    let format = |documents: &Documents| serde_json::from_str::<Value>(&board_text(documents)).unwrap()["format"].clone();
+    let round_trips = |documents: &Documents| encode_documents(decode_documents(documents).unwrap()).unwrap() == *documents;
+
+    // One-layer zone with the limit and a group: format 73.
+    let single = save(&session);
+    assert_eq!(format(&single), "pcbcraft-board/73");
+    assert!(board_text(&single).contains("\"matching_groups\"") && board_text(&single).contains("min_unconnected_island_area_nm2"));
+    assert!(round_trips(&single));
+
+    // The limit with a zone minimum width: format 82.
+    let narrowed_limited = Options { min_width_nm: 150_000, ..limited.clone() };
+    apply(&mut session, SET_ZONE, json!({"zone":zone,"options":narrowed_limited}));
+    let narrowed = save(&session);
+    assert_eq!(format(&narrowed), "pcbcraft-board/82");
+    assert!(round_trips(&narrowed));
+
+    // The limit on a multi-layer zone: format 81.
+    apply(&mut session, SET_ZONE, json!({"zone":zone,"layers":layers,"options":limited}));
+    let layered = save(&session);
+    assert_eq!(format(&layered), "pcbcraft-board/81");
+    assert!(round_trips(&layered));
+
+    // A via stitch group on the same board saves as 85; clearing it restores the 81 bytes.
+    let board = session.project().unwrap().board_target().unwrap().board;
+    for x_nm in [-20_000_000, -18_000_000] {
+        apply(&mut session, crate::ADD_VIA, json!({"board":board,"at":{"x_nm":x_nm,"y_nm":-20_000_000}}));
+    }
+    let vias: Vec<Uuid> = session.project().unwrap().board.vias.iter().map(|via| via.id).collect();
+    assert_eq!(vias.len(), 2);
+    let ungrouped = save(&session);
+    assert_eq!(format(&ungrouped), "pcbcraft-board/81");
+    let stitch = Uuid::from_u128(0x7381_8200);
+    apply(&mut session, SET_VIA_STITCH_GROUP, json!({"board":board,"vias":vias,"group":stitch}));
+    let grouped = save(&session);
+    assert_eq!(format(&grouped), crate::persistence::STITCH_GROUP_BOARD_FORMAT);
+    assert!(round_trips(&grouped));
+    apply(&mut session, SET_VIA_STITCH_GROUP, json!({"board":board,"vias":vias,"clear":true}));
+    assert_eq!(save(&session), ungrouped);
+
+    // Removing the group deletes its vias; the rest saves as 81 and reopens byte for byte.
+    apply(&mut session, SET_VIA_STITCH_GROUP, json!({"board":board,"vias":vias,"group":stitch}));
+    apply(&mut session, REMOVE_STITCH_GROUP, json!({"board":board,"group":stitch}));
+    let removed = save(&session);
+    assert_eq!(format(&removed), "pcbcraft-board/81");
+    assert!(board_text(&removed).contains("\"matching_groups\""));
+    assert!(round_trips(&removed));
+}
