@@ -127,7 +127,12 @@ colours follow the interface theme (`Tokens::with_themed_drawing`): the canvas
 is the viewport colour, the optional shaded paper the field colour, and wires,
 no-connects, highlights, symbol ink and body take the theme colours with those
 roles, mixed until they read at 3:1 on the canvas and paper. Icons take the
-theme's icon palette. Stackup material colours stay PCBcraft's own for the
+theme's icon palette. Generic ribbon commands (Select, Line, Delete, Fit, Grid,
+Settings, Measure, Align and similar) draw the pinned look's shared masters
+through the toolkit's icon renderer (`ribbon_icons::shared_master`), so their
+faces and accents follow the palette as SolidCraft's commands do. EDA commands
+keep PCBcraft's SVG masters, recoloured by role, or native glyphs drawn in the
+palette's line and accent roles; disabled commands fade all three the same way. Stackup material colours stay PCBcraft's own for the
 theme's dark or light base. Imported
 files go through `theme_files::parse` and `theme_files::add` and are saved in
 their `solidcraft-theme/1` form in preferences. Per-tab surfaces keyed by
