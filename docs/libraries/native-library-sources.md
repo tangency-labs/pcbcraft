@@ -1076,7 +1076,13 @@ the categories shown follow the same rule. **P** (Power) clears it, because powe
 symbols have no orderable option, and keeps the saved placement filters. Below them, **Use
 placement filters**, **Require manufacturer and MPN** and **Require footprint
 and pin map** are the saved Preferences → Libraries placement filters above;
-changing one there saves it. **Library preferences…** opens that page for the
+changing one there saves it. **Package name** and **Manufacturer name** list
+every declared package name and manufacturer name of the loaded sources; choosing
+one keeps only the choices whose package or orderable record has that name, as a
+whole name ignoring case, and **Any package** or **Any manufacturer** clears it.
+A choice with no package, or with no orderable record, never meets a set name, and
+a package name never establishes mapping compatibility or an approved substitute.
+**Library preferences…** opens that page for the
 category and typed parameter filters. A row stays listed while at least one of
 its placement choices meets the active filters, and only the orderable options
 that meet them are listed, searched or selected by an exact MPN, so a search
@@ -1103,7 +1109,9 @@ preview is narrower so additional results fit beside it.
 
 Live MCP uses `app.set_preferences` for the same discovery settings:
 `builtin_basic_components`, `builtin_power` and an optional complete
-`placement_filter` object. Missing top-level settings stay unchanged, while the
+`placement_filter` object, whose optional `package_name` (1 to 64 characters) and
+`manufacturer_name` (1 to 128 characters) are the Filters menu's names, trimmed
+and on one line. Missing top-level settings stay unchanged, while the
 filter object replaces its prior criteria. Inspection returns
 `library_preferences` including the exact saved category and typed comparisons.
 Invalid criteria reject the complete settings update before changing preferences,

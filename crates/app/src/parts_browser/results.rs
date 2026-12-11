@@ -15,11 +15,30 @@ pub(super) struct Results {
     category_counts: [BTreeMap<Option<String>, usize>; 2],
     /// Category names of every loaded category record, merged across libraries.
     pub categories: BTreeSet<String>,
+    /// Declared package names of every loaded part, then manufacturer names of every loaded
+    /// orderable record: the choices of the placement filter's name dropdowns.
+    pub names: [Vec<String>; 2],
 }
 /// The "Has manufacturer parts" rule shared by category counts and results: off, every row is
 /// eligible; on, only a row with at least one eligible orderable option.
 fn eligible(entry: &Entry, manufacturer_only: bool) -> bool {
     !manufacturer_only || !entry.3.is_empty()
+}
+/// Loaded package and manufacturer names, each spelling once ignoring case (as the filter
+/// matches them) and sorted that way; the first spelling found is shown.
+fn loaded_names(catalog: &library::sources::Catalog) -> [Vec<String>; 2] {
+    use library::sources::Kind;
+    let mut packages = BTreeMap::new();
+    for part in catalog.search("", Some(Kind::Part)).into_iter().filter_map(|(_, item)| item.part()) {
+        for package in part.packages.values() {
+            packages.entry(package.name.to_lowercase()).or_insert_with(|| package.name.clone());
+        }
+    }
+    let mut manufacturers = BTreeMap::new();
+    for record in catalog.search("", Some(Kind::ManufacturerPart)).into_iter().filter_map(|(_, item)| item.manufacturer_part()) {
+        manufacturers.entry(record.manufacturer.to_lowercase()).or_insert_with(|| record.manufacturer.clone());
+    }
+    [packages.into_values().collect(), manufacturers.into_values().collect()]
 }
 impl PartsBrowser {
     /// Changing criteria discards only disposable choice state, not an authored project.
@@ -88,7 +107,8 @@ impl PartsBrowser {
             .filter_map(|(_, item)| item.category())
             .map(|c| c.name.clone())
             .collect();
-        let rows = Arc::new(Results { sources: catalog.inspect(), search, duplicates, library_counts, category_counts, categories, all });
+        let names = loaded_names(catalog);
+        let rows = Arc::new(Results { sources: catalog.inspect(), search, duplicates, library_counts, category_counts, categories, names, all });
         self.results = Some((catalog.cache_identity(), rows.clone()));
         self.query_results = None;
         rows

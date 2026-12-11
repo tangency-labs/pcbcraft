@@ -32742,6 +32742,16 @@
               "manufacturer": {
                 "type": "boolean"
               },
+              "manufacturer_name": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "package_name": {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
               "parameters": {
                 "items": {
                   "type": "object"
