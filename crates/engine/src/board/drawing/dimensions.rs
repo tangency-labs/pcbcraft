@@ -170,7 +170,8 @@ fn compute(points: &[Point], edit: DimensionEdit) -> Result<(Vec<Point>, Option<
             let moved = offset_along_edge(points[fixed], points[free], length_nm)
                 .ok_or_else(|| CommandError::InvalidParams(format!("Edge {edge} at that length would leave the board coordinate range.")))?;
             after[free] = moved;
-            Ok((after, Some(segment_length_nm(after[fixed], after[free]))))
+            let length = segment_length_nm(after[fixed], after[free]);
+            Ok((after, Some(length)))
         }
         DimensionEdit::Width { size_nm, anchor } | DimensionEdit::Height { size_nm, anchor } => {
             let axis = usize::from(edit.kind() == DimensionKind::Height);
