@@ -454,7 +454,9 @@ recovers any active journal under the save lock and accepts the exact documents
 that write committed, including when it had already completed. It then writes
 any newer edits. A folder whose documents match neither the earlier baseline nor
 that committed write is refused. Recovery runs before this check, so a refused
-retry may still have completed the failed save's journal. The check compares only
+retry may still have completed the failed save's journal. A refused save may
+also leave recovery partly completed, with some files already written and the
+journal still active; a later open or save completes it. The check compares only
 the current documents, so a change another program made and then undid is not
 detected.
 

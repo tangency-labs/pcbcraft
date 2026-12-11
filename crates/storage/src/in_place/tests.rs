@@ -3,7 +3,8 @@
 
 use super::*;
 use pcbcraft_engine::{
-    MOVE_SYMBOL, Session,
+    MOVE_SYMBOL, PLACE_SYMBOL, Session,
+    library::sources,
     persistence::{decode, prepare_opened},
 };
 use serde_json::json;
@@ -276,4 +277,68 @@ fn retry_refuses_an_independent_change() {
     assert_eq!(fs::read(root.join(ENTRY_POINT)).unwrap(), entry);
     // Recovery under the lock completed the session's own journal before the comparison.
     assert!(!root.join(".pcbcraft-save").exists());
+}
+
+/// Load a one-symbol native library `workshop` holding the bundled resistor as `resistor`, and
+/// return that symbol's revision.
+fn load_workshop(session: &mut Session) -> u32 {
+    let mut definition: serde_json::Value =
+        serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../libraries/basic-components/symbols/resistor.json"))).unwrap();
+    definition["id"] = json!("resistor");
+    let revision = u32::try_from(definition["revision"].as_u64().unwrap()).unwrap();
+    let source = sources::Documents::from([
+        (
+            "library.json".to_owned(),
+            json!({"format":"pcbcraft-library/1","id":"workshop","name":"Workshop","license":"MIT OR Apache-2.0"}).to_string(),
+        ),
+        ("symbols/part.json".to_owned(), definition.to_string()),
+    ]);
+    session.execute(sources::LOAD, &json!({"source":"workshop","documents":source})).unwrap();
+    revision
+}
+
+/// A save that pins a symbol from a new library creates `library/symbols/workshop/` during
+/// recovery. If it fails right after those directories were created, the retry finds them and
+/// creates nothing, but its recovery still syncs each directory on the path and the project
+/// root before it retires the journal (#1046).
+#[test]
+fn retry_after_nested_directory_creation_syncs_each_directory_before_retiring_the_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    create(session.snapshot().unwrap(), None, root.clone(), Encoding::Json, false).unwrap();
+    let (opened, baseline) = open(&root).unwrap();
+    assert!(!root.join("library/symbols").exists(), "the save must create both nested directories");
+
+    let mut session = Session::default();
+    session.open_snapshot(opened.clone());
+    let revision = load_workshop(&mut session);
+    let digest = sources::symbol_digest(&session.libraries().symbol("workshop", "resistor", revision).unwrap()).unwrap();
+    let place = json!({"library":"workshop","definition":"resistor","definition_revision":revision,"definition_digest":digest,"x_nm":0,"y_nm":0,"expected_revision":session.revision()});
+    session.apply(PLACE_SYMBOL, &place).unwrap();
+    let placed = session.snapshot().unwrap();
+    let document = format!("library/symbols/workshop/resistor.r{revision}.json");
+
+    // `resolved:` fires after binding created the directories and before the document is written.
+    let failed = baseline.save(placed.clone(), Some(&opened), &mut interrupt_at("resolved:library/symbols/")).unwrap_err();
+    assert!(failed.message().ends_with(&format!("resolved:{document}")), "{failed}");
+    assert!(root.join("library/symbols/workshop").is_dir());
+    assert!(!root.join(&document).exists());
+    assert!(root.join(".pcbcraft-save").exists(), "the journal stays active");
+    let retry = failed.retry().expect("a published failure hands back a retry baseline").clone();
+
+    let mut reached = Vec::new();
+    let (_, next) = retry.save(placed, Some(&opened), &mut recorder(&mut reached)).unwrap();
+    let completed = reached.iter().position(|phase| phase == "completed").unwrap_or_else(|| panic!("the journal was retired: {reached:?}"));
+    for prefix in ["library", "library/symbols", "library/symbols/workshop", ""] {
+        let phase = format!("synced-directory:{prefix}");
+        let at = reached.iter().position(|reached| *reached == phase).unwrap_or_else(|| panic!("{phase}: {reached:?}"));
+        assert!(at < completed, "{phase}: {reached:?}");
+    }
+    let synced: Vec<_> = reached.iter().filter(|phase| phase.starts_with("synced-directory:")).collect();
+    assert_eq!(synced.len(), synced.iter().collect::<BTreeSet<_>>().len(), "each directory is synced once: {reached:?}");
+    assert!(!root.join(".pcbcraft-save").exists());
+    assert!(root.join(&document).is_file());
+    assert_eq!(open(&root).unwrap().1.documents(), next.documents());
 }

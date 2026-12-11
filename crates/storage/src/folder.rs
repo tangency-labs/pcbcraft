@@ -341,6 +341,10 @@ fn publish(
 
 /// Replay a validated journal. Each path must still hold its old or new bytes, and every
 /// staged payload is checked before the first mutation. Unrelated changes stop recovery.
+/// Before the journal is retired, every directory on a replaced document's path and the root
+/// are synced once each, reporting `synced-directory:<prefix>` (empty for the root), so an
+/// entry an earlier interrupted recovery created but never synced is made durable. Any failure,
+/// including a failed sync, returns the error and leaves the journal active for a later retry.
 fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>) -> Result<(), String> {
     let transaction = root.join(TRANSACTION);
     match fs::symlink_metadata(&transaction) {
@@ -399,7 +403,14 @@ fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>)
         }
     }
     decode_documents(&result)?;
+    // Every directory prefix of a replaced document, synced once after publication.
+    let mut directories = BTreeSet::new();
     for (index, (relative, before, after)) in replacements.into_iter().enumerate() {
+        let mut prefix = relative.as_str();
+        while let Some((parent, _)) = prefix.rsplit_once('/') {
+            directories.insert(parent.to_owned());
+            prefix = parent;
+        }
         let bound = bind_document(&root_directory, &relative, true)?.ok_or("Missing publication parent")?;
         // This checkpoint exercises a directory being replaced after resolution. Publication
         // remains bound to the captured parent, and the final consistency check refuses adoption.
@@ -437,6 +448,19 @@ fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>)
         }
         checkpoint(&format!("published:{relative}"))?;
     }
+    // `Directory::child` syncs a containing directory only when it creates the entry. If an
+    // earlier recovery created `library/symbols` and failed before or while syncing `library`,
+    // binding finds the directory and skips that sync, so sync every prefix and the root here.
+    for directory in &directories {
+        // A missing prefix was an emptied board directory removed above, whose containing
+        // directory was synced then and is also in this set.
+        if let Some(bound) = bind_directory(&root_directory, directory)? {
+            bound.sync().map_err(error)?;
+            checkpoint(&format!("synced-directory:{directory}"))?;
+        }
+    }
+    root_directory.sync().map_err(error)?;
+    checkpoint("synced-directory:")?;
     // A moved/replaced parent must not turn a successful write to the captured directory into
     // a successful save of a different visible tree. Keep the journal for an explicit recovery.
     if read_documents(root, true)? != result {
@@ -714,6 +738,17 @@ fn bind_document(root: &crate::bound::Directory, relative: &str, create: bool) -
         parent = child;
     }
     Err("Missing project document leaf".into())
+}
+
+/// Open an existing project directory one no-follow component at a time, as [`bind_document`]
+/// binds a document's parent. `None` when a component is missing; nothing is created.
+fn bind_directory(root: &crate::bound::Directory, relative: &str) -> Result<Option<crate::bound::Directory>, String> {
+    let mut directory = root.clone();
+    for piece in relative.split('/') {
+        let Some(child) = directory.child(piece, false).map_err(|error| format!("{relative}: {error}"))? else { return Ok(None) };
+        directory = child;
+    }
+    Ok(Some(directory))
 }
 
 /// Read through the same no-follow parent binding used for writes, preserving absence.

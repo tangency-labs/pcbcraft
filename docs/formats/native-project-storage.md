@@ -1763,7 +1763,9 @@ flushed before replacement, and directories are synced on Unix. Recovery scratch
 files stay inside the transaction directory, so interrupted writes cannot leave
 unrecognized files in `sheets/` or `library/`.
 
-Once all replacements are complete, recovery renames the journal directory out
+Once all replacements are complete, recovery syncs every directory on a
+replaced document's path and the project root, including directories an
+interrupted earlier recovery created, then renames the journal directory out
 of its active location before cleanup. A crash during cleanup therefore cannot
 leave an active journal with missing staging files. Leftover staging directories
 are ignored and may be removed when no save is running. Interrupted initial saves
@@ -1780,7 +1782,9 @@ An in-place folder save that fails after its commit point reports the error and
 leaves the project unsaved. The session remembers the documents that write
 committed. Its next Save recovers any active journal under the lock and accepts
 the earlier baseline or a folder holding exactly the committed documents, even
-if publication had already completed. A failure before the commit point keeps
+if publication had already completed. A refused Save may still have run part
+of that recovery: some files are written and the journal stays active until a
+later open or save completes it. A failure before the commit point keeps
 the session's current baseline, including any earlier retry allowance. For a
 failed Save As, open the destination folder to recover its transaction as
 described above.
