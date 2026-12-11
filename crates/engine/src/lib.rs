@@ -4241,6 +4241,16 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::via_nets::INSPECT_VIA_CONTACTS,
+        title: "Inspect Physical Via Contacts",
+        summary: "Report pad contact for selected vias using copper clipped to the Board Outline and the current Ready zone fill, without editing or refilling.",
+        params: &[
+            BOARD,
+            Param { required: false, ..EXPECTED_REVISION },
+            Param { name: "vias", required: true, summary: "Unique via UUIDs from board inspection", kind: ParamKind::TrackIds },
+        ],
+    },
+    Command {
         id: board::region::INSPECT_REGION,
         title: "Inspect Board Region",
         summary: "List a board's footprints, pads, tracks, arcs, vias and zones meeting a rectangle, with IDs, nets and geometry. Replies are paged by records and bytes; a continuation names the revision it belongs to.",
@@ -5425,6 +5435,8 @@ pub struct Project {
     board_graphics: Arc<std::sync::Mutex<board::view::GraphicsCache>>,
     /// One disposable fill slot, keyed by immutable board/electrical/rule input allocations.
     board_fill: Arc<std::sync::Mutex<board::fill::Cache>>,
+    /// One retained physical via-contact report, keyed by the fill observation it came from.
+    via_contacts: Arc<std::sync::Mutex<Option<board::via_nets::ViaContactCache>>>,
     /// The older format this snapshot was migrated from when it was opened, if any.
     upgraded_from: Option<u32>,
     /// Versioned project storage metadata; absent for untouched flat-board files.
@@ -6237,6 +6249,7 @@ impl Session {
             | board::fill::INSPECT_FILL
             | board::replication::MATCH_BLOCK_TARGETS
             | board::class_rules::ROUTE_RULES
+            | board::via_nets::INSPECT_VIA_CONTACTS
             | board::region::INSPECT_REGION
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
@@ -6664,6 +6677,10 @@ impl Session {
         if id == board::region::INSPECT_REGION {
             self.validate_project_command(id, params)?;
             return self.region_query(params);
+        }
+        if id == board::via_nets::INSPECT_VIA_CONTACTS {
+            self.validate_project_command(id, params)?;
+            return self.inspect_via_contacts(params);
         }
         if id == board::power::TRACK_CAPACITY {
             self.validate_project_command(id, params)?;
@@ -7197,6 +7214,7 @@ impl Session {
                     | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
                     | PREVIEW_REFERENCE_RENAME
                     | board::reference_check::CHECK
+                    | board::via_nets::INSPECT_VIA_CONTACTS
                     | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
                     | board::replication::MATCH_BLOCK_TARGETS
             );
@@ -7290,6 +7308,7 @@ impl Session {
                 | board::fill::INSPECT_FILL
                 | board::replication::MATCH_BLOCK_TARGETS
                 | board::class_rules::ROUTE_RULES
+                | board::via_nets::INSPECT_VIA_CONTACTS
                 | board::region::INSPECT_REGION
                 | board::power::TRACK_CAPACITY
                 | board::power::VOLTAGE_DROP
@@ -7503,6 +7522,7 @@ impl Session {
                     asset_payloads: Arc::default(),
                     board_graphics: Arc::default(),
                     board_fill: Arc::default(),
+                    via_contacts: Arc::default(),
                     upgraded_from: None,
                     layout: Some(persistence::layout::Layout::default()),
                     circuit_use: Some(fresh_id()?),
@@ -7795,6 +7815,9 @@ impl Session {
             }
             board::region::INSPECT_REGION => {
                 self.region_query(params)?;
+            }
+            board::via_nets::INSPECT_VIA_CONTACTS => {
+                self.inspect_via_contacts(params)?;
             }
             board::power::VOLTAGE_DROP => {
                 self.voltage_drop_query(params)?;

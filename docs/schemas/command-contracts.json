@@ -1218,9 +1218,27 @@
                 "type": "integer"
               },
               "number": {
-                "maximum": 63,
-                "minimum": 0,
-                "type": "integer"
+                "oneOf": [
+                  {
+                    "maximum": 63,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "items": {
+                      "maximum": 63,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "maxItems": 8,
+                    "minItems": 1,
+                    "type": "array"
+                  }
+                ]
+              },
+              "number_separator": {
+                "maxLength": 8,
+                "type": "string"
               },
               "side": {
                 "maximum": 63,
@@ -13013,6 +13031,35 @@
         },
         "required": [
           "bounds"
+        ],
+        "type": "object"
+      }
+    },
+    "pcb.inspect_via_contacts": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "vias": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 65536,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "vias"
         ],
         "type": "object"
       }

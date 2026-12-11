@@ -768,13 +768,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
             }
         }
         "project.inspect" => {
-            let projection = pcbcraft_engine::board::projection::BoardProjection::parse(&params["board_view"])
-                .map_err(|message| Failure::new(ErrorCode::InvalidParams, message))?;
-            let effective_fields = match params.get("effective_fields") {
-                None => false,
-                Some(Value::Bool(value)) => *value,
-                _ => return Err(Failure::new(ErrorCode::InvalidParams, "effective_fields must be a boolean")),
-            };
+            let (projection, effective_fields) = inspect_options(params)?;
             Ok(session.inspect_with(projection, effective_fields))
         }
         "project.cross_probe" => cross_probe(session, params),
@@ -791,6 +785,18 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
         }
         "editor.inspect" => Err(needs_live_editor("Editor inspection")),
         _ => Err(Failure::new(ErrorCode::InvalidRequest, format!("unknown method `{method}`"))),
+    }
+}
+
+/// Read `project.inspect`'s optional `board_view` projection and `effective_fields` flag
+/// (default false); an unknown view or a non-boolean flag is refused as invalid parameters.
+fn inspect_options(params: &Value) -> Result<(pcbcraft_engine::board::projection::BoardProjection, bool), Failure> {
+    let projection = pcbcraft_engine::board::projection::BoardProjection::parse(&params["board_view"])
+        .map_err(|message| Failure::new(ErrorCode::InvalidParams, message))?;
+    match params.get("effective_fields") {
+        None => Ok((projection, false)),
+        Some(Value::Bool(value)) => Ok((projection, *value)),
+        _ => Err(Failure::new(ErrorCode::InvalidParams, "effective_fields must be a boolean")),
     }
 }
 
@@ -862,13 +868,12 @@ fn serve_session_timed(session: &mut Session, method: &str, params: &Value, api_
         }
         "project.inspect" => {
             let dispatch_start = Instant::now();
-            let projection = pcbcraft_engine::board::projection::BoardProjection::parse(&params["board_view"])
-                .map_err(|message| Failure::new(ErrorCode::InvalidParams, message));
+            let options = inspect_options(params);
             timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
-            let projection = projection?;
+            let (projection, effective_fields) = options?;
 
             let started = Instant::now();
-            let result = Ok(session.inspect_projected(projection));
+            let result = Ok(session.inspect_with(projection, effective_fields));
             timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(started));
             result
         }
