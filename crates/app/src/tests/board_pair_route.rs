@@ -46,6 +46,11 @@ fn promote(h: &mut Harness<'_, PcbApp>, symbol: &str, terminal: &str) -> String 
 /// terminal 2's the negative member of the saved pair `USB_D`; otherwise both nets are
 /// promoted but in no pair.
 fn pair_board<'a>(pair: bool) -> Harness<'a, PcbApp> {
+    pair_board_at(pair, p(0, 0))
+}
+
+/// [`pair_board`] with both parts moved by `origin`, so the left part's pad midpoint is there.
+fn pair_board_at<'a>(pair: bool, origin: Point) -> Harness<'a, PcbApp> {
     let mut h = harness();
     h.set_size(egui::vec2(1400., 900.));
     h.state_mut().run("project.new", &json!({"create_board":true}));
@@ -58,7 +63,7 @@ fn pair_board<'a>(pair: bool) -> Harness<'a, PcbApp> {
         let revision = h.state().session.revision();
         h.state_mut().run(
             PLACE_FOOTPRINT,
-            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":mapping,"x_nm":index as i64*PITCH,"y_nm":0,"expected_revision":revision}),
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":mapping,"x_nm":origin.x_nm + index as i64*PITCH,"y_nm":origin.y_nm,"expected_revision":revision}),
         );
         assert_eq!(h.state().message, None, "place footprint {index}");
     }
@@ -97,7 +102,7 @@ fn pair_board<'a>(pair: bool) -> Harness<'a, PcbApp> {
 fn footprint_at(h: &Harness<'_, PcbApp>, x_nm: i64) -> String {
     let project = h.state().session.project().unwrap();
     let board = project.board_view(project.board_target().unwrap()).unwrap();
-    board.footprints().find(|footprint| footprint.position == p(x_nm, 0)).unwrap().id
+    board.footprints().find(|footprint| footprint.position.x_nm == x_nm).unwrap().id
 }
 
 /// The centre of `footprint`'s pad `number`.
@@ -141,13 +146,18 @@ fn geometry(tracks: &[Track]) -> Vec<(String, i64, (i64, i64), (i64, i64))> {
 /// 6 arms the tool; clicking the left part's positive pad starts the pair on it and the
 /// nearest negative pad of the same footprint, and fixes the start midway between them.
 fn start_pair(h: &mut Harness<'_, PcbApp>) {
+    start_pair_at(h, p(0, 0));
+}
+
+/// [`start_pair`] on a [`pair_board_at`] board moved by `origin`.
+fn start_pair_at(h: &mut Harness<'_, PcbApp>, origin: Point) {
     h.key_press(Key::Num6);
     h.run();
     assert!(h.state().views.active.board.tracks.pair.tool, "6 arms Route › Pair");
-    let left = footprint_at(h, 0);
+    let left = footprint_at(h, origin.x_nm);
     click_board(h, pad_center(h, &left, "2"));
     assert_eq!(h.state().message, None);
-    assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline(), Some([p(0, 0)].as_slice()));
+    assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline(), Some([origin].as_slice()));
 }
 
 /// The U-shaped centerline up from the left part, across and down into the right part.
@@ -386,4 +396,57 @@ fn v_switches_the_pair_through_via_pairs_like_the_command() {
     params["expected_revision"] = json!(h.state().session.revision());
     h.state_mut().session.execute(ROUTE_PAIR, &params).unwrap();
     assert_eq!((geometry(&tracks(&h)), via_geometry(&h)), gui, "the canvas and MCP add the same tracks and vias");
+}
+
+/// GUI regression (#85): with the start pads' midpoint off a fine 0.127 mm grid, a vertex
+/// clicked straight above the start and a pointer then moved 90° to the right still preview.
+/// Snapped to the board grid, the vertex left a sliver 45° leg near the start that the right
+/// turn reversed, and the command refused every preview ("turns by more than 90°"). Snapped to
+/// the grid laid from the midpoint, the pair runs straight up and then right.
+#[test]
+fn a_pair_starts_cleanly_from_pads_off_a_fine_grid() {
+    let origin = p(37_000, 21_000);
+    let mut h = pair_board_at(true, origin);
+    assert!(h.state_mut().views.active.camera.set_snap_nm(127_000));
+    start_pair_at(&mut h, origin);
+    let up = p(origin.x_nm, origin.y_nm - 2_540_000);
+    click_board(&mut h, up);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline(), Some([origin, up].as_slice()), "the vertex is on the midpoint's grid");
+    let right = p(origin.x_nm + 5_080_000, up.y_nm);
+    hover_until_previewed(&mut h, right);
+    let request = h.state().views.active.board.tracks.pair.requested().unwrap().clone();
+    assert_eq!(request["centerline"], json!([origin, up, right]));
+}
+
+/// The focused PCB view's `board.route_tool` in `inspect_editor`.
+fn route_tool(h: &Harness<'_, PcbApp>) -> Value {
+    let inspection = crate::window_commands::inspect_editor(h.state());
+    let view = inspection["views"].as_array().unwrap().iter().find(|view| view["focused"] == true).expect("a focused view").clone();
+    assert!(view["board"].is_object(), "the focused view is a PCB view: {view}");
+    view["board"]["route_tool"].clone()
+}
+
+/// Route › Pair armed from the Route menu stays armed when the pointer then moves onto the
+/// canvas, and starts a pair there, as arming it with 6 over the canvas does. `inspect_editor`
+/// names it as the view's `route_tool`.
+#[test]
+fn pair_armed_from_the_route_menu_survives_entering_the_canvas() {
+    let mut h = pair_board(true);
+    assert_eq!(route_tool(&h), Value::Null, "nothing is armed yet");
+    click(&mut h, "Route menu");
+    click(&mut h, "Pair");
+    assert!(h.state().views.active.board.tracks.pair.tool, "the menu row arms the tool");
+    let left = footprint_at(&h, 0);
+    let pad = pad_center(&h, &left, "2");
+    for point in [p(PITCH / 2, -2 * MM), p(0, -2 * MM), pad] {
+        let pos = at(&h, point);
+        h.hover_at(pos);
+        h.run();
+        assert!(h.state().views.active.board.tracks.pair.tool, "still armed over the canvas at {point:?}");
+    }
+    assert_eq!(route_tool(&h), "pair");
+    click_board(&mut h, pad);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline(), Some([p(0, 0)].as_slice()));
 }
