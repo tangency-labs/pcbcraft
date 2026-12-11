@@ -1130,7 +1130,8 @@ mod tests {
         let artwork = &decoded.footprint().unwrap().artwork;
         assert_eq!((artwork.len(), artwork[0].height_min_nm, artwork[0].height_max_nm), (1, Some(200_000), Some(800_000)));
         session.execute(rev, Action::Undo).unwrap();
-        assert_eq!(session.snapshot(), before);
+        // Undo restores every primitive; identity allocation stays monotonic.
+        assert_eq!(session.snapshot().objects, before.objects);
 
         // A legacy courtyard rectangle's band carries over to the generated polygon as well.
         let rect = footprint::GraphicRect {
@@ -1176,7 +1177,8 @@ mod tests {
         let [(_, replacement)] = courtyards(&session).try_into().unwrap();
         assert_eq!(courtyard_height_bounds(&replacement), Some((None, None)));
         session.execute(rev, Action::Undo).unwrap();
-        assert_eq!(session.snapshot(), before);
+        // Undo restores every primitive; identity allocation stays monotonic.
+        assert_eq!(session.snapshot().objects, before.objects);
 
         // The flag is optional on the live operation and parses when given.
         let live: Action =
