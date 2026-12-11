@@ -760,6 +760,39 @@ fn native_part_resolution_and_units_are_available_through_mcp() {
     assert_eq!(normalized, json!({"type":"quantity","value":"0.1","unit":"Ohm"}));
 }
 
+/// MCP compares two loaded candidates through the engine read command, keeping its reply with
+/// `inspect:false`; the generic part's missing resistance stays unknown.
+#[test]
+fn native_candidate_comparison_is_available_through_mcp() {
+    let mut server = server();
+    let documents = json!({
+        "library.json":include_str!("../../../examples/native-parts/library.json"),
+        "symbols/resistor.json":include_str!("../../../examples/native-parts/symbols/resistor.json"),
+        "footprints/resistor-0603.json":include_str!("../../../examples/native-parts/footprints/resistor-0603.json"),
+        "categories/resistor.json":include_str!("../../../examples/native-parts/categories/resistor.json"),
+        "parts/resistor.json":include_str!("../../../examples/native-parts/parts/resistor.json"),
+        "manufacturer-parts/test-resistor-100m.json":include_str!("../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json")
+    });
+    let loaded = call(&mut server, "execute", json!({"command":"library.load_source","params":{"source":"demo","documents":documents.clone()}}));
+    assert_ne!(loaded["isError"], true);
+    let params = json!({
+        "candidates":[
+            {"kind":"part","library":"parts-demo","id":"resistor","revision":1},
+            {"kind":"manufacturer_part","library":"parts-demo","id":"test-resistor-100m","revision":1}
+        ],
+        "requirements":{"pcbcraft:resistance":{"operator":"at_most","value":{"type":"quantity","value":"0.1","unit":"Ohm"}}}
+    });
+    let reply = call(&mut server, "execute", json!({"command":"library.compare_parts","inspect":false,"params":params.clone()}));
+    assert_ne!(reply["isError"], true, "{reply}");
+    let result = body(&reply);
+    let resistance = result["fields"].as_array().unwrap().iter().find(|field| field["field"] == "pcbcraft:resistance").unwrap();
+    assert_eq!(resistance["values"], json!([null, {"type":"quantity","value":"0.1","unit":"Ohm"}]));
+    assert_eq!(resistance["results"], json!(["unknown", "pass"]));
+    let mut session = Session::default();
+    session.execute("library.load_source", &json!({"source":"demo","documents":documents})).unwrap();
+    assert_eq!(result, session.execute("library.compare_parts", &params).unwrap(), "MCP and the engine give one result");
+}
+
 /// Headless and live clients share preview/apply capability validation, including
 /// dedicated read-query results when the caller suppresses project inspection.
 #[cfg(not(target_arch = "wasm32"))]

@@ -195,6 +195,10 @@ enum ParamKind {
     OptionalNativeId,
     NativeReference,
     PartRequirements,
+    /// Typed requirements whose quantities must name their unit.
+    CompareRequirements,
+    /// Exactly two part or manufacturer-part item keys to compare.
+    CompareCandidates,
     UnconnectedPads,
     FieldLayouts,
     ReferenceText,
@@ -539,6 +543,10 @@ impl ParamKind {
                 json!({"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"required":["library","id","revision"],"properties":{"library":Self::LibrarySource.schema(),"id":Self::LibrarySource.schema(),"revision":Self::DefinitionRevision.schema()}}]})
             }
             Self::PartRequirements => crate::library::parts::requirements_schema(),
+            Self::CompareRequirements => crate::library::parts::unit_requirements_schema(),
+            Self::CompareCandidates => {
+                json!({"type":"array","minItems":2,"maxItems":2,"items":{"type":"object","additionalProperties":false,"required":["kind","library","id","revision"],"properties":{"kind":{"enum":["part","manufacturer_part"]},"library":Self::LibrarySource.schema(),"id":Self::LibrarySource.schema(),"revision":Self::DefinitionRevision.schema()}}})
+            }
             Self::ReferenceText => board::reference::Text::schema(),
             Self::FieldLayouts => schematic::fields::layouts_schema(),
             Self::TextLayout => schematic::fields::layouts_schema()["additionalProperties"].clone(),
@@ -998,13 +1006,26 @@ impl ParamKind {
                 Ok(())
             }
             Self::NativeReference => Err("must be an exact native reference or null"),
-            Self::PartRequirements
+            Self::PartRequirements | Self::CompareRequirements
                 if serde_json::from_value::<BTreeMap<String, library::parts::Requirement>>(value.clone())
                     .is_ok_and(|values| values.len() <= 64 && values.keys().all(|id| library::parts::field_id(id))) =>
             {
                 Ok(())
             }
-            Self::PartRequirements => Err("must be at most 64 typed requirements keyed by category field ID"),
+            Self::PartRequirements | Self::CompareRequirements => Err("must be at most 64 typed requirements keyed by category field ID"),
+            Self::CompareCandidates
+                if serde_json::from_value::<[library::sources::Key; 2]>(value.clone()).is_ok_and(|keys| {
+                    keys.iter().all(|key| {
+                        matches!(key.kind, library::sources::Kind::Part | library::sources::Kind::ManufacturerPart)
+                            && library::parts::Reference { library: key.library.clone(), id: key.id.clone(), revision: key.revision }
+                                .validate()
+                                .is_ok()
+                    })
+                }) =>
+            {
+                Ok(())
+            }
+            Self::CompareCandidates => Err("must be exactly two part or manufacturer_part keys"),
             Self::PartMetadata => serde_json::from_value::<schematic::fields::Metadata>(value.clone())
                 .ok()
                 .filter(|m| m.validate().is_ok())
@@ -3529,6 +3550,7 @@ const CATALOG: &[Command] = &[
     library::sources::COMMANDS[16],
     library::sources::COMMANDS[17],
     library::sources::COMMANDS[18],
+    library::sources::COMMANDS[19],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -6147,6 +6169,7 @@ impl Session {
             | library::sources::RESOLVE_PART
             | library::sources::READ_SYMBOL
             | library::sources::PARSE_QUANTITY
+            | library::sources::COMPARE_PARTS
             | library::sources::PREPARE_PART_PUBLICATION
             | library::sources::PREPARE_PUBLICATION
             | library::sources::PREPARE_MODEL_IMPORT

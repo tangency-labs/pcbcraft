@@ -1,4 +1,5 @@
 //! Validated native source snapshots and a disposable catalog, independent of project history.
+mod compare;
 mod deletion;
 mod export;
 pub mod inventory;
@@ -62,6 +63,8 @@ pub const RESOLVE_PART: &str = "library.resolve_part";
 pub const READ_SYMBOL: &str = "library.read_symbol";
 /// Normalize typed quantity input into the canonical base-unit representation.
 pub const PARSE_QUANTITY: &str = "library.parse_quantity";
+/// Compare two loaded candidates of one category: values, packages and typed requirement findings.
+pub const COMPARE_PARTS: &str = "library.compare_parts";
 /// Prepare validated native revision documents; only a host can confirm a durable publication.
 pub const PREPARE_PART_PUBLICATION: &str = "library.prepare_part_publication";
 /// Prepare drawing documents through the same durable host boundary.
@@ -106,7 +109,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 19] = [
+pub(crate) const COMMANDS: [Command; 20] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -279,6 +282,25 @@ pub(crate) const COMMANDS: [Command; 19] = [
                 summary: "Decimal input with an optional compatible unit or SI prefix",
                 required: true,
                 kind: ParamKind::LibraryQuery,
+            },
+        ],
+    },
+    Command {
+        id: COMPARE_PARTS,
+        title: "Compare native candidates",
+        summary: "Show two loaded parts or manufacturer parts of one category side by side: canonical values, packages and typed requirement findings. Missing values stay unknown. No project edit.",
+        params: &[
+            Param {
+                name: "candidates",
+                summary: "Exactly two part or manufacturer_part item keys",
+                required: true,
+                kind: ParamKind::CompareCandidates,
+            },
+            Param {
+                name: "requirements",
+                summary: "Typed requirements keyed by category field ID",
+                required: false,
+                kind: ParamKind::CompareRequirements,
             },
         ],
     },
@@ -1606,6 +1628,15 @@ impl Session {
                 self.libraries.resolve_part(&reference).map(|part| part.inspect()).map_err(CommandError::InvalidParams)
             }
             READ_SYMBOL => self.read_symbol(params),
+            COMPARE_PARTS => {
+                let invalid = |error: serde_json::Error| CommandError::InvalidParams(error.to_string());
+                let keys: Vec<Key> = serde_json::from_value(params["candidates"].clone()).map_err(invalid)?;
+                let requirements = match params.get("requirements") {
+                    Some(requirements) => serde_json::from_value(requirements.clone()).map_err(invalid)?,
+                    None => BTreeMap::new(),
+                };
+                compare::compare(&self.libraries, &keys, &requirements).map_err(CommandError::InvalidParams)
+            }
             SEARCH => {
                 let query = params["query"].as_str().unwrap_or_default().trim().to_lowercase();
                 let kind = params
