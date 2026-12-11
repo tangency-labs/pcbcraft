@@ -448,8 +448,9 @@ saved location, so `file.save` returns `unavailable`. `file.save_as` also return
 has a project, for example after `project.new`.
 
 If a folder save fails after publishing its recovery journal, `file.save` returns
-`unavailable` and the files hold that journal. The next `file.save` in the same
-session completes the journal under the save lock, accepts that recovered write
+`unavailable`. The files then hold that journal, or a publication that already
+completed before a final sync failed. The next `file.save` in the same session
+completes any journal under the save lock, accepts that recovered write
 as the session's own, and writes any newer edits over it. A folder another
 program changed in the meantime is still refused.
 

@@ -172,6 +172,25 @@ fn retry_after_a_published_failure_saves_newer_edits() {
     }
 }
 
+/// Retrying a published failure with no newer edits succeeds once the folder holds the failed
+/// save's documents, including after a failure past the `completed` checkpoint, where nothing
+/// is left to write and the save only syncs the folder (#1046).
+#[test]
+fn retry_without_newer_edits_finishes_the_failed_save() {
+    for phase in ["journal", "published:", "completed"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let (snapshot, baseline) = published(&root, Encoding::Json);
+        let first = moved(&snapshot, 1_270_000);
+        let failed = baseline.save(first.clone(), Some(&snapshot), &mut interrupt_at(phase)).unwrap_err();
+        let retry = failed.retry().expect("a published failure hands back a retry baseline").clone();
+        let (_, next) = retry.save(first, Some(&snapshot), &mut |_| Ok(())).unwrap();
+        assert!(!root.join(".pcbcraft-save").exists(), "{phase}");
+        assert_eq!(open(&root).unwrap().1.documents(), next.documents(), "{phase}");
+        assert_eq!(next.documents(), retry.committed.as_deref(), "{phase}: the failed save's documents stay");
+    }
+}
+
 /// A failure before the journal is published leaves the folder as it was and hands back no
 /// retry baseline: the baseline that was used still matches the disk.
 #[test]

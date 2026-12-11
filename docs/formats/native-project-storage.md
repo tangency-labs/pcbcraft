@@ -1776,13 +1776,18 @@ power-loss tests. Directory fsync is currently Unix-specific; other platforms
 retain the journal recovery protocol without the same directory-durability
 claim. Programs that ignore the advisory lock can still race with publication.
 
-A save that fails after its commit point reports the error and leaves the
-project unsaved, but the editor or headless session keeps a note of the documents
-that save committed. Its next save completes the journal under the lock as usual
-and then accepts a folder holding exactly those documents as well as the earlier
-baseline, so the session's own recovered write is not refused as changed on disk.
-Any other difference is still refused. A failure before the commit point keeps
-the earlier baseline alone.
+An in-place save that fails after its commit point reports the error and leaves
+the project unsaved, but the editor or headless session keeps a note of the
+documents that save committed. The failure may come while the journal is still
+active or after publication has already completed. Its next save completes any
+journal under the lock as usual, syncs the folder, and then accepts a folder
+holding exactly those documents as well as the earlier baseline, so the session's
+own recovered write is not refused as changed on disk. Any other difference is
+still refused. A failure before the commit point leaves the session's current
+baseline unchanged, including a note kept from an earlier published failure.
+
+Save As keeps no such note. After a Save As fails past its commit point, open the
+destination folder to recover it as described above.
 
 Failed opens leave the active project, revision and dirty state unchanged. Edits
 made during a background save stay unsaved when its earlier snapshot completes.

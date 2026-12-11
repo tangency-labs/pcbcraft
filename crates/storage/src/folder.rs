@@ -260,8 +260,11 @@ pub(crate) fn save_after(
     publish(root, expected, committed, documents, checkpoint, &mut published).map_err(|message| Failure { message, published })
 }
 
-/// The body of [`save_after`]. Sets `published` once the journal rename succeeds; every later
-/// error leaves the journal for recovery.
+/// The body of [`save_after`]. Sets `published` once the journal rename succeeds. A later error
+/// leaves either the journal for recovery or, after the `completed` checkpoint, a finished
+/// publication whose final directory syncs may not have run; the retry baseline accepts both.
+/// A retry that finds the folder already holding `documents` syncs the root before reporting
+/// success, so a sync that failed after completion is not skipped.
 fn publish(
     root: &Path,
     expected: Option<&Documents>,
@@ -288,6 +291,11 @@ fn publish(
         _ => {}
     }
     if &baseline == documents {
+        // A retry after a post-completion failure may find nothing left to write, but the
+        // earlier save's final root sync may not have happened.
+        if committed.is_some() {
+            sync_dir(root)?;
+        }
         return Ok(());
     }
     crate::layout::preflight_ownership(root, &readable_documents(baseline.clone())?, documents)?;
@@ -416,8 +424,10 @@ fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>)
             } else {
                 bound.parent.remove_file(&bound.name).map_err(error)?;
             }
-            bound.parent.sync().map_err(error)?;
         }
+        // Sync even when the leaf already holds `after`: an interrupted earlier recovery may
+        // have replaced it without syncing its parent, and the journal is retired below.
+        bound.parent.sync().map_err(error)?;
         if removed_owned_leaf {
             bound.remove_empty_parent()?;
         }
