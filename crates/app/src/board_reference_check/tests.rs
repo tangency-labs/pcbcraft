@@ -139,14 +139,25 @@ fn saved_profile_drives_the_check_from_the_card() {
         std::thread::yield_now();
     }
     h.run();
+    // The card itself must have published a report, not only finished pending: assert the
+    // published report's identity and compare it with the engine oracle end to end.
+    let published = {
+        let view = &h.state().views.active.board;
+        match &view.reference_check.check {
+            Some(Check::Published { report, .. }) => serde_json::to_value(report).unwrap(),
+            other => panic!("the card published no report: {other:?}"),
+        }
+    };
+    assert_eq!(published["profile"], json!(profile), "the card's report carries the profile");
+    assert_eq!(published["references"][0]["reference"], json!({"layer":layer,"net":net}));
     let reply = {
         let session = &mut h.state_mut().session;
         let mut oracle = json!({"board":target.board,"track":track,"profile":profile,"expected_revision":session.revision()});
         oracle["expected_revision"] = json!(session.revision());
         session.execute(pcbcraft_engine::board::reference_check::CHECK, &oracle).unwrap()["reference_copper"].clone()
     };
-    assert_eq!(reply["profile"], json!(profile));
-    assert_eq!(reply["references"][0]["reference"], json!({"layer":layer,"net":net}));
+    assert_eq!(reply["profile"], published["profile"], "the engine oracle agrees with the card");
+    assert_eq!(reply["references"], published["references"], "the engine oracle agrees with the card");
 }
 
 /// A real canvas pick in the publication pass retires an unfinished check even when the

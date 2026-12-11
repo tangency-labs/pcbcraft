@@ -1,5 +1,5 @@
 {
-  "command_api_version": 3,
+  "command_api_version": 4,
   "commands": {
     "annotate.apply": {
       "params": {

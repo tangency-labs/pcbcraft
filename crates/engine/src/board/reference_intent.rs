@@ -469,6 +469,11 @@ impl StoredReferenceIntent {
                 let unchanged = self.intent.binding_target(binding) == Some(target);
                 if unchanged && !reaffirm {
                     self.lineage_review(binding).cloned()
+                } else if !unchanged && self.intent.binding_target(binding).is_some_and(|prior| prior.net == target.net) && !reaffirm {
+                    // Only the reference layer moved while the binding keeps its net UUID:
+                    // the previously reviewed fingerprint still attests this net's branch, and
+                    // an unreviewed layer move must not silently reaffirm a split binding.
+                    self.lineage_review(binding).cloned()
                 } else {
                     let fingerprint = fingerprints.get(&target.net)?.clone();
                     Some(ReviewedLineage { binding, splits_seen: None, branch_fingerprint: Some(fingerprint) })

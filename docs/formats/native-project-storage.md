@@ -870,11 +870,13 @@ document.
 A board with reference intent uses `pcbcraft-board/83`, which also accepts every
 record below it, including island area limits and driving relations. A board whose
 reviewed lineage records an exact branch fingerprint uses `pcbcraft-board/84`.
-The writer picks the highest applicable header (lineage over intent over solder
-mask over groups over via protection), and the reader accepts each header with
-or without the features below it: formats through 82 stay exactly as shipped, and
-format 83 or 84 requires a nonempty `reference_intent` object. Clearing the
-intent restores the exact earlier bytes.
+The writer picks by feature precedence, not numeric order: exact lineage first,
+then reference intent, then island area limits, driving relations, zone minimum
+widths, multi-layer zones, matching groups and solder mask. A board with several
+of those features therefore saves under 84 or 83, which accept every record below
+them; formats through 82 stay exactly as shipped, and format 83 or 84 requires a
+nonempty `reference_intent` object. Clearing the intent restores the exact
+earlier bytes of whatever the remaining features require.
 
 ## Document ownership
 
