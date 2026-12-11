@@ -437,7 +437,8 @@ edits writes against what the first one saved.
 The session records the project's documents (or archive bytes) when it opens it.
 If the project changed on disk since then, or since this session last saved it,
 for example because the desktop editor saved it, `file.save` returns `unavailable`
-and leaves the files as they were; use `file.save_as` to keep the session's
+and leaves the files as they were, apart from completing an earlier failed save's
+recovery journal (see below); use `file.save_as` to keep the session's
 edits elsewhere. The session does not hold the project's save lock while it runs:
 it takes the lock only while opening and while each save checks the files and
 publishes them, and fails at once rather than waiting when another writer holds
@@ -451,7 +452,11 @@ If an in-place folder save fails after publishing its recovery journal,
 `file.save` returns `unavailable`. The next `file.save` in the same session
 recovers any active journal under the save lock and accepts the exact documents
 that write committed, including when it had already completed. It then writes
-any newer edits. A folder another program changed in the meantime is refused.
+any newer edits. A folder whose documents match neither the earlier baseline nor
+that committed write is refused. Recovery runs before this check, so a refused
+retry may still have completed the failed save's journal. The check compares only
+the current documents, so a change another program made and then undid is not
+detected.
 
 #### Save a headless copy
 
