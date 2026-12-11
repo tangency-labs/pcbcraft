@@ -416,6 +416,14 @@ enum ParamKind {
     DropLimitVolt,
     /// Allowed temperature rise in exact kelvin for the track-capacity analysis.
     TemperatureKelvin,
+    /// Exact overrides of an impedance cross-section's stackup values.
+    ImpedanceSection,
+    /// An impedance estimate's cover: `none` or an explicit planar cover.
+    ImpedanceCover,
+    /// A requested impedance band in whole milliohms.
+    ImpedanceTarget,
+    /// A caller-stated relative model error in millionths.
+    ImpedanceErrorBound,
     /// Sparse schematic wire appearance patch, or null to reset to theme defaults.
     NetAppearance,
     /// Distinct scoped nets in one batch edit.
@@ -730,6 +738,10 @@ impl ParamKind {
             Self::DropLoads => board::power::loads_schema(),
             Self::DropLimitVolt => board::power::drop_limit_schema(),
             Self::TemperatureKelvin => board::power::temperature_schema(),
+            Self::ImpedanceSection => board::impedance::section_schema(),
+            Self::ImpedanceCover => board::impedance::cover_schema(),
+            Self::ImpedanceTarget => board::impedance::target_schema(),
+            Self::ImpedanceErrorBound => board::impedance::error_bound_schema(),
             Self::NetAppearance => nets::appearance_param_schema(),
             Self::NetPropertyTargets => nets::property_targets_schema(),
             Self::NetPropertyChanges => nets::property_changes_schema(),
@@ -1353,6 +1365,10 @@ impl ParamKind {
             Self::DropLimitVolt => board::power::validate_drop_limit(value),
             Self::PlacementReportLimit => board::placement_report::validate_limit(value),
             Self::TemperatureKelvin => board::power::validate_temperature(value),
+            Self::ImpedanceSection => board::impedance::validate_section(value),
+            Self::ImpedanceCover => board::impedance::validate_cover(value),
+            Self::ImpedanceTarget => board::impedance::validate_target(value),
+            Self::ImpedanceErrorBound => board::impedance::validate_error_bound(value),
             Self::ClassTarget => nets::ClassTarget::parse(value)
                 .map(|_| ())
                 .map_err(|_| "must contain a scoped persistent net address or current typed derived anchor"),
@@ -1794,6 +1810,7 @@ impl Command {
     /// when adding, at most one when editing.
     /// `pcb.tune_track_length` takes either `add_length_nm` alone or `target_length_nm` with
     /// `target` (and optional `from`/`to`).
+    /// `pcb.estimate_impedance` takes either `track` alone or `side` with `width_nm`.
     fn parameter_schema(&self, omit: Option<&str>) -> Value {
         let included = || self.params.iter().filter(|p| Some(p.name) != omit);
         let mut params: Map<String, Value> = included()
@@ -1825,6 +1842,13 @@ impl Command {
         if self.id == EXPORT_FABRICATION {
             schema["if"] = json!({"required": ["recipe"]});
             schema["then"] = json!({"properties": {"configuration": {"type": "null"}}});
+        }
+        if self.id == board::impedance::ESTIMATE_IMPEDANCE {
+            // A track alone, or a side with its width; the handler refuses any mix of the two.
+            schema["oneOf"] = json!([
+                {"required":["track"],"properties":{"side":false,"width_nm":false}},
+                {"required":["side","width_nm"],"properties":{"track":false}}
+            ]);
         }
         if self.id == board::zones::ADD_ZONE {
             schema["oneOf"] = board::zones::add_layer_selector();
@@ -4512,6 +4536,46 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::impedance::ESTIMATE_IMPEDANCE,
+        title: "Estimate Impedance",
+        summary: "Estimate one outer-layer trace's characteristic impedance, effective Dk and delay per millimetre, bare or under solder mask, with the closed-form Hammerstad-Jensen method. Width and layer come from a track or from side and width_nm; substrate height, Dk and copper thickness from the stackup unless overridden; the cover from the request or the stackup mask by a stated rule. Edits nothing. Inner layers and sections outside the validated scope are unsupported, unknown inputs missing_input, each with reasons and no impedance. With a target band and an explicit error bound it reports keep, change or too_close_to_call while every tolerance corner stays in scope.",
+        params: &[
+            BOARD,
+            Param {
+                name: "track",
+                required: false,
+                summary: "Straight track whose layer and width are estimated; omit to give side and width_nm",
+                kind: ParamKind::TrackId,
+            },
+            Param {
+                name: "side",
+                required: false,
+                summary: "Outer copper side of the trace; give with width_nm instead of track",
+                kind: ParamKind::BoardSide,
+            },
+            Param { name: "width_nm", required: false, summary: "Trace width; give with side instead of track", kind: ParamKind::TrackWidth },
+            Param {
+                name: "section",
+                required: false,
+                summary: "Exact overrides of the stackup's substrate height, substrate Dk or finished copper thickness",
+                kind: ParamKind::ImpedanceSection,
+            },
+            Param {
+                name: "cover",
+                required: false,
+                summary: "Planar cover over the copper, or none for an uncoated trace; omit to use the stackup solder mask",
+                kind: ParamKind::ImpedanceCover,
+            },
+            Param { name: "target", required: false, summary: "Requested impedance band in milliohms", kind: ParamKind::ImpedanceTarget },
+            Param {
+                name: "error_bound_millionths",
+                required: false,
+                summary: "Relative model error the caller accepts, in millionths; required for a band decision",
+                kind: ParamKind::ImpedanceErrorBound,
+            },
+        ],
+    },
+    Command {
         id: board::route::PLAN_ROUTE,
         title: "Plan Route",
         summary: "Plan one route on a copper layer with effective width, clearance and board-edge rules. To commit a fresh reached plan, submit the full route including any fixed prefix and layer changes, replacements, via_moves, merge_same_net and expected_revision to pcb.add_tracks.",
@@ -6439,6 +6503,7 @@ impl Session {
             | board::placement_report::PLACEMENT_REPORT
             | board::route_length::MEASURE_ROUTES
             | board::route_length::MEASURE_SIGNAL_PATH
+            | board::impedance::ESTIMATE_IMPEDANCE
             | board::route::PLAN_ROUTE
             | board::route_quality::ROUTE_QUALITY
             | EXPORT_FABRICATION
@@ -6899,6 +6964,10 @@ impl Session {
         if id == board::route_length::MEASURE_SIGNAL_PATH {
             self.validate_project_command(id, params)?;
             return self.measure_signal_path_query(params);
+        }
+        if id == board::impedance::ESTIMATE_IMPEDANCE {
+            self.validate_project_command(id, params)?;
+            return self.estimate_impedance_query(params);
         }
         if id == board::route::PLAN_ROUTE {
             self.validate_project_command(id, params)?;
@@ -7424,6 +7493,8 @@ impl Session {
                     | board::via_nets::INSPECT_VIA_CONTACTS
                     | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
                     | board::replication::MATCH_BLOCK_TARGETS
+                    // Reads the stackup and one track record only, never arc or teardrop copper.
+                    | board::impedance::ESTIMATE_IMPEDANCE
             );
         if check_copper_geometry
             && !matches!(
@@ -7531,6 +7602,7 @@ impl Session {
                 | board::placement_report::PLACEMENT_REPORT
                 | board::route_length::MEASURE_ROUTES
                 | board::route_length::MEASURE_SIGNAL_PATH
+                | board::impedance::ESTIMATE_IMPEDANCE
                 | board::route::PLAN_ROUTE
                 | board::route_quality::ROUTE_QUALITY
                 | EXPORT_FABRICATION
@@ -8066,6 +8138,9 @@ impl Session {
             }
             board::route_length::MEASURE_SIGNAL_PATH => {
                 self.measure_signal_path_query(params)?;
+            }
+            board::impedance::ESTIMATE_IMPEDANCE => {
+                self.estimate_impedance_query(params)?;
             }
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;

@@ -11993,6 +11993,133 @@
         "type": "object"
       }
     },
+    "pcb.estimate_impedance": {
+      "params": {
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "properties": {
+              "side": false,
+              "width_nm": false
+            },
+            "required": [
+              "track"
+            ]
+          },
+          {
+            "properties": {
+              "track": false
+            },
+            "required": [
+              "side",
+              "width_nm"
+            ]
+          }
+        ],
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "cover": {
+            "oneOf": [
+              {
+                "const": "none",
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "dk_millionths": {
+                    "exclusiveMinimum": 1000000,
+                    "maximum": 1000000000,
+                    "type": "integer"
+                  },
+                  "thickness_nm": {
+                    "maximum": 100000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "thickness_nm",
+                  "dk_millionths"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "error_bound_millionths": {
+            "maximum": 500000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "section": {
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+              "copper_thickness_nm": {
+                "maximum": 100000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "dk_millionths": {
+                "exclusiveMinimum": 1000000,
+                "maximum": 1000000000,
+                "type": "integer"
+              },
+              "height_nm": {
+                "maximum": 100000000,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "side": {
+            "enum": [
+              "front",
+              "back"
+            ],
+            "type": "string"
+          },
+          "target": {
+            "additionalProperties": false,
+            "properties": {
+              "max_milliohm": {
+                "maximum": 10000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "min_milliohm": {
+                "maximum": 10000000,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "min_milliohm",
+              "max_milliohm"
+            ],
+            "type": "object"
+          },
+          "track": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          },
+          "width_nm": {
+            "maximum": 10000000,
+            "minimum": 10000,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "pcb.export_assembly": {
       "params": {
         "additionalProperties": false,

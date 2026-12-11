@@ -2191,3 +2191,13 @@ The Linux AppImage packager and runtime use [Backhand 0.25.5](https://github.com
 (MIT OR Apache-2.0) for the SquashFS payload, with its LZ4 feature enabled.
 The AppImage includes the runtime and app dependency notices in
 `usr/share/doc/pcbcraft/THIRD-PARTY-LICENSES.txt`.
+
+## Coated microstrip interpolation
+
+The cover term of the impedance estimate in `crates/engine/src/board/impedance/microstrip.rs`
+follows the reference script `coated_microstrip_reference.py` on the data-only branch
+[Warmbird/pcbcraft@878bb70f](https://github.com/Warmbird/pcbcraft/blob/878bb70f1c188b90a9f34a998c452634da684a1b/coated_microstrip_reference.py),
+posted on [#257](https://github.com/tangency-labs/pcbcraft/issues/257) (a PCBcraft fork,
+MIT OR Apache-2.0). PCBcraft reimplements the formula in Rust and uses four rows of that
+branch's `GRID.csv` (script and FEM impedances) as test references. The base formulas are
+Hammerstad and Jensen (1980), cited in the module.
