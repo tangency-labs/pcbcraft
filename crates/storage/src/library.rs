@@ -7,6 +7,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 pub mod deletion;
+pub mod model_assets;
 pub mod publishing;
 
 /// Folder of hash-named model geometry files inside `models/`; skipped by the document reader.

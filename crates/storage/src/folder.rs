@@ -1,8 +1,7 @@
 //! Recoverable publication of the independently diffable project documents.
 
 use pcbcraft_engine::persistence::{
-    Documents, ENTRY_POINT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, VARIANT_PROJECT_FORMAT, decode_documents, document_format,
-    is_document_path,
+    Documents, ENTRY_POINT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, decode_documents, is_document_path, project_owns_variants,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -225,11 +224,52 @@ pub(super) fn preflight(documents: &Documents) -> Result<(), String> {
 /// Stage and flush every changed payload and its backup before atomically publishing a
 /// recovery journal. Once published, recovery completes the transaction before any open.
 /// A checkpoint failure simulates interruption; committed journals remain available for recovery.
+/// `expected` is the folder's documents as last read or written (`None` for a new destination);
+/// a folder that no longer holds them refuses the save. See [`save_after`] for a retry.
 pub fn save(
     root: &Path,
     expected: Option<&Documents>,
     documents: &Documents,
     checkpoint: &mut impl FnMut(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    save_after(root, expected, None, documents, checkpoint).map_err(|failure| failure.message)
+}
+
+/// A failed folder save. `published` is true once the save's recovery journal was renamed into
+/// place: the folder then holds, or recovery completes, exactly the documents that save wrote,
+/// unless another writer changed them too.
+pub(crate) struct Failure {
+    pub(crate) message: String,
+    pub(crate) published: bool,
+}
+
+/// [`save`], also accepting a folder that holds exactly `committed`: the documents of this
+/// session's own earlier save that failed after publishing its journal (#1046). The comparison
+/// runs under the writer lock after that journal is recovered, so the session's own recovered
+/// write is not mistaken for an external change. Any other difference from `expected` is still
+/// refused. The failure reports whether this save published its own journal.
+pub(crate) fn save_after(
+    root: &Path,
+    expected: Option<&Documents>,
+    committed: Option<&Documents>,
+    documents: &Documents,
+    checkpoint: &mut impl FnMut(&str) -> Result<(), String>,
+) -> Result<(), Failure> {
+    let mut published = false;
+    publish(root, expected, committed, documents, checkpoint, &mut published).map_err(|message| Failure { message, published })
+}
+
+/// The body of [`save_after`]. Sets `published` once the journal rename succeeds. After that
+/// point the write may be complete already or may still need recovery from its active journal.
+/// A retry that finds the folder already holding `documents` syncs the root before reporting
+/// success, so a root sync that failed after the journal was retired is not skipped.
+fn publish(
+    root: &Path,
+    expected: Option<&Documents>,
+    committed: Option<&Documents>,
+    documents: &Documents,
+    checkpoint: &mut impl FnMut(&str) -> Result<(), String>,
+    published: &mut bool,
 ) -> Result<(), String> {
     preflight(documents)?;
     let _lock = lock(root, false)?;
@@ -238,16 +278,24 @@ pub fn save(
         sync_dir(root.parent().ok_or("missing project parent")?)?;
     }
     regular_directory(root)?;
-    recover(root, &mut |_| Ok(()))?;
+    // A journal left by an earlier failed save is completed first, reporting the same phases.
+    recover(root, checkpoint)?;
     let baseline = read_documents(root, false)?;
     match expected {
         None if !baseline.is_empty() => return Err("That folder already contains a project. Choose a new or empty folder.".to_owned()),
-        Some(expected) if expected != &readable_documents(baseline.clone())? => {
+        // Exact bytes: a recovered journal of this session's failed save leaves `committed`.
+        Some(expected) if committed != Some(&baseline) && expected != &readable_documents(baseline.clone())? => {
             return Err("Project folder changed on disk. Use Save As to keep your edits in a separate folder.".to_owned());
         }
         _ => {}
     }
     if &baseline == documents {
+        // A retry after a post-completion failure may find nothing left to write, but the
+        // earlier save's final root sync may not have happened.
+        if committed.is_some() {
+            sync_dir(root)?;
+            checkpoint("root-synced")?;
+        }
         return Ok(());
     }
     crate::layout::preflight_ownership(root, &readable_documents(baseline.clone())?, documents)?;
@@ -284,6 +332,7 @@ pub fn save(
     }
     crate::layout::preflight_ownership(root, &readable_documents(baseline.clone())?, documents)?;
     fs::rename(stage.path(), root.join(TRANSACTION)).map_err(error)?;
+    *published = true;
     sync_dir(root)?;
     checkpoint("journal")?;
     recover(root, checkpoint)
@@ -291,6 +340,13 @@ pub fn save(
 
 /// Replay a validated journal. Each path must still hold its old or new bytes, and every
 /// staged payload is checked before the first mutation. Unrelated changes stop recovery.
+/// Before the journal is retired, every directory on a replaced document's path and the root
+/// are synced once each, reporting `synced-directory:<prefix>` (empty for the root), so an
+/// entry an earlier interrupted recovery created but never synced is made durable on Unix
+/// (directory syncs do nothing on Windows; see the storage manual). A failure
+/// before retirement, including a failed sync, returns the error and leaves the journal active
+/// for a later retry. A failure after retirement, such as a later sync or the `completed`
+/// checkpoint, returns the error with the journal already moved out of its active location.
 fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>) -> Result<(), String> {
     let transaction = root.join(TRANSACTION);
     match fs::symlink_metadata(&transaction) {
@@ -349,7 +405,14 @@ fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>)
         }
     }
     decode_documents(&result)?;
+    // Every directory prefix of a replaced document, synced once after publication.
+    let mut directories = BTreeSet::new();
     for (index, (relative, before, after)) in replacements.into_iter().enumerate() {
+        let mut prefix = relative.as_str();
+        while let Some((parent, _)) = prefix.rsplit_once('/') {
+            directories.insert(parent.to_owned());
+            prefix = parent;
+        }
         let bound = bind_document(&root_directory, &relative, true)?.ok_or("Missing publication parent")?;
         // This checkpoint exercises a directory being replaced after resolution. Publication
         // remains bound to the captured parent, and the final consistency check refuses adoption.
@@ -375,13 +438,31 @@ fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>)
             } else {
                 bound.parent.remove_file(&bound.name).map_err(error)?;
             }
-            bound.parent.sync().map_err(error)?;
+            // Exercises a failure between the leaf change and its parent sync.
+            checkpoint(&format!("replaced:{relative}"))?;
         }
+        // Sync even when the leaf already holds `after`: an interrupted earlier recovery may
+        // have replaced it without syncing its parent, and the journal is retired below.
+        bound.parent.sync().map_err(error)?;
+        checkpoint(&format!("synced:{relative}"))?;
         if removed_owned_leaf {
             bound.remove_empty_parent()?;
         }
         checkpoint(&format!("published:{relative}"))?;
     }
+    // `Directory::child` syncs a containing directory only when it creates the entry. If an
+    // earlier recovery created `library/symbols` and failed before or while syncing `library`,
+    // binding finds the directory and skips that sync, so sync every prefix and the root here.
+    for directory in &directories {
+        // A missing prefix was an emptied board directory removed above, whose containing
+        // directory was synced then and is also in this set.
+        if let Some(bound) = bind_directory(&root_directory, directory)? {
+            bound.sync().map_err(error)?;
+            checkpoint(&format!("synced-directory:{directory}"))?;
+        }
+    }
+    root_directory.sync().map_err(error)?;
+    checkpoint("synced-directory:")?;
     // A moved/replaced parent must not turn a successful write to the captured directory into
     // a successful save of a different visible tree. Keep the journal for an explicit recovery.
     if read_documents(root, true)? != result {
@@ -489,8 +570,7 @@ fn read_documents_at(root: &Path, recovering: bool, entry_point: &str) -> Result
     // Only a variant entry point owns this namespace. Read its direct variant documents so
     // decode can identify missing or unregistered documents. Older projects may use the path
     // for unrelated data or for their registered board layout.
-    let variant_folder =
-        documents.get(entry_point).and_then(|entry| document_format(entry)).filter(|format| format == VARIANT_PROJECT_FORMAT).map(|_| "variants");
+    let variant_folder = documents.get(entry_point).filter(|entry| project_owns_variants(entry)).map(|_| "variants");
     for name in ["sheets", "library", "assets"].into_iter().chain(variant_folder) {
         let path = root.join(name);
         match fs::symlink_metadata(&path) {
@@ -659,6 +739,17 @@ fn bind_document(root: &crate::bound::Directory, relative: &str, create: bool) -
         parent = child;
     }
     Err("Missing project document leaf".into())
+}
+
+/// Open an existing project directory one no-follow component at a time, as [`bind_document`]
+/// binds a document's parent. `None` when a component is missing; nothing is created.
+fn bind_directory(root: &crate::bound::Directory, relative: &str) -> Result<Option<crate::bound::Directory>, String> {
+    let mut directory = root.clone();
+    for piece in relative.split('/') {
+        let Some(child) = directory.child(piece, false).map_err(|error| format!("{relative}: {error}"))? else { return Ok(None) };
+        directory = child;
+    }
+    Ok(Some(directory))
 }
 
 /// Read through the same no-follow parent binding used for writes, preserving absence.

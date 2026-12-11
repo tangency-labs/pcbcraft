@@ -26,9 +26,9 @@ pub mod layout;
 mod part_group_storage;
 pub use documents::{
     CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, DocumentsEncoder, ENTRY_POINT,
-    MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, OLDEST_READABLE_PROJECT_FORMAT, VARIANT_PROJECT_FORMAT, convert_legacy_documents,
-    decode_documents, document_format, encode_documents, has_current_write_formats, is_document_path, migrate_board_layout, project_board_path,
-    project_instances_path, project_layout_root, project_registered_board_id,
+    MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, MODEL_PROJECT_FORMAT, OLDEST_READABLE_PROJECT_FORMAT, VARIANT_PROJECT_FORMAT,
+    convert_legacy_documents, decode_documents, document_format, encode_documents, has_current_write_formats, is_document_path, migrate_board_layout,
+    project_board_path, project_instances_path, project_layout_root, project_owns_variants, project_registered_board_id,
 };
 mod packed;
 mod power_migration;
@@ -380,6 +380,12 @@ pub(crate) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(des
     T::deserialize(deserializer).map(Some)
 }
 
+/// Accept a flag that is written only when set: `true` reads as set, and an explicit `false`
+/// is malformed, so an older format cannot carry the member by spelling it as unset.
+fn only_true<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    if bool::deserialize(deserializer)? { Ok(true) } else { Err(serde::de::Error::custom("an unset flag is omitted, not written as false")) }
+}
+
 /// Explicitly bring a format 2 or 3 document up to format 4: each component's named starter
 /// library definition must exist at its saved revision, and the document gains one saved copy
 /// per definition used, tagged with the starter library's ID. Format 2 may not carry format 3's
@@ -446,6 +452,12 @@ struct Connection<'a> {
     to: Endpoint<'a>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     bends: Option<Vec<Point>>,
+    /// Written only when true, so unlocked wires keep their earlier bytes. Valid only in
+    /// sheet/12, sheet/16 and sheet/17, which the writer selects while a sheet has a locked wire; other sheet formats
+    /// and the legacy single document refuse it. An explicit `false` is refused in every format,
+    /// so the member's presence alone marks a lock.
+    #[serde(default, deserialize_with = "only_true", skip_serializing_if = "std::ops::Not::not")]
+    locked: bool,
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -516,8 +528,12 @@ impl Encoder {
     /// Begin incremental single-document encoding after rejecting unsupported document features.
     /// Metadata, text appearance, setup, physical definitions, silkscreen, outlines, layer
     /// drawings, rotation, active footprint and designator locks, test-point marks, board relations,
-    /// occurrence IDs, sheet paper, net classes, and part groups require split documents or an archive; refuse loss.
+    /// occurrence IDs, sheet paper, net classes, part groups, buses and bus entries require split
+    /// documents or an archive; refuse loss.
     pub fn new(project: Arc<Project>) -> Result<Self, String> {
+        if project.sheets.iter().any(|sheet| !sheet.buses.is_empty() || !sheet.bus_entries.is_empty()) {
+            return Err("legacy single-file encoding cannot represent buses or bus entries; use split documents or a packed archive".into());
+        }
         if !project.asset_payloads.is_empty() {
             return Err("Binary project assets require split documents or a packed archive.".into());
         }
@@ -550,6 +566,9 @@ impl Encoder {
         }
         if project.sheets.iter().any(|sheet| sheet.has_live_generated_legs()) {
             return Err("generated named-contact legs require the split project format".into());
+        }
+        if project.sheets.iter().any(|sheet| sheet.wires.iter().any(|wire| wire.locked)) {
+            return Err("wire locks require the split project format".into());
         }
         if project.components.values().any(|c| !c.metadata.is_empty())
             || project.sheets.iter().any(|s| s.symbols.iter().any(|s| !s.field_layout.is_empty() || s.mirrored))
@@ -733,7 +752,7 @@ impl Encoder {
             }
             if let Some(wire) = self.project.wires.get(self.wires) {
                 let [from, to] = wire.endpoints();
-                let record = Connection { id: wire.ordinal, from: from.into(), to: to.into(), bends: wire.bends.clone() };
+                let record = Connection { id: wire.ordinal, from: from.into(), to: to.into(), bends: wire.bends.clone(), locked: false };
                 write_record(&mut self.bytes, &record, self.wires + 1 < self.project.wires.len())?;
                 self.wires += 1;
                 continue;
@@ -819,6 +838,9 @@ pub fn decode(bytes: &[u8]) -> Result<Arc<Project>, String> {
     }
     if document.sheet.symbols.iter().any(|s| s.mirrored.is_some()) {
         return Err("mirrored symbol placements require split sheet format 6".into());
+    }
+    if document.sheet.wires.iter().any(|wire| wire.locked) {
+        return Err("wire locks require split sheet format 12 or 16".into());
     }
     if document.board.as_ref().is_some_and(|b| b.footprints.iter().any(|f| f.locked)) {
         return Err("footprint locks require split board format 34".into());
@@ -1051,7 +1073,7 @@ fn validate_with_hierarchy(
                 used_junctions.insert(id);
             }
         }
-        wires.push(Wire { ordinal: record.id, endpoints, bends: record.bends });
+        wires.push(Wire { ordinal: record.id, endpoints, bends: record.bends, locked: record.locked });
     }
     if used_junctions.len() != junctions.len() {
         return Err("junction has no connected wire".to_owned());
@@ -1115,6 +1137,8 @@ fn validate_with_hierarchy(
             page: None,
             parameters: Arc::default(),
             texts: Arc::default(),
+            buses: Arc::default(),
+            bus_entries: Arc::default(),
         }]),
         sheet_index: 0,
         name,
@@ -1127,6 +1151,7 @@ fn validate_with_hierarchy(
         asset_payloads: Arc::default(),
         board_graphics: Arc::default(),
         board_fill: Arc::default(),
+        via_contacts: Arc::default(),
         upgraded_from,
         layout: None,
         circuit_use: None,

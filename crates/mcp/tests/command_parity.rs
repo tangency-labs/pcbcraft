@@ -429,6 +429,10 @@ fn schematic_cases(coverage: &mut Coverage) {
     let sheet = &state["project"]["sheets"][0]["id"];
     let label = &state["project"]["schematic"]["net_labels"][0]["id"];
     let wire = &state["project"]["schematic"]["wires"][0]["id"];
+    seed(&mut s, "schematic.draw_bus", json!({"points":[{"x_nm":0,"y_nm":-25_400_000},{"x_nm":25_400_000,"y_nm":-25_400_000}]}));
+    let buses = seed(&mut s, "schematic.place_bus_entry", json!({"x_nm":2_540_000,"y_nm":-25_400_000,"direction":"down_right"}));
+    let bus = buses["project"]["schematic"]["buses"][0]["id"].clone();
+    let entry = buses["project"]["schematic"]["bus_entries"][0]["id"].clone();
     let project = s.project().unwrap();
     let part = project.part_instance_addresses().next().unwrap();
     let unused_pin = project.no_connect_target(project.symbols()[0].terminals()[0]).unwrap();
@@ -477,11 +481,14 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("schematic.check_no_connects", Read, json!({})),
             ("schematic.copy", Payload("clipboard"), json!({"items":symbols,"expected_revision":null})),
             ("schematic.cut", Cut, json!({"items":symbols,"expected_revision":null})),
+            ("schematic.delete_bus", Edit, json!({"id":bus,"expected_revision":null})),
+            ("schematic.delete_bus_entry", Edit, json!({"id":entry,"expected_revision":null})),
             ("schematic.delete_items", CaptureEdit, json!({"items":symbols,"expected_revision":null})),
             ("schematic.delete_net_label", CaptureEdit, json!({"id":label,"expected_revision":null})),
             ("schematic.delete_symbol", CaptureRevision, json!({"symbol":a,"expected_revision":null})),
             ("schematic.delete_wire", CaptureEdit, json!({"wire":wire,"expected_revision":null})),
             ("schematic.distribute_symbols", Edit, json!({"symbols":[a, b, isolated],"axis":"x","pitch_nm":15_240_000,"expected_revision":null})),
+            ("schematic.inspect_buses", Read, json!({})),
             ("schematic.mirror_symbol", Edit, json!({"symbol":a,"axis":"horizontal","expected_revision":null})),
             ("schematic.move_items", Edit, json!({"items":symbols,"dx_nm":0,"dy_nm":5_080_000,"expected_revision":null})),
             ("schematic.move_symbol", Revision, json!({"symbol":a,"x_nm":0,"y_nm":5_080_000,"expected_revision":null})),
@@ -493,9 +500,16 @@ fn schematic_cases(coverage: &mut Coverage) {
                 json!({"style":"local","text":"A\nB","spacing_nm":2_540_000,"expected_revision":null}),
             ),
             ("schematic.rotate_symbol", Edit, json!({"symbol":a,"expected_revision":null})),
+            (
+                "schematic.set_bus",
+                Edit,
+                json!({"id":bus,"points":[{"x_nm":0,"y_nm":-25_400_000},{"x_nm":50_800_000,"y_nm":-25_400_000}],"expected_revision":null}),
+            ),
+            ("schematic.set_bus_entry", Edit, json!({"id":entry,"x_nm":5_080_000,"y_nm":-25_400_000,"direction":"up_left","expected_revision":null})),
             ("schematic.set_net_label", Edit, json!({"id":label,"name":"RESET","style":"local","x_nm":0,"y_nm":10_160_000,"expected_revision":null})),
             ("schematic.set_symbol_fields", Edit, json!({"symbol":a,"reference":"R10","value":"2k2","expected_revision":null})),
             ("schematic.set_no_connect", Edit, json!({"target":unused_pin,"marked":true,"expected_revision":null})),
+            ("schematic.set_wires_locked", Edit, json!({"items":{"symbols":[],"wires":[wire]},"locked":true,"expected_revision":null})),
             ("sheet.rename", Edit, json!({"sheet":sheet,"name":"Control","expected_revision":null})),
             ("sheet.set_page", Edit, json!({"sheet":sheet,"paper":"a3","orientation":"portrait","expected_revision":null})),
             ("sheet.set_template", Edit, json!({"sheet":sheet,"template":null,"expected_revision":null})),
@@ -648,6 +662,7 @@ fn board_cases(coverage: &mut Coverage) {
                 EditReport("outline_corners"),
                 json!({"drawing":drawing,"style":"chamfer","size_nm":2_000_000,"corners":[0],"expected_revision":null}),
             ),
+            ("pcb.export_assembly_drawing", Payload("file"), json!({})),
             ("pcb.export_fabrication", Payload("fabrication"), json!({})),
             ("pcb.move_items", Revision, json!({"items":items,"dx_nm":2_000_000,"dy_nm":0,"expected_revision":null})),
             (
@@ -729,6 +744,8 @@ fn board_cases(coverage: &mut Coverage) {
     let pad = |index: usize| json!({"footprint":parts[index].1,"pad":"1"});
     let series = parts[1].1.clone();
     coverage.run(&s, &[("pcb.measure_signal_path", Payload("signal_path"), json!({"from":pad(0),"to":pad(2),"through":[series]}))]);
+    // A board without matching groups still answers with the full report envelope.
+    coverage.run(&s, &[("pcb.matching_group_report", Payload("matching_group_report"), json!({}))]);
 }
 
 /// Fill the assignment and placement cases without relying on any installed library source.
@@ -941,9 +958,11 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "schematic.break_wire",
             "schematic.connect_pins",
             "schematic.create_sheet",
+            "schematic.draw_bus",
             "schematic.draw_wire",
             "schematic.add_hierarchical_label",
             "schematic.paste",
+            "schematic.place_bus_entry",
             "schematic.place_net_label",
             "schematic.place_part",
             "schematic.place_sheet",
@@ -1034,6 +1053,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.edit_relation",
             "pcb.edit_teardrops",
             "pcb.export_assembly",
+            "pcb.fanout_pads",
             "pcb.feature_catalog",
             "pcb.inspect_layer_groups",
             "pcb.inspect_region",

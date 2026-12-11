@@ -2,10 +2,7 @@
 
 use pcbcraft_engine::{
     Project,
-    persistence::{
-        Documents, ENTRY_POINT, MAX_DOCUMENTS, VARIANT_PROJECT_FORMAT, document_format, is_document_path, layout, project_board_path,
-        project_layout_root,
-    },
+    persistence::{Documents, ENTRY_POINT, MAX_DOCUMENTS, is_document_path, layout, project_board_path, project_layout_root, project_owns_variants},
 };
 use std::{collections::BTreeSet, fs, io::ErrorKind, path::Path, sync::Arc};
 
@@ -65,9 +62,7 @@ pub fn prepare(snapshot: Arc<Project>, root: Option<&Path>, original: Option<&Do
 /// Recheck a new namespace before staging and immediately before journal publication. Existing
 /// registered storage stays authoritative; foreign folders and instance files cannot become owned.
 pub(super) fn preflight_ownership(root: &Path, before: &Documents, after: &Documents) -> Result<(), String> {
-    let owns_variants = |documents: &Documents| {
-        documents.get(ENTRY_POINT).and_then(|entry| document_format(entry)).is_some_and(|format| format == VARIANT_PROJECT_FORMAT)
-    };
+    let owns_variants = |documents: &Documents| documents.get(ENTRY_POINT).is_some_and(|entry| project_owns_variants(entry));
     if owns_variants(after) && !owns_variants(before) {
         let occupied = names(&root.join("variants")).map_err(|error| format!("Cannot save assembly variants: {error}"))?;
         if occupied.iter().any(|name| is_document_path(&format!("variants/{}", name.to_ascii_lowercase()))) {
@@ -138,6 +133,8 @@ fn names(path: &Path) -> Result<BTreeSet<String>, String> {
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod bus_tests;
 #[cfg(test)]
 mod net_registry_tests;
 #[cfg(test)]
