@@ -556,9 +556,8 @@ fn reference_intent_carries_a_curved_outline_and_a_multi_layer_minimum_width_zon
     let (mut s, layers, nets) = fixture();
     let board = s.project().unwrap().board_target().unwrap().board;
     let path = s.snapshot().unwrap().board_document_path().unwrap();
-    let format = |documents: &crate::persistence::Documents| -> Value {
-        serde_json::from_slice::<Value>(&documents[&path]).unwrap()["format"].clone()
-    };
+    let format =
+        |documents: &crate::persistence::Documents| -> Value { serde_json::from_slice::<Value>(&documents[&path]).unwrap()["format"].clone() };
     let corners = [(5_000_000, -2_000_000), (9_000_000, -2_000_000), (9_000_000, 2_000_000), (5_000_000, 2_000_000)]
         .map(|(x_nm, y_nm)| json!({"x_nm":x_nm,"y_nm":y_nm}));
     edit(
@@ -573,11 +572,7 @@ fn reference_intent_carries_a_curved_outline_and_a_multi_layer_minimum_width_zon
 
     let outline = s.project().unwrap().board_setup().unwrap().layers().iter().find(|layer| layer.purpose == setup::LayerPurpose::Outline).unwrap().id;
     let arcs: Vec<Value> = [0, 1].map(|edge| json!({"edge":edge,"center":{"x_nm":10_000_000,"y_nm":0},"direction":"clockwise"})).into();
-    edit(
-        &mut s,
-        crate::ADD_DRAWING,
-        json!({"layer":outline,"points":[{"x_nm":0,"y_nm":0},{"x_nm":20_000_000,"y_nm":0}],"closed":true,"arcs":arcs}),
-    );
+    edit(&mut s, crate::ADD_DRAWING, json!({"layer":outline,"points":[{"x_nm":0,"y_nm":0},{"x_nm":20_000_000,"y_nm":0}],"closed":true,"arcs":arcs}));
     let curved = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(format(&curved), "pcbcraft-board/76", "without intent the curved outline keeps its gated header");
 
