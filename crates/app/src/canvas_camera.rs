@@ -1052,10 +1052,18 @@ fn wheel(events: &[Event], viewport_height: f32, navigation: Navigation) -> Whee
     out
 }
 
-/// Text's anchor locates the label, but the camera frames the visible glyph strokes.
+/// Frame text by its glyph strokes and full circles by their analytic centerline extrema.
+/// Callers add stroke padding when fitting these bounds to the viewport.
 fn drawing_extent(drawing: pcbcraft_engine::board::drawing::Drawing) -> impl Iterator<Item = Point> {
     let paths = drawing.text_paths();
-    let points = if drawing.text.is_none() { drawing.points } else { Vec::new() };
+    let circle = pcbcraft_engine::board::circular_guide::drawing_geometry(&drawing);
+    let mut points = if drawing.text.is_none() { drawing.points } else { Vec::new() };
+    if let Some((c, r)) = circle {
+        points.extend(
+            [(r, 0.), (0., r), (-r, 0.), (0., -r)]
+                .map(|(x, y)| Point { x_nm: (c.x_nm as f64 + x).round() as i64, y_nm: (c.y_nm as f64 + y).round() as i64 }),
+        );
+    }
     points.into_iter().chain(paths.into_iter().flatten())
 }
 
