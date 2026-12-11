@@ -173,12 +173,12 @@ pub(crate) const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
 /// an intent-aware reader. Written only when intent is present, so boards without reference
 /// records keep the format their other features require. Format 71 stays exactly as #978
 /// shipped it and carries no reference records.
-pub(crate) const REFERENCE_INTENT_BOARD_FORMAT: &str = "pcbcraft-board/73";
+pub(crate) const REFERENCE_INTENT_BOARD_FORMAT: &str = "pcbcraft-board/83";
 /// Branch-specific review authority must not be accepted by a count-only reader.
-pub(super) const EXACT_REFERENCE_REVIEW_BOARD_FORMAT: &str = "pcbcraft-board/74";
+pub(super) const EXACT_REFERENCE_REVIEW_BOARD_FORMAT: &str = "pcbcraft-board/84";
 /// Format 68 vocabulary plus a zone fill minimum width. Written only when a zone sets one and the
-/// board has no record that needs format 70, 71 or 72, so boards without one keep their earlier
-/// format.
+/// board has no record that needs format 70, 71 or 72 and no zone island area limit (format 82),
+/// so boards without one keep their earlier format.
 pub(crate) const ZONE_MIN_WIDTH_BOARD_FORMAT: &str = "pcbcraft-board/69";
 /// Format 68 vocabulary plus zones filled on several copper layers (a `layers` list). Written
 /// only when such a zone exists, so boards whose zones each have one layer keep their earlier
@@ -192,7 +192,8 @@ pub(crate) const MATCHING_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/71";
 /// optional) plus zone fill minimum widths. Written only when a zone sets a minimum width and the
 /// board also has a zone on several copper layers, matching groups or a solder mask entry (the
 /// records that need format 70, 71 or 72), so boards with a minimum width alone keep format 69.
-/// Format 75 requires a minimum width and at least one of those records.
+/// Format 75 requires a minimum width and at least one of those records, and refuses a zone
+/// island area limit; a board with both moves to format 82.
 pub(crate) const MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/75";
 /// Format 71 vocabulary (with matching groups optional) plus `front_solder_mask` or
 /// `back_solder_mask` in `setup.stackup`. Written only when the stackup records either entry, so
@@ -204,10 +205,29 @@ pub(crate) const SOLDER_MASK_BOARD_FORMAT: &str = "pcbcraft-board/72";
 /// groups or a solder mask entry, so each feature alone keeps format 70, 71 or 72. Zone minimum
 /// widths are refused; a board that adds one moves to format 75.
 pub(crate) const MATCHING_MULTI_LAYER_BOARD_FORMAT: &str = "pcbcraft-board/79";
+/// Format 72 vocabulary (matching groups and solder mask entries optional) plus a zone's
+/// unconnected-island area limit. Written only when a zone sets the limit, every zone has one
+/// layer, no zone sets a minimum width and no relation is driving, so boards without the limit
+/// keep their earlier format. Zone minimum widths and driving relations are refused.
+pub(crate) const UNCONNECTED_ISLAND_AREA_BOARD_FORMAT: &str = "pcbcraft-board/73";
 /// Format 75 and 79 vocabulary (zone minimum widths, multi-layer zones, matching groups and
 /// solder mask entries each optional) plus driving board relations. Written only when a relation
-/// is driving, so boards with reference relations only keep their earlier format.
+/// is driving and no zone sets an unconnected-island area limit, so boards with reference
+/// relations only keep their earlier format. A board that also has an island area limit moves to
+/// format 82.
 pub(crate) const DRIVING_RELATION_BOARD_FORMAT: &str = "pcbcraft-board/80";
+/// Format 79 vocabulary (multi-layer zones, with matching groups and solder mask entries
+/// optional) plus a zone's unconnected-island area limit. Written only for a board with both a
+/// multi-layer zone and the limit, no zone minimum width and no driving relation. Zone minimum
+/// widths and driving relations are refused.
+pub(crate) const MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT: &str = "pcbcraft-board/81";
+/// Format 80 vocabulary (zone minimum widths, multi-layer zones, matching groups, solder mask
+/// entries and driving relations each optional) plus zone unconnected-island area limits.
+/// Written only when the board has a zone island area limit together with a zone minimum width
+/// (on the same or a different zone) or a driving relation, so a board with only one of them
+/// keeps format 69, 73, 75, 80 or 81. Format 82 requires the island area limit and at least one
+/// of the other two.
+pub(crate) const COMBINED_ISLAND_AREA_BOARD_FORMAT: &str = "pcbcraft-board/82";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
@@ -729,7 +749,9 @@ pub fn is_document_path(path: &str) -> bool {
 /// copper stack and net registry. Only format 74 permits (and requires) an exact lineage review.
 /// Board format 80 accepts every format 75 and 79 record (zone minimum widths, multi-layer
 /// zones, matching groups and solder mask entries each optional), and requires a driving
-/// relation; earlier headers refuse driving relations.
+/// relation. Board format 82 accepts every format 80 record with driving relations optional,
+/// plus zone unconnected-island area limits, and requires an island area limit together with a
+/// zone minimum width or a driving relation. Other headers refuse driving relations.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
@@ -1487,8 +1509,15 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // it requires matching groups or a mask entry, checked with the masks below. Format 80 accepts
     // every format 75 and 79 record (zone minimum widths, multi-layer zones, matching groups and
     // solder mask entries each optional) and requires a driving relation, checked once the
-    // relations are decoded below. Format 70 and older refuse matching groups.
+    // relations are decoded below. Format 73 accepts the format 72 records and requires a zone's
+    // unconnected-island area limit; format 81 accepts the format 79 records and requires both a
+    // multi-layer zone and that limit. Format 82 accepts every format 80 record with driving
+    // relations optional, and requires an island area limit together with a zone minimum width
+    // or a driving relation. Format 70 and older refuse matching groups.
     let driving_format = board.format == DRIVING_RELATION_BOARD_FORMAT;
+    let combined_island_area_format = board.format == COMBINED_ISLAND_AREA_BOARD_FORMAT;
+    let island_area_format =
+        combined_island_area_format || matches!(board.format.as_str(), UNCONNECTED_ISLAND_AREA_BOARD_FORMAT | MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT);
     let min_width_format = board.format == MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT;
     let matching_multi_layer_format = board.format == MATCHING_MULTI_LAYER_BOARD_FORMAT;
     let both_format = min_width_format || matching_multi_layer_format;
@@ -1499,41 +1528,57 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // the reference formats 73 and 74 carry the group vocabulary with the groups optional.
     let reference_format = board.format == REFERENCE_INTENT_BOARD_FORMAT || board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
     if (matching_group_format && board.matching_groups.is_none())
-        || (!matching_group_format && !solder_mask_format && !both_format && !driving_format && !reference_format && board.matching_groups.is_some())
+        || (!matching_group_format
+            && !solder_mask_format
+            && !both_format
+            && !driving_format
+            && !island_area_format
+            && !reference_format
+            && board.matching_groups.is_some())
     {
-        return Err("board.json: matching_groups require board format 71, 72, 73, 74, 75, 79 or 80, and format 71 requires matching_groups".into());
+        return Err(
+            "board.json: matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83 or 84, and format 71 requires matching_groups"
+                .into(),
+        );
     }
     let exact_reference_review = board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
     let intent_format = board.format == REFERENCE_INTENT_BOARD_FORMAT;
-    // Formats 73 and 74 require a nonempty reference intent and carry the whole ladder below
-    // them — matching groups, solder mask, zone minimum widths and multi-layer zones included —
-    // so a board with several feature kinds reopens on one header. Formats 71 and 72 stay
-    // exactly as shipped: no reference records.
+    // Formats 83 and 84 require a nonempty reference intent and carry the whole ladder below
+    // them — island area limits, zone minimum widths, multi-layer zones, matching groups and
+    // solder mask included — so a board with several feature kinds reopens on one header.
+    // Formats through 82 stay exactly as shipped: no reference records.
     if (exact_reference_review || intent_format) != board.reference_intent.is_some()
         || board.reference_intent.as_ref().is_some_and(|intent| intent.is_empty())
     {
-        return Err("board.json: reference_intent requires board format 73 or 74 and must be nonempty; those formats require it, and they carry the whole ladder below".into());
+        return Err("board.json: reference_intent requires board format 83 or 84 and must be nonempty; those formats require it, and they carry the whole ladder below".into());
     }
     if let Some(marker) = board.pad_override_format {
         if !reference_format {
-            return Err("board.json: pad_override_format is a board format 73 or 74 record".into());
+            return Err("board.json: pad_override_format is a board format 83 or 84 record".into());
         }
         if !marker {
             return Err("board.json: pad_override_format must be true when present".into());
         }
     }
     if exact_reference_review != board.reference_intent.as_ref().is_some_and(|intent| intent.has_exact_lineage()) {
-        return Err("board.json: exact reference review requires board format 74; format 74 requires at least one exact review".into());
+        return Err("board.json: exact reference review requires board format 84; format 84 requires at least one exact review".into());
     }
-    // Formats 69 and 75 require a zone minimum width; formats 73, 74 and 80 accept one.
+    // Formats 69 and 75 require a zone minimum width; formats 80, 82, 83 and 84 accept one.
     let zone_min_width_format = board.format == ZONE_MIN_WIDTH_BOARD_FORMAT || min_width_format;
-    let supports_zone_min_width = zone_min_width_format || driving_format || reference_format;
-    // Formats 70 and 79 require a zone on several copper layers; formats 73, 74, 75 and 80 accept one.
-    let multi_layer_zone_format = matching_multi_layer_format || board.format == MULTI_LAYER_ZONE_BOARD_FORMAT;
-    let supports_multi_layer_zones = multi_layer_zone_format || min_width_format || driving_format || reference_format;
+    let supports_zone_min_width = zone_min_width_format || driving_format || combined_island_area_format || reference_format;
+    // Formats 70, 79 and 81 require a zone on several copper layers; formats 75, 80, 82, 83 and 84 accept one.
+    let multi_layer_zone_format =
+        matching_multi_layer_format || matches!(board.format.as_str(), MULTI_LAYER_ZONE_BOARD_FORMAT | MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT);
+    let supports_multi_layer_zones = multi_layer_zone_format || min_width_format || driving_format || combined_island_area_format || reference_format;
+    // Formats 73, 81 and 82 require an island area limit; formats 83 and 84 accept one.
+    let supports_island_area = island_area_format || reference_format;
     let via_protection_format = board.format == VIA_PROTECTION_BOARD_FORMAT;
-    let supports_via_protection =
-        supports_zone_min_width || supports_multi_layer_zones || solder_mask_format || matching_group_format || via_protection_format;
+    let supports_via_protection = supports_zone_min_width
+        || supports_multi_layer_zones
+        || supports_island_area
+        || solder_mask_format
+        || matching_group_format
+        || via_protection_format;
     let has_via_protection =
         board.via_protection.is_some() || board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.protection.is_some()));
     if (via_protection_format && !has_via_protection) || (!supports_via_protection && has_via_protection) {
@@ -1895,7 +1940,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (
             EXACT_REFERENCE_REVIEW_BOARD_FORMAT
             | REFERENCE_INTENT_BOARD_FORMAT
+            | COMBINED_ISLAND_AREA_BOARD_FORMAT
+            | MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT
             | DRIVING_RELATION_BOARD_FORMAT
+            | UNCONNECTED_ISLAND_AREA_BOARD_FORMAT
             | MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
             | MATCHING_MULTI_LAYER_BOARD_FORMAT
             | SOLDER_MASK_BOARD_FORMAT
@@ -1920,7 +1968,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (
             EXACT_REFERENCE_REVIEW_BOARD_FORMAT
             | REFERENCE_INTENT_BOARD_FORMAT
+            | COMBINED_ISLAND_AREA_BOARD_FORMAT
+            | MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT
             | DRIVING_RELATION_BOARD_FORMAT
+            | UNCONNECTED_ISLAND_AREA_BOARD_FORMAT
             | MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
             | MATCHING_MULTI_LAYER_BOARD_FORMAT
             | SOLDER_MASK_BOARD_FORMAT
@@ -2003,8 +2054,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     };
     // Formats 59 through 71 keep reading the solder mask entries saved before format 72 existed;
     // the next save moves such a board to format 72, 79 with a multi-layer zone, 75 with a zone
-    // minimum width, or 73 and 74 with reference intent. Format 72 itself requires an entry, and
-    // format 79 requires an entry or matching groups; formats 73 and 74 accept entries optionally.
+    // minimum width, 73 or 81 with a zone island area limit, 82 with both a minimum width and an
+    // island area limit, or 83 and 84 with reference intent. Format 72 itself requires an entry,
+    // and format 79 requires an entry or matching groups; formats 83 and 84 accept entries
+    // optionally.
     let has_solder_mask = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
     if !has_island_policy && has_solder_mask || solder_mask_format && !has_solder_mask {
         return Err(format!(
@@ -2028,11 +2081,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         })
         .transpose()?;
     let has_driving = relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
-    if driving_format != has_driving {
-        return Err("board.json: driving relations require board format 80, and format 80 requires a driving relation".into());
-    }
-    if has_driving && !driving_format && !reference_format {
-        return Err("board.json: driving relations require board format 80 or a reference intent format".into());
+    if (driving_format && !has_driving) || (!driving_format && !combined_island_area_format && !reference_format && has_driving) {
+        return Err("board.json: driving relations require board format 80, 82, 83 or 84, and format 80 requires a driving relation".into());
     }
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
     if !current && grouped != has_groups {
@@ -2332,9 +2382,26 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         .zones
         .unwrap_or_default()
         .iter()
-        .map(|zone| decode_zone(zone, has_island_policy, supports_zone_holes, supports_zone_min_width, supports_multi_layer_zones))
+        .map(|zone| {
+            decode_zone(
+                zone,
+                has_island_policy,
+                supports_zone_holes,
+                island_area_format || reference_format,
+                supports_zone_min_width,
+                supports_multi_layer_zones,
+            )
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let format_number = &board.format["pcbcraft-board/".len()..];
+    if island_area_format && zones.iter().all(|zone| zone.options.min_unconnected_island_area_nm2 == 0) {
+        return Err(format!("board.json: board format {format_number} requires a zone with min_unconnected_island_area_nm2"));
+    }
+    // Format 82 is written only when an island area limit shares the board with a zone minimum
+    // width or a driving relation; a limit alone belongs in format 73 or 81.
+    if combined_island_area_format && !has_driving && zones.iter().all(|zone| zone.options.min_width_nm == 0) {
+        return Err("board.json: board format 82 requires a zone minimum width or a driving relation".into());
+    }
     if zone_min_width_format && zones.iter().all(|zone| zone.options.min_width_nm == 0) {
         return Err(format!("board.json: board format {format_number} requires a zone minimum width"));
     }
@@ -2371,14 +2438,16 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
 /// Check the stored field's presence before decoding the shared command/model record,
 /// whose default intentionally accepts omitted options from older boards and commands.
-/// A minimum width needs format 69, 75 or 80 (`supports_min_width`) and is omitted, never stored
-/// as 0, when disabled. A `layers` list needs board format 70, 75, 79 or 80 (`supports_multi_layer`);
-/// the shared record refuses it with fewer than two layers, so a one-layer zone has the single
-/// `layer` encoding only.
+/// `min_unconnected_island_area_nm2` is accepted only when `supports_island_area` (format 73, 81,
+/// 82, 83 or 84) and a minimum width only when `supports_min_width` (format 69, 75, 80 or 82); each is
+/// omitted, never stored as 0, when disabled. A `layers` list needs board format 70, 75, 79, 80,
+/// 81 or 82 (`supports_multi_layer`); the shared record refuses it with fewer than two layers, so
+/// a one-layer zone has the single `layer` encoding only.
 fn decode_zone(
     raw: &serde_json::value::RawValue,
     has_island_policy: bool,
     supports_zone_holes: bool,
+    supports_island_area: bool,
     supports_min_width: bool,
     supports_multi_layer: bool,
 ) -> Result<crate::board::zones::Zone, String> {
@@ -2395,6 +2464,8 @@ fn decode_zone(
         #[serde(default, deserialize_with = "present")]
         remove_unconnected_islands: Option<bool>,
         #[serde(default, deserialize_with = "present")]
+        min_unconnected_island_area_nm2: Option<u64>,
+        #[serde(default, deserialize_with = "present")]
         min_width_nm: Option<i64>,
     }
     let policy: ZonePolicy = serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))?;
@@ -2402,15 +2473,20 @@ fn decode_zone(
         return Err("board.json: zone holes require board format 63 and must be omitted when empty".into());
     }
     if policy.layers.is_some() && !supports_multi_layer {
-        return Err("board.json: a zone layers list requires board format 70, 75, 79 or 80".into());
+        return Err("board.json: a zone layers list requires board format 70, 75, 79, 80, 81 or 82".into());
     }
     if has_island_policy != policy.options.remove_unconnected_islands.is_some() {
         return Err(format!(
             "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT} zone options and forbidden in earlier formats"
         ));
     }
+    if let Some(limit) = policy.options.min_unconnected_island_area_nm2
+        && (!supports_island_area || limit == 0)
+    {
+        return Err("board.json: min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83 or 84 and must be omitted when 0".into());
+    }
     if policy.options.min_width_nm.is_some_and(|width| !supports_min_width || width == 0) {
-        return Err("board.json: a zone minimum width requires board format 69, 75 or 80 and must be omitted when 0".into());
+        return Err("board.json: a zone minimum width requires board format 69, 75, 80 or 82 and must be omitted when 0".into());
     }
     serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))
 }
@@ -2521,7 +2597,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = DRIVING_RELATION_BOARD_FORMAT;
+    const NEWEST: &'static str = EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -4363,22 +4439,26 @@ impl BoardPlacementFormat {
 }
 
 /// Select the native writer's generation, newest first, so a board without the records a
-/// header needs keeps its earlier format and bytes. Exact lineage needs the newest header,
-/// reference intent the one below it — both carry every feature record below them, driving
-/// relations included. Any other driving relation needs format 80, which carries every format
-/// 75 and 79 record; without reference intent or a driving relation:
+/// header needs keeps its earlier format and bytes. Exact lineage needs the newest header and
+/// reference intent the one below it — both carry every feature record below them, island area
+/// limits and driving relations included. Without reference intent:
 ///
-/// | Zone minimum width | Multi-layer zone | Matching groups | Solder mask entry | Format |
-/// |--------------------|------------------|-----------------|-------------------|--------|
-/// | yes                | yes              | any             | any               | 75     |
-/// | yes                | any              | yes             | any               | 75     |
-/// | yes                | any              | any             | yes               | 75     |
-/// | no                 | yes              | yes             | any               | 79     |
-/// | no                 | yes              | any             | yes               | 79     |
-/// | no                 | yes              | no              | no                | 70     |
-/// | no                 | no               | any             | yes               | 72     |
-/// | no                 | no               | yes             | no                | 71     |
-/// | yes                | no               | no              | no                | 69     |
+/// | Zone minimum width | Island area limit | Driving relation | Multi-layer zone | Matching groups | Solder mask entry | Format |
+/// |--------------------|-------------------|------------------|------------------|-----------------|-------------------|--------|
+/// | yes                | yes               | any              | any              | any             | any               | 82     |
+/// | any                | yes               | yes              | any              | any             | any               | 82     |
+/// | no                 | yes               | no               | yes              | any             | any               | 81     |
+/// | no                 | yes               | no               | no               | any             | any               | 73     |
+/// | any                | no                | yes              | any              | any             | any               | 80     |
+/// | yes                | no                | no               | yes              | any             | any               | 75     |
+/// | yes                | no                | no               | any              | yes             | any               | 75     |
+/// | yes                | no                | no               | any              | any             | yes               | 75     |
+/// | no                 | no                | no               | yes              | yes             | any               | 79     |
+/// | no                 | no                | no               | yes              | any             | yes               | 79     |
+/// | no                 | no                | no               | yes              | no              | no                | 70     |
+/// | no                 | no                | no               | no               | any             | yes               | 72     |
+/// | no                 | no                | no               | no               | yes             | no                | 71     |
+/// | yes                | no                | no               | no               | no              | no                | 69     |
 ///
 /// Below those, via protection needs format 68 and a windowed pad override format 67, so
 /// placement facts are always read; metered writers supply them from their existing footprint
@@ -4387,13 +4467,21 @@ fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPla
     let placements = placement_format();
     let min_width = board.zones.iter().any(|zone| zone.options.min_width_nm != 0);
     let multi_layer_zone = board.zones.iter().any(|zone| zone.layers.len() > 1);
+    let island_area = board.zones.iter().any(|zone| zone.options.min_unconnected_island_area_nm2 > 0);
     let has_solder_mask = board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
     let has_groups = !board.matching_groups.is_empty();
+    let has_driving = board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
     if board.reference_intent.has_exact_lineage() {
         EXACT_REFERENCE_REVIEW_BOARD_FORMAT
     } else if !board.reference_intent.is_empty() {
         REFERENCE_INTENT_BOARD_FORMAT
-    } else if board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving) {
+    } else if island_area && (min_width || has_driving) {
+        COMBINED_ISLAND_AREA_BOARD_FORMAT
+    } else if island_area && multi_layer_zone {
+        MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT
+    } else if island_area {
+        UNCONNECTED_ISLAND_AREA_BOARD_FORMAT
+    } else if has_driving {
         DRIVING_RELATION_BOARD_FORMAT
     } else if min_width && (multi_layer_zone || has_solder_mask || has_groups) {
         MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
