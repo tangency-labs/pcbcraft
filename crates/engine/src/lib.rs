@@ -8861,6 +8861,7 @@ impl Session {
             allow_unchanged_arcs,
             Project::reconcile_nets,
         )?;
+        self.embed_new_model_pins(&mut project)?;
         let previous = self.project.as_deref().filter(|p| p.same_document(&project));
         let outer = self.relation_stage == RelationStage::Outer;
         let had_relations = previous.is_some_and(|p| p.board.relations.is_some());

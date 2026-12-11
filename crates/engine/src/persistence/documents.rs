@@ -277,11 +277,14 @@ pub fn document_format(bytes: &[u8]) -> Option<String> {
 
 /// Whether a decoded baseline already has the same managed headers the native writer would emit.
 /// Use during Open or on a file worker, not during rendering: this inspects the stored documents
-/// and the subset of authored records that choose the write format. Layout and package upgrades
-/// are the caller's responsibility.
+/// and the subset of authored records that choose the write format. Documents that hold a model
+/// asset the project left out are not current, so a save rewrites them without it. Layout and
+/// package upgrades are the caller's responsibility.
 pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> bool {
     let has_format = |path: &str, expected: &str| documents.get(path).and_then(|bytes| document_format(bytes)).as_deref() == Some(expected);
-    has_format(ENTRY_POINT, project_write_format(snapshot))
+    // A model asset that no embedded record adopted is left out, so its documents need a rewrite.
+    documents.keys().all(|path| !super::assets::is_model_asset_path(path) || snapshot.asset_payload(path).is_some())
+        && has_format(ENTRY_POINT, project_write_format(snapshot))
         && snapshot.board_document_path().is_none_or(|path| {
             let format = board_write_format(&snapshot.board, || {
                 let mut placements = BoardPlacementFormat::default();

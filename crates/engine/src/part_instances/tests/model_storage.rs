@@ -9,7 +9,10 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     io::{Cursor, Read, Write},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 const SET: &str = "project.set_model_storage";
@@ -36,13 +39,22 @@ fn record(id: &str, bytes: &[u8], redistribution: &str) -> ModelRecord {
 /// Place one part per `(model id, record bytes, redistribution)`, each bound to its own model.
 /// The library answers byte requests from `library`, keyed by SHA-256, as a folder source does.
 fn fixture(models: &[(&str, &[u8], &str)], library: BTreeMap<String, Vec<u8>>) -> Session {
+    let mut session = unplaced(models, library, Arc::default());
+    for index in 0..models.len() {
+        place(&mut session, models, index);
+    }
+    session
+}
+
+/// Install a library with one part per model, as [`fixture`] does, without placing any part.
+/// Every byte request the library answers is counted in `reads`.
+fn unplaced(models: &[(&str, &[u8], &str)], library: BTreeMap<String, Vec<u8>>, reads: Arc<AtomicUsize>) -> Session {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
     let mut documents = documents();
     let template: Json = serde_json::from_str(&documents["parts/resistor.json"]).unwrap();
-    let mut parts = Vec::new();
     for (index, (model, bytes, redistribution)) in models.iter().enumerate() {
-        let id = if index == 0 { "resistor".to_owned() } else { format!("resistor-{model}") };
+        let id = part_id(models, index);
         let mut part = template.clone();
         part["id"] = json!(id);
         part["format"] = json!(crate::library::parts::BOUND_PART_FORMAT);
@@ -50,20 +62,28 @@ fn fixture(models: &[(&str, &[u8], &str)], library: BTreeMap<String, Vec<u8>>) -
             "alignment":{"rotation_mdeg":{"x":0,"y":0,"z":90000}}});
         documents.insert(format!("parts/{id}.json"), part.to_string());
         documents.insert(format!("models/{model}.json"), record(model, bytes, redistribution).encode().unwrap());
-        parts.push(id);
     }
-    let source = NativeSource::load(&documents)
-        .unwrap()
-        .with_model_reader(move |record: &ModelRecord| library.get(&record.geometry.sha256).cloned().ok_or_else(|| "not in this library".into()));
+    let source = NativeSource::load(&documents).unwrap().with_model_reader(move |record: &ModelRecord| {
+        reads.fetch_add(1, Ordering::SeqCst);
+        library.get(&record.geometry.sha256).cloned().ok_or_else(|| "not in this library".into())
+    });
     session.install_library_source("native-parts", Arc::new(source)).unwrap();
-    for (index, id) in parts.iter().enumerate() {
-        let reference = Reference { library: "parts-demo".into(), id: id.clone(), revision: 1 };
-        let resolved = session.libraries.resolve_part(&reference).unwrap();
-        let params = json!({"library":"parts-demo","definition":id,"definition_revision":1,
-            "definition_digest":sources::part_digest(resolved),"x_nm":10_000_000 * index as i64,"y_nm":0});
-        apply(&mut session, PLACE_PART, params);
-    }
     session
+}
+
+/// The library part id of the `index`th model of a fixture.
+fn part_id(models: &[(&str, &[u8], &str)], index: usize) -> String {
+    if index == 0 { "resistor".to_owned() } else { format!("resistor-{}", models[index].0) }
+}
+
+/// Place the part of the `index`th model, 10 mm right of the one before it.
+fn place(session: &mut Session, models: &[(&str, &[u8], &str)], index: usize) {
+    let id = part_id(models, index);
+    let reference = Reference { library: "parts-demo".into(), id: id.clone(), revision: 1 };
+    let resolved = session.libraries.resolve_part(&reference).unwrap();
+    let params = json!({"library":"parts-demo","definition":id,"definition_revision":1,
+        "definition_digest":sources::part_digest(resolved),"x_nm":10_000_000 * index as i64,"y_nm":0});
+    apply(session, PLACE_PART, params);
 }
 
 /// A library holding the exact bytes of each listed model.
@@ -209,7 +229,105 @@ fn unverified_model_assets_open_and_are_left_out() {
 
     let mut orphan = native.clone();
     orphan.insert(asset(TALL), TALL.to_vec());
-    assert_eq!(encode_documents(decode_documents(&orphan).unwrap()).unwrap(), native);
+    let reopened = decode_documents(&orphan).unwrap();
+    assert!(!has_current_write_formats(&orphan, &reopened), "an unchanged save must rewrite the folder without the orphan");
+    assert_eq!(encode_documents(reopened).unwrap(), native);
+
+    let mut empty = native.clone();
+    empty.insert(asset(BODY), Vec::new());
+    let reopened = decode_documents(&empty).unwrap_or_else(|error| panic!("an empty model asset blocked the open: {error}"));
+    assert_eq!(reopened.asset_payload(&asset(BODY)), None);
+    assert_eq!(encode_documents(reopened).unwrap(), expected);
+}
+
+/// An archive whose orphan model asset was left out on open is rewritten by the next save:
+/// its documents no longer count as current, so a save re-encodes them without the orphan.
+#[test]
+fn an_archive_orphan_model_asset_is_rewritten_once() {
+    let mut session = fixture(&[("resistor-body", BODY, "allowed")], library(&[BODY]));
+    try_set(&mut session, json!({"default":"embed"})).unwrap();
+    let mut entries = unzip(&encode_packed(session.snapshot().unwrap()).unwrap());
+    let mut manifest: Json = serde_json::from_slice(&entries["manifest.json"]).unwrap();
+    let assets = manifest["assets"].as_array_mut().unwrap();
+    assets.push(json!({"path":asset(TALL),"size_bytes":TALL.len(),"sha256":format!("{:x}", Sha256::digest(TALL))}));
+    assets.sort_by_key(|entry| entry["path"].as_str().unwrap().to_owned());
+    entries.insert("manifest.json".into(), serde_json::to_vec(&manifest).unwrap());
+    entries.insert(asset(TALL), TALL.to_vec());
+    let opened = decode_packed(&zip(&entries)).unwrap();
+    assert!(opened.needs_manifest);
+    assert_eq!(opened.project.asset_payload(&asset(TALL)), None);
+    assert!(!has_current_write_formats(&opened.documents, &opened.project), "the original documents still carry the orphan");
+}
+
+/// With Embed already the default, a part placed later with a new model embeds that model's
+/// bytes in the same edit, so the project reopens with them after the library is gone.
+#[test]
+fn a_model_pinned_under_an_embed_default_is_embedded() {
+    let models: &[(&str, &[u8], &str)] = &[("resistor-body", BODY, "allowed"), ("resistor-tall", TALL, "allowed")];
+    let mut session = unplaced(models, library(&[BODY, TALL]), Arc::default());
+    place(&mut session, models, 0);
+    try_set(&mut session, json!({"default":"embed"})).unwrap();
+    place(&mut session, models, 1);
+    session.execute(sources::REMOVE, &json!({"source":"native-parts"})).unwrap();
+    let native = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(native.get(&asset(TALL)).map(Vec::as_slice), Some(TALL), "the new model was not embedded");
+    assert_eq!(session.inspect()["project"]["model_storage"], json!({"default":"embed"}));
+    let reopened = decode_documents(&native).unwrap();
+    assert_eq!(reopened.asset_payload(&asset(TALL)), Some(TALL));
+    assert_eq!(reopened.asset_payload(&asset(BODY)), Some(BODY));
+}
+
+/// A model pinned under an Embed default that cannot be embedded (its record forbids it, or no
+/// library holds its bytes) gets an explicit Link choice, so the saved setting never claims the
+/// model travels with the project.
+#[test]
+fn a_model_pinned_under_an_embed_default_that_cannot_be_embedded_is_linked_by_choice() {
+    for (redistribution, held) in [("not_allowed", library(&[BODY, TALL])), ("allowed", library(&[BODY]))] {
+        let models: &[(&str, &[u8], &str)] = &[("resistor-body", BODY, "allowed"), ("resistor-tall", TALL, redistribution)];
+        let mut session = unplaced(models, held, Arc::default());
+        place(&mut session, models, 0);
+        try_set(&mut session, json!({"default":"embed"})).unwrap();
+        place(&mut session, models, 1);
+        assert_eq!(
+            session.inspect()["project"]["model_storage"],
+            json!({"default":"embed","models":[{"library":"parts-demo","id":"resistor-tall","revision":1,"mode":"link"}]}),
+            "{redistribution}"
+        );
+        let native = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert!(!native.contains_key(&asset(TALL)));
+        assert_eq!(encode_documents(decode_documents(&native).unwrap()).unwrap(), native);
+    }
+}
+
+/// Records that share one SHA-256 read the library once: later records reuse the bytes the same
+/// edit already added.
+#[test]
+fn records_sharing_bytes_read_the_library_once() {
+    let models: &[(&str, &[u8], &str)] = &[("resistor-body", BODY, "allowed"), ("resistor-twin", BODY, "allowed")];
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut session = unplaced(models, library(&[BODY]), reads.clone());
+    place(&mut session, models, 0);
+    place(&mut session, models, 1);
+    try_set(&mut session, json!({"default":"embed"})).unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    let native = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(native.keys().filter(|path| path.starts_with("assets/")).count(), 1);
+}
+
+/// A choice for a model whose last part was deleted can still be removed with `mode: null`;
+/// a new Link or Embed choice still needs a placed part.
+#[test]
+fn a_choice_outliving_its_part_can_be_removed() {
+    let mut session = fixture(&[("resistor-body", BODY, "allowed"), ("resistor-tall", TALL, "allowed")], library(&[BODY, TALL]));
+    let tall = json!({"library":"parts-demo","id":"resistor-tall","revision":1});
+    try_set(&mut session, json!({"models":[{"model":tall,"mode":"embed"}]})).unwrap();
+    let symbol = session.snapshot().unwrap().sheets[0].symbols.iter().max_by_key(|symbol| symbol.position.x_nm).unwrap().id();
+    apply(&mut session, crate::DELETE_SYMBOL, json!({"symbol":symbol}));
+    assert!(session.snapshot().unwrap().pinned_models().keys().all(|reference| reference.id != "resistor-tall"));
+    let error = try_set(&mut session, json!({"models":[{"model":tall,"mode":"link"}]})).unwrap_err();
+    assert!(error.contains("no placed part pins"), "{error}");
+    try_set(&mut session, json!({"models":[{"model":tall,"mode":null}]})).unwrap();
+    assert!(session.inspect()["project"].get("model_storage").is_none());
 }
 
 /// The setting and model assets need project/71; an older header refuses them, and a stored

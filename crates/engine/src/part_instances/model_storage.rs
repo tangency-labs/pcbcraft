@@ -65,6 +65,11 @@ impl ModelStorage {
         self.default == ModelMode::Link && self.models.is_empty()
     }
 
+    /// Whether any model can be in Embed: the default or one choice.
+    fn has_embed(&self) -> bool {
+        self.default == ModelMode::Embed || self.models.values().any(|mode| *mode == ModelMode::Embed)
+    }
+
     /// The mode a model record uses: its own choice, else the project default.
     pub fn mode(&self, reference: &Reference) -> ModelMode {
         self.models.get(reference).copied().unwrap_or(self.default)
@@ -175,13 +180,15 @@ impl Session {
         for choice in params.get("models").and_then(Value::as_array).into_iter().flatten() {
             let reference: Reference = serde_json::from_value(choice["model"].clone())
                 .map_err(|_| CommandError::InvalidParams("Each model choice names an exact model record: library, id and revision.".into()))?;
+            // Removing a choice needs no placed part, so one that outlived its last part can go.
+            if choice["mode"].is_null() {
+                storage.models.remove(&reference);
+                continue;
+            }
             if !pinned.contains_key(&reference) {
                 return Err(CommandError::InvalidParams(format!("{}: no placed part pins this model record.", label(&reference))));
             }
-            match &choice["mode"] {
-                Value::Null => storage.models.remove(&reference),
-                value => storage.models.insert(reference, mode(value)?),
-            };
+            storage.models.insert(reference, mode(&choice["mode"])?);
         }
         let default = storage.default;
         storage.models.retain(|_, mode| *mode != default);
@@ -193,9 +200,9 @@ impl Session {
         let mut refused = Vec::new();
         for (reference, record) in pinned.iter().filter(|(reference, _)| storage.mode(reference) == ModelMode::Embed) {
             let result = match record.redistribution {
-                Redistribution::Allowed => {
-                    self.model_bytes(project, record).and_then(|bytes| assets::insert_model(&mut payloads, &record.geometry.sha256, bytes))
-                }
+                Redistribution::Allowed => self
+                    .model_bytes(&[&payloads, &project.asset_payloads], record)
+                    .and_then(|bytes| assets::insert_model(&mut payloads, &record.geometry.sha256, bytes)),
                 Redistribution::NotAllowed => Err("redistribution: not_allowed".into()),
                 Redistribution::Unknown => Err("redistribution: unknown".into()),
             };
@@ -218,12 +225,56 @@ impl Session {
         self.change(candidate)
     }
 
-    /// The record's exact bytes: those the project already embeds, else an installed library's.
-    fn model_bytes(&self, project: &Project, record: &ModelRecord) -> Result<Arc<[u8]>, String> {
-        let embedded = project.asset_payloads.get(&assets::model_asset_path(&record.geometry.sha256));
-        match embedded.filter(|bytes| bytes.len() as u64 == record.geometry.size_bytes) {
+    /// The record's exact bytes: the first of `known` that holds them (the edit's own payloads,
+    /// then the project's), else an installed library's.
+    fn model_bytes(&self, known: &[&assets::Payloads], record: &ModelRecord) -> Result<Arc<[u8]>, String> {
+        match known.iter().find_map(|payloads| held(payloads, record)) {
             Some(bytes) => Ok(bytes.clone()),
             None => self.libraries.model_asset(record).map_err(|error| format!("bytes are unavailable: {error}")),
         }
     }
+
+    /// Keep the setting true when an edit pins a model: each newly pinned model whose mode is
+    /// Embed gets its exact bytes in the same edit. One that cannot be embedded (its record
+    /// forbids it, or no library holds its bytes) gets an explicit Link choice, so a saved Embed
+    /// always travels with its bytes. Edits that leave the parts unchanged cost nothing.
+    pub(crate) fn embed_new_model_pins(&self, project: &mut Project) -> Result<(), CommandError> {
+        let unchanged = self.project.as_ref().is_some_and(|previous| Arc::ptr_eq(&previous.components, &project.components));
+        if unchanged || !project.model_storage.has_embed() {
+            return Ok(());
+        }
+        let mut storage = (*project.model_storage).clone();
+        let mut payloads = (*project.asset_payloads).clone();
+        for (reference, record) in project.pinned_models() {
+            if storage.mode(&reference) != ModelMode::Embed || held(&payloads, &record).is_some() {
+                continue;
+            }
+            let embedded = record.redistribution == Redistribution::Allowed
+                && self
+                    .model_bytes(&[&payloads], &record)
+                    .and_then(|bytes| assets::insert_model(&mut payloads, &record.geometry.sha256, bytes))
+                    .is_ok();
+            if !embedded {
+                storage.models.insert(reference, ModelMode::Link);
+            }
+        }
+        let default = storage.default;
+        storage.models.retain(|_, mode| *mode != default);
+        if storage.models.len() > MAX_MODEL_CHOICES {
+            return Err(CommandError::CapExceeded(format!("A project keeps at most {MAX_MODEL_CHOICES} model choices.")));
+        }
+        if storage != *project.model_storage {
+            project.model_storage = Arc::new(storage);
+        }
+        if payloads.len() != project.asset_payloads.len() {
+            project.asset_payloads = Arc::new(payloads);
+        }
+        Ok(())
+    }
+}
+
+/// The record's exact bytes when `payloads` holds them at its asset path with its size.
+fn held<'a>(payloads: &'a assets::Payloads, record: &ModelRecord) -> Option<&'a Arc<[u8]>> {
+    let bytes = payloads.get(&assets::model_asset_path(&record.geometry.sha256))?;
+    (bytes.len() as u64 == record.geometry.size_bytes).then_some(bytes)
 }

@@ -31,14 +31,10 @@ pub(crate) fn model_asset_path(sha256: &str) -> String {
 }
 
 /// Check an asset's size, and an ordinary asset's content against its path. A model asset's
-/// content is checked when a record adopts it, so a changed one never blocks the open.
+/// content is checked when a record adopts it, so a changed or empty one never blocks the open.
 pub(crate) fn check_payload(path: &str, bytes: &[u8]) -> Result<(), String> {
     if is_model_asset_path(path) {
-        return if bytes.is_empty() || bytes.len() > MAX_MODEL_ASSET_BYTES {
-            Err(format!("{path}: model asset is empty or exceeds its size limit"))
-        } else {
-            Ok(())
-        };
+        return if bytes.len() > MAX_MODEL_ASSET_BYTES { Err(format!("{path}: model asset exceeds its size limit")) } else { Ok(()) };
     }
     if bytes.is_empty() || bytes.len() > MAX_ASSET_BYTES {
         return Err(format!("{path}: asset payload is empty or exceeds its size limit"));

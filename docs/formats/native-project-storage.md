@@ -372,15 +372,17 @@ offline with them. The project default and a mode for single models are saved in
 - **Switching.** Link removes the bytes from the project; the record, the binding
   and its alignment do not change, so returning to Link gives the bytes the project
   had before Embed.
+- **New parts.** An edit that pins a model whose mode is Embed embeds its bytes in
+  the same edit. When that model cannot be embedded, the edit saves an explicit
+  `link` choice for it, so a saved Embed always comes with its bytes.
 - **Opening.** A model asset is used only when an embedded record verifies it.
-  An asset whose bytes differ from its name, or that no embedded record uses, never
-  blocks the open and is left out of the next save that encodes the documents.
+  An asset that is empty, whose bytes differ from its name, or that no embedded
+  record uses, never blocks the open and is left out of the next save.
 - **Limits.** One model asset is at most 64 MiB, the model record's own limit, and
   all model assets of a project at most 256 MiB. They count apart from the 48 MiB
   document set and the 24 MiB of other project assets.
-- **Not yet.** A part placed after the default became Embed stays linked until
-  the command runs again; the editor has no control for the mode yet, and missing
-  or mismatched model states are not reported yet.
+- **Not yet.** The editor has no control for the mode yet, and missing or
+  mismatched model states are not reported yet.
 
 Board format `pcbcraft-board/17` extends the physical vocabulary through board/16
 with multi-pad terminal maps and explicitly `unconnected_pads`. Accepted input
