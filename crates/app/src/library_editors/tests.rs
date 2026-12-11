@@ -1541,6 +1541,22 @@ fn normalized_clipboard_events_drive_library_copy_and_paste() {
             matches!(h.state().library_editors.documents[&id].tool, canvas::Tool::Select),
             "{kind:?} events away from the canvas must not arm paste"
         );
+        let label = if kind == Kind::Symbol { "Pin 1 · 1" } else { "Pad 1 · 1" };
+        crate::tests::click(&mut h, label);
+        let row = h.get_by_label(label).rect().center();
+        h.hover_at(row);
+        h.run();
+        assert!(pcbcraft_chrome::workspace::browser_has_keyboard_focus(&h.ctx));
+        h.event(egui::Event::Copy);
+        h.run();
+        h.event(egui::Event::Paste(String::new()));
+        h.run();
+        assert!(
+            matches!(h.state().library_editors.documents[&id].tool, canvas::Tool::Paste { .. }),
+            "{kind:?} Browser focus must allow clipboard events over its row"
+        );
+        h.key_press(egui::Key::Escape);
+        h.run();
         let area = h.get_by_label("Library canvas").rect();
         h.hover_at(area.center());
         h.run();
