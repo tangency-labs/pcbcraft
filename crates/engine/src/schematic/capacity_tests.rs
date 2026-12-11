@@ -138,6 +138,7 @@ fn schematic_at_the_symbol_and_wire_limits_saves_and_reloads() {
         ordinal: first_id + 2,
         endpoints: [WireEndpoint::Junction(first_id), WireEndpoint::Junction(first_id + 1)],
         bends: Some(Vec::new()),
+        locked: false,
     });
     oversized.numeric_id_high_water = Some(first_id + 2);
     let oversized_documents = encode_documents(Arc::new(oversized)).unwrap();

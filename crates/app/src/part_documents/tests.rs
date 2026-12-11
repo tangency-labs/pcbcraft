@@ -378,7 +378,7 @@ fn new_generic_part_uses_existing_workspace_and_discard_dialog() {
         let mut h =
             Harness::builder().with_size(egui::vec2(width, 1000.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
         h.run();
-        crate::tests::click(&mut h, "New generic part");
+        crate::tests::click_ribbon(&mut h, "New generic part", "New", "Generic part");
         assert_eq!(h.state().library_editors.parts.len(), 1, "width={width} message={:?}", h.state().message);
         assert_eq!(h.state().workspace_key(), "library");
         if width < 1050. {

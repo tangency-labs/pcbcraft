@@ -91,7 +91,8 @@ pub struct Island {
 pub enum RemovalReason {
     /// Smaller than the zone's minimum island area.
     MinimumArea,
-    /// Touches no pad, via or track of the zone's net.
+    /// Touches no pad, via or track of the zone's net, and the zone removes every such island
+    /// or this one is smaller than its unconnected-island area limit.
     Unconnected,
     /// No part of the island is as wide as the zone's minimum width.
     MinimumWidth,
@@ -333,6 +334,9 @@ struct ZoneSources<'a> {
 /// Generate one zone on one of its copper layers, `(zone, layer)`, against an immutable board
 /// and already completed higher-priority fills. Only copper, keepouts and zones on `layer` take
 /// part. Equal-priority foreign outlines receive mutual clearance, avoiding a UUID-order winner.
+/// An island below `min_island_area_nm2` is removed whatever it touches. Otherwise an island
+/// with no same-net contact is removed when the zone removes unconnected islands or when it is
+/// below `min_unconnected_island_area_nm2`.
 fn zone_fill(
     view: BoardView<'_>,
     (zone, layer): (&Zone, Uuid),
@@ -478,8 +482,9 @@ fn zone_fill(
                     items,
                 });
             }
-        } else if zone.options.remove_unconnected_islands && contacts.is_empty() {
+        } else if contacts.is_empty() && (zone.options.remove_unconnected_islands || area_nm2 < zone.options.min_unconnected_island_area_nm2 as f64) {
             // No same-net pad, via or track touches this island, so it cannot carry the net.
+            // The area limit removes only such islands; a connected island is always kept here.
             result.dropped += 1;
             result.removed.push(RemovedIsland { reason: RemovalReason::Unconnected, area_nm2, bounds_nm: bounds });
         } else {

@@ -144,7 +144,7 @@ fn zone_properties_edit_the_shared_options() {
 /// Escape belongs to each scalar field; it discards text and leaves the zone selected.
 #[test]
 fn zone_scalar_escape_discards_without_clearing_selection() {
-    for (field, value) in [("Priority", "7"), ("Minimum island area", "0.25")] {
+    for (field, value) in [("Priority", "7"), ("Minimum island area", "0.25"), ("Unconnected island area limit", "2")] {
         let mut h = fixture();
         draw(&mut h, true);
         let edge = at(&h, 5_080_000, 0);
@@ -838,6 +838,44 @@ fn zone_unconnected_island_checkbox_commits_once_and_undoes() {
     h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
     h.run();
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// The unconnected-island area limit commits in mm² through the shared field. Turning on removal
+/// of every unconnected island hides the limit and clears it in the same edit.
+#[test]
+fn zone_unconnected_island_area_limit_clears_when_every_unconnected_island_is_removed() {
+    let label = "Unconnected island area limit";
+    let mut h = fixture();
+    draw(&mut h, true);
+    let edge = at(&h, 5_080_000, 0);
+    click_canvas_at(&mut h, edge);
+    h.state_mut().views.active.board.properties_collapsed = false;
+    h.run();
+    let options = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().boards().next().unwrap().zones()[0].options.clone();
+    let revision = h.state().session.revision();
+    h.get_by_role_and_label(Role::TextInput, label).scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, label).click();
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.get_by_role_and_label(Role::TextInput, label).type_text("2");
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(options(&h).min_unconnected_island_area_nm2, 2_000_000_000_000);
+    let limited = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+
+    h.get_by_role_and_label(Role::CheckBox, "Remove unconnected islands").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(Role::CheckBox, "Remove unconnected islands").click();
+    h.run();
+    assert_eq!(h.state().session.revision(), revision + 2);
+    assert!(options(&h).remove_unconnected_islands);
+    assert_eq!(options(&h).min_unconnected_island_area_nm2, 0);
+    assert!(h.query_by_role_and_label(Role::TextInput, label).is_none());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), limited);
 }
 
 /// The minimum width checkbox enables the option at 0.1 mm and its length field edits it. A

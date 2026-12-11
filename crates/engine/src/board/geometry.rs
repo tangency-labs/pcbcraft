@@ -44,8 +44,14 @@ impl Contour {
         self.polygon.as_deref().unwrap_or(&self.core)
     }
 
-    /// Return a conservative core for the router's obstacle detours.
+    /// Return a conservative core for the router's obstacle detours. A circular sweep uses
+    /// its endpoints and in-sweep extreme points, so a hull grown by the copper radius
+    /// encloses the whole arc rather than only its start point. Resolved regions use their
+    /// bounding box, and every other contour uses its own outline vertices.
     pub(super) fn routing_hull_vertices(&self) -> std::borrow::Cow<'_, [Point]> {
+        if let Some(arc) = self.arc_geometry() {
+            return std::borrow::Cow::Owned(arc.routing_core());
+        }
         if self.regions.is_none() {
             return std::borrow::Cow::Borrowed(self.vertices());
         }
@@ -251,7 +257,7 @@ impl Contour {
     }
 
     /// Compare physical material in nanometres. Missing material or an unsupported query returns an error.
-    fn gap_to_region(&self, regions: &Regions) -> pcbcraft_geometry::Result<f64> {
+    pub(super) fn gap_to_region(&self, regions: &Regions) -> pcbcraft_geometry::Result<f64> {
         let gap = if let Some(other) = self.resolved_regions() {
             regions.material_gap_nm(other)?
         } else if let Some(arc) = self.arc_geometry() {
