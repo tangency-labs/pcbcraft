@@ -3150,6 +3150,7 @@ dependencies = [
  "solidcraft-ui-kit",
  "solidcraft-ui-registry",
  "solidcraft-ui-text",
+ "sys-locale",
  "ttf-parser",
 ]
 

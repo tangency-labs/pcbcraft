@@ -35,6 +35,10 @@
   global text, sheet-local [bus labels](../schematic/net-labels.md#buses) such as `D[0..7]` that
   group the member nets D0–D7, plus global power/ground anchors, named inspection, shared GUI/MCP commands and
   undo/save/reopen.
+- Bus wires and 45° bus entries (Connect → Bus and Bus entry), drawn on the grid, moved, turned
+  and deleted through shared GUI/MCP commands, exported to PDF and imported from KiCad. A bus
+  joins no net; inspection and ERC report entries whose wire names no single member of the bus.
+  See [bus wires and entries](../schematic/net-labels.md#bus-wires-and-entries).
 - Free text notes on sheets (Capture → Text or T): one line in the symbol stroke font with height,
   quarter-turn rotation and alignment, edited in Properties, moved, rotated, mirrored, deleted,
   copied across sheets and exported to PDF through shared GUI/MCP commands and a Text selection
@@ -94,11 +98,15 @@
   between their unchanged endpoints around symbols, labels and other wires in one undo step.
   Cleanup never makes the selection's weighted cost worse, except to leave a drawn shape or
   pin, and both replies list the selected wires still through a symbol body or over a pin.
+- [Wire locks](../schematic/wire-cleanup.md#locked-wires) through `schematic.set_wires_locked` in
+  the engine and live/headless MCP: one undo step, saved on the wire, and skipped and reported by
+  wire cleanup.
 
 ### Remaining scope
 
-- Wire cleanup tries routes with at most two bends, and wires have no lock of their own;
-  unselected wires stay fixed.
+- Wire cleanup tries routes with at most two bends; unselected and locked wires stay fixed.
+- Lock Wire and Unlock Wire editor menu items and a marker on locked wires. Only wire cleanup
+  reads the lock; other wire edits ignore it.
 - Ambiguous contacts and edits beyond healing's complexity limits are refused.
 - Loops with intermediate pins or branches are preserved.
 

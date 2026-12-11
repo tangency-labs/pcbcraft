@@ -1,7 +1,7 @@
 //! Board format 72: the header follows the stackup's solder mask entries, and boards saved with
 //! the entries under an earlier header keep opening and move to format 72 on their next save.
 use super::*;
-use crate::persistence::documents::{MATCHING_MULTI_LAYER_BOARD_FORMAT, SOLDER_MASK_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT};
+use crate::persistence::documents::{COMBINED_ISLAND_AREA_BOARD_FORMAT, SOLDER_MASK_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT};
 use crate::{INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP, SET_VIA_PROTECTION};
 
 /// A new two-layer board created through the command catalog.
@@ -98,8 +98,8 @@ fn earlier_headers_with_solder_mask_entries_open_and_save_as_format_72() {
     let unmasked = with_board_header(&documents(&board_session()), CURRENT_BOARD_FORMAT, SOLDER_MASK_BOARD_FORMAT);
     assert!(decode_documents(&unmasked).unwrap_err().contains("format 72 requires a front or back solder mask entry"));
     assert!(decode_documents(&with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/43")).unwrap_err().contains("solder mask"));
-    let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/80");
-    assert_eq!(decode_documents(&newer_header).unwrap_err(), newer(&path, "pcbcraft-board/80", MATCHING_MULTI_LAYER_BOARD_FORMAT));
+    let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/83");
+    assert_eq!(decode_documents(&newer_header).unwrap_err(), newer(&path, "pcbcraft-board/83", COMBINED_ISLAND_AREA_BOARD_FORMAT));
 }
 
 /// Mask entries combine with via protection under format 72 and round-trip both. A board saved

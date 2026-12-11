@@ -26,6 +26,9 @@ mod board_nudge;
 mod board_outline_corners;
 mod board_properties;
 mod board_ratsnest;
+mod board_ratsnest_nets;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use board_ratsnest_nets::{ratsnest_nets, two_nets as two_nets_harness};
 mod board_tracks;
 mod board_update;
 mod board_via_nets;
@@ -50,6 +53,7 @@ mod frame_rate;
 mod grab;
 mod grid_snap;
 mod grid_spacing;
+mod group_grab;
 pub(super) mod hierarchy;
 mod inspection_selection;
 mod issue_report;
@@ -188,7 +192,7 @@ pub(super) fn click(harness: &mut Harness<'_, PcbApp>, label: &str) {
 /// first ribbon tab.
 pub(super) fn toggle_net_inspector(harness: &mut Harness<'_, PcbApp>) {
     click(harness, "View");
-    click(harness, "Toggle Net Inspector");
+    click_ribbon(harness, "Toggle Net Inspector", "Panels", "Nets");
     click(harness, "Capture");
 }
 
@@ -223,6 +227,38 @@ pub(super) fn queue_click(harness: &mut Harness<'_, PcbApp>, label: &str) {
         harness.run();
     }
     harness.get_by_label(label).click();
+}
+
+/// Run a ribbon command by its description when its button is on the row. Otherwise the
+/// narrow ribbon has folded it, into its group's drop-down or the » menu: reveal it by its
+/// target name `toolbar:GROUP:LABEL`, which opens the menu holding it, and pick its row.
+pub(super) fn click_ribbon(harness: &mut Harness<'_, PcbApp>, description: &str, group: &str, label: &str) {
+    if harness.query_by_label(description).is_some() {
+        harness.get_by_label(description).click();
+    } else {
+        pcbcraft_chrome::automation::request_reveal(&harness.ctx, egui::ViewportId::ROOT, &format!("toolbar:{group}:{label}"));
+        harness.run();
+        harness.get_all_by_label(label).last().unwrap_or_else(|| panic!("{group}: no {label} row")).click();
+    }
+    harness.run();
+}
+
+/// Whether a ribbon command is enabled, read from its button on the row or, when the ribbon
+/// folds it, from its published folded target `toolbar:GROUP:LABEL`. Folded commands are
+/// collected only while UI automation observes the window, so this turns observing on.
+pub(super) fn ribbon_enabled(harness: &mut Harness<'_, PcbApp>, description: &str, group: &str, label: &str) -> bool {
+    if let Some(node) = harness.query_by_label(description) {
+        return !node.accesskit_node().is_disabled();
+    }
+    harness.state_mut().automation.observing = true;
+    harness.run();
+    let name = format!("toolbar:{group}:{label}");
+    let targets = pcbcraft_chrome::automation::targets(&harness.ctx);
+    pcbcraft_chrome::automation::folded(&harness.ctx, &targets)
+        .into_iter()
+        .find(|folded| folded.name == name)
+        .unwrap_or_else(|| panic!("{name} is neither on the ribbon nor folded"))
+        .enabled
 }
 
 /// Select an actual ribbon tab when a Browser row has the same visible label.
@@ -1696,13 +1732,13 @@ fn compact_ribbon_places_and_wires_symbols_with_a_floating_inspector() {
     new_project(&mut harness);
     // The floating Browser would cover the narrow canvas where the parts go.
     click(&mut harness, "View");
-    click(&mut harness, "Toggle Browser");
+    click_ribbon(&mut harness, "Toggle Browser", "Panels", "Browser");
     click(&mut harness, "Capture");
 
     // In a narrow window the parts list scrolls, so search for each part and press Enter.
     for (name, x) in [("Resistor", -81.28), ("LED", 81.28)] {
-        harness.get_by_label("Add symbol (A)").click();
-        harness.run();
+        // Too narrow for every button: a folded command is picked from the menu holding it.
+        click_ribbon(&mut harness, "Add symbol (A)", "Place", "Symbol");
         harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
         harness.get_by_role(egui::accesskit::Role::TextInput).type_text(name);
         harness.run();
@@ -1710,8 +1746,7 @@ fn compact_ribbon_places_and_wires_symbols_with_a_floating_inspector() {
         harness.run();
         click_canvas_offset(&mut harness, egui::vec2(x, 0.0));
     }
-    harness.get_by_label("Draw wire (W)").click();
-    harness.run();
+    click_ribbon(&mut harness, "Draw wire (W)", "Connect", "Wire");
     click_pin(&mut harness, 0, 1);
     click_pin(&mut harness, 1, 0);
     let wired = harness.state().session().inspect();
@@ -2043,6 +2078,7 @@ fn dragging_a_symbol_preserves_connectivity_and_is_one_undo_step() {
 #[cfg(not(target_arch = "wasm32"))]
 mod live_mcp {
     mod catalog_cache;
+    mod compact_list;
     mod coordinate_properties;
     mod describe_commands;
     mod file_commands;
@@ -2131,14 +2167,25 @@ mod live_mcp {
 
         let connection = (port, token);
         // The whole live catalog, the largest one, stays readable by agents whose clients move a
-        // text result over 50,000 characters to a file they cannot open (#636).
+        // text result over 50,000 characters to a file they cannot open (#636): the compact list
+        // is generated to 40,000 characters (`COMPACT_LIST_BUDGET`), which leaves room for the
+        // JSON escaping of the reply (a backslash per quote) under 50,000 however many commands
+        // there are, and lists every command or counts it in a folded namespace line.
         let listed = tool(&mut harness, connection, "list_commands", json!({"detail": false}));
         let size: usize = listed["content"].as_array().unwrap().iter().map(|part| part["text"].as_str().unwrap().chars().count()).sum();
-        assert!(size < 40_000, "compact list_commands without a filter returned {size} characters");
-        let commands = payload(listed);
-        let ids: Vec<&str> = commands.as_array().unwrap().iter().filter_map(|command| command["id"].as_str()).collect();
+        assert!(size <= 40_000, "compact list_commands without a filter returned {size} characters");
+        assert_eq!(pcbcraft_mcp::COMPACT_LIST_BUDGET, 40_000);
+        let escaped: usize = listed["content"].as_array().unwrap().iter().map(|part| part["text"].to_string().chars().count()).sum();
+        assert!(escaped < 50_000, "compact list_commands without a filter is {escaped} characters JSON-escaped");
+        let compact = payload(listed);
+        let listed_ids = compact.as_array().unwrap().iter().filter(|command| command.get("id").is_some()).count();
+        let folded: u64 = compact.as_array().unwrap().iter().filter_map(|line| line["more"].as_u64()).sum();
         let live_engine = pcbcraft_engine::catalog().iter().filter(|command| !pcbcraft_engine::headless_only(command.id)).count();
-        assert_eq!(ids.len(), live_engine + window_commands::window_catalog().len() + crate::ui_automation::catalog().len());
+        let live = live_engine + window_commands::window_catalog().len() + crate::ui_automation::catalog().len();
+        assert_eq!(listed_ids + usize::try_from(folded).unwrap(), live);
+        let commands = payload(tool(&mut harness, connection, "list_commands", json!({})));
+        let ids: Vec<&str> = commands.as_array().unwrap().iter().filter_map(|command| command["id"].as_str()).collect();
+        assert_eq!(ids.len(), live);
         assert!(!ids.contains(&pcbcraft_engine::kicad_import::IMPORT));
         for id in [
             MOVE_SYMBOL,

@@ -75,6 +75,22 @@ pub struct Options {
     /// Remove filled islands that touch no pad, via or track of the zone's net.
     #[serde(default)]
     pub remove_unconnected_islands: bool,
+    /// Minimum copper width of the fill in nanometres; 0 (the default, omitted when saved)
+    /// keeps every feature. When set, the fill drops necks, slivers and spikes narrower than
+    /// this width, and islands with no part at least this wide.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub min_width_nm: i64,
+    /// Remove only those unconnected islands whose area is below this many nm². Connected
+    /// islands are kept whatever their size. Zero turns the limit off and is omitted when saved.
+    /// [`Options::validate`] refuses a nonzero limit together with `remove_unconnected_islands`,
+    /// which already removes every unconnected island.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub min_unconnected_island_area_nm2: u64,
+}
+/// Serde omits a disabled minimum width or unconnected-island area limit, so boards that do not
+/// use them keep their bytes.
+fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 /// Omission inherits board clearance; explicit stored null is refused.
 fn clearance<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<i64>, D::Error> {
@@ -90,11 +106,15 @@ impl Default for Options {
             connection: Connection::Thermal,
             min_island_area_nm2: 0,
             remove_unconnected_islands: false,
+            min_width_nm: 0,
+            min_unconnected_island_area_nm2: 0,
         }
     }
 }
 impl Options {
-    /// Refuse unbounded/unsupported fill intent before a transaction can publish it.
+    /// Refuse unbounded/unsupported fill intent before a transaction can publish it. Both island
+    /// area limits are bounded by [`MAX_ISLAND_AREA_NM2`], and the unconnected-island area limit
+    /// must be zero while `remove_unconnected_islands` removes every unconnected island.
     pub fn validate(&self) -> Result<(), String> {
         let dimension = |n: i64| (super::track::MIN_WIDTH_NM..=super::track::MAX_WIDTH_NM).contains(&n);
         if self.priority > 1000
@@ -102,10 +122,52 @@ impl Options {
             || !dimension(self.thermal_gap_nm)
             || !dimension(self.spoke_width_nm)
             || self.min_island_area_nm2 > MAX_ISLAND_AREA_NM2
+            || self.min_unconnected_island_area_nm2 > MAX_ISLAND_AREA_NM2
+            || (self.min_width_nm != 0 && !dimension(self.min_width_nm))
         {
-            return Err("Zone settings need priority 0–1000, dimensions 10000–10000000 nm, and island area at most 1 m².".into());
+            return Err(
+                "Zone settings need priority 0–1000, dimensions 10000–10000000 nm, a minimum width of 0 or 10000–10000000 nm, and island area at most 1 m²."
+                    .into(),
+            );
+        }
+        if self.remove_unconnected_islands && self.min_unconnected_island_area_nm2 > 0 {
+            return Err("Zone settings remove every unconnected island, so the unconnected island area limit must be 0.".into());
         }
         Ok(())
+    }
+
+    /// Non-blocking advice about valid settings that probably do not do what the user wants.
+    /// A thermal zone whose minimum width exceeds its default spoke width can lose the spokes
+    /// that use that default to the width opening, leaving those thermal pads unconnected. Pad
+    /// and footprint spoke-width overrides are not consulted, and an island the opening retries
+    /// at a smaller radius can keep a spoke up to 6 µm narrower than the width. Valid settings
+    /// are still accepted and filled as authored; an empty list means nothing to report.
+    pub fn warnings(&self) -> Vec<SettingWarning> {
+        let mut found = Vec::new();
+        if self.connection == Connection::Thermal && self.min_width_nm > self.spoke_width_nm {
+            found.push(SettingWarning::MinWidthExceedsSpokeWidth);
+        }
+        found
+    }
+}
+
+/// A stable reason code for a zone setting that is valid but probably unintended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingWarning {
+    /// The minimum width is larger than the zone's default thermal spoke width, so the fill can
+    /// remove the spokes that use it; a wider pad or footprint override keeps its spokes.
+    MinWidthExceedsSpokeWidth,
+}
+
+impl SettingWarning {
+    /// A short, human-readable explanation shown beside the setting and in fill inspection.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::MinWidthExceedsSpokeWidth => {
+                "Minimum width is larger than the zone's spoke width, so the fill can remove thermal spokes that no wider pad or footprint override covers. A spoke up to 6 µm narrower than the minimum width can survive when the fill retries an island."
+            }
+        }
     }
 }
 
@@ -750,7 +812,7 @@ pub(crate) fn set_layer_selector() -> Value {
 /// Shared command schema for complete settings; runtime validation enforces the same bounds.
 pub(crate) fn options_schema() -> Value {
     let dimension = json!({"type":"integer","minimum":super::track::MIN_WIDTH_NM,"maximum":super::track::MAX_WIDTH_NM});
-    json!({"type":"object","additionalProperties":false,"required":["priority","thermal_gap_nm","spoke_width_nm","connection","min_island_area_nm2"],"properties":{"priority":{"type":"integer","minimum":0,"maximum":1000},"clearance_nm":dimension,"thermal_gap_nm":dimension,"spoke_width_nm":dimension,"connection":{"enum":["thermal","solid","none"]},"min_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2},"remove_unconnected_islands":{"type":"boolean"}}})
+    json!({"type":"object","additionalProperties":false,"required":["priority","thermal_gap_nm","spoke_width_nm","connection","min_island_area_nm2"],"properties":{"priority":{"type":"integer","minimum":0,"maximum":1000},"clearance_nm":dimension,"thermal_gap_nm":dimension,"spoke_width_nm":dimension,"connection":{"enum":["thermal","solid","none"]},"min_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2},"remove_unconnected_islands":{"type":"boolean"},"min_width_nm":{"anyOf":[{"const":0},dimension]},"min_unconnected_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2}}})
 }
 
 #[cfg(test)]
