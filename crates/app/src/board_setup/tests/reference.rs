@@ -315,6 +315,12 @@ fn named_plane_review_is_read_only_and_creation_matches_the_command() {
     named(&mut h, &format!("{REF}:generate:discard"));
     assert!(handles(&mut h, &create).is_empty());
     named(&mut h, &preview);
+    // Selecting a different net after a preview clears the stale plan immediately: the Create
+    // button disappears with the review instead of refusing on a net mismatch later.
+    select(&mut h, &format!("{REF}:generate:net"), f.supply);
+    assert!(handles(&mut h, &create).is_empty(), "a changed net clears the reviewed plan");
+    select(&mut h, &format!("{REF}:generate:net"), f.ground);
+    named(&mut h, &preview);
     named(&mut h, &create);
     let session = &h.state().session;
     assert_eq!(session.revision(), revision + 1);

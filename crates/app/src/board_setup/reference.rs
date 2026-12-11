@@ -527,7 +527,17 @@ impl Generation {
             if self.net.is_none() {
                 self.net = (!needs_review).then_some(()).and(default_net);
             }
+            let net_before = self.net;
             choice(ui, "Plane net", &format!("{HANDLE}:generate:net"), &mut self.net, nets, "Choose a net…", false);
+            // A changed net invalidates the reviewed plan exactly like a changed layer: clear
+            // the preview and its notice at once so Create can never submit a stale acceptance.
+            if self.net != net_before && net_before.is_some() {
+                self.review = None;
+                self.notice = None;
+                self.options = Options::default();
+                self.option_input_pending = false;
+                self.reset_option_input = true;
+            }
             if needs_review {
                 ui.label("The saved default needs review. Choose a net above to generate anyway, or reaffirm it via the reference review commands.");
             }
