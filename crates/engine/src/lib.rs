@@ -3898,6 +3898,18 @@ const CATALOG: &[Command] = &[
                 summary: "Via drill diameter in integer nanometers, smaller than the pad; omitted uses the board preference",
                 kind: ParamKind::ViaDrill,
             },
+            Param {
+                name: "remove_loops",
+                required: false,
+                summary: "Remove redundant old loop segments in the same undo step; keep wider paths, locked copper, copper touching a pour that may carry the island's net, and paths with internal vias that have an explicit net assignment (including board-local nets) or a test-point mark; omit `replacements` and `via_moves` (including empty arrays) when true",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Preview `pcb.add_tracks` without changing revision or history; set both `dry_run` and `remove_loops` to true to preview loop removals (`dry_run: true` alone reports only added copper); when either flag is true, omit `replacements` and `via_moves` entirely, including empty arrays",
+                kind: ParamKind::Flag,
+            },
         ],
     },
     Command {
@@ -6693,7 +6705,8 @@ impl Session {
     /// [`wire::WireChanges`]), and creating board commands add the IDs they created. Circular
     /// record replacement and track merging return their full authored diff. `pcb.transform_arc_tracks`
     /// returns `arc_tracks.before` and `arc_tracks.after`; a dry run returns that diff without publishing an edit.
-    /// Library queries return catalog data and board-update preview returns its bounded
+    /// With `remove_loops` or `dry_run`, `pcb.add_tracks` returns its authored diff and the IDs
+    /// created on apply. Library queries return catalog data and board-update preview returns its bounded
     /// review report. Queries never change authored project state or history.
     /// Fabrication queries generate their file data once, after shared command validation.
     /// Board copy and cut return clipboard text bounded by the shared clipboard limit.
@@ -6702,7 +6715,7 @@ impl Session {
     /// still through or along a symbol body or over a pin after the cleanup, and
     /// `wire_cleanup.skipped_locked_wires`, the selected locked wires it left as drawn.
     /// `schematic.place_part` adds `placed_part`, naming the new part and each placed unit's symbol ID.
-    /// Authorized symbol-field dry runs, annotation previews and split previews return proposals without
+    /// Authorized symbol-field dry runs, annotation and split previews, and track dry runs return proposals or diffs without
     /// publishing edits. Failed commands leave the project intact. Scope refusals precede
     /// validation; otherwise a stale `expected_revision` is reported first unless the command
     /// returns a stale query outcome, as `pcb.plan_route` does.
@@ -6730,6 +6743,11 @@ impl Session {
                 self.report_committed(id, params);
             }
             return Ok(result);
+        }
+        if id == ADD_TRACKS
+            && (params.get("remove_loops").and_then(Value::as_bool) == Some(true) || params.get("dry_run").and_then(Value::as_bool) == Some(true))
+        {
+            return self.add_tracks_with_report(params);
         }
         if id == nets::intent::INSPECT {
             self.validate_project_command(id, params)?;
@@ -7110,9 +7128,17 @@ impl Session {
     /// dry run adds `"dry_run": true`. `schematic.draw_wire` adds `wire_changes`. Creating board
     /// commands include the identities they created (see [`Self::create_with_ids`]). Wire cleanup
     /// also returns `wire_cleanup.obstructed` and `wire_cleanup.skipped_locked_wires`. `schematic.place_part`
-    /// adds `placed_part` (see [`Self::placed_part`]). Every other command returns the revision from
+    /// adds `placed_part` (see [`Self::placed_part`]). `pcb.add_tracks` with `remove_loops` or
+    /// `dry_run` set to `true` returns the revision plus `loop_removal`: an applied edit also
+    /// returns the published `track_ids`, `via_ids` and `replacement_track_ids`, while a preview
+    /// publishes nothing and returns no created IDs. Every other command returns the revision from
     /// [`Self::apply`]. Scope and stale-revision refusals come first, as in `execute`.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        if id == ADD_TRACKS
+            && (params.get("remove_loops").and_then(Value::as_bool) == Some(true) || params.get("dry_run").and_then(Value::as_bool) == Some(true))
+        {
+            return self.add_tracks_with_report(params);
+        }
         if id == DRAW_WIRE {
             return self.draw_wire_with_changes(params, false);
         }
