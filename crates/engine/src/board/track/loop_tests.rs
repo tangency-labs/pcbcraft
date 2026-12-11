@@ -446,6 +446,7 @@ fn pour_fed_remote_pad_board(pour_net: Option<&str>) -> (Session, Uuid, Point, P
 #[test]
 fn same_net_pour_feeding_a_remote_pad_keeps_the_old_route() {
     let (mut s, front, a, b, old_tracks, old_vias) = pour_fed_remote_pad_board(None);
+    let back_leg = tests::view(&s).tracks().iter().find(|track| track.layer != front).unwrap().id;
     let revision = s.revision();
     let preview = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, -4 * MM), true);
     assert_eq!(s.revision(), revision, "a preview changes nothing");
@@ -454,7 +455,9 @@ fn same_net_pour_feeding_a_remote_pad_keeps_the_old_route() {
         assert_eq!(report["removed_tracks"], json!([]));
         assert_eq!(report["removed_vias"], json!([]));
         let kept: BTreeSet<Uuid> = serde_json::from_value(report["kept_locked"].clone()).unwrap();
-        assert!(old_vias.iter().all(|via| kept.contains(via)), "both pour-touching vias are reported: {kept:?}");
+        // The pour covers the Back leg and the via at b's end (it starts 2 mm right of a).
+        assert!(kept.contains(&back_leg), "the pour-touching Back leg is reported: {kept:?}");
+        assert!(old_vias.iter().any(|via| kept.contains(via)), "the pour-touching via is reported: {kept:?}");
         assert!(kept.iter().all(|id| old_tracks.contains(id) || old_vias.contains(id)), "only old copper is reported");
     }
     let tracks = all_tracks(&s);
