@@ -30,11 +30,14 @@ pub const PREVIEW: &str = "schematic.preview_split_sheet";
 /// Move selected schematic objects onto a new child sheet as one undo step.
 pub const SPLIT: &str = "schematic.split_sheet";
 
+mod merge;
+pub use merge::{MERGE, PREVIEW_MERGE};
+
 #[cfg(test)]
 mod tests;
 
 /// One selected placement and the part instance it belongs to.
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct MovedSymbol {
     symbol: String,
     part_instance: String,
@@ -284,13 +287,15 @@ fn plan(project: &Project, items: &Selection, name: String) -> Result<Preview, C
     }
     let within = |end: &WireEndpoint| inside.contains(end) || matches!(end, WireEndpoint::Junction(id) if junctions.contains(id));
     let graph = project.borrowed_electrical_connectivity();
+    let nets_by_end = EndpointNets::new(graph);
+    let current_sheet = SheetEndpoints::new(project, project.sheet_index);
     let cut = |wire: &Wire, inside_end: WireEndpoint, outside_end: WireEndpoint| CutWire {
         wire: wire.id(),
         inside: inside_end.inspect(),
         outside: outside_end.inspect(),
         ordinal: wire.ordinal(),
         outside_end,
-        net: graph.net_index_for_endpoint(inside_end),
+        net: nets_by_end.net_index(inside_end),
     };
     let mut wires = Vec::new();
     let mut cut_wires = Vec::new();
@@ -324,7 +329,7 @@ fn plan(project: &Project, items: &Selection, name: String) -> Result<Preview, C
     let types = terminal_types(project);
     let globals = global_anchors(project);
     let cut_nets: BTreeSet<_> = cut_wires.iter().filter_map(|wire| wire.net).collect();
-    let nets: BTreeSet<_> = inside.iter().filter_map(|end| graph.net_index_for_endpoint(*end)).collect();
+    let nets: BTreeSet<_> = inside.iter().filter_map(|end| graph.overview_net_index(*end)).collect();
     let mut ports = Vec::new();
     let mut global_nets = Vec::new();
     for index in nets {
@@ -345,8 +350,7 @@ fn plan(project: &Project, items: &Selection, name: String) -> Result<Preview, C
         let inside_names = names(&members_in, false);
         // A branch can reach the selection through a cut wire or through named contacts
         // with no wire at all. A remote anchor cannot serve as the parent's wiring hub.
-        let needs_parent_hub =
-            cut_nets.contains(&index) || (!inside_names.is_empty() && members_out.iter().any(|end| on_sheet(project, project.sheet_index, *end)));
+        let needs_parent_hub = cut_nets.contains(&index) || (!inside_names.is_empty() && members_out.iter().any(|end| current_sheet.contains(*end)));
         let shared = inside_names.intersection(&names(&members_out, needs_parent_hub)).next().map(|name| (*name).to_owned());
         let listed = |members: &[WireEndpoint]| -> Vec<Value> { members.iter().map(|end| end.inspect()).collect() };
         if let Some(name) = shared {
@@ -421,20 +425,79 @@ fn plan(project: &Project, items: &Selection, name: String) -> Result<Preview, C
     })
 }
 
-/// Whether an addressed endpoint is drawn on the sheet at `index`.
-fn on_sheet(project: &Project, index: usize, end: WireEndpoint) -> bool {
-    let Some(sheet) = project.sheets.get(index) else {
-        return false;
-    };
-    match end {
-        WireEndpoint::Terminal(terminal) => sheet.symbols.binary_search_by_key(&terminal.symbol, |symbol| symbol.ordinal).is_ok(),
-        WireEndpoint::Junction(id) => sheet.junctions.contains_key(&id),
-        WireEndpoint::NetLabel(id) => sheet.net_labels.iter().any(|label| label.id == id),
-        WireEndpoint::Label(id) => sheet.labels.iter().any(|label| label.id == id),
-        WireEndpoint::SheetPin(id) => sheet
-            .subsheets
-            .iter()
-            .any(|block| project.sheets.iter().any(|child| child.sheet_id == block.child && child.labels.iter().any(|label| label.id == id))),
+/// Cached O(log N) endpoint-to-net index for a `Connectivity` graph, pairing its shared
+/// `overview_net_index` for terminals, labels and sheet pins with a single-pass junction map.
+struct EndpointNets<'a> {
+    graph: &'a Connectivity,
+    junctions: BTreeMap<u64, usize>,
+}
+
+impl<'a> EndpointNets<'a> {
+    /// Index every junction in `graph` once so repeated endpoint lookups avoid linear scans.
+    fn new(graph: &'a Connectivity) -> Self {
+        let junctions = (0..graph.nets.len())
+            .flat_map(|index| {
+                graph.endpoints(index).filter_map(move |end| match end {
+                    WireEndpoint::Junction(id) => Some((id, index)),
+                    _ => None,
+                })
+            })
+            .collect();
+        Self { graph, junctions }
+    }
+
+    /// Look up any endpoint's net index in O(log N) time.
+    fn net_index(&self, endpoint: WireEndpoint) -> Option<usize> {
+        match endpoint {
+            WireEndpoint::Junction(id) => self.junctions.get(&id).copied(),
+            _ => self.graph.overview_net_index(endpoint),
+        }
+    }
+}
+
+/// Pre-indexed endpoint membership for one sheet so repeated `contains` checks stay O(log N).
+struct SheetEndpoints<'a> {
+    project: &'a Project,
+    index: usize,
+    net_labels: BTreeSet<u64>,
+    labels: BTreeSet<u64>,
+    sheet_pins: BTreeSet<u64>,
+}
+
+impl<'a> SheetEndpoints<'a> {
+    /// Collect net labels, hierarchical labels and placed child sheet pins on sheet `index` once.
+    fn new(project: &'a Project, index: usize) -> Self {
+        let Some(sheet) = project.sheets.get(index) else {
+            return Self { project, index, net_labels: BTreeSet::new(), labels: BTreeSet::new(), sheet_pins: BTreeSet::new() };
+        };
+        let net_labels = sheet.net_labels.iter().map(|label| label.id).collect();
+        let labels = sheet.labels.iter().map(|label| label.id).collect();
+        let child_ids: BTreeSet<_> = sheet.subsheets.iter().map(|block| block.child).collect();
+        let sheet_pins = if child_ids.is_empty() {
+            BTreeSet::new()
+        } else {
+            project
+                .sheets
+                .iter()
+                .filter(|child| child_ids.contains(&child.sheet_id))
+                .flat_map(|child| child.labels.iter().map(|label| label.id))
+                .collect()
+        };
+        Self { project, index, net_labels, labels, sheet_pins }
+    }
+
+    /// Whether an addressed endpoint is drawn on this sheet.
+    fn contains(&self, end: WireEndpoint) -> bool {
+        let Some(sheet) = self.project.sheets.get(self.index) else {
+            return false;
+        };
+        match end {
+            WireEndpoint::Terminal(terminal) => sheet.symbols.binary_search_by_key(&terminal.symbol, |symbol| symbol.ordinal).is_ok(),
+            WireEndpoint::Junction(id) => sheet.junctions.contains_key(&id),
+            WireEndpoint::NetLabel(id) => self.net_labels.contains(&id),
+            WireEndpoint::Label(id) => self.labels.contains(&id),
+            WireEndpoint::SheetPin(id) => self.sheet_pins.contains(&id),
+        }
     }
 }
 
@@ -464,16 +527,11 @@ fn same_netlist(before: &Connectivity, after: &Connectivity) -> bool {
         })
 }
 
-/// The members of `members` on the sheet at `index` that do not already share a net with
-/// `hub`, one per net, so a single wire from the hub reaches each separate group.
-fn unreached(project: &Project, graph: &Connectivity, index: usize, hub: WireEndpoint, members: &[WireEndpoint]) -> Vec<WireEndpoint> {
-    let mut reached: BTreeSet<_> = graph.net_index_for_endpoint(hub).into_iter().collect();
-    members
-        .iter()
-        .copied()
-        .filter(|end| on_sheet(project, index, *end))
-        .filter(|end| graph.net_index_for_endpoint(*end).is_none_or(|net| reached.insert(net)))
-        .collect()
+/// The members of `members` on `sheet` that do not already share a net with `hub`, one per
+/// net, so a single wire from the hub reaches each separate group.
+fn unreached(sheet: &SheetEndpoints<'_>, nets: &EndpointNets<'_>, hub: WireEndpoint, members: &[WireEndpoint]) -> Vec<WireEndpoint> {
+    let mut reached: BTreeSet<_> = nets.net_index(hub).into_iter().collect();
+    members.iter().copied().filter(|end| sheet.contains(*end)).filter(|end| nets.net_index(*end).is_none_or(|net| reached.insert(net))).collect()
 }
 
 /// Apply a plan to the sheet projection it was built on and return the edited project.
@@ -570,19 +628,24 @@ fn split(project: &Project, plan: &Preview, anchor: Option<Point>, cursor: &mut 
     // Rejoin each boundary net on both sides through its hub: the new label and sheet pin
     // for a port, or the members carrying the shared name for a global net.
     let graph = next.electrical_connectivity();
+    let nets = EndpointNets::new(&graph);
+    let inner_ends = SheetEndpoints::new(&next, inner);
+    let parent_ends = SheetEndpoints::new(&next, parent);
     let mut joins = Vec::new();
     for (port, label) in plan.ports.iter().zip(next.sheets.get(inner).map(|sheet| sheet.labels.to_vec()).unwrap_or_default()) {
         let [inside, outside] = &port.members;
-        for (index, hub, members) in [(inner, WireEndpoint::Label(label.id), inside), (parent, WireEndpoint::SheetPin(label.id), outside)] {
-            joins.extend(unreached(&next, &graph, index, hub, members).into_iter().map(|end| (index, hub, end)));
+        for (index, sheet_ends, hub, members) in
+            [(inner, &inner_ends, WireEndpoint::Label(label.id), inside), (parent, &parent_ends, WireEndpoint::SheetPin(label.id), outside)]
+        {
+            joins.extend(unreached(sheet_ends, &nets, hub, members).into_iter().map(|end| (index, hub, end)));
         }
     }
     for global in &plan.global_nets {
         let [inside, outside] = &global.members;
         let [inside_anchor, outside_anchor] = global.anchors;
-        for (index, hub, members) in [(inner, inside_anchor, inside), (parent, outside_anchor, outside)] {
-            if let Some(hub) = hub.filter(|hub| on_sheet(&next, index, *hub)) {
-                joins.extend(unreached(&next, &graph, index, hub, members).into_iter().map(|end| (index, hub, end)));
+        for (index, sheet_ends, hub, members) in [(inner, &inner_ends, inside_anchor, inside), (parent, &parent_ends, outside_anchor, outside)] {
+            if let Some(hub) = hub.filter(|hub| sheet_ends.contains(*hub)) {
+                joins.extend(unreached(sheet_ends, &nets, hub, members).into_iter().map(|end| (index, hub, end)));
             }
         }
     }

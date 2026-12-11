@@ -299,6 +299,7 @@ fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstac
 }
 
 /// Resolve the same closed components and nested cutouts used by DRC and fabrication.
+/// Missing closure or a curved boundary makes fill unavailable; neither zone outlines nor arc chords substitute.
 fn board_region(view: BoardView<'_>) -> Result<Regions, String> {
     let (stock, _) = view.outline_edges().closed_material()?;
     if stock.is_empty() {

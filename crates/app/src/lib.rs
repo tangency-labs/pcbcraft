@@ -363,6 +363,7 @@ enum Dialog {
     Sheet(sheet_editing::Edit),
     Hierarchy(hierarchy::Edit),
     SplitSheet(Box<sheet_split::Edit>),
+    MergeSheet(Box<sheet_split::MergeEdit>),
     /// A captured before/after review of rerouting the selected schematic wires.
     WireCleanup(Box<wire_cleanup::Edit>),
     NetLabel(Box<net_labels::Edit>),
@@ -2720,6 +2721,7 @@ impl PcbApp {
             ToolAction::Fit => self.views.active.camera.request_fit(),
             ToolAction::ZoomToSelection => self.message = self.zoom_to_selection(ctx, self.views.active.id()).err(),
             ToolAction::Grid(spacing) => self.set_view_grid(self.views.active.id(), spacing),
+            ToolAction::Arrange(arrange) => self.arrange_symbols(arrange),
             ToolAction::Repeat(repeat) => self.parts.set_repeat(repeat),
             ToolAction::FlipWire => {
                 self.views.active.schematic.wire_draft.horizontal_first = !self.views.active.schematic.wire_draft.horizontal_first;
@@ -2825,7 +2827,10 @@ impl PcbApp {
                 let _ = self.navigate_board_layer(view, direction);
             }
         }
-        if self.parts.is_modal() || ctx.egui_wants_keyboard_input() || !matches!(self.dialog, Dialog::None) {
+        if self.parts.is_modal()
+            || (ctx.egui_wants_keyboard_input() && !pcbcraft_chrome::workspace::browser_has_keyboard_focus(ctx))
+            || !matches!(self.dialog, Dialog::None)
+        {
             return;
         }
         if self.clipboard_shortcuts(ctx, assistant_keys) {
@@ -3256,6 +3261,7 @@ impl PcbApp {
             Dialog::Sheet(edit) => self.sheet_dialog(ctx, edit),
             Dialog::Hierarchy(edit) => self.hierarchy_dialog(ctx, edit),
             Dialog::SplitSheet(edit) => self.split_sheet_dialog(ctx, edit),
+            Dialog::MergeSheet(edit) => self.merge_sheet_dialog(ctx, edit),
             Dialog::WireCleanup(edit) => self.wire_cleanup_dialog(ctx, edit),
             Dialog::NetLabel(edit) => self.net_label_dialog(ctx, *edit),
             Dialog::Text(edit) => self.text_dialog(ctx, *edit),

@@ -103,8 +103,10 @@ PCBcraft's theme facade synchronizes the shared dark/light state while retaining
 its existing schematic and material tokens. It also installs the look's
 built-in theme files (`solidcraft_look::themes::install`) before preferences are
 read, and Preferences › Appearance composes the kit's theme browser parts
-(`theme_toolbar`, `theme_import_button`, `theme_browser`, `theme_card`) in
-`crates/chrome/src/theme_picker.rs`. A chosen theme file is resolved by
+(`theme_toolbar`, `theme_import_button`, `theme_segments`, `theme_empty`,
+`theme_browser`, `theme_card`) in `crates/chrome/src/theme_picker.rs`, with
+the Light/Dark, Standard/High contrast and Imported filters and their counts
+above the cards. A chosen theme file is resolved by
 `solidcraft_ui_kit::theme_files` and set as the shared toolkit's custom palette
 (`solidcraft_theme::set_custom`), and PCBcraft's chrome tokens take its
 interface colours (`Tokens::themed`), including the workspace backdrop behind
@@ -127,13 +129,18 @@ colours follow the interface theme (`Tokens::with_themed_drawing`): the canvas
 is the viewport colour, the optional shaded paper the field colour, and wires,
 no-connects, highlights, symbol ink and body take the theme colours with those
 roles, mixed until they read at 3:1 on the canvas and paper. Icons take the
-theme's icon palette. Stackup material colours stay PCBcraft's own for the
+theme's icon palette. Generic ribbon commands (Select, Line, Delete, Fit, Grid,
+Settings, Measure, Align and similar) draw the pinned look's shared masters
+through the toolkit's icon renderer (`ribbon_icons::shared_master`), so their
+faces and accents follow the palette as SolidCraft's commands do. EDA commands
+keep PCBcraft's SVG masters, recoloured by role, or native glyphs drawn in the
+palette's line and accent roles; disabled commands fade all three the same way. Stackup material colours stay PCBcraft's own for the
 theme's dark or light base. Imported
 files go through `theme_files::parse` and `theme_files::add` and are saved in
 their `solidcraft-theme/1` form in preferences. Per-tab surfaces keyed by
 SolidCraft tab names are left out, as the toolkit allows. Not adopted yet: the
-Day/Night slots for System, theme options and overlays in the picker, theme
-filters, export, accent colours and colour-vision modes. Control adapters migrate
+Day/Night slots for System, theme options and overlays in the picker,
+export, accent colours and colour-vision modes. Control adapters migrate
 inside that facade rather than putting toolkit-specific state in document
 models. Accessibility role/identity APIs and scroll fixtures follow egui 0.37;
 previously unnamed controls receive explicit accessible names.

@@ -14,6 +14,7 @@ pub mod buses;
 pub mod clipboard;
 pub mod clipboard_text;
 pub mod command_api;
+pub mod command_rank;
 pub mod command_search;
 pub mod edits;
 pub mod erc;
@@ -194,6 +195,10 @@ enum ParamKind {
     OptionalNativeId,
     NativeReference,
     PartRequirements,
+    /// Typed requirements whose quantities must name their unit.
+    CompareRequirements,
+    /// Exactly two part or manufacturer-part item keys to compare.
+    CompareCandidates,
     UnconnectedPads,
     FieldLayouts,
     ReferenceText,
@@ -290,6 +295,8 @@ enum ParamKind {
     RegionBounds,
     /// Unique object kinds of a region inspection.
     RegionKinds,
+    /// Unique item kinds of a schematic sheet inspection.
+    SheetKinds,
     /// Zero-based record offset of a paged reply.
     PageOffset,
     /// Records per page of a paged reply.
@@ -303,6 +310,7 @@ enum ParamKind {
     /// The most findings and net rows one route-quality report lists.
     RouteQualityLimit,
     DrawingPoints,
+    DrawingArcs,
     BoardDrawingText,
     DrawingId,
     /// Corner treatment style for closed outline editing (`chamfer`; extensible to future styles).
@@ -536,6 +544,10 @@ impl ParamKind {
                 json!({"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"required":["library","id","revision"],"properties":{"library":Self::LibrarySource.schema(),"id":Self::LibrarySource.schema(),"revision":Self::DefinitionRevision.schema()}}]})
             }
             Self::PartRequirements => crate::library::parts::requirements_schema(),
+            Self::CompareRequirements => crate::library::parts::unit_requirements_schema(),
+            Self::CompareCandidates => {
+                json!({"type":"array","minItems":2,"maxItems":2,"items":{"type":"object","additionalProperties":false,"required":["kind","library","id","revision"],"properties":{"kind":{"enum":["part","manufacturer_part"]},"library":Self::LibrarySource.schema(),"id":Self::LibrarySource.schema(),"revision":Self::DefinitionRevision.schema()}}})
+            }
             Self::ReferenceText => board::reference::Text::schema(),
             Self::FieldLayouts => schematic::fields::layouts_schema(),
             Self::TextLayout => schematic::fields::layouts_schema()["additionalProperties"].clone(),
@@ -606,6 +618,10 @@ impl ParamKind {
             Self::RegionKinds => {
                 json!({"type":"array","minItems":1,"maxItems":board::region::KINDS.len(),"uniqueItems":true,"items":{"enum":board::region::KINDS}})
             }
+            Self::SheetKinds => {
+                let kinds = schematic::sheet_inspect::KINDS;
+                json!({"type":"array","minItems":1,"maxItems":kinds.len(),"uniqueItems":true,"items":{"enum":kinds}})
+            }
             Self::PageOffset => json!({"type":"integer","minimum":0,"maximum":u32::MAX}),
             Self::PageLimit => json!({"type":"integer","minimum":1,"maximum":board::region::MAX_LIMIT}),
             Self::PageBytes => json!({"type":"integer","minimum":board::region::MIN_MAX_BYTES,"maximum":board::region::MAX_MAX_BYTES}),
@@ -626,6 +642,7 @@ impl ParamKind {
                 schema["minItems"] = json!(1);
                 schema
             }
+            Self::DrawingArcs => board::drawing::arcs_schema(),
             Self::BoardDrawingText => {
                 json!({"type":"object","additionalProperties":false,"required":["content","height_nm","width_nm","rotation_mdeg","horizontal","vertical","mirrored"],"properties":{
                     "content":{"type":"string","minLength":1,"maxLength":128},
@@ -991,13 +1008,26 @@ impl ParamKind {
                 Ok(())
             }
             Self::NativeReference => Err("must be an exact native reference or null"),
-            Self::PartRequirements
+            Self::PartRequirements | Self::CompareRequirements
                 if serde_json::from_value::<BTreeMap<String, library::parts::Requirement>>(value.clone())
                     .is_ok_and(|values| values.len() <= 64 && values.keys().all(|id| library::parts::field_id(id))) =>
             {
                 Ok(())
             }
-            Self::PartRequirements => Err("must be at most 64 typed requirements keyed by category field ID"),
+            Self::PartRequirements | Self::CompareRequirements => Err("must be at most 64 typed requirements keyed by category field ID"),
+            Self::CompareCandidates
+                if serde_json::from_value::<[library::sources::Key; 2]>(value.clone()).is_ok_and(|keys| {
+                    keys.iter().all(|key| {
+                        matches!(key.kind, library::sources::Kind::Part | library::sources::Kind::ManufacturerPart)
+                            && library::parts::Reference { library: key.library.clone(), id: key.id.clone(), revision: key.revision }
+                                .validate()
+                                .is_ok()
+                    })
+                }) =>
+            {
+                Ok(())
+            }
+            Self::CompareCandidates => Err("must be exactly two part or manufacturer_part keys"),
             Self::PartMetadata => serde_json::from_value::<schematic::fields::Metadata>(value.clone())
                 .ok()
                 .filter(|m| m.validate().is_ok())
@@ -1115,6 +1145,26 @@ impl ParamKind {
             {
                 Ok(())
             }
+            Self::DrawingArcs => {
+                let Some(items) = value.as_array() else {
+                    return Err("must contain at most 256 circular arc edge records");
+                };
+                if items.len() > board::drawing::MAX_POINTS {
+                    return Err("must contain at most 256 circular arc edge records");
+                }
+                if !items.iter().all(|item| item.is_object() && item.get("center").is_some_and(|center| Self::Point.validate(center).is_ok())) {
+                    return Err("must contain circular arc edge objects with valid centers");
+                }
+                serde_json::from_value::<Vec<board::drawing::DrawingArc>>(value.clone())
+                    .map_err(|_| "must contain circular arc edge records")
+                    .and_then(|arcs| {
+                        if arcs.iter().all(|arc| arc.edge < board::drawing::MAX_POINTS && crate::wire::valid_point(&arc.center)) {
+                            Ok(())
+                        } else {
+                            Err("must contain circular arc edges with valid indices and bounded centers")
+                        }
+                    })
+            }
             Self::DrawingId | Self::TrackId | Self::ReferenceProfileId
                 if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) =>
             {
@@ -1217,6 +1267,15 @@ impl ParamKind {
                 })
                 .map(|_| ())
                 .ok_or("must list unique kinds from footprints, pads, tracks, arcs, vias and zones"),
+            Self::SheetKinds => value
+                .as_array()
+                .filter(|kinds| {
+                    !kinds.is_empty()
+                        && kinds.iter().all(|kind| kind.as_str().is_some_and(|kind| schematic::sheet_inspect::KINDS.contains(&kind)))
+                        && kinds.iter().filter_map(Value::as_str).collect::<std::collections::BTreeSet<_>>().len() == kinds.len()
+                })
+                .map(|_| ())
+                .ok_or("must list unique kinds from symbols, wires, junctions, net_labels, hierarchical_labels, sheet_symbols, buses, bus_entries and texts"),
             Self::PageOffset => {
                 value.as_u64().filter(|n| *n <= u64::from(u32::MAX)).map(|_| ()).ok_or("must be a record offset from 0 to 4294967295")
             }
@@ -2466,6 +2525,39 @@ const CATALOG: &[Command] = &[
         params: &[],
     },
     Command {
+        id: schematic::sheet_inspect::INSPECT_SHEET,
+        title: "Inspect Sheet",
+        summary: "List one sheet's symbols, wires, junctions, labels, sheet symbols, buses, bus entries and texts, optionally only those meeting a rectangle, as project inspection reports them. Replies are paged by records and bytes; a continuation names the revision it belongs to. Edits nothing.",
+        params: &[
+            Param {
+                name: "bounds",
+                required: false,
+                summary: "Sheet rectangle {min, max} in integer nanometres, edges included; omit for the whole sheet",
+                kind: ParamKind::RegionBounds,
+            },
+            Param { name: "kinds", required: false, summary: "Item kinds to list; omit for all", kind: ParamKind::SheetKinds },
+            Param {
+                name: "offset",
+                required: false,
+                summary: "First record of the page, from a previous page's next.offset; default 0",
+                kind: ParamKind::PageOffset,
+            },
+            Param { name: "limit", required: false, summary: "Most records in the page, default 200", kind: ParamKind::PageLimit },
+            Param {
+                name: "max_bytes",
+                required: false,
+                summary: "Most serialized record bytes in the page, default 32000",
+                kind: ParamKind::PageBytes,
+            },
+            Param {
+                name: "expected_revision",
+                required: false,
+                summary: "Revision of the page being continued; required with a nonzero offset",
+                kind: ParamKind::Revision,
+            },
+        ],
+    },
+    Command {
         id: hierarchy::ADD_LABEL,
         title: "Add Hierarchical Label",
         summary: "Add a child interface label and synchronized parent pin. Undoable.",
@@ -2912,6 +3004,18 @@ const CATALOG: &[Command] = &[
         title: "Move to New Sheet",
         summary: "Move selected objects to a new child sheet as one undo step. Symbols, part instances, wires and labels keep their IDs; each boundary net from the preview becomes a hierarchical label and sheet pin, so the netlist is unchanged. The sheet symbol goes at x_nm, y_nm, or where the moved objects were.",
         params: &[ITEMS, sheets::SHEET_NAME, Param { required: false, ..ANCHOR_X }, Param { required: false, ..ANCHOR_Y }, EXPECTED_REVISION],
+    },
+    Command {
+        id: sheet_split::PREVIEW_MERGE,
+        title: "Preview Merge into Parent Sheet",
+        summary: "Preview merging a child sheet into its parent sheet. Read-only; the child must be a single-use sheet. Reports the symbols, part instances, wires and labels that move with their IDs, the ports removed, any placement offset applied when a child anchor coincides with a parent object (including coincident anchors split across the boundary), any sheet-local name or designator conflicts, any sheet parameters that moved notes would show differently, any child buses or bus entries (which the merge does not move), and any preparation refusal.",
+        params: &[sheets::SHEET, Param { required: false, ..EXPECTED_REVISION }],
+    },
+    Command {
+        id: sheet_split::MERGE,
+        title: "Merge into Parent Sheet",
+        summary: "Merge a child sheet into its parent as one undo step. The child must be a single-use sheet. Retained objects keep their IDs and terminal connectivity is preserved; child objects shift right when any child anchor coincides with a parent object (including coincident anchors split across the boundary), boundary ports and the sheet symbol are removed, wires attached to removed ports may be replaced, and a port-derived net name may be lost. Refuses root sheets, multi-use sheets, sheets with children, sheet-local name or designator conflicts, moved notes whose @sheet references would show a different value, child sheets with buses or bus entries (which it does not move), and merges that cannot preserve netlist or persistent net identity.",
+        params: &[sheets::SHEET, EXPECTED_REVISION],
     },
     Command {
         id: annotation::PREVIEW,
@@ -3480,6 +3584,7 @@ const CATALOG: &[Command] = &[
     library::sources::COMMANDS[16],
     library::sources::COMMANDS[17],
     library::sources::COMMANDS[18],
+    library::sources::COMMANDS[19],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -3560,6 +3665,7 @@ const CATALOG: &[Command] = &[
                 summary: "Physical stroke in nanometers; required outside Board Outline",
                 kind: ParamKind::TrackWidth,
             },
+            Param { name: "arcs", required: false, summary: "Optional circular-arc edges keyed by segment index", kind: ParamKind::DrawingArcs },
             Param { name: "closed", required: true, summary: "Join the last vertex to the first", kind: ParamKind::Closed },
             Param { name: "filled", required: false, summary: "Solid fill for a closed silkscreen polygon", kind: ParamKind::Closed },
             Param {
@@ -3584,6 +3690,12 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Physical stroke in nanometers; omitted retains the current width",
                 kind: ParamKind::TrackWidth,
+            },
+            Param {
+                name: "arcs",
+                required: false,
+                summary: "Optional circular-arc edges keyed by segment index; omitted leaves straight edges",
+                kind: ParamKind::DrawingArcs,
             },
             Param { name: "closed", required: true, summary: "Join the last vertex to the first", kind: ParamKind::Closed },
             Param { name: "filled", required: false, summary: "Solid fill for a closed silkscreen polygon", kind: ParamKind::Closed },
@@ -4206,6 +4318,16 @@ const CATALOG: &[Command] = &[
             BOARD,
             Param { name: "at", required: true, summary: "Current copper contact point in integer nanometres", kind: ParamKind::Point },
             Param { name: "layer", required: false, summary: "Copper layer UUID; omit for a through-via contact", kind: ParamKind::DrawingId },
+        ],
+    },
+    Command {
+        id: board::via_nets::INSPECT_VIA_CONTACTS,
+        title: "Inspect Physical Via Contacts",
+        summary: "Report pad contact for selected vias using copper clipped to the Board Outline and the current Ready zone fill, without editing or refilling.",
+        params: &[
+            BOARD,
+            Param { required: false, ..EXPECTED_REVISION },
+            Param { name: "vias", required: true, summary: "Unique via UUIDs from board inspection", kind: ParamKind::TrackIds },
         ],
     },
     Command {
@@ -5444,6 +5566,8 @@ pub struct Project {
     board_graphics: Arc<std::sync::Mutex<board::view::GraphicsCache>>,
     /// One disposable fill slot, keyed by immutable board/electrical/rule input allocations.
     board_fill: Arc<std::sync::Mutex<board::fill::Cache>>,
+    /// One retained physical via-contact report, keyed by the fill observation it came from.
+    via_contacts: Arc<std::sync::Mutex<Option<board::via_nets::ViaContactCache>>>,
     /// The older format this snapshot was migrated from when it was opened, if any.
     upgraded_from: Option<u32>,
     /// Versioned project storage metadata; absent for untouched flat-board files.
@@ -5669,30 +5793,61 @@ impl Project {
     /// Each symbol reports its stored `value` and the `display_value` drawn on the sheet.
     pub fn inspect_schematic(&self) -> Value {
         json!({
-            "symbols": self.symbols.iter().map(|symbol| {
-                let mut value = symbol.inspect(&self.reference(symbol), self.value(symbol), self.pin_functions.owner(symbol.component));
-                value["display_value"] = json!(self.display_value(symbol));
-                value["available_units"] = json!(self.available_units(&symbol.component_id()).iter().map(|unit| unit.unit_id()).collect::<Vec<_>>());
-                value
-            }).collect::<Vec<_>>(),
-            "wires": self.wires.iter().map(|wire| {
-                let mut inspected = wire.inspect();
-                inspected["path"] = json!(self.wire_path(wire));
-                inspected
-            }).collect::<Vec<_>>(),
-            "junctions": self.junctions().map(|(id, point)| {
-                let mut value = json!({"id": format!("junction-{id}"), "x_nm": point.x_nm, "y_nm": point.y_nm});
-                if self.no_connect_ends.contains(&id) { value["no_connect"] = json!(true); }
-                value
-            }).collect::<Vec<_>>(),
+            "symbols": self.symbols.iter().map(|symbol| self.inspect_symbol(symbol)).collect::<Vec<_>>(),
+            "wires": self.wires.iter().map(|wire| self.inspect_wire(wire)).collect::<Vec<_>>(),
+            "junctions": self.junctions().map(|(id, point)| self.inspect_junction(id, point)).collect::<Vec<_>>(),
             "net_labels": self.net_labels.iter().map(net_labels::Label::inspect).collect::<Vec<_>>(),
             "texts": self.texts.iter().map(|text| text.inspect()).collect::<Vec<_>>(),
             "buses": self.buses.iter().map(buses::Bus::inspect).collect::<Vec<_>>(),
             "bus_entries": self.inspect_bus_entries(),
             "netlist": self.connectivity().inspect(),
-            "sheet_symbols": self.subsheets.iter().map(|block| json!({"id":format!("sheet-symbol-{}",block.id), "child":block.child,"name":self.child_name(block),"at":block.at,"size":self.sheet_symbol_size(block),"pins":self.sheet_pins(block).map(|pin| json!({"endpoint":WireEndpoint::SheetPin(pin.label.id).inspect(),"name":pin.label.name,"direction":pin.label.direction,"at":pin.at})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
-            "hierarchical_labels":self.labels.iter().map(|label|json!({"id":format!("label-{}",label.id),"name":label.name,"direction":label.direction,"at":label.at,"endpoint":WireEndpoint::Label(label.id).inspect()})).collect::<Vec<_>>(),
+            "sheet_symbols": self.subsheets.iter().map(|block| self.inspect_sheet_symbol(block)).collect::<Vec<_>>(),
+            "hierarchical_labels": self.labels.iter().map(Self::inspect_hierarchical_label).collect::<Vec<_>>(),
         })
+    }
+
+    /// One `symbols` record of [`Self::inspect_schematic`], shared with sheet inspection.
+    pub(crate) fn inspect_symbol(&self, symbol: &SymbolPlacement) -> Value {
+        let mut value = symbol.inspect(&self.reference(symbol), self.value(symbol), self.pin_functions.owner(symbol.component));
+        value["display_value"] = json!(self.display_value(symbol));
+        value["available_units"] = json!(self.available_units(&symbol.component_id()).iter().map(|unit| unit.unit_id()).collect::<Vec<_>>());
+        value
+    }
+
+    /// One `wires` record of [`Self::inspect_schematic`], with its drawn `path`.
+    pub(crate) fn inspect_wire(&self, wire: &Wire) -> Value {
+        let mut inspected = wire.inspect();
+        inspected["path"] = json!(self.wire_path(wire));
+        inspected
+    }
+
+    /// One `junctions` record of [`Self::inspect_schematic`].
+    pub(crate) fn inspect_junction(&self, id: u64, point: Point) -> Value {
+        let mut value = json!({"id": format!("junction-{id}"), "x_nm": point.x_nm, "y_nm": point.y_nm});
+        if self.no_connect_ends.contains(&id) {
+            value["no_connect"] = json!(true);
+        }
+        value
+    }
+
+    /// One `sheet_symbols` record of [`Self::inspect_schematic`], with its pins.
+    pub(crate) fn inspect_sheet_symbol(&self, block: &hierarchy::SheetSymbol) -> Value {
+        let pins = self.sheet_pins(block).map(|pin| {
+            json!({"endpoint":WireEndpoint::SheetPin(pin.label.id).inspect(),"name":pin.label.name,"direction":pin.label.direction,"at":pin.at})
+        });
+        json!({
+            "id": format!("sheet-symbol-{}", block.id),
+            "child": block.child,
+            "name": self.child_name(block),
+            "at": block.at,
+            "size": self.sheet_symbol_size(block),
+            "pins": pins.collect::<Vec<_>>(),
+        })
+    }
+
+    /// One `hierarchical_labels` record of [`Self::inspect_schematic`].
+    pub(crate) fn inspect_hierarchical_label(label: &hierarchy::Label) -> Value {
+        json!({"id":format!("label-{}",label.id),"name":label.name,"direction":label.direction,"at":label.at,"endpoint":WireEndpoint::Label(label.id).inspect()})
     }
 
     /// Add `effective_fields` to each symbol of this sheet's [`Self::inspect_schematic`] reply:
@@ -5867,6 +6022,9 @@ pub struct Session {
     erc: Option<Arc<erc::Report>>,
     /// Isolated sheet transactions reconcile only after returning to the canonical project.
     defer_net_reconciliation: bool,
+    /// Old-to-new anchor relocations captured during an isolated sheet transaction for
+    /// deferred net reconciliation when committing back to the canonical project.
+    relocated_net_anchors: BTreeMap<nets::Anchor, nets::Anchor>,
     /// Told about each new history root and committed edit; never part of the project.
     observer: Option<Arc<dyn edits::EditObserver>>,
     /// Wire lineage of the latest committed `schematic.draw_wire`, taken by its reply within
@@ -5897,6 +6055,7 @@ impl Default for Session {
             annotation_preview: None,
             erc: None,
             defer_net_reconciliation: false,
+            relocated_net_anchors: BTreeMap::new(),
             observer: None,
             wire_lineage: None,
         }
@@ -6103,6 +6262,7 @@ impl Session {
             | library::sources::RESOLVE_PART
             | library::sources::READ_SYMBOL
             | library::sources::PARSE_QUANTITY
+            | library::sources::COMPARE_PARTS
             | library::sources::PREPARE_PART_PUBLICATION
             | library::sources::PREPARE_PUBLICATION
             | library::sources::PREPARE_MODEL_IMPORT
@@ -6128,6 +6288,7 @@ impl Session {
             | buses::SET_ENTRY
             | buses::DELETE_ENTRY
             | buses::INSPECT
+            | schematic::sheet_inspect::INSPECT_SHEET
             | hierarchy::CREATE_CHILD
             | hierarchy::PLACE_SHEET
             | hierarchy::RESIZE_SHEET
@@ -6203,6 +6364,8 @@ impl Session {
             | annotation::APPLY
             | sheet_split::PREVIEW
             | sheet_split::SPLIT
+            | sheet_split::PREVIEW_MERGE
+            | sheet_split::MERGE
             | wire::cleanup::PREVIEW
             | wire::cleanup::CLEAN_UP
             | wire::lock::SET_WIRES_LOCKED
@@ -6257,6 +6420,7 @@ impl Session {
             | board::plane_zone::APPLY_PLANE_ZONE
             | board::replication::MATCH_BLOCK_TARGETS
             | board::class_rules::ROUTE_RULES
+            | board::via_nets::INSPECT_VIA_CONTACTS
             | board::region::INSPECT_REGION
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
@@ -6546,6 +6710,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.preview_split(params);
         }
+        if id == sheet_split::PREVIEW_MERGE {
+            self.validate_project_command(id, params)?;
+            return self.preview_merge(params);
+        }
         if id == wire::cleanup::PREVIEW {
             self.validate_project_command(id, params)?;
             return self.preview_wire_cleanup(params);
@@ -6665,6 +6833,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.inspect_buses(params);
         }
+        if id == schematic::sheet_inspect::INSPECT_SHEET {
+            self.validate_project_command(id, params)?;
+            return self.sheet_query(params);
+        }
         if id == nets::SHEET_OVERVIEW {
             self.validate_project_command(id, params)?;
             return self.sheet_overview_query(params);
@@ -6684,6 +6856,10 @@ impl Session {
         if id == board::region::INSPECT_REGION {
             self.validate_project_command(id, params)?;
             return self.region_query(params);
+        }
+        if id == board::via_nets::INSPECT_VIA_CONTACTS {
+            self.validate_project_command(id, params)?;
+            return self.inspect_via_contacts(params);
         }
         if id == board::power::TRACK_CAPACITY {
             self.validate_project_command(id, params)?;
@@ -7234,6 +7410,7 @@ impl Session {
                     | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
                     | PREVIEW_REFERENCE_RENAME
                     | board::reference_check::CHECK
+                    | board::via_nets::INSPECT_VIA_CONTACTS
                     | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
                     | board::replication::MATCH_BLOCK_TARGETS
             );
@@ -7335,6 +7512,7 @@ impl Session {
                 | board::plane_zone::APPLY_PLANE_ZONE
                 | board::replication::MATCH_BLOCK_TARGETS
                 | board::class_rules::ROUTE_RULES
+                | board::via_nets::INSPECT_VIA_CONTACTS
                 | board::region::INSPECT_REGION
                 | board::power::TRACK_CAPACITY
                 | board::power::VOLTAGE_DROP
@@ -7435,6 +7613,7 @@ impl Session {
                 | buses::SET_ENTRY
                 | buses::DELETE_ENTRY
                 | buses::INSPECT
+                | schematic::sheet_inspect::INSPECT_SHEET
                 | nets::SET_APPEARANCE
                 | nets::SET_PROPERTIES
                 | nets::INSPECT_APPEARANCE
@@ -7469,6 +7648,8 @@ impl Session {
                 | annotation::APPLY
                 | sheet_split::PREVIEW
                 | sheet_split::SPLIT
+                | sheet_split::PREVIEW_MERGE
+                | sheet_split::MERGE
                 | wire::cleanup::PREVIEW
                 | wire::cleanup::CLEAN_UP
                 | wire::lock::SET_WIRES_LOCKED
@@ -7548,6 +7729,7 @@ impl Session {
                     asset_payloads: Arc::default(),
                     board_graphics: Arc::default(),
                     board_fill: Arc::default(),
+                    via_contacts: Arc::default(),
                     upgraded_from: None,
                     layout: Some(persistence::layout::Layout::default()),
                     circuit_use: Some(fresh_id()?),
@@ -7648,6 +7830,9 @@ impl Session {
             buses::INSPECT => {
                 self.inspect_buses(params)?;
             }
+            schematic::sheet_inspect::INSPECT_SHEET => {
+                self.sheet_query(params)?;
+            }
             hierarchy::CREATE_CHILD
             | hierarchy::PLACE_SHEET
             | hierarchy::RESIZE_SHEET
@@ -7747,6 +7932,10 @@ impl Session {
                 self.preview_split(params)?;
             }
             sheet_split::SPLIT => self.split_sheet(params)?,
+            sheet_split::PREVIEW_MERGE => {
+                self.preview_merge(params)?;
+            }
+            sheet_split::MERGE => self.merge_sheet(params)?,
             wire::cleanup::PREVIEW => {
                 self.preview_wire_cleanup(params)?;
             }
@@ -7845,6 +8034,9 @@ impl Session {
             }
             board::region::INSPECT_REGION => {
                 self.region_query(params)?;
+            }
+            board::via_nets::INSPECT_VIA_CONTACTS => {
+                self.inspect_via_contacts(params)?;
             }
             board::power::VOLTAGE_DROP => {
                 self.voltage_drop_query(params)?;
@@ -8772,6 +8964,29 @@ impl Session {
         input: &board::relations::RelationInput,
         allow_unchanged_arcs: bool,
     ) -> Result<board::relations::Prepared, CommandError> {
+        self.prepare_with_arc_policy_and_reconcile(project, input, allow_unchanged_arcs, Project::reconcile_nets)
+    }
+
+    /// Variant of [`Self::prepare_with`] that runs a caller-supplied net reconciliation step
+    /// (for example carrying relocated label anchors across a sheet merge).
+    fn prepare_with_reconcile(
+        &self,
+        project: Project,
+        input: &board::relations::RelationInput,
+        reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
+    ) -> Result<board::relations::Prepared, CommandError> {
+        self.prepare_with_arc_policy_and_reconcile(project, input, false, reconcile)
+    }
+
+    /// Shared preparation with both an unchanged-arc policy and a caller-supplied net
+    /// reconciliation step.
+    fn prepare_with_arc_policy_and_reconcile(
+        &self,
+        project: Project,
+        input: &board::relations::RelationInput,
+        allow_unchanged_arcs: bool,
+        reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
+    ) -> Result<board::relations::Prepared, CommandError> {
         use board::relations::{self, RelationStage};
         #[cfg(test)]
         relations::probes::hit(relations::probes::Op::Prepare(self.relation_stage));
@@ -8781,7 +8996,7 @@ impl Session {
             self.relation_stage,
             project,
             allow_unchanged_arcs,
-            Project::reconcile_nets,
+            reconcile,
         )?;
         let previous = self.project.as_deref().filter(|p| p.same_document(&project));
         let outer = self.relation_stage == RelationStage::Outer;
@@ -8829,6 +9044,55 @@ impl Session {
     /// without acquiring or accepting approval.
     fn change(&mut self, project: Project) -> Result<(), CommandError> {
         self.change_with_options(project, [], false)
+    }
+
+    /// Prepare a candidate with caller-supplied anchor relocations without publishing it.
+    /// Runs the same net reconciliation, relation finalization, snapshot size check, and
+    /// disclosure decision check that [`Self::change_with_relocated_anchors`] runs on Apply.
+    pub(crate) fn prepare_change_with_relocated_anchors(
+        &self,
+        project: Project,
+        relocated: &BTreeMap<nets::Anchor, nets::Anchor>,
+    ) -> Result<board::relations::Prepared, CommandError> {
+        let prepared = if relocated.is_empty() {
+            self.prepare_with(project, &board::relations::RelationInput::default())?
+        } else {
+            let reconcile = |candidate: &mut Project, before: Option<&Project>| candidate.reconcile_nets_with_anchors(before, relocated);
+            self.prepare_with_reconcile(project, &board::relations::RelationInput::default(), reconcile)?
+        };
+        prepared.disclosure.require_no_decisions()?;
+        Ok(prepared)
+    }
+
+    /// Publish or capture a candidate while carrying caller-supplied old-to-new anchor
+    /// relocations into net reconciliation. Inside a deferred sheet transaction, stash the
+    /// relocations so `apply_to_sheet` applies them when reconciling against the canonical project.
+    pub(crate) fn change_with_relocated_anchors(
+        &mut self,
+        project: Project,
+        relocated: BTreeMap<nets::Anchor, nets::Anchor>,
+    ) -> Result<(), CommandError> {
+        if self.defer_net_reconciliation {
+            self.change(project)?;
+            self.relocated_net_anchors = relocated;
+            return Ok(());
+        }
+        if let Some((input, prior)) = self.relation_capture.take() {
+            if prior.is_some() {
+                return Err(CommandError::InvalidParams("preview intent attempted more than one publication".into()));
+            }
+            let prepared = if relocated.is_empty() {
+                self.prepare_with(project, &input)?
+            } else {
+                let reconcile = |candidate: &mut Project, before: Option<&Project>| candidate.reconcile_nets_with_anchors(before, &relocated);
+                self.prepare_with_reconcile(project, &input, reconcile)?
+            };
+            self.relation_capture = Some((input, Some(prepared)));
+        } else {
+            let prepared = self.prepare_change_with_relocated_anchors(project, &relocated)?;
+            self.publish(prepared);
+        }
+        Ok(())
     }
 
     /// Carry validated native pose selections (including unchanged align anchors) to

@@ -64,8 +64,8 @@ impl Session {
 /// preview keeps its proposal and Apply token only in the session. Running ERC replaces only
 /// the session's runtime report. Sheet split and wire
 /// cleanup previews cache no proposal, and zone fill inspection starts no pour. The symbol
-/// overlap check only measures drawings in the open snapshot. The fabrication connectivity check
-/// only reads the package it is given.
+/// overlap check only measures drawings in the open snapshot, and sheet inspection only reads
+/// one sheet of it. The fabrication connectivity check only reads the package it is given.
 /// Library checks only report findings. Lifecycle lookup and inspection, and symbol definition reads, only read exact pinned or loaded content.
 /// Relation listing and the reference feature catalog only resolve the open board's relations and native
 /// features; relation previews, Apply and Cancel stay edit-only because they hold or spend a review token.
@@ -88,6 +88,7 @@ pub fn is_read_command(id: &str) -> bool {
             | parameters::RESOLVE
             | annotation::PREVIEW
             | sheet_split::PREVIEW
+            | sheet_split::PREVIEW_MERGE
             | crate::wire::cleanup::PREVIEW
             | netlist::EXPORT_NETLIST
             | netlist::COMPARE_NETLIST
@@ -102,6 +103,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::class_rules::ROUTE_RULES
             | board::replication::MATCH_BLOCK_TARGETS
             | board::region::INSPECT_REGION
+            | board::via_nets::INSPECT_VIA_CONTACTS
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
@@ -130,6 +132,7 @@ pub fn is_read_command(id: &str) -> bool {
             | nets::SHEET_OVERVIEW
             | crate::net_labels::bus::INSPECT
             | crate::buses::INSPECT
+            | crate::schematic::sheet_inspect::INSPECT_SHEET
             | nets::INSPECT_APPEARANCE
             | part_groups::INSPECT
             | part_groups::INSPECT_GROUPS
@@ -144,6 +147,7 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::RESOLVE_PART
             | sources::READ_SYMBOL
             | sources::PARSE_QUANTITY
+            | sources::COMPARE_PARTS
             | sources::PREVIEW_PIN_REMAP
             | sources::PREVIEW_PIN_TABLE
             | sources::CHECK_LAND_PATTERN_DEVIATION
