@@ -4,7 +4,7 @@ use super::super::{
 };
 use crate::{
     INITIALIZE_BOARD_SETUP, MAX_CENTER_NM, Session,
-    board::arc::{ArcTrack, Direction, SET_ARCS, UNSUPPORTED},
+    board::arc::{ArcTrack, Direction, SET_ARCS},
     error_codes::ErrorCode,
     persistence::{decode_documents, encode_documents},
     schematic::Point,
@@ -203,9 +203,9 @@ fn array_refuses_existing_via_capacity_and_shorts_atomically() {
     refuse(&mut s, &params, ErrorCode::InvalidParams, "would connect nets");
 }
 
-/// Net-class via size limits and unsupported circular copper refuse the entire array atomically.
+/// An undersized array is refused atomically. A valid array preserves disjoint arcs across Undo.
 #[test]
-fn array_refuses_net_class_via_size_and_unsupported_copper_atomically() {
+fn array_refuses_net_class_via_size_and_preserves_disjoint_arcs() {
     let mut s = routed_fixture();
     let (anchor, pad_center) = {
         let project = s.project().unwrap();
@@ -249,5 +249,10 @@ fn array_refuses_net_class_via_size_and_unsupported_copper_atomically() {
     s.apply(SET_ARCS, &json!({"board":view(&s).target.board,"expected_revision":s.revision(),"arcs":[arc]})).unwrap();
     let mut curved = request(&s);
     curved["origin"] = json!({"x_nm":-40_000_000,"y_nm":-40_000_000});
-    refuse(&mut s, &curved, ErrorCode::Unavailable, UNSUPPORTED);
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.execute(ADD_VIA_ARRAY, &curved).unwrap();
+    assert_eq!(view(&s).vias().len(), 8);
+    assert_eq!(view(&s).arc_tracks(), std::slice::from_ref(&arc));
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
