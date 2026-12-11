@@ -2156,6 +2156,16 @@ mod live {
                 entry["selected_hierarchy"] = json!(view.schematic.selected_hierarchy.map(|(kind, id)| json!({"kind": kind.name(), "id": kind.object_id(id)})));
                 if view.workspace == Workspace::Board && !view.auxiliary() {
                     entry["board"]["target"] = json!(view.board.target);
+                    // The armed routing tool, as `drawing_tool` names the drawing one: `track`
+                    // (Route › Track), `via`, `pair` (Route › Pair) or null.
+                    let tracks = &view.board.tracks;
+                    entry["board"]["route_tool"] = json!(if tracks.pair.tool {
+                        Some("pair")
+                    } else if tracks.via_tool {
+                        Some("via")
+                    } else {
+                        tracks.tool.then_some("track")
+                    });
                     entry["board"]["selected_straight_track"] = json!(view.board.target
                         .and_then(|target| app.session.project()?.board_view(target))
                         .and_then(|board| crate::board_clipboard::selected_straight_track(view, board)));

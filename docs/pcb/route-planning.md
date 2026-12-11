@@ -578,7 +578,10 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    status-bar message.
 2. The centerline starts midway between the two pad centres and follows the pointer in the
    single-track posture: a straight leg and a 45° leg, swapped with **/**. Click to fix the
-   vertices up to the pointer; **Backspace** removes the last one.
+   vertices up to the pointer; **Backspace** removes the last one. Free points snap to the
+   view's grid laid from that midpoint, not from the board origin, so a pair leaves pads whose
+   midpoint is off the grid in whole grid steps. A leg whose 45° or straight part would be
+   shorter than half the pair pitch runs without it; at end pads the fans take up that offset.
 3. Click a pad of the pair, other than the start pads, to finish on it and its partner (found by
    the same rule): the centerline ends at their midpoint and both tracks fan out to the pads.
    **Enter**, **End** or a double-click finishes at the fixed vertices without end pads.
@@ -600,6 +603,8 @@ This slice routes on the active layer only. Changing the active layer drops an u
 route with a message; vias and layer changes within a pair are a later slice. The tool and both
 fields are live MCP targets: `toolbar:Route:menu:Pair`, `routing_size:{view}:pair_width`,
 `routing_size:{view}:pair_gap` and the `canvas_menu:{view}:route_pair:…` rows.
+`inspect_editor` reports the armed routing tool of each PCB view as `board.route_tool`:
+`track`, `via`, `pair` or null.
 
 ## Measurement
 

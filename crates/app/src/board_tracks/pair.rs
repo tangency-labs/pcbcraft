@@ -15,6 +15,12 @@
 //! Clicking fixes the vertices up to the pointer; clicking a pad of the pair finishes on that
 //! pad and its partner, at their midpoint. Enter, End or a double-click finishes at the fixed
 //! vertices without end pads. Only the active copper layer is routed in this slice.
+//!
+//! **Grid.** Free centerline points snap to the view's grid laid from the start midpoint, not
+//! from the board origin, so a pair leaves pads whose midpoint is off the grid in whole grid
+//! steps. A leg whose 45° or straight part would be shorter than half the pair pitch runs
+//! without it: such a sliver cannot carry two offset tracks, and at the end pads their fans
+//! take up the small offset instead.
 use super::*;
 use pcbcraft_engine::board::track::{BoardPair, MAX_WIDTH_NM, MIN_WIDTH_NM, PairRole, ROUTE_PAIR, pair_for_membership};
 use serde_json::Value;
@@ -262,6 +268,51 @@ impl PairTool {
     }
 }
 
+/// The pointer's free centerline point: the nearest point of the view's snap grid laid from
+/// `origin`, the start pads' midpoint, so every leg from the start spans whole grid steps even
+/// when that midpoint is off the board grid. As for single-track routing, the exact pointer
+/// position is used with Ctrl held (`snap_to_grid` false), with snapping off, or when the grid
+/// point is more than [`GRID_SNAP_PX`] away on screen.
+fn pair_grid_target(pointer: Pos2, camera: &Camera, rect: Rect, origin: Point, snap_to_grid: bool) -> Point {
+    let free = camera.unsnapped(pointer, rect);
+    if !snap_to_grid || !camera.snap_enabled() {
+        return free;
+    }
+    let step = camera.snap_nm().max(1);
+    let snap = |value: i64, origin: i64| origin + ((value - origin) as f64 / step as f64).round() as i64 * step;
+    let grid = Point { x_nm: snap(free.x_nm, origin.x_nm), y_nm: snap(free.y_nm, origin.y_nm) };
+    if camera.screen(grid, rect).distance(pointer) <= GRID_SNAP_PX { grid } else { free }
+}
+
+/// Move `to` so the posture leg from `from` has no part shorter than `tolerance_nm`: a 45° part
+/// that short is dropped by moving `to` onto the straight line from `from`, and a straight part
+/// that short by moving it onto the 45° line. Otherwise, or when the leg is already a single
+/// straight or 45° segment, `to` is returned unchanged. `to` moves by less than `tolerance_nm`
+/// along one axis, so a near-miss of the start or end midpoint never becomes a sliver leg that
+/// reverses the centerline or is too short to offset.
+fn settled(from: Point, to: Point, tolerance_nm: i64) -> Point {
+    let (dx, dy) = (to.x_nm - from.x_nm, to.y_nm - from.y_nm);
+    let (adx, ady) = (dx.abs(), dy.abs());
+    if adx == 0 || ady == 0 || adx == ady {
+        return to;
+    }
+    let diagonal = adx.min(ady);
+    if diagonal < tolerance_nm {
+        return if adx > ady { Point { x_nm: to.x_nm, y_nm: from.y_nm } } else { Point { x_nm: from.x_nm, y_nm: to.y_nm } };
+    }
+    if adx.max(ady) - diagonal < tolerance_nm {
+        return Point { x_nm: from.x_nm + dx.signum() * diagonal, y_nm: from.y_nm + dy.signum() * diagonal };
+    }
+    to
+}
+
+/// The fixed vertices extended in the chosen posture to `to`, settled (see [`settled`]) against
+/// half the pair pitch `(width_nm + gap_nm) / 2`. The fixed vertices themselves are unchanged.
+fn centerline_to(points: &[Point], to: Point, diagonal_first: bool, (width_nm, gap_nm): (i64, i64)) -> Vec<Point> {
+    let to = points.last().map_or(to, |&last| settled(last, to, (width_nm + gap_nm) / 2));
+    extended(points, to, diagonal_first)
+}
+
 /// The squared distance between two board points, exact for any board coordinates.
 fn distance2(a: Point, b: Point) -> i128 {
     let (dx, dy) = (i128::from(a.x_nm - b.x_nm), i128::from(a.y_nm - b.y_nm));
@@ -339,10 +390,11 @@ fn start_ends(view: BoardView<'_>, layer: Uuid, hit: Hit) -> Result<(BoardPair, 
 }
 
 /// The target under the pointer: a pad of the pair other than the start pads ends the route on
-/// it and its partner; anything else is a grid point (Ctrl bypasses the grid). The error explains
+/// it and its partner; anything else is a point of the grid laid from the start midpoint (Ctrl
+/// bypasses the grid). The error explains
 /// a pair pad whose partner cannot be found, for a click to report.
 fn target_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, draft: &Draft, snap_to_grid: bool) -> (Target, Option<String>) {
-    let free = Target::Free(grid_target(pointer, camera, rect, snap_to_grid));
+    let free = Target::Free(pair_grid_target(pointer, camera, rect, draft.start.midpoint(), snap_to_grid));
     let Ok(layer) = Uuid::parse_str(&draft.layer) else { return (free, None) };
     let Some(hit) = pad_at(pointer, camera, rect, view, layer) else { return (free, None) };
     if draft.start.contains(&hit.pad.footprint, &hit.pad.number) {
@@ -356,10 +408,10 @@ fn target_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, dr
 }
 
 /// The `pcb.route_pair` parameters for the fixed centerline extended to `target` in the chosen
-/// posture, with end pads when the target is a pad pair. `None` while the centerline has a
-/// single point.
+/// posture (see [`centerline_to`]), with end pads when the target is a pad pair. `None` while
+/// the centerline has a single point.
 fn params(draft: &Draft, target: &Target, diagonal_first: bool, (width_nm, gap_nm): (i64, i64), board: Uuid, dry_run: bool) -> Option<Value> {
-    let centerline = extended(&draft.points, target.point(), diagonal_first);
+    let centerline = centerline_to(&draft.points, target.point(), diagonal_first, (width_nm, gap_nm));
     if centerline.len() < 2 {
         return None;
     }
@@ -544,9 +596,9 @@ pub(super) fn interact(
         Target::Free(at) => {
             // A click on a start pad, such as the second click of a double-click there, adds nothing.
             let on_start = pad_at(pointer, camera, rect, view, layer_id).is_some_and(|hit| draft.start.contains(&hit.pad.footprint, &hit.pad.number));
-            let diagonal_first = state.pair.diagonal_first;
+            let (diagonal_first, sizes) = (state.pair.diagonal_first, (state.pair.width_nm, state.pair.gap_nm));
             if let Some(draft) = state.pair.draft.as_mut().filter(|_| !on_start) {
-                draft.points = extended(&draft.points, at, diagonal_first);
+                draft.points = centerline_to(&draft.points, at, diagonal_first, sizes);
             }
             // A double-click right after the start, with nothing fixed yet, finishes nothing.
             if response.double_clicked() && state.pair.draft.as_ref().is_some_and(|draft| draft.points.len() > 1) {
@@ -632,7 +684,7 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
             }
         }
         let target = pair.target.as_ref().map_or_else(|| Target::Free(*draft.points.last().unwrap_or(&draft.start.midpoint())), Clone::clone);
-        let guide = extended(&draft.points, target.point(), pair.diagonal_first);
+        let guide = centerline_to(&draft.points, target.point(), pair.diagonal_first, (pair.width_nm, pair.gap_nm));
         for segment in guide.windows(2) {
             pcbcraft_chrome::board::airwire(painter, camera.screen(segment[0], rect), camera.screen(segment[1], rect));
         }
@@ -655,5 +707,50 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
         let snap_to_grid = !painter.ctx().input(|input| input.modifiers.ctrl);
         painter.ctx().set_cursor_icon(egui::CursorIcon::None);
         pcbcraft_chrome::cursor::track(painter, pointer, camera.screen(grid_target(pointer, camera, rect, snap_to_grid), rect), false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A point in whole nanometres.
+    fn p(x_nm: i64, y_nm: i64) -> Point {
+        Point { x_nm, y_nm }
+    }
+
+    /// A leg whose 45° or straight part is under the tolerance loses that part; a whole leg,
+    /// a single straight or 45° segment and a coincident point are unchanged.
+    #[test]
+    fn settled_drops_sliver_parts_of_a_leg() {
+        let from = p(0, 0);
+        assert_eq!(settled(from, p(30_000, -2_540_000), 225_000), p(0, -2_540_000), "a 30 µm sideways step runs straight");
+        assert_eq!(settled(from, p(-2_540_000, 30_000), 225_000), p(-2_540_000, 0));
+        assert_eq!(settled(from, p(1_000_000, -1_030_000), 225_000), p(1_000_000, -1_000_000), "a 30 µm straight step stays on the 45° line");
+        assert_eq!(settled(from, p(500_000, -2_540_000), 225_000), p(500_000, -2_540_000), "a real jog is kept");
+        for to in [p(0, -2_540_000), p(1_000_000, -1_000_000), from] {
+            assert_eq!(settled(from, to, 225_000), to);
+        }
+    }
+
+    /// GUI regression (#85): the start midpoint 37 µm off a 0.127 mm grid with a vertex clicked
+    /// on the board grid above it. The old construction left a 37 µm 45° sliver at that vertex,
+    /// so turning 90° to the right reversed the centerline. Settled, it runs straight up, then
+    /// right, and passes the command's turn check.
+    #[test]
+    fn a_near_miss_vertex_does_not_reverse_the_centerline() {
+        let start = p(37_000, 21_000);
+        let sizes = (200_000, 250_000);
+        let fixed = centerline_to(&[start], p(0, -2_519_000), false, sizes);
+        assert_eq!(fixed, vec![start, p(37_000, -2_519_000)]);
+        let line = centerline_to(&fixed, p(5_080_000, -2_519_000), false, sizes);
+        assert_eq!(line, vec![start, p(37_000, -2_519_000), p(5_080_000, -2_519_000)]);
+        for triple in line.windows(3) {
+            let (a, b) = (
+                (triple[1].x_nm - triple[0].x_nm, triple[1].y_nm - triple[0].y_nm),
+                (triple[2].x_nm - triple[1].x_nm, triple[2].y_nm - triple[1].y_nm),
+            );
+            assert!(a.0 * b.0 + a.1 * b.1 >= 0, "no turn sharper than 90°: {line:?}");
+        }
     }
 }
