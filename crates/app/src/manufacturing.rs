@@ -175,7 +175,11 @@ impl PcbApp {
                 pcbcraft_chrome::shell::status_bar(
                     ui,
                     |ui| {
-                        ui.label(pcbcraft_chrome::shell::dim(name));
+                        // A long name truncates first, so the message keeps room.
+                        ui.scope(|ui| {
+                            ui.set_max_width(ui.available_width() * 0.4);
+                            ui.label(pcbcraft_chrome::shell::dim(name));
+                        });
                         pcbcraft_chrome::shell::status_message(ui, self.message.as_deref(), self.file_notice.as_deref());
                     },
                     |_| {},
