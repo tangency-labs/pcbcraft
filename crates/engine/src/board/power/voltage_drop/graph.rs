@@ -280,6 +280,12 @@ impl Topology {
         &self.builder.reasons
     }
 
+    /// Geometry names (`footprint:pad`) of the net's pads, in name order. A pad name
+    /// shared by several lands of one footprint is listed once.
+    pub(crate) fn pad_names(&self) -> Vec<String> {
+        self.raw_pads().into_keys().collect()
+    }
+
     /// Pad nodes by geometry name before compaction.
     fn raw_pads(&self) -> BTreeMap<String, usize> {
         self.builder.nodes.iter().filter_map(|(key, node)| if let NodeKey::Pad(name) = key { Some((name.clone(), *node)) } else { None }).collect()
@@ -387,22 +393,71 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
 /// only [`Topology::zone_touched`] records their contacts. A net above
 /// [`MAX_NET_COPPER`] returns its pads, tracks and vias with no contacts.
 pub(crate) fn topology(view: BoardView<'_>, membership: usize, persistent_net: Option<Uuid>, include_zones: bool) -> Result<Topology, CommandError> {
-    let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
-    let fill = view.filled_zones().and_then(|result| result.ok());
+    topology_in(&BoardCopper::prepare(view)?, membership, persistent_net, include_zones)
+}
+
+/// Board-wide inputs of [`topology`], prepared once and shared by every net a request
+/// examines: the board geometry with its routed items, the zone fill, the authored copper by
+/// identity and each net membership's items. Building a net's topology from them costs that
+/// net's copper, not another pass over the board.
+pub(crate) struct BoardCopper<'a> {
+    view: BoardView<'a>,
+    geometry: BoardGeometry,
+    fill: Option<std::sync::Arc<crate::board::fill::Fill>>,
+    tracks: BTreeMap<Uuid, &'a Track>,
+    arcs: BTreeMap<Uuid, &'a ArcTrack>,
+    vias: BTreeMap<Uuid, &'a Via>,
+    /// Indices of the non-mechanical geometry items of each intended net membership, ascending.
+    by_membership: BTreeMap<usize, Vec<usize>>,
+}
+
+impl<'a> BoardCopper<'a> {
+    /// Build the board geometry and indexes once; refuses a board whose geometry is invalid.
+    pub(crate) fn prepare(view: BoardView<'a>) -> Result<Self, CommandError> {
+        #[cfg(test)]
+        PREPARED.with(|count| count.set(count.get() + 1));
+        let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
+        let mut by_membership: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (index, item) in geometry.items.iter().enumerate().filter(|(_, item)| !item.mechanical) {
+            for &net in &item.intended_nets {
+                by_membership.entry(net).or_default().push(index);
+            }
+        }
+        Ok(Self {
+            view,
+            fill: view.filled_zones().and_then(|result| result.ok()),
+            tracks: view.tracks().iter().map(|track| (track.id, track)).collect(),
+            arcs: view.arc_tracks().iter().map(|arc| (arc.id, arc)).collect(),
+            vias: view.vias().iter().map(|via| (via.id, via)).collect(),
+            geometry,
+            by_membership,
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Board-wide preparations on this thread, so tests can show a request prepares once.
+    pub(crate) static PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`topology`] of one net membership from inputs prepared by [`BoardCopper::prepare`].
+pub(crate) fn topology_in(
+    copper: &BoardCopper<'_>,
+    membership: usize,
+    persistent_net: Option<Uuid>,
+    include_zones: bool,
+) -> Result<Topology, CommandError> {
+    let BoardCopper { view, geometry, fill, tracks, arcs, vias, by_membership } = copper;
     let project = view.project();
     let mut builder = Builder { nodes: BTreeMap::new(), parent: Vec::new(), splits: BTreeMap::new(), refusals: Vec::new(), reasons: Vec::new() };
-
-    // Authored records by geometry name for widths, lengths and endpoints.
-    let tracks: BTreeMap<Uuid, &Track> = view.tracks().iter().map(|track| (track.id, track)).collect();
-    let arcs: BTreeMap<Uuid, &ArcTrack> = view.arc_tracks().iter().map(|arc| (arc.id, arc)).collect();
-    let vias: BTreeMap<Uuid, &Via> = view.vias().iter().map(|via| (via.id, via)).collect();
     let identity = |name: &str| name.parse::<Uuid>().map_err(|_| CommandError::InvalidParams("copper identity".into()));
 
     // The net's copper: items carrying the membership directly, plus every item a
     // same-net zone island touches, which the fill's contact lists name by index.
     let mut zone_joins: Vec<(&ZoneFill, usize, Vec<usize>)> = Vec::new();
     let mut zone_contacted: BTreeSet<usize> = BTreeSet::new();
-    if let Some(fill) = &fill {
+    if let Some(fill) = fill {
         for zone in &fill.zones {
             if persistent_net != Some(zone.net) {
                 continue;
@@ -424,15 +479,10 @@ pub(crate) fn topology(view: BoardView<'_>, membership: usize, persistent_net: O
         zone_joins.clear();
         zone_contacted.clear();
     }
-    let mut member_items: Vec<usize> = Vec::new();
-    for (index, item) in geometry.items.iter().enumerate() {
-        if item.mechanical {
-            continue;
-        }
-        if item.intended_nets.contains(&membership) || zone_contacted.contains(&index) {
-            member_items.push(index);
-        }
-    }
+    let mut member_items: Vec<usize> = by_membership.get(&membership).cloned().unwrap_or_default();
+    member_items.extend(zone_contacted.iter().copied().filter(|&index| geometry.items.get(index).is_some_and(|item| !item.mechanical)));
+    member_items.sort_unstable();
+    member_items.dedup();
 
     // Member tracks and vias with their own lengths and drills; these need no
     // contacts, so a capped net still reports them.
@@ -520,7 +570,7 @@ pub(crate) fn topology(view: BoardView<'_>, membership: usize, persistent_net: O
             if !left.contour.overlaps(&right.contour) {
                 continue;
             }
-            join_pair(&mut builder, &geometry, a, b, &tracks, &arcs)?;
+            join_pair(&mut builder, geometry, a, b, tracks, arcs)?;
         }
     }
 

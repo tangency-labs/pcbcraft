@@ -883,9 +883,10 @@ fn connected(view: BoardView<'_>, seeds: &BTreeSet<Uuid>) -> Result<BTreeSet<Uui
     Ok(copper.tracks.iter().chain(&copper.vias).filter(|(_, island)| islands.contains(island)).map(|(id, _)| *id).collect())
 }
 
-/// Whether the board has the two copper layers a through via needs.
+/// Whether the standalone Via tool can edit the board and has two copper layers.
 pub(super) fn can_place_via(view: BoardView<'_>) -> bool {
-    view.setup().is_some_and(|setup| setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).count() >= 2)
+    view.arc_tracks().is_empty()
+        && view.setup().is_some_and(|setup| setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).count() >= 2)
 }
 
 /// Snap to the nearest pad center, track end or via on any copper layer within reach of the
@@ -1157,6 +1158,8 @@ fn menu_anchor(response: &Response) -> Option<Pos2> {
 /// frame and ignored while input is disabled. `over_pad` gives actual pad copper priority for picks.
 /// Selection and connected copper selection honor `kinds`; routing uses the full board geometry.
 /// The route popup owns input through dismissal and uses its opening point for via placement.
+/// On an arc board the canvas gives input only to the Track tool. Delete is consumed without
+/// an edit even when an old straight-track selection is still present.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn interact(
     ui: &mut Ui,
@@ -1255,7 +1258,7 @@ pub(super) fn interact(
         out.consumed = true;
         return out;
     }
-    if delete && !state.selected.is_empty() {
+    if delete && view.arc_tracks().is_empty() && !state.selected.is_empty() {
         let (gone_vias, gone_tracks): (Vec<Uuid>, Vec<Uuid>) = state.selected.iter().partition(|id| vias.iter().any(|via| via.id == **id));
         let mut params = json!({"expected_revision":source.revision});
         if !gone_tracks.is_empty() {

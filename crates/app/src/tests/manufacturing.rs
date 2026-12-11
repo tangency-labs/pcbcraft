@@ -43,7 +43,7 @@ fn manufacturing_reviews_export_beside_pcb_and_preserves_project() {
     let revision = h.state().session.revision();
     let board = h.state().views.active.id();
     click_tab(&mut h, "Manufacture");
-    click(&mut h, "Configure fabrication outputs");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
     assert!(h.state().fabrication_exports.captured.is_none());
     click(&mut h, "Generate ZIP");
     let archive = &h.state().fabrication_exports.captured.as_ref().unwrap().1;
@@ -164,7 +164,7 @@ fn output_setup_is_shared_and_generates_only_the_saved_selection() {
     let revision = h.state().session.revision();
     click(&mut h, "Choose workspace");
     click(&mut h, "PCB Layout");
-    click(&mut h, "Configure fabrication outputs");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Board", "Output Setup");
     assert!(matches!(h.state().dialog, Dialog::OutputSetup(_)));
     click(&mut h, "Cancel");
     assert_eq!(h.state().session.revision(), revision);
@@ -172,7 +172,7 @@ fn output_setup_is_shared_and_generates_only_the_saved_selection() {
 
     click(&mut h, "Choose workspace");
     click(&mut h, "Open Manufacturing beside current view");
-    click(&mut h, "Configure fabrication outputs");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Package", "Output Setup");
     // Skip the only output requiring a closed board outline on this fixture.
     click(&mut h, "Clear layers");
     assert!(!h.get_by_label("Generate ZIP").accesskit_node().is_disabled(), "drill-only is a valid selection");
@@ -195,7 +195,7 @@ fn output_setup_is_shared_and_generates_only_the_saved_selection() {
     assert!(h.state().fabrication_exports.captured.is_none());
     let saved_revision = h.state().session.revision();
     click(&mut h, "Cancel");
-    click(&mut h, "Configure fabrication outputs");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Package", "Output Setup");
     h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
     h.run();
     click(&mut h, "Fabrication");

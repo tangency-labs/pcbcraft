@@ -89,8 +89,10 @@ stubs are listed, with `stub_total` and `stubs_omitted`.
   are not listed in `path`; they count in `totals`.
 - **Zones** have no routed length; see `ambiguous` above.
 
-Lengths are geometric: no propagation delay, skew or matching-group checks are
-computed yet. Straight track records in project inspection also carry
+Lengths are geometric: no propagation delay or skew is computed.
+[Length-matching groups](../formats/matching-groups.md#evaluating-groups) are
+evaluated by `pcb.matching_group_report`, which measures each member net as
+`path` here. Straight track records in project inspection also carry
 `length_nm`, so a caller can sum a selection without this command; see
 [board commands](../automation/board-commands.md#footprint-moves-and-dragged-tracks).
 

@@ -319,6 +319,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             }
             net_classes::RESOLVE => json!({"classes":[]}),
             board::matching_groups::INSPECT => json!({"board":board}),
+            board::matching_groups::report::REPORT => json!({"board":board}),
             nets::INSPECT_APPEARANCE => json!({"target":net}),
             nets::FIND_CLASS_CANDIDATES => json!({"pattern":"REV*"}),
             nets::intent::INSPECT => json!({"version":1,"target":{"kind":"net_class","project":project.id(),"class":class}}),
@@ -390,6 +391,18 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                     "metadata":{"name":"Box","license":"CC0-1.0","redistribution":"unknown","source":{"kind":"original","reference":"pcbcraft","locator":"tests"}}})
             }
             check::CHECK => json!({"documents":part_publication["documents"],"record":part_publication["record"]}),
+            board::via_nets::INSPECT_VIA_CONTACTS => {
+                // A read: this fixture has no vias, so both hosts give the same selection
+                // refusal, never a scope refusal. The successful clipped-contact inspection
+                // is in via_nets' tests.
+                let absent = Uuid::from_u128(0x949);
+                let params = json!({"board":board,"vias":[absent],"expected_revision":revision});
+                let expected = control.execute(id, &params).unwrap_err();
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             board::reference_check::CHECK => {
                 // A read: an absent track gives the same lookup failure on both hosts, never
                 // a scope refusal. The successful zone-fill check is in reference_check's tests.
