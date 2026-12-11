@@ -2130,7 +2130,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         .transpose()?;
     // Format 80 requires a driving relation; formats 85 and 82 accept one without requiring it.
     let has_driving = relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
-    if (driving_format && !has_driving) || (has_driving && !driving_format && !combined_island_area_format && !curved_vocabulary && !reference_format) {
+    if (driving_format && !has_driving) || (has_driving && !driving_format && !combined_island_area_format && !curved_vocabulary && !reference_format)
+    {
         return Err("board.json: driving relations require board format 80, 82, 83, 84, 85 or 86, and format 80 requires a driving relation".into());
     }
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
@@ -2529,7 +2530,9 @@ fn decode_zone(
     if let Some(limit) = policy.options.min_unconnected_island_area_nm2
         && (!supports_island_area || limit == 0)
     {
-        return Err("board.json: min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85 or 86 and must be omitted when 0".into());
+        return Err(
+            "board.json: min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85 or 86 and must be omitted when 0".into()
+        );
     }
     if policy.options.min_width_nm.is_some_and(|width| !supports_min_width || width == 0) {
         return Err("board.json: a zone minimum width requires board format 69, 75, 80 or 82–86 and must be omitted when 0".into());
@@ -4115,7 +4118,13 @@ impl BoardSizeCheck {
                 SIZE_HEADER => {
                     let checks = &self.checks;
                     let format = *self.format.get_or_insert_with(|| {
-                        board_write_format(board, checks.has_stitch_groups, checks.has_via_protection, || checks.placement_format, || checks.drawing_format)
+                        board_write_format(
+                            board,
+                            checks.has_stitch_groups,
+                            checks.has_via_protection,
+                            || checks.placement_format,
+                            || checks.drawing_format,
+                        )
                     });
                     let done = self.header.step(&mut self.bytes, project, format)?;
                     self.unit(&mut budget);

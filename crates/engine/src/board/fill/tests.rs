@@ -1632,12 +1632,7 @@ fn unconnected_island_area_limit_with_a_multi_layer_zone_selects_format_81() {
         documents.insert(path.clone(), text(&both).replacen("\"format\": \"pcbcraft-board/81\"", &format!("\"format\": \"{to}\""), 1).into_bytes());
         documents
     };
-    assert!(
-        decode_documents(&with_header("pcbcraft-board/73"))
-            .err()
-            .unwrap()
-            .contains("a zone layers list requires board format 70, 75 or 79–86")
-    );
+    assert!(decode_documents(&with_header("pcbcraft-board/73")).err().unwrap().contains("a zone layers list requires board format 70, 75 or 79–86"));
     assert!(
         decode_documents(&with_header("pcbcraft-board/70"))
             .err()
@@ -1752,7 +1747,9 @@ fn minimum_width_with_an_unconnected_island_area_limit_selects_format_82() {
     assert_eq!(reopened.board.zones[0].layers, layers);
     assert_eq!(encode_documents(reopened).unwrap(), layered);
     assert!(with_header(&layered, "pcbcraft-board/81").contains("minimum width requires board format 69, 75, 80 or 82–86"));
-    assert!(with_header(&layered, "pcbcraft-board/75").contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85 or 86"));
+    assert!(
+        with_header(&layered, "pcbcraft-board/75").contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85 or 86")
+    );
     set_zone_options(&mut s, limited.clone()).unwrap();
     assert_eq!(format(&save(&s)), "pcbcraft-board/81");
     s.apply("edit.undo", &json!(null)).unwrap();
