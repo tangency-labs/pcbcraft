@@ -5279,3 +5279,45 @@ fn describe_commands_marks_read_only_refusals_and_matches_describe_command() {
         }
     }
 }
+
+#[test]
+fn preview_pin_table_composed_number_and_guessed_columns_over_mcp() {
+    let mut s = server();
+    let initial = body(&call(&mut s, "execute", json!({"command":"project.new","params":{}})));
+    let tsv = "Conn\tPin\tName\tBank\nA\t1\tGND\t0\nA\t2\tIO_1\t3\nB\t1\tGND\t0\n";
+
+    let auto = call(&mut s, "execute", json!({"command": "library.preview_pin_table", "params": {"text": tsv, "has_header": true}}));
+    assert_ne!(auto["isError"], true, "{auto}");
+    let auto_body = body(&auto);
+    assert_eq!(auto_body["mapping"]["unit"], Value::Null);
+    assert_eq!(
+        auto_body["guessed_columns"],
+        json!({
+            "number": {"column": 1, "header": "Pin"},
+            "name": {"column": 2, "header": "Name"},
+        })
+    );
+
+    let composed = call(
+        &mut s,
+        "execute",
+        json!({
+            "command": "library.preview_pin_table",
+            "params": {
+                "text": tsv,
+                "has_header": true,
+                "mapping": {"number": [0, 1], "number_separator": "-", "name": 2}
+            }
+        }),
+    );
+    assert_ne!(composed["isError"], true, "{composed}");
+    let composed_body = body(&composed);
+    assert_eq!(composed_body["can_accept"], true);
+    assert_eq!(composed_body["findings"], json!([]));
+    assert_eq!(composed_body["guessed_columns"], json!({}));
+    assert_eq!(composed_body["mapping"]["number"], json!([0, 1]));
+    assert_eq!(composed_body["mapping"]["number_separator"], "-");
+    assert_eq!(composed_body["rows"][0]["number"], "A-1");
+    assert_eq!(composed_body["rows"][2]["number"], "B-1");
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), initial);
+}
