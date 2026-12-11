@@ -1430,7 +1430,8 @@ than the new route, contain locked copper, or contain an internal via with an
 explicit net assignment (including board-local net assignments) or a test-point
 mark, or a segment whose board-local net no pad, via or new copper on the same
 island also carries (every such old segment is kept, so the island never loses
-that net). Locked
+that net), or copper that touches a copper pour of the same net (or of a net
+that cannot be confirmed), since the pour may connect it to other pads. Locked
 copper is reported in place of the wider-path reason when a path has both.
 Previewing loop removals without changing the board requires both
 `remove_loops: true` and `dry_run: true`, with `replacements` and `via_moves`

@@ -372,6 +372,114 @@ fn multi_layer_loop_removes_redundant_old_vias_and_respects_via_locks() {
     assert_eq!(all_vias(&s), old_vias);
 }
 
+/// Build an old Front-Back-Front route between the first two ACCEPTED pads, flip the third
+/// ACCEPTED pad's footprint to Back, and draw a Back pour of the net named by `pour_net` (the
+/// route's own net when `None`) that touches the old Back leg and the remote Back pad.
+/// Returns the session, front layer, the two route pads, and the old track and via IDs.
+fn pour_fed_remote_pad_board(pour_net: Option<&str>) -> (Session, Uuid, Point, Point, Vec<Uuid>, Vec<Uuid>) {
+    let mut s = tests::routed_fixture();
+    let layers = tests::copper_layers(&s);
+    let (front, back) = (layers[0], layers[1]);
+    let pads = accepted_pads(&s);
+    let (a, b, remote) = (pads[0], pads[1], pads[2]);
+
+    // The third ACCEPTED pad's footprint moves to Back in place, so it is reachable only on Back.
+    let footprint = tests::view(&s).footprints().find(|fp| fp.pads.iter().any(|pad| pad.center == remote)).unwrap();
+    let (footprint, position) = (footprint.id.clone(), footprint.position);
+    s.apply(
+        crate::SET_FOOTPRINT_TRANSFORM,
+        &json!({"board":board(&s),"footprint":footprint,"x_nm":position.x_nm,"y_nm":position.y_nm,"rotation":0,"side":"back",
+        "expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let remote = tests::view(&s)
+        .footprints()
+        .filter(|fp| fp.id == footprint)
+        .flat_map(|fp| fp.pads.into_iter())
+        .find(|pad| pad.net.as_deref() == Some("ACCEPTED"))
+        .unwrap()
+        .center;
+
+    // Old route: Front from a, Back along y = 6 mm, Front down to b.
+    s.apply(
+        ADD_TRACKS,
+        &json!({
+            "board": board(&s),
+            "layer": front,
+            "width_nm": DEFAULT_WIDTH_NM,
+            "points": detour(a, b, 6 * MM),
+            "layer_changes": [{"at": 1, "layer": back}, {"at": 2, "layer": front}],
+            "via_diameter_nm": DEFAULT_VIA_DIAMETER_NM,
+            "via_drill_nm": DEFAULT_VIA_DRILL_NM,
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    let old_tracks = all_tracks(&s);
+    let old_vias = all_vias(&s);
+    assert_eq!((old_tracks.len(), old_vias.len()), (3, 2));
+
+    // An L-shaped Back pour: a bar over the old Back leg, and a leg down onto the remote pad.
+    let route_net = tests::view(&s).copper_nets().unwrap()[&old_vias[0]].clone();
+    let net_name = pour_net.unwrap_or(route_net.as_str()).to_owned();
+    let anchor = s.project().unwrap().inspect_net_registry().unwrap()["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"].as_str() == Some(net_name.as_str()))
+        .map(|row| row["anchor"].clone())
+        .unwrap();
+    let (left, mid, right) = (a.x_nm + 2 * MM, remote.x_nm - MM / 4, remote.x_nm + MM / 4);
+    let bottom = remote.y_nm - MM / 4;
+    s.apply(
+        crate::board::zones::ADD_ZONE,
+        &json!({"board":board(&s),"layer":back,"target":{"kind":"derived","anchor":anchor},
+        "points":[at(left, 5 * MM), at(mid, 5 * MM), at(mid, bottom), at(right, bottom), at(right, 7 * MM), at(left, 7 * MM)],
+        "expected_revision":s.revision()}),
+    )
+    .unwrap();
+    (s, front, a, b, old_tracks, old_vias)
+}
+
+/// A Front-only bypass keeps the route's own endpoints, but the old Back leg and vias feed a
+/// remote Back pad through a same-net pour. Preview and apply keep that copper and list it.
+#[test]
+fn same_net_pour_feeding_a_remote_pad_keeps_the_old_route() {
+    let (mut s, front, a, b, old_tracks, old_vias) = pour_fed_remote_pad_board(None);
+    let revision = s.revision();
+    let preview = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, -4 * MM), true);
+    assert_eq!(s.revision(), revision, "a preview changes nothing");
+    for report in [preview, reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, -4 * MM), false)] {
+        assert_eq!(report["changed"], false);
+        assert_eq!(report["removed_tracks"], json!([]));
+        assert_eq!(report["removed_vias"], json!([]));
+        let kept: BTreeSet<Uuid> = serde_json::from_value(report["kept_locked"].clone()).unwrap();
+        assert!(old_vias.iter().all(|via| kept.contains(via)), "both pour-touching vias are reported: {kept:?}");
+        assert!(kept.iter().all(|id| old_tracks.contains(id) || old_vias.contains(id)), "only old copper is reported");
+    }
+    let tracks = all_tracks(&s);
+    assert!(old_tracks.iter().all(|track| tracks.contains(track)), "the old route stays");
+    assert_eq!(all_vias(&s), old_vias);
+}
+
+/// Control: the same pour on another net cannot join the old route to anything, so the
+/// ordinary bypass still removes the old route and its vias.
+#[test]
+fn other_net_pour_does_not_keep_the_old_route() {
+    let other = tests::view(&tests::routed_fixture())
+        .footprints()
+        .flat_map(|fp| fp.pads.into_iter())
+        .find_map(|pad| pad.net.filter(|net| net != "ACCEPTED"))
+        .unwrap();
+    let (mut s, front, a, b, old_tracks, old_vias) = pour_fed_remote_pad_board(Some(other.as_str()));
+    let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, -4 * MM), false);
+    assert_eq!(report["changed"], true);
+    assert_eq!(report["removed_tracks"], json!(old_tracks));
+    assert_eq!(report["removed_vias"], json!(old_vias));
+    assert_eq!(report["kept_locked"], json!([]));
+    assert!(all_vias(&s).is_empty());
+}
+
 /// An unlocked via with an explicit net assignment protects its old chain and is reported in `kept_locked`.
 #[test]
 fn unlocked_via_with_explicit_net_assignment_is_kept_and_reported() {

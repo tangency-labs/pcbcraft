@@ -5,8 +5,10 @@
 //! the same undo step while keeping pad connectivity and copper outside the cycle intact.
 //!
 //! Old paths wider than the new route, containing locked copper, a segment holding the
-//! island's only board-local net assignment, or an internal via with an explicit net
-//! assignment or a test-point mark are kept and reported in the result. Locks take
+//! island's only board-local net assignment, copper touching a copper pour that may carry the
+//! island's net, or an internal via with an explicit net assignment or a test-point mark are
+//! kept and reported in the result. Pours are kept out of the cleanup graph, so copper that a
+//! pour may join to other copper is never deleted. Locks take
 //! precedence: a wider path that also holds protected copper is reported in `kept_locked`
 //! only. Removals that would disconnect any surviving item are cancelled for the island.
 use super::*;
@@ -14,7 +16,9 @@ use crate::board::{
     local_nets::LocalNets,
     pad_groups::{DirectPadTies, allows_direct_pad_tie},
     work::yield_unit,
+    zones::Zone,
 };
+use pcbcraft_geometry::planar::Regions;
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, btree_map::Entry},
@@ -51,8 +55,9 @@ pub struct LoopRemovalReport {
     /// Old loop track segments kept because the new route is narrower and the path holds no
     /// locked or protected copper (those paths are reported in `kept_locked` only), in UUID order.
     pub kept_narrower: Vec<Uuid>,
-    /// Old loop copper kept by locks, authored via assignments, test-point marks or an island's
-    /// only board-local track assignment, in UUID order.
+    /// Old loop copper kept by locks, authored via assignments, test-point marks, an island's
+    /// only board-local track assignment, or contact with a copper pour that may carry the
+    /// island's net, in UUID order.
     pub kept_locked: Vec<Uuid>,
 }
 
@@ -163,6 +168,7 @@ async fn remove_redundant_loops_async(
     let mut kept_narrower = BTreeSet::new();
     let mut kept_locked = BTreeSet::new();
     let mut member_steps = 0usize;
+    let mut pours = PourScan::new(candidate.board.zones.len());
 
     for island in &members {
         member_steps = member_steps.saturating_add(1);
@@ -218,6 +224,7 @@ async fn remove_redundant_loops_async(
             continue;
         }
 
+        let pour_items = pours.old_items_in_pours_async(&candidate, &lands, &island_lands, &island_tracks, &island_vias, &added).await;
         let ctx = IslandContext {
             lands: &lands,
             tracks: &candidate.board.tracks,
@@ -230,6 +237,7 @@ async fn remove_redundant_loops_async(
             island_vias: &island_vias,
             added_tracks: &added_tracks,
             added_vias: &added_vias,
+            pour_items: &pour_items,
             new_width_nm,
         };
         let outcome = ctx.solve_async().await?;
@@ -565,6 +573,129 @@ impl ContactGraph {
     }
 }
 
+/// Zone outlines and the accepted-net map, built on first use and shared by every island of
+/// one loop-removal run.
+///
+/// The cleanup graph holds only pads, tracks and vias. A copper pour can join old copper to
+/// copper that graph does not reach (for example a remote back-layer pad fed through a
+/// same-net pour), so removing that copper could disconnect it even when the new route keeps
+/// the route's own endpoints. Old copper that touches a pour outline is therefore kept unless
+/// the pour provably belongs to another net. The authored outline is used rather than the
+/// current fill: every fill lies inside its outline, and the refill after this edit may reach
+/// copper that a stale or disabled fill does not.
+struct PourScan {
+    /// Outline material per zone, built on first use; a build error counts as touching.
+    outlines: Vec<Option<Result<Regions, String>>>,
+    /// Accepted membership index to persistent net, built on first use; `None` inside when the
+    /// map is unavailable, which leaves every island's net unknown.
+    memberships: Option<Option<BTreeMap<usize, Option<Uuid>>>>,
+}
+
+impl PourScan {
+    fn new(zones: usize) -> Self {
+        Self { outlines: (0..zones).map(|_| None).collect(), memberships: None }
+    }
+
+    /// Old (not `added`) island tracks and vias whose copper touches the outline of a zone that
+    /// may carry this island's net. A track is checked against zones on its own layer; a via
+    /// against every zone. A zone is skipped only when the island's net is known and differs
+    /// from the zone's net; an outline or contact error counts as touching. Yields every
+    /// [`WORK_CHUNK`] item-zone checks; a board without zones returns at once.
+    async fn old_items_in_pours_async(
+        &mut self,
+        project: &Project,
+        lands: &[Land],
+        island_lands: &[usize],
+        island_tracks: &[usize],
+        island_vias: &[usize],
+        added: &BTreeSet<Uuid>,
+    ) -> BTreeSet<Uuid> {
+        let mut touching = BTreeSet::new();
+        let zones = &project.board.zones;
+        if zones.is_empty() {
+            return touching;
+        }
+        let tracks = island_tracks
+            .iter()
+            .filter_map(|&ti| project.board.tracks.get(ti))
+            .map(|track| (track.id, Some(track.layer), PadContour::capsule(track.start, track.end, track.width_nm as f64 / 2.)));
+        let vias = island_vias
+            .iter()
+            .filter_map(|&vi| project.board.vias.get(vi))
+            .map(|via| (via.id, None, PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.)));
+        let mut island_net: Option<Option<Uuid>> = None;
+        let mut steps = 0usize;
+        for (id, layer, contour) in tracks.chain(vias) {
+            steps = steps.saturating_add(1);
+            if steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            if added.contains(&id) {
+                continue;
+            }
+            let bounds = contour.bounds();
+            for (index, zone) in zones.iter().enumerate() {
+                steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                if layer.is_some_and(|layer| !zone.on_layer(layer)) || !self.touches(index, zone, &contour, bounds) {
+                    continue;
+                }
+                let net = match island_net {
+                    Some(net) => net,
+                    None => *island_net.insert(self.island_net_async(project, lands, island_lands).await),
+                };
+                if net.is_none_or(|net| net == zone.net) {
+                    touching.insert(id);
+                    break;
+                }
+            }
+        }
+        touching
+    }
+
+    /// Whether `contour` meets the outline of zone `index`; any geometry error counts as contact.
+    fn touches(&mut self, index: usize, zone: &Zone, contour: &PadContour, bounds: [f64; 4]) -> bool {
+        let Some(slot) = self.outlines.get_mut(index) else { return true };
+        match slot.get_or_insert_with(|| crate::board::fill::zone_material(zone)) {
+            Ok(outline) => match outline.may_intersect_box(bounds) {
+                Ok(false) => false,
+                Ok(true) => crate::board::fill::intersects_copper(outline, contour, 0).unwrap_or(true),
+                Err(_) => true,
+            },
+            Err(_) => true,
+        }
+    }
+
+    /// The island's persistent net when every accepted pad membership on it maps to one known
+    /// net; `None` (unknown) when the map is unavailable, a membership has no persistent net,
+    /// or two pads disagree. Pads without an accepted membership are ignored. Yields every
+    /// [`WORK_CHUNK`] pads.
+    async fn island_net_async(&mut self, project: &Project, lands: &[Land], island_lands: &[usize]) -> Option<Uuid> {
+        let memberships = self
+            .memberships
+            .get_or_insert_with(|| {
+                project
+                    .board_target()
+                    .and_then(|target| project.board_view(target))
+                    .and_then(|view| crate::board::fill::persistent_memberships(view).ok())
+            })
+            .as_ref()?;
+        let mut net = None;
+        for (step, member) in island_lands.iter().filter_map(|&land| lands.get(land)?.role_membership).enumerate() {
+            if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            let id = memberships.get(&member).copied().flatten()?;
+            if net.replace(id).is_some_and(|previous| previous != id) {
+                return None;
+            }
+        }
+        net
+    }
+}
+
 /// Borrowed board data and island membership for one loop-removal solve.
 struct IslandContext<'a> {
     lands: &'a [Land],
@@ -579,6 +710,9 @@ struct IslandContext<'a> {
     island_vias: &'a [usize],
     added_tracks: &'a BTreeSet<Uuid>,
     added_vias: &'a BTreeSet<Uuid>,
+    /// Old island tracks and vias that touch an authored copper pour which may carry this
+    /// island's net; see [`PourScan::old_items_in_pours_async`].
+    pour_items: &'a BTreeSet<Uuid>,
     new_width_nm: i64,
 }
 
@@ -1944,21 +2078,28 @@ impl IslandContext<'_> {
         }
     }
 
-    /// Whether an old track must stay: it is locked, or it holds a board-local net assignment
+    /// Whether an old track must stay: it is locked, it touches a copper pour that may carry
+    /// the island's net (the pour can join it to copper the pad/track/via graph does not see),
+    /// or it holds a board-local net assignment
     /// that no surviving pad, via or added copper on this island carries, so deleting it could
     /// erase the island's only `board.local_nets` membership (finalization drops the row of a
     /// deleted object and does not move it to replacement copper).
     fn is_protected_track(&self, track: &Track) -> bool {
-        track.locked || self.local_nets.copper(track.id).is_some_and(|member| !self.safe_local_nets.contains(&member))
+        track.locked
+            || self.pour_items.contains(&track.id)
+            || self.local_nets.copper(track.id).is_some_and(|member| !self.safe_local_nets.contains(&member))
     }
 
     /// Whether an old via carries a lock, explicit net assignment (including board-local nets)
-    /// or test-point mark.
+    /// or test-point mark, or touches a copper pour that may carry the island's net.
     fn is_protected_via(&self, local_vi: usize) -> bool {
-        self.island_vias
-            .get(local_vi)
-            .and_then(|&vi| self.vias.get(vi))
-            .is_some_and(|via| via.locked || via.net_assignment.is_some() || self.local_nets.copper(via.id).is_some() || !via.test_points.is_empty())
+        self.island_vias.get(local_vi).and_then(|&vi| self.vias.get(vi)).is_some_and(|via| {
+            via.locked
+                || self.pour_items.contains(&via.id)
+                || via.net_assignment.is_some()
+                || self.local_nets.copper(via.id).is_some()
+                || !via.test_points.is_empty()
+        })
     }
 
     /// Record all tracks and internal vias of one removed old chain in `outcome`.

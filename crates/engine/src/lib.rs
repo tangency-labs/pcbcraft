@@ -3734,7 +3734,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "remove_loops",
                 required: false,
-                summary: "Remove redundant old loop segments in the same undo step; keep wider paths, locked copper, and paths with internal vias that have an explicit net assignment (including board-local nets) or a test-point mark; omit `replacements` and `via_moves` (including empty arrays) when true",
+                summary: "Remove redundant old loop segments in the same undo step; keep wider paths, locked copper, copper touching a pour that may carry the island's net, and paths with internal vias that have an explicit net assignment (including board-local nets) or a test-point mark; omit `replacements` and `via_moves` (including empty arrays) when true",
                 kind: ParamKind::Flag,
             },
             Param {
@@ -6793,7 +6793,10 @@ impl Session {
     /// dry run adds `"dry_run": true`. `schematic.draw_wire` adds `wire_changes`. Creating board
     /// commands include the identities they created (see [`Self::create_with_ids`]). Wire cleanup
     /// also returns `wire_cleanup.obstructed` and `wire_cleanup.skipped_locked_wires`. `schematic.place_part`
-    /// adds `placed_part` (see [`Self::placed_part`]). Every other command returns the revision from
+    /// adds `placed_part` (see [`Self::placed_part`]). `pcb.add_tracks` with `remove_loops` or
+    /// `dry_run` set to `true` returns the revision plus `loop_removal`: an applied edit also
+    /// returns the published `track_ids`, `via_ids` and `replacement_track_ids`, while a preview
+    /// publishes nothing and returns no created IDs. Every other command returns the revision from
     /// [`Self::apply`]. Scope and stale-revision refusals come first, as in `execute`.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
         if id == ADD_TRACKS

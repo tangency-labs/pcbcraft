@@ -257,7 +257,10 @@ is not listed as kept. Old paths wider than the new route are kept and listed in
 (including board-local net assignments) or a test-point mark protect the old
 path and are listed in `kept_locked`. So is an old segment whose board-local
 net assignment no pad, via or new copper on the same island also carries, so
-the island never loses its only board-local net. The lock takes precedence: a
+the island never loses its only board-local net. So is old copper that touches
+the outline of a copper pour (filled or not) whose net is the island's net or
+cannot be confirmed to differ: the pour may join that copper to pads the route
+does not reach, such as a remote pad on the pour's layer. The lock takes precedence: a
 wider old path that also holds locked or protected copper is kept, with only
 those IDs listed in `kept_locked` and nothing listed in `kept_narrower`. If
 removing the planned paths would disconnect any surviving pad, via or
