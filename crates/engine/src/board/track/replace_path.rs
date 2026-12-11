@@ -230,6 +230,7 @@ struct Probe {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Tracks,
+    Arcs,
     Vias,
     Lands,
     /// Other layer groups of touched pads, which a path on another layer may keep.
@@ -241,14 +242,14 @@ enum Stage {
 }
 
 /// A budgeted check that the new path keeps every pad, track and via the run touched, by the
-/// island builder's own layer and contact tests. It scans the source board's tracks, vias and
+/// island builder's own layer and contact tests. It scans the source board's straight and
+/// circular tracks, vias and
 /// projected lands in order; each item is one unit of work, plus one per exact shape test, and
 /// only the run segments whose boxes meet an item are tested, through a bounds index. Those
 /// tests and the final scan for a lost contact resume across steps, so one step does about its
 /// budget of work however many segments an item meets. The new path's side shares the budget.
 /// The run's own segments are excluded. Zone fills are not islands here and are left to refill
-/// and DRC. Boards with arc tracks never reach this check:
-/// copper preparation refuses them first.
+/// and DRC. Circular source tracks use their analytic contour in the same budgeted scan.
 pub(super) struct ContactCheck {
     run: BTreeSet<Uuid>,
     run_layer: Uuid,
@@ -369,6 +370,11 @@ impl ContactCheck {
                     Some(track) if track.layer == self.run_layer && !self.run.contains(&track.id) => {
                         self.consider(Subject::Track(track.id, PadContour::capsule(track.start, track.end, track.width_nm as f64 / 2.)))
                     }
+                    Some(_) => 1,
+                    None => self.advance(Stage::Arcs),
+                },
+                Stage::Arcs => match view.arc_tracks().get(index) {
+                    Some(arc) if arc.layer == self.run_layer => self.consider(Subject::Track(arc.id, PadContour::circular(arc)?)),
                     Some(_) => 1,
                     None => self.advance(Stage::Vias),
                 },

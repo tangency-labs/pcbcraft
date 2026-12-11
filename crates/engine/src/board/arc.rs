@@ -319,7 +319,7 @@ impl<'a> BoardView<'a> {
         if self.arc_tracks().is_empty() { Ok(()) } else { Err(UNSUPPORTED.into()) }
     }
     /// Refuse incomplete conductive results while teardrop intents are present.
-    pub(super) fn require_no_teardrops(self) -> Result<(), String> {
+    pub fn require_no_teardrops(self) -> Result<(), String> {
         if self.teardrops().is_empty() { Ok(()) } else { Err(super::teardrop::UNSUPPORTED.into()) }
     }
 }

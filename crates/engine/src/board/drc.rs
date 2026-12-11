@@ -1455,6 +1455,11 @@ fn outline_anchors(contour: &Contour) -> impl Iterator<Item = Point> + '_ {
 }
 
 impl Outline {
+    /// Boundary intersections make an individual drawing unsuitable as a circular routing guide.
+    pub(super) fn ambiguous_drawing(&self, drawing: Uuid) -> bool {
+        self.ambiguous.iter().any(|(_, drawings)| drawings.contains(&drawing))
+    }
+
     /// Closed outlines constrain copper placement and enforce the effective edge clearance.
     pub(super) fn allows_copper(&self, contour: &Contour, clearance_nm: i64) -> bool {
         if self.cutout_error.is_some() {

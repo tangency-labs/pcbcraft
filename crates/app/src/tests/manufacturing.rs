@@ -266,3 +266,97 @@ fn a_disabled_status_message_still_shows_its_full_text_on_hover() {
     h.run();
     assert_eq!(h.query_all_by_label(TEXT).count(), 2, "label plus its hover text");
 }
+
+/// A two-layer board with the harness part placed, an added "Assembly notes" User layer with
+/// one note line on it and, when `outline` is set, a closed Board Outline. Returns the notes layer.
+fn assembly_drawing_board(h: &mut Harness<'_, PcbApp>, outline: bool) -> uuid::Uuid {
+    let at = |x_nm: i64, y_nm: i64| json!({"x_nm": x_nm, "y_nm": y_nm});
+    let session = &mut h.state_mut().session;
+    let revision = session.revision();
+    session
+        .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}))
+        .unwrap();
+    let view = |session: &pcbcraft_engine::Session| {
+        let project = session.project().unwrap();
+        project.board_view(project.board_target().unwrap()).unwrap().layers()
+    };
+    let setup = {
+        let project = session.project().unwrap();
+        let board = project.board_view(project.board_target().unwrap()).unwrap();
+        board.setup().unwrap().with_added_technical_layer("Assembly notes".into(), pcbcraft_engine::board::setup::LayerPurpose::User, None).unwrap()
+    };
+    let revision = session.revision();
+    session.apply(pcbcraft_engine::SET_BOARD_SETUP, &json!({"setup":setup,"resolve_existing_footprints":true,"expected_revision":revision})).unwrap();
+    let layers = view(session);
+    let notes = layers.iter().find(|layer| layer.name == "Assembly notes").unwrap().id;
+    let revision = session.revision();
+    session
+        .apply(
+            pcbcraft_engine::ADD_DRAWING,
+            &json!({"layer":notes,"points":[at(-3_000_000,2_000_000),at(3_000_000,2_000_000)],"closed":false,"stroke_nm":150_000,"expected_revision":revision}),
+        )
+        .unwrap();
+    if outline {
+        let outline = layers.iter().find(|layer| layer.name == "Board Outline").unwrap().id;
+        let revision = session.revision();
+        session.apply(pcbcraft_engine::ADD_DRAWING, &json!({
+            "layer": outline, "points": [at(-4_000_000, -3_000_000), at(4_000_000, -3_000_000), at(4_000_000, 3_000_000), at(-4_000_000, 3_000_000)],
+            "closed": true, "expected_revision": revision,
+        })).unwrap();
+    }
+    h.run();
+    notes
+}
+
+/// Output Setup offers the assembly drawing beside Gerber and drill. It gives the same PDF as
+/// the `pcb.export_assembly_drawing` command MCP uses, with the chosen notes layer, and hands
+/// the PDF to the export slot without editing the project.
+#[test]
+fn output_setup_generates_the_assembly_drawing_with_the_chosen_notes_layer() {
+    use base64::Engine as _;
+    let mut h = board_harness();
+    let notes = assembly_drawing_board(&mut h, true);
+    let drawing = pcbcraft_engine::board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING;
+    let pdf = |reply: Value| base64::engine::general_purpose::STANDARD.decode(reply["file"]["contents"].as_str().unwrap()).unwrap();
+    let with_notes = pdf(h.state_mut().session.execute(drawing, &json!({"notes_layer":notes})).unwrap());
+    let without_notes = pdf(h.state_mut().session.execute(drawing, &json!({})).unwrap());
+    assert_ne!(with_notes, without_notes, "the fixture's note line changes the PDF");
+    let before = pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    assert!(h.query_by_label("Assembly drawing").is_some(), "the output is listed next to Gerber and drill");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Notes layer").click();
+    h.run();
+    h.get_all_by_label("Assembly notes").last().unwrap().click();
+    h.run();
+    click(&mut h, "Generate assembly drawing");
+    assert_eq!(h.state().message, None);
+    let (name, bytes) = h.state().fabrication_exports.captured_file.clone().expect("the PDF was handed to the save worker");
+    assert!(name.ends_with("-Assembly_Drawing.pdf"), "{name}");
+    assert!(bytes.starts_with(b"%PDF"));
+    assert_eq!(bytes, with_notes, "the chosen notes layer reaches the command");
+    assert!(matches!(h.state().dialog, Dialog::None), "a started save closes Output Setup like Generate ZIP");
+    assert_eq!(pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "generating edits nothing");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
+    h.run();
+    assert!(h.query_by_label("Saved assembly drawing").is_some(), "the status bar names the saved PDF");
+}
+
+/// A board the engine refuses to draw keeps Output Setup open, saves nothing and shows the
+/// engine's reason in the bottom status bar of the Manufacturing workspace.
+#[test]
+fn an_assembly_drawing_refusal_shows_the_engine_reason_in_the_status_bar() {
+    let mut h = board_harness();
+    assembly_drawing_board(&mut h, false);
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open Manufacturing beside current view");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Package", "Output Setup");
+    click(&mut h, "Generate assembly drawing");
+    assert!(h.state().fabrication_exports.captured_file.is_none());
+    assert!(matches!(h.state().dialog, Dialog::OutputSetup(_)));
+    let reason = "Draw a closed Board Outline before generating an assembly drawing.";
+    let shown = h.get_by_label_contains(reason).rect();
+    assert!(shown.top() > 900. - 48., "reason drawn at {shown:?}, not in the bottom status bar");
+}
