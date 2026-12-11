@@ -81,7 +81,7 @@ impl PcbApp {
         folder: bool,
         path: Option<std::path::PathBuf>,
     ) -> Result<(), String> {
-        if self.library_sources.busy() || self.library_mutation_busy() || (source.is_none() && !self.library_sources.can_add(&self.session)) {
+        if self.library_sources.busy() || self.library_mutation_busy() || (source.is_none() && !self.library_sources.can_add()) {
             return Err("Finish the current library operation before adding another library".into());
         }
         let offer_create = source.is_none() && path.is_none();

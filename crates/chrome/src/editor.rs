@@ -136,7 +136,9 @@ pub enum PaneAction {
 /// rows and dragging are omitted for browser hosts. A primary drag past egui's threshold returns
 /// `Drag`; the host owns the gesture, stable identities and actions applied after rendering.
 /// Detached native panes also expose a leading Dock button, independent of header length.
-pub fn pane_header(ui: &mut Ui, path: &str, scope: &str, focused: bool, native: bool, detached: bool) -> (bool, Option<PaneAction>) {
+/// Without `menu` a secondary click on the tab opens no context menu, so a gesture another
+/// pane holds is not ended by a popup.
+pub fn pane_header(ui: &mut Ui, path: &str, scope: &str, focused: bool, native: bool, detached: bool, menu: bool) -> (bool, Option<PaneAction>) {
     let t = Tokens::get();
     let spacing = ui.spacing().item_spacing.y;
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -209,7 +211,15 @@ pub fn pane_header(ui: &mut Ui, path: &str, scope: &str, focused: bool, native: 
     if native && response.drag_started_by(egui::PointerButton::Primary) {
         action = Some(PaneAction::Drag);
     }
-    crate::menu::named_context(&response, format!("{scope}:menu"), |ui| {
+    if menu {
+        tab_menu(&response, scope, native, detached, &mut action);
+    }
+    (response.on_hover_text(path).clicked(), action)
+}
+
+/// Offer the pane header's view actions from its tab's context menu.
+fn tab_menu(response: &egui::Response, scope: &str, native: bool, detached: bool, action: &mut Option<PaneAction>) {
+    crate::menu::named_context(response, format!("{scope}:menu"), |ui| {
         let mut choices = vec![
             ("Split up", PaneAction::Split(DockSide::Top)),
             ("Split down", PaneAction::Split(DockSide::Bottom)),
@@ -225,11 +235,10 @@ pub fn pane_header(ui: &mut Ui, path: &str, scope: &str, focused: bool, native: 
         choices.push(("Close view", PaneAction::Close));
         for (label, choice) in choices {
             if crate::MenuItem::new(label).show(ui) {
-                action = Some(choice);
+                *action = Some(choice);
             }
         }
     });
-    (response.on_hover_text(path).clicked(), action)
 }
 
 /// The second half created by docking beside a pane, matching the equal split's orientation.

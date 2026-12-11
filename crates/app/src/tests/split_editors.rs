@@ -710,7 +710,7 @@ fn delayed_selection_reveals_are_discarded_when_their_context_changes() {
                 app.session.apply(MOVE_SYMBOL, &json!({"symbol":"symbol-2","x_nm":2_540_000,"y_nm":0,"expected_revision":revision})).unwrap();
             }
             1 => app.session.open_snapshot(app.session.snapshot().unwrap()),
-            2 => app.dialog = Dialog::Preferences(preferences::PreferencesWindow::new(app.preferences, &app.keymap)),
+            2 => app.dialog = Dialog::Preferences(preferences::PreferencesWindow::new(app.preferences.clone(), &app.keymap)),
             3 => app.preferences.selection_follow = preferences::SelectionFollow::Off,
             4 => app.select(Selection::default()),
             5 => {
@@ -752,9 +752,9 @@ fn view_settings_support_cancel_apply_defaults_and_search() {
     click(&mut h, "Cancel");
     assert_eq!(h.state().preferences.selection_follow, SelectionFollow::Both);
     click(&mut h, "Preferences");
-    h.get_by_role(egui::accesskit::Role::TextInput).click();
+    h.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().click();
     h.run();
-    h.get_by_role(egui::accesskit::Role::TextInput).type_text("follow");
+    h.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().type_text("follow");
     h.run();
     h.get_by_label("Follow selection mode");
     h.key_press(Key::Enter);

@@ -62,10 +62,12 @@ enum Action {
     Text,
     NewSheet,
     MoveToNewSheet,
+    MergeIntoParentSheet,
     Subsheet,
     Wire,
     NoConnect,
     Bus,
+    BusEntry,
     Label,
     Move,
     Rotate,
@@ -88,6 +90,95 @@ enum Action {
     Sources,
     Updates,
     Variants,
+    Arrange(Arrange),
+}
+
+/// Align and distribute choices for the selected symbols, named as the PCB Modify menu names
+/// its footprint alignments. Each runs `schematic.align_symbols` or
+/// `schematic.distribute_symbols` on the symbol origins; other selected items are left alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Arrange {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    CenterX,
+    CenterY,
+    DistributeX,
+    DistributeY,
+}
+
+impl Arrange {
+    /// Every choice in Modify menu order, which the canvas context menu's Align submenu repeats.
+    pub(super) const ALL: [Self; 8] =
+        [Self::Left, Self::Right, Self::Top, Self::Bottom, Self::CenterX, Self::CenterY, Self::DistributeX, Self::DistributeY];
+
+    /// The row label in the Modify menu and the canvas Align submenu. Live UI targets end in it.
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Align to Left",
+            Self::Right => "Align to Right",
+            Self::Top => "Align to Top",
+            Self::Bottom => "Align to Bottom",
+            Self::CenterX => "Align to Vertical Center",
+            Self::CenterY => "Align to Horizontal Center",
+            Self::DistributeX => "Distribute Horizontally",
+            Self::DistributeY => "Distribute Vertically",
+        }
+    }
+
+    /// The ribbon hint describing what the choice does to the selected symbols.
+    const fn hint(self) -> &'static str {
+        match self {
+            Self::Left => "Align selected symbols to the leftmost one",
+            Self::Right => "Align selected symbols to the rightmost one",
+            Self::Top => "Align selected symbols to the topmost one",
+            Self::Bottom => "Align selected symbols to the bottommost one",
+            Self::CenterX => "Align selected symbols on a vertical center line",
+            Self::CenterY => "Align selected symbols on a horizontal center line",
+            Self::DistributeX => "Space selected symbols evenly from left to right",
+            Self::DistributeY => "Space selected symbols evenly from top to bottom",
+        }
+    }
+
+    /// Whether `symbols` selected symbols are enough for this choice. The Modify menu and the
+    /// canvas Align submenu also require the schematic to have no active tool.
+    pub(super) const fn available(self, symbols: usize) -> bool {
+        symbols >= self.minimum()
+    }
+
+    /// Whether the choice spaces symbols rather than lining them up.
+    const fn distributes(self) -> bool {
+        matches!(self, Self::DistributeX | Self::DistributeY)
+    }
+
+    /// The fewest selected symbols the choice can change: three to distribute over the current
+    /// extent, two to align.
+    const fn minimum(self) -> usize {
+        if self.distributes() { 3 } else { 2 }
+    }
+
+    /// The shared command and its parameters for `symbols`, without the expected revision.
+    /// Edges are the smallest or largest origin coordinate; centers snap to `grid_nm`, the
+    /// view's active schematic grid; a distribution keeps the outer symbols and spreads the
+    /// rest evenly on that grid.
+    pub(super) fn request(self, symbols: &std::collections::BTreeSet<String>, grid_nm: i64) -> (&'static str, serde_json::Value) {
+        let (axis, anchor) = match self {
+            Self::Left => ("x", "min"),
+            Self::Right => ("x", "max"),
+            Self::Top => ("y", "min"),
+            Self::Bottom => ("y", "max"),
+            Self::CenterX => ("x", "center"),
+            Self::CenterY => ("y", "center"),
+            Self::DistributeX => ("x", "min"),
+            Self::DistributeY => ("y", "min"),
+        };
+        if self.distributes() {
+            (pcbcraft_engine::schematic::align::DISTRIBUTE_SYMBOLS, json!({"symbols":symbols,"axis":axis,"grid_nm":grid_nm}))
+        } else {
+            (pcbcraft_engine::schematic::align::ALIGN_SYMBOLS, json!({"symbols":symbols,"axis":axis,"anchor":anchor,"grid_nm":grid_nm}))
+        }
+    }
 }
 
 /// A single metadata table drives both promoted controls and caption-menu actions.
@@ -108,6 +199,12 @@ struct Group {
 
 const fn tool(action: Action, label: &'static str, icon: Icon, hint: &'static str, key: Option<&'static str>) -> ToolSpec {
     ToolSpec { action, label, icon, hint, key, hint_with_key: false }
+}
+
+/// A Modify menu row for an align or distribute choice, with the label, glyph and hint the
+/// schematic canvas context menu's Align submenu also shows.
+const fn arrange_tool(arrange: Arrange) -> ToolSpec {
+    tool(Action::Arrange(arrange), arrange.label(), Icon::Align, arrange.hint(), None)
 }
 
 const fn tool_hint_key(action: Action, label: &'static str, icon: Icon, hint: &'static str, key: &'static str) -> ToolSpec {
@@ -140,7 +237,8 @@ const CAPTURE: &[Group] = &[
         tools: &[
             tool_hint_key(Action::Wire, "Wire", Icon::Wire, "Draw wire", keymap::SCHEMATIC_DRAW_WIRE),
             tool_hint_key(Action::NoConnect, "No connect", Icon::NoConnect, "Mark unused pins or wire ends", keymap::SCHEMATIC_NO_CONNECT),
-            tool(Action::Bus, "Bus", Icon::Bus, "Bus wires are not available yet; for a bus label, set a net label's Scope to Bus.", None),
+            tool(Action::Bus, "Bus", Icon::Bus, "Draw bus; name it with a net label whose Scope is Bus", None),
+            tool(Action::BusEntry, "Bus entry", Icon::Bus, "Place bus entries; Rotate turns them, Mirror X and Y reflect them", None),
             tool(Action::Label, "Net label", Icon::NetLabel, "", Some(keymap::SCHEMATIC_ADD_LOCAL_LABEL)),
         ],
         extras: &[],
@@ -170,6 +268,14 @@ const CAPTURE: &[Group] = &[
             tool(Action::Slice, "Slice", Icon::Slice, "Slice selected wire", None),
             tool(Action::Heal, "Heal", Icon::Heal, "Heal selected wires", None),
             tool(Action::CleanUp, "Clean Up Wires…", Icon::Heal, "Review and redraw selected wires around symbols and labels", None),
+            arrange_tool(Arrange::Left),
+            arrange_tool(Arrange::Right),
+            arrange_tool(Arrange::Top),
+            arrange_tool(Arrange::Bottom),
+            arrange_tool(Arrange::CenterX),
+            arrange_tool(Arrange::CenterY),
+            arrange_tool(Arrange::DistributeX),
+            arrange_tool(Arrange::DistributeY),
             tool(Action::AutoHeal, "Auto-heal wires", Icon::Heal, "Auto-heal wires", None),
         ],
     },
@@ -218,12 +324,14 @@ const LIBRARIES: &[Group] = &[
         extras: &[],
     },
 ];
-const SHEET_EXTRAS: &[ToolSpec] =
-    &[tool(Action::MoveToNewSheet, "Move to New Sheet…", Icon::Sheet, "Move the selected symbols and net labels to a new child sheet", None)];
+const SHEET_EXTRAS: &[ToolSpec] = &[
+    tool(Action::MoveToNewSheet, "Move to New Sheet…", Icon::Sheet, "Move the selected symbols and net labels to a new child sheet", None),
+    tool(Action::MergeIntoParentSheet, "Merge into Parent Sheet…", Icon::Sheet, "Merge the active child sheet back into its parent sheet", None),
+];
 const SHEET_GROUPS: &[Group] = &[Group { title: "Sheets", tools: SHEETS, extras: SHEET_EXTRAS }];
 
 impl Action {
-    /// Keep future controls visible on wide ribbons but out of compact promoted rows.
+    /// Planned controls stay visible but disabled until they are implemented.
     fn implemented(self) -> bool {
         matches!(
             self,
@@ -245,8 +353,11 @@ impl Action {
                 | Self::HierarchicalLabel
                 | Self::NewSheet
                 | Self::MoveToNewSheet
+                | Self::MergeIntoParentSheet
                 | Self::Subsheet
                 | Self::Wire
+                | Self::Bus
+                | Self::BusEntry
                 | Self::Move
                 | Self::Rotate
                 | Self::MirrorHorizontal
@@ -263,6 +374,7 @@ impl Action {
                 | Self::Paste
                 | Self::PasteOptions
                 | Self::Duplicate
+                | Self::Arrange(_)
         )
     }
 
@@ -304,26 +416,37 @@ impl Action {
                     && app.views.active.schematic.tool.is_none()
                     && (!app.views.active.schematic.selection.symbols.is_empty() || !app.views.active.schematic.selection.net_labels.is_empty())
             }
+            Self::MergeIntoParentSheet => {
+                schematic
+                    && app.views.active.schematic.tool.is_none()
+                    && app.views.active.snapshot(&app.session).is_some_and(|project| project.parent_sheet(project.sheet_target()).is_some())
+            }
             Self::Move | Self::Rotate => {
                 schematic
                     && app.views.active.schematic.tool.is_none()
                     && (app.views.active.schematic.selection.single_symbol().is_some()
                         || app.views.active.schematic.selection.single_net_label().is_some()
                         || app.views.active.schematic.selection.single_text().is_some()
-                        || (self == Self::Move && app.views.active.schematic.selected_hierarchy.is_some()))
+                        || (self == Self::Move && app.views.active.schematic.selected_hierarchy.is_some())
+                        || (self == Self::Rotate && matches!(app.views.active.schematic.selected_bus, Some(crate::bus::Item::Entry(_)))))
             }
             Self::MirrorHorizontal | Self::MirrorVertical => {
                 schematic
                     && app.views.active.schematic.tool.is_none()
                     && (app.views.active.schematic.selection.single_symbol().is_some()
                         || app.views.active.schematic.selection.single_text().is_some()
-                        || app.views.active.schematic.selection.len() > 1)
+                        || app.views.active.schematic.selection.len() > 1
+                        || matches!(app.views.active.schematic.selected_bus, Some(crate::bus::Item::Entry(_))))
             }
             Self::Delete => {
                 schematic
                     && (!app.views.active.schematic.selection.is_empty()
                         || app.views.active.schematic.selected_hierarchy.is_some()
+                        || app.views.active.schematic.selected_bus.is_some()
                         || app.views.active.schematic.selection.single_net_label().is_some())
+            }
+            Self::Arrange(arrange) => {
+                schematic && app.views.active.schematic.tool.is_none() && arrange.available(app.views.active.schematic.selection.symbols.len())
             }
             Self::Slice => schematic && app.views.active.schematic.selected_leg.as_ref().is_some_and(|leg| leg.split.is_some()),
             Self::CleanUp => {
@@ -350,6 +473,8 @@ impl Action {
             Self::HierarchicalLabel => matches!(app.views.active.schematic.tool, Some(Tool::Hierarchy { kind: crate::hierarchy::Kind::Label, .. })),
             Self::Subsheet => matches!(app.views.active.schematic.tool, Some(Tool::Hierarchy { kind: crate::hierarchy::Kind::Sheet, .. })),
             Self::Wire => matches!(app.views.active.schematic.tool, Some(Tool::Wire { .. })),
+            Self::Bus => matches!(app.views.active.schematic.tool, Some(Tool::Bus { .. })),
+            Self::BusEntry => matches!(app.views.active.schematic.tool, Some(Tool::BusEntry { .. })),
             Self::NoConnect => matches!(app.views.active.schematic.tool, Some(Tool::NoConnect { .. })),
             Self::Text => matches!(app.views.active.schematic.tool, Some(Tool::Text { .. })),
             Self::AutoHeal => app.preferences.auto_heal_wires,
@@ -360,7 +485,8 @@ impl Action {
 
 impl PcbApp {
     /// Render the ported group definitions with the upstream chrome and command authority.
-    /// Compact ribbons retain working controls; planned tools remain in caption menus.
+    /// Every group keeps its buttons in the same order at every width; the fitted ribbon row
+    /// moves trailing buttons into the group's menu when there is no room for them.
     pub(super) fn ported_ribbon_tab(&mut self, ui: &mut egui::Ui, slot: usize) {
         let groups = match slot {
             2 => ANALYZE,
@@ -368,14 +494,12 @@ impl PcbApp {
             4 => SHEET_GROUPS,
             _ => CAPTURE,
         };
-        let compact = workspace::ribbon_is_compact(ui);
         for (index, group) in groups.iter().enumerate() {
             if index > 0 {
                 workspace::ribbon_separator(ui);
             }
-            let promoted: Vec<_> = group.tools.iter().copied().filter(|t| !compact || t.action.implemented()).collect();
-            let extra: Vec<_> =
-                group.tools.iter().copied().filter(|t| compact && !t.action.implemented()).chain(group.extras.iter().copied()).collect();
+            let promoted = group.tools;
+            let extra = group.extras;
             let format_spec = |t: &ToolSpec| -> (String, String) {
                 let shortcut = match t.key {
                     Some(keymap::EDIT_DELETE) => "Del".to_owned(),
@@ -425,11 +549,21 @@ impl PcbApp {
                 })
                 .collect();
             if let Some(picked) = workspace::ribbon_group_with_menu(ui, group.title, &tools, &menu)
-                && let Some(tool) = promoted.iter().chain(&extra).nth(picked)
+                && let Some(tool) = promoted.iter().chain(extra).nth(picked)
             {
                 self.ribbon_action(ui.ctx(), tool.action);
             }
         }
+    }
+
+    /// Align or distribute the active view's selected symbols on that view's snap grid as one
+    /// revision-checked edit. The Modify menu and the schematic canvas context menu share this
+    /// path; a refusal (too few symbols, a stale revision) is reported in `message` and leaves
+    /// the project unchanged.
+    pub(super) fn arrange_symbols(&mut self, arrange: Arrange) {
+        let (command, mut params) = arrange.request(&self.views.active.schematic.selection.symbols, self.views.active.camera.snap_nm());
+        params["expected_revision"] = json!(self.session.revision());
+        self.run(command, &params);
     }
 
     /// Ported toolbar actions dispatch through the existing revision-checked engine/view paths.
@@ -462,6 +596,7 @@ impl PcbApp {
             Action::HierarchicalLabel => self.begin_hierarchy(crate::hierarchy::Kind::Label),
             Action::Subsheet => self.begin_hierarchy(crate::hierarchy::Kind::Sheet),
             Action::MoveToNewSheet => self.begin_split_sheet(),
+            Action::MergeIntoParentSheet => self.begin_merge_sheet(),
             Action::NewSheet => {
                 self.begin_sheet_edit(self.views.active.id(), pcbcraft_engine::sheets::CREATE_SHEET, None);
                 if matches!(self.dialog, Dialog::Sheet(_)) {
@@ -469,13 +604,19 @@ impl PcbApp {
                 }
             }
             Action::Wire => self.begin_wire(),
+            Action::Bus => self.begin_bus(),
+            Action::BusEntry => self.begin_bus_entry(),
             Action::NoConnect => self.begin_no_connect(),
             Action::Erc => self.run_erc(),
             Action::Components => self.open_component_table(),
             Action::Bom => self.open_bom(),
             Action::Variants => self.open_variants(),
             Action::Move | Action::Rotate => {
-                if action == Action::Move
+                if action == Action::Rotate
+                    && let Some(crate::bus::Item::Entry(id)) = self.views.active.schematic.selected_bus
+                {
+                    self.turn_bus_entry(id, pcbcraft_engine::buses::Direction::rotated);
+                } else if action == Action::Move
                     && let Some((kind, id)) = self.views.active.schematic.selected_hierarchy
                 {
                     if let Some(source) = self.views.active.input(&self.session) {
@@ -511,8 +652,18 @@ impl PcbApp {
                     self.edit_selected(if action == Action::Move { SymbolAction::DisconnectMove } else { SymbolAction::Rotate });
                 }
             }
-            Action::MirrorHorizontal => self.mirror_selected(pcbcraft_engine::schematic::MirrorAxis::Horizontal),
-            Action::MirrorVertical => self.mirror_selected(pcbcraft_engine::schematic::MirrorAxis::Vertical),
+            Action::MirrorHorizontal | Action::MirrorVertical => {
+                let axis = if action == Action::MirrorHorizontal {
+                    pcbcraft_engine::schematic::MirrorAxis::Horizontal
+                } else {
+                    pcbcraft_engine::schematic::MirrorAxis::Vertical
+                };
+                if let Some(crate::bus::Item::Entry(id)) = self.views.active.schematic.selected_bus {
+                    self.turn_bus_entry(id, move |direction| direction.mirrored(axis));
+                } else {
+                    self.mirror_selected(axis);
+                }
+            }
             Action::Delete => {
                 if let Some(label) = self
                     .views
@@ -527,6 +678,8 @@ impl PcbApp {
                     if let Some(source) = self.views.active.input(&self.session) {
                         self.hierarchy_action(source, kind, id, crate::hierarchy::Action::Delete);
                     }
+                } else if let Some(item) = self.views.active.schematic.selected_bus {
+                    self.delete_bus_item(item);
                 } else {
                     self.delete_selection();
                 }
@@ -546,8 +699,8 @@ impl PcbApp {
                 }
             }
             Action::CleanUp => self.begin_wire_cleanup(),
+            Action::Arrange(arrange) => self.arrange_symbols(arrange),
             Action::AutoHeal => self.preferences.auto_heal_wires = !self.preferences.auto_heal_wires,
-            _ => {}
         }
     }
 }

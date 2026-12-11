@@ -28,6 +28,8 @@ enum Action {
     #[cfg(not(target_arch = "wasm32"))]
     OpenRecent(usize),
     #[cfg(not(target_arch = "wasm32"))]
+    Recovery,
+    #[cfg(not(target_arch = "wasm32"))]
     RemoveRecent(usize),
     #[cfg(not(target_arch = "wasm32"))]
     ClearRecent,
@@ -78,6 +80,10 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         rows.insert(3, ("home:import_kicad", "Import…", String::new(), file_ready, Some(Action::ImportKiCad)));
         let first_save = if IN_BROWSER { 3 } else { 4 };
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.session.project().is_none() {
+            rows.push(("home:recovery", "Recover unsaved work…", String::new(), file_ready, Some(Action::Recovery)));
+        }
         rows.push(("home:close_project", "Close Project", String::new(), self.can_close_document(), Some(Action::CloseProject)));
         let first_app = rows.len();
         rows.push(("home:preferences", "Preferences", self.keymap.display_or_empty(keymap::FILE_PREFERENCES), true, Some(Action::Preferences)));
@@ -92,7 +98,7 @@ impl PcbApp {
             }
             let row = home::nav_row(ui, id, label, &shortcut, picked.is_none(), enabled);
             #[cfg(not(target_arch = "wasm32"))]
-            if picked == Some(Action::ImportKiCad) {
+            if matches!(picked, Some(Action::ImportKiCad | Action::Recovery)) {
                 pcbcraft_chrome::automation::publish_enabled(ui, &row, id, enabled);
             }
             if row.clicked() {
@@ -265,6 +271,8 @@ impl PcbApp {
             Action::ClearRecent => self.files.recent.clear(),
             #[cfg(not(target_arch = "wasm32"))]
             Action::Connect => self.dialog = Dialog::LocalMcp { error: None, copied: false },
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::Recovery => self.open_recovery_offer(ctx),
         }
     }
 }

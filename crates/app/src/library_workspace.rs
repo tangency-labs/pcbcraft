@@ -48,8 +48,20 @@ pub(super) struct State {
     where_used: Option<project::WhereUsedPreview>,
     symbol_camera: crate::library_preview::Camera,
     footprint_camera: crate::library_preview::Camera,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) model_preview: crate::model_preview::State,
 }
 impl State {
+    /// Only source-owned model selections can resolve saved library geometry.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn model_selection(&self) -> Option<(&String, &Key)> {
+        if self.project.is_some() || self.part_document.is_some() {
+            return None;
+        }
+        let key = self.selected.as_ref().filter(|key| key.kind == Kind::Model)?;
+        Some((self.source.as_ref()?, key))
+    }
+
     /// Authoring actions retain the exact selected revision rather than choosing the latest item.
     pub(crate) fn selected_key(&self) -> Option<&Key> {
         self.selected.as_ref()
@@ -102,13 +114,15 @@ impl State {
             self.where_used = None;
             self.symbol_camera = Default::default();
             self.footprint_camera = Default::default();
+            #[cfg(not(target_arch = "wasm32"))]
+            self.model_preview.clear_selection();
         }
     }
 
     /// Inspect stable source/item identities without granting project edit authority.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn inspect(&self) -> Value {
-        json!({"scope":if self.project.is_some(){"project"}else{"sources"},"project":self.project,"library":self.project_library,"source":self.source,"type":self.kind,"query":self.query,"selected":self.selected,"part_document":self.part_document,"preview_collapsed":self.preview_collapsed,"browser_collapsed":self.browser.collapsed,"browser_width":self.browser.width(),"preview_width":self.preview_width.preferred(),"tree_open":self.opened,"tree_open_kinds":self.opened_kinds.iter().map(|(source, kind)| json!({"source":source,"kind":kind_slug(*kind).0})).collect::<Vec<_>>(),"previews":{"symbol":self.symbol_camera.inspect(),"footprint":self.footprint_camera.inspect()},"ribbon_tab":if self.tab==0 {"manage"}else{"view"}})
+        json!({"scope":if self.project.is_some(){"project"}else{"sources"},"project":self.project,"library":self.project_library,"source":self.source,"type":self.kind,"query":self.query,"selected":self.selected,"part_document":self.part_document,"preview_collapsed":self.preview_collapsed,"browser_collapsed":self.browser.collapsed,"browser_width":self.browser.width(),"preview_width":self.preview_width.preferred(),"tree_open":self.opened,"tree_open_kinds":self.opened_kinds.iter().map(|(source, kind)| json!({"source":source,"kind":kind_slug(*kind).0})).collect::<Vec<_>>(),"previews":{"symbol":self.symbol_camera.inspect(),"footprint":self.footprint_camera.inspect(),"model":self.model_preview.inspect()},"ribbon_tab":if self.tab==0 {"manage"}else{"view"}})
     }
 }
 
@@ -233,7 +247,7 @@ impl PcbApp {
     }
     /// Share the project File menu and title while the catalog retains its own canvas input.
     /// Opening Home or a dialog in another window asks that window to take focus.
-    pub(super) fn library_workspace_frame(&mut self, ui: &mut egui::Ui, integrated: bool) {
+    pub(super) fn library_workspace_frame(&mut self, ui: &mut egui::Ui, integrated: bool) -> egui::Rect {
         ui.painter().rect_filled(ui.max_rect(), 0, pcbcraft_chrome::Tokens::get().canvas);
         let ctx = ui.ctx().clone();
         let main = self.views.host == self.views.main;
@@ -284,40 +298,43 @@ impl PcbApp {
                 self.project_file_shortcuts(&ctx);
             }
         }
-        ui.add_enabled_ui(enabled, |ui| {
-            self.library_workspace_ribbon(ui);
-            let loaded = self.session.libraries().inspect();
-            let mut sources: BTreeSet<String> =
-                loaded.as_array().into_iter().flatten().filter_map(|s| s["source"].as_str().map(str::to_owned)).collect();
-            sources.extend(self.library_sources.registered.iter().map(|r| r.source.clone()));
-            sources.extend(self.library_sources.statuses.keys().cloned());
-            // Messages live in the painted status bar, as in the schematic and board; the band
-            // under the ribbon has no surface of its own.
-            let (message, notice) = (self.message.as_deref(), self.library_editors.notice());
-            shell::status_bar(
-                ui,
-                |ui| {
-                    ui.label(format!("Libraries · {} {}", sources.len(), if sources.len() == 1 { "library" } else { "libraries" }));
-                    shell::status_message(ui, message, notice);
-                },
-                |_| {},
-            );
-            let area = ui.available_rect_before_wrap();
-            self.editor_workspace(ui, area);
-            #[cfg(not(target_arch = "wasm32"))]
-            if main {
-                // An open part document gives the Assistant a document without a project.
-                let part = self.views.active.library.as_ref().is_some_and(|state| state.part_document.is_some());
-                self.host_assistant(&ctx, Some(area), enabled, part || self.session.project().is_some());
-            }
-        });
-        let dialog_host =
-            self.arrangement_dialog_host().or_else(|| self.rule_dialog_host()).or_else(|| self.window_dialog_host()).unwrap_or(self.views.main);
+        let area = ui
+            .add_enabled_ui(enabled, |ui| {
+                self.library_workspace_ribbon(ui);
+                let loaded = self.session.libraries().inspect();
+                let mut sources: BTreeSet<String> =
+                    loaded.as_array().into_iter().flatten().filter_map(|s| s["source"].as_str().map(str::to_owned)).collect();
+                sources.extend(self.library_sources.registered.iter().map(|r| r.source.clone()));
+                sources.extend(self.library_sources.statuses.keys().cloned());
+                // Messages live in the painted status bar, as in the schematic and board; the band
+                // under the ribbon has no surface of its own.
+                let (message, notice) = (self.message.as_deref(), self.library_editors.notice());
+                shell::status_bar(
+                    ui,
+                    |ui| {
+                        ui.label(format!("Libraries · {} {}", sources.len(), if sources.len() == 1 { "library" } else { "libraries" }));
+                        shell::status_message(ui, message, notice);
+                    },
+                    |_| {},
+                );
+                let area = ui.available_rect_before_wrap();
+                self.editor_workspace(ui, area);
+                #[cfg(not(target_arch = "wasm32"))]
+                if main {
+                    // An open part document gives the Assistant a document without a project.
+                    let part = self.views.active.library.as_ref().is_some_and(|state| state.part_document.is_some());
+                    self.host_assistant(&ctx, Some(area), enabled, part || self.session.project().is_some());
+                }
+                area
+            })
+            .inner;
+        let dialog_host = self.dialog_host();
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);
         } else if !had_dialog && !matches!(self.dialog, Dialog::None) {
             ctx.send_viewport_cmd_to(crate::editor_windows::viewport(dialog_host), egui::ViewportCommand::Focus);
         }
+        area
     }
     /// Shared ribbon metrics and source-qualified availability match the existing workspaces.
     fn library_workspace_ribbon(&mut self, ui: &mut egui::Ui) {
@@ -326,6 +343,9 @@ impl PcbApp {
         let source = self.views.active.library.as_ref().and_then(|s| s.source.as_deref());
         let project = self.views.active.library.as_ref().and_then(|s| s.project);
         let idle = !self.library_sources.busy() && !self.library_mutation_busy();
+        let can_import_model = idle && !crate::IN_BROWSER && !self.writable_libraries().is_empty();
+        // An unconfirmed import turns the tool into its explicit verify action.
+        let verify_model = self.library_editors.publisher.unconfirmed() == Some(0);
         // A source tool that cannot act names why in its tooltip and accessible name.
         let [refresh, relocate, remove, delete] =
             [Action::Refresh, Action::Relocate, Action::Remove, Action::Delete].map(|action| self.source_action_refusal(action, source));
@@ -337,7 +357,7 @@ impl PcbApp {
                 ToolIcon::LibraryFolder(workspace::LibraryFolderAction::Add),
                 "Add library",
                 "Add library",
-                idle && self.library_sources.can_add(&self.session),
+                idle && self.library_sources.can_add(),
             ),
             (
                 Action::Refresh,
@@ -453,6 +473,12 @@ impl PcbApp {
                                 ("Symbol", ToolIcon::Symbol, "New symbol", true),
                                 ("Footprint", ToolIcon::Footprint, "New footprint", true),
                                 ("Generic part", ToolIcon::Bom, "New generic part", true),
+                                (
+                                    "3D model",
+                                    ToolIcon::Shared("box"),
+                                    if verify_model { "Verify unconfirmed 3D model import" } else { "Import 3D model…" },
+                                    can_import_model,
+                                ),
                             ],
                         ),
                         (
@@ -545,6 +571,10 @@ impl PcbApp {
                     pcbcraft_engine::authoring::Kind::Footprint
                 }),
                 (0, 3) => self.message = self.new_part_document(ui.ctx(), None).map(|_| ()).err(),
+                #[cfg(not(target_arch = "wasm32"))]
+                (0, 4) if self.library_editors.publisher.unconfirmed() == Some(0) => self.message = self.verify_model_import(ui.ctx()).err(),
+                #[cfg(not(target_arch = "wasm32"))]
+                (0, 4) => self.message = self.pick_model_import(ui.ctx()).err(),
                 (1, copy @ (0 | 1)) => self.message = self.edit_catalog_selection(ui.ctx(), copy == 1).err(),
                 (1, tool @ (2..=4)) => {
                     // Each tool deletes only its own kind, even if its enabled state were wrong.
@@ -943,7 +973,15 @@ impl PcbApp {
         } else if fit || zoom.is_some() || pan.is_some() {
             return Err("Choose a preview before changing its camera".into());
         }
-        self.views.view_mut(view).ok_or("Library pane is unavailable")?.library = Some(state);
+        let pane = self.views.view_mut(view).ok_or("Library pane is unavailable")?;
+        // Validation uses a navigation clone, whose model runtime is deliberately empty for
+        // independent pane forks. A commit within this pane must keep its unchanged runtime.
+        if let Some(previous) = pane.library.as_mut()
+            && state.model_selection() == previous.model_selection()
+        {
+            state.model_preview = std::mem::take(&mut previous.model_preview);
+        }
+        pane.library = Some(state);
         self.repaint_editors(ctx);
         Ok(())
     }
@@ -1009,7 +1047,7 @@ impl PcbApp {
                     if let Some(id) = state.part_document {
                         self.part_document_preview(ui, id);
                     } else {
-                        self.library_item_preview(ui, &mut state);
+                        self.library_item_preview(ui, &mut state, view);
                     }
                 }
             });
@@ -1112,7 +1150,7 @@ impl PcbApp {
                         state.part_document = None;
                     }
                     if open {
-                        for (kind, label) in [(1, "Symbols"), (2, "Footprints"), (3, "Generic parts"), (4, "Orderable parts")] {
+                        for (kind, label) in [(1, "Symbols"), (2, "Footprints"), (3, "Generic parts"), (4, "Orderable parts"), (5, "3D models")] {
                             if counts[kind] == 0 {
                                 continue;
                             }
@@ -1375,25 +1413,34 @@ impl PcbApp {
         });
     }
     /// Preview exact metadata and dependencies, with an opt-in use report for an open project.
-    fn library_item_preview(&self, ui: &mut egui::Ui, state: &mut State) {
+    fn library_item_preview(&mut self, ui: &mut egui::Ui, state: &mut State, _view: ViewId) {
         state.sync_preview();
         let inventory = state.project.and_then(|_| self.project_library_inventory().ok());
-        let all: Vec<_> = if let Some(inventory) = &inventory {
+        let all: Vec<&Item> = if let Some(inventory) = &inventory {
             inventory.entries().map(|entry| &entry.item).collect()
         } else {
             self.session.libraries().source_items(state.source.as_deref().unwrap_or("")).iter().collect()
         };
-        let Some(item) = state.selected.as_ref().and_then(|key| all.iter().find(|i| i.key == *key)) else {
+        let Some(item) = state.selected.as_ref().and_then(|key| all.iter().find(|i| i.key == *key)).map(|item| (*item).clone()) else {
+            #[cfg(not(target_arch = "wasm32"))]
+            state.model_preview.clear_selection();
             ui.label("Select an item");
             return;
         };
+        let mut revisions: Vec<Key> = all
+            .iter()
+            .filter(|other| other.key.library == item.key.library && other.key.kind == item.key.kind && other.key.id == item.key.id)
+            .map(|other| other.key.clone())
+            .collect();
+        revisions.sort_by_key(|key| std::cmp::Reverse(key.revision));
+        revisions.dedup();
         egui::ScrollArea::vertical().id_salt("library_preview_content").auto_shrink([false, false]).show(ui, |ui| {
             chrome::title(ui, &item.name);
             ui.label(
                 egui::RichText::new(format!("{} · {}/{} · r{}", kind_name(item.key.kind), item.key.library, item.key.id, item.key.revision)).small(),
             );
             if let Some(inventory) = &inventory {
-                chrome::detail(ui, "Source status", inventory.status(item, self.session.libraries()));
+                chrome::detail(ui, "Source status", inventory.status(&item, self.session.libraries()));
                 let usage = inventory
                     .entries()
                     .find(|entry| entry.item.key == item.key)
@@ -1415,6 +1462,16 @@ impl PcbApp {
             }
             if let Some(footprint) = item.footprint() {
                 crate::library_preview::workspace_footprint(ui, &footprint, &mut state.footprint_camera);
+            }
+            if let Some(model) = item.model() {
+                chrome::detail(ui, "Geometry", &format!("STEP · {} bytes", model.geometry.size_bytes));
+                chrome::detail(ui, "Source", &model.source.reference);
+                chrome::detail(ui, "Source kind", &model.source.kind);
+                chrome::detail(ui, "Source locator", &model.source.locator);
+                #[cfg(not(target_arch = "wasm32"))]
+                self.library_model_preview(ui, _view, state);
+                #[cfg(target_arch = "wasm32")]
+                ui.label("STEP previews require the desktop renderer.");
             }
             chrome::detail(ui, "License", &item.license);
             let mut references = Vec::new();
@@ -1452,16 +1509,10 @@ impl PcbApp {
                 references.push(binding.definition.clone());
             }
             chrome::section(ui, "Revisions");
-            let mut revisions: Vec<_> = all
-                .iter()
-                .filter(|other| other.key.library == item.key.library && other.key.kind == item.key.kind && other.key.id == item.key.id)
-                .collect();
-            revisions.sort_by_key(|i| std::cmp::Reverse(i.key.revision));
-            revisions.dedup_by_key(|i| i.key.revision);
             for revision in revisions {
-                let label = format!("r{}", revision.key.revision);
-                if chrome::revision(ui, &label, revision.key == item.key) {
-                    state.selected = Some(revision.key.clone());
+                let label = format!("r{}", revision.revision);
+                if chrome::revision(ui, &label, revision == item.key) {
+                    state.selected = Some(revision);
                 }
             }
             chrome::section(ui, "Depends on");
@@ -1602,7 +1653,8 @@ fn kind_slug(kind: usize) -> (&'static str, ToolIcon) {
         1 => ("symbol", ToolIcon::Symbol),
         2 => ("footprint", ToolIcon::Footprint),
         3 => ("part", ToolIcon::Bom),
-        _ => ("orderable", ToolIcon::Shared("library")),
+        4 => ("orderable", ToolIcon::Shared("library")),
+        _ => ("model", ToolIcon::Shared("box")),
     }
 }
 
@@ -1613,7 +1665,8 @@ fn kind_index(kind: Kind) -> usize {
         Kind::Footprint => 2,
         Kind::Part => 3,
         Kind::ManufacturerPart => 4,
-        Kind::Category | Kind::Model => 0,
+        Kind::Model => 5,
+        Kind::Category => 0,
     }
 }
 /// User-facing names follow #315 without renaming persisted records or commands.
@@ -1641,7 +1694,7 @@ struct TreeRow {
 #[derive(Clone, Debug, Default)]
 struct TreeCache {
     identity: Option<Arc<()>>,
-    counts: BTreeMap<String, [usize; 5]>,
+    counts: BTreeMap<String, [usize; 6]>,
     rows: BTreeMap<(String, usize), Arc<[TreeRow]>>,
 }
 impl TreeCache {
@@ -1653,7 +1706,7 @@ impl TreeCache {
         }
     }
     /// Identity counts per kind for `source`, as [`latest_counts`] computes them.
-    fn counts(&mut self, catalog: &pcbcraft_engine::library::sources::Catalog, source: &str) -> [usize; 5] {
+    fn counts(&mut self, catalog: &pcbcraft_engine::library::sources::Catalog, source: &str) -> [usize; 6] {
         self.sync(catalog);
         *self.counts.entry(source.to_owned()).or_insert_with(|| latest_counts(catalog.source_items(source)))
     }
@@ -1680,9 +1733,9 @@ impl TreeCache {
 const TREE_ITEM_LIMIT: usize = 500;
 
 /// How many identities of each kind `items` holds, counting each identity once whatever its
-/// revisions, indexed like [`kind_index`] (index 0 collects categories and models).
-fn latest_counts(items: &[Item]) -> [usize; 5] {
-    let mut counts = [0; 5];
+/// revisions, indexed like [`kind_index`] (index 0 collects categories).
+fn latest_counts(items: &[Item]) -> [usize; 6] {
+    let mut counts = [0; 6];
     for item in latest_items(items) {
         counts[kind_index(item.key.kind)] += 1;
     }

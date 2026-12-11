@@ -578,7 +578,7 @@ fn interrupted_preferences_do_not_enable_timed_save() {
     h.state_mut().files.open_path_for_test(&root.join("project.json"), rev);
     run_at(&mut h, 1.0);
     place(&mut h, 0);
-    let mut preferences = crate::preferences::PreferencesWindow::new(h.state().preferences, &h.state().keymap);
+    let mut preferences = crate::preferences::PreferencesWindow::new(h.state().preferences.clone(), &h.state().keymap);
     preferences.saving = Some((5, 1));
     h.state_mut().dialog = Dialog::Preferences(preferences);
     let ctx = h.ctx.clone();
@@ -638,7 +638,7 @@ fn interval_settings_take_only_the_offered_minutes() {
             h.state_mut().run_window_command(&ctx, "app.set_preferences", &json!({ name: number })).unwrap();
             assert_eq!(crate::window_commands::inspect_editor(h.state())["preferences"][name], expected, "{name} {spelling}");
         }
-        let before = h.state().preferences;
+        let before = h.state().preferences.clone();
         for bad in [
             json!(-1),
             json!(2),

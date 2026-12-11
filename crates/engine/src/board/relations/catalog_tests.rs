@@ -281,6 +281,8 @@ fn a_cat_ref_curved_pad_and_courtyard_public_offering_and_correspondence() {
             width_nm: 3_000_000,
             height_nm: 4_000_000,
             rotation: 0,
+            height_min_nm: None,
+            height_max_nm: None,
         };
         let mut silk = court.clone();
         silk.purpose = GraphicPurpose::Silkscreen;
@@ -319,6 +321,8 @@ fn a_cat_ref_curved_pad_and_courtyard_public_offering_and_correspondence() {
                         stroke_nm: 1000,
                         fill: Fill::None,
                     },
+                    height_min_nm: None,
+                    height_max_nm: None,
                 });
             }
             "duplicate_rect" => d.graphics.push(court),

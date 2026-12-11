@@ -161,3 +161,29 @@ rows continue to count normally. This budget is for retained names, not
 framing buffers or temporary lookup keys. The inventory serialises with serde
 for inclusion in an import report. A framing error returns that error instead
 of a partial inventory.
+
+## Single-sheet net membership
+
+`schematic_nets::read_schematic_nets` returns a sorted map of net names to
+sorted `(component designator, pin number)` membership. It reads complete
+point-to-point connectivity on one integer-grid sheet without converting units.
+The electrical pin end, not the end at the symbol body, must meet a wire end.
+Coincident wire ends connect. If wires share a listed vertex that is not an end
+of every touching wire, the reader requires a junction there. Crossing segments
+with no listed vertex do not connect. A power marker on a wire vertex names the
+connected group. Otherwise the name uses the lexicographically first component
+and its pin number (`NetC7_1`, for example). If that component has more
+than one pin in an unnamed group, the reader rejects the sheet.
+
+This is not a general importer: net labels, ports, buses, hierarchical sheets,
+unsplit segment attachments, unconnected pins and single-pin groups, and
+name-only merging of disconnected groups are outside this reader. Geometry
+verified here is limited to supported passive pins, directions 0°, 90°, and
+180°, and orthogonal wires. Mirror behavior, component kinds, electrical pin
+types, fractional coordinates, physical scale, multiple units or alternate
+displays, and case folding of net names are not established by this slice, so
+disconnected groups whose names differ only by ASCII letter case are refused
+rather than merged or kept apart. Ambiguous joins, conflicting names, and
+unsupported record kinds fail without returning a partial netlist. The sheet
+limit is 100,000 data records and 200,000 wire vertices (2 to 4,096 per wire),
+in addition to the framer's per-record limits.

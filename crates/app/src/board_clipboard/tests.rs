@@ -611,3 +611,44 @@ fn clipboard_preview_yields_to_a_new_authored_tool() {
     assert_eq!(h.state().views.active.board.drawing.tool, Some(crate::board_drawing::Tool::Lines));
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
+
+/// Paste reveals its destination layers through the ordinary visibility handler: a mask
+/// drawing pasted after a side offer hid its layer takes that layer out of the offer's record,
+/// so hiding the mask again by hand later keeps it hidden when the copper is shown.
+#[test]
+fn paste_reveal_leaves_the_side_record() {
+    let mut h = board();
+    let layers = {
+        let p = h.state().session.project().unwrap();
+        p.board_view(p.board_target().unwrap()).unwrap().layers()
+    };
+    let top = layers.iter().find(|l| l.name == "Top").unwrap().clone();
+    let mask = layers.iter().find(|l| l.name == "Front mask").unwrap().id.to_string();
+    let id = top.id.to_string();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        ADD_DRAWING,
+        &json!({"layer":mask,"closed":false,"stroke_nm":150_000,"expected_revision":revision,
+        "points":[{"x_nm":0,"y_nm":10_000_000},{"x_nm":10_000_000,"y_nm":10_000_000}]}),
+    );
+    assert_eq!(h.state().message, None);
+    h.run();
+    let drawing = {
+        let p = h.state().session.project().unwrap();
+        p.board_view(p.board_target().unwrap()).unwrap().drawings()[0].id
+    };
+    h.state_mut().select_board_items(BoardSelection { drawings: [drawing].into(), ..Default::default() });
+    let board = &mut h.state_mut().views.active.board;
+    board.set_layer(&id, false, Some(false));
+    board.offer_side(&top, &layers);
+    board.accept_side_offer();
+    assert!(board.side_hidden.get(&id).is_some_and(|hid| hid.contains(&mask)), "the offer hid the mask");
+    h.state_mut().duplicate_board_clipboard();
+    h.run();
+    assert!(h.state().views.active.board.clipboard.active(), "a drawing pastes without options");
+    place(&mut h, 10_160_000, 20_320_000);
+    assert_eq!(h.state().message, None);
+    let board = &h.state().views.active.board;
+    assert!(!board.hidden_layers.contains(&mask), "the paste reveals its destination layer");
+    assert!(!board.side_hidden.get(&id).is_some_and(|hid| hid.contains(&mask)), "a revealed layer leaves the record");
+}

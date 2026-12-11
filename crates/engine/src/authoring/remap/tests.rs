@@ -257,6 +257,7 @@ fn graph_route_fixture(project: &Project, target: crate::SheetTarget, count: i64
             ordinal: start + 2,
             endpoints: [WireEndpoint::Junction(start), WireEndpoint::Junction(start + 1)],
             bends: Some((1..=64).map(point).collect()),
+            locked: false,
         });
     }
     snapshot
