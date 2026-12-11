@@ -717,12 +717,12 @@ impl Document {
     /// Match project Browser row metrics, selection and disclosure behavior. Primitive identities
     /// stay stable while their electrical numbers change; folding never changes the definition.
     fn browser(&mut self, ui: &mut Ui) {
-        use pcbcraft_chrome::workspace::{TreeIcon, TreeRow, named_tree_row};
+        use pcbcraft_chrome::workspace::{TreeIcon, TreeRow, browser_row};
         let item = self.session.snapshot();
         let scope = format!("definition_browser:{}:{}", self.bound_view.map_or(0, |view| view.0), item.unit);
         let fold_id = ui.make_persistent_id("definition_browser");
         let open = ui.ctx().data(|data| data.get_temp::<bool>(fold_id).unwrap_or(true));
-        let root = named_tree_row(
+        let root = browser_row(
             ui,
             fold_id,
             &TreeRow {
@@ -734,7 +734,7 @@ impl Document {
                 tip: "",
                 selected: self.selection.is_empty(),
             },
-            scope.clone(),
+            Some(scope.clone()),
         );
         if root.fold {
             ui.ctx().data_mut(|data| data.insert_temp(fold_id, !open));
@@ -757,7 +757,7 @@ impl Document {
                 selected: self.selection.contains(&object_id),
             };
             let response =
-                named_tree_row(ui, ui.make_persistent_id(("definition_primitive", object_id)), &row, format!("{scope}:object:{object_id}"));
+                browser_row(ui, ui.make_persistent_id(("definition_primitive", object_id)), &row, Some(format!("{scope}:object:{object_id}")));
             if response.clicked {
                 let mut selection = if ui.input(|i| i.modifiers.shift || i.modifiers.command) { self.selection.clone() } else { Default::default() };
                 if !selection.insert(object_id) {
@@ -1006,14 +1006,15 @@ impl PcbApp {
         );
         self.apply_utilities(&ctx, picked);
         // Like the project workspaces, Assistant focus withholds editing keys but not Preferences.
-        if enabled && !ctx.egui_wants_keyboard_input() && self.keymap.consume_ignoring(&ctx, crate::keymap::FILE_PREFERENCES, &inactive) {
+        let shortcut_focus = || !ctx.egui_wants_keyboard_input() || pcbcraft_chrome::workspace::browser_has_keyboard_focus(&ctx);
+        if enabled && shortcut_focus() && self.keymap.consume_ignoring(&ctx, crate::keymap::FILE_PREFERENCES, &inactive) {
             self.open_preferences();
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if enabled && !ctx.egui_wants_keyboard_input() && self.keymap.consume_ignoring(&ctx, crate::keymap::FILE_COMMAND_SEARCH, &inactive) {
+        if enabled && shortcut_focus() && self.keymap.consume_ignoring(&ctx, crate::keymap::FILE_COMMAND_SEARCH, &inactive) {
             self.open_command_search(&ctx);
         }
-        if enabled && !assistant_keys && !ctx.egui_wants_keyboard_input() {
+        if enabled && !assistant_keys && shortcut_focus() {
             // Preserve #418's Shift+Save Publish alias: Save As, Open and the other actions these
             // editors never dispatch are ignored, so extra Shift on FILE_SAVE's chord still reaches
             // Publish unless an action active here is bound to it.

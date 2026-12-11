@@ -626,9 +626,9 @@ fn rejected_zone_layer_lists_preserve_everything() {
     }
 }
 
-/// Stored layer lists are canonical: format 70 needs one, earlier formats and the undefined
-/// format 69 refuse one, and a list must hold two or more distinct ascending copper layers,
-/// never alongside `layer`.
+/// Stored layer lists are canonical: format 70 needs one, earlier formats and the zone
+/// minimum-width format 69 refuse one, and a list must hold two or more distinct ascending
+/// copper layers, never alongside `layer`.
 #[test]
 fn stored_zone_layer_lists_are_canonical() {
     let mut s = fixture();
@@ -667,9 +667,9 @@ fn stored_zone_layer_lists_are_canonical() {
     for (index, (board, docs, change)) in refused.into_iter().enumerate() {
         assert!(decode(docs, board, change.as_ref()).is_err(), "case {index}");
     }
-    let undefined = decode(&multi, &multi_board, &|b: &mut Value| b["format"] = json!("pcbcraft-board/69"));
-    let error = undefined.unwrap_err();
-    assert!(!error.contains("newer"), "format 69 is undefined here, not newer: {error}");
+    let min_width = decode(&multi, &multi_board, &|b: &mut Value| b["format"] = json!("pcbcraft-board/69"));
+    let error = min_width.unwrap_err();
+    assert!(error.contains("layers list requires board format 70, 75, 79, 80, 81 or 82"), "format 69 keeps one layer per zone: {error}");
 }
 
 /// Whether a command's published top-level `required`, `oneOf` and `not` accept `params`.

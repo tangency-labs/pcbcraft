@@ -51,7 +51,8 @@ center coordinates and clipped rectangles. Responses identify the contract as
 published geometry or input destination changes. An optional matching `layout`
 on an input call rejects coordinates obtained from an older layout.
 
-Names currently cover ribbon actions (`toolbar:Connect:Wire`), ribbon group
+Names currently cover ribbon actions (`toolbar:Connect:Wire`,
+`toolbar:Connect:Bus`, `toolbar:Connect:Bus entry`), ribbon group
 menus (`toolbar:Connect:menu`), ribbon tabs
 (`tab:View`), menu triggers/rows (`menu:File`), common button and checkbox adapters
 (`button:OK`, `checkbox:…`), named search/property fields (`field:…`) and the
@@ -62,6 +63,37 @@ specialized controls do not yet publish names; use the returned list rather than
 assuming every visible widget has one. Closed popups and scrolled-out controls
 are absent. Fully covered targets are excluded, and disabled targets remain
 inspectable but cannot be selected by name.
+
+### Folded ribbon commands
+
+The ribbon fits its commands to the window's width. On a narrow window a group
+can show fewer buttons, collapse to a single button, or move into the **»**
+menu at the end of the row. A command keeps its name, such as
+`toolbar:Board:Pour copper`, in every layout. While it has no button on the
+row, `ui.handles` lists it under `folded` rather than `handles`, with its
+enabled state and the visible control that reveals it:
+
+```json
+{"handles":[…],"folded":[{"name":"toolbar:Board:Pour copper","enabled":true,"reveal":"toolbar:Board:menu"}]}
+```
+
+`reveal` is the group's caption (`toolbar:GROUP:menu`) or, for a group in the
+**»** menu, `toolbar:more`. A collapsed group's button is
+`toolbar:GROUP:collapsed`; it opens the same drop-down as the caption.
+
+`ui.click` on a folded name reveals and clicks it in one operation: the editor
+opens the group's drop-down (for a group in **»**, the drop-down opens at the
+**»** button) and then clicks the command's row once a paint shows it. The
+operation completes like any other click: poll `ui.inspect` until its ticket
+reports `completed` or `cancelled` before sending the next input. A folded
+command that is disabled is refused, as a disabled button is. `ui.at` and the
+other input commands do not reveal; their error names the control to open
+first. While a drop-down or the **»** flyout is open, each command row is
+`toolbar:GROUP:menu:ACTION`; a folded command's row also carries the command's
+own name. A command whose button is still on the ribbon keeps that name on the
+button, so select its row by the menu name. A group with an inline control, such
+as a grid field, is one row in **»** named `toolbar:GROUP:menu` (labelled
+`GROUP…`); clicking it opens that group's drop-down with the control.
 
 `ui.at` takes `window` and `handle`, returning the enabled target's `x`, `y` and
 `layout`. Missing or duplicate names produce errors. Identical names in separate
@@ -85,7 +117,7 @@ In PCB Layout, `board_layer:VIEW_ID:LAYER_ID:activate` sets the active layer,
 Use the physical layer ID from board inspection, including when two layers
 have similar display names. The Layers card also publishes
 `board_layers:VIEW_ID:setup`, `net_names`, `net_colors`, `show_all`,
-`isolate_active`, and `ratsnest` when accepted connectivity is available.
+`isolate_active`, `dim_inactive`, and `ratsnest` when accepted connectivity is available.
 Groups expose `board_layers:VIEW_ID:group:KEY`, for example `group:copper`.
 
 In Board Setup, use `board_setup:page:KEY` to open a page. Open
@@ -147,8 +179,10 @@ A net key is its saved UUID or its JSON derived target. Choose
 New Zone exposes `new_zone:net` with choices under `new_zone:net:NET_KEY`,
 `new_zone:rectangle`, and `button:Draw`. Selected zones use
 `zone_properties:VIEW_ID:ZONE_ID:KEY`. Discover visible fields with
-`ui.handles`. Examples include `priority`, `layers`, `connection`, and
-`clearance_override`. The `layers` multi-select lists one checkbox per copper
+`ui.handles`. Examples include `priority`, `layers`, `connection`,
+`clearance_override`, `remove_unconnected_islands`, and
+`unconnected_island_area_limit`, which is listed only while
+`remove_unconnected_islands` is off. The `layers` multi-select lists one checkbox per copper
 layer as `zone_properties:VIEW_ID:ZONE_ID:layers:LAYER_ID`, in stack order; each
 toggle commits one edit while the list stays open. A zone keeps at least one layer:
 clicking its only checked layer changes nothing and does not advance the revision,
@@ -159,16 +193,26 @@ For zone refill in PCB Layout, use `toolbar:Board:Pour copper` in the Layout
 tab, or open `toolbar:Board:menu` and choose `toolbar:Board:menu:Pour copper`.
 Ribbon group menus use `toolbar:GROUP:menu:ACTION` for their rows. Saved output
 recipes in the Fabrication menu use `toolbar:Fabrication:menu:recipe:RECIPE_ID`
-so recipe display names stay independent of menu identity.
+so recipe display names stay independent of menu identity; folded, a recipe's
+command name is `toolbar:Fabrication:recipe:RECIPE_ID`.
+On a narrow window, `toolbar:Board:Pour copper` may be
+[folded](#folded-ribbon-commands); clicking that name still runs it.
 Open `toolbar:workspace` to discover workspace rows by workspace ID,
-including beside and window actions where offered. Use `toolbar:commands`
-as the scroll target when a narrow ribbon clips the commands.
+including beside and window actions where offered.
 
 Canvas context menus use `canvas_menu:VIEW_ID:CONTEXT:ACTION`. Open the
 menu with a right click on a projected point or the canvas. Contexts include
 `board`, `route`, `schematic`, and `schematic_tool`. Schematic symbol and wire
 menus include the object ID, and wire menus also include the segment index.
 Use `ui.handles` to discover the current menu actions and their availability.
+Over a pad, copper or airwire with a persistent net, the `board` menu also has
+`ratsnest:hide` or `ratsnest:show`, `ratsnest:only` and `ratsnest:all`, for
+example `canvas_menu:VIEW_ID:board:ratsnest:only`; `all` is disabled while the
+view's filter is in its default state, with no net hidden and no show-only choice.
+In PCB Layout the Net Inspector publishes `net_inspector:VIEW_ID:net:NET` for each
+row and, once the board has accepted connectivity, `net_inspector:VIEW_ID:ratsnest:NET`
+for its ratsnest eye, keyed by persistent net UUID, and
+`net_inspector:VIEW_ID:ratsnest:all` while the filter is not in its default state.
 Net labels, text, and hierarchy objects expose the same view and object
 scoping. Hierarchy menus use `canvas_menu:VIEW_ID:schematic:hierarchy:OBJECT`,
 where `OBJECT` is `sheet-symbol-N`, or `label-N` for a hierarchical label and

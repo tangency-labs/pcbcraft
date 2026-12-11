@@ -45,8 +45,8 @@ selected tracks translate once; unselected track ends on moved pads follow the
 existing footprint movement policy.
 
 With a zone selected, **Properties** edits its net, copper layers, priority,
-clearance override, thermal gap, spoke width, connection style and minimum island
-area. Lengths use the selected display units and accept explicit unit suffixes.
+clearance override, thermal gap, spoke width, connection style and
+[island removal](#island-removal). Lengths use the selected display units and accept explicit unit suffixes.
 Island area is shown in mm². Each committed change is one undoable transaction;
 the resulting fill is recalculated from the new saved intent.
 
@@ -111,13 +111,51 @@ A spoke counts toward its pad only when one unbroken piece of it touches the pad
 and reaches past the thermal gap into copper that survives minimum-area removal.
 A pad that one spoke reaches still joins the zone, and DRC reports it as
 `thermal_spokes` with the found and required counts. A pad that no spoke reaches
-gets no copper from the zone, and its airwire stays. Minimum-area removal reports
-affected pad islands in DRC. **Remove unconnected islands** in zone Properties
-also removes any island that touches no pad, via or track of the zone's net,
-whatever its size; it is off by default. Fill inspection lists every removed
-island with its reason (`minimum_area` or `unconnected`), area and bounds.
-Retired or ambiguous
+gets no copper from the zone, and its airwire stays. Retired or ambiguous
 net identities produce no conductive fill and remain explicit findings.
+
+**Minimum width** in zone Properties (`min_width_nm`, 0 by default) removes
+every part of the fill narrower than that width. Each island is shrunk by half
+the width, grown back by the same distance and clipped to the island, so copper
+never moves toward an obstacle. Necks, slivers and spikes narrower than the
+width disappear, which also removes the narrow strips and near-folded corners
+that fabrication export refuses (see below). A removed neck can split an island
+in two; an island with no part that wide is removed with reason
+`minimum_width`. Convex corners of the fill become arcs of half the width;
+wider copper and inside corners are unchanged. Thermal spokes narrower than the
+minimum width are removed as well, so keep the spoke width at least as large.
+Copper exactly as wide as the minimum width is kept; at an odd width in
+nanometres, copper 1 nm narrower is kept too. Where such copper leaves
+the geometry kernel too thin a core to work with, that island is trimmed with a
+radius up to 3 µm smaller, so copper up to 6 µm narrower than the width can
+also stay there.
+A thermal zone whose minimum width exceeds its spoke width is still accepted,
+but Properties shows a warning beside the field and fill inspection lists it
+under the zone's `warnings` with reason `min_width_exceeds_spoke_width`. The
+warning compares the zone's own spoke width; a pad or footprint override wider
+than the minimum width keeps that pad's spokes. It says the fill can remove the
+other spokes rather than that it will: on an island trimmed with a smaller
+radius (above), a spoke up to 6 µm narrower than the width can remain.
+A zone on several copper layers applies its minimum width to each layer's fill
+separately, so a neck on any of its layers is removed there.
+The default of 0 leaves existing fills unchanged.
+
+### Island removal
+
+A zone has three island settings in Properties, all off by default:
+
+- **Minimum island area** removes every island smaller than the area, connected
+  or not. DRC reports pads that lose their copper this way.
+- **Remove unconnected islands** removes every island that touches no pad, via
+  or track of the zone's net, whatever its size.
+- **Unconnected island area limit** removes only unconnected islands smaller
+  than the area. Connected islands are kept whatever their size. The field is
+  hidden while **Remove unconnected islands** is on, and turning that option on
+  clears the limit in the same edit.
+
+Areas are shown in mm². Fill inspection lists every removed island with its
+reason (`minimum_area`, `unconnected` or `minimum_width`), area and bounds. An island removed by
+either unconnected-island setting has the reason `unconnected`.
 
 Connectivity and airwires use actual retained islands, so disconnected pieces of
 one zone do not become electrically joined merely by sharing its UUID. This holds
@@ -253,9 +291,13 @@ snapshot and history unchanged.
 
 Options contain `priority`, optional `clearance_nm`, `thermal_gap_nm`,
 `spoke_width_nm`, `connection` (`thermal`, `solid`, `none`),
-`min_island_area_nm2` and optional `remove_unconnected_islands`. Omitted options
-on creation use priority 0, inherited clearance, 0.3 mm gap/spoke width, thermal
-connections, zero minimum area and no unconnected island removal.
+`min_island_area_nm2`, optional `remove_unconnected_islands` and optional
+`min_unconnected_island_area_nm2` (0 to 10^18 nm², 0 meaning off) and optional
+`min_width_nm` (0, or 10000–10000000 nm). The commands refuse a nonzero
+`min_unconnected_island_area_nm2` together with
+`remove_unconnected_islands: true`. Omitted options on creation use priority 0,
+inherited clearance, 0.3 mm gap/spoke width, thermal connections, zero minimum
+area, no unconnected island removal and no minimum width.
 An omitted `clearance_nm` within a replacement options object restores inherited
 clearance. Explicit stored null is not an alternate encoding.
 
@@ -267,7 +309,9 @@ unavailable without starting work; it is a query, so a read-only
 [headless session](../automation/headless-mcp.md) can run it. A ready result lists, for each zone
 and each of its layers, the `layer`, its
 retained island count, `dropped` count and `removed` islands (`reason`,
-`area_nm2`, `bounds_nm` as minimum x, minimum y, maximum x, maximum y). Neither command dirties native files or adds
+`area_nm2`, `bounds_nm` as minimum x, minimum y, maximum x, maximum y). A zone
+whose settings are valid but probably unintended also lists `warnings`, each with
+a stable `reason` and a `message`; the list is omitted when empty. Neither command dirties native files or adds
 a document undo entry.
 
 ### Fill geometry
@@ -329,13 +373,19 @@ is a polygon in board coordinates. Pass an empty array to clear existing holes.
 
 Current board files use [format 59](../formats/native-project-storage.md#current-board-records),
 or format 70 when a zone has several copper layers (79 when the board also has
-length-matching groups or a solder mask entry). A one-layer zone stores
+length-matching groups or a solder mask entry). A zone minimum width uses format
+69, or format 75 when the board also has a multi-layer zone, length-matching
+groups or a solder mask entry. A one-layer zone stores
 `layer`; a zone on several layers stores `layers` instead, so projects whose
 zones each have one layer save with unchanged bytes. Releases that predate
 format 70 refuse such a board as newer.
 Each zone is one JSON line in UUID order and contains only authored intent,
 including whether to remove unconnected islands. Older boards load with that
-option off.
+option off. A board with an unconnected-island area limit on any zone saves as
+format 73, or format 81 when the board also has a zone on several copper layers.
+A board with an unconnected-island area limit and either a zone minimum width
+or a driving placement dimension saves as format 82. Each field is omitted when
+its option is off, so other boards keep their format and bytes.
 Removing the final zone omits the array. Historical format 20 requires a
 nonempty `zones` array. Folder and archive codecs, recovery, and Undo/Redo
 use the authored records. Fill and preview are derived in memory.
@@ -344,7 +394,7 @@ A board allows 256 zones, 1,024 zone layers in total (each zone counts once per
 layer) and 8,192 total vertices, with 3–256 distinct bounded
 vertices per zone. Closure is implicit, area must be nonzero and edges must not
 self-intersect or touch. Priority is 0–1000. Clearance overrides, thermal gaps
-and spoke widths are 10 µm–10 mm, and minimum island area is 0–1 m². Layer UUIDs
+and spoke widths are 10 µm–10 mm, and both island area limits are 0–1 m². Layer UUIDs
 must name copper on the owning board, up to 64 per zone, and net UUIDs must exist in its registry.
 Zone clipboard copying and duplication remain outside this slice; a selection
 containing zones is refused as a whole rather than copying or cutting a subset.

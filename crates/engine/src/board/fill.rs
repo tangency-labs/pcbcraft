@@ -91,8 +91,11 @@ pub struct Island {
 pub enum RemovalReason {
     /// Smaller than the zone's minimum island area.
     MinimumArea,
-    /// Touches no pad, via or track of the zone's net.
+    /// Touches no pad, via or track of the zone's net, and the zone removes every such island
+    /// or this one is smaller than its unconnected-island area limit.
     Unconnected,
+    /// No part of the island is as wide as the zone's minimum width.
+    MinimumWidth,
 }
 
 /// One island a zone policy removed, reported so the removal can be reviewed.
@@ -198,6 +201,18 @@ pub(super) fn island_contacts_copper(island: &Regions, object: &Object) -> Resul
         return Ok(false);
     }
     intersects_copper(island, contour, 0).map_err(|err| format!("contact with {}: {err}", object.name))
+}
+
+/// Whether `object`'s copper touches a retained island of zone `zone` on one of `layers` in
+/// `fill`. A zone absent from the fill, filled only on other layers, or whose islands miss the
+/// object, does not; geometry errors propagate.
+pub(super) fn zone_contacts(fill: &Fill, zone: Uuid, layers: &[Uuid], object: &Object) -> Result<bool, String> {
+    for island in fill.zones.iter().filter(|filled| filled.id == zone && layers.contains(&filled.layer)).flat_map(|filled| &filled.islands) {
+        if island_contacts_copper(&island.region, object)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Clip without translating a kernel refusal into empty material.
@@ -319,6 +334,9 @@ struct ZoneSources<'a> {
 /// Generate one zone on one of its copper layers, `(zone, layer)`, against an immutable board
 /// and already completed higher-priority fills. Only copper, keepouts and zones on `layer` take
 /// part. Equal-priority foreign outlines receive mutual clearance, avoiding a UUID-order winner.
+/// An island below `min_island_area_nm2` is removed whatever it touches. Otherwise an island
+/// with no same-net contact is removed when the zone removes unconnected islands or when it is
+/// below `min_unconnected_island_area_nm2`.
 fn zone_fill(
     view: BoardView<'_>,
     (zone, layer): (&Zone, Uuid),
@@ -413,15 +431,21 @@ fn zone_fill(
         Cuts::new(cuts.into_iter().map(|cut| cut.region).collect())
     } else {
         let (cuts, spokes) = templates::thermal_cuts(&base, cuts, &thermals, memo, canceled)?;
-        // Only a removed island can lower a count, and only removal needs the prepared pads.
-        let thermals = (zone.options.min_island_area_nm2 > 0).then_some(thermals);
+        // Only a removed island or the minimum-width trim can lower a count, and only they
+        // need the prepared pads.
+        let thermals = (zone.options.min_island_area_nm2 > 0 || zone.options.min_width_nm > 0).then_some(thermals);
         thermal_diagnostics = Some((thermal_pads, thermals, spokes));
         cuts
     };
     let material = cuts.subtract_zone_clearances(base, canceled).map_err(|err| format!("subtract clearances: {err}"))?;
     let mut result = ZoneFill { id: zone.id, net: zone.net, layer, islands: Vec::new(), dropped: 0, removed: Vec::new(), clearance_nm: clearance };
+    // The minimum-width trim runs on this layer's material, so a multi-layer zone is trimmed on
+    // each of its layers independently.
+    let (islands, narrow) = open_to_width(&material, zone.options.min_width_nm, canceled).map_err(|err| format!("apply minimum width: {err}"))?;
+    result.dropped += narrow.len();
+    result.removed.extend(narrow);
     let mut removed_pad_contacts = BTreeSet::new();
-    for island in material.islands() {
+    for island in islands {
         check_cancel(canceled)?;
         let mut contacts = Vec::new();
         let bounds = island.bounds_nm().ok_or("Retained island has no bounds.")?;
@@ -458,8 +482,9 @@ fn zone_fill(
                     items,
                 });
             }
-        } else if zone.options.remove_unconnected_islands && contacts.is_empty() {
+        } else if contacts.is_empty() && (zone.options.remove_unconnected_islands || area_nm2 < zone.options.min_unconnected_island_area_nm2 as f64) {
             // No same-net pad, via or track touches this island, so it cannot carry the net.
+            // The area limit removes only such islands; a connected island is always kept here.
             result.dropped += 1;
             result.removed.push(RemovedIsland { reason: RemovalReason::Unconnected, area_nm2, bounds_nm: bounds });
         } else {
@@ -468,12 +493,93 @@ fn zone_fill(
         }
     }
     if let Some((pads, thermals, mut spokes)) = thermal_diagnostics {
+        // The minimum-width trim can narrow or remove any spoke, so recount every pad.
+        if zone.options.min_width_nm > 0 {
+            removed_pad_contacts.extend(pads.iter().copied());
+        }
         if let Some(thermals) = thermals.filter(|_| !removed_pad_contacts.is_empty()) {
             templates::recount_retained_spokes(&thermals, &pads, &mut spokes, &removed_pad_contacts, &result.islands, canceled)?;
         }
         starved_thermals(view, (zone, layer), pads.into_iter().map(|index| &objects[index]).zip(spokes), fill);
     }
     Ok(result)
+}
+
+/// How much smaller each retry of a degenerate opening in [`open_to_width`] makes the radius.
+const OPENING_RETRY_STEP_NM: i64 = 1_000;
+/// How many smaller radii [`open_to_width`] tries before reporting the kernel's refusal.
+const OPENING_RETRIES: i64 = 3;
+
+/// Remove every part of the fill narrower than `width_nm` by a morphological opening of each
+/// island: erode by half the width, dilate the remainder back by the same distance, and clip
+/// the result to the island so no copper moves toward an obstacle. Necks, slivers and spikes
+/// narrower than the width disappear, and convex corners become arcs of half the width; wider
+/// copper and concave corners are unchanged. A neck's removal can split an island in two.
+/// Islands with no part that wide vanish and are returned as removed, with their area and
+/// bounds before the opening. A width of 0 returns the islands unchanged.
+///
+/// Copper exactly `width_nm` wide, such as a thermal spoke as wide as the setting, is kept; at
+/// an odd `width_nm`, copper 1 nm narrower is kept too, so the eroded core is at least 2 nm.
+/// Eroding such a feature leaves a core only nanometres wide, which the planar kernel can
+/// refuse to build; when it refuses an island's opening, that island is opened again with a
+/// radius [`OPENING_RETRY_STEP_NM`] smaller, up to [`OPENING_RETRIES`] times. A retried island
+/// therefore also keeps copper up to twice the reduction narrower than the width.
+///
+/// # Errors
+/// Returns cancellation, or the kernel's refusal when every retry of an island also fails; no
+/// partially opened material is returned.
+fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool>) -> Result<(Vec<Regions>, Vec<RemovedIsland>), String> {
+    if width_nm == 0 {
+        return Ok((material.islands().collect(), Vec::new()));
+    }
+    // The largest whole-nanometre radius that leaves a feature exactly `width_nm` wide a core
+    // at least 2 nm wide: the kernel drops a 1 nm core without an error, which would remove an
+    // exact-width island at an odd width. At an odd width, copper 1 nm narrower is kept too.
+    let radius = ((width_nm - 2) / 2).max(0);
+    let mut kept = Vec::new();
+    let mut removed = Vec::new();
+    for island in material.islands() {
+        let mut attempt = 0;
+        let opened = loop {
+            match open_island(&island, radius - attempt * OPENING_RETRY_STEP_NM, canceled) {
+                Ok(opened) => break opened,
+                Err(error) if error.retry && attempt < OPENING_RETRIES => attempt += 1,
+                Err(error) => return Err(error.message),
+            }
+        };
+        if opened.is_empty() {
+            let area_nm2 = island.area().map_err(|e| e.to_string())?.value_nm2;
+            let bounds_nm = island.bounds_nm().ok_or("Removed island has no bounds.")?;
+            removed.push(RemovedIsland { reason: RemovalReason::MinimumWidth, area_nm2, bounds_nm });
+        } else {
+            kept.extend(opened.islands());
+        }
+    }
+    Ok((kept, removed))
+}
+
+/// Why [`open_island`] failed: cancellation is never retried, a kernel refusal may be.
+struct OpeningError {
+    message: String,
+    retry: bool,
+}
+
+/// Open one island at `radius`: erode, dilate the core back and clip it to the island. An
+/// empty result means no part of the island survives.
+///
+/// # Errors
+/// Returns cancellation, or a kernel refusal marked as retryable.
+fn open_island(island: &Regions, radius: i64, canceled: Option<&AtomicBool>) -> Result<Regions, OpeningError> {
+    let cancel = |message: String| OpeningError { message, retry: false };
+    let kernel = |message: String| OpeningError { message, retry: true };
+    check_cancel(canceled).map_err(cancel)?;
+    let core = island.offset_line_arc(-radius).map_err(|e| kernel(e.to_string()))?;
+    if core.is_empty() {
+        return Ok(core);
+    }
+    check_cancel(canceled).map_err(cancel)?;
+    let grown = core.offset_line_arc(radius).map_err(|e| kernel(e.to_string()))?;
+    clip(&grown, island, Operation::Intersection).map_err(kernel)
 }
 
 /// Report each pad that some but too few spokes reach. A pad that no spoke reaches gets no
@@ -504,9 +610,15 @@ pub fn compute(view: BoardView<'_>) -> Result<Arc<Fill>, String> {
     compute_cancellable(view, None, &mut |_| {})
 }
 
-/// Worker calculation samples cancellation before preparation and between indivisible kernel
-/// operations. Aborted calculations return no partial physical connectivity or display mesh.
-fn compute_cancellable(view: BoardView<'_>, canceled: Option<&AtomicBool>, report: &mut dyn FnMut(usize)) -> Result<Arc<Fill>, String> {
+/// Worker calculation samples cancellation before preparation, between zones and between
+/// indivisible kernel operations, and calls `report` with the count of zones completed so far.
+/// A set flag returns the "Zone fill canceled." error: aborted calculations return no partial
+/// physical connectivity or display mesh, and nothing is written to the fill cache.
+pub(in crate::board) fn compute_cancellable(
+    view: BoardView<'_>,
+    canceled: Option<&AtomicBool>,
+    report: &mut dyn FnMut(usize),
+) -> Result<Arc<Fill>, String> {
     check_cancel(canceled)?;
     view.require_pad_group_drc_support()?;
     view.require_no_teardrops()?;

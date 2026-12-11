@@ -632,6 +632,80 @@ fn different_zone_nets_are_refused_until_one_is_chosen() {
     assert_eq!(view(&s).vias().iter().find(|v| v.id == chosen).unwrap().net_assignment.map(|a| a.net), Some(second));
 }
 
+/// The several-nets refusal carries one typed choice per net with its persistent `target`, its
+/// readable name and each containing zone with that zone's copper layer, so a chooser never
+/// reads the message. A choice's `target` places the via on that net.
+#[test]
+fn the_several_nets_refusal_lists_typed_choices() {
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    let first_target = targets(&s).remove(0);
+    let first = zone(&mut s, &first_target, layers[0], &square(-30_000_000, 5_000_000));
+    let first_zone = view(&s).zones()[0].id;
+    run(&mut s, crate::board::zones::SET_ZONE, json!({"zone":first_zone,"layers":layers})).unwrap();
+    let second_target = other_target(&s, first);
+    let second = zone(&mut s, &second_target, layers[1], &square(-30_000_000, 5_000_000));
+    let names: BTreeMap<_, _> = view(&s).layers().into_iter().map(|layer| (layer.id, layer.name)).collect();
+    let project = s.project().unwrap();
+    let expected: Vec<_> = BTreeSet::from([first, second])
+        .into_iter()
+        .map(|net| {
+            let zones: Vec<_> = view(&s)
+                .zones()
+                .iter()
+                .filter(|zone| zone.net == net)
+                .flat_map(|zone| zone.layers.iter().map(|layer| json!({"zone":zone.id,"layer":layer,"layer_name":names[layer]})))
+                .collect();
+            json!({
+                "target":{"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":net},
+                "name":net_name(&s, net),
+                "zones":zones,
+            })
+        })
+        .collect();
+
+    let error = run(&mut s, crate::ADD_VIA, json!({"at":{"x_nm":-30_000_000,"y_nm":-30_000_000}})).unwrap_err();
+    assert_eq!(error.code(), crate::error_codes::ErrorCode::InvalidParams);
+    assert_eq!(error.details(), json!({"reason":"choose_via_net","choices":expected}));
+    assert_eq!(expected[0]["zones"].as_array().map(Vec::len), Some(if first < second { 2 } else { 1 }));
+
+    let at = json!({"x_nm":-30_000_000,"y_nm":-30_000_000});
+    let revision = s.revision();
+    let gone = view(&s).zones()[0].id;
+    run(&mut s, crate::board::zones::DELETE_ZONES, json!({"zones":[gone]})).unwrap();
+    let stale = s.apply(crate::ADD_VIA, &json!({"at":at,"target":expected[1]["target"],"expected_revision":revision}));
+    assert!(matches!(stale, Err(CommandError::StaleRevision { .. })), "{stale:?}");
+    s.apply("edit.undo", &Value::Null).unwrap();
+
+    let chosen = run(&mut s, crate::ADD_VIA, json!({"at":at,"target":expected[1]["target"]}));
+    assert!(chosen.is_ok(), "{chosen:?}");
+    let placed = view(&s).vias()[0].net_assignment.map(|a| a.net);
+    assert_eq!(placed, Some(first.max(second)));
+}
+
+/// A retired zone net is never offered: zones of a retired and an active net offer only the
+/// active one, and a retired net alone offers no choice.
+#[test]
+fn a_retired_zone_net_is_not_offered() {
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    run(&mut s, crate::net_labels::ADD, json!({"name":"GND","style":"global","x_nm":-50_000_000,"y_nm":0})).unwrap();
+    let label = s.project().unwrap().net_labels().iter().find(|l| l.name == "GND").unwrap().id;
+    let rows = s.project().unwrap().inspect_net_registry().unwrap();
+    let ground =
+        rows["nets"].as_array().unwrap().iter().find(|r| r["name"] == "GND").map(|r| json!({"kind":"derived","anchor":r["anchor"]})).unwrap();
+    let retired = zone(&mut s, &ground, layers[0], &square(-30_000_000, 5_000_000));
+    run(&mut s, crate::net_labels::DELETE, json!({"id":format!("net-label-{label}")})).unwrap();
+    let at = json!({"at":{"x_nm":-30_000_000,"y_nm":-30_000_000}});
+    assert_eq!(run(&mut s, crate::ADD_VIA, at.clone()).unwrap_err().details(), json!({}));
+
+    let target = other_target(&s, retired);
+    let active = zone(&mut s, &target, layers[1], &square(-30_000_000, 5_000_000));
+    let details = run(&mut s, crate::ADD_VIA, at).unwrap_err().details();
+    let offered: Vec<_> = details["choices"].as_array().unwrap().iter().map(|choice| choice["target"]["net"].clone()).collect();
+    assert_eq!(offered, vec![json!(active)]);
+}
+
 /// The refusal names the real `pcb.add_via` parameter, `target`, with its persistent shape filled
 /// in for this project and board scope, since `pcb.add_via` has no `net` parameter.
 fn assert_target_hint(s: &Session, error: &str) {
@@ -876,4 +950,43 @@ fn merging_nets_leaves_a_locked_via_on_its_saved_target() {
     assert_eq!(unresolved.len(), 1, "{unresolved:?}");
     assert_eq!(unresolved[0].items, vec![locked.to_string()]);
     assert!(unresolved[0].message.contains("continues as") && unresolved[0].message.contains(&merged.to_string()), "{}", unresolved[0].message);
+}
+
+/// A board whose outline layer also carries a stray open line cannot resolve strict stock:
+/// the row keeps the authored net but reports the physical refusal, not a made-up verdict.
+/// Boards with no authored outline at all keep the authored contact answer unchanged.
+#[test]
+fn an_unresolvable_profile_refuses_physical_contact_honestly() {
+    let mut s = routed_fixture();
+    let target = targets(&s).remove(0);
+    let outline = {
+        let layers = view(&s).layers();
+        layers.iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id
+    };
+    let rect = |x: i64, y: i64, x2: i64, y2: i64| {
+        vec![Point { x_nm: x, y_nm: y }, Point { x_nm: x2, y_nm: y }, Point { x_nm: x2, y_nm: y2 }, Point { x_nm: x, y_nm: y2 }]
+    };
+    let via_id = via(&mut s, Some(&target), -30_000_000);
+    // The legacy gate: with no outline drawing at all, the row answers from the authored model.
+    let authored = view(&s).inspect_vias().into_iter().find(|row| row["id"] == json!(via_id)).unwrap();
+    assert_eq!(authored["connected_to_pad"], false, "an outline-less board keeps the authored answer");
+
+    run(
+        &mut s,
+        crate::board::drawing::ADD_DRAWING,
+        json!({"layer":outline,"points":rect(-40_000_000, -40_000_000, 40_000_000, 40_000_000),"closed":true}),
+    )
+    .unwrap();
+    run(
+        &mut s,
+        crate::board::drawing::ADD_DRAWING,
+        json!({"layer":outline,"points":vec![Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 5_000_000, y_nm: 0 }],"closed":false}),
+    )
+    .unwrap();
+    let refused = s.execute(super::INSPECT_VIA_CONTACTS, &json!({"vias":[via_id]})).unwrap()["vias"][0].clone();
+    assert_eq!(refused["connected_to_pad"], Value::Null);
+    assert!(refused["geometry_error"].as_str().unwrap().contains("Cannot resolve strict Board Outline"), "{}", refused["geometry_error"]);
+    let row = view(&s).inspect_vias().into_iter().find(|row| row["id"] == json!(via_id)).unwrap();
+    assert!(row["net"].is_string(), "the authored net channel is unaffected");
+    assert!(row.get("geometry_error").is_none());
 }

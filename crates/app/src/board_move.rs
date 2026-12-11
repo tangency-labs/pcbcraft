@@ -245,7 +245,7 @@ impl PcbApp {
             let stale = drag.as_ref().is_some_and(|drag| input != Some(drag.source))
                 || view.board.movement.draft.as_ref().is_some_and(|draft| {
                     input != Some(draft.source)
-                        || draft.hidden != view.board.hidden_layers
+                        || draft.hidden != view.board.physical_hidden_layers()
                         || draft.layer != view.board.active_layer
                         || draft.filters != view.filters
                         || draft.items != crate::board_clipboard::selection(&view.board, &project)
@@ -313,7 +313,7 @@ impl PcbApp {
                     delta: Point { x_nm: 0, y_nm: 0 },
                     shown: project,
                     error: None,
-                    hidden: view.board.hidden_layers.clone(),
+                    hidden: view.board.physical_hidden_layers(),
                     layer: view.board.active_layer.clone(),
                     filters: view.filters,
                 })
@@ -381,6 +381,8 @@ impl PcbApp {
             target: Some(target),
             active_layer: view.board.active_layer.clone(),
             hidden_layers: view.board.hidden_layers.clone(),
+            // Previews draw the same airwires the view does, per-net filter included.
+            ratsnest_nets: view.board.ratsnest_nets.clone(),
             selection: items.footprints,
             ..Default::default()
         };

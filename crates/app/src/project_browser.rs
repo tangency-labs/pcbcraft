@@ -367,17 +367,10 @@ impl ProjectBrowser {
         }
         let snapshot = session.snapshot()?;
         let mut action = None;
-        let (card, toggle) = workspace::named_floating_card(
-            ui,
-            egui::Id::unique("project_browser"),
-            "Browser",
-            canvas,
-            self.collapsed,
-            &format!("browser:{}:collapse", view.0),
-            |ui| {
+        let (card, toggle) =
+            workspace::browser_card(ui, egui::Id::unique("project_browser"), canvas, self.collapsed, &format!("browser:{}:collapse", view.0), |ui| {
                 action = self.tree(ui, snapshot, view, active, selected, footprints, filters, inspection, hidden, can_close_project);
-            },
-        );
+            });
         if toggle {
             self.collapsed = !self.collapsed;
         }
@@ -509,7 +502,7 @@ impl ProjectBrowser {
                                     }
                                 }
                             } else {
-                                workspace::tree_row(ui, widget, &row);
+                                workspace::browser_row(ui, widget, &row, None);
                             }
                         }
                     }
@@ -689,7 +682,7 @@ impl Tree<'_> {
     /// a double click or the context menu's Zoom to Selection selects and frames the object.
     fn item(&mut self, ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, key: String, action: Action) {
         let handle = format!("browser:{}:{key}", self.view.0);
-        let response = workspace::named_tree_row(ui, id, row, handle.clone());
+        let response = workspace::browser_row(ui, id, row, Some(handle.clone()));
         let zoomed = action.zoomed().filter(|_| self.same_workspace(&action));
         pcbcraft_chrome::menu::context(&response.response, |ui| {
             let menu = format!("{handle}:menu");
@@ -723,7 +716,7 @@ impl Tree<'_> {
         let access = matches!(node, Node::Board(_)).then(|| format!("Board {label}"));
         let row = TreeRow { depth, fold: Some(open), icon: Some(icon), label, accessibility_label: access.as_deref(), tip: "", selected };
         let handle = format!("browser:{}:{}", self.view.0, node.key());
-        let response = workspace::named_tree_row(ui, ui.make_persistent_id(("project_browser", node)), &row, handle.clone());
+        let response = workspace::browser_row(ui, ui.make_persistent_id(("project_browser", node)), &row, Some(handle.clone()));
         if pick.is_some() || matches!(node, Node::Project | Node::Sheets | Node::Sheet(_)) {
             pcbcraft_chrome::menu::context(&response.response, |ui| {
                 let menu = format!("{handle}:menu");
@@ -781,10 +774,11 @@ impl Tree<'_> {
 
 /// Empty lists use the shared row metrics, aligned with their future item labels.
 fn empty_row(ui: &mut Ui, depth: usize, label: &str) {
-    workspace::tree_row(
+    workspace::browser_row(
         ui,
         ui.make_persistent_id(("browser_empty", label, depth)),
         &TreeRow { depth, fold: None, icon: None, label, accessibility_label: None, tip: "", selected: false },
+        None,
     );
 }
 
@@ -920,6 +914,24 @@ mod tests {
         assert!(harness.query_by_label("Expand Browser").is_none() && harness.query_by_label("Collapse Browser").is_none());
         click(&mut harness, "Toggle Browser");
         harness.get_by_label("Main");
+        assert_eq!(harness.state().session.revision(), 4);
+    }
+
+    /// Clicking a branch gives it keyboard focus. It folds with Left and unfolds with Right, without editing the project.
+    #[test]
+    fn focused_browser_rows_fold_with_the_arrow_keys() {
+        let mut harness = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app| app.frame(ui), wired_app());
+        harness.run();
+        harness.get_by_label("Symbols");
+        let row = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Main");
+        row.click();
+        harness.run();
+        harness.key_press(egui::Key::ArrowLeft);
+        harness.run();
+        assert!(harness.query_by_label("Symbols").is_none());
+        harness.key_press(egui::Key::ArrowRight);
+        harness.run();
+        harness.get_by_label("Symbols");
         assert_eq!(harness.state().session.revision(), 4);
     }
 }
