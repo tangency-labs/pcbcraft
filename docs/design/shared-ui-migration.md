@@ -156,7 +156,9 @@ paints labels, shortcuts and check marks, and reports their accessible state.
 PCBcraft supplies its command glyphs, popup placement and action handlers.
 Canvas context menu rows show the same glyph as the ribbon command they repeat.
 Rows that remove work, such as Delete, use the kit's danger row style
-(`MenuItem::danger`): the label, shortcut and glyph take the error ink.
+(`MenuItem::danger`): the label and shortcut take the error ink. A glyph drawn
+from a shared master, such as Delete's, uses the kit's danger finish
+(`icons::paint_danger`); PCBcraft's own glyphs are drawn in the error ink.
 The application clears the shared widget geometry registry at the start of
 each frame before drawing the primary and detached views.
 
