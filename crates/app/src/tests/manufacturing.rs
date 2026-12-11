@@ -209,3 +209,23 @@ fn output_setup_is_shared_and_generates_only_the_saved_selection() {
     assert_eq!(h.state().session.revision(), saved_revision);
     assert!(matches!(h.state().dialog, Dialog::None));
 }
+
+/// Manufacturing shows its notices and errors in the same bottom status bar as Schematic and
+/// PCB Layout, not in a label under the ribbon.
+#[test]
+fn manufacturing_messages_are_in_the_bottom_status_bar() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400.0, 900.0));
+    resistor_at_origin(&mut h);
+    let ctx = h.ctx.clone();
+    h.state_mut().place_manufacturing(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.state_mut().file_notice = Some("Undo through MCP".into());
+    h.run();
+    let notice = h.get_by_label("Undo through MCP").rect();
+    assert!(notice.top() > 900. - 48., "notice drawn at {notice:?}, not in the bottom status bar");
+    h.state_mut().message = Some("Manufacturing test error".into());
+    h.run();
+    let error = h.get_by_label("Manufacturing test error").rect();
+    assert!(error.top() > 900. - 48., "error drawn at {error:?}, not in the bottom status bar");
+    assert!(h.query_by_label("Undo through MCP").is_none(), "the error replaces the notice");
+}
