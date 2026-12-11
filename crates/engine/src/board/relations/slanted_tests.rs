@@ -129,8 +129,8 @@ fn a_dimension_on_a_slanted_edge_cannot_drive() {
     assert!(error.to_string().contains("slanted edge"), "{error}");
 }
 
-/// A slanted edge witness saves as board format 85 and reopens byte for byte; earlier headers
-/// refuse it, format 85 needs one, and the board returns to its earlier format without one.
+/// A slanted edge witness saves as board format 87 and reopens byte for byte; earlier headers
+/// refuse it, format 87 needs one, and the board returns to its earlier format without one.
 #[test]
 fn a_slanted_edge_witness_saves_as_its_own_board_format() {
     let mut s = fixture(false);
@@ -140,13 +140,13 @@ fn a_slanted_edge_witness_saves_as_its_own_board_format() {
     let point = pick(&mut s, 0, "fp.origin", None);
     let edge = pad_edge(&mut s, 1, "right");
     let id = add(&mut s, "point_edge", point.clone(), edge);
-    assert_eq!(board_format(&s), "pcbcraft-board/85");
+    assert_eq!(board_format(&s), "pcbcraft-board/87");
     let saved = bytes(&s);
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
     let path = test_board_path(&saved);
     let with_header = |header: &str| {
         let mut documents = saved.clone();
-        let text = String::from_utf8(saved[&path].clone()).unwrap().replacen("pcbcraft-board/85", header, 1);
+        let text = String::from_utf8(saved[&path].clone()).unwrap().replacen("pcbcraft-board/87", header, 1);
         documents.insert(path.clone(), text.into_bytes());
         documents
     };
@@ -159,10 +159,10 @@ fn a_slanted_edge_witness_saves_as_its_own_board_format() {
     let square = add(&mut s, "point_edge", point, square_edge);
     let mut axis_only = bytes(&s);
     assert_eq!(board_format(&s), plain);
-    let text = String::from_utf8(axis_only[&path].clone()).unwrap().replacen(plain.as_str().unwrap(), "pcbcraft-board/85", 1);
+    let text = String::from_utf8(axis_only[&path].clone()).unwrap().replacen(plain.as_str().unwrap(), "pcbcraft-board/87", 1);
     axis_only.insert(path.clone(), text.into_bytes());
     let error = decode_documents(&axis_only).err().unwrap();
-    assert!(error.contains("format 85 requires"), "{error}");
+    assert!(error.contains("that format requires"), "{error}");
     assert!(row(&mut s, &square)["measure"]["kind"] == "projection");
 }
 
@@ -304,7 +304,7 @@ fn a_turned_flat_too_short_to_tell_one_degree_apart_is_not_offered() {
     }
 }
 
-/// A board with a driving dimension and a slanted edge saves as format 85, reopens byte for byte,
+/// A board with a driving dimension and a slanted edge saves as format 87, reopens byte for byte,
 /// and returns to format 80 when the slanted dimension goes.
 #[test]
 fn a_driving_dimension_and_a_slanted_edge_save_as_one_format() {
@@ -316,14 +316,14 @@ fn a_driving_dimension_and_a_slanted_edge_save_as_one_format() {
     turn(&mut s, 1, 30);
     let edge = pad_edge(&mut s, 1, "right");
     let slanted = add(&mut s, "point_edge", a0, edge);
-    assert_eq!(board_format(&s), "pcbcraft-board/85");
+    assert_eq!(board_format(&s), "pcbcraft-board/87");
     let saved = bytes(&s);
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
     run(&mut s, DELETE, json!({"ids":[slanted]})).unwrap();
     assert_eq!(board_format(&s), "pcbcraft-board/80");
 }
 
-/// A board with reference intent and a slanted edge saves as format 85 with both records and
+/// A board with reference intent and a slanted edge saves as format 87 with both records and
 /// reopens byte for byte; without the edge it returns to the reference intent format 83.
 #[test]
 fn reference_intent_and_a_slanted_edge_save_as_one_format() {
@@ -344,7 +344,7 @@ fn reference_intent_and_a_slanted_edge_save_as_one_format() {
     let point = pick(&mut s, 0, "fp.origin", None);
     let edge = pad_edge(&mut s, 1, "right");
     let id = add(&mut s, "point_edge", point, edge);
-    assert_eq!(board_format(&s), "pcbcraft-board/85");
+    assert_eq!(board_format(&s), "pcbcraft-board/87");
     let saved = bytes(&s);
     let path = test_board_path(&saved);
     let board: Value = serde_json::from_slice(&saved[&path]).unwrap();
@@ -353,4 +353,46 @@ fn reference_intent_and_a_slanted_edge_save_as_one_format() {
 
     run(&mut s, DELETE, json!({"ids":[id]})).unwrap();
     assert_eq!(board_format(&s), "pcbcraft-board/83");
+}
+
+/// A board with a curved Board Outline and a slanted edge saves under the slanted-edge header
+/// with both records and reopens byte for byte. That header is numbered above the curved-drawing
+/// format 85, so a reader whose newest format is 85 refuses the file as newer, and format 85
+/// itself refuses the slanted witness. Removing the slanted dimension returns the board to 85.
+#[test]
+fn a_curved_outline_and_a_slanted_edge_save_under_a_newer_header() {
+    let mut s = fixture(false);
+    run(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true})).unwrap();
+    let outline = {
+        let board = s.project().unwrap().boards().next().unwrap();
+        board.layers().iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id
+    };
+    let arcs: Vec<Value> = [0, 1].map(|edge| json!({"edge":edge,"center":{"x_nm":10_000_000,"y_nm":0},"direction":"clockwise"})).into();
+    let circle = json!({"layer":outline,"points":[{"x_nm":0,"y_nm":0},{"x_nm":20_000_000,"y_nm":0}],"closed":true,"arcs":arcs});
+    run(&mut s, crate::ADD_DRAWING, circle).unwrap();
+    assert_eq!(board_format(&s), "pcbcraft-board/85");
+
+    turn(&mut s, 1, 30);
+    let point = pick(&mut s, 0, "fp.origin", None);
+    let edge = pad_edge(&mut s, 1, "right");
+    let id = add(&mut s, "point_edge", point, edge);
+    let header = board_format(&s);
+    assert_eq!(header, "pcbcraft-board/87");
+    let saved = bytes(&s);
+    let reopened = decode_documents(&saved).unwrap();
+    assert!(reopened.board.relations.as_deref().is_some_and(super::Relations::has_slanted));
+    assert!(reopened.board.drawings.as_ref().unwrap().items.iter().any(|item| item.closed && item.arcs.len() == 2));
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+
+    let number = |format: &str| format["pcbcraft-board/".len()..].parse::<u32>().unwrap();
+    assert!(number(header.as_str().unwrap()) > number("pcbcraft-board/85"), "{header}");
+    let path = test_board_path(&saved);
+    let mut as_85 = saved.clone();
+    let text = String::from_utf8(saved[&path].clone()).unwrap().replacen(header.as_str().unwrap(), "pcbcraft-board/85", 1);
+    as_85.insert(path, text.into_bytes());
+    let error = decode_documents(&as_85).err().unwrap();
+    assert!(error.contains("slanted"), "{error}");
+
+    run(&mut s, DELETE, json!({"ids":[id]})).unwrap();
+    assert_eq!(board_format(&s), "pcbcraft-board/85");
 }

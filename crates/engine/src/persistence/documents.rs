@@ -240,7 +240,7 @@ pub(crate) const COMBINED_ISLAND_AREA_BOARD_FORMAT: &str = "pcbcraft-board/82";
 /// mask entries and driving relations) plus relation display witnesses on slanted edges. Written
 /// only when a stored relation witness is an edge on neither board axis, so boards whose
 /// dimensions use axis edges keep their earlier format. This format requires such a witness.
-pub(crate) const SLANTED_RELATION_BOARD_FORMAT: &str = "pcbcraft-board/85";
+pub(crate) const SLANTED_RELATION_BOARD_FORMAT: &str = "pcbcraft-board/87";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -1564,11 +1564,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || (!reference_format && !carries_ladder && board.reference_intent.is_some())
         || board.reference_intent.as_ref().is_some_and(|intent| intent.is_empty())
     {
-        return Err("board.json: reference_intent requires board format 83 or 84, or 85 with drawing arcs, and must be nonempty; formats 83 and 84 require it".into());
+        return Err("board.json: reference_intent requires board format 83 or 84, 85 with drawing arcs, or 87, and must be nonempty; formats 83 and 84 require it".into());
     }
     if let Some(marker) = board.pad_override_format {
         if !reference_format && !carries_ladder {
-            return Err("board.json: pad_override_format is a board format 83, 84 or 85 record".into());
+            return Err("board.json: pad_override_format is a board format 83, 84, 85 or 87 record".into());
         }
         if !marker {
             return Err("board.json: pad_override_format must be true when present".into());
@@ -1576,7 +1576,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let has_exact_lineage = board.reference_intent.as_ref().is_some_and(|intent| intent.has_exact_lineage());
     if !carries_ladder && (board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT) != has_exact_lineage {
-        return Err("board.json: exact reference review requires board format 84 or 85; format 84 requires at least one exact review".into());
+        return Err("board.json: exact reference review requires board format 84, 85 or 87; format 84 requires at least one exact review".into());
     }
     // Formats 69 and 75 require a zone minimum width; formats 85, 80, 82, 83 and 84 and the
     // slanted-edge format also accept one, and every other format refuses one.
@@ -2115,7 +2115,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Format 80 requires a driving relation; formats 85 and 82 accept one without requiring it.
     let has_driving = relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
     if (driving_format && !has_driving) || (has_driving && !driving_format && !combined_island_area_format && !carries_ladder && !reference_format) {
-        return Err("board.json: driving relations require board format 80, 82, 83, 84 or 85, and format 80 requires a driving relation".into());
+        return Err("board.json: driving relations require board format 80, 82, 83, 84, 85 or 87, and format 80 requires a driving relation".into());
     }
     if slanted_format != relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted) {
         return Err(format!("board.json: relation witnesses on slanted edges require {SLANTED_RELATION_BOARD_FORMAT}, and that format requires one"));

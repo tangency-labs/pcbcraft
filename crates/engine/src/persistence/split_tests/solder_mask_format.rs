@@ -102,9 +102,12 @@ fn earlier_headers_with_solder_mask_entries_open_and_save_as_format_72() {
     assert!(decode_documents(&unmasked).unwrap_err().contains("format 72 requires a front or back solder mask entry"));
     assert!(decode_documents(&with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/43")).unwrap_err().contains("solder mask"));
     // Format 83 is the reference-intent header, so the newer-release probe sits above the
-    // reader ceiling at 85.
-    let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/86");
-    assert_eq!(decode_documents(&newer_header).unwrap_err(), newer(&path, "pcbcraft-board/86", super::super::documents::SLANTED_RELATION_BOARD_FORMAT));
+    // reader ceiling at 87.
+    let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/88");
+    assert_eq!(
+        decode_documents(&newer_header).unwrap_err(),
+        newer(&path, "pcbcraft-board/88", super::super::documents::SLANTED_RELATION_BOARD_FORMAT)
+    );
 }
 
 /// Mask entries combine with via protection under format 72 and round-trip both. A board saved

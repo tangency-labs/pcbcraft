@@ -1583,8 +1583,8 @@ fn unconnected_island_area_limit_selects_its_board_format() {
     // on its own gate, so the newer-release probe moves above the reader ceiling at 85.
     let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/83")).err().unwrap();
     assert!(error.contains("reference_intent requires board format 83 or 84"), "{error}");
-    let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/86")).err().unwrap();
-    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/86"), "{error}");
+    let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/88")).err().unwrap();
+    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/88"), "{error}");
     // Format 81 also requires a multi-layer zone, which this board lacks.
     let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/81")).err().unwrap();
     assert!(error.contains("board format 81 requires a zone on several copper layers"), "{error}");
@@ -1644,8 +1644,8 @@ fn unconnected_island_area_limit_with_a_multi_layer_zone_selects_format_81() {
     // newer-release probe sits above the reader ceiling at 85.
     let error = decode_documents(&with_header("pcbcraft-board/83")).err().unwrap();
     assert!(error.contains("reference_intent requires board format 83 or 84"), "{error}");
-    let error = decode_documents(&with_header("pcbcraft-board/86")).err().unwrap();
-    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/86; this version reads formats up to pcbcraft-board/85"), "{error}");
+    let error = decode_documents(&with_header("pcbcraft-board/88")).err().unwrap();
+    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/88; this version reads formats up to pcbcraft-board/87"), "{error}");
 
     // Back to one layer: format 73 and its earlier bytes.
     s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone,"layers":[copper_layers(&s)[0]],"expected_revision":s.revision()})).unwrap();
@@ -1719,15 +1719,15 @@ fn minimum_width_with_an_unconnected_island_area_limit_selects_format_82() {
     // Format 81 refuses this board first for lacking a multi-layer zone; it never accepts a width.
     assert!(!with_header(&both, "pcbcraft-board/81").is_empty());
     // Format 80 accepts the width but requires a driving relation and refuses the limit.
-    assert!(with_header(&both, "pcbcraft-board/80").contains("driving relations require board format 80, 82, 83, 84 or 85"));
+    assert!(with_header(&both, "pcbcraft-board/80").contains("driving relations require board format 80, 82, 83, 84, 85 or 87"));
     assert!(with_header(&width_only, "pcbcraft-board/82").contains("board format 82 requires a zone with min_unconnected_island_area_nm2"));
     assert!(with_header(&limit_only, "pcbcraft-board/82").contains("board format 82 requires a zone minimum width"));
     // Format 83 is the readable reference-intent header and refuses on its own gate; the
     // newer-release probe sits above the reader ceiling at 85.
     let error = with_header(&both, "pcbcraft-board/83");
     assert!(error.contains("reference_intent requires board format 83 or 84"), "{error}");
-    let error = with_header(&both, "pcbcraft-board/86");
-    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/86; this version reads formats up to pcbcraft-board/85"), "{error}");
+    let error = with_header(&both, "pcbcraft-board/88");
+    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/88; this version reads formats up to pcbcraft-board/87"), "{error}");
 
     // A multi-layer zone keeps format 82; without the width it is format 81.
     let zone = view(&s).zones()[0].id;

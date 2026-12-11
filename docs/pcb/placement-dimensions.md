@@ -95,7 +95,7 @@ moves, locks and DRC are unchanged.
 
 ## Storage
 
-A board where a dimension stores a slanted edge saves as `pcbcraft-board/85`,
+A board where a dimension stores a slanted edge saves as `pcbcraft-board/87`,
 even when it also has a driving dimension, drawing arcs, reference intent or exact
 lineage. Without a slanted edge, drawing arcs save as `pcbcraft-board/85`, then
 reference intent as `pcbcraft-board/83` (or `pcbcraft-board/84` with exact
