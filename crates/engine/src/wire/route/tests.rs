@@ -77,6 +77,8 @@ fn a_routed_wire_goes_around_a_symbol_body_that_connect_pins_crosses() {
     assert!(!obstructions(&s, &crossing).is_empty(), "the derived route crosses the capacitor");
     s.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(documents(&s), documents_of(&before), "undo restores the sheet");
+    // Undo advances the revision and keeps the ID watermark, so measure the dry run from here.
+    let (before, revision) = (s.snapshot().unwrap(), s.revision());
 
     let mut dry = request.clone();
     dry["dry_run"] = json!(true);
