@@ -638,6 +638,7 @@ fn newer(path: &str, found: &str, newest: &str) -> String {
 /// Each versioned document saved by a newer release is refused as newer before any field or
 /// cross-document check, through full decoding and the entry-point path helpers alike. The input
 /// is the production encoder's output with only the format number raised.
+/// Unrecognized headers beyond the newest supported version report a newer-format error for each document kind.
 #[test]
 fn newer_document_formats_are_refused_as_newer() {
     let mut s = Session::default();
