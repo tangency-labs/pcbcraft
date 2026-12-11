@@ -1517,8 +1517,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             && board.matching_groups.is_some())
     {
         return Err(
-            "board.json: matching_groups require board format 71, 72, 73, 75, 76, 79, 80, 81 or 82, and format 71 requires matching_groups"
-                .into(),
+            "board.json: matching_groups require board format 71, 72, 73, 75, 76, 79, 80, 81 or 82, and format 71 requires matching_groups".into(),
         );
     }
     // Formats 69 and 75 require a zone minimum width; formats 76, 80 and 82 also accept one, and
@@ -1529,8 +1528,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // accept one.
     let multi_layer_zone_format =
         matching_multi_layer_format || matches!(board.format.as_str(), MULTI_LAYER_ZONE_BOARD_FORMAT | MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT);
-    let supports_multi_layer_zones =
-        multi_layer_zone_format || min_width_format || curved_drawings || driving_format || combined_island_area_format;
+    let supports_multi_layer_zones = multi_layer_zone_format || min_width_format || curved_drawings || driving_format || combined_island_area_format;
     // Formats 73, 81 and 82 require a zone's unconnected-island area limit; format 76 also accepts
     // one, and every other format refuses one.
     let supports_island_area = island_area_format || curved_drawings;
