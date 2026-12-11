@@ -76,7 +76,10 @@ Dashes are four, and gaps two and a half, times the line width (at least
 A drawing longer than 20 000 pattern periods is drawn solid in both. The canvas
 computes only the dashes and dots near the visible area, and draws a drawing
 solid while its period is under 2 screen points, where the pattern would not
-show; the PDF always keeps the full pattern.
+show. All drawings in view share one budget of 8,192 dashes and dots per redraw,
+taken in drawing order; a drawing whose visible pattern no longer fits is drawn
+solid until the view changes, so the same view always shows the same drawings
+patterned. The PDF always keeps the full pattern.
 
 ## Commands
 
@@ -103,9 +106,10 @@ selection's `graphics` list. A sheet holds at most 1024 drawings.
 ## Storage
 
 Drawings are saved as an optional `graphics` array. A sheet with drawings is
-saved as sheet format 13, format 18 when it also has a bus or bus entry, or
-format 19 when it also has a locked wire (with or without buses and multi-line
-notes). A sheet without drawings has no such array and keeps its format and
+saved as sheet format 18, format 19 when it also has a bus or bus entry, or
+format 20 when it also has a locked wire (with or without buses and multi-line
+notes). Releases that read sheet formats only up to 17 refuse such a sheet as
+saved by a newer PCBCraft. A sheet without drawings has no such array and keeps its format and
 exact bytes, and removing the last drawing or unlocking the last wire returns
 the sheet to the format and bytes it had without them.
 See [native project storage](../formats/native-project-storage.md#sheet-drawing-records).

@@ -220,7 +220,7 @@ fn copy_cut_and_paste_carry_drawings_across_sheets() {
     assert!(graphics(&s, main).is_empty());
 }
 
-/// Drawings are an optional `graphics` record of sheet format 13, written only on a sheet that
+/// Drawings are an optional `graphics` record of sheet format 18, written only on a sheet that
 /// has one: that sheet opens and reopens to the same bytes, other sheets keep their exact format
 /// 10 bytes, and deleting the last drawing restores the sheet's earlier format and bytes.
 #[test]
@@ -238,7 +238,7 @@ fn storage_round_trip_keeps_sheets_without_drawings_unchanged() {
     let second_path = format!("sheets/{}.json", second.id());
     assert_eq!(docs[&second_path], before[&second_path]);
     let saved = String::from_utf8(docs[&main_path].clone()).unwrap();
-    assert!(saved.contains("\"format\": \"pcbcraft-sheet/13\""), "{saved}");
+    assert!(saved.contains("\"format\": \"pcbcraft-sheet/18\""), "{saved}");
     assert!(String::from_utf8(docs[&second_path].clone()).unwrap().contains("\"format\": \"pcbcraft-sheet/10\""));
     let (texts, drawings) = (saved.find("\"texts\": [\n").unwrap(), saved.find("\"graphics\": [\n").unwrap());
     assert!(texts < drawings, "drawings are the sheet's last record: {saved}");
@@ -255,8 +255,9 @@ fn storage_round_trip_keeps_sheets_without_drawings_unchanged() {
     assert_eq!(cleared[&main_path], before[&main_path], "removing the last drawing restores the sheet's bytes");
 }
 
-/// The reader accepts drawings only in sheet formats 13, 18 and 19, as a non-empty record,
-/// refuses every other format carrying one and format 13 without one, and checks every record with the same rules as the commands.
+/// The reader accepts drawings only in sheet formats 18, 19 and 20, as a non-empty record,
+/// refuses every other format carrying one (including the unassigned format 13) and format 18
+/// without one, and checks every record with the same rules as the commands.
 #[test]
 fn reader_refuses_misplaced_or_invalid_drawing_records() {
     let mut s = session();
@@ -277,18 +278,20 @@ fn reader_refuses_misplaced_or_invalid_drawing_records() {
         "pcbcraft-sheet/10",
         "pcbcraft-sheet/11",
         "pcbcraft-sheet/12",
+        "pcbcraft-sheet/13",
         "pcbcraft-sheet/14",
         "pcbcraft-sheet/15",
         "pcbcraft-sheet/16",
         "pcbcraft-sheet/17",
     ] {
-        assert!(edit(&|v| v["format"] = json!(older)).unwrap_err().contains("drawings"), "{older} cannot carry drawings");
+        let refused = edit(&|v| v["format"] = json!(older)).unwrap_err();
+        assert!(refused.contains("drawings") && !refused.contains("newer"), "{older} cannot carry drawings: {refused}");
     }
     let refused = edit(&|v| {
         v.as_object_mut().unwrap().remove("graphics");
     })
     .unwrap_err();
-    assert!(refused.contains("format 13 requires at least one drawing"), "{refused}");
+    assert!(refused.contains("format 18 requires at least one drawing"), "{refused}");
     assert!(edit(&|v| v["graphics"] = json!([])).unwrap_err().contains("drawings"), "an empty record is never written");
     for (key, value) in [
         ("stroke_width_nm", json!(0)),
@@ -310,12 +313,12 @@ fn reader_refuses_misplaced_or_invalid_drawing_records() {
     );
 }
 
-/// Sheet/13 carries sheet/14's vocabulary: a drawing beside a multi-line note saves as sheet/13
-/// and reopens to the same bytes, removing the last line break keeps sheet/13, and deleting the
+/// Sheet/18 carries sheet/14's vocabulary: a drawing beside a multi-line note saves as sheet/18
+/// and reopens to the same bytes, removing the last line break keeps sheet/18, and deleting the
 /// drawing writes sheet/14 again with the bytes of the sheet saved before it. Sheet/14 refuses
 /// a drawing.
 #[test]
-fn drawings_and_multi_line_notes_save_as_sheet_format_13() {
+fn drawings_and_multi_line_notes_save_as_sheet_format_18() {
     let mut s = session();
     let sheet = s.project().unwrap().sheet_target();
     let path = format!("sheets/{}.json", sheet.id());
@@ -327,19 +330,19 @@ fn drawings_and_multi_line_notes_save_as_sheet_format_13() {
     let id = draw(&mut s, sheet, json!({"kind":"line","points":[at(0, 0), at(3, 0)]}));
     let both = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
     let saved = String::from_utf8(both[&path].clone()).unwrap();
-    assert!(saved.contains("\"format\": \"pcbcraft-sheet/13\""), "a drawing selects sheet/13 beside a line break: {saved}");
+    assert!(saved.contains("\"format\": \"pcbcraft-sheet/18\""), "a drawing selects sheet/18 beside a line break: {saved}");
     assert!(saved.contains(r#""text":"First\nsecond""#), "{saved}");
     let reopened = persistence::decode_documents(&both).unwrap();
     assert_eq!(reopened.for_sheet(sheet).unwrap().inspect_schematic()["graphics"], json!(graphics(&s, sheet)));
     assert_eq!(persistence::encode_documents(reopened).unwrap(), both, "a no-op save keeps every byte");
 
     let mut as_14 = both.clone();
-    as_14.insert(path.clone(), saved.replace("pcbcraft-sheet/13", "pcbcraft-sheet/14").into_bytes());
-    assert!(persistence::decode_documents(&as_14).unwrap_err().contains("drawings require sheet format 13"), "sheet/14 refuses a drawing");
+    as_14.insert(path.clone(), saved.replace("pcbcraft-sheet/18", "pcbcraft-sheet/14").into_bytes());
+    assert!(persistence::decode_documents(&as_14).unwrap_err().contains("drawings require sheet format 18"), "sheet/14 refuses a drawing");
 
     apply(&mut s, "schematic.set_text", json!({"sheet":sheet.id(),"id":note,"text":"First","x_nm":0,"y_nm":4 * G}));
     let single = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
-    assert!(String::from_utf8(single[&path].clone()).unwrap().contains("\"format\": \"pcbcraft-sheet/13\""), "the drawing keeps sheet/13");
+    assert!(String::from_utf8(single[&path].clone()).unwrap().contains("\"format\": \"pcbcraft-sheet/18\""), "the drawing keeps sheet/18");
     assert_eq!(persistence::encode_documents(persistence::decode_documents(&single).unwrap()).unwrap(), single);
     s.apply("edit.undo", &Value::Null).unwrap();
 
@@ -348,14 +351,14 @@ fn drawings_and_multi_line_notes_save_as_sheet_format_13() {
     assert_eq!(cleared[&path], multi_line[&path], "deleting the drawing writes sheet/14 and its earlier bytes");
 }
 
-/// A drawing beside a bus or bus entry needs sheet/18 (sheet/15's vocabulary plus drawings):
-/// a drawing alone saves as sheet/13 and a bus alone as sheet/15, while both save as sheet/18,
+/// A drawing beside a bus or bus entry needs sheet/19 (sheet/15's vocabulary plus drawings):
+/// a drawing alone saves as sheet/18 and a bus alone as sheet/15, while both save as sheet/19,
 /// with the drawings before the bus records, and reopen to the same bytes. Removing the bus
-/// writes the sheet's sheet/13 bytes again. Sheet/15 refuses a drawing, sheet/13 a bus record,
-/// sheet/18 refuses a sheet missing either, sheet/19 refuses one without a locked wire, and
-/// sheet/20 is from a newer release.
+/// writes the sheet's sheet/18 bytes again. Sheet/15 refuses a drawing, sheet/18 a bus record,
+/// sheet/19 refuses a sheet missing either, sheet/20 refuses one without a locked wire, and
+/// sheet/21 is from a newer release.
 #[test]
-fn drawings_beside_buses_save_as_sheet_format_18() {
+fn drawings_beside_buses_save_as_sheet_format_19() {
     let mut s = session();
     let sheet = s.project().unwrap().sheet_target();
     let path = format!("sheets/{}.json", sheet.id());
@@ -364,12 +367,12 @@ fn drawings_beside_buses_save_as_sheet_format_18() {
 
     let drawing = draw(&mut s, sheet, json!({"kind":"line","points":[at(0, 0), at(3, 0)]}));
     let drawing_only = saved(&s);
-    assert!(text(&drawing_only).contains("\"format\": \"pcbcraft-sheet/13\""), "{}", text(&drawing_only));
+    assert!(text(&drawing_only).contains("\"format\": \"pcbcraft-sheet/18\""), "{}", text(&drawing_only));
 
     apply(&mut s, crate::buses::DRAW, json!({"sheet":sheet.id(),"points":[at(0, 10), at(20, 10)]}));
     let both = saved(&s);
     let combined = text(&both);
-    assert!(combined.contains("\"format\": \"pcbcraft-sheet/18\""), "a drawing beside a bus selects sheet/18: {combined}");
+    assert!(combined.contains("\"format\": \"pcbcraft-sheet/19\""), "a drawing beside a bus selects sheet/19: {combined}");
     let (drawings, buses) = (combined.find("\"graphics\": [\n").unwrap(), combined.find("\"buses\": [\n").unwrap());
     assert!(drawings < buses, "drawings precede the bus records: {combined}");
     let reopened = persistence::decode_documents(&both).unwrap();
@@ -386,27 +389,27 @@ fn drawings_beside_buses_save_as_sheet_format_18() {
     };
     assert!(edit(&|_| {}).is_ok());
     let refused = edit(&|v| v["format"] = json!("pcbcraft-sheet/15")).unwrap_err();
-    assert!(refused.contains("drawings require sheet format 13 (or 18"), "sheet/15 refuses a drawing: {refused}");
-    let refused = edit(&|v| v["format"] = json!("pcbcraft-sheet/13")).unwrap_err();
-    assert!(refused.contains("buses and bus entries require sheet format 15"), "sheet/13 refuses a bus: {refused}");
+    assert!(refused.contains("drawings require sheet format 18 (or 19"), "sheet/15 refuses a drawing: {refused}");
+    let refused = edit(&|v| v["format"] = json!("pcbcraft-sheet/18")).unwrap_err();
+    assert!(refused.contains("buses and bus entries require sheet format 15"), "sheet/18 refuses a bus: {refused}");
     let refused = edit(&|v| {
         v.as_object_mut().unwrap().remove("graphics");
     })
     .unwrap_err();
-    assert!(refused.contains("as do formats 18 and 19"), "sheet/18 requires a drawing: {refused}");
+    assert!(refused.contains("as do formats 19 and 20"), "sheet/19 requires a drawing: {refused}");
     let refused = edit(&|v| {
         v.as_object_mut().unwrap().remove("buses");
     })
     .unwrap_err();
-    assert!(refused.contains("as do formats 17 and 18"), "sheet/18 requires a bus record: {refused}");
-    let refused = edit(&|v| v["format"] = json!("pcbcraft-sheet/19")).unwrap_err();
-    assert!(refused.contains("wire locks require"), "sheet/19 requires a locked wire: {refused}");
+    assert!(refused.contains("as do formats 17 and 19"), "sheet/19 requires a bus record: {refused}");
     let refused = edit(&|v| v["format"] = json!("pcbcraft-sheet/20")).unwrap_err();
+    assert!(refused.contains("wire locks require"), "sheet/20 requires a locked wire: {refused}");
+    let refused = edit(&|v| v["format"] = json!("pcbcraft-sheet/21")).unwrap_err();
     assert!(refused.contains("saved by a newer PCBCraft"), "{refused}");
 
     let bus = s.project().unwrap().for_sheet(sheet).unwrap().buses()[0].object_id();
     apply(&mut s, crate::buses::DELETE, json!({"sheet":sheet.id(),"id":bus}));
-    assert_eq!(saved(&s)[&path], drawing_only[&path], "removing the bus restores the sheet/13 bytes");
+    assert_eq!(saved(&s)[&path], drawing_only[&path], "removing the bus restores the sheet/18 bytes");
 
     apply(&mut s, "schematic.delete_graphic", json!({"sheet":sheet.id(),"id":drawing}));
     apply(&mut s, crate::buses::DRAW, json!({"sheet":sheet.id(),"points":[at(0, 10), at(20, 10)]}));
@@ -426,13 +429,13 @@ fn set_locked(s: &mut Session, wire: &str, locked: bool) {
     apply(s, crate::wire::lock::SET_WIRES_LOCKED, json!({"items":{"symbols":[],"wires":[wire]},"locked":locked}));
 }
 
-/// A drawing beside a locked wire needs sheet/19, the only format carrying both; sheet/19 also
-/// carries buses and multi-line notes, so a locked sheet with a drawing saves as sheet/19 with
+/// A drawing beside a locked wire needs sheet/20, the only format carrying both; sheet/20 also
+/// carries buses and multi-line notes, so a locked sheet with a drawing saves as sheet/20 with
 /// or without them and reopens to the same bytes. Unlocking the wire writes the sheet's earlier
-/// sheet/13 bytes, and deleting the drawing writes its sheet/12 bytes, so sheets without both
+/// sheet/18 bytes, and deleting the drawing writes its sheet/12 bytes, so sheets without both
 /// features keep their existing headers.
 #[test]
-fn drawings_beside_locked_wires_save_as_sheet_format_19() {
+fn drawings_beside_locked_wires_save_as_sheet_format_20() {
     let mut s = session();
     let sheet = s.project().unwrap().sheet_target();
     let path = format!("sheets/{}.json", sheet.id());
@@ -454,43 +457,43 @@ fn drawings_beside_locked_wires_save_as_sheet_format_19() {
     assert_eq!(saved(&s), plain);
     let drawing = draw(&mut s, sheet, json!({"kind":"line","points":[at(0, 0), at(3, 0)]}));
     let drawing_only = saved(&s);
-    assert_eq!(header(&drawing_only), "pcbcraft-sheet/13", "a drawing alone keeps sheet/13");
+    assert_eq!(header(&drawing_only), "pcbcraft-sheet/18", "a drawing alone keeps sheet/18");
 
     set_locked(&mut s, &wire, true);
     let both = saved(&s);
     let text = String::from_utf8(both[&path].clone()).unwrap();
-    assert_eq!(header(&both), "pcbcraft-sheet/19", "a drawing beside a lock selects sheet/19: {text}");
+    assert_eq!(header(&both), "pcbcraft-sheet/20", "a drawing beside a lock selects sheet/20: {text}");
     assert!(text.contains(r#""locked":true"#) && text.contains("\"graphics\": [\n"), "{text}");
     round_trips(&both);
 
     apply(&mut s, crate::buses::DRAW, json!({"sheet":sheet.id(),"points":[at(0, 30), at(20, 30)]}));
     let with_bus = saved(&s);
-    assert_eq!(header(&with_bus), "pcbcraft-sheet/19", "a bus beside a drawing and a lock keeps sheet/19");
+    assert_eq!(header(&with_bus), "pcbcraft-sheet/20", "a bus beside a drawing and a lock keeps sheet/20");
     round_trips(&with_bus);
     s.apply("edit.undo", &Value::Null).unwrap();
 
     apply(&mut s, "schematic.place_text", json!({"sheet":sheet.id(),"text":"First\nsecond","x_nm":0,"y_nm":4 * G}));
     let with_note = saved(&s);
-    assert_eq!(header(&with_note), "pcbcraft-sheet/19", "a multi-line note beside a drawing and a lock keeps sheet/19");
+    assert_eq!(header(&with_note), "pcbcraft-sheet/20", "a multi-line note beside a drawing and a lock keeps sheet/20");
     round_trips(&with_note);
     s.apply("edit.undo", &Value::Null).unwrap();
-    assert_eq!(saved(&s)[&path], both[&path], "undoing the note restores the sheet/19 bytes");
+    assert_eq!(saved(&s)[&path], both[&path], "undoing the note restores the sheet/20 bytes");
 
     set_locked(&mut s, &wire, false);
-    assert_eq!(saved(&s)[&path], drawing_only[&path], "unlocking writes sheet/13 and its earlier bytes");
+    assert_eq!(saved(&s)[&path], drawing_only[&path], "unlocking writes sheet/18 and its earlier bytes");
     set_locked(&mut s, &wire, true);
     apply(&mut s, "schematic.delete_graphic", json!({"sheet":sheet.id(),"id":drawing}));
     assert_eq!(saved(&s)[&path], lock_only[&path], "deleting the drawing writes sheet/12 and its earlier bytes");
 }
 
-/// A sheet with drawings, a locked wire, a bus and a multi-line note saves as sheet/19 and
+/// A sheet with drawings, a locked wire, a bus and a multi-line note saves as sheet/20 and
 /// reopens to exactly the same bytes, through both the split documents and the packed file.
-/// Removing the lock writes the sheet/18 bytes of the same content, and removing the drawings
+/// Removing the lock writes the sheet/19 bytes of the same content, and removing the drawings
 /// instead writes the sheet/17 bytes saved before they were drawn. The reader refuses the
-/// combined sheet under every other format, sheet/19 without a drawing or a locked wire, and
-/// sheet/20 as newer.
+/// combined sheet under every other format, sheet/20 without a drawing or a locked wire, and
+/// sheet/21 as newer.
 #[test]
-fn drawings_locks_buses_and_notes_reopen_byte_exact_as_sheet_format_19() {
+fn drawings_locks_buses_and_notes_reopen_byte_exact_as_sheet_format_20() {
     let mut s = session();
     let sheet = s.project().unwrap().sheet_target();
     let path = format!("sheets/{}.json", sheet.id());
@@ -510,12 +513,12 @@ fn drawings_locks_buses_and_notes_reopen_byte_exact_as_sheet_format_19() {
     draw(&mut s, sheet, json!({"kind":"rectangle","start":at(0, 0),"end":at(3, 2)}));
     draw(&mut s, sheet, json!({"kind":"line","points":[at(5, 0), at(8, 0)]}));
     let unlocked = saved(&s);
-    assert_eq!(header(&unlocked), "pcbcraft-sheet/18", "drawings beside a bus keep sheet/18 without a lock");
+    assert_eq!(header(&unlocked), "pcbcraft-sheet/19", "drawings beside a bus keep sheet/19 without a lock");
 
     set_locked(&mut s, &wire, true);
     let all = saved(&s);
     let text = String::from_utf8(all[&path].clone()).unwrap();
-    assert_eq!(header(&all), "pcbcraft-sheet/19", "{text}");
+    assert_eq!(header(&all), "pcbcraft-sheet/20", "{text}");
     for record in ["\"graphics\": [\n", "\"buses\": [\n", r#""locked":true"#, r#""text":"First\nsecond""#] {
         assert!(text.contains(record), "{record} is saved: {text}");
     }
@@ -536,16 +539,16 @@ fn drawings_locks_buses_and_notes_reopen_byte_exact_as_sheet_format_19() {
         persistence::decode_documents(&bad)
     };
     assert!(edit(&|_| {}).is_ok());
-    for older in 9..=18 {
+    for older in 9..=19 {
         let format = format!("pcbcraft-sheet/{older}");
         assert!(edit(&|v| v["format"] = json!(format)).is_err(), "{format} cannot carry drawings beside a locked wire");
     }
     for (format, refusal) in [
         ("pcbcraft-sheet/12", "drawings require"),
-        ("pcbcraft-sheet/13", "buses and bus entries require"),
+        ("pcbcraft-sheet/18", "buses and bus entries require"),
         ("pcbcraft-sheet/16", "drawings require"),
         ("pcbcraft-sheet/17", "drawings require"),
-        ("pcbcraft-sheet/18", "wire locks require"),
+        ("pcbcraft-sheet/19", "wire locks require"),
     ] {
         let refused = edit(&|v| v["format"] = json!(format)).unwrap_err();
         assert!(refused.contains(refusal), "{format} refuses the other feature: {refused}");
@@ -555,15 +558,15 @@ fn drawings_locks_buses_and_notes_reopen_byte_exact_as_sheet_format_19() {
             wire.as_object_mut().unwrap().remove("locked");
         }
     };
-    assert!(edit(&without_locks).unwrap_err().contains("formats 12, 16, 17 and 19 require a locked wire"), "sheet/19 requires a lock");
+    assert!(edit(&without_locks).unwrap_err().contains("formats 12, 16, 17 and 20 require a locked wire"), "sheet/20 requires a lock");
     let without_drawings = |v: &mut Value| {
         v.as_object_mut().unwrap().remove("graphics");
     };
-    assert!(edit(&without_drawings).unwrap_err().contains("as do formats 18 and 19"), "sheet/19 requires a drawing");
-    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/20")).unwrap_err().contains("saved by a newer PCBCraft"));
+    assert!(edit(&without_drawings).unwrap_err().contains("as do formats 19 and 20"), "sheet/20 requires a drawing");
+    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/21")).unwrap_err().contains("saved by a newer PCBCraft"));
 
     set_locked(&mut s, &wire, false);
-    assert_eq!(saved(&s), unlocked, "unlocking writes sheet/18 and its earlier bytes");
+    assert_eq!(saved(&s), unlocked, "unlocking writes sheet/19 and its earlier bytes");
     s.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(saved(&s), all);
     for graphic in graphics(&s, sheet) {
@@ -639,6 +642,37 @@ fn line_styles_split_the_outline_into_pieces() {
     let dots = graphic.strokes();
     assert_eq!(dots.len(), 60, "one dot every 0.508 mm");
     assert!(dots.iter().all(|dot| dot.len() == 2 && (dot[0].x_nm - dot[1].x_nm).abs() + (dot[0].y_nm - dot[1].y_nm).abs() <= 1));
+}
+
+/// The piece bound a view budgets with is never below the pieces it then strokes, for windows
+/// at every offset and size across dashed and dotted lines and rectangles; solid lines have no
+/// bound, and a window away from the drawing bounds it at zero.
+#[test]
+fn piece_bound_covers_the_pieces_within_every_window() {
+    let point = |x, y| Point { x_nm: x, y_nm: y };
+    let shapes = [
+        Shape::Rectangle { start: point(0, 0), end: point(10_000_000, 5_000_000) },
+        Shape::Line { points: vec![point(0, 0), point(7_000_000, 3_000_000), point(7_000_000, -4_000_000), point(-2_000_000, 1_000_000)] },
+    ];
+    for shape in shapes {
+        for style in [LineStyle::Dashed, LineStyle::Dotted] {
+            let graphic = SheetGraphic { id: 1, shape: shape.clone(), stroke_width_nm: super::DEFAULT_STROKE_NM, style };
+            for size in [100_000, 1_000_000, 3_000_000, 20_000_000] {
+                for x in (-6_000_000..12_000_000).step_by(700_000) {
+                    for y in (-6_000_000..8_000_000).step_by(900_000) {
+                        let window = [point(x, y), point(x + size, y + size)];
+                        let (bound, pieces) = (graphic.pieces_within_bound(window).unwrap(), graphic.strokes_within(window).len());
+                        assert!(bound >= pieces, "{style:?} {window:?}: bound {bound} below {pieces}");
+                    }
+                }
+            }
+            let far = [point(50_000_000, 50_000_000), point(60_000_000, 60_000_000)];
+            assert_eq!(graphic.pieces_within_bound(far), Some(0));
+            assert!(graphic.strokes_within(far).is_empty());
+        }
+        let solid = SheetGraphic { id: 1, shape, stroke_width_nm: super::DEFAULT_STROKE_NM, style: LineStyle::Solid };
+        assert_eq!(solid.pieces_within_bound([point(0, 0), point(1, 1)]), None);
+    }
 }
 
 /// The legacy single-document encoder cannot write drawings, so it refuses a sheet that holds

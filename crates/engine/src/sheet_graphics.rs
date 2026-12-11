@@ -193,6 +193,37 @@ impl SheetGraphic {
         self.pieces(Some(window))
     }
 
+    /// An upper bound on the number of pieces [`Self::strokes_within`] returns for `window`,
+    /// from each segment's clipped length alone, without splitting the outline; `None` when the
+    /// line is stroked as one solid outline. Each clipped segment counts its periods, rounded up,
+    /// plus two: the pattern starts up to one period before the clipped span and may end inside
+    /// another, so the bound never falls below the real count.
+    /// A view uses it to share one piece budget among the drawings of a frame.
+    pub fn pieces_within_bound(&self, window: [Point; 2]) -> Option<usize> {
+        let period = self.pattern_period_nm()?;
+        let margin = self.window_margin(period);
+        let outline = self.shape.outline();
+        Some(
+            outline
+                .windows(2)
+                .map(|pair| {
+                    let (a, b) = (pair[0], pair[1]);
+                    let length = ((b.x_nm - a.x_nm) as f64).hypot((b.y_nm - a.y_nm) as f64);
+                    match clip(a, b, length, window, margin) {
+                        Some((from, to)) if length > 0. => ((to - from) / period).ceil() as usize + 2,
+                        _ => 0,
+                    }
+                })
+                .sum(),
+        )
+    }
+
+    /// How far beyond a window a piece can start and still reach it: one period plus half the
+    /// line width.
+    fn window_margin(&self, period: f64) -> f64 {
+        period + self.stroke_width_nm as f64 / 2.
+    }
+
     /// Dash and gap lengths, or `None` when the line is solid.
     fn pattern(&self) -> Option<(f64, f64)> {
         let unit = self.stroke_width_nm.max(MIN_PATTERN_NM) as f64;
@@ -213,7 +244,7 @@ impl SheetGraphic {
         let Some((on, _)) = self.pattern() else {
             return vec![outline];
         };
-        let margin = period + self.stroke_width_nm as f64 / 2.;
+        let margin = self.window_margin(period);
         let mut pieces: Vec<Vec<Point>> = Vec::new();
         // Whether the last piece continues into the next segment.
         let mut open = false;

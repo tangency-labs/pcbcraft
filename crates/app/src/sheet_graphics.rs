@@ -118,20 +118,35 @@ pub(crate) fn screen_outline(camera: &Camera, rect: Rect, graphic: &SheetGraphic
 /// would not show and is drawn solid.
 const MIN_PERIOD_PX: f32 = 2.;
 
+/// Most dash and dot pieces the canvas strokes in one frame, across every drawing on the sheet.
+/// Each piece is a segment and two discs, so this keeps a frame near 25 000 shapes however many
+/// patterned drawings are visible. It still covers a dotted rectangle around a whole 4K view at
+/// the densest pattern drawn, about 6 000 pieces, so ordinary sheets never reach it.
+const FRAME_PIECES: usize = 8_192;
+
 /// The pieces the canvas strokes for a drawing at `px_per_nm` screen points per nanometre,
-/// limited to the model rectangle `window`. A pattern finer than [`MIN_PERIOD_PX`] is the
-/// whole outline; otherwise only the engine's pieces near the window are computed, so work
-/// follows the visible pattern rather than the drawing's length.
-fn canvas_pieces(graphic: &SheetGraphic, px_per_nm: f32, window: [Point; 2]) -> Vec<Vec<Point>> {
-    match graphic.pattern_period_nm() {
-        Some(period) if period as f32 * px_per_nm >= MIN_PERIOD_PX => graphic.strokes_within(window),
-        _ => vec![graphic.shape.outline()],
+/// limited to the model rectangle `window`, charging the frame's remaining piece `budget`.
+/// A pattern finer than [`MIN_PERIOD_PX`] is the whole outline. Otherwise the engine's bound on
+/// the pieces near the window is charged first: a drawing whose bound fits is split into only
+/// those pieces, and one whose bound doesn't is drawn as its solid outline, charging nothing.
+/// Drawings are charged in sheet order, so the same view of the same sheet always patterns the
+/// same drawings and a frame never strokes more than [`FRAME_PIECES`].
+fn canvas_pieces(graphic: &SheetGraphic, px_per_nm: f32, window: [Point; 2], budget: &mut usize) -> Vec<Vec<Point>> {
+    if let Some(period) = graphic.pattern_period_nm()
+        && period as f32 * px_per_nm >= MIN_PERIOD_PX
+        && let Some(bound) = graphic.pieces_within_bound(window)
+        && bound <= *budget
+    {
+        *budget -= bound;
+        return graphic.strokes_within(window);
     }
+    vec![graphic.shape.outline()]
 }
 
 /// Stroke a drawing's pieces with round ends at its physical width, never thinner than the
-/// shared minimum drawing stroke. Only pieces near the visible canvas are computed.
-fn stroke(painter: &egui::Painter, camera: &Camera, rect: Rect, graphic: &SheetGraphic, ink: egui::Color32) {
+/// shared minimum drawing stroke. Only pieces near the visible canvas are computed, charged to
+/// the frame's piece `budget`; a drawing outside the canvas charges nothing.
+fn stroke(painter: &egui::Painter, camera: &Camera, rect: Rect, graphic: &SheetGraphic, ink: egui::Color32, budget: &mut usize) {
     let [min, max] = graphic.extent();
     if !Rect::from_two_pos(camera.screen(min, rect), camera.screen(max, rect)).intersects(rect) {
         return;
@@ -140,7 +155,7 @@ fn stroke(painter: &egui::Painter, camera: &Camera, rect: Rect, graphic: &SheetG
     let (a, b) = (camera.unsnapped(rect.min, rect), camera.unsnapped(rect.max, rect));
     let window = [Point { x_nm: a.x_nm.min(b.x_nm), y_nm: a.y_nm.min(b.y_nm) }, Point { x_nm: a.x_nm.max(b.x_nm), y_nm: a.y_nm.max(b.y_nm) }];
     let width = (graphic.stroke_width_nm as f32 * px_per_nm).max(pcbcraft_chrome::authoring::MIN_DRAWING_STROKE);
-    for piece in canvas_pieces(graphic, px_per_nm, window) {
+    for piece in canvas_pieces(graphic, px_per_nm, window, budget) {
         let points: Vec<Pos2> = piece.into_iter().map(|p| camera.screen(p, rect)).collect();
         pcbcraft_chrome::board::physical_stroke(painter, &points, false, width, ink);
     }
@@ -164,7 +179,9 @@ fn preview(draft: &Draft, pointer: Point) -> Option<SheetGraphic> {
 }
 
 /// Paint drawings beneath the electrical objects, the selected one with handles on its
-/// editable points, and the active gesture's preview at the snapped pointer.
+/// editable points, and the active gesture's preview at the snapped pointer. The drawings share
+/// one [`FRAME_PIECES`] budget in sheet order, and the preview takes what they leave, so a
+/// moving preview never changes how the other drawings look.
 pub(crate) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, tool: Option<&Tool>, pointer: Option<Point>, selected: &Selection) {
     let painter = ui.painter_at(rect);
     let tokens = Tokens::drawing();
@@ -172,8 +189,10 @@ pub(crate) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, too
         Some(Tool::Graphic { draft: Draft::Handle { graphic, .. }, .. }) => Some(graphic.id),
         _ => None,
     };
+    let mut budget = FRAME_PIECES;
     for graphic in project.graphics().iter().filter(|graphic| Some(graphic.id) != editing) {
-        stroke(&painter, camera, rect, graphic, if selected.graphics.contains(&graphic.object_id()) { tokens.accent } else { tokens.text });
+        let ink = if selected.graphics.contains(&graphic.object_id()) { tokens.accent } else { tokens.text };
+        stroke(&painter, camera, rect, graphic, ink, &mut budget);
     }
     if let Some(Tool::Graphic { draft, .. }) = tool {
         let pending = match (draft, pointer) {
@@ -182,7 +201,7 @@ pub(crate) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, too
             (Draft::Draw { .. }, None) => None,
         };
         if let Some(graphic) = pending {
-            stroke(&painter, camera, rect, &graphic, tokens.accent);
+            stroke(&painter, camera, rect, &graphic, tokens.accent, &mut budget);
         }
         if let (Draft::Draw { points, .. }, Some(pointer)) = (draft, pointer) {
             for point in points.iter().chain(std::iter::once(&pointer)) {
@@ -626,14 +645,17 @@ mod tests {
         assert!(full[0].len() > 2_000, "each drawing is a long dotted outline");
         // A whole-sheet view: a 0.508 mm period is under a point, so each drawing is one stroke.
         let fit = 1. / 1_000_000.;
-        let pieces: usize = sheet.iter().map(|graphic| canvas_pieces(graphic, fit, whole).len()).sum();
+        let mut budget = FRAME_PIECES;
+        let pieces: usize = sheet.iter().map(|graphic| canvas_pieces(graphic, fit, whole, &mut budget).len()).sum();
         assert_eq!(pieces, sheet.len());
+        assert_eq!(budget, FRAME_PIECES, "solid strokes charge nothing");
         // Zoomed in on a 10 mm corner: only nearby dots, at the PDF positions.
         let close = 10. / 508_000.;
         let window = [p(-5_000_000, -5_000_000), p(5_000_000, 5_000_000)];
         let mut drawn = 0;
+        let mut budget = FRAME_PIECES;
         for (graphic, full) in sheet.iter().zip(&full) {
-            let near = canvas_pieces(graphic, close, window);
+            let near = canvas_pieces(graphic, close, window, &mut budget);
             drawn += near.len();
             for piece in near.iter().filter(|piece| piece.iter().all(|q| q.x_nm.abs() < 4_000_000 && q.y_nm.abs() < 4_000_000)) {
                 let same = |other: &Vec<Point>| {
@@ -647,6 +669,47 @@ mod tests {
         assert!(drawn < 2_000, "{drawn} pieces near a 10 mm window, of {} in all", full.iter().map(Vec::len).sum::<usize>());
         // The PDF geometry is the whole pattern, unchanged by any view.
         assert_eq!(sheet[0].strokes_within(whole), full[0]);
+    }
+
+    /// Many overlapping patterned drawings across the whole view share one frame budget: at
+    /// 2.1 screen points per dot period, 1,024 dotted lines spanning a 1,000-point canvas would
+    /// be about 480,000 pieces, but the frame strokes at most [`FRAME_PIECES`]. The first
+    /// drawings in sheet order keep their dots, at the PDF positions, and the rest are each one
+    /// solid outline. A second frame of the same view draws exactly the same pieces.
+    #[test]
+    fn overlapping_patterns_share_one_frame_budget() {
+        let period = 508_001.;
+        let px_per_nm = 2.1 / period as f32;
+        let width_nm = (1_000. / px_per_nm) as i64;
+        let window = [p(0, 0), p(width_nm, width_nm / 2)];
+        let sheet: Vec<SheetGraphic> = (0..engine::MAX_GRAPHICS as i64)
+            .map(|i| SheetGraphic {
+                id: i as u64 + 1,
+                shape: Shape::Line { points: vec![p(-1_000_000, i * 20_000), p(width_nm + 1_000_000, i * 20_000)] },
+                stroke_width_nm: 10_000,
+                style: LineStyle::Dotted,
+            })
+            .collect();
+        assert_eq!(sheet[0].pattern_period_nm(), Some(period));
+        let unbounded: usize = sheet.iter().map(|graphic| graphic.strokes_within(window).len()).sum();
+        assert!(unbounded > 400_000, "the view would hold {unbounded} pieces");
+        let frame = || {
+            let mut budget = FRAME_PIECES;
+            sheet.iter().map(|graphic| canvas_pieces(graphic, px_per_nm, window, &mut budget)).collect::<Vec<_>>()
+        };
+        let first = frame();
+        let total: usize = first.iter().map(Vec::len).sum();
+        let patterned = first.iter().take_while(|pieces| pieces.len() > 1).count();
+        assert!(total <= FRAME_PIECES, "{total} pieces in one frame");
+        assert!(patterned > 0 && patterned < sheet.len(), "{patterned} of {} drawings keep their dots", sheet.len());
+        for (graphic, pieces) in sheet.iter().zip(&first) {
+            if graphic.id as usize <= patterned {
+                assert_eq!(*pieces, graphic.strokes_within(window), "drawing {} keeps the PDF dots", graphic.id);
+            } else {
+                assert_eq!(*pieces, vec![graphic.shape.outline()], "drawing {} is drawn solid", graphic.id);
+            }
+        }
+        assert_eq!(frame(), first, "the same view draws the same pieces");
     }
 
     /// The pick distance is measured to the segment, not to its end points or bounding box.
