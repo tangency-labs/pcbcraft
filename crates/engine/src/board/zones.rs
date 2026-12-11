@@ -457,11 +457,14 @@ pub(crate) fn material(points: &[Point], holes: &[Vec<Point>]) -> Result<pcbcraf
     validate_holes_topology(points, holes)
 }
 
-/// Check whether one ordinary addition fits the board's authored zone and point budgets.
-/// This is useful before allocating the native UUID in a reviewed creation workflow.
-pub(super) fn validate_addition_capacity(existing: &[Zone], points: usize) -> Result<(), String> {
+/// Check whether one ordinary addition fits the board's authored zone, point and zone-layer
+/// budgets. This is useful before allocating the native UUID in a reviewed creation workflow;
+/// the limits are the same ones commit validation enforces, so a board one entry below a
+/// limit still admits the addition and a board at the limit refuses before any allocation.
+pub(super) fn validate_addition_capacity(existing: &[Zone], points: usize, layers: usize) -> Result<(), String> {
     let count = existing.iter().fold(points, |total, zone| total + point_count(zone));
-    if existing.len() >= MAX_ZONES || count > MAX_TOTAL_POINTS {
+    let filled: usize = existing.iter().map(|zone| zone.layers.len()).sum();
+    if existing.len() >= MAX_ZONES || count > MAX_TOTAL_POINTS || layers > MAX_LAYERS || filled + layers > MAX_FILLED_LAYERS {
         return Err("Zone resource limit exceeded.".into());
     }
     Ok(())

@@ -7279,6 +7279,9 @@ impl Session {
             && id != board::teardrop::EDIT_TEARDROPS
             // Unroute cannot regenerate teardrops, and merge can absorb a track referenced by
             // an intent without reporting its loss in preview. Refuse both before planning.
+            // The plane-zone commands carry their own restriction: an exact-match confirmation
+            // edits no copper and stays available, while creation refuses in its own branch.
+            && !matches!(id, board::plane_zone::PREVIEW_PLANE_ZONE | board::plane_zone::APPLY_PLANE_ZONE)
             && (matches!(id, MERGE_TRACKS | UNROUTE_CONNECTION) || !board::track::preparation::is_copper_edit(id))
             && let Some(project) = self.project().filter(|p| !p.board.teardrops.is_empty())
         {

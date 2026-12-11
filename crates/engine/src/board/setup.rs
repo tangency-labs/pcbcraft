@@ -884,10 +884,16 @@ impl Session {
         self.validate_project_command(SET_BOARD_SETUP, params)?;
         self.check_revision(params)?;
         self.validate_board_setup_token(params)?;
-        if let Some(project) = self.board_setup_candidate(params)? {
+        let live_board = self.snapshot().map(|snapshot| snapshot.board.clone());
+        if let Some((project, reference_only)) = self.board_setup_candidate(params)? {
             let prepared = self.prepare_change(project)?;
             authorize()?;
             self.publish(prepared);
+            // A published reference-only edit re-points the shared fill slot at the new board
+            // allocation so a completed pour stays served; previews never reach this.
+            if reference_only && let (Some(old_board), Some(published)) = (live_board, self.project()) {
+                published.board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner).rekey_reference_only(&old_board, &published.board);
+            }
             self.report_committed(SET_BOARD_SETUP, params);
         } else if self.setup_preview.is_some() {
             authorize()?;
@@ -899,7 +905,7 @@ impl Session {
     /// Build the same candidate for Preview and Apply, checking setup-specific constraints.
     /// Preserve the stack identity and published material revisions. Reconcile reference intent
     /// in the same candidate as physical setup and silk; validate cross-project invariants before publication.
-    fn board_setup_candidate(&self, params: &Value) -> Result<Option<crate::Project>, CommandError> {
+    fn board_setup_candidate(&self, params: &Value) -> Result<Option<(crate::Project, bool)>, CommandError> {
         let project = self.open_project()?;
         let (request, _) = SetupRequest::parse(project, params)?;
         let SetupRequest { setup, resolve_existing_footprints, silkscreen, reference_intent, review_reference_bindings } = &request;
@@ -939,8 +945,8 @@ impl Session {
             None
         };
         let silk_changed = silkscreen.is_some_and(|settings| project.board.silkscreen.unwrap_or_default() != settings);
+        let reference_only = revised_intent.is_some() && before == setup && !silk_changed;
         if before != setup || silk_changed || revised_intent.is_some() {
-            let old_board = project.board.clone();
             let mut project = project.clone();
             let board = Arc::make_mut(&mut project.board);
             board.setup = Some(setup.clone());
@@ -949,18 +955,16 @@ impl Session {
             }
             if let Some(intent) = revised_intent {
                 board.reference_intent = Arc::new(intent);
-                // A reference-only edit changed no pour input; keep a completed pour served
-                // by re-pointing the shared fill slot at the new board allocation.
-                if before == setup && !silk_changed {
-                    project.board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner).rekey_reference_only(&old_board, &project.board);
-                }
             }
+            // A reference-only edit changed no pour input; a completed pour stays served by
+            // re-pointing the shared fill slot at the new board allocation. The caller rekeys
+            // only when the change is authorized and published, never for a preview.
             if let Some(mut data) = project.board.drawings.clone() {
                 data.validate(&project).map_err(CommandError::InvalidParams)?;
             }
             crate::board::track::validate(&project, &mut project.board.tracks.clone(), &mut project.board.vias.clone())
                 .map_err(CommandError::InvalidParams)?;
-            return Ok(Some(project));
+            return Ok(Some((project, reference_only)));
         }
         Ok(None)
     }

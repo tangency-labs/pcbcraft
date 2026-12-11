@@ -141,7 +141,10 @@ impl PlaneZonePlan {
             )));
         }
         view.require_no_arcs().map_err(CommandError::Unavailable)?;
-        zones::validate_addition_capacity(view.zones(), points.len()).map_err(CommandError::InvalidParams)?;
+        if !view.teardrops().is_empty() {
+            return Err(CommandError::Unavailable(super::teardrop::UNSUPPORTED.into()));
+        }
+        zones::validate_addition_capacity(view.zones(), points.len(), 1).map_err(CommandError::InvalidParams)?;
         Ok(plan)
     }
 

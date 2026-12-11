@@ -397,6 +397,7 @@ impl PcbApp {
             };
         let profile_busy = self.board_profile_files.busy();
         let mut profile_action = None;
+        #[cfg(not(target_arch = "wasm32"))]
         let mut reference_action = None;
         let apply_label = match edit.page {
             Page::BoardDefaults => "Apply board defaults",

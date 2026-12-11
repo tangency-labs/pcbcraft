@@ -267,7 +267,13 @@ pub(super) fn discard_options_input(ui: &egui::Ui, handle: &str) {
     for (label, suffix) in [("Priority", "priority"), ("Minimum island area", "minimum_island_area")] {
         ui.data_mut(|data| data.remove::<Scalar>(ui.scope_id().with((label, format!("{handle}:{suffix}").as_str()))));
     }
-    for (label, suffix) in [("Clearance", "clearance"), ("Thermal gap", "thermal_gap"), ("Spoke width", "spoke_width")] {
+    for (label, suffix) in [
+        ("Clearance", "clearance"),
+        ("Thermal gap", "thermal_gap"),
+        ("Spoke width", "spoke_width"),
+        ("Unconnected island area limit", "unconnected_island_area_limit"),
+        ("Minimum width", "minimum_width"),
+    ] {
         discard_zone_length(ui, (label, &format!("{handle}:{suffix}")));
     }
 }
