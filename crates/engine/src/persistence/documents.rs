@@ -1521,7 +1521,6 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
                 .into(),
         );
     }
-    }
     // Formats 69 and 75 require a zone minimum width; formats 76, 80 and 82 also accept one, and
     // every other format refuses one.
     let zone_min_width_format = board.format == ZONE_MIN_WIDTH_BOARD_FORMAT || min_width_format;
