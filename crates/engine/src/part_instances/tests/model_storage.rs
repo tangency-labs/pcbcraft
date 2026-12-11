@@ -18,6 +18,7 @@ use std::{
 const SET: &str = "project.set_model_storage";
 const BODY: &[u8] = b"ISO-10303-21;\n/* body */\nEND-ISO-10303-21;\n";
 const TALL: &[u8] = b"ISO-10303-21;\n/* tall */\nEND-ISO-10303-21;\n";
+const WIDE: &[u8] = b"ISO-10303-21;\n/* wide */\nEND-ISO-10303-21;\n";
 const MODEL_FORMAT: &str = "pcbcraft-project/70";
 const STORAGE_FORMAT: &str = "pcbcraft-project/71";
 const BODY_RECORD: &str = "library/models/parts-demo/resistor-body.r1.json";
@@ -438,4 +439,38 @@ fn archive_model_assets_are_bounded_per_entry() {
             assert!(error.contains("exceeds its size limit"), "{error}");
         }
     }
+}
+
+/// An edit that pins no new model keeps every existing choice, even for an Embed model whose
+/// bytes went missing and that no library holds now.
+#[test]
+fn an_edit_that_pins_nothing_new_keeps_existing_choices() {
+    let mut session = fixture(&[("resistor-body", BODY, "allowed")], library(&[BODY]));
+    try_set(&mut session, json!({"default":"embed"})).unwrap();
+    let mut native = encode_documents(session.snapshot().unwrap()).unwrap();
+    native.remove(&asset(BODY));
+    session.execute(sources::REMOVE, &json!({"source":"native-parts"})).unwrap();
+    session.open_snapshot(decode_documents(&native).unwrap());
+    let symbol = session.snapshot().unwrap().sheets[0].symbols[0].id();
+    apply(&mut session, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R99"}));
+    assert_eq!(session.inspect()["project"]["model_storage"], json!({"default":"embed"}));
+}
+
+/// Bytes of a model that no placed part pins any more are dropped before a new model is
+/// embedded, so they never count against the total for embedded models.
+#[test]
+fn bytes_no_part_uses_are_dropped_before_a_new_model_is_embedded() {
+    let models: &[(&str, &[u8], &str)] =
+        &[("resistor-body", BODY, "allowed"), ("resistor-tall", TALL, "allowed"), ("resistor-wide", WIDE, "allowed")];
+    let mut session = unplaced(models, library(&[BODY, TALL, WIDE]), Arc::default());
+    place(&mut session, models, 0);
+    place(&mut session, models, 1);
+    try_set(&mut session, json!({"default":"embed"})).unwrap();
+    let symbol = session.snapshot().unwrap().sheets[0].symbols.iter().max_by_key(|symbol| symbol.position.x_nm).unwrap().id();
+    apply(&mut session, crate::DELETE_SYMBOL, json!({"symbol":symbol}));
+    place(&mut session, models, 2);
+    let snapshot = session.snapshot().unwrap();
+    assert_eq!(snapshot.asset_payload(&asset(TALL)), None, "unused bytes still count against the total");
+    assert_eq!(snapshot.asset_payload(&asset(WIDE)), Some(WIDE));
+    assert_eq!(snapshot.asset_payload(&asset(BODY)), Some(BODY));
 }
