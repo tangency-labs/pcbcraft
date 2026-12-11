@@ -735,7 +735,6 @@ fn named_plane_review_refuses_split_mixed_layer_and_confirms_exact_match_without
     let original = encode_documents(session.snapshot().unwrap()).unwrap();
     let zones = session.project().unwrap().boards().next().unwrap().zones().to_vec();
 
-    let warning = "1 authored zone on this layer assigns a different net.";
     rpc(&mut h, pcbcraft_engine::UNFILL_ZONES, json!({"board":f.board})).unwrap();
     let target = h.state().session.project().unwrap().board_target().unwrap();
     let unfilled = h.state().session.zone_fill_status(target).unwrap();
