@@ -1107,6 +1107,14 @@ fn graphics(project: &Project, footprint: &super::Footprint, reference: &str, va
 
 /// Generate paths only for a cold placement, a changed immutable input, or a poisoned cache.
 /// Cached and uncached results use exactly the same physical silkscreen/reference geometry.
+///
+/// Each view carries the height of its source graphic: an outline rectangle or an artwork
+/// path reports its own `height_band()` (the authored minimum/maximum, or the default band
+/// from 0 mm up when none is stored) and sets `height_explicit` when either bound was
+/// authored, even if it equals the default. Silkscreen paths and the generated reference
+/// lettering from [`reference_graphics`] have no authored height, so they always get the
+/// default band with `height_explicit` false. A placement whose definition is missing
+/// yields no views.
 fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &str) -> Vec<GraphicView> {
     let Some(definition) = project.board.definition_for(footprint) else { return Vec::new() };
     let style = project.board.silkscreen.unwrap_or_default();
@@ -1166,6 +1174,9 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
 }
 
 /// Place the complete generated lettering at the automatic anchor plus the library and placement offsets.
+///
+/// The lettering is generated, never authored, so every path gets the default height band
+/// with `height_explicit` false. A placement whose definition is missing yields no paths.
 fn reference_graphics(project: &Project, footprint: &super::Footprint, reference: &str, offset: Point) -> Vec<GraphicView> {
     let Some(definition) = project.board.definition_for(footprint) else { return Vec::new() };
     let style = project.board.silkscreen.unwrap_or_default();

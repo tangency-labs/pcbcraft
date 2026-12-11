@@ -46,6 +46,10 @@ pub(crate) struct CourtyardDraft {
     has_existing: bool,
     /// Distinct height bounds of the existing courtyard outlines, in object order.
     existing_bands: Vec<courtyard::HeightBounds>,
+    /// Document revision `has_existing` and `existing_bands` were read at. It runs ahead of
+    /// `revision` when the footprint changes under the open dialog, so the band choice follows
+    /// the document while Generate still refuses the stale revision once.
+    bands_revision: u64,
     /// The user chose to replace outlines with different height bands by one with no band.
     discard_height_bands: bool,
     error: Option<String>,
@@ -69,6 +73,7 @@ impl CourtyardDraft {
             document,
             view,
             revision: doc.session.revision(),
+            bands_revision: doc.session.revision(),
             source: "pads_and_body".into(),
             clearance: format_mm(courtyard::DEFAULT_CLEARANCE_NM),
             stroke: format_mm(courtyard::DEFAULT_STROKE_NM),
@@ -110,7 +115,12 @@ impl CourtyardDraft {
     }
 
     /// Re-read the existing courtyard outlines after the footprint changed under the dialog.
-    fn refresh_existing(&mut self, item: &Item) {
+    /// A change of the band set clears an earlier Replace without a height band choice, so it
+    /// must be confirmed again for the outlines now in the document.
+    fn refresh_existing(&mut self, doc: &Document) {
+        let item = doc.session.snapshot();
+        let item = item.as_ref();
+        self.bands_revision = doc.session.revision();
         self.has_existing = item.objects.values().any(courtyard::is_courtyard_primitive);
         let bands = courtyard::existing_height_bounds(item);
         if bands != self.existing_bands {
@@ -519,6 +529,14 @@ impl PcbApp {
     /// Applies to the captured definition/view/revision; Cancel or Escape leaves the document untouched.
     pub(crate) fn library_courtyard_dialog(&mut self, ctx: &Context, mut draft: Box<CourtyardDraft>) {
         let scope = format!("courtyard_generate:{}", draft.document);
+        // Follow edits made under the open dialog (for example through `app.library_edit`)
+        // before the band choice is shown or enforced; `draft.revision` stays as captured, so
+        // the next Generate still rebases with its notice and asks for confirmation again.
+        if let Some(doc) = self.library_editors.documents.get(&draft.document)
+            && doc.session.revision() != draft.bands_revision
+        {
+            draft.refresh_existing(doc);
+        }
         let mut apply = false;
         let mut cancel = false;
         let dismissed = shell::dialog(ctx, "library_courtyard", "Generate Courtyard", |ui| {
@@ -631,7 +649,7 @@ impl PcbApp {
                     && doc.session.revision() != draft.revision
                 {
                     draft.revision = doc.session.revision();
-                    draft.refresh_existing(&doc.session.snapshot());
+                    draft.refresh_existing(doc);
                     draft.error = Some("The footprint changed; check the preview and press Generate again.".into());
                 } else {
                     draft.error = Some(error);
@@ -3017,5 +3035,74 @@ mod tests {
         let [(_, replaced)] = outlines(&h).try_into().unwrap();
         assert_eq!(replaced, (None, None));
         assert_eq!(h.state().library_editors.documents[&id].session.revision(), before.revision + 1, "one undoable step");
+    }
+
+    /// The open Generate Courtyard dialog follows band edits made under it: once the two
+    /// outlines are given the same band outside the dialog, the band choice goes away and
+    /// Generate is enabled again. The first Generate still refuses the stale revision with the
+    /// rebase notice and changes nothing; the second one keeps the shared band.
+    #[test]
+    fn courtyard_dialog_follows_bands_made_equal_under_it() {
+        use pcbcraft_engine::authoring::Primitive;
+        let (mut h, id, cy_id) = harness_with_generated_courtyard();
+        let band = (Some(200_000), Some(800_000));
+        let outlines = |h: &Harness<'_, PcbApp>| -> Vec<(u64, courtyard::HeightBounds)> {
+            let snap = h.state().library_editors.documents[&id].session.snapshot();
+            snap.objects.iter().filter_map(|(object, primitive)| courtyard::courtyard_height_bounds(primitive).map(|band| (*object, band))).collect()
+        };
+        let set_band = |h: &mut Harness<'_, PcbApp>, object: u64| {
+            let doc = &h.state().library_editors.documents[&id];
+            let revision = doc.session.revision();
+            let snap = doc.session.snapshot();
+            let Primitive::Artwork { artwork } = &snap.objects[&object] else { panic!("expected courtyard artwork") };
+            let mut artwork = artwork.clone();
+            (artwork.height_min_nm, artwork.height_max_nm) = band;
+            h.state_mut().library_editors.edit(id, revision, Action::Replace { object, primitive: Primitive::Artwork { artwork } }).unwrap();
+        };
+        set_band(&mut h, cy_id);
+        let revision = h.state().library_editors.documents[&id].session.revision();
+        h.state_mut()
+            .library_editors
+            .edit(
+                id,
+                revision,
+                Action::GenerateCourtyard {
+                    clearance_nm: courtyard::DEFAULT_CLEARANCE_NM,
+                    source: CourtyardSource::PadsAndBody,
+                    stroke_nm: courtyard::DEFAULT_STROKE_NM,
+                    replace_existing: false,
+                    discard_height_bands: false,
+                },
+            )
+            .unwrap();
+        let other = outlines(&h).into_iter().find(|(object, _)| *object != cy_id).unwrap().0;
+        h.state_mut().library_editors.documents.get_mut(&id).unwrap().select(Some(cy_id)).unwrap();
+        h.run();
+        crate::tests::click(&mut h, "Regenerate…");
+        assert!(matches!(&h.state().dialog, Dialog::LibraryCourtyard(draft) if draft.bands_need_choice()));
+        assert!(button_disabled(&h, "Generate"));
+
+        // Make the bands equal outside the dialog, as `app.library_edit` would.
+        set_band(&mut h, other);
+        h.run();
+        assert!(matches!(&h.state().dialog, Dialog::LibraryCourtyard(draft) if !draft.bands_need_choice()));
+        assert!(h.query_by_label("Replace without a height band").is_none());
+        assert!(h.query_by_label("The new outline keeps the height band 0.2 to 0.8 mm.").is_some());
+        assert!(!button_disabled(&h, "Generate"));
+
+        let before = doc_state(h.state(), id);
+        crate::tests::click(&mut h, "Generate");
+        assert_eq!(doc_state(h.state(), id), before, "the stale revision is refused once");
+        assert!(matches!(
+            &h.state().dialog,
+            Dialog::LibraryCourtyard(draft)
+                if draft.revision == before.revision
+                    && draft.error.as_deref() == Some("The footprint changed; check the preview and press Generate again.")
+        ));
+        crate::tests::click(&mut h, "Generate");
+        assert!(matches!(h.state().dialog, Dialog::None));
+        let [(_, kept)] = outlines(&h).try_into().unwrap();
+        assert_eq!(kept, band);
+        assert_eq!(h.state().library_editors.documents[&id].session.revision(), before.revision + 1);
     }
 }
