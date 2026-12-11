@@ -396,3 +396,45 @@ fn a_curved_outline_and_a_slanted_edge_save_under_a_newer_header() {
     run(&mut s, DELETE, json!({"ids":[id]})).unwrap();
     assert_eq!(board_format(&s), "pcbcraft-board/85");
 }
+
+/// A board with a via stitch group and a slanted edge saves under the slanted-edge header with
+/// both records and reopens byte for byte. That header is numbered above the stitch-group format
+/// 86, so a reader whose newest format is 86 refuses the file as newer, and format 86 itself
+/// refuses the slanted witness. Removing the slanted dimension returns the board to 86.
+#[test]
+fn a_stitch_group_and_a_slanted_edge_save_under_a_newer_header() {
+    let mut s = fixture(false);
+    run(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true})).unwrap();
+    for k in 0..2 {
+        run(&mut s, crate::ADD_VIA, json!({"at":{"x_nm":-40_000_000 + k * 2_000_000,"y_nm":-30_000_000}})).unwrap();
+    }
+    let vias: Vec<_> = s.project().unwrap().board.vias.iter().map(|via| via.id).collect();
+    assert_eq!(vias.len(), 2);
+    let board = crate::board::track::tests::view(&s).target.board;
+    run(&mut s, crate::SET_VIA_STITCH_GROUP, json!({"board":board,"vias":vias,"group":uuid::Uuid::from_u128(9)})).unwrap();
+    assert_eq!(board_format(&s), "pcbcraft-board/86");
+
+    turn(&mut s, 1, 30);
+    let point = pick(&mut s, 0, "fp.origin", None);
+    let edge = pad_edge(&mut s, 1, "right");
+    let id = add(&mut s, "point_edge", point, edge);
+    let header = board_format(&s);
+    assert_eq!(header, "pcbcraft-board/87");
+    let saved = bytes(&s);
+    let reopened = decode_documents(&saved).unwrap();
+    assert!(reopened.board.relations.as_deref().is_some_and(super::Relations::has_slanted));
+    assert_eq!(reopened.board.vias.iter().filter(|via| via.stitch_group.is_some()).count(), 2);
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+
+    let number = |format: &str| format["pcbcraft-board/".len()..].parse::<u32>().unwrap();
+    assert!(number(header.as_str().unwrap()) > number("pcbcraft-board/86"), "{header}");
+    let path = test_board_path(&saved);
+    let mut as_86 = saved.clone();
+    let text = String::from_utf8(saved[&path].clone()).unwrap().replacen(header.as_str().unwrap(), "pcbcraft-board/86", 1);
+    as_86.insert(path, text.into_bytes());
+    let error = decode_documents(&as_86).err().unwrap();
+    assert!(error.contains("slanted"), "{error}");
+
+    run(&mut s, DELETE, json!({"ids":[id]})).unwrap();
+    assert_eq!(board_format(&s), "pcbcraft-board/86");
+}
