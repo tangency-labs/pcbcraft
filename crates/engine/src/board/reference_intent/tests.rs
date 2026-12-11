@@ -611,6 +611,11 @@ fn pad_override_marker_survives_the_reference_headers() {
 fn reference_only_setup_keeps_the_completed_fill_served() {
     let (mut s, layers, nets) = fixture();
     let board = s.project().unwrap().board_target().unwrap().board;
+    // A local net label makes the schematic require the project graph, so the reference-only
+    // apply also passes the named-graph invalidation path this regression guards.
+    let symbol = &s.project().unwrap().symbols()[0];
+    let at = symbol.pins()[symbol.unit_definition().pin_index("1").unwrap()];
+    edit(&mut s, crate::net_labels::ADD, json!({"name":"SHIELD","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
     let setup = json!(s.project().unwrap().board_setup().unwrap());
     let outline = {
         let view = s.project().unwrap().board_view(s.project().unwrap().board_target().unwrap()).unwrap();
