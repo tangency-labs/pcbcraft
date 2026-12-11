@@ -34,6 +34,9 @@ const BLOCK_SIZE: usize = 128;
 #[derive(Default)]
 pub(in crate::board) struct RouteFragments {
     objects: Vec<Object>,
+    /// Whether each fragment carries a source board object's identity. Planner-added
+    /// copper (the incoming route itself) has a synthetic name and none.
+    sourced: Vec<bool>,
     blocks: Vec<index::Index>,
     gesture_end: usize,
 }
@@ -52,6 +55,7 @@ impl RouteFragments {
         let name = source.map_or_else(|| format!("overlay-added-{}", Uuid::from_u128(self.objects.len() as u128 + 1)), |source| source.name.clone());
         let intended_nets = source.map_or_else(Vec::new, |source| source.intended_nets.clone());
         let island = source.map_or(usize::MAX, |source| source.island);
+        self.sourced.push(source.is_some());
         self.objects.push(Object {
             name,
             kind: ObjectKind::Other,
@@ -101,6 +105,15 @@ impl<'a> RouteObstacles<'a> {
     pub(in crate::board) fn get(&self, index: usize) -> Option<&'a Object> {
         let base_len = self.base.objects().len();
         if index < base_len { self.base.objects().get(index) } else { self.fragments?.objects.get(index - base_len) }
+    }
+
+    /// Whether `index` names copper a user or client can identify: any base object, or a
+    /// fragment that inherited its source object's identity. Planner-added fragments without
+    /// a source carry only a synthetic `overlay-added-*` name and return `false`, as do
+    /// unknown indices.
+    pub(in crate::board) fn names_board_object(&self, index: usize) -> bool {
+        let base = self.base.objects().len();
+        if index < base { true } else { self.fragments.and_then(|f| f.sourced.get(index - base)).copied().unwrap_or(false) }
     }
 
     /// The shared guide never changes exact probes or fragment identities.
@@ -303,6 +316,11 @@ mod tests {
         }
         assert_eq!(fragments.blocks.len(), 2);
         let proposal = RouteObstacles::new(&base, &fragments);
+        let first = base.objects().len();
+        assert!(proposal.names_board_object(0), "base objects keep their identity");
+        assert!(proposal.names_board_object(first), "a sourced fragment carries its source's name");
+        assert!(!proposal.names_board_object(first + 1), "planner-added copper has only a synthetic name");
+        assert!(!proposal.names_board_object(first + 2 * BLOCK_SIZE + 37), "unknown indices name nothing");
         let full = base.with_objects(base.objects().iter().chain(&fragments.objects).cloned().collect()).unwrap();
         for x in (0..=8_000_000).step_by(75_000) {
             let test = Contour::capsule(point(x, -19_850_000), point(x, -19_700_000), 125_000.);

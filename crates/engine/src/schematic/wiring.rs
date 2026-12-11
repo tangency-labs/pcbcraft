@@ -138,6 +138,9 @@ pub struct Wire {
     pub(crate) ordinal: u64,
     pub(crate) endpoints: [WireEndpoint; 2],
     pub(crate) bends: Option<Vec<super::Point>>,
+    /// Reviewed-route intent: Clean Up Wires keeps a locked wire exactly as drawn. Other edits
+    /// do not check it yet; an edit that keeps the wire's ID keeps the lock.
+    pub(crate) locked: bool,
 }
 
 impl Wire {
@@ -172,12 +175,20 @@ impl Wire {
         self.bends.as_deref()
     }
 
+    /// Whether this wire is locked against Clean Up Wires.
+    pub fn locked(&self) -> bool {
+        self.locked
+    }
+
     /// Publish the persistent identity, endpoints and authored geometry without display caches.
     pub(crate) fn inspect(&self) -> Value {
         let [from, to] = self.endpoints;
         let mut out = json!({"id": self.id(), "from": from.inspect(), "to": to.inspect()});
         if let Some(bends) = &self.bends {
             out["bends"] = json!(bends);
+        }
+        if self.locked {
+            out["locked"] = json!(true);
         }
         out
     }

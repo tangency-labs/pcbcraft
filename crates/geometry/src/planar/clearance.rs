@@ -9,6 +9,21 @@ use std::f64::consts::TAU;
 const MAX_PAIR_COMPARISONS: usize = 4_194_304;
 
 impl Regions {
+    /// The distance-query boundary edges of this derived value, converted once and shared by
+    /// clones, so repeated queries against one region set pay conversion only once.
+    fn boundary_edges(&self) -> Result<&[BoundaryEdge]> {
+        match self.gap_edges.get_or_init(|| build_edges(self)) {
+            Ok(edges) => Ok(edges),
+            Err(error) => Err(error.clone()),
+        }
+    }
+
+    /// How many boundary edges a distance query against this region set compares over,
+    /// including the closing joins the query adds between unequal adjacent endpoints.
+    pub fn boundary_edge_count(&self) -> Result<usize> {
+        Ok(self.boundary_edges()?.len())
+    }
+
     /// Return the shortest separation of two closed material sets in nanometres.
     /// Contact and overlap return zero, and either empty set returns `None`.
     /// Every outer and hole boundary participates. Supports lines and circular arcs,
@@ -18,15 +33,15 @@ impl Regions {
             return Ok(None);
         }
         guard("planar material gap", || {
-            let a = edges(self)?;
-            let b = edges(other)?;
+            let a = self.boundary_edges()?;
+            let b = other.boundary_edges()?;
             if a.len().saturating_mul(b.len()) > MAX_PAIR_COMPARISONS {
                 return Err(GeometryError::new(ErrorCode::OperationFailed, "planar material gap exceeds its boundary comparison budget"));
             }
-            let tolerance = roundoff(&a, &b);
+            let tolerance = roundoff(a, b);
             let mut gap = f64::INFINITY;
-            for &left in &a {
-                for &right in &b {
+            for &left in a {
+                for &right in b {
                     gap = gap.min(edge_gap(left, right, tolerance));
                     if gap <= tolerance {
                         return Ok(Some(0.0));
@@ -49,9 +64,9 @@ impl Regions {
             return Ok(None);
         }
         guard("planar signed point margin", || {
-            let edges = edges(self)?;
+            let edges = self.boundary_edges()?;
             let gap = edges.iter().map(|edge| edge.point_gap(point)).fold(f64::INFINITY, f64::min);
-            if gap <= roundoff(&edges, &[BoundaryEdge::Line(point, point)]) {
+            if gap <= roundoff(edges, &[BoundaryEdge::Line(point, point)]) {
                 return Ok(Some(0.0));
             }
             let sign = if strictly_contains(self, point) { -1.0 } else { 1.0 };
@@ -68,9 +83,9 @@ impl Regions {
             return Ok(None);
         }
         guard("planar material segment gap", || {
-            let edges = edges(self)?;
+            let edges = self.boundary_edges()?;
             let line = BoundaryEdge::Line(a, b);
-            let tolerance = roundoff(&edges, &[line]);
+            let tolerance = roundoff(edges, &[line]);
             let gap = edges.iter().map(|&edge| edge_gap(line, edge, tolerance)).fold(f64::INFINITY, f64::min);
             // A closed segment with no boundary crossing is either entirely inside or outside.
             Ok(Some(if gap <= tolerance || strictly_contains(self, a) { 0.0 } else { gap * NM_PER_MM as f64 }))
@@ -86,12 +101,12 @@ impl Regions {
             return Ok(false);
         }
         guard("planar material segment penetration", || {
-            let edges = edges(self)?;
+            let edges = self.boundary_edges()?;
             let delta = b - a;
             let length = norm(delta);
             let unit = delta / length;
             let mut cuts = vec![0.0, length];
-            for edge in edges {
+            for &edge in edges {
                 match edge {
                     BoundaryEdge::Line(c, d) => {
                         if let Some(t) = line_intersection_distance(a, unit, c, d) {
@@ -117,7 +132,7 @@ impl Regions {
 }
 
 #[derive(Clone, Copy)]
-struct Arc {
+pub(super) struct Arc {
     center: Vec2,
     radius: f64,
     start: f64,
@@ -138,7 +153,7 @@ impl Arc {
 }
 
 #[derive(Clone, Copy)]
-enum BoundaryEdge {
+pub(super) enum BoundaryEdge {
     Line(Vec2, Vec2),
     Arc(Arc),
 }
@@ -173,7 +188,10 @@ impl BoundaryEdge {
     }
 }
 
-fn edges(regions: &Regions) -> Result<Vec<BoundaryEdge>> {
+/// Convert one derived region set's loops to distance-query boundary edges. Callers go
+/// through [`Regions::boundary_edges`], which builds this once per value and shares it
+/// across clones; every gap, margin and penetration query then reuses the same edges.
+fn build_edges(regions: &Regions) -> Result<Vec<BoundaryEdge>> {
     let mut edges = Vec::new();
     for lp in regions.regions.iter().flat_map(Region2::loops) {
         let begin = edges.len();

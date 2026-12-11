@@ -5,6 +5,7 @@ use std::io::Cursor;
 
 mod catalog_cache;
 mod command_api;
+mod compact_list;
 #[cfg(not(target_arch = "wasm32"))]
 mod library_updates;
 mod pin_contacts;
@@ -972,6 +973,9 @@ fn multi_sheet_tools_preserve_explicit_ownership_and_cross_probe() {
     assert!(before["project"]["schematic"].is_null());
     assert_eq!(before["project"]["sheets"][0]["schematic"]["symbols"], json!([]));
     assert_eq!(before["project"]["sheets"][1]["schematic"]["symbols"][0]["id"], "symbol-3");
+    let with_fields = body(&call(&mut server, "inspect_project", json!({"effective_fields":true})));
+    assert!(with_fields["project"]["schematic"].is_null());
+    assert!(with_fields["project"]["sheets"][1]["schematic"]["symbols"][0]["effective_fields"].is_array());
     let terminal = json!({"symbol":"symbol-3","terminal":"1"});
     let mapping = body(&call(&mut server, "cross_probe", json!({"terminal":terminal})));
     assert_eq!(mapping["pad"]["footprint"], "footprint-4");
@@ -1457,8 +1461,9 @@ fn list_commands_filtered_compact_detail_keeps_ranked_compact_entries() {
 /// `list_commands` reports the command API version, the revision of the whole catalog (the same
 /// with or without a filter, and equal to `catalog_revision` of the unfiltered detailed list) and the
 /// capabilities. `describe_command` and the catalog resource agree with the detailed list, the
-/// listed contracts match the committed snapshot, and the opt-in compact list keeps each
-/// command's id and first summary sentence.
+/// listed contracts match the committed snapshot, and the opt-in compact list keeps each tier-1
+/// command's id and first summary sentence and each tier-2 command's id and title, and counts the
+/// rest in its folded lines.
 #[test]
 fn discovery_reports_the_api_version_and_catalog_revision() {
     use pcbcraft_engine::command_api::{CAPABILITIES, COMMAND_API_VERSION, catalog_revision, check_snapshot};
@@ -1476,12 +1481,21 @@ fn discovery_reports_the_api_version_and_catalog_revision() {
     assert_eq!(without_commands(&compact), without_commands(&listed));
     assert_eq!(compact["structuredContent"]["commands"], body(&compact));
     let compact = body(&compact);
-    assert_eq!(compact.as_array().unwrap().len(), commands.as_array().unwrap().len());
-    for (brief, full) in compact.as_array().unwrap().iter().zip(commands.as_array().unwrap()) {
-        let summary = brief["summary"].as_str().unwrap();
-        assert_eq!((&brief["id"], &brief["scope"]), (&full["id"], &full["scope"]));
-        assert!(brief.get("params").is_none() && brief.get("title").is_none(), "{brief}");
-        assert!(full["summary"].as_str().unwrap().starts_with(summary) && summary.ends_with('.') && !summary.contains(". "), "{brief}");
+    let folded: u64 = compact.as_array().unwrap().iter().filter_map(|line| line["more"].as_u64()).sum();
+    let listed_compact: Vec<&Value> = compact.as_array().unwrap().iter().filter(|entry| entry.get("id").is_some()).collect();
+    assert_eq!(listed_compact.len() + usize::try_from(folded).unwrap(), commands.as_array().unwrap().len());
+    for brief in listed_compact {
+        let full = commands.as_array().unwrap().iter().find(|full| full["id"] == brief["id"]).unwrap();
+        assert_eq!(&brief["scope"], &full["scope"]);
+        assert!(brief.get("params").is_none(), "{brief}");
+        match brief.get("summary") {
+            Some(summary) => {
+                let summary = summary.as_str().unwrap();
+                assert!(brief.get("title").is_none(), "{brief}");
+                assert!(full["summary"].as_str().unwrap().starts_with(summary) && summary.ends_with('.') && !summary.contains(". "), "{brief}");
+            }
+            None => assert_eq!(brief["title"], full["title"], "{brief}"),
+        }
     }
     let about: Value = serde_json::from_str(listed["content"][1]["text"].as_str().unwrap()).unwrap();
     assert_eq!(about, without_commands(&listed));
@@ -2738,9 +2752,56 @@ fn mcp_previews_and_applies_wire_cleanup() {
     assert_eq!(body(&call(&mut server, "inspect_project", json!({})))["project"], drawn["project"]);
     let cleaned = body(&call(&mut server, "execute", json!({"command":clean,"params":{"items":items,"expected_revision":drawn["revision"]}})));
     assert_eq!(cleaned["project"]["schematic"]["wires"][0]["bends"], json!([]));
-    assert_eq!(cleaned["wire_cleanup"], json!({"obstructed":[]}));
+    assert_eq!(cleaned["wire_cleanup"], json!({"obstructed":[],"skipped_locked_wires":[]}));
     let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
     assert_eq!(undone["project"], drawn["project"]);
+}
+
+/// MCP discovers the wire lock command, locks a wire in one undo step, and cleanup skips and
+/// reports it; an unknown wire ID refuses the lock without changing the project.
+#[test]
+fn mcp_locks_wires_and_cleanup_skips_them() {
+    let mut server = server();
+    let (lock, preview, clean) =
+        (pcbcraft_engine::wire::lock::SET_WIRES_LOCKED, pcbcraft_engine::wire::cleanup::PREVIEW, pcbcraft_engine::wire::cleanup::CLEAN_UP);
+    assert_eq!(
+        body(&call(&mut server, "describe_command", json!({"command":lock})))["params"]["required"],
+        json!(["items", "locked", "expected_revision"])
+    );
+    body(&call(&mut server, "execute", json!({"command":"project.new","params":{"name":"Locks"}})));
+    let p = |x: i64, y: i64| json!({"x_nm":x*1_270_000,"y_nm":y*1_270_000});
+    let mut ids = Vec::new();
+    for y in [0, 6] {
+        let revision = body(&call(&mut server, "inspect_project", json!({})))["revision"].clone();
+        let params = json!({"from":p(0,y),"to":p(10,y),"bends":[p(4,y),p(4,y+2),p(6,y+2),p(6,y)],"auto_heal":false,"expected_revision":revision});
+        let drawn = body(&call(&mut server, "execute", json!({"command":pcbcraft_engine::DRAW_WIRE,"params":params})));
+        ids.push(drawn["project"]["schematic"]["wires"].as_array().unwrap().last().unwrap()["id"].clone());
+    }
+    let start = body(&call(&mut server, "inspect_project", json!({})));
+    let unknown = call(
+        &mut server,
+        "execute",
+        json!({"command":lock,"params":{"items":{"symbols":[],"wires":[ids[0], "wire-999"]},"locked":true,"expected_revision":start["revision"]}}),
+    );
+    assert_eq!(unknown["isError"], true, "{unknown}");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({})))["project"], start["project"]);
+    let locked = body(&call(
+        &mut server,
+        "execute",
+        json!({"command":lock,"params":{"items":{"symbols":[],"wires":[ids[1]]},"locked":true,"expected_revision":start["revision"]}}),
+    ));
+    assert_eq!(locked["project"]["schematic"]["wires"][1]["locked"], true);
+    let items = json!({"symbols":[],"wires":ids});
+    let report = body(&call(&mut server, "execute", json!({"command":preview,"params":{"items":items},"inspect":false})));
+    assert_eq!(report["wire_cleanup"]["skipped_locked_wires"], json!([ids[1]]));
+    let cleaned =
+        body(&call(&mut server, "execute", json!({"command":clean,"params":{"items":items,"expected_revision":locked["revision"]},"inspect":false})));
+    assert_eq!(cleaned["wire_cleanup"]["skipped_locked_wires"], json!([ids[1]]));
+    let after = body(&call(&mut server, "inspect_project", json!({})));
+    assert_eq!(after["project"]["schematic"]["wires"][0]["bends"], json!([]));
+    assert_eq!(after["project"]["schematic"]["wires"][1], locked["project"]["schematic"]["wires"][1]);
+    let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
+    assert_eq!(undone["project"], locked["project"]);
 }
 
 /// MCP discovers the wire slice, break and segment deletion through the shared catalog and runs
@@ -3059,6 +3120,43 @@ fn inspect_project_board_view_moves_footprints_to_the_addressed_board() {
     let refused = call(&mut s, "inspect_project", json!({"board_view":"board"}));
     assert_eq!(refused["isError"], true);
     assert_eq!(refused["structuredContent"]["error"]["code"], "invalid_params");
+}
+
+/// `inspect_project` reports drawn field positions only on request: the default reply and
+/// every edit reply stay without `effective_fields`, and a non-boolean option is refused by
+/// the tool schema and by the backend that live clients call directly.
+#[test]
+fn inspect_project_reports_effective_fields_only_on_request() {
+    use crate::Backend;
+    let mut s = server();
+    call(&mut s, "execute", json!({"command":"project.new","params":{}}));
+    let placed = body(&call(&mut s, "execute", json!({"command":PLACE_RESISTOR,"params":{"x_nm":0,"y_nm":0,"expected_revision":1}})));
+    assert!(placed["project"]["schematic"]["symbols"][0].get("effective_fields").is_none());
+    let default = body(&call(&mut s, "inspect_project", json!({})));
+    assert!(default["project"]["schematic"]["symbols"][0].get("effective_fields").is_none());
+    assert!(default["project"]["sheets"][0]["schematic"]["symbols"][0].get("effective_fields").is_none());
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({"effective_fields":false}))), default);
+
+    let opted = body(&call(&mut s, "inspect_project", json!({"effective_fields":true})));
+    let symbol = &opted["project"]["schematic"]["symbols"][0];
+    let ids = symbol["effective_fields"].as_array().map(|fields| fields.iter().map(|field| field["id"].clone()).collect::<Vec<_>>());
+    assert_eq!(ids, Some(vec![json!("reference"), json!("value")]));
+    assert_eq!(opted["project"]["sheets"][0]["schematic"]["symbols"][0]["effective_fields"], symbol["effective_fields"]);
+    let mut stripped = opted.clone();
+    for path in ["/project/schematic/symbols/0", "/project/sheets/0/schematic/symbols/0"] {
+        stripped.pointer_mut(path).and_then(Value::as_object_mut).map(|symbol| symbol.remove("effective_fields"));
+    }
+    assert_eq!(stripped, default, "the option only adds the key");
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let mut headless = Headless::with_project(session.snapshot().unwrap());
+    for value in [json!("yes"), Value::Null] {
+        let refused = rpc(&mut s, "tools/call", json!({"name":"inspect_project","arguments":{"effective_fields":value}}));
+        assert_eq!(refused["error"]["code"], -32602);
+        let refused = headless.call("project.inspect", json!({"effective_fields":value})).unwrap_err();
+        assert_eq!(refused.code(), "invalid_params");
+    }
 }
 
 /// Headless clients start schematic-only and create the same addressed board as the GUI.
@@ -4064,6 +4162,33 @@ fn headless_lean_relation_queries_and_crud_keep_typed_results() {
     let deleted = lean_relation_result(&mut server, "pcb.delete_relations", json!({"ids":[edited["id"]],"expected_revision":edited["revision"]}));
     assert_eq!(deleted.get("id"), Some(&Value::Null));
     assert_eq!(lean_relation_result(&mut server, "pcb.relations", json!({})), json!({"revision":deleted["revision"],"relations":[]}));
+}
+
+/// Headless MCP reaches the driving edit through the same command: the reply names the moved
+/// footprint and the footprint moves by the changed value.
+#[test]
+fn headless_driving_relation_value_moves_the_footprint() {
+    let (snapshot, footprint) = relation_fixture();
+    let mut server = Server::new(Box::new(Headless::with_project(snapshot)));
+    let added = add_lean_relation(&mut server, &footprint);
+    let driving = lean_relation_result(
+        &mut server,
+        "pcb.edit_relation",
+        json!({"id":added["id"],"edit":{"driving":true},"expected_revision":added["revision"]}),
+    );
+    assert_eq!((&driving["driving"], &driving["moved"]), (&json!(true), &json!([])));
+    let row = &lean_relation_result(&mut server, "pcb.relations", json!({}))["relations"][0];
+    assert_eq!(row["status"], "driving");
+    let measured = row["measure"]["signed_nm"].as_i64().unwrap();
+    let x = |server: &mut Server| body(&call(server, "inspect_project", json!({})))["project"]["board"]["footprints"][0]["x_nm"].as_i64().unwrap();
+    let before = x(&mut server);
+    let moved = lean_relation_result(
+        &mut server,
+        "pcb.edit_relation",
+        json!({"id":added["id"],"edit":{"value_nm":measured.abs() + 500_000},"expected_revision":driving["revision"]}),
+    );
+    assert_eq!(moved["moved"], json!([footprint]));
+    assert_eq!(x(&mut server), before + measured.signum() * 500_000);
 }
 
 /// Lean dispatch still requires exactly the disclosed loss and a current one-use capability;
@@ -5164,4 +5289,46 @@ fn describe_commands_marks_read_only_refusals_and_matches_describe_command() {
             }
         }
     }
+}
+
+#[test]
+fn preview_pin_table_composed_number_and_guessed_columns_over_mcp() {
+    let mut s = server();
+    let initial = body(&call(&mut s, "execute", json!({"command":"project.new","params":{}})));
+    let tsv = "Conn\tPin\tName\tBank\nA\t1\tGND\t0\nA\t2\tIO_1\t3\nB\t1\tGND\t0\n";
+
+    let auto = call(&mut s, "execute", json!({"command": "library.preview_pin_table", "params": {"text": tsv, "has_header": true}}));
+    assert_ne!(auto["isError"], true, "{auto}");
+    let auto_body = body(&auto);
+    assert_eq!(auto_body["mapping"]["unit"], Value::Null);
+    assert_eq!(
+        auto_body["guessed_columns"],
+        json!({
+            "number": {"column": 1, "header": "Pin"},
+            "name": {"column": 2, "header": "Name"},
+        })
+    );
+
+    let composed = call(
+        &mut s,
+        "execute",
+        json!({
+            "command": "library.preview_pin_table",
+            "params": {
+                "text": tsv,
+                "has_header": true,
+                "mapping": {"number": [0, 1], "number_separator": "-", "name": 2}
+            }
+        }),
+    );
+    assert_ne!(composed["isError"], true, "{composed}");
+    let composed_body = body(&composed);
+    assert_eq!(composed_body["can_accept"], true);
+    assert_eq!(composed_body["findings"], json!([]));
+    assert_eq!(composed_body["guessed_columns"], json!({}));
+    assert_eq!(composed_body["mapping"]["number"], json!([0, 1]));
+    assert_eq!(composed_body["mapping"]["number_separator"], "-");
+    assert_eq!(composed_body["rows"][0]["number"], "A-1");
+    assert_eq!(composed_body["rows"][2]["number"], "B-1");
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), initial);
 }

@@ -240,6 +240,32 @@ fn headless_inspect_project_board_view_answers_the_same_timed_and_untimed() {
     }
 }
 
+/// `project.inspect` reads `effective_fields` the same way with timing on and off: the option adds
+/// the drawn fields in both modes, and a non-boolean value is refused as invalid parameters in both.
+#[test]
+fn headless_inspect_project_effective_fields_answer_the_same_timed_and_untimed() {
+    let mut headless = Headless::with_scope(SessionScope::Edit, Some(placed_footprint_project()));
+    for params in [
+        json!({}),
+        json!({"effective_fields":false}),
+        json!({"effective_fields":true}),
+        json!({"effective_fields":"yes"}),
+        json!({"effective_fields":null}),
+    ] {
+        let untimed = headless.call_untimed("project.inspect", params.clone()).map_err(|error| error.code().to_owned());
+        headless.set_timing_enabled(true);
+        let timed = headless.call("project.inspect", params.clone()).map_err(|error| error.code().to_owned());
+        assert!(headless.take_timing().is_some(), "{params}");
+        headless.set_timing_enabled(false);
+        assert_eq!(timed, untimed, "project.inspect answered differently when timed for {params}");
+        match params.get("effective_fields") {
+            Some(Value::Bool(true)) => assert!(timed.unwrap()["project"]["schematic"]["symbols"][0]["effective_fields"].is_array()),
+            Some(Value::Bool(false)) | None => assert!(timed.unwrap()["project"]["schematic"]["symbols"][0].get("effective_fields").is_none()),
+            Some(_) => assert_eq!(timed, Err("invalid_params".to_owned()), "{params}"),
+        }
+    }
+}
+
 /// Each call of a batch gets its own record with the same identity fields.
 #[test]
 fn batch_records_carry_version_run_id_and_start_times() {

@@ -213,6 +213,16 @@ pub(crate) struct CapacityRows {
 /// a refusal rather than being quietly overridden by an assignment. Derived targets
 /// have no registered identity and cannot resolve through an assignment.
 pub(crate) fn resolve_net_membership(project: &Project, view: BoardView<'_>, target: &ClassTarget) -> Result<(usize, Option<Uuid>), CommandError> {
+    resolve_net_membership_using(project, target, |index| view.net_counterparts().schematic_to_board(index))
+}
+
+/// Resolve a net using the correspondence of this snapshot. Batch readers may supply one
+/// shared correspondence while preserving the same target validation and intent fallback.
+pub(crate) fn resolve_net_membership_using(
+    project: &Project,
+    target: &ClassTarget,
+    counterpart: impl FnOnce(usize) -> NetCounterpart,
+) -> Result<(usize, Option<Uuid>), CommandError> {
     let (anchor, persistent) = match target {
         ClassTarget::Persistent { project: owner, scope, net } => {
             if *owner != project.id || *scope != project.net_scope() {
@@ -254,7 +264,7 @@ pub(crate) fn resolve_net_membership(project: &Project, view: BoardView<'_>, tar
             })
             .map(|record| record.id)
     });
-    match view.net_counterparts().schematic_to_board(index) {
+    match counterpart(index) {
         NetCounterpart::Matched(membership) => Ok((membership, persistent)),
         NetCounterpart::PendingUpdate => Err(CommandError::Unavailable("A board update is pending; review it before analyzing power.".into())),
         NetCounterpart::Unavailable => persistent
