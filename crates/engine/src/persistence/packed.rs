@@ -1,6 +1,10 @@
 //! Portable archives of the same documents used in an unpacked project folder.
 
-use super::{Documents, MAX_ARCHIVE_BYTES, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, Project, decode_documents, encode_documents};
+use super::{
+    Documents, MAX_ARCHIVE_BYTES, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, Project,
+    assets::{MAX_MODEL_ASSET_BYTES, MAX_MODEL_ASSETS_BYTES, is_model_asset_path},
+    decode_documents, encode_documents,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -11,6 +15,9 @@ use std::{
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 const FORMAT: &str = "pcbcraft-container/3";
+/// Container/3 plus recoverable model entries: written only for archives that hold a pinned
+/// model record or an embedded model asset, so other archives keep container/3 and their bytes.
+const MODEL_FORMAT: &str = "pcbcraft-container/4";
 const MANIFEST: &str = "manifest.json";
 const MANIFEST_LIMIT: usize = 1024 * 1024;
 const CHUNK: usize = 256 * 1024;
@@ -43,7 +50,7 @@ pub struct PackedProject {
     pub deflated: bool,
 }
 
-/// Encode a portable container v3 with a fixed `project.json` entry point.
+/// Encode a portable container v3, or v4 with model entries, with a fixed `project.json` entry point.
 pub fn encode_packed(project: Arc<Project>) -> Result<Vec<u8>, String> {
     encode_packed_documents(encode_documents(project)?)
 }
@@ -120,8 +127,9 @@ impl PackedEncoder {
                 self.finished = true;
                 return Ok(Some(bytes));
             }
+            let format = if self.parts.iter().chain(&self.assets).any(|part| is_model_entry(&part.path)) { MODEL_FORMAT } else { FORMAT };
             let manifest = serde_json::to_vec(&Manifest {
-                format: FORMAT.to_owned(),
+                format: format.to_owned(),
                 parts: std::mem::take(&mut self.parts),
                 assets: std::mem::take(&mut self.assets),
             })
@@ -164,6 +172,11 @@ impl PackedEncoder {
     }
 }
 
+/// A pinned model record or an embedded model asset: the entries container/4 can recover from.
+fn is_model_entry(path: &str) -> bool {
+    path.starts_with("library/models/") || is_model_asset_path(path)
+}
+
 /// Fixed entry metadata makes archives reproducible without affecting working-folder diffs.
 /// Every entry records Unix as its creator with mode 0644, on every platform.
 fn options(method: CompressionMethod) -> SimpleFileOptions {
@@ -198,10 +211,10 @@ pub fn decode_legacy_packed(bytes: &[u8]) -> Result<PackedProject, String> {
 /// other container format than `format` is refused as unsupported.
 fn check_manifest_format(header: &serde_json::Value, format: &str) -> Result<(), String> {
     let found = header["format"].as_str();
-    super::documents::refuse_newer_format(MANIFEST, found.unwrap_or_default(), FORMAT)?;
+    super::documents::refuse_newer_format(MANIFEST, found.unwrap_or_default(), MODEL_FORMAT)?;
     let family = |tag: &str| tag.split_once('/').map(|(family, _)| family.to_owned());
     match found {
-        Some(found) if found == format => Ok(()),
+        Some(found) if found == format || (format == FORMAT && found == MODEL_FORMAT) => Ok(()),
         None => Err(format!("{NOT_A_PROJECT}: its manifest.json does not name a PCBCraft container format.")),
         // JSON escaping keeps a raw line break in a foreign tag out of the one-line diagnostic.
         Some(found) if family(found) != family(FORMAT) => Err(format!("{NOT_A_PROJECT}: its manifest.json names the format {}.", header["format"])),
@@ -250,6 +263,7 @@ fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<Packed
     let mut entries = Documents::new();
     let mut directories = Vec::new();
     let mut total = 0;
+    let mut model_total = 0;
     let mut deflated = true;
     for index in 0..zip.len() {
         let entry = zip.by_index(index).map_err(error)?;
@@ -282,9 +296,19 @@ fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<Packed
             continue;
         }
         deflated &= entry.compression() == CompressionMethod::Deflated;
-        let limit = if path.ends_with(MANIFEST) { MANIFEST_LIMIT } else { MAX_DOCUMENT_BYTES };
+        // Model assets, possibly under one top-level folder, have their own entry and total bounds.
+        let model = is_model_asset_path(path) || path.split_once('/').is_some_and(|(_, inner)| is_model_asset_path(inner));
+        let limit = if path.ends_with(MANIFEST) {
+            MANIFEST_LIMIT
+        } else if model {
+            MAX_MODEL_ASSET_BYTES
+        } else {
+            MAX_DOCUMENT_BYTES
+        };
         let size = entry.size();
-        if size > limit as u64 || total + size > (MAX_DOCUMENTS_BYTES + MANIFEST_LIMIT) as u64 {
+        let over_total =
+            if model { model_total + size > MAX_MODEL_ASSETS_BYTES as u64 } else { total + size > (MAX_DOCUMENTS_BYTES + MANIFEST_LIMIT) as u64 };
+        if size > limit as u64 || over_total {
             return Err(format!("{name}: ZIP payload exceeds its size limit"));
         }
         let mut payload = Vec::new();
@@ -292,7 +316,11 @@ fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<Packed
         if payload.len() as u64 != size {
             return Err(format!("{name}: ZIP expanded size mismatch"));
         }
-        total += size;
+        if model {
+            model_total += size;
+        } else {
+            total += size;
+        }
         entries.insert(name, payload);
     }
     // Establish the container boundary before root discovery: neither an old entry point nor
@@ -335,6 +363,7 @@ fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<Packed
         }
     }
     let manifest = documents.remove(MANIFEST);
+    let mut dropped = false;
     if let Some(bytes) = &manifest {
         // A manifest under one top-level folder reaches this point without the early check.
         let header: serde_json::Value = serde_json::from_slice(bytes).map_err(manifest_not_json)?;
@@ -344,17 +373,30 @@ fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<Packed
         if format != FORMAT && !manifest.assets.is_empty() {
             return Err("manifest.json: project assets require the current container format".into());
         }
+        // Container/4 drops a listed model record or model asset that is missing or changed, so
+        // the project still opens; every other entry stays strict.
+        let recoverable = manifest.format == MODEL_FORMAT;
         let mut listed = BTreeSet::new();
         for (is_asset, part) in manifest.parts.into_iter().map(|part| (false, part)).chain(manifest.assets.into_iter().map(|part| (true, part))) {
             if super::assets::is_asset_path(&part.path) != is_asset {
                 return Err(format!("{}: manifest entry is in the wrong payload list", part.path));
             }
+            if !recoverable && is_model_asset_path(&part.path) {
+                return Err(format!("{}: model assets require {MODEL_FORMAT}", part.path));
+            }
             if !listed.insert(part.path.clone()) {
                 return Err(format!("manifest.json: duplicate part {}", part.path));
             }
-            let bytes = documents.get(&part.path).ok_or_else(|| format!("{}: missing manifest part", part.path))?;
-            if bytes.len() != part.size_bytes || format!("{:x}", Sha256::digest(bytes)) != part.sha256 {
-                return Err(format!("{}: manifest size or digest mismatch", part.path));
+            let matches =
+                documents.get(&part.path).map(|bytes| bytes.len() == part.size_bytes && format!("{:x}", Sha256::digest(bytes)) == part.sha256);
+            match matches {
+                Some(true) => {}
+                _ if recoverable && is_model_entry(&part.path) => {
+                    documents.remove(&part.path);
+                    dropped = true;
+                }
+                None => return Err(format!("{}: missing manifest part", part.path)),
+                Some(false) => return Err(format!("{}: manifest size or digest mismatch", part.path)),
             }
         }
         if let Some(path) = documents.keys().find(|path| !listed.contains(*path)) {
@@ -366,7 +408,9 @@ fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<Packed
     let documents = if legacy { super::convert_legacy_documents(documents)? } else { super::migrate_power_markers(documents)? };
     let migrated = documents != original_documents;
     let project = decode_documents(&documents)?;
-    Ok(PackedProject { project, documents, needs_manifest: migrated || legacy || manifest.is_none(), deflated })
+    // A model asset that no embedded record adopted is never written back, so rewrite the archive.
+    dropped |= documents.keys().any(|path| is_model_asset_path(path) && project.asset_payload(path).is_none());
+    Ok(PackedProject { project, documents, needs_manifest: migrated || legacy || manifest.is_none() || dropped, deflated })
 }
 
 /// Recognize Apple's reserved sidecar directory at the archive root or inside its wrapper.

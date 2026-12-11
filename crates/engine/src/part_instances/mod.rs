@@ -2,6 +2,7 @@
 pub(crate) mod commands;
 pub(crate) mod fields;
 pub(crate) mod library_fields;
+pub mod model_storage;
 pub(crate) mod storage;
 pub(crate) mod table;
 pub(crate) mod units;

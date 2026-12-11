@@ -649,7 +649,7 @@ fn newer_document_formats_are_refused_as_newer() {
     apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
     let saved = documents(&s);
     let newest = |path: &str| match path {
-        ENTRY_POINT => super::documents::MODEL_PROJECT_FORMAT,
+        ENTRY_POINT => super::documents::STORAGE_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
         path if path.ends_with("/board.json") => super::documents::EXACT_REFERENCE_REVIEW_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::LOCKED_BUS_SHEET_FORMAT,
@@ -712,7 +712,7 @@ fn newer_document_formats_are_refused_as_newer() {
             let mut raised = saved.clone();
             raised.insert("manifest.json".to_owned(), serde_json::to_vec(&manifest).unwrap());
             packed_refusals.0.push(decode_packed(&zip_files(&raised, prefix, false)).err().unwrap_or_default());
-            packed_refusals.1.push(newer("manifest.json", "pcbcraft-container/99", "pcbcraft-container/3"));
+            packed_refusals.1.push(newer("manifest.json", "pcbcraft-container/99", "pcbcraft-container/4"));
         }
     }
     assert_eq!(packed_refusals.0, packed_refusals.1);
@@ -1758,3 +1758,24 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
 }
 
 mod solder_mask_format;
+
+/// Model assets have their own bounds, 64 MiB each and 256 MiB together, and the 48 MiB
+/// document-set total does not count them.
+#[test]
+fn model_asset_bounds_are_counted_apart_from_documents() {
+    let path = |n: u8| format!("assets/{}.step", format!("{n:02x}").repeat(32));
+    let mib = 1024 * 1024;
+    let mut documents = Documents::new();
+    documents.insert(path(1), vec![0; 64 * mib]);
+    assert_eq!(super::documents::check_documents(&documents), Ok(()));
+    documents.insert(path(1), vec![0; 64 * mib + 1]);
+    let error = super::documents::check_documents(&documents).unwrap_err();
+    assert!(error.contains(&path(1)) && error.contains("size limit"), "{error}");
+    for n in 1..=4 {
+        documents.insert(path(n), vec![0; 64 * mib]);
+    }
+    assert_eq!(super::documents::check_documents(&documents), Ok(()));
+    documents.insert(path(5), vec![0; 1]);
+    let error = super::documents::check_documents(&documents).unwrap_err();
+    assert!(error.contains("model asset"), "{error}");
+}

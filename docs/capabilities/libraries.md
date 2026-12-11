@@ -51,8 +51,10 @@
 - [3D model records](../design/3d-model-records.md) load from `models/` and appear in search
   and the library list. A part's package can bind one with an alignment, or be marked
   as having no body, in `pcbcraft-part/7`. A placed part pins the bound record that was
-  loaded when it was placed, as the record only; a record loaded later is not added to
-  parts already placed. No geometry is read or saved. A STEP file can be
+  loaded when it was placed; a record loaded later is not added to parts already placed.
+  Pinned records are linked by default (the record only). `project.set_model_storage`
+  [embeds](../formats/native-project-storage.md#3d-model-storage) the exact STEP bytes from
+  the library folder, for the whole project or one model at a time. A STEP file can be
   [prepared as a model record](../libraries/native-library-sources.md#importing-a-3d-model).
 - Native part placement and typed requirements.
 - External footprint assignment.

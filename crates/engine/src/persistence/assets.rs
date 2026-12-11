@@ -5,13 +5,41 @@ use std::{collections::BTreeMap, sync::Arc};
 
 pub(crate) type Payloads = BTreeMap<String, Arc<[u8]>>;
 pub(crate) const MAX_ASSET_BYTES: usize = 8 * 1024 * 1024;
+/// The largest embedded 3D model asset: the size limit of the model record itself.
+pub const MAX_MODEL_ASSET_BYTES: usize = crate::library::parts::MAX_MODEL_BYTES as usize;
+/// All embedded 3D model assets of one project together. Other assets keep their own limit.
+pub const MAX_MODEL_ASSETS_BYTES: usize = 256 * 1024 * 1024;
 
-pub(super) fn is_asset_path(path: &str) -> bool {
-    path.strip_prefix("assets/")
-        .is_some_and(|digest| digest.len() == 64 && digest.bytes().all(|ch| ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch)))
+/// Whether `name` is 64 lowercase hexadecimal digits.
+fn is_digest(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|ch| ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch))
 }
 
+/// A project asset: `assets/<sha256>`, or an embedded 3D model at `assets/<sha256>.step`.
+pub(super) fn is_asset_path(path: &str) -> bool {
+    path.strip_prefix("assets/").is_some_and(is_digest) || is_model_asset_path(path)
+}
+
+/// An embedded 3D model asset, `assets/<sha256>.step`.
+pub fn is_model_asset_path(path: &str) -> bool {
+    path.strip_prefix("assets/").and_then(|name| name.strip_suffix(".step")).is_some_and(is_digest)
+}
+
+/// The project path of the embedded bytes whose SHA-256 is `sha256`.
+pub(crate) fn model_asset_path(sha256: &str) -> String {
+    format!("assets/{sha256}.step")
+}
+
+/// Check an asset's size, and an ordinary asset's content against its path. A model asset's
+/// content is checked when a record adopts it, so a changed one never blocks the open.
 pub(crate) fn check_payload(path: &str, bytes: &[u8]) -> Result<(), String> {
+    if is_model_asset_path(path) {
+        return if bytes.is_empty() || bytes.len() > MAX_MODEL_ASSET_BYTES {
+            Err(format!("{path}: model asset is empty or exceeds its size limit"))
+        } else {
+            Ok(())
+        };
+    }
     if bytes.is_empty() || bytes.len() > MAX_ASSET_BYTES {
         return Err(format!("{path}: asset payload is empty or exceeds its size limit"));
     }
@@ -37,13 +65,32 @@ pub(crate) fn store(payloads: &mut Payloads, bytes: Vec<u8>) -> Result<(String, 
 pub(crate) fn insert_validated(payloads: &mut Payloads, path: String, bytes: Arc<[u8]>) -> Result<(), String> {
     const MAX_PROJECT_ASSET_BYTES: usize = 24 * 1024 * 1024;
     if !payloads.contains_key(&path) {
-        let size = payloads.values().map(|payload| payload.len()).sum::<usize>();
+        let size = payloads.iter().filter(|(path, _)| !is_model_asset_path(path)).map(|(_, payload)| payload.len()).sum::<usize>();
         if size.saturating_add(bytes.len()) > MAX_PROJECT_ASSET_BYTES {
             return Err("project asset bytes exceed the storage limit".into());
         }
     }
     payloads.entry(path).or_insert(bytes);
     Ok(())
+}
+
+/// Adopt verified model bytes at `assets/<sha256>.step`, once per hash, within the total
+/// limit for embedded models.
+pub(crate) fn insert_model(payloads: &mut Payloads, sha256: &str, bytes: Arc<[u8]>) -> Result<(), String> {
+    let path = model_asset_path(sha256);
+    if !payloads.contains_key(&path) {
+        let size = model_bytes(payloads.iter().map(|(path, bytes)| (path.as_str(), bytes.len())));
+        if size.saturating_add(bytes.len()) > MAX_MODEL_ASSETS_BYTES {
+            return Err(format!("embedded models would exceed their {} MiB project total", MAX_MODEL_ASSETS_BYTES >> 20));
+        }
+    }
+    payloads.entry(path).or_insert(bytes);
+    Ok(())
+}
+
+/// The bytes of the embedded model assets among `(path, size)` entries.
+pub(super) fn model_bytes<'a>(entries: impl Iterator<Item = (&'a str, usize)>) -> usize {
+    entries.filter(|(path, _)| is_model_asset_path(path)).map(|(_, size)| size).sum()
 }
 
 pub(super) fn check_references(definition: &crate::board::definition::FootprintDefinition, payloads: &Payloads) -> Result<(), String> {

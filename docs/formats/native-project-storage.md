@@ -85,6 +85,7 @@ my-board/
   library/footprints/<library>/<footprint>.r<revision>.json
   library/models/<library>/<model>.r<revision>.json  # pinned 3D model records
   assets/                       # project-owned binary payloads, named by SHA-256
+  assets/<sha256>.step          # embedded 3D model bytes (Embed only)
 ```
 
 Opening `project.json` opens the entire project. Copy the folder or export its
@@ -106,7 +107,8 @@ Folder saves and packed exports write `pcbcraft-project/68` for `project.json`
 (`pcbcraft-project/69` while the project has
 [assembly variants](#assembly-variants) without pinned 3D model records, and
 `pcbcraft-project/70` while any placed part pins a 3D model record, with
-assembly variants optional), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/17 for the
+assembly variants optional, and `pcbcraft-project/71` while the
+[3D model storage](#3d-model-storage) setting is not all Link), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/17 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
 `pcbcraft-board/59` for `board.json` unless its authored records require one of the
 [other current board write formats](#current-board-records). The instance document uses `pcbcraft-instances/12`.
@@ -338,6 +340,47 @@ already in current formats reuses the stored documents and keeps the file, also
 when it adds a missing `.pc` manifest. A `.pc` manifest still refuses a listed
 entry that is missing or whose digest changed. Folders and packed projects carry
 the same bytes.
+
+### 3D model storage
+
+`project.set_model_storage` chooses how the project keeps the geometry of its
+pinned model records, as one undo step through the same command in the editor
+and over MCP. **Link** (the default) saves only the record. **Embed** also saves
+the exact bytes once per hash as `assets/<sha256>.step`, so the project reopens
+offline with them. The project default and a mode for single models are saved in
+`project.json` under `pcbcraft-project/71`:
+
+```json
+"model_storage": {"default":"embed","models":[{"library":"parts-demo","id":"resistor-tall","revision":1,"mode":"link"}]},
+```
+
+- **Canonical form.** `default` is omitted when it is Link, `models` is omitted
+  when empty, and a model's mode is stored only when it differs from the default.
+  Entries are sorted by exact identity (library, id, revision), each listed once,
+  at most 4,096. A project whose setting is all Link writes no field and keeps
+  `pcbcraft-project/68`, `/69` or `/70` with unchanged bytes. Project/71 requires
+  the field; earlier formats refuse it and refuse `assets/<sha256>.step` files.
+- **What Embed copies.** A pinned record is embedded when its mode is Embed, its
+  record says `redistribution: allowed`, and its bytes match the record's size and
+  SHA-256. The bytes come from the project itself or an installed library folder's
+  `models/assets/`, found by hash. Bytes that differ are refused, never substituted.
+- **Explicit choice.** When a model left in Embed cannot be embedded (redistribution
+  `not_allowed` or `unknown`, bytes unavailable or changed, or the 256 MiB total
+  reached), the command is refused and names each such model with its reason. To
+  keep one linked, choose `link` for it in the same edit; with an Embed default
+  that choice is saved.
+- **Switching.** Link removes the bytes from the project; the record, the binding
+  and its alignment do not change, so returning to Link gives the bytes the project
+  had before Embed.
+- **Opening.** A model asset is used only when an embedded record verifies it.
+  An asset whose bytes differ from its name, or that no embedded record uses, never
+  blocks the open and is left out of the next save that encodes the documents.
+- **Limits.** One model asset is at most 64 MiB, the model record's own limit, and
+  all model assets of a project at most 256 MiB. They count apart from the 48 MiB
+  document set and the 24 MiB of other project assets.
+- **Not yet.** A part placed after the default became Embed stays linked until
+  the command runs again; the editor has no control for the mode yet, and missing
+  or mismatched model states are not reported yet.
 
 Board format `pcbcraft-board/17` extends the physical vocabulary through board/16
 with multi-pad terminal maps and explicitly `unconnected_pads`. Accepted input
@@ -888,13 +931,14 @@ so saving a project does not advance the format of an existing pinned footprint.
 
 | File | Format | Contents |
 |---|---|---|
-| `project.json` | `pcbcraft-project/68` (`/69` with assembly variants; `/70` with pinned 3D model records and optional assembly variants) | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
+| `project.json` | `pcbcraft-project/68` (`/69` with assembly variants; `/70` with pinned 3D model records and optional assembly variants; `/71` with a [3D model storage](#3d-model-storage) setting) | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
 | `variants/<variant-uuid>.json` | `pcbcraft-variant/1` | One named assembly variant of the project and its fitted choices. See [assembly variants](#assembly-variants). |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/12` | Board UUID, one circuit use and one occurrence per sheet, optional net registry and either membership representation. See [board instance records](#board-instance-records). |
 | `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59` (`/73` with an unconnected island area limit; `/81` when it also has multilayer zones but no zone minimum width or driving dimension; `/82` when it also has a zone minimum width or a driving dimension; also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy; version 69 adds the zone fill minimum width; version 70 adds copper zones on several layers; version 71 adds length-matching groups; version 72 versions solder mask stackup entries; version 75 adds zone fill minimum widths to version 79, for boards that also have multi-layer zones, length-matching groups or solder mask entries; version 73 adds a zone's unconnected-island area limit; version 79 carries multi-layer zones with length-matching groups or solder mask entries; version 80 adds driving board relations with the version 75 and 79 records optional; version 81 carries that island area limit with multi-layer zones; version 82 carries island area limits together with zone fill minimum widths or driving relations; version 83 adds reference intent (plane defaults, profiles and reviewed net lineage) carrying the whole ladder below; version 84 records exact branch fingerprints in reviewed lineage |
 | `library/symbols/<library>/<symbol>.r<revision>.json` | `pcbcraft-symbol/1` | One full pinned symbol copy, including its library ID |
 | `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance, and any authored assembly orientation statement or assembly label settings |
-| `library/models/<library>/<model>.r<revision>.json` | `pcbcraft-model/1` (accepted only with `project.json` format `pcbcraft-project/70`) | One pinned 3D model record bound by a pinned part's package; never its geometry bytes |
+| `library/models/<library>/<model>.r<revision>.json` | `pcbcraft-model/1` (accepted only with `project.json` format `pcbcraft-project/70` or `/71`) | One pinned 3D model record bound by a pinned part's package; never its geometry bytes |
+| `assets/<sha256>.step` | Exact STEP bytes (accepted only with `project.json` format `pcbcraft-project/71`) | The geometry of an embedded model record; see [3D model storage](#3d-model-storage) |
 | `library/lifecycle.json` | No own `format` field; optional, and accepted only with `project.json` format `pcbcraft-project/68` | Adopted publisher lifecycle assertions (full content) and project lifecycle policies; see the [lifecycle schema](../schemas/lifecycle-v1.schema.json) |
 
 A sheet-list entry contains `id`, `name` and `file`. The file and the document's
@@ -1817,14 +1861,26 @@ A `.pc` contains the same relative document paths and a root `manifest.json`:
 ```
 
 The abbreviated example has no binary assets. `parts` lists the project documents, and
-`assets` lists the binary payloads under `assets/<lowercase SHA-256>`. Each list is
+`assets` lists the binary payloads under `assets/<lowercase SHA-256>` and the embedded
+model assets under `assets/<lowercase SHA-256>.step`. Each list is
 sorted by path and records the exact size and SHA-256 digest. A packaged footprint
 asset must name a payload whose path and digest agree. Working folders carry no
 manifest, and their asset filenames still authenticate the payload bytes.
 
 A present manifest is authoritative. Missing parts, unlisted files, duplicate
 claims, malformed manifests, unknown versions and size/digest mismatches fail
-the open. A broken manifest never falls back to manifest-less loading.
+the open.
+
+An archive that holds a pinned model record or an embedded model asset is
+written as `pcbcraft-container/4`; every other archive stays
+`pcbcraft-container/3`, and an unchanged save keeps its bytes. Container/4 has
+the same rules with one exception: a listed model record
+(`library/models/...`) or model asset (`assets/<sha256>.step`) whose file is
+missing or differs from its entry is left out, and the project opens. Its
+binding stays, and the next save rewrites the archive without it. An unlisted
+file still fails the open, as does any other entry that is missing or changed.
+Container/3 refuses model assets. Earlier releases refuse container/4 as saved
+by a newer PCBCraft. A broken manifest never falls back to manifest-less loading.
 A ZIP whose manifest names no PCBCraft container format, such as a fabrication
 output ZIP, or that has no `project.json` at its top level or in one top-level
 folder, is refused with a message that starts "This ZIP is not a PCBCraft
@@ -1859,10 +1915,12 @@ comments. A first save of a manifest-less archive intentionally adds the manifes
 | Legacy single JSON document | 4 MiB |
 | Each split JSON document | 16 MiB |
 | Each binary asset payload | 8 MiB |
-| All split documents and assets combined | 48 MiB |
+| All split documents and assets combined, apart from model assets | 48 MiB |
+| Each embedded model asset | 64 MiB |
+| All embedded model assets | 256 MiB |
 | Project documents and assets | 4,096 |
-| Container v3 manifest | 1 MiB |
-| Packed file | 64 MiB |
+| Container v3 or v4 manifest | 1 MiB |
+| Packed file | 512 MiB |
 
 These bounds supplement existing symbol, wire, geometry and library-definition
 limits; separating files does not remove those model constraints.
@@ -2176,7 +2234,7 @@ this build reads, Open reports `<path>: saved by a newer PCBCraft in format
 Retired or skipped older numbers keep their own refusal.
 
 The fixed `project.json` filename identifies the new unpacked layout, and packed
-projects use `pcbcraft-container/3`. Existing split document schema versions
+projects use `pcbcraft-container/3` (`/4` with model entries). Existing split document schema versions
 remain supported under the new entry-point path; sheet, board and library
 schemas are unchanged. New hand-zipped folders use `project.json`; previous
 `project.pc` split ZIPs are also accepted for upgrade. Desktop Save or browser
