@@ -13,11 +13,16 @@ The shared host had uncontrolled load, so these samples do not isolate the cache
 contribution or establish a large-board latency bound, UI/browser latency,
 allocation behavior or endurance. No extra timing run was selected for its result.
 
+Before changing revisions, copy both `replay.zip` and `samples.json` from this
+directory to an on-disk task directory outside the checkout. Keep those copies
+for the remaining steps, since the base commit does not contain either file.
 For either state, check out the published base
-`68d8c7624a72a363916b27e587e36fd634863f70` and extract `replay.zip` to an ignored
-on-disk task directory. For the after state, copy all three files from `after/`
+`68d8c7624a72a363916b27e587e36fd634863f70` in a clean replay checkout, then extract
+the preserved `replay.zip` into that external task directory.
+For the after state, copy all three files from `after/`
 into `crates/engine/src/board/track/`; for before, install the three `before/`
-files. Verify each installed file with `sha256sum` against `samples.json`.
+files. Verify each installed file with `sha256sum` against the preserved
+`samples.json`.
 Install `review_phase4_perf.rs` temporarily under `crates/engine/examples/` and
 change its `root` to the extracted fixture directory. Keep `round2-phase4.pc`
 present and unchanged; the helper reads it instead of generating a new fixture.
