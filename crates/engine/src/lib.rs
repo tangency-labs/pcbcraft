@@ -4603,7 +4603,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::placement_report::PLACEMENT_REPORT,
         title: "Placement Report",
-        summary: "Report ratsnest length and crossings without editing. Includes total airwire length and count, crossings overall and per net pair, lengths per net and footprint, and the longest airwires with their pads for comparing placements before routing.",
+        summary: "Report ratsnest length and crossings without editing. Includes total airwire length and count, crossings overall and per net pair, lengths per net and footprint, the longest airwires with their pads, and the distance from each capacitor pad on a supply net to the nearest same-net pad of each IC, for comparing placements before routing.",
         params: &[
             BOARD,
             Param {

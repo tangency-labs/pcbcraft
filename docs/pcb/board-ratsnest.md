@@ -123,6 +123,20 @@ The reply's `placement_report` holds:
   one net twice when its own airwires cross.
 - `longest_airwires`: the longest airwires with their net and both pads (footprint,
   reference, pad number and position).
+- `decoupling`: for each capacitor pad on a supply net, the straight distance to the
+  nearest pad on the same net of each IC there, farthest first, with the `net`,
+  `distance_nm` and both pads (`capacitor` and `ic`: footprint, reference, pad number and
+  position). A supply net is an accepted net that reaches a `power_in` terminal of a part
+  that is not a capacitor, and each such part is an IC; a pin counts as `power_in` when
+  its selected pin function is. A capacitor is a part whose symbol's reference prefix is
+  `C`. A part whose schematic symbol was deleted keeps its accepted footprint until
+  Update PCB removes it, and is classified from the symbol the accepted board names, by
+  that symbol's primary pin types. Its pin function choice is gone with it, so when that
+  symbol is not loaded, or a pin's supply role depends on the choice, that pin is left out
+  and `decoupling_complete` is `false` with a `decoupling_incomplete_reason`: `decoupling`
+  may then lack rows. A capacitor with one pad on a supply and one on
+  ground gets a row for each pad. Pads are where the ratsnest draws them; unplaced or
+  unmapped terminals are left out.
 - `missing_endpoints`: terminals left out because they are unplaced or unmapped.
 - `version` (1), `board`, `limit` and `footprint_filter`. `limit` is the number of rows
   each ranked list was capped at. `footprint_filter` echoes the requested `footprints`
@@ -130,9 +144,11 @@ The reply's `placement_report` holds:
 
 Each list has `rows` and `omitted`. `limit` (1 to 1000, default 20) sets the rows per
 list. `footprints` limits the report to airwires with an end on those placements, and
-lists only those placements; an unknown ID is `not_found`. Ties are broken by net name
-(net pairs by both names, the smaller first), footprint ID or ratsnest order, so the
-same placement always gives the same report.
+lists only those placements; `decoupling` keeps rows whose capacitor or IC is one of
+them. An unknown ID is `not_found`. Ties are broken by net name (net pairs by both
+names, the smaller first), footprint ID or ratsnest order, and `decoupling` ties by
+capacitor reference and pad, then IC reference, so the same placement always gives the
+same report.
 
 Crossings are found with a sweep over X that keeps the airwires still in reach ordered
 by their lowest Y, so airwires with disjoint Y ranges are not compared. The sweep
@@ -152,8 +168,8 @@ stops at the candidate limit first, the report returns as described above instea
 `footprints` is applied before the sweep, so it helps with either limit only when it
 leaves out enough airwires: selecting a footprint that every airwire touches keeps
 them all.
-The report does not cover per net class totals, decoupling distances or a dry-run
-move; compare two placements by running it before and after a move.
+The report does not cover per net class totals or a dry-run move; compare two
+placements by running it before and after a move.
 
 ```json
 {"command": "pcb.placement_report", "params": {"limit": 5}}

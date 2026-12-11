@@ -98,7 +98,8 @@
   hole-to-copper spacing (see [Board rules](../pcb/board-rules.md#drill-spacing)), unrouted
   connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
 - `pcb.placement_report` reports total airwire length, crossings between airwires and
-  per-net and per-footprint airwire lengths from the accepted ratsnest, read-only, so
+  per-net and per-footprint airwire lengths, and capacitor-to-IC distances on supply
+  nets, from the accepted ratsnest, read-only, so
   agents can compare placements before routing; see
   [Placement report](../pcb/board-ratsnest.md#placement-report).
 - `pcb.analyze_track_capacity` checks every routed track of one addressed net, straight or arc,
