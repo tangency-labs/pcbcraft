@@ -1,5 +1,5 @@
 use super::*;
-use pcbcraft_engine::{PLACE_SYMBOL, schematic::WireEndpoint};
+use pcbcraft_engine::{BREAK_WIRE, PLACE_SYMBOL, schematic::WireEndpoint};
 use std::sync::Arc;
 
 /// Retracing the active W draft must shorten its painted route before commit, including
@@ -234,8 +234,9 @@ fn modify_menu_wire_edits_preserve_selected_leg_commands() {
         click(&mut h, "Undo");
         crate::tests::assert_same_content(&before, &h.state().session.snapshot().unwrap());
     }
-    // Draw a free endpoint at an already placed pin, explicitly as coordinates to reproduce
-    // a pre-existing touching connection. Heal targets exactly the selected wire.
+    // A wire end touching a pin without attaching to it, as legacy edits left one, is what
+    // Heal repairs. Drawing onto the pin now attaches it, so break the drawn leg away from
+    // the pin, which keeps its geometry. Heal targets exactly the selected wire.
     let mut h = harness();
     let revision = h.state().session.revision();
     h.state_mut()
@@ -245,8 +246,18 @@ fn modify_menu_wire_edits_preserve_selected_leg_commands() {
     let pin = h.state().session.project().unwrap().symbols()[0].terminals()[0];
     let revision = h.state().session.revision();
     h.state_mut().session.apply(DRAW_WIRE, &json!({"from":grid(10,15),"to":grid(10,10),"bends":[],"expected_revision":revision})).unwrap();
-    h.run();
     let wire = h.state().session.project().unwrap().wires().last().unwrap().id();
+    let revision = h.state().session.revision();
+    h.state_mut().session.apply(BREAK_WIRE, &json!({"wire":wire,"at":grid(10,12),"expected_revision":revision})).unwrap();
+    h.run();
+    let project = h.state().session.project().unwrap();
+    let unattached = project
+        .wires()
+        .iter()
+        .find(|w| project.wire_path(w) == vec![grid(10, 15), grid(10, 10)])
+        .expect("the broken leg keeps its geometry on the pin");
+    assert!(!unattached.endpoints().contains(&WireEndpoint::Terminal(pin)), "the fixture leaves the touching end unattached");
+    let wire = unattached.id();
     h.state_mut().select(pcbcraft_engine::selection::Selection::one_wire(wire.clone()));
     h.run();
     let before = h.state().session.snapshot().unwrap();

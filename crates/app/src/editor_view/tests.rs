@@ -180,3 +180,49 @@ fn undo_prunes_selection_and_unbinds_an_absent_project() {
     assert_eq!(session.project().unwrap().sheet_target(), target);
     assert!(view.input(&session).is_some());
 }
+
+/// The per-net ratsnest filter: hide and show toggle one net, show-only inverts the list,
+/// unknown airwires hide only in show-only mode, the list is bounded, and a view without a
+/// filter saves exactly the record it did before the filter existed.
+#[test]
+fn ratsnest_net_filter_hides_shows_only_and_stays_out_of_default_records() {
+    let (a, b) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+    let mut filter = RatsnestNets::default();
+    assert!(!filter.hides(Some(a)) && !filter.hides(None));
+    filter.apply(RatsnestChange::Hide(a)).unwrap();
+    assert!(filter.hides(Some(a)) && !filter.hides(Some(b)) && !filter.hides(None));
+    assert_eq!(filter.hidden_count([a, b]), 1);
+    filter.apply(RatsnestChange::Hide(a)).unwrap();
+    filter.apply(RatsnestChange::Show(a)).unwrap();
+    assert!(filter.is_default());
+    filter.apply(RatsnestChange::Only(b)).unwrap();
+    assert!(filter.only() && filter.hides(Some(a)) && !filter.hides(Some(b)) && filter.hides(None));
+    filter.apply(RatsnestChange::Show(a)).unwrap();
+    assert_eq!(filter.hidden_count([a, b]), 0);
+    filter.apply(RatsnestChange::Hide(b)).unwrap();
+    filter.apply(RatsnestChange::Hide(a)).unwrap();
+    assert_eq!(filter.hidden_count([a, b]), 2, "every net can be hidden");
+    filter.apply(RatsnestChange::All).unwrap();
+    assert!(filter.is_default());
+
+    for index in 0..MAX_RATSNEST_NETS as u128 {
+        filter.apply(RatsnestChange::Hide(uuid::Uuid::from_u128(index + 10))).unwrap();
+    }
+    let full = filter.clone();
+    assert!(filter.apply(RatsnestChange::Hide(a)).is_err());
+    assert_eq!(filter, full);
+    filter.apply(RatsnestChange::Hide(uuid::Uuid::from_u128(10))).unwrap();
+
+    let session = session();
+    let mut view = EditorView::new(ViewId(3));
+    view.sync(&session);
+    let saved = serde_json::to_value(view.saved_state(&session).unwrap()).unwrap();
+    assert!(saved.get("ratsnest_nets").is_none(), "{saved}");
+    view.board.ratsnest_nets.apply(RatsnestChange::Hide(a)).unwrap();
+    let saved = view.saved_state(&session).unwrap();
+    assert!(saved.valid());
+    let text = serde_json::to_value(&saved).unwrap();
+    assert_eq!(text["ratsnest_nets"], json!({"nets":[a]}));
+    let restored: ViewState = serde_json::from_value(text).unwrap();
+    assert_eq!(restored.ratsnest_nets, saved.ratsnest_nets);
+}

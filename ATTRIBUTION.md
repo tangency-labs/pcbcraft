@@ -27,6 +27,23 @@ The README uses the unmodified [Blacksmith sponsorship banner from SolidCraft](h
 The banner is used to recognize PCBcraft's CI sponsorship. The Blacksmith logo
 and brand remain Blacksmith's.
 
+## Bottom-right frame-rate counter and frame-time details
+
+The bottom-right FPS readout, EWMA smoothing, zero-wake idle repaint discipline,
+pane-avoidance layout (`beside_panes`), 240-frame bar graph and 9-bucket
+frame-time histogram in `crates/chrome/src/frame_rate.rs` are ported from
+[SolidCraft](https://github.com/tangency-labs/solidcraft) at revision
+`7cfef2ea6af42414ab48dc1e182523439ec364c3` (`crates/ui-egui/src/frame_rate.rs`,
+MIT OR Apache-2.0, copyright 2026 SolidCraft contributors), alongside the
+`show_frame_rate` and `frame_rate_details` preference semantics from
+`crates/ui-egui/src/prefs/fields/graphics.rs` and `crates/ui-egui/src/prefs/graphics.rs`.
+PCBCraft adapts the module to `crates/chrome` with explicit workspace, card,
+navigation-bar and telemetry inputs; removes SolidCraft's 3D triangle,
+line-segment, draw-call and scene-build rows; wires Preferences under
+Appearance; and publishes PCBCraft UI automation handles (`viewport:frame_rate`,
+`viewport:frame_details`, `prefs:show_frame_rate`, `prefs:frame_rate_details`).
+No SolidCraft brand assets, icons or dependency pin changes were imported.
+
 ## Planar copper intersections
 
 PCBcraft uses the segment intersection and spatial index APIs of [Cavalier Contours 0.9.0](https://github.com/jbuckmccready/cavalier_contours) (MIT OR Apache-2.0) to intersect straight lines and circular arcs. PCBcraft owns the material classification, contour assembly and SolidCore fallback in its geometry adapter.
@@ -327,6 +344,29 @@ zoom slots and leaves out the customisable bar and its context menu. The
 `crates/look/icons/design/svg/flat/zoom.svg` at the same revision and add a
 plus, a minus or a filled square. The toolkit and look revision was already a
 dependency, so this adds no package.
+
+The theme picker in `crates/chrome/src/theme_picker.rs` (#1035) follows the
+host composition of SolidCraft's Appearance theme browser in
+`crates/ui-egui/src/prefs/theme_picker.rs` and its import handling in
+`crates/ui-egui/src/prefs.rs` (`import_theme`, `remove_theme`) at revision
+`de3c68956eebed3aa0ac0ba26e91492fa6adaea8` (MIT OR Apache-2.0, copyright (c)
+2026 SolidCraft contributors). Kept: cards drawn from each theme's resolved
+tokens, the 20:1 high-contrast mark, revealing the theme in use when the picker
+comes back into view, importing through `theme_files::parse` and `add`, and an
+imported theme's removal handing over to its base. PCBcraft offers System, Dark
+and Light as cards, leaves out the Day/Night slots, filters, carousel, export,
+paste, drop, follow and theme options, and keeps its own canvas and layer
+colours. The built-in theme files and the picker parts come from the pinned
+`solidcraft-look` and `solidcraft-ui-kit`, already dependencies under the
+licence recorded in [the shared UI migration notes](docs/design/shared-ui-migration.md#source-and-licence-record),
+so this adds no package.
+
+The theme-matched PCB canvas schemes in `crates/chrome/src/canvas_scheme_themes.rs`
+(#1074) copy no colours into PCBcraft's source. At first use they read the
+built-in theme files of the pinned `solidcraft-look`
+(`solidcraft_look::themes::BUILTIN`, same revision and licence as above) and map
+named theme colours to canvas items; the scheme names and IDs are the themes'.
+No theme file, palette or other asset is added.
 
 `crates/craft-agents/` recreates SolidCraft's agent chat core from
 `crates/ui-egui/src/agent_chat/` at `c553365a2197a689e749389a6fbf707a38df9b61`
@@ -1466,6 +1506,15 @@ The #658 pin moves the shared UI and kernel crates to `de3c68956eebed3aa0ac0ba26
 The retained Brand and Interface Licence and icon parser hashes are unchanged.
 The shared UI kit now also depends on `solidcraft-panel-layout` (MIT OR Apache-2.0).
 
+Generic ribbon commands (#1163), such as Select, Line, Rectangle, Circle,
+Chamfer, Delete, Fit, Grid, Settings, Browser, New window, Measure, Align and
+Outputs, draw the pinned look's own masters (`select`, `line`, `rect`, `circle`,
+`sketch_chamfer`, `delete`, `fit`, `grid`, `settings`, `document_browser`,
+`window_other`, `measure`, `align`, `export_tray`) through the toolkit's icon
+renderer at the revision above. No artwork was copied into PCBcraft; the
+retained Brand and Interface notice continues to apply. EDA-specific glyphs keep
+PCBcraft's original artwork.
+
 ## UI automation adapter
 
 The native UI automation adapter uses the existing pinned
@@ -2001,6 +2050,19 @@ validation are original PCBcraft work under MIT OR Apache-2.0. No external routi
 implementation, dependency or saved-format change was introduced.
 
 ## Board substrate preview
+
+The saved-model Parts Library preview reuses the existing qualified STEP reader
+and SolidCore display mesher (`solidcore-step` and `solidcore-tess`) at revision
+`f8c2d0d9db0c64e53e885526fed3247143da1c09` (Apache-2.0). It uses the SolidCraft
+camera and GPU viewport at revision `de3c68956eebed3aa0ac0ba26e91492fa6adaea8`
+(MIT OR Apache-2.0).
+The pane-local GPU callback is extracted from PCBcraft's existing board preview;
+asset verification, worker lifecycle and source-frame conversion are original
+PCBcraft work. Header controls use existing Craft chrome buttons and tokens.
+The toolkit has no library-asset loader; that read-only boundary belongs to
+PCBcraft storage. Regression STEP assets are the repository's original,
+script-generated geometry fixtures. No dependency, external model asset,
+EDA implementation source or saved format was added.
 
 The desktop 3D render workspace uses the SolidCraft camera, shaded GPU
 viewport and egui background painter at

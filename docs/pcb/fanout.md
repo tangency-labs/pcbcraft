@@ -1,0 +1,113 @@
+## Fan out pads to planes
+
+`pcb.fanout_pads` connects surface pads to their inner-layer planes. For each
+pad it adds one straight stub on the pad's layer, from the pad centre to a new
+through via, in one Undo step. It is a shared command, available in headless
+and live MCP; there is no canvas tool yet.
+
+In the live editor the command runs in the background copper-edit job. It plans
+one candidate via spot per work unit, so cancelling a long request stops between
+candidates instead of after every pad. When the plane check needs a zone fill
+and the board has none cached, the request computes one inside a work unit;
+cancelling stops that fill between zones, and the cancelled request changes
+nothing.
+
+Address the pads in one of two ways:
+
+- `pads`: a list of `{"footprint":"footprint-7","pad":"2"}` addresses, handled
+  in order.
+- `footprint`: every pad of that footprint whose net has a zone on an inner
+  copper layer, in the footprint's pad order. Its other pads (no copper land,
+  no single net, or no inner-layer zone on their net) are skipped and not
+  listed in the reply. Add `nets` (a list of net names) to take only the pads
+  on those nets instead; those pads are then reported, refused or fanned, like
+  listed pads.
+
+A pad qualifies when it has a single persistent net and that net has a zone
+outline on an inner copper layer; a [zone on several layers](copper-zone-outlines.md#several-copper-layers)
+qualifies through its inner layers, and only its fill on those layers counts for
+`already_connected`. A pad already joined to its plane only through
+a pour (zone fill) is not treated as connected: it still gets its own stub and
+via, because `already_connected` looks only at tracks, vias and pads. A via or
+through-hole pad on the pad's copper counts only when its centre lies inside an
+inner-layer zone outline of the net and its copper touches that zone's poured
+fill. A pad whose only via lands outside the plane, or in a gap of the fill such
+as a higher-priority zone or a keepout, is still fanned out. The fill is the
+current one, or the one a pour would produce when the board is unfilled. The via uses the net class's via size, or the
+board's routing preference, unless `via_diameter_nm` and `via_drill_nm` are
+given; the stub width works the same way with `width_nm`.
+
+### Where the via goes
+
+The first candidate sits just clear of the pad: the via edge is one clearance
+from the pad edge. Further candidates step out by 0.05 mm, up to `max_reach_nm`
+past the first one (1 mm by default, at most 5 mm). Centres are rounded to 1 µm.
+
+`direction` chooses the directions to try:
+
+- `auto` (the default): away from the footprint origin along the larger axis of
+  the pad's offset, then the two sideways directions, then the two outward
+  diagonals. A pad at the footprint origin tries +X, +Y, −X, −Y and then the four
+  diagonals.
+- `outward`, `left` (−X), `right` (+X), `up` (−Y) or `down` (+Y): only that
+  direction.
+
+Each direction is tried at increasing distance before the next direction. The
+order is fixed, so the same board and request always give the same result.
+
+### Checks
+
+Each candidate is checked in this order, and the first spot that passes is used:
+
+1. The stub touches the pad's own copper, so a pad whose land does not cover
+   its centre is not left with a disconnected stub.
+2. The via, then the stub, is inside the Board Outline and at least the edge
+   clearance from it; a stub may not cross a cut-out.
+3. The via centre is inside a zone outline of the pad's net on an inner layer.
+4. The via and stub stay out of footprint rule areas that forbid vias or tracks.
+5. The via (on every copper layer) and the stub (on the pad's layer) keep the
+   clearance from other nets' pads, tracks, vias and holes, including stubs and
+   vias planned earlier in the same request.
+
+The plane check uses the zone outline, not its filled copper, so a via near a
+cutout or an island edge can still end up unconnected after a refill.
+
+After planning, the edit goes through the same contact and net-class checks as
+`pcb.add_tracks`, so it never joins two nets.
+
+### Result
+
+`execute` returns `revision` and `fanout`, even with project inspection
+disabled:
+
+- `fanned`: one row per pad with its `pad`, `net`, `net_id`, `direction`,
+  `via` (`at`, `diameter_nm`, `drill_nm`) and `stub` (`layer`, `start`, `end`,
+  `width_nm`). When the edit is applied, each row also has `via_id` and
+  `track_ids`.
+- `refused`: one row per pad that was not fanned out, with `pad`, `net` and
+  `net_id` (null when the pad has none), `reason` and `message`. Reasons are
+  `no_copper`, `through_hole`, `no_net`, `no_plane` (the net has no zone on an
+  inner copper layer), `already_connected` (before the request, the pad already reaches, through
+  tracks, vias or pads, a via or through-hole pad whose centre lies inside an
+  inner-layer zone of its net and that touches the zone's fill; stubs and vias planned by the same request do not
+  count), `net_class` (its net-class
+  sizes conflict), `plane_out_of_reach` (the net has an inner-layer zone, but no
+  candidate within `max_reach_nm` lies inside it) and `no_free_spot`. When at
+  least one candidate was tested, a `no_free_spot` row has `blocked` (it is
+  absent when no direction applies, such as `outward` for a pad at the
+  footprint origin): the `rule`, the `other_object`, the
+  candidate `at` and, for spacing rules, `required_nm` and `actual_nm`. It
+  describes only the first candidate tried, the nearest spot in the first
+  direction; later candidates may have been blocked by other objects or rules.
+- `applied`, `dry_run` and `all_or_nothing`.
+
+Refused pads do not stop the others. With `all_or_nothing: true`, any refused
+pad leaves the board unchanged and `applied` is false. With `dry_run: true` the
+reply shows the same placement, without IDs, and the project, revision and Undo
+do not change.
+
+The board needs a closed Board Outline and at least one inner copper layer. An
+unknown footprint or pad is refused as `not_found` before anything is planned.
+
+Not covered yet: via grids inside exposed pads, checking that the via lands in
+filled plane copper, and hole-to-hole spacing beyond the copper clearance.

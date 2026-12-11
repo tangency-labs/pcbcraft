@@ -634,7 +634,7 @@ fn inspected_pad_highlights_its_copper_instead_of_drawing_a_ring() {
         pad: pcbcraft_engine::board::Pad::parse(&footprint.id, &pad.number).unwrap().on_board(board.target.board),
     });
     let at = h.state().views.active.camera.screen(pad.center, h.get_by_label("PCB canvas").rect());
-    let base = pcbcraft_chrome::Tokens::get().board_front;
+    let base = pcbcraft_chrome::canvas_scheme::active().copper_front;
     let highlight = pcbcraft_chrome::board::copper_emphasis(base, Some(true));
     let fills = |h: &Harness<'_, PcbApp>, color| {
         h.output().shapes.iter().filter(|shape| matches!(&shape.shape,egui::Shape::Path(path) if path.closed && path.fill==color && egui::Rect::from_points(&path.points).contains(at))).count()
@@ -720,8 +720,12 @@ fn board_properties_open_for_footprint_and_pad_pointer_actions() {
                 h.input_mut().time = Some(start + (step + 1) as f64 * 0.02);
                 h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
                 h.step();
+                if step == 1 {
+                    assert!(matches!(h.state().dialog, crate::Dialog::None));
+                }
             }
-            assert!(h.ctx.input(|input| input.pointer.button_double_clicked(egui::PointerButton::Primary)));
+            // Opening the dialog may redraw the frame, clearing the transient pointer flag.
+            // The dialog assertions below verify that the second click reached the tool.
             h.input_mut().time = None;
         }
         h.run();
@@ -861,6 +865,32 @@ fn pad_stack_flip_preview_matches_committed_mounting_side() {
     let placed = board.footprint(&footprint).unwrap();
     assert!(previewed.copper_land_on(layer).is_some());
     assert_eq!(previewed.copper_land_on(layer), placed.pads[0].copper_land_on(layer));
+}
+
+/// A selected bus entry kept beside an additive pin inspection still takes its own keys, so R
+/// turns the entry instead of being swallowed as an inspection-only shortcut.
+#[test]
+fn additive_pin_inspection_keeps_bus_entry_keys() {
+    let mut h = harness();
+    resistor_at_origin(&mut h);
+    let id = h.state().views.active.id();
+    h.state_mut().set_selection_filters(id, &json!({"pins":true})).unwrap();
+    h.run();
+    let g = pcbcraft_engine::schematic::GRID_NM;
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::buses::PLACE_ENTRY, &json!({"x_nm":-20 * g,"y_nm":-20 * g,"direction":"up_right","expected_revision":revision}));
+    h.run();
+    let entry = h.state().session.project().unwrap().bus_entries()[0].id;
+    h.state_mut().views.active.schematic.selected_bus = Some(crate::bus::Item::Entry(entry));
+    let (target, _) = pin(&h, 0);
+    h.state_mut().select_inspection(id, vec![target], "add").unwrap();
+    h.run();
+    assert_eq!(h.state().views.active.inspection, vec![target]);
+    assert_eq!(h.state().views.active.schematic.selected_bus, Some(crate::bus::Item::Entry(entry)));
+    h.key_press(Key::R);
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().bus_entries()[0].direction, pcbcraft_engine::buses::Direction::UpLeft);
 }
 
 /// Inspection-only selections route edit-key suppression through `Keymap`: remapped edit keys

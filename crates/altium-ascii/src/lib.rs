@@ -8,6 +8,7 @@
 //! raw bytes. [`values`] decodes them into exact lengths, angles, flags, words and text.
 //! [`inventory`] counts every record kind and, on read kinds, every property, and says whether
 //! the importer reads each one.
+//! [`schematic_nets`] reads net membership from a limited single-sheet schematic subset.
 //!
 //! ```
 //! use pcbcraft_altium_ascii::framing::{Dialect, Limits, Records};
@@ -24,4 +25,5 @@
 
 pub mod framing;
 pub mod inventory;
+pub mod schematic_nets;
 pub mod values;

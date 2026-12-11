@@ -280,7 +280,9 @@ impl Search {
         );
         let spec = crate::command(RESHAPE_TRACKS).ok_or_else(|| CommandError::Unknown(RESHAPE_TRACKS.into()))?;
         crate::check_params(spec, &params)?;
-        self.current = Some(Session::copper_job(job.policy(), &job.context, RESHAPE_TRACKS, Arc::new(params)));
+        let mut current = Session::copper_job(job.policy(), &job.context, RESHAPE_TRACKS, Arc::new(params));
+        current.inspect_vias = job.inspect_vias;
+        self.current = Some(current);
         Ok(false)
     }
 }

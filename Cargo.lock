@@ -3113,6 +3113,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "winit",
+ "zip",
 ]
 
 [[package]]
@@ -3143,11 +3144,13 @@ dependencies = [
  "egui_extras",
  "pcbcraft-units",
  "serde",
+ "serde_json",
  "solidcraft-look",
  "solidcraft-theme",
  "solidcraft-ui-kit",
  "solidcraft-ui-registry",
  "solidcraft-ui-text",
+ "sys-locale",
  "ttf-parser",
 ]
 
@@ -3155,6 +3158,7 @@ dependencies = [
 name = "pcbcraft-cli"
 version = "0.2.0"
 dependencies = [
+ "pcbcraft-app",
  "pcbcraft-engine",
  "pcbcraft-mcp",
  "pcbcraft-storage",
@@ -3179,6 +3183,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "uuid",
+ "web-time",
  "zip",
 ]
 
@@ -3208,6 +3213,7 @@ version = "0.2.0"
 name = "pcbcraft-mcp"
 version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
  "craft-control",
  "pcbcraft-engine",
  "serde",
