@@ -219,7 +219,7 @@ and as `pcbcraft-board/75` when a zone also sets a fill minimum width. A zone's
 unconnected-island area limit moves it to `pcbcraft-board/73`, to
 `pcbcraft-board/81` with a multi-layer zone, or to `pcbcraft-board/82` with a
 zone fill minimum width or a driving relation. A board drawing with circular-arc
-edges keeps it in `pcbcraft-board/76`, which accepts all of these records. It stores a nonempty
+edges keeps it in `pcbcraft-board/85`, which accepts all of these records. It stores a nonempty
 `matching_groups` array in `board.json`, one group per line in UUID order.
 Boards without groups keep their earlier format and bytes. Removing the last
 group restores the format required by the board’s other records. Older builds

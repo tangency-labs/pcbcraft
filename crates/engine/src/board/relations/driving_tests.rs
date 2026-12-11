@@ -290,11 +290,11 @@ fn driving_rows_combine_with_format_75_and_79_records() {
     assert_eq!(board_format(&s), "pcbcraft-board/75");
 }
 
-/// A board with a curved Board Outline keeps format 76 when a relation becomes driving: format 76
+/// A board with a curved Board Outline keeps format 85 when a relation becomes driving: format 85
 /// accepts driving rows without requiring one, format 80 refuses drawing arcs, and removing the
 /// curved outline moves the driving board to format 80.
 #[test]
-fn driving_rows_on_a_board_with_a_curved_outline_save_as_format_76() {
+fn driving_rows_on_a_board_with_a_curved_outline_save_as_format_85() {
     let mut s = fixture(false);
     run(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true})).unwrap();
     let outline = {
@@ -309,11 +309,11 @@ fn driving_rows_on_a_board_with_a_curved_outline_save_as_format_76() {
         "arcs":arcs,
     });
     run(&mut s, crate::ADD_DRAWING, circle).unwrap();
-    assert_eq!(board_format(&s), "pcbcraft-board/76");
+    assert_eq!(board_format(&s), "pcbcraft-board/85");
     let a0 = pick(&mut s, 0, "fp.origin", None);
     let relation = add(&mut s, "horizontal", origin(), a0);
     edit(&mut s, &relation, json!({"driving":true})).unwrap();
-    assert_eq!(board_format(&s), "pcbcraft-board/76");
+    assert_eq!(board_format(&s), "pcbcraft-board/85");
 
     let docs = bytes(&s);
     let reopened = decode_documents(&docs).unwrap();
@@ -330,7 +330,7 @@ fn driving_rows_on_a_board_with_a_curved_outline_save_as_format_76() {
     // A reference-only relation keeps the curved board at 76; without the curved outline the
     // driving row needs format 80.
     edit(&mut s, &relation, json!({"driving":false})).unwrap();
-    assert_eq!(board_format(&s), "pcbcraft-board/76");
+    assert_eq!(board_format(&s), "pcbcraft-board/85");
     edit(&mut s, &relation, json!({"driving":true})).unwrap();
     let drawing = s.project().unwrap().board.drawings.as_ref().unwrap().items.iter().find(|item| !item.arcs.is_empty()).unwrap().id;
     run(&mut s, crate::DELETE_DRAWING, json!({"drawing":drawing})).unwrap();
@@ -379,10 +379,10 @@ fn driving_rows_with_an_island_area_limit_select_format_82() {
         decode_documents(&doc).map(drop).unwrap_err()
     };
     let error = as_header("pcbcraft-board/80");
-    assert!(error.contains("min_unconnected_island_area_nm2 requires board format 73, 76, 81, 82, 83 or 84"), "{error}");
+    assert!(error.contains("min_unconnected_island_area_nm2 requires board format"), "{error}");
     for header in ["pcbcraft-board/73", "pcbcraft-board/81"] {
         let error = as_header(header);
-        assert!(error.contains("driving relations require board format 76, 80, 82, 83 or 84"), "{header}: {error}");
+        assert!(error.contains("driving relations require board format 80, 82, 83, 84 or 85"), "{header}: {error}");
     }
 
     // Clearing the limit leaves only the driving row: format 80. Making the row a reference

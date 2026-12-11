@@ -102,12 +102,9 @@ fn earlier_headers_with_solder_mask_entries_open_and_save_as_format_72() {
     assert!(decode_documents(&unmasked).unwrap_err().contains("format 72 requires a front or back solder mask entry"));
     assert!(decode_documents(&with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/43")).unwrap_err().contains("solder mask"));
     // Format 83 is the reference-intent header, so the newer-release probe sits above the
-    // reader ceiling at 84.
-    let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/85");
-    assert_eq!(
-        decode_documents(&newer_header).unwrap_err(),
-        newer(&path, "pcbcraft-board/85", super::super::documents::EXACT_REFERENCE_REVIEW_BOARD_FORMAT)
-    );
+    // reader ceiling at 85.
+    let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/86");
+    assert_eq!(decode_documents(&newer_header).unwrap_err(), newer(&path, "pcbcraft-board/86", CURVED_DRAWING_BOARD_FORMAT));
 }
 
 /// Mask entries combine with via protection under format 72 and round-trip both. A board saved
@@ -138,11 +135,11 @@ fn solder_mask_format_keeps_via_protection() {
     assert_eq!(documents(&s), plain);
 }
 
-/// A circular-arc drawing edge moves a masked board to format 76, which carries the mask entries
+/// A circular-arc drawing edge moves a masked board to format 85, which carries the mask entries
 /// without requiring them; format 72 refuses the arcs, and removing the curved drawing returns the
 /// board to format 72.
 #[test]
-fn curved_drawings_carry_solder_mask_entries_in_format_76() {
+fn curved_drawings_carry_solder_mask_entries_in_format_85() {
     use crate::{ADD_DRAWING, DELETE_DRAWING, board::setup::LayerPurpose};
 
     let mut s = board_session();
@@ -158,6 +155,12 @@ fn curved_drawings_carry_solder_mask_entries_in_format_76() {
     let curved = documents(&s);
     assert_eq!(board_format(&curved), CURVED_DRAWING_BOARD_FORMAT);
     assert_round_trip(&s, &curved);
+    let path = board_path(&curved);
+    let previous_format = super::super::documents::EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
+    assert_eq!(
+        super::super::documents::refuse_newer_format(&path, &board_format(&curved), previous_format).unwrap_err(),
+        newer(&path, CURVED_DRAWING_BOARD_FORMAT, previous_format)
+    );
     let error = decode_documents(&with_board_header(&curved, CURVED_DRAWING_BOARD_FORMAT, SOLDER_MASK_BOARD_FORMAT)).unwrap_err();
     assert!(error.contains("curved drawings require"), "{error}");
 
@@ -176,10 +179,10 @@ fn curved_drawings_carry_solder_mask_entries_in_format_76() {
 }
 
 /// A circular-arc drawing edge moves a masked board with a zone on both copper layers from
-/// format 79 to format 76, which keeps the zone's `layers` list with or without the mask
+/// format 79 to format 85, which keeps the zone's `layers` list with or without the mask
 /// entries; deleting the curved drawing from the unmasked board returns it to format 70.
 #[test]
-fn curved_drawing_keeps_a_multi_layer_zone_in_format_76() {
+fn curved_drawing_keeps_a_multi_layer_zone_in_format_85() {
     use crate::board::zones::{ADD_ZONE, SET_ZONE};
     use crate::{ADD_DRAWING, CONNECT_PINS, DELETE_DRAWING, PLACE_RESISTOR, board::setup::LayerPurpose};
 
@@ -231,11 +234,11 @@ fn curved_drawing_keeps_a_multi_layer_zone_in_format_76() {
 }
 
 /// A closed curved Board Outline on a board whose zone fills both copper layers with a minimum
-/// width is written in format 76, and reopening keeps the outline arcs, the zone's layers and its
+/// width is written in format 85, and reopening keeps the outline arcs, the zone's layers and its
 /// minimum width byte for byte. Without the curved outline the same zone is format 75, and the
-/// curved outline alone keeps its own format 76.
+/// curved outline alone keeps its own format 85.
 #[test]
-fn curved_outline_with_a_multi_layer_minimum_width_zone_round_trips_in_format_76() {
+fn curved_outline_with_a_multi_layer_minimum_width_zone_round_trips_in_format_85() {
     use crate::board::zones::{ADD_ZONE, SET_ZONE};
     use crate::{ADD_DRAWING, CONNECT_PINS, DELETE_DRAWING, PLACE_RESISTOR, board::setup::LayerPurpose};
 
@@ -295,11 +298,11 @@ fn curved_outline_with_a_multi_layer_minimum_width_zone_round_trips_in_format_76
 }
 
 /// A closed curved Board Outline on a board whose zone sets an unconnected-island area limit is
-/// written in format 76, and reopening keeps the outline arcs and the limit byte for byte. Format
+/// written in format 85, and reopening keeps the outline arcs and the limit byte for byte. Format
 /// 73 refuses the drawing arcs. Without the curved outline the limit alone is format 73, and with a
 /// minimum width as well it is format 82; adding the curved outline back moves both to 76.
 #[test]
-fn curved_outline_with_a_zone_island_area_limit_round_trips_in_format_76() {
+fn curved_outline_with_a_zone_island_area_limit_round_trips_in_format_85() {
     use crate::board::zones::{ADD_ZONE, SET_ZONE};
     use crate::persistence::documents::UNCONNECTED_ISLAND_AREA_BOARD_FORMAT;
     use crate::{ADD_DRAWING, CONNECT_PINS, DELETE_DRAWING, PLACE_RESISTOR, board::setup::LayerPurpose};

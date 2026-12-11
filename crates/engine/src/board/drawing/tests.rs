@@ -268,7 +268,7 @@ fn curved_board_format_preserves_pad_and_via_marks_across_clear_and_undo() {
         assert_eq!(board["test_points"], marks);
         assert_eq!(&encode_documents(decode_documents(docs).unwrap()).unwrap(), docs);
     };
-    assert_marks(&curved, "pcbcraft-board/76");
+    assert_marks(&curved, "pcbcraft-board/85");
     s.open_snapshot(decode_documents(&curved).unwrap());
     s.apply(SET_DRAWING, &json!({"drawing":id,"points":points,"closed":false,"arcs":[],"expected_revision":s.revision()})).unwrap();
     let straight = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -280,7 +280,7 @@ fn curved_board_format_preserves_pad_and_via_marks_across_clear_and_undo() {
 }
 
 /// Circular-arc drawing edges enforce the shared 1 nm circle contract, step board storage lazily
-/// to pcbcraft-board/76 and board clipboard to pcbcraft-clipboard/14, translate and rotate arc
+/// to pcbcraft-board/85 and board clipboard to pcbcraft-clipboard/14, translate and rotate arc
 /// centers on move and paste, include arc extrema in outline bounds, and refuse chorded Gerber.
 #[test]
 fn curved_drawing_validation_format_clipboard_move_and_fabrication_refusal() {
@@ -367,19 +367,19 @@ fn curved_drawing_validation_format_clipboard_move_and_fabrication_refusal() {
     let fab_err = view.fabrication_outputs().unwrap_err();
     assert!(fab_err.contains("curved drawings"), "{fab_err}");
 
-    // Board storage steps lazily to pcbcraft-board/76 and round-trips byte-identically.
+    // Board storage steps lazily to pcbcraft-board/85 and round-trips byte-identically.
     let after = encode_documents(s.snapshot().unwrap()).unwrap();
     let board_doc: Value = serde_json::from_slice(&after[&board_path]).unwrap();
-    assert_eq!(board_doc["format"], "pcbcraft-board/76");
+    assert_eq!(board_doc["format"], "pcbcraft-board/85");
     assert_eq!(encode_documents(decode_documents(&after).unwrap()).unwrap(), after);
 
-    // /59 with drawing arcs is refused; /76 without arcs or with explicit empty arcs is refused.
+    // /59 with drawing arcs is refused; /85 without arcs or with explicit empty arcs is refused.
     let mut downgrade = after.clone();
     let mut doc = board_doc.clone();
     doc["format"] = json!("pcbcraft-board/59");
     downgrade.insert(board_path.clone(), serde_json::to_vec(&doc).unwrap());
     let err = decode_documents(&downgrade).unwrap_err();
-    assert!(err.contains("pcbcraft-board/76"), "{err}");
+    assert!(err.contains("pcbcraft-board/85"), "{err}");
 
     let mut empty_arcs = after.clone();
     let mut doc = board_doc.clone();
@@ -390,10 +390,10 @@ fn curved_drawing_validation_format_clipboard_move_and_fabrication_refusal() {
 
     let mut no_arcs = before.clone();
     let mut doc: Value = serde_json::from_slice(&no_arcs[&board_path]).unwrap();
-    doc["format"] = json!("pcbcraft-board/76");
+    doc["format"] = json!("pcbcraft-board/85");
     no_arcs.insert(board_path.clone(), serde_json::to_vec(&doc).unwrap());
     let err = decode_documents(&no_arcs).unwrap_err();
-    assert!(err.contains("pcbcraft-board/76"), "{err}");
+    assert!(err.contains("pcbcraft-board/85"), "{err}");
 
     // Board clipboard steps to pcbcraft-clipboard/14 and rotates arc centers on paste.
     let fragment = crate::board::clipboard::BoardFragment::capture(
@@ -510,7 +510,7 @@ fn filled_silkscreen_survives_storage_and_fabrication() {
 }
 
 /// Filled silkscreen polygons refuse circular-arc edges on both add and set without mutating
-/// state, while a separate curved drawing coexists on board/76 and clipboard/14 and lazily
+/// state, while a separate curved drawing coexists on board/85 and clipboard/14 and lazily
 /// steps back to board/62 when the curved drawing is removed.
 #[test]
 fn filled_drawing_cannot_carry_arcs_and_coexists_with_curved_drawings() {
@@ -559,7 +559,7 @@ fn filled_drawing_cannot_carry_arcs_and_coexists_with_curved_drawings() {
     assert_eq!(s.revision(), filled_rev);
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), filled_only_docs);
 
-    // Add a separate curved outline drawing; storage steps to /76 and clipboard to /14.
+    // Add a separate curved outline drawing; storage steps to /85 and clipboard to /14.
     s.apply(
         ADD_DRAWING,
         &json!({
@@ -576,11 +576,11 @@ fn filled_drawing_cannot_carry_arcs_and_coexists_with_curved_drawings() {
     .unwrap();
     let curved_id = s.project().unwrap().boards().next().unwrap().drawings().into_iter().find(|d| d.id != filled_id).unwrap().id;
     let both_docs = encode_documents(s.snapshot().unwrap()).unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&both_docs[&board_path]).unwrap()["format"], "pcbcraft-board/76");
-    assert_eq!(s.project().unwrap().board_write_format(), "pcbcraft-board/76");
+    assert_eq!(serde_json::from_slice::<Value>(&both_docs[&board_path]).unwrap()["format"], "pcbcraft-board/85");
+    assert_eq!(s.project().unwrap().board_write_format(), "pcbcraft-board/85");
     assert_eq!(encode_documents(decode_documents(&both_docs).unwrap()).unwrap(), both_docs);
 
-    // Metered DocumentsEncoder agrees with encode_documents on both /76 and /62 boards.
+    // Metered DocumentsEncoder agrees with encode_documents on both /85 and /62 boards.
     let mut encoder = crate::persistence::DocumentsEncoder::new(s.snapshot().unwrap());
     let metered = loop {
         if let Some(docs) = encoder.step(1).unwrap() {

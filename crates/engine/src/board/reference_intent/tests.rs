@@ -462,7 +462,7 @@ fn version_gate_preserves_local_nets_and_refuses_invalid_native_fields() {
     check(&invalid, "requires board format 83");
     invalid = valid.clone();
     invalid.as_object_mut().unwrap().remove("reference_intent");
-    check(&invalid, "those formats require it");
+    check(&invalid, "formats 83 and 84 require it");
     invalid = valid.clone();
     invalid["reference_intent"] = json!({});
     check(&invalid, "must be nonempty");
@@ -547,10 +547,9 @@ fn reference_intent_carries_a_zone_island_area_limit() {
 }
 
 /// A curved Board Outline, a zone on two copper layers with a minimum width and reference intent
-/// share one header: reference intent outranks the curved format 76, and format 83 carries the
-/// drawing arcs, the zone's layers and its minimum width, reopening byte-identically. Format 76
-/// refuses the intent and format 82 the drawing arcs. Clearing the intent restores the exact
-/// curved format-76 bytes, and deleting the outline then restores the format-75 zone bytes.
+/// share format 85 and reopen byte-identically. The older reference headers refuse
+/// drawing arcs. Clearing the intent restores the curved-only bytes, and deleting
+/// the outline restores the zone's earlier format.
 #[test]
 fn reference_intent_carries_a_curved_outline_and_a_multi_layer_minimum_width_zone() {
     let (mut s, layers, nets) = fixture();
@@ -574,7 +573,7 @@ fn reference_intent_carries_a_curved_outline_and_a_multi_layer_minimum_width_zon
     let arcs: Vec<Value> = [0, 1].map(|edge| json!({"edge":edge,"center":{"x_nm":10_000_000,"y_nm":0},"direction":"clockwise"})).into();
     edit(&mut s, crate::ADD_DRAWING, json!({"layer":outline,"points":[{"x_nm":0,"y_nm":0},{"x_nm":20_000_000,"y_nm":0}],"closed":true,"arcs":arcs}));
     let curved = encode_documents(s.snapshot().unwrap()).unwrap();
-    assert_eq!(format(&curved), "pcbcraft-board/76", "without intent the curved outline keeps its gated header");
+    assert_eq!(format(&curved), "pcbcraft-board/85", "without intent the curved outline keeps its gated header");
 
     let setup = json!(s.project().unwrap().board_setup().unwrap());
     edit(
@@ -584,7 +583,7 @@ fn reference_intent_carries_a_curved_outline_and_a_multi_layer_minimum_width_zon
         "reference_intent":{"plane_defaults":[{"layer":layers[3],"net":nets[1]}]}}),
     );
     let all = encode_documents(s.snapshot().unwrap()).unwrap();
-    assert_eq!(format(&all), "pcbcraft-board/83", "reference intent outranks the curved outline");
+    assert_eq!(format(&all), "pcbcraft-board/85", "drawing arcs determine the format even with reference intent");
     let reopened = decode_documents(&all).unwrap();
     assert_eq!(encode_documents(reopened.clone()).unwrap(), all, "the combined board reopens byte-identically");
     let zone = &reopened.board.zones[0];
@@ -604,8 +603,9 @@ fn reference_intent_carries_a_curved_outline_and_a_multi_layer_minimum_width_zon
         documents.insert(path.clone(), serde_json::to_vec_pretty(&doc).unwrap());
         decode_documents(&documents).map(drop).unwrap_err()
     };
-    assert!(relabel("pcbcraft-board/76").contains("reference_intent requires board format 83 or 84"));
-    assert!(relabel("pcbcraft-board/82").contains("curved drawings require"));
+    for older in ["pcbcraft-board/76", "pcbcraft-board/82", "pcbcraft-board/83", "pcbcraft-board/84"] {
+        assert!(relabel(older).contains("curved drawings require"), "{older}");
+    }
 
     let setup = json!(reopened.board_setup().unwrap());
     edit(&mut s, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"reference_intent":{}}));
@@ -906,6 +906,22 @@ fn surviving_uuid_requires_explicit_per_binding_reaffirmation() {
         assert_eq!(pair(reverted.project().unwrap()), (Ready, Ready));
         assert_eq!(encode_documents(reverted.snapshot().unwrap()).unwrap(), before);
     }
+
+    let mut curved = Session::default();
+    curved.open_snapshot(decode_documents(&acknowledged).unwrap());
+    let outline =
+        curved.project().unwrap().board_setup().unwrap().layers().iter().find(|layer| layer.purpose == setup::LayerPurpose::Outline).unwrap().id;
+    let arcs: Vec<Value> = [0, 1].map(|edge| json!({"edge":edge,"center":{"x_nm":10_000_000,"y_nm":0},"direction":"clockwise"})).into();
+    edit(
+        &mut curved,
+        crate::ADD_DRAWING,
+        json!({"layer":outline,"points":[{"x_nm":0,"y_nm":0},{"x_nm":20_000_000,"y_nm":0}],"closed":true,"arcs":arcs}),
+    );
+    let curved_documents = encode_documents(curved.snapshot().unwrap()).unwrap();
+    let saved: Value = serde_json::from_slice(&curved_documents[&board_path]).unwrap();
+    assert_eq!(saved["format"], "pcbcraft-board/85");
+    assert_eq!(saved["reference_intent"]["reviewed_lineage"], native["reference_intent"]["reviewed_lineage"]);
+    assert_eq!(encode_documents(decode_documents(&curved_documents).unwrap()).unwrap(), curved_documents);
 
     let mut malformed = acknowledged;
     let mut invalid = native;

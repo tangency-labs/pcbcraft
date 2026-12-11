@@ -1140,12 +1140,12 @@ fn circular_copper_arc_checked_against_curved_board_outline() {
     }
     assert_eq!(s.execute(CHECK_DESIGN, &json!({"board":board})).unwrap()["design_check"], json!(job_report(&s)));
 
-    // Native round-trip preserves both circular copper arcs and curved drawings on pcbcraft-board/76.
-    assert_eq!(s.project().unwrap().board_write_format(), "pcbcraft-board/76");
+    // Native round-trip preserves both circular copper arcs and curved drawings on pcbcraft-board/85.
+    assert_eq!(s.project().unwrap().board_write_format(), "pcbcraft-board/85");
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     let board_path = crate::persistence::test_board_path(&saved);
     let board_doc: serde_json::Value = serde_json::from_slice(&saved[&board_path]).unwrap();
-    assert_eq!(board_doc["format"], "pcbcraft-board/76");
+    assert_eq!(board_doc["format"], "pcbcraft-board/85");
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(encode_documents(reopened).unwrap(), saved);
 

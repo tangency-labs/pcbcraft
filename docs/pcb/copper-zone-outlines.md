@@ -399,7 +399,7 @@ option off. A board with an unconnected-island area limit on any zone saves as
 format 73, or format 81 when the board also has a zone on several copper layers.
 A board with an unconnected-island area limit and either a zone minimum width
 or a driving placement dimension saves as format 82. A board with drawing arcs
-keeps format 76, which accepts the limit too. Each field is omitted when
+keeps format 85, which accepts the limit too. Each field is omitted when
 its option is off, so other boards keep their format and bytes.
 Removing the final zone omits the array. Historical format 20 requires a
 nonempty `zones` array. Folder and archive codecs, recovery, and Undo/Redo

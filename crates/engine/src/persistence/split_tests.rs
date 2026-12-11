@@ -651,7 +651,7 @@ fn newer_document_formats_are_refused_as_newer() {
     let newest = |path: &str| match path {
         ENTRY_POINT => super::documents::MODEL_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => super::documents::EXACT_REFERENCE_REVIEW_BOARD_FORMAT,
+        path if path.ends_with("/board.json") => super::documents::CURVED_DRAWING_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::LOCKED_BUS_SHEET_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V9,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
@@ -686,7 +686,7 @@ fn newer_document_formats_are_refused_as_newer() {
         value["format"] = json!("pcbcraft-board/99");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::EXACT_REFERENCE_REVIEW_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::CURVED_DRAWING_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();
@@ -1867,7 +1867,7 @@ fn metered_board_drawing_checks_select_curved_format_and_short_circuit() {
     assert!(super::documents::check_board_document_size(&reverted).is_ok());
 }
 
-/// `pcbcraft-board/76` coexists with `/63`–`/67` features (zone holes, pour keepouts,
+/// `pcbcraft-board/85` coexists with `/63`–`/67` features (zone holes, pour keepouts,
 /// standalone silkscreen text, local nets, and windowed paste overrides), agrees across
 /// `encode_documents`, `DocumentsEncoder`, `board_write_format()`, and `check_board_document_size`,
 /// round-trips cleanly through `decode_documents`, and steps back down the `/67` -> `/66` -> `/65`
@@ -1947,7 +1947,7 @@ fn curved_board_76_coexists_with_63_through_67_and_downgrades_cleanly() {
     );
     verify_format(&s.snapshot().unwrap(), super::documents::ZONE_HOLES_BOARD_FORMAT);
 
-    // 2. Add a curved drawing -> steps to /76 while retaining /63 zone holes; deleting it reverts to /63.
+    // 2. Add a curved drawing -> steps to /85 while retaining /63 zone holes; deleting it reverts to /63.
     apply(
         &mut s,
         ADD_DRAWING,
@@ -1962,10 +1962,10 @@ fn curved_board_76_coexists_with_63_through_67_and_downgrades_cleanly() {
         }),
     );
     let curved_id = s.project().unwrap().boards().next().unwrap().drawings().into_iter().find(|d| !d.arcs.is_empty()).unwrap().id;
-    let (_, reopened_63_76) = verify_format(&s.snapshot().unwrap(), super::documents::CURVED_DRAWING_BOARD_FORMAT);
-    assert_eq!(reopened_63_76.board.zones.len(), 1);
-    assert_eq!(reopened_63_76.board.zones[0].holes.len(), 1);
-    assert_eq!(reopened_63_76.board.zones[0].holes[0], zone_hole);
+    let (_, reopened_63_85) = verify_format(&s.snapshot().unwrap(), super::documents::CURVED_DRAWING_BOARD_FORMAT);
+    assert_eq!(reopened_63_85.board.zones.len(), 1);
+    assert_eq!(reopened_63_85.board.zones[0].holes.len(), 1);
+    assert_eq!(reopened_63_85.board.zones[0].holes[0], zone_hole);
 
     apply(&mut s, DELETE_DRAWING, json!({"drawing": curved_id}));
     let (_, reverted_63) = verify_format(&s.snapshot().unwrap(), super::documents::ZONE_HOLES_BOARD_FORMAT);
