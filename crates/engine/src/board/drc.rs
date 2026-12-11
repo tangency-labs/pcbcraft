@@ -628,6 +628,79 @@ fn capture_class_rules(
 }
 
 impl BoardView<'_> {
+    /// Resolve strictly closed stock for a synchronous opt-in operation. Unlike ordinary fill
+    /// and design checks, this operation cannot infer intent from open or meeting boundaries.
+    /// Bound the resolver's pairwise work before admitting input, including footprint paths.
+    pub(super) fn closed_stock_bounds(self) -> Result<[i64; 4], String> {
+        const MAX_PATHS: usize = 128;
+        const MAX_VERTICES: usize = 4096;
+        const MAX_CONTOURS: usize = 64;
+        let limit = || "The Board Outline exceeds the full-board zone review limit. Draw an ordinary zone instead.".to_owned();
+        let outline = self.authored_outline();
+        let mut vertices = outline.iter().map(|drawing| drawing.points.len()).sum::<usize>();
+        if outline.len() > MAX_PATHS || vertices > MAX_VERTICES {
+            return Err(limit());
+        }
+        let mut owned = Vec::new();
+        for drawing in self.footprint_outline() {
+            vertices += drawing.points.len();
+            if outline.len() + owned.len() >= MAX_PATHS || vertices > MAX_VERTICES {
+                return Err(limit());
+            }
+            owned.push(drawing);
+        }
+        let outline = self.outline_edges();
+        if let Some((_, _, error)) = &outline.cutout_error {
+            return Err(format!("Invalid Board Outline: {error}"));
+        }
+        // Footprint-owned exteriors import as pairs of open paths that resolution joins, so
+        // count resolved contours rather than input drawings: a board of many disjoint
+        // exteriors stays admissible while the resolved contour budget still bounds the
+        // contour-pair and material work below.
+        if outline.polygons.len() > MAX_CONTOURS {
+            return Err(limit());
+        }
+        if outline.edges.iter().any(|edge| !edge.closed) {
+            return Err("The Board Outline has open paths. Close or remove them before generating a full-board zone.".into());
+        }
+        if !outline.ambiguous.is_empty() {
+            return Err("The Board Outline has touching or crossing contours. Separate them before generating a full-board zone.".into());
+        }
+        // A single self-crossing contour keeps a nonzero signed area, so the pairwise ambiguity
+        // check cannot catch it and the single-region union path accepts it. The substrate
+        // contour validator still rejects bowties and doubled-back edges while accepting
+        // simple, nested and disjoint stock contours; curved contours take the planar
+        // material path above, which reports its own refusals.
+        if outline.polygons.iter().all(|contour| !contour.curved) {
+            let paths: Vec<_> = outline
+                .polygons
+                .iter()
+                .map(|polygon| pcbcraft_geometry::substrate::OutlinePath {
+                    points: polygon
+                        .edges
+                        .iter()
+                        .map(|edge| pcbcraft_geometry::substrate::BoardPoint([edge.start().x_nm, edge.start().y_nm]))
+                        .collect(),
+                    closed: true,
+                })
+                .collect();
+            pcbcraft_geometry::substrate::outline_contours(&paths).map_err(|error| format!("Invalid Board Outline: {error}"))?;
+        }
+        let (stock, _) = outline.closed_material().map_err(|error| format!("Invalid Board Outline: {error}"))?;
+        if stock.is_empty() {
+            return Err("Draw a closed Board Outline before generating a full-board zone.".into());
+        }
+        // Voids are enclosed and cannot widen their aggregate envelope. Each contour carries
+        // its exact integer extrema; keep those rather than rounding the kernel's millimetres
+        // back to nanometres, which could expand a coordinate past the native limit.
+        outline
+            .polygons
+            .iter()
+            .map(|polygon| polygon.bounds)
+            .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+            .ok_or_else(|| "The Board Outline has no closed contours.".into())
+    }
+
     /// Native and isolated browser zone diagnostics share the same stable finding mapping.
     fn add_zone_problems(problems: Vec<super::fill::Problem>, found: &mut Findings) {
         use super::fill::ProblemKind;

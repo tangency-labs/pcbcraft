@@ -108,7 +108,7 @@ impl ReferenceBinding {
     pub(crate) fn review_schema() -> Value {
         let id = crate::non_nil_uuid_schema();
         json!({"type":"array","maxItems":Self::MAX_BINDINGS,"uniqueItems":true,
-            "description":"Explicitly reaffirm the current net lineage of these unchanged saved reference bindings. New or changed bindings attest their selected active net automatically. Omit to preserve the prior review of every unchanged binding.",
+            "description":"Explicitly reaffirm the current net lineage of these unchanged saved reference bindings. New bindings and newly selected nets attest automatically; a move that only changes the reference layer while keeping the net UUID deliberately retains the prior review, so the binding stays pending. Omit to preserve the prior review of every unchanged binding.",
             "items":{"oneOf":[
                 {"type":"object","additionalProperties":false,"required":["kind","layer"],"properties":{"kind":{"const":"plane_default"},"layer":id}},
                 {"type":"object","additionalProperties":false,"required":["kind","profile","signal_layer","side"],"properties":{

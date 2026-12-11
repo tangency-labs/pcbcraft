@@ -618,7 +618,7 @@ fn reference_intent_carries_a_curved_outline_and_a_multi_layer_minimum_width_zon
 }
 
 /// The sticky pad-override compatibility marker survives behind the reference headers: the
-/// /72 write carries it explicitly, the reopen restores it, and clearing the intent returns
+/// /73 write carries it explicitly, the reopen restores it, and clearing the intent returns
 /// the exact /60 bytes instead of falling to /59.
 #[test]
 fn pad_override_marker_survives_the_reference_headers() {
@@ -682,6 +682,11 @@ fn pad_override_marker_survives_the_reference_headers() {
 fn reference_only_setup_keeps_the_completed_fill_served() {
     let (mut s, layers, nets) = fixture();
     let board = s.project().unwrap().board_target().unwrap().board;
+    // A local net label makes the schematic require the project graph, so the reference-only
+    // apply also passes the named-graph invalidation path this regression guards.
+    let symbol = &s.project().unwrap().symbols()[0];
+    let at = symbol.pins()[symbol.unit_definition().pin_index("1").unwrap()];
+    edit(&mut s, crate::net_labels::ADD, json!({"name":"SHIELD","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
     let setup = json!(s.project().unwrap().board_setup().unwrap());
     let outline = {
         let view = s.project().unwrap().board_view(s.project().unwrap().board_target().unwrap()).unwrap();
@@ -939,7 +944,8 @@ fn direct_branches(registry: &Registry, net: Uuid) -> Vec<Uuid> {
     registry.records.iter().filter(|row| row.lineage.iter().any(|source| source.net == Some(net))).map(|row| row.id).collect()
 }
 
-/// Historical /68 descendant-only encoding, independent of the current review implementation.
+/// The v1 descendant-only digest encoding, independent of the current review implementation;
+/// the digest version is separate from any board format number.
 fn descendant_only_digest(net: Uuid, branches: &[Uuid]) -> String {
     let mut digest = Sha256::new();
     digest.update(b"pcbcraft:reference-branches:1\0");
@@ -1011,7 +1017,7 @@ fn review_cannot_cross_resolutions_of_the_same_ambiguous_split() {
     let view = left_snapshot.boards().next().unwrap();
     assert_eq!(view.reference_bindings_needing_review().count(), 0);
 
-    // Exercise the previous /68 digest in the decoder: it is not a second authoring path.
+    // Exercise the previous v1 digest in the decoder: it is not a second authoring path.
     let v1 = descendant_only_digest(net, &branches);
     let current = branch_fingerprint(&left_snapshot.net_registry, net).unwrap();
     assert_ne!(v1, current);

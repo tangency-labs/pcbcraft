@@ -477,8 +477,12 @@ impl Project {
         let default = self.board_target().ok_or_else(|| crate::CommandError::Unavailable("no physical board exists; create a board first".into()))?;
         match id {
             None => Ok(default),
-            Some(id) if id == default.board.to_string() => Ok(default),
-            Some(_) => Err(crate::CommandError::NotFound("unknown board ID".to_owned())),
+            // Compare the parsed value so an uppercase spelling of the same board UUID
+            // resolves; any other identity or malformed text stays a refusal.
+            Some(id) => match uuid::Uuid::parse_str(id) {
+                Ok(parsed) if parsed == default.board => Ok(default),
+                _ => Err(crate::CommandError::NotFound("unknown board ID".to_owned())),
+            },
         }
     }
 }

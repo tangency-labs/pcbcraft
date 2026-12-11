@@ -156,7 +156,7 @@ impl Session {
         let mut changes = changes(&snapshot, before, &request, pruned)?;
         let refusal = self
             .board_setup_candidate(params)
-            .and_then(|candidate| candidate.map(|project| self.prepare_change(project)).transpose())
+            .and_then(|candidate| candidate.map(|(project, _reference_only)| self.prepare_change(project)).transpose())
             .err()
             .map(refusal);
         if refusal.is_none() {
