@@ -56,6 +56,7 @@ impl Kind {
         }
     }
 
+    /// The export's name in busy and worker-failure messages, such as "fabrication export".
     fn export(self) -> &'static str {
         match self {
             Self::Fabrication => "fabrication export",
