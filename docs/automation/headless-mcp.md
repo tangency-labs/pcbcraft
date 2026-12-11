@@ -588,10 +588,12 @@ editor contracts; headless project sessions do not host authoring documents.
 
 `schematic.move_items`, `schematic.mirror_items`, `schematic.move_symbol`,
 `schematic.rotate_symbol` and `schematic.mirror_symbol` add `net_changes` to their
-result, also with `inspect: false`. A move keeps its connections by default, but some
-contacts do not follow: a net label dragged off a wire end leaves it, and a symbol
-moved onto another pin joins that net. The report compares the project before and
-after the edit:
+result, also with `inspect: false`. A move keeps its connections by default, but
+some edits still change nets: `disconnect: true` leaves unselected wiring behind, so a
+label moved that way leaves its net, and a symbol moved onto another pin joins that
+net. A connected grab that would pull a selected label off an unselected wire is
+refused (select the wire too), and so is its dry run. The report compares the
+project before and after the edit:
 
 ```json
 {"net_changes": {

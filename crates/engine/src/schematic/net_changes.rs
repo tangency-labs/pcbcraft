@@ -1,8 +1,9 @@
 //! Net-change reports for schematic moves and transforms over the command API.
 //!
-//! A schematic move can change connectivity: a net label dragged off a wire end leaves its
-//! net unnamed, a symbol moved onto another pin joins two nets. The commands listed by
-//! [`reports_net_changes`] therefore answer `execute` with a `net_changes` report beside the
+//! A schematic move can change connectivity: a disconnecting move (`disconnect: true`) leaves
+//! a label's wire behind and its net unnamed, a symbol moved onto another pin joins two nets.
+//! A connected grab that would pull a selected label off an unselected wire is refused
+//! before any report. The commands listed by [`reports_net_changes`] therefore answer `execute` with a `net_changes` report beside the
 //! revision, comparing the project before and after the edit:
 //!
 //! - `connectivity`: groups of pins and named anchors on the addressed sheet that were

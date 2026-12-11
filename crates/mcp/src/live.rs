@@ -1295,7 +1295,8 @@ mod reply_size_tests {
         (session, label)
     }
 
-    /// A schematic move answers the same `net_changes` report, with and without inspection and
+    /// A schematic move that takes the label off its wire (`disconnect`, since a connected grab
+    /// would be refused) answers the same `net_changes` report, with and without inspection and
     /// as a dry run, through the headless dispatcher and the live editor. Fresh persistent IDs
     /// differ between the two projects, so ID rows are compared by change and net name. Neither
     /// dry run changes its project.
@@ -1312,7 +1313,7 @@ mod reply_size_tests {
             let request = |revision: u64| {
                 json!({"method":"engine.execute","params":{"command":pcbcraft_engine::MOVE_ITEMS,"inspect":inspect,"params":{
                     "items":{"net_labels":[label]},"dx_nm":-4 * pcbcraft_engine::schematic::GRID_NM,"dy_nm":0,
-                    "dry_run":dry_run,"expected_revision":revision}}})
+                    "disconnect":true,"dry_run":dry_run,"expected_revision":revision}}})
             };
             let (headless_before, live_before) = (headless.snapshot().unwrap(), editor.0.snapshot().unwrap());
             let request_headless = request(headless.revision());
