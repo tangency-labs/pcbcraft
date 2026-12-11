@@ -642,6 +642,8 @@ impl Project {
         }
     }
     /// Inspect authored outlines plus current identity status; inspection never promotes nets.
+    /// `effective_thermal` reports the connection, thermal gap and spoke width pads without
+    /// their own override receive, with the zone or net class each comes from.
     pub fn inspect_zones(&self) -> Value {
         json!(
             self.board
@@ -650,6 +652,7 @@ impl Project {
                 .map(|zone| {
                     let mut value = zone.inspect();
                     value["net_state"] = json!(self.zone_net_state(zone.net));
+                    value["effective_thermal"] = self.zone_thermal(zone).map_or(Value::Null, |thermal| json!(thermal));
                     value
                 })
                 .collect::<Vec<_>>()

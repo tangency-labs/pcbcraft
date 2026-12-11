@@ -1094,6 +1094,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if !current_format && (net_intent || class_intent) {
         return Err(format!("Authored electrical intent requires {CURRENT_PROJECT_FORMAT}."));
     }
+    // The catalog's own format versions class thermal settings; only the current project
+    // vocabulary (project/68, 69 or 70) ever carries a format 2 catalog.
+    if !current_format && net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal) {
+        return Err(format!("Class thermal settings require {CURRENT_PROJECT_FORMAT} or later."));
+    }
     let has_numbers = stored_registry.is_some_and(crate::nets::Registry::has_generated_numbers);
     if !supports_part_groups {
         check_project_field(&incoming_format, "generated net numbers", generated_net_format, has_numbers)?;
@@ -2897,7 +2902,11 @@ impl DocumentsEncoder {
                     writeln!(self.bytes, "  \"boards\": {},", json(&records)?).map_err(|e| e.to_string())?;
                     if has_classes {
                         // At most 256 bounded definitions, each on its own line for Git diffs.
-                        self.bytes.extend_from_slice(b"  \"net_classes\": {\n    \"format\": \"pcbcraft-net-classes/1\",\n    \"definitions\": [\n");
+                        // The oldest catalog format that expresses the classes: format 2 only
+                        // when a class carries thermal settings.
+                        let format = p.net_classes.content_format();
+                        writeln!(self.bytes, "  \"net_classes\": {{\n    \"format\": \"{format}\",\n    \"definitions\": [")
+                            .map_err(|e| e.to_string())?;
                         for (index, class) in p.net_classes.definitions.iter().enumerate() {
                             let comma = if index + 1 == p.net_classes.definitions.len() { "" } else { "," };
                             writeln!(self.bytes, "      {}{comma}", json(class)?).map_err(|e| e.to_string())?;

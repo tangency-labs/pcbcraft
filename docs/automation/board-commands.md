@@ -295,7 +295,9 @@ project catalog with `expected_revision`, without creating a physical board.
 explicit `classes` and optional `other_classes` UUID sets with built-ins or an
 explicitly addressed `board`. Both queries return their data with `inspect: false`.
 See the [property, conflict and storage contract](../formats/net-classes.md) for examples
-and precedence. `nets.inspect_classes` discovers current typed targets without
+and precedence. Both authoring commands accept an optional sparse `thermal` object
+(`connection`, `thermal_gap_nm`, `spoke_width_nm`) that zone fill applies to pads
+of the class's nets; project inspection reports each zone's `effective_thermal`. `nets.inspect_classes` discovers current typed targets without
 promotion; with a target it returns bindings, origins and conflicts.
 `nets.find_class_candidates` previews authored names matching a `*`/`?` pattern
 and returns typed targets and current classes in strictly bounded pages
