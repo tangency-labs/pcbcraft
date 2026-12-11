@@ -14,6 +14,7 @@ use pcbcraft_engine::{
     board::Pad,
     catalog,
     command_api::{self, CAPABILITIES, COMMAND_API_VERSION, DEPRECATIONS, Deprecation, catalog_revision},
+    command_rank::usage_rank,
     error_codes::ErrorCode,
     persistence::Encoding,
     schematic::Terminal,
@@ -78,13 +79,19 @@ pub struct Catalog {
     metadata: Value,
     revision: String,
     index: HashMap<String, usize>,
+    /// Each descriptor's static usage rank, in discovery order.
+    ranks: Vec<Option<u32>>,
+    /// Descriptor positions, most used first.
+    by_rank: Vec<usize>,
     /// How long computing `revision` took, in nanoseconds, until a timed call takes it.
     hash_ns: AtomicU64,
 }
 
 impl Catalog {
     /// Index `commands`, a discovery array (anything else is an empty catalog, as discovery has
-    /// always read it), and compute its revision. A repeated ID resolves to its first entry.
+    /// always read it), compute its revision and attach each entry's static usage rank
+    /// ([`usage_rank`]). A repeated ID resolves to its first entry. Ranks sit beside the
+    /// descriptors, so neither the descriptors, their contracts nor the revision change.
     pub fn new(commands: Value, metadata: Value) -> Self {
         let commands = match commands {
             Value::Array(commands) => commands,
@@ -103,7 +110,22 @@ impl Catalog {
                 index.entry(id.to_owned()).or_insert(position);
             }
         }
-        Self { commands, metadata, revision, index, hash_ns }
+        let ranks: Vec<Option<u32>> = commands.iter().map(|command| command["id"].as_str().and_then(usage_rank)).collect();
+        let mut by_rank: Vec<usize> = (0..commands.len()).collect();
+        by_rank.sort_by_key(|&position| (ranks[position].unwrap_or(u32::MAX), position));
+        Self { commands, metadata, revision, index, ranks, by_rank, hash_ns }
+    }
+
+    /// The static usage rank of the descriptor at `position` in discovery order, from 1 (most
+    /// used), or `None` when it is unranked or out of range.
+    pub fn rank(&self, position: usize) -> Option<u32> {
+        self.ranks.get(position).copied().flatten()
+    }
+
+    /// Every descriptor's position in discovery order, most used first: ranked commands by rank,
+    /// then unranked ones in discovery order.
+    pub fn by_rank(&self) -> &[usize] {
+        &self.by_rank
     }
 
     /// The time hashing this catalog's revision took, the first time it is asked, and zero after:
@@ -768,13 +790,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
             }
         }
         "project.inspect" => {
-            let projection = pcbcraft_engine::board::projection::BoardProjection::parse(&params["board_view"])
-                .map_err(|message| Failure::new(ErrorCode::InvalidParams, message))?;
-            let effective_fields = match params.get("effective_fields") {
-                None => false,
-                Some(Value::Bool(value)) => *value,
-                _ => return Err(Failure::new(ErrorCode::InvalidParams, "effective_fields must be a boolean")),
-            };
+            let (projection, effective_fields) = inspect_options(params)?;
             Ok(session.inspect_with(projection, effective_fields))
         }
         "project.cross_probe" => cross_probe(session, params),
@@ -791,6 +807,18 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
         }
         "editor.inspect" => Err(needs_live_editor("Editor inspection")),
         _ => Err(Failure::new(ErrorCode::InvalidRequest, format!("unknown method `{method}`"))),
+    }
+}
+
+/// Read `project.inspect`'s optional `board_view` projection and `effective_fields` flag
+/// (default false); an unknown view or a non-boolean flag is refused as invalid parameters.
+fn inspect_options(params: &Value) -> Result<(pcbcraft_engine::board::projection::BoardProjection, bool), Failure> {
+    let projection = pcbcraft_engine::board::projection::BoardProjection::parse(&params["board_view"])
+        .map_err(|message| Failure::new(ErrorCode::InvalidParams, message))?;
+    match params.get("effective_fields") {
+        None => Ok((projection, false)),
+        Some(Value::Bool(value)) => Ok((projection, *value)),
+        _ => Err(Failure::new(ErrorCode::InvalidParams, "effective_fields must be a boolean")),
     }
 }
 
@@ -862,13 +890,12 @@ fn serve_session_timed(session: &mut Session, method: &str, params: &Value, api_
         }
         "project.inspect" => {
             let dispatch_start = Instant::now();
-            let projection = pcbcraft_engine::board::projection::BoardProjection::parse(&params["board_view"])
-                .map_err(|message| Failure::new(ErrorCode::InvalidParams, message));
+            let options = inspect_options(params);
             timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
-            let projection = projection?;
+            let (projection, effective_fields) = options?;
 
             let started = Instant::now();
-            let result = Ok(session.inspect_projected(projection));
+            let result = Ok(session.inspect_with(projection, effective_fields));
             timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(started));
             result
         }

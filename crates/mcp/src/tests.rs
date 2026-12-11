@@ -5,6 +5,7 @@ use std::io::Cursor;
 
 mod catalog_cache;
 mod command_api;
+mod compact_list;
 #[cfg(not(target_arch = "wasm32"))]
 mod library_updates;
 mod pin_contacts;
@@ -1604,8 +1605,9 @@ fn list_commands_filtered_compact_detail_keeps_ranked_compact_entries() {
 /// `list_commands` reports the command API version, the revision of the whole catalog (the same
 /// with or without a filter, and equal to `catalog_revision` of the unfiltered detailed list) and the
 /// capabilities. `describe_command` and the catalog resource agree with the detailed list, the
-/// listed contracts match the committed snapshot, and the opt-in compact list keeps each
-/// command's id and first summary sentence.
+/// listed contracts match the committed snapshot, and the opt-in compact list keeps each tier-1
+/// command's id and first summary sentence and each tier-2 command's id and title, and counts the
+/// rest in its folded lines.
 #[test]
 fn discovery_reports_the_api_version_and_catalog_revision() {
     use pcbcraft_engine::command_api::{CAPABILITIES, COMMAND_API_VERSION, catalog_revision, check_snapshot};
@@ -1623,12 +1625,21 @@ fn discovery_reports_the_api_version_and_catalog_revision() {
     assert_eq!(without_commands(&compact), without_commands(&listed));
     assert_eq!(compact["structuredContent"]["commands"], body(&compact));
     let compact = body(&compact);
-    assert_eq!(compact.as_array().unwrap().len(), commands.as_array().unwrap().len());
-    for (brief, full) in compact.as_array().unwrap().iter().zip(commands.as_array().unwrap()) {
-        let summary = brief["summary"].as_str().unwrap();
-        assert_eq!((&brief["id"], &brief["scope"]), (&full["id"], &full["scope"]));
-        assert!(brief.get("params").is_none() && brief.get("title").is_none(), "{brief}");
-        assert!(full["summary"].as_str().unwrap().starts_with(summary) && summary.ends_with('.') && !summary.contains(". "), "{brief}");
+    let folded: u64 = compact.as_array().unwrap().iter().filter_map(|line| line["more"].as_u64()).sum();
+    let listed_compact: Vec<&Value> = compact.as_array().unwrap().iter().filter(|entry| entry.get("id").is_some()).collect();
+    assert_eq!(listed_compact.len() + usize::try_from(folded).unwrap(), commands.as_array().unwrap().len());
+    for brief in listed_compact {
+        let full = commands.as_array().unwrap().iter().find(|full| full["id"] == brief["id"]).unwrap();
+        assert_eq!(&brief["scope"], &full["scope"]);
+        assert!(brief.get("params").is_none(), "{brief}");
+        match brief.get("summary") {
+            Some(summary) => {
+                let summary = summary.as_str().unwrap();
+                assert!(brief.get("title").is_none(), "{brief}");
+                assert!(full["summary"].as_str().unwrap().starts_with(summary) && summary.ends_with('.') && !summary.contains(". "), "{brief}");
+            }
+            None => assert_eq!(brief["title"], full["title"], "{brief}"),
+        }
     }
     let about: Value = serde_json::from_str(listed["content"][1]["text"].as_str().unwrap()).unwrap();
     assert_eq!(about, without_commands(&listed));
@@ -5422,4 +5433,46 @@ fn describe_commands_marks_read_only_refusals_and_matches_describe_command() {
             }
         }
     }
+}
+
+#[test]
+fn preview_pin_table_composed_number_and_guessed_columns_over_mcp() {
+    let mut s = server();
+    let initial = body(&call(&mut s, "execute", json!({"command":"project.new","params":{}})));
+    let tsv = "Conn\tPin\tName\tBank\nA\t1\tGND\t0\nA\t2\tIO_1\t3\nB\t1\tGND\t0\n";
+
+    let auto = call(&mut s, "execute", json!({"command": "library.preview_pin_table", "params": {"text": tsv, "has_header": true}}));
+    assert_ne!(auto["isError"], true, "{auto}");
+    let auto_body = body(&auto);
+    assert_eq!(auto_body["mapping"]["unit"], Value::Null);
+    assert_eq!(
+        auto_body["guessed_columns"],
+        json!({
+            "number": {"column": 1, "header": "Pin"},
+            "name": {"column": 2, "header": "Name"},
+        })
+    );
+
+    let composed = call(
+        &mut s,
+        "execute",
+        json!({
+            "command": "library.preview_pin_table",
+            "params": {
+                "text": tsv,
+                "has_header": true,
+                "mapping": {"number": [0, 1], "number_separator": "-", "name": 2}
+            }
+        }),
+    );
+    assert_ne!(composed["isError"], true, "{composed}");
+    let composed_body = body(&composed);
+    assert_eq!(composed_body["can_accept"], true);
+    assert_eq!(composed_body["findings"], json!([]));
+    assert_eq!(composed_body["guessed_columns"], json!({}));
+    assert_eq!(composed_body["mapping"]["number"], json!([0, 1]));
+    assert_eq!(composed_body["mapping"]["number_separator"], "-");
+    assert_eq!(composed_body["rows"][0]["number"], "A-1");
+    assert_eq!(composed_body["rows"][2]["number"], "B-1");
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), initial);
 }
