@@ -462,7 +462,7 @@ fn version_gate_preserves_local_nets_and_refuses_invalid_native_fields() {
     check(&invalid, "requires board format 83");
     invalid = valid.clone();
     invalid.as_object_mut().unwrap().remove("reference_intent");
-    check(&invalid, "those formats require it");
+    check(&invalid, "formats 83 and 84 require it");
     invalid = valid.clone();
     invalid["reference_intent"] = json!({});
     check(&invalid, "must be nonempty");
@@ -546,8 +546,79 @@ fn reference_intent_carries_a_zone_island_area_limit() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), island_only, "clearing intent restores the island-only bytes");
 }
 
+/// A curved Board Outline, a zone on two copper layers with a minimum width and reference intent
+/// share format 85 and reopen byte-identically. The older reference headers refuse
+/// drawing arcs. Clearing the intent restores the curved-only bytes, and deleting
+/// the outline restores the zone's earlier format.
+#[test]
+fn reference_intent_carries_a_curved_outline_and_a_multi_layer_minimum_width_zone() {
+    let (mut s, layers, nets) = fixture();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let path = s.snapshot().unwrap().board_document_path().unwrap();
+    let format =
+        |documents: &crate::persistence::Documents| -> Value { serde_json::from_slice::<Value>(&documents[&path]).unwrap()["format"].clone() };
+    let corners = [(5_000_000, -2_000_000), (9_000_000, -2_000_000), (9_000_000, 2_000_000), (5_000_000, 2_000_000)]
+        .map(|(x_nm, y_nm)| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    edit(
+        &mut s,
+        crate::board::zones::ADD_ZONE,
+        json!({"board":board,"layers":[layers[1],layers[2]],"net":nets[0],
+        "points":corners,"options":{"connection":"solid","priority":0,"thermal_gap_nm":300_000,"spoke_width_nm":300_000,
+        "min_island_area_nm2":0,"remove_unconnected_islands":false,"min_width_nm":150_000}}),
+    );
+    let zone_only = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(format(&zone_only), "pcbcraft-board/75", "the minimum-width multi-layer zone alone keeps its own header");
+
+    let outline = s.project().unwrap().board_setup().unwrap().layers().iter().find(|layer| layer.purpose == setup::LayerPurpose::Outline).unwrap().id;
+    let arcs: Vec<Value> = [0, 1].map(|edge| json!({"edge":edge,"center":{"x_nm":10_000_000,"y_nm":0},"direction":"clockwise"})).into();
+    edit(&mut s, crate::ADD_DRAWING, json!({"layer":outline,"points":[{"x_nm":0,"y_nm":0},{"x_nm":20_000_000,"y_nm":0}],"closed":true,"arcs":arcs}));
+    let curved = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(format(&curved), "pcbcraft-board/85", "without intent the curved outline keeps its gated header");
+
+    let setup = json!(s.project().unwrap().board_setup().unwrap());
+    edit(
+        &mut s,
+        SET_BOARD_SETUP,
+        json!({"board":board,"setup":setup,
+        "reference_intent":{"plane_defaults":[{"layer":layers[3],"net":nets[1]}]}}),
+    );
+    let all = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(format(&all), "pcbcraft-board/85", "drawing arcs determine the format even with reference intent");
+    let reopened = decode_documents(&all).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), all, "the combined board reopens byte-identically");
+    let zone = &reopened.board.zones[0];
+    let mut zone_layers = vec![layers[1], layers[2]];
+    zone_layers.sort();
+    let mut reopened_layers = zone.layers.clone();
+    reopened_layers.sort();
+    assert_eq!((reopened_layers, zone.options.min_width_nm), (zone_layers, 150_000));
+    let curve = reopened.board.drawings.as_ref().unwrap().items.iter().find(|item| !item.arcs.is_empty()).unwrap();
+    assert!(curve.closed && curve.arcs.len() == 2 && curve.layer == outline);
+    assert!(!reopened.board.reference_intent.is_empty());
+
+    let relabel = |to: &str| {
+        let mut documents = all.clone();
+        let mut doc: Value = serde_json::from_slice(&documents[&path]).unwrap();
+        doc["format"] = json!(to);
+        documents.insert(path.clone(), serde_json::to_vec_pretty(&doc).unwrap());
+        decode_documents(&documents).map(drop).unwrap_err()
+    };
+    for older in ["pcbcraft-board/76", "pcbcraft-board/82", "pcbcraft-board/83", "pcbcraft-board/84"] {
+        assert!(relabel(older).contains("curved drawings require"), "{older}");
+    }
+
+    let setup = json!(reopened.board_setup().unwrap());
+    edit(&mut s, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"reference_intent":{}}));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), curved, "clearing intent restores the curved bytes");
+    let drawing = s.project().unwrap().board.drawings.as_ref().unwrap().items.iter().find(|item| !item.arcs.is_empty()).unwrap().id;
+    edit(&mut s, crate::DELETE_DRAWING, json!({"drawing":drawing}));
+    let restored = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(format(&restored), "pcbcraft-board/75", "deleting the outline restores the zone header");
+    assert_eq!(encode_documents(decode_documents(&restored).unwrap()).unwrap(), restored);
+}
+
 /// The sticky pad-override compatibility marker survives behind the reference headers: the
-/// /72 write carries it explicitly, the reopen restores it, and clearing the intent returns
+/// /73 write carries it explicitly, the reopen restores it, and clearing the intent returns
 /// the exact /60 bytes instead of falling to /59.
 #[test]
 fn pad_override_marker_survives_the_reference_headers() {
@@ -611,6 +682,11 @@ fn pad_override_marker_survives_the_reference_headers() {
 fn reference_only_setup_keeps_the_completed_fill_served() {
     let (mut s, layers, nets) = fixture();
     let board = s.project().unwrap().board_target().unwrap().board;
+    // A local net label makes the schematic require the project graph, so the reference-only
+    // apply also passes the named-graph invalidation path this regression guards.
+    let symbol = &s.project().unwrap().symbols()[0];
+    let at = symbol.pins()[symbol.unit_definition().pin_index("1").unwrap()];
+    edit(&mut s, crate::net_labels::ADD, json!({"name":"SHIELD","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
     let setup = json!(s.project().unwrap().board_setup().unwrap());
     let outline = {
         let view = s.project().unwrap().board_view(s.project().unwrap().board_target().unwrap()).unwrap();
@@ -836,6 +912,22 @@ fn surviving_uuid_requires_explicit_per_binding_reaffirmation() {
         assert_eq!(encode_documents(reverted.snapshot().unwrap()).unwrap(), before);
     }
 
+    let mut curved = Session::default();
+    curved.open_snapshot(decode_documents(&acknowledged).unwrap());
+    let outline =
+        curved.project().unwrap().board_setup().unwrap().layers().iter().find(|layer| layer.purpose == setup::LayerPurpose::Outline).unwrap().id;
+    let arcs: Vec<Value> = [0, 1].map(|edge| json!({"edge":edge,"center":{"x_nm":10_000_000,"y_nm":0},"direction":"clockwise"})).into();
+    edit(
+        &mut curved,
+        crate::ADD_DRAWING,
+        json!({"layer":outline,"points":[{"x_nm":0,"y_nm":0},{"x_nm":20_000_000,"y_nm":0}],"closed":true,"arcs":arcs}),
+    );
+    let curved_documents = encode_documents(curved.snapshot().unwrap()).unwrap();
+    let saved: Value = serde_json::from_slice(&curved_documents[&board_path]).unwrap();
+    assert_eq!(saved["format"], "pcbcraft-board/85");
+    assert_eq!(saved["reference_intent"]["reviewed_lineage"], native["reference_intent"]["reviewed_lineage"]);
+    assert_eq!(encode_documents(decode_documents(&curved_documents).unwrap()).unwrap(), curved_documents);
+
     let mut malformed = acknowledged;
     let mut invalid = native;
     invalid["reference_intent"]["reviewed_lineage"][0]["splits_seen"] = json!(2);
@@ -852,7 +944,8 @@ fn direct_branches(registry: &Registry, net: Uuid) -> Vec<Uuid> {
     registry.records.iter().filter(|row| row.lineage.iter().any(|source| source.net == Some(net))).map(|row| row.id).collect()
 }
 
-/// Historical /68 descendant-only encoding, independent of the current review implementation.
+/// The v1 descendant-only digest encoding, independent of the current review implementation;
+/// the digest version is separate from any board format number.
 fn descendant_only_digest(net: Uuid, branches: &[Uuid]) -> String {
     let mut digest = Sha256::new();
     digest.update(b"pcbcraft:reference-branches:1\0");
@@ -924,7 +1017,7 @@ fn review_cannot_cross_resolutions_of_the_same_ambiguous_split() {
     let view = left_snapshot.boards().next().unwrap();
     assert_eq!(view.reference_bindings_needing_review().count(), 0);
 
-    // Exercise the previous /68 digest in the decoder: it is not a second authoring path.
+    // Exercise the previous v1 digest in the decoder: it is not a second authoring path.
     let v1 = descendant_only_digest(net, &branches);
     let current = branch_fingerprint(&left_snapshot.net_registry, net).unwrap();
     assert_ne!(v1, current);

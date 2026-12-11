@@ -108,9 +108,16 @@ fn intersect(a: Point, b: Point, c: Point, d: Point) -> bool {
         || cd_b == 0 && between(b, c, d)
 }
 
-/// Open-ring test at a sub-nanometre sample between exact edge contacts.
-fn inside_open(points: &[Point], x: f64, y: f64) -> bool {
-    let tolerance = 1e-4;
+/// Open-ring test at a sub-nanometre sample between exact edge contacts. A sample within
+/// 1e-4 nm of an edge counts as boundary.
+pub(super) fn inside_open(points: &[Point], x: f64, y: f64) -> bool {
+    inside_open_within(points, x, y, 1e-4)
+}
+
+/// Open-ring test that treats a sample within `tolerance` nm of an edge as boundary.
+/// Arc-midpoint samples pass zero: they lie strictly inside an open arc interval, so only
+/// a point exactly on an edge is boundary there.
+pub(super) fn inside_open_within(points: &[Point], x: f64, y: f64, tolerance: f64) -> bool {
     let mut inside = false;
     for (a, b) in edges(points) {
         let (ax, ay, bx, by) = (a.x_nm as f64, a.y_nm as f64, b.x_nm as f64, b.y_nm as f64);

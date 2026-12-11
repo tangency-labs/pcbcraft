@@ -50,6 +50,15 @@ the same `"allowed": false` annotations and API/scope metadata, and reports
 unknown, headless-only or live-only IDs per entry (`{"id", "error"}`) without
 failing unrelated valid IDs.
 
+For a new design, the MCP resource `pcbcraft://guides/schematic-to-pcb` is a short
+Markdown guide from parts to a checked board: placing parts, wiring, footprint
+assignment, board setup, the board update, placement, routing and checks. Each step
+names its usual commands, and the guide ends with the `describe_commands` calls that
+fetch their parameters: as few calls as keep each reply within the 40,000-character
+list budget. The server instructions and the built-in Assistant instructions point
+agents to it. Its command IDs come from the engine catalog, and a test fails if one
+of them is renamed or removed.
+
 Projects from the previous split layout can be copied into the current format
 with `pcbcraft-cli convert SOURCE DESTINATION` before starting MCP. A `.pc`
 destination creates a ZIP; other destinations create a new working folder. See
@@ -671,3 +680,11 @@ pcbcraft-cli timing-summary mcp-timing.jsonl
 - [Generate fabrication files and review a ZIP](manufacturing/fabrication-mcp.md)
 - [Check a fabrication package's connectivity against the schematic](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic)
 - [Generate BOM and placement files](manufacturing/bom-and-placement.md)
+
+`pcb.add_drawing` and `pcb.set_drawing` accept `arcs`, an optional array of
+exact circular-arc edges with `edge`, `center` and `direction`. MCP rejects
+repeated `arcs` arguments and repeated members of an arc or its center, in both
+single requests and JSON-RPC batches. A closed path
+without arcs needs at least three vertices; a closed curved path needs at least
+two. `pcb.export_fabrication` refuses boards containing curved drawings rather
+than exporting straight chords.

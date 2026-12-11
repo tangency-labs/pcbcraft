@@ -412,7 +412,7 @@ impl IntentV1 {
     }
 
     /// Return the local net UUID referenced by an authored working voltage, if any.
-    pub(super) fn referenced_net(&self) -> Option<Uuid> {
+    pub(crate) fn referenced_net(&self) -> Option<Uuid> {
         match self.reference()? {
             Reference::Net { net } => Some(net),
             Reference::Earth {} => None,

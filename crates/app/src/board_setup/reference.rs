@@ -1,11 +1,13 @@
 //! Board-local reference-intent drafts and review of an ordinary whole-board zone.
-use super::{Candidate, Edit, PcbApp, Ui, form, json};
+use super::{Candidate, Context, Edit, PcbApp, Ui, form, json, properties, units};
 use pcbcraft_chrome::{automation, controls, shell};
 use pcbcraft_engine::board::{
+    plane_zone::{APPLY_PLANE_ZONE, PREVIEW_PLANE_ZONE, PlaneZoneReview},
     reference_intent::{
         PlaneDefault, ReferenceBinding, ReferenceBindingState, ReferenceIntent, ReferenceProfile, ReferenceSide, ReferenceTarget, SignalReferences,
     },
     view::BoardView,
+    zones::{Connection, Options},
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,11 +77,19 @@ impl ProfileDraft {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Tab {
+    #[default]
+    Profiles,
+    Generate,
+}
+
 /// Static inputs for the addressed board at the form's revision. Net inspection can be
 /// expensive, so capture it lazily on this page and never rerun it from paint.
 #[derive(Debug)]
 struct BoardChoices {
     nets: Result<Choices, String>,
+    saved_defaults: Choices,
     needs_review: BTreeMap<ReferenceBinding, (ReferenceTarget, ReferenceBindingState)>,
 }
 
@@ -101,6 +111,16 @@ impl BoardChoices {
                 .reference_bindings_needing_review()
                 .filter_map(|(binding, state)| Some((binding, (intent.binding_target(binding)?, state))))
                 .collect(),
+            saved_defaults: board
+                .setup()
+                .into_iter()
+                .flat_map(|setup| {
+                    setup.copper_stack().filter_map(move |stratum| {
+                        intent.plane_default(stratum.layer)?;
+                        setup.layers().iter().find(|layer| layer.id == stratum.layer).map(|layer| (layer.id, layer.name.clone()))
+                    })
+                })
+                .collect(),
         }
     }
 }
@@ -112,8 +132,10 @@ pub(super) struct Draft {
     profiles: Vec<ProfileDraft>,
     choices: Option<BoardChoices>,
     reaffirmed: BTreeSet<ReferenceBinding>,
+    tab: Tab,
     profile: Option<Uuid>,
     signal_layer: Option<Uuid>,
+    generation: Generation,
 }
 
 impl Draft {
@@ -204,31 +226,59 @@ impl Draft {
         }
     }
 
-    /// Even a same-form edit clears the prior review; revision authority is never extended.
-    pub(super) fn context_changed(&mut self) {
+    /// Even a same-form edit clears the prior generation review; revision authority for its
+    /// acceptance is never extended. A staged reaffirmation survives an unrelated edit while
+    /// its binding still needs review — the engine revalidates it against the current branch
+    /// resolution on Apply — and is dropped once the binding no longer needs one.
+    pub(super) fn context_changed(&mut self, board: BoardView<'_>) {
         self.choices = None;
-        self.reaffirmed.clear();
+        self.reaffirmed.retain(|binding| board.reference_binding_state(*binding).is_some_and(|state| state != ReferenceBindingState::Ready));
+        self.generation.option_input_pending = false;
+        self.generation.reset_option_input = true;
+        self.invalidate_review();
+    }
+
+    /// Keep an expired form inspectable, but remove its ability to accept the old preview.
+    pub(super) fn invalidate_review(&mut self) {
+        self.generation.review = None;
     }
 }
 
+#[derive(Debug, Default)]
+struct Generation {
+    layer: Option<Uuid>,
+    net: Option<Uuid>,
+    review: Option<PlaneZoneReview>,
+    notice: Option<String>,
+    options: Options,
+    option_input_pending: bool,
+    reset_option_input: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Action {
+    Preview,
+    Create,
+}
+
 impl Edit {
-    /// Present the disposable intent draft from saved defaults. Browse and edit controls do
-    /// not call setup or change a physical zone.
-    pub(super) fn references(&mut self, ui: &mut Ui, board: Option<BoardView<'_>>, valid: bool) {
+    /// Present the disposable intent draft and a separate command-backed generator from saved
+    /// defaults. Browse and edit controls do not call setup or change a physical zone.
+    pub(super) fn references(&mut self, ui: &mut Ui, board: Option<BoardView<'_>>, valid: bool) -> Option<Action> {
         form::heading(ui, "Reference planes");
         if self.initializing || self.board.is_none() {
             ui.label("Apply the physical stackup before configuring reference planes.");
-            return;
+            return None;
         }
         let board = board.filter(|_| valid);
         if let Some(board) = board {
             self.reference.choices.get_or_insert_with(|| BoardChoices::capture(board));
         }
         let draft = &mut self.reference;
-        let Some(choices) = &draft.choices else { return };
+        let Some(choices) = &draft.choices else { return None };
         let nets = match &choices.nets {
             Ok(nets) => {
-                if nets.is_empty() {
+                if nets.is_empty() && draft.tab != Tab::Generate {
                     ui.label("No active registered nets. A net can be registered with nets.promote or by assigning it to an ordinary copper zone.");
                 }
                 nets.as_slice()
@@ -238,24 +288,37 @@ impl Edit {
                 &[]
             }
         };
-        ui.add_enabled_ui(valid, |ui| {
-            let layers = copper_choices(&self.candidate);
-            if let Err(error) = profiles(ui, &layers, nets, &mut draft.profiles, &mut draft.profile, &mut draft.signal_layer) {
-                self.error = Some(error);
-            }
-            if let (Some(profile), Some(signal_layer)) = (draft.profile, draft.signal_layer) {
-                for (side, label) in [(ReferenceSide::Above, "Above"), (ReferenceSide::Below, "Below")] {
-                    let binding = ReferenceBinding::ProfileSide { profile, signal_layer, side };
-                    let target = Draft::profile_target(&draft.profiles, profile, signal_layer, side);
-                    Draft::binding_review(
-                        ui,
-                        choices,
-                        &mut draft.reaffirmed,
-                        binding,
-                        target,
-                        (label, &format!("{HANDLE}:profile:{profile}:{signal_layer}:{}:reaffirm", side.as_str())),
-                    );
+        properties::named_tabs(
+            ui,
+            &mut draft.tab,
+            &[(Tab::Profiles, "profiles", "Reference profiles"), (Tab::Generate, "generate", "Create zone")],
+            &format!("{HANDLE}:tab"),
+        );
+        ui.add_enabled_ui(valid, |ui| match draft.tab {
+            Tab::Profiles => {
+                let layers = copper_choices(&self.candidate);
+                if let Err(error) = profiles(ui, &layers, nets, &mut draft.profiles, &mut draft.profile, &mut draft.signal_layer) {
+                    self.error = Some(error);
                 }
+                if let (Some(profile), Some(signal_layer)) = (draft.profile, draft.signal_layer) {
+                    for (side, label) in [(ReferenceSide::Above, "Above"), (ReferenceSide::Below, "Below")] {
+                        let binding = ReferenceBinding::ProfileSide { profile, signal_layer, side };
+                        let target = Draft::profile_target(&draft.profiles, profile, signal_layer, side);
+                        Draft::binding_review(
+                            ui,
+                            choices,
+                            &mut draft.reaffirmed,
+                            binding,
+                            target,
+                            (label, &format!("{HANDLE}:profile:{profile}:{signal_layer}:{}:reaffirm", side.as_str())),
+                        );
+                    }
+                }
+                None
+            }
+            Tab::Generate => {
+                let layers = copper_choices(&self.candidate);
+                draft.generation.show(ui, choices, &layers, &draft.original, nets, (self.unit, self.source.revision), self.profile_ticket.is_none())
             }
         })
         .inner
@@ -422,5 +485,200 @@ fn reference_side(ui: &mut Ui, side: &str, key: &str, copper: &[(Uuid, String)],
     });
 }
 
+impl Generation {
+    /// Layers and nets are offered directly; a saved default only prefills the selection. This
+    /// shortcut creates zones on layers without authored zones and can confirm an exact match
+    /// without editing. It does not consume setup drafts.
+    #[allow(clippy::too_many_arguments)]
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        choices: &BoardChoices,
+        copper: &[(Uuid, String)],
+        intent: &ReferenceIntent,
+        nets: &[(Uuid, String)],
+        (unit, revision): (units::Unit, u64),
+        available: bool,
+    ) -> Option<Action> {
+        let saved = &choices.saved_defaults;
+        ui.label(
+            "Pick a copper layer and a plane net to preview a whole-board zone. This shortcut only creates a zone on a layer without existing zones.",
+        );
+        ui.label("Unapplied changes in Board setup are not used.");
+        form::card(ui, |ui| {
+            let before = self.layer;
+            if self.layer.is_none_or(|id| choice_label(copper, id).is_none()) {
+                // Prefer a layer that already carries a default; any copper layer is otherwise
+                // a valid target because the net is chosen directly.
+                self.layer = saved.first().map(|(id, _)| *id).or_else(|| copper.first().map(|(id, _)| *id));
+            }
+            choice(ui, "Plane layer", &format!("{HANDLE}:generate:layer"), &mut self.layer, copper, "No copper layers", false);
+            if self.layer != before {
+                self.review = None;
+                self.notice = None;
+                self.net = None;
+                self.options = Options::default();
+                self.option_input_pending = false;
+                self.reset_option_input = true;
+            }
+            // A ready saved default prefills the net; any other saved default needs review and
+            // is offered only as a label, never as the selection.
+            let default_net = self.layer.and_then(|layer| intent.plane_default(layer)).filter(|&net| choice_label(nets, net).is_some());
+            let needs_review = self.layer.is_some_and(|layer| choices.needs_review.contains_key(&ReferenceBinding::PlaneDefault { layer }));
+            if self.net.is_none() {
+                self.net = (!needs_review).then_some(()).and(default_net);
+            }
+            let net_before = self.net;
+            choice(ui, "Plane net", &format!("{HANDLE}:generate:net"), &mut self.net, nets, "Choose a net…", false);
+            // A changed net invalidates the reviewed plan exactly like a changed layer: clear
+            // the preview and its notice at once so Create can never submit a stale acceptance.
+            if self.net != net_before && net_before.is_some() {
+                self.review = None;
+                self.notice = None;
+                self.options = Options::default();
+                self.option_input_pending = false;
+                self.reset_option_input = true;
+            }
+            if needs_review {
+                ui.label("The saved default needs review. Choose a net above to generate anyway, or reaffirm it via the reference review commands.");
+            }
+            if let Some(layer) = self.layer {
+                let key = format!("{HANDLE}:generate:options");
+                let before = self.options.clone();
+                controls::named_collapsing(ui, "plane_zone_options", "Zone settings", false, None, key.clone(), |ui| {
+                    ui.push_id(layer, |ui| {
+                        if std::mem::take(&mut self.reset_option_input) {
+                            crate::board_zones::discard_options_input(ui, &key);
+                        }
+                        self.option_input_pending = crate::board_zones::edit_options(ui, &mut self.options, &key, unit, (revision, true));
+                    });
+                });
+                if self.option_input_pending || self.options != before {
+                    self.review = None;
+                    self.notice = None;
+                }
+                if self.option_input_pending {
+                    ui.label(shell::dim("Finish or cancel the input in Zone settings before previewing."));
+                }
+            }
+            let mut action = None;
+            if controls::named_button(
+                ui,
+                available && self.layer.is_some() && self.net.is_some() && !self.option_input_pending,
+                "Preview whole-board zone",
+                format!("{HANDLE}:generate:preview"),
+            )
+            .clicked()
+            {
+                action = Some(Action::Preview);
+            }
+            if let Some(review) = &self.review {
+                show_review(ui, review, unit);
+                let label = if review.plan.existing_zone.is_some() { "Confirm existing zone" } else { "Create plane zone" };
+                ui.horizontal_wrapped(|ui| {
+                    if controls::named_button(ui, available, label, format!("{HANDLE}:generate:create")).clicked() {
+                        action = Some(Action::Create);
+                    }
+                    if controls::named_button(ui, true, "Discard zone preview", format!("{HANDLE}:generate:discard")).clicked() {
+                        self.review = None;
+                    }
+                });
+            }
+            if let Some(notice) = &self.notice {
+                ui.label(notice);
+            }
+            action
+        })
+    }
+}
+
 /// Show the exact envelope and standard zone settings; preview is not a fill or SI finding.
-impl PcbApp {}
+fn show_review(ui: &mut Ui, review: &PlaneZoneReview, unit: units::Unit) {
+    let plan = &review.plan;
+    properties::section(ui, "Zone preview");
+    // Engine review points 0 and 2 are opposite corners of the canonical rectangle.
+    let [lower, _, upper, _] = plan.points;
+    let length = |nm| units::label(nm, unit);
+    ui.label(format!("Envelope: X {} to {}, Y {} to {}", length(lower.x_nm), length(upper.x_nm), length(lower.y_nm), length(upper.y_nm)))
+        .on_hover_text(format!("Exact envelope: X {} to {} nm, Y {} to {} nm", lower.x_nm, upper.x_nm, lower.y_nm, upper.y_nm));
+    let settings = &plan.options;
+    let connection = match settings.connection {
+        Connection::Thermal => "Thermal",
+        Connection::Solid => "Solid",
+        Connection::None => "None",
+    };
+    let exact = |nm| units::edit_label(nm, unit);
+    let clearance = settings.clearance_nm.map_or_else(|| "board rules".to_owned(), exact);
+    ui.label(format!("Priority {} · {connection} connection · Clearance: {clearance}", settings.priority));
+    ui.label(format!("Thermal gap: {} · Spoke width: {}", exact(settings.thermal_gap_nm), exact(settings.spoke_width_nm)));
+    ui.label(if settings.remove_unconnected_islands { "Unconnected islands: Remove" } else { "Unconnected islands: Keep" });
+    if settings.min_island_area_nm2 > 0 {
+        ui.label(format!("Minimum island area: {} nm²", settings.min_island_area_nm2));
+    }
+    if let Some(zone) = plan.existing_zone {
+        ui.label(format!("Zone {zone} already matches this preview. Confirming it will not edit the board."));
+    } else {
+        ui.label("Creates one ordinary editable zone. Its fixed outline will not follow future board-outline changes. Normal pouring clips copper to the board and cutouts.");
+    }
+}
+
+impl PcbApp {
+    /// Submit only the visible review from this modal's board, revision and selected layer. An
+    /// error clears the prior review, not other drafts. Only a committed Create rebinds
+    /// the modal and invalidates revision-bound choices; confirming an existing zone does not.
+    pub(super) fn reference_action(&mut self, ctx: &Context, edit: &mut Edit, action: Action) {
+        let Some(board) = edit.board else { return };
+        let generation = &mut edit.reference.generation;
+        let Some(layer) = generation.layer else { return };
+        let Some(net) = generation.net else { return };
+        let mut params = json!({"board":board.board,"expected_revision":edit.source.revision,"layer":layer,"net":net});
+        generation.notice = None;
+        edit.error = match action {
+            Action::Preview => {
+                generation.review = None;
+                params["options"] = json!(generation.options);
+                match self.session.execute(PREVIEW_PLANE_ZONE, &params).map_err(|error| error.to_string()).and_then(|result| {
+                    serde_json::from_value::<PlaneZoneReview>(result).map_err(|error| format!("Could not read zone review: {error}"))
+                }) {
+                    Ok(review) => {
+                        generation.review = Some(review);
+                        None
+                    }
+                    Err(error) => Some(error),
+                }
+            }
+            Action::Create => {
+                let Some(review) = generation.review.take().filter(|review| {
+                    review.board == board.board
+                        && review.expected_revision == edit.source.revision
+                        && review.plan.layer == layer
+                        && review.plan.net == net
+                        && review.plan.options == generation.options
+                        && !generation.option_input_pending
+                }) else {
+                    return;
+                };
+                params["acceptance"] = Value::String(review.acceptance);
+                params["options"] = json!(review.plan.options);
+                self.run(APPLY_PLANE_ZONE, &params);
+                if let Some(error) = self.message.take() {
+                    Some(error)
+                } else {
+                    let changed = self.session.revision() != edit.source.revision;
+                    self.refresh_setup_rule_context(edit);
+                    edit.reference.generation.notice = Some(
+                        if changed {
+                            "Zone outline created. Use the normal Pour copper controls to inspect the fill."
+                        } else {
+                            "The reviewed zone already exists. No change made."
+                        }
+                        .into(),
+                    );
+                    self.repaint_editors(ctx);
+                    return;
+                }
+            }
+        };
+        ctx.request_repaint();
+    }
+}

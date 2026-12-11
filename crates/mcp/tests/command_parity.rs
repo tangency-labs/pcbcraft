@@ -429,6 +429,28 @@ fn schematic_cases(coverage: &mut Coverage) {
     let sheet = &state["project"]["sheets"][0]["id"];
     let label = &state["project"]["schematic"]["net_labels"][0]["id"];
     let wire = &state["project"]["schematic"]["wires"][0]["id"];
+    let library_key = |session: &mut Session, kind: &str, id: &str| {
+        let items = session.execute("library.search", &json!({"kind":kind,"query":id})).unwrap();
+        let key = &items.as_array().unwrap().iter().find(|item| item["key"]["id"] == id).unwrap()["key"];
+        json!({"library":key["library"],"id":key["id"],"revision":key["revision"]})
+    };
+    let review_part = json!({
+        "format": "pcbcraft-part/2",
+        "library": "parity-check",
+        "id": "resistor-parity",
+        "revision": 1,
+        "name": "Parity resistor",
+        "license": "MIT OR Apache-2.0",
+        "source": {"kind": "original", "reference": "Parity fixture", "locator": "resistor-parity"},
+        "symbol": library_key(&mut s, "symbol", "resistor"),
+        "packages": {
+            "0402": {
+                "name": "0402",
+                "footprint": library_key(&mut s, "footprint", "resistor-0402"),
+                "mapping": {"1": ["1"], "2": ["2"]}
+            }
+        }
+    });
     seed(&mut s, "schematic.draw_bus", json!({"points":[{"x_nm":0,"y_nm":-25_400_000},{"x_nm":25_400_000,"y_nm":-25_400_000}]}));
     let buses = seed(&mut s, "schematic.place_bus_entry", json!({"x_nm":2_540_000,"y_nm":-25_400_000,"direction":"down_right"}));
     let bus = buses["project"]["schematic"]["buses"][0]["id"].clone();
@@ -460,6 +482,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("library.check_land_pattern_deviation", Payload("report"), land_pattern_check),
             ("library.list_sources", Read, json!({})),
             ("library.parse_quantity", Read, json!({"quantity":"resistance","value":"100 mΩ"})),
+            ("library.review_package_map", Payload("packages"), json!({"record":review_part,"package":"0402"})),
             ("library.search", Read, json!({"kind":"symbol","query":"resistor"})),
             (
                 "net_classes.create",
@@ -611,6 +634,20 @@ fn hierarchy_cases(coverage: &mut Coverage) {
         ("schematic.resize_sheet", Edit, json!({"sheet":parent,"id":block,"x_nm":-1_270_000,"y_nm":-2_540_000,"width_nm":30_480_000,"height_nm":20_320_000,"expected_revision":null})),
         ("sheet.delete", CaptureEdit, json!({"sheet":child,"expected_revision":null})),
     ]);
+    let mut merge = Session::default();
+    merge.execute("project.new", &json!({})).unwrap();
+    let a = seed(&mut merge, "schematic.place_resistor", json!({"x_nm":0,"y_nm":0}))["project"]["schematic"]["symbols"][0]["id"].clone();
+    let b = seed(&mut merge, "schematic.place_resistor", json!({"x_nm":50_800_000,"y_nm":0}))["project"]["schematic"]["symbols"][1]["id"].clone();
+    seed(&mut merge, "schematic.connect_pins", json!({"from":{"symbol":a,"terminal":"2"},"to":{"symbol":b,"terminal":"1"}}));
+    let split = seed(&mut merge, "schematic.split_sheet", json!({"items":{"symbols":[a],"wires":[]},"name":"Split"}));
+    let split_sheet = split["project"]["sheets"].as_array().unwrap().iter().find(|s| s["name"] == "Split").unwrap()["id"].clone();
+    coverage.run(
+        &merge,
+        &[
+            ("schematic.merge_sheet", Edit, json!({"sheet":split_sheet,"expected_revision":null})),
+            ("schematic.preview_merge_sheet", Payload("merge_preview"), json!({"sheet":split_sheet,"expected_revision":null})),
+        ],
+    );
 }
 
 /// Use the same small board and the same populated stack for both dispatchers.
@@ -943,7 +980,7 @@ fn arc_cases(coverage: &mut Coverage) {
 // unavailable. Keep the reasons attached to the IDs so gaps cannot go unreported.
 const EXCLUSIONS: &[(&str, &[&str])] = &[
     (
-        "desktop defers these commands through the copper edit or design check workers; this harness does not compare those paths",
+        "desktop defers these commands through the copper edit, design check or reference check workers; this harness does not compare those paths",
         &[
             "pcb.add_tracks",
             "pcb.add_via",
@@ -965,6 +1002,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "project.new",
             "nets.promote",
             "pcb.add_zone",
+            "pcb.apply_plane_zone",
             "pcb.create_board",
             "pcb.initialize_board_setup",
             "pcb.initialize_update_baseline",
@@ -994,12 +1032,14 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.cancel_update",
             "pcb.preview_assembly_profile",
             "pcb.preview_board_setup",
+            "pcb.preview_plane_zone",
             "pcb.preview_update",
         ],
     ),
     (
         "no synthetic native library documents, pinned part or publication candidate supplied to these adapters",
         &[
+            "library.compare_parts",
             "library.load_source",
             "library.prepare_model_import",
             "library.prepare_part_publication",

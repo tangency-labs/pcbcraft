@@ -454,7 +454,7 @@ mod live {
                                 "required": ["net_ties", "jumper_groups"]
                             }
                         }],
-                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; resize_rectangle object/min/max resizes one rectangle and moves the symbol pins whose lead ends on a side that moves, by that side's change, unless optional shape_only is true; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; metadata name/license/source/reference_prefix/default_value with optional symbol_settings, footprint_reference and assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults; otherwise an object with optional position {x_nm,y_nm} (each within ±100 mm), rotation in whole degrees 0-359 and size {height_nm,stroke_width_nm} with a height up to 10 mm and a stroke up to half of it; this edit form differs from the published footprint record, which omits empty settings); set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas; set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing; undo/redo. Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
+                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; resize_rectangle object/min/max resizes one rectangle and moves the symbol pins whose lead ends on a side that moves, by that side's change, unless optional shape_only is true; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; metadata name/license/source/reference_prefix/default_value with optional symbol_settings, footprint_reference, courtyard_required (footprints only) and assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults; otherwise an object with optional position {x_nm,y_nm} (each within ±100 mm), rotation in whole degrees 0-359 and size {height_nm,stroke_width_nm} with a height up to 10 mm and a stroke up to half of it; this edit form differs from the published footprint record, which omits empty settings); set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas; set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing/discard_height_bands (replacing keeps the one height band the replaced courtyards share; different bands are refused unless discard_height_bands is true); undo/redo. Courtyard outline/artwork primitives accept optional height_min_nm/height_max_nm (integral nm in 0..=100_000_000, min <= max, canonicalized to integer). Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
                     })
                 }
                 Self::View | Self::Window | Self::Arrangement | Self::LibraryDocument | Self::LibraryRevision | Self::LibraryPrimitive => {
@@ -3053,6 +3053,57 @@ mod live {
             );
             assert!(Kind::LibraryAction.validate(&json!({"operation": "generate_courtyard"})).is_err());
             assert!(Kind::LibraryAction.validate(&json!({"operation": "generate_courtyard", "clearance_nm": 250_000})).is_ok());
+        }
+
+        /// Discovery for `app.library_edit` documents `courtyard_required` on `metadata` and
+        /// optional courtyard `height_min_nm`/`height_max_nm` bounds, while `Kind::LibraryAction`
+        /// aligns integral JSON numbers with Draft 2020-12 integer semantics and rejects
+        /// fractional or string heights.
+        #[test]
+        fn library_edit_discovery_documents_courtyard_height_and_requirement_fields() {
+            let described = window_catalog().into_iter().find(|entry| entry["id"] == "app.library_edit").expect("app.library_edit in catalog");
+            let description = described["params"]["properties"]["action"]["description"].as_str().expect("action description");
+            assert!(description.contains("courtyard_required"), "missing courtyard_required in description: {description}");
+            assert!(
+                description.contains("height_min_nm/height_max_nm") && description.contains("0..=100_000_000"),
+                "missing courtyard height bounds in description: {description}"
+            );
+            assert!(
+                Kind::LibraryAction
+                    .validate(&json!({
+                        "operation": "metadata",
+                        "name": "R",
+                        "license": "MIT",
+                        "source": "Original user-authored definition",
+                        "reference_prefix": "R",
+                        "default_value": "10k",
+                        "courtyard_required": true
+                    }))
+                    .is_ok()
+            );
+            let replace_outline = |min: Value, max: Value| {
+                json!({
+                    "operation": "replace",
+                    "object": 3,
+                    "primitive": {
+                        "type": "outline",
+                        "graphic": {
+                            "purpose": "courtyard",
+                            "center": {"x_nm": 0, "y_nm": 0},
+                            "width_nm": 2_000_000,
+                            "height_nm": 1_000_000,
+                            "rotation": 0,
+                            "height_min_nm": min,
+                            "height_max_nm": max
+                        }
+                    }
+                })
+            };
+            assert!(Kind::LibraryAction.validate(&replace_outline(json!(1_000_000), json!(2_000_000))).is_ok());
+            assert!(Kind::LibraryAction.validate(&replace_outline(json!(1_000_000.0), json!(null))).is_ok());
+            assert!(Kind::LibraryAction.validate(&replace_outline(json!(0.0), json!(100_000_000.0))).is_ok());
+            assert!(Kind::LibraryAction.validate(&replace_outline(json!(1_000_000.5), json!(null))).is_err());
+            assert!(Kind::LibraryAction.validate(&replace_outline(json!("1000000"), json!(null))).is_err());
         }
 
         /// Discovery documents the metadata `assembly_label` edit, and live validation decodes it as

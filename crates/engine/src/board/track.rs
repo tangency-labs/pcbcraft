@@ -82,6 +82,7 @@ pub(crate) mod chains;
 pub mod fanout;
 pub use fanout::FANOUT_PADS;
 mod locks;
+mod loops;
 mod merge;
 mod net_join;
 pub mod preparation;
@@ -148,10 +149,13 @@ pub(crate) fn dragged_span(track: &Track, points: &[Point]) -> usize {
 }
 
 pub(crate) use locks::protect_locked;
+pub use loops::LoopRemovalReport;
 #[cfg(test)]
 mod capacity_tests;
 #[cfg(test)]
 mod lock_tests;
+#[cfg(test)]
+mod loop_tests;
 #[cfg(test)]
 mod merge_tests;
 
@@ -1995,6 +1999,28 @@ impl Session {
         let created = prepared.take_created();
         self.commit_copper_edit(prepared)?;
         Ok(created)
+    }
+
+    /// Run `pcb.add_tracks` through the shared copper-preparation pipeline and return its
+    /// loop-removal diff (and revision), plus the created track and via IDs when published.
+    /// On a dry run, nothing changes and undo is untouched.
+    pub(crate) fn add_tracks_with_report(&mut self, params: &Value) -> Result<Value, CommandError> {
+        let mut job = self.prepare_copper_edit(ADD_TRACKS, params)?;
+        while !job.step(usize::MAX) {}
+        let mut prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("copper preparation returned no result".into()))?;
+        let board = prepared.source().target().board;
+        let dry_run = prepared.dry_run();
+        let report = prepared.loop_removal().map(|report| report.report(board, dry_run));
+        let created = prepared.take_created();
+        self.commit_copper_edit(prepared)?;
+        let mut result = match report {
+            Some(report) => json!({"revision": self.revision(), "loop_removal": report}),
+            None => json!({"revision": self.revision()}),
+        };
+        if let (Some(created), Some(fields)) = (created, result.as_object_mut()) {
+            fields.extend(created.report());
+        }
+        Ok(result)
     }
 }
 
