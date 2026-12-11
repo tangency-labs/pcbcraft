@@ -80,7 +80,6 @@ impl ProfileDraft {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum Tab {
     #[default]
-    Defaults,
     Profiles,
     Generate,
 }
@@ -130,12 +129,10 @@ impl BoardChoices {
 #[derive(Debug, Default)]
 pub(super) struct Draft {
     original: ReferenceIntent,
-    defaults: BTreeMap<Uuid, Uuid>,
     profiles: Vec<ProfileDraft>,
     choices: Option<BoardChoices>,
     reaffirmed: BTreeSet<ReferenceBinding>,
     tab: Tab,
-    default_layer: Option<Uuid>,
     profile: Option<Uuid>,
     signal_layer: Option<Uuid>,
     generation: Generation,
@@ -144,24 +141,32 @@ pub(super) struct Draft {
 impl Draft {
     /// Capture only saved intent while the modal opens; ordinary setup pages need no net graph.
     pub(super) fn new(original: ReferenceIntent) -> Self {
-        let defaults = original.plane_defaults().iter().map(|row| (row.layer, row.net)).collect();
         let profiles = original.profiles().iter().cloned().map(ProfileDraft::from).collect();
-        Self { original, defaults, profiles, ..Self::default() }
+        Self { original, profiles, ..Self::default() }
     }
 
     /// Supply an explicit replacement only when the canonical candidate differs. An empty
     /// replacement clears intent. Leaving it omitted protects the normal preserve behavior.
-    pub(super) fn replacement(&self) -> Result<Option<ReferenceIntent>, String> {
-        let defaults = self.defaults.iter().map(|(&layer, &net)| PlaneDefault { layer, net }).collect();
+    /// Saved plane defaults ride along unchanged except one naming a layer the candidate
+    /// stackup no longer carries: the panel cannot reassign it, so it drops with the layer.
+    pub(super) fn replacement(&self, candidate: &Candidate) -> Result<Option<ReferenceIntent>, String> {
+        let copper: Vec<_> = copper_choices(candidate).iter().map(|(id, _)| *id).collect();
+        let defaults = self
+            .original
+            .plane_defaults()
+            .iter()
+            .filter(|row| copper.contains(&row.layer))
+            .map(|row| PlaneDefault { layer: row.layer, net: row.net })
+            .collect();
         let profiles = self.profiles.iter().map(ProfileDraft::value).collect::<Result<_, _>>()?;
-        let candidate = ReferenceIntent::new(defaults, profiles)?;
-        Ok((candidate != self.original).then_some(candidate))
+        let rebuilt = ReferenceIntent::new(defaults, profiles)?;
+        Ok((rebuilt != self.original).then_some(rebuilt))
     }
 
     /// Include only deliberately staged, unchanged saved targets in the engine request. Changed
     /// targets are validated and attested by the engine as new bindings, not reaffirmations.
-    pub(super) fn write_params(&self, params: &mut Value) -> Result<(), String> {
-        let replacement = self.replacement()?;
+    pub(super) fn write_params(&self, candidate: &Candidate, params: &mut Value) -> Result<(), String> {
+        let replacement = self.replacement(candidate)?;
         let candidate = replacement.as_ref().unwrap_or(&self.original);
         let reaffirmed: Vec<_> = self
             .reaffirmed
@@ -285,34 +290,10 @@ impl Edit {
         properties::named_tabs(
             ui,
             &mut draft.tab,
-            &[
-                (Tab::Defaults, "defaults", "Plane defaults"),
-                (Tab::Profiles, "profiles", "Reference profiles"),
-                (Tab::Generate, "generate", "Create zone"),
-            ],
+            &[(Tab::Profiles, "profiles", "Reference profiles"), (Tab::Generate, "generate", "Create zone")],
             &format!("{HANDLE}:tab"),
         );
         ui.add_enabled_ui(valid, |ui| match draft.tab {
-            Tab::Defaults => {
-                let layers = copper_choices(&self.candidate);
-                defaults(ui, &layers, nets, &mut draft.default_layer, &mut draft.defaults);
-                if let Some(layer) = draft.default_layer {
-                    let binding = ReferenceBinding::PlaneDefault { layer };
-                    let target = draft.defaults.get(&layer).copied().map(|net| ReferenceTarget { layer, net });
-                    if let (Some(board), Some(target)) = (board, target) {
-                        show_existing_zone_difference(ui, board, target);
-                    }
-                    Draft::binding_review(
-                        ui,
-                        choices,
-                        &mut draft.reaffirmed,
-                        binding,
-                        target,
-                        ("Default", &format!("{HANDLE}:default:{layer}:reaffirm")),
-                    );
-                }
-                None
-            }
             Tab::Profiles => {
                 let layers = copper_choices(&self.candidate);
                 if let Err(error) = profiles(ui, &layers, nets, &mut draft.profiles, &mut draft.profile, &mut draft.signal_layer) {
@@ -339,21 +320,6 @@ impl Edit {
             }
         })
         .inner
-    }
-}
-
-/// Describe authored net differences for the selected draft. This advisory neither reads pour
-/// results nor predicts whether the shared plane-zone generator will accept the layer.
-fn show_existing_zone_difference(ui: &mut Ui, board: BoardView<'_>, target: ReferenceTarget) {
-    let count = board.plane_default_zone_differences(target).count();
-    if count != 0 {
-        let summary = if count == 1 {
-            "1 authored zone on this layer assigns a different net.".to_owned()
-        } else {
-            format!("{count} authored zones on this layer assign different nets from the default.")
-        };
-        controls::warning(ui, &format!("{HANDLE}:default:zone_difference"), &summary);
-        ui.label("Saving the default does not change existing zones.");
     }
 }
 
@@ -409,32 +375,6 @@ fn with_retired_layers(layers: &[(Uuid, String)], old: impl Iterator<Item = Uuid
     let mut result = layers.to_vec();
     result.extend(old.filter(|id| choice_label(layers, *id).is_none()).map(|id| (id, format!("Removed layer · {id}"))));
     result
-}
-
-/// Default net editing never edits any profile, zone or net assignment elsewhere.
-fn defaults(ui: &mut Ui, copper: &[(Uuid, String)], nets: &[(Uuid, String)], layer: &mut Option<Uuid>, defaults: &mut BTreeMap<Uuid, Uuid>) {
-    ui.label("Assign a default net to a copper layer. This does not create copper or change reference profiles. Apply board setup to save it.");
-    form::card(ui, |ui| {
-        let layers = with_retired_layers(copper, defaults.keys().copied());
-        if layer.is_none_or(|id| choice_label(&layers, id).is_none()) {
-            *layer = layers.first().map(|(id, _)| *id);
-        }
-        choice(ui, "Plane layer", &format!("{HANDLE}:default:layer"), layer, &layers, "Choose a layer…", false);
-        if let Some(layer) = *layer {
-            let previous = defaults.get(&layer).copied();
-            let mut net = previous;
-            // A removed physical layer can only be cleared, not assigned another net.
-            let candidates = if choice_label(copper, layer).is_some() { nets } else { &[] };
-            choice(ui, "Default net", &format!("{HANDLE}:default:{layer}:net"), &mut net, candidates, "None", true);
-            if net != previous {
-                if let Some(net) = net {
-                    defaults.insert(layer, net);
-                } else {
-                    defaults.remove(&layer);
-                }
-            }
-        }
-    });
 }
 
 /// Select a named board-local profile by UUID; create/rename/remove stay in the setup draft.
