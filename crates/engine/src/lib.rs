@@ -1780,6 +1780,8 @@ impl Command {
     /// commands gain an optional `sheet`. Connected reshape flags describe which drag mode accepts them.
     /// `schematic.set_no_connect` and `pcb.check_reference_copper` publish a top-level `oneOf`
     /// so exactly one of their exclusive inputs is given, the same rule their handlers enforce.
+    /// `library.review_package_map` publishes a top-level `oneOf` of its two input forms: `record`
+    /// alone, or the full catalog reference alone.
     pub fn to_json(&self) -> Value {
         json!({"id": self.id, "title": self.title, "summary": self.summary, "params": self.parameter_schema(None)})
     }
@@ -1832,6 +1834,13 @@ impl Command {
         }
         if self.id == no_connect::SET {
             schema["oneOf"] = json!([{"required":["target"]}, {"required":["targets"]}]);
+        }
+        if self.id == library::sources::REVIEW_PACKAGE_MAP {
+            // A draft `record` alone, or the full catalog reference alone; `package` is optional in both.
+            schema["oneOf"] = json!([
+                {"required":["record"], "not":{"anyOf":[{"required":["library"]}, {"required":["definition"]}, {"required":["definition_revision"]}]}},
+                {"required":["library", "definition", "definition_revision"], "not":{"required":["record"]}}
+            ]);
         }
         if self.id == board::reference_check::CHECK {
             // Exactly one selection source: a saved profile or explicit manual references.
@@ -3585,6 +3594,7 @@ const CATALOG: &[Command] = &[
     library::sources::COMMANDS[17],
     library::sources::COMMANDS[18],
     library::sources::COMMANDS[19],
+    library::sources::COMMANDS[20],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -6260,6 +6270,7 @@ impl Session {
             | library::sources::LIST
             | library::sources::SEARCH
             | library::sources::RESOLVE_PART
+            | library::sources::REVIEW_PACKAGE_MAP
             | library::sources::READ_SYMBOL
             | library::sources::PARSE_QUANTITY
             | library::sources::COMPARE_PARTS
