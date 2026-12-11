@@ -863,12 +863,12 @@ Making the last driving row a reference returns the board to its earlier
 header. See [Placement dimensions](../pcb/placement-dimensions.md).
 
 Each row stores the `last_resolved` display witnesses of its two picks. An edge
-pick stores a segment. Formats 84 and earlier accept only segments along a board
-axis. Board format `pcbcraft-board/85` accepts every format 84 record, each
-optional (reference intent and exact review lineage included), and adds segments
-on slanted edges: both ends differ in x and in y. It is written only when a
-stored witness is slanted, in any row state, and it requires one. Other headers
-refuse a slanted witness. A board whose dimensions use only axis edges keeps its
+pick stores a segment. Formats 85 and earlier accept only segments along a board
+axis. Board format `pcbcraft-board/87` accepts every format 85 record, each
+optional (drawing arcs, reference intent and exact review lineage included), and
+adds segments on slanted edges: both ends differ in x and in y. It is written
+only when a stored witness is slanted, in any row state, and it requires one.
+Every other header refuses a slanted witness. A board whose dimensions use only axis edges keeps its
 earlier header and bytes.
 
 ### Test-point records
