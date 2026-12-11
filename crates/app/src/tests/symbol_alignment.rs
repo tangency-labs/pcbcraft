@@ -1,7 +1,8 @@
-//! Align and distribute in the schematic Modify menu, driven as an MCP client drives the editor:
-//! the menu rows are found through `ui.handles` and chosen with named UI input.
+//! Align and distribute in the schematic Modify menu and the canvas context menu's Align
+//! submenu, driven as an MCP client drives the editor: the menu rows are found through
+//! `ui.handles` and chosen with named UI input.
 use super::*;
-use pcbcraft_engine::{PLACE_SYMBOL, schematic::GRID_NM as G, selection::Selection};
+use pcbcraft_engine::{CONNECT_PINS, PLACE_SYMBOL, schematic::GRID_NM as G, selection::Selection};
 
 /// Run an engine or UI command through the live editor dispatcher, as the MCP endpoint does.
 fn command(h: &mut Harness<'_, PcbApp>, id: &str, params: Value) -> Result<Value, String> {
@@ -18,7 +19,13 @@ fn command(h: &mut Harness<'_, PcbApp>, id: &str, params: Value) -> Result<Value
 
 /// Click a named control through live UI automation and wait until the input retires.
 fn live_click(h: &mut Harness<'_, PcbApp>, handle: &str) {
-    command(h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap();
+    live_input(h, json!({"window":0,"target":{"handle":handle}}));
+}
+
+/// Send one `ui.click` through live UI automation and wait until the input retires.
+fn live_input(h: &mut Harness<'_, PcbApp>, click: Value) {
+    let handle = click.to_string();
+    command(h, "ui.click", click).unwrap();
     let ctx = h.ctx.clone();
     for _ in 0..32 {
         let mut raw = std::mem::take(h.input_mut());
@@ -40,6 +47,22 @@ fn menu_row(h: &mut Harness<'_, PcbApp>, label: &str) -> Option<bool> {
     let handles = command(h, "ui.handles", json!({"window":0,"prefix":"toolbar:Modify:menu:"})).unwrap();
     let name = format!("toolbar:Modify:menu:{label}");
     handles["handles"].as_array().unwrap().iter().find(|item| item["name"] == name.as_str()).map(|item| item["enabled"] == true)
+}
+
+/// Live targets under `prefix` that the open UI publishes, with whether each is enabled.
+fn handles(h: &mut Harness<'_, PcbApp>, prefix: &str) -> Vec<(String, bool)> {
+    let handles = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+    handles["handles"].as_array().unwrap().iter().map(|item| (item["name"].as_str().unwrap().to_owned(), item["enabled"] == true)).collect()
+}
+
+/// Open the schematic canvas context menu with a right click on `symbol`'s origin, projected
+/// through `ui.project` as an MCP client does.
+fn open_canvas_menu(h: &mut Harness<'_, PcbApp>, symbol: &str) {
+    let view = h.state().views.active.id().0;
+    let at = h.state().session.project().unwrap().symbol(symbol).unwrap().position;
+    let projected = command(h, "ui.project", json!({"view":view,"at":{"x_nm":at.x_nm,"y_nm":at.y_nm}})).unwrap();
+    assert_eq!((projected["on_canvas"].clone(), projected["uncovered"].clone()), (json!(true), json!(true)), "{projected}");
+    live_input(h, json!({"window":0,"button":"right","target":{"x":projected["x"],"y":projected["y"]}}));
 }
 
 /// Three capacitors at (0, 0), (4, 2) and (12, 0) grid steps with live control running.
@@ -163,4 +186,109 @@ fn modify_menu_follows_a_finer_schematic_grid_and_mcp_can_name_it() {
     assert_eq!(h.state().message, None);
     assert_eq!(h.state().session.revision(), revision + 1);
     assert_eq!(&nm(&h)[..2], [(0, half), (4 * G, half)]);
+}
+
+/// Each wire's drawn route, in wire order.
+fn wire_paths(h: &Harness<'_, PcbApp>) -> Vec<Vec<pcbcraft_engine::schematic::Point>> {
+    let project = h.state().session.project().unwrap();
+    project.wires().iter().map(|wire| project.wire_path(wire)).collect()
+}
+
+/// Whether every wire still starts and ends on a pin of one of `caps`.
+fn wires_end_on_pins(h: &Harness<'_, PcbApp>, caps: &[String]) -> bool {
+    let project = h.state().session.project().unwrap();
+    let pins: Vec<_> = caps.iter().flat_map(|cap| project.symbol(cap).unwrap().pins()).collect();
+    wire_paths(h).iter().all(|path| [path.first(), path.last()].into_iter().all(|end| end.is_some_and(|end| pins.contains(end))))
+}
+
+/// Right-clicking two selected symbols offers Align with the Modify menu's rows and rules; the
+/// chosen row aligns them on the view's finer 25 mil grid as one undo step, and the wire
+/// between them keeps both its pin ends.
+#[test]
+fn canvas_menu_aligns_selected_symbols_on_the_active_grid_through_named_input() {
+    let half = G / 2;
+    let (mut h, caps) = harness_with_capacitors_at(&[(0, 0), (4 * G, G), (12 * G, 0)]);
+    // Tie the lower pins of the first two capacitors together.
+    let pin = |h: &Harness<'_, PcbApp>, cap: &str| {
+        let symbol = h.state().session.project().unwrap().symbol(cap).unwrap().clone();
+        let mut pins: Vec<_> = symbol.terminals().into_iter().map(|t| t.number().to_owned()).zip(symbol.pins()).collect();
+        pins.sort_by_key(|(_, at)| (at.y_nm, at.x_nm));
+        pins.pop().unwrap().0
+    };
+    let (from, to) = (pin(&h, &caps[0]), pin(&h, &caps[1]));
+    let app = h.state_mut();
+    app.run(
+        CONNECT_PINS,
+        &json!({"from":{"symbol":caps[0],"terminal":from},"to":{"symbol":caps[1],"terminal":to},"expected_revision":app.session.revision()}),
+    );
+    assert_eq!(app.message, None);
+    assert!(app.views.active.camera.set_snap_nm(half), "25 mil is an editor grid");
+    let pair: Vec<String> = caps[..2].to_vec();
+    app.select(Selection { symbols: pair.iter().cloned().collect(), ..Selection::default() });
+    h.run();
+    let (before, wires) = (h.state().session.project().unwrap().symbols().to_vec(), wire_paths(&h));
+    assert!(!wires.is_empty() && wires_end_on_pins(&h, &caps));
+    let revision = h.state().session.revision();
+
+    let view = h.state().views.active.id().0;
+    let scope = format!("canvas_menu:{view}:schematic:");
+    open_canvas_menu(&mut h, &caps[0]);
+    let align = format!("{scope}Align");
+    assert!(handles(&mut h, &scope).contains(&(align.clone(), true)), "two symbols offer Align");
+    live_click(&mut h, &align);
+    let rows = handles(&mut h, &format!("{align}:"));
+    for arrange in crate::ribbon::Arrange::ALL {
+        let row = (format!("{align}:{}", arrange.label()), arrange.available(2));
+        assert!(rows.contains(&row), "{row:?} in {rows:?}");
+    }
+    assert!(rows.contains(&(format!("{align}:Distribute Horizontally"), false)), "distributing needs three symbols");
+    live_click(&mut h, &format!("{align}:Align to Horizontal Center"));
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1, "one edit");
+    let project = h.state().session.project().unwrap();
+    let at: Vec<_> = caps.iter().map(|cap| project.symbol(cap).unwrap().position).map(|at| (at.x_nm, at.y_nm)).collect();
+    assert_eq!(at, [(0, half), (4 * G, half), (12 * G, 0)], "centered on the 25 mil grid; the unselected symbol stays");
+    assert_eq!(wire_paths(&h).len(), wires.len());
+    assert!(wires_end_on_pins(&h, &caps), "the wire follows both pins");
+
+    command(&mut h, "edit.undo", json!({})).unwrap();
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().symbols().to_vec(), before, "Undo restores the symbols in one step");
+    assert_eq!(wire_paths(&h), wires, "and the wire");
+}
+
+/// Align is absent with fewer than two selected symbols: a single symbol's own menu does not
+/// offer it, nor does a symbol and a wire selected together.
+#[test]
+fn canvas_menu_omits_align_for_a_single_selected_symbol() {
+    let (mut h, caps) = harness_with_capacitors();
+    let view = h.state().views.active.id().0;
+    h.state_mut().select(Selection { symbols: [caps[0].clone()].into(), ..Selection::default() });
+    h.run();
+    open_canvas_menu(&mut h, &caps[0]);
+    let symbol_menu = format!("canvas_menu:{view}:schematic:symbol:{}:", caps[0]);
+    let rows = handles(&mut h, &format!("canvas_menu:{view}:"));
+    assert!(rows.iter().any(|(name, _)| name == &format!("{symbol_menu}Rotate")), "{rows:?}");
+    assert!(!rows.iter().any(|(name, _)| name.contains(":Align")), "{rows:?}");
+    h.key_press(Key::Escape);
+    h.run();
+
+    let (from, to) = {
+        let project = h.state().session.project().unwrap();
+        let terminal = |cap: &str| project.symbol(cap).unwrap().terminals()[0].number().to_owned();
+        (terminal(&caps[0]), terminal(&caps[2]))
+    };
+    let app = h.state_mut();
+    app.run(
+        CONNECT_PINS,
+        &json!({"from":{"symbol":caps[0],"terminal":from},"to":{"symbol":caps[2],"terminal":to},"expected_revision":app.session.revision()}),
+    );
+    assert_eq!(app.message, None);
+    let wire = app.session.project().unwrap().wires()[0].id();
+    app.select(Selection { symbols: [caps[0].clone()].into(), wires: [wire].into(), ..Selection::default() });
+    h.run();
+    open_canvas_menu(&mut h, &caps[0]);
+    let rows = handles(&mut h, &format!("canvas_menu:{view}:"));
+    assert!(rows.contains(&(format!("canvas_menu:{view}:schematic:Delete selected items"), true)), "the group menu is open: {rows:?}");
+    assert!(!rows.iter().any(|(name, _)| name.contains(":Align")), "{rows:?}");
 }
