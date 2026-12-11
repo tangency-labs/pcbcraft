@@ -12,7 +12,7 @@ use std::{
 };
 
 use pcbcraft_app::board_snapshot::{
-    self, DEFAULT_SIZE as SNAPSHOT_SIZE, MAX_SIDE, StandardView, Thickness, check_size, parse_view, render_board, view_name,
+    self, DEFAULT_SIZE as SNAPSHOT_SIZE, MAX_SIDE, Pours, StandardView, Thickness, check_size, parse_view, render_board, view_name,
 };
 use pcbcraft_engine::{
     Project, SessionScope,
@@ -59,6 +59,7 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli snapshot PROJECT VIEW OUTPUT.png [--size WIDTHxHEIGHT]
                         Write a PNG of the board in a named 3D view: top, bottom, front, back,
                         left, right, iso or isometric. The project is read without a lock and never changed.
+                        Copper pours are filled as in the 3D view; removed pours stay removed.
                         Use a new output path outside the input project folder, if any.
                         The default size is 800x600.
        pcbcraft-cli timing-summary FILE
@@ -157,7 +158,7 @@ impl CliHeadless {
         json!({
             "id": RENDER_SNAPSHOT_COMMAND,
             "title": "Render 3D Board Snapshot",
-            "summary": "Render a deterministic headless 3D PNG snapshot of a board from a named view using the shared software rasterizer. Read-only; never changes the project.",
+            "summary": "Render a deterministic headless 3D PNG snapshot of a board from a named view using the shared software rasterizer. Copper pours are filled as in the desktop 3D view (`copper_pours` in the result says whether they are filled, removed or unavailable). Read-only; never changes the project.",
             "params": {
                 "type": "object",
                 "additionalProperties": false,
@@ -231,16 +232,20 @@ impl CliHeadless {
         let board = project.board_view(target).ok_or_else(|| Failure::new(ErrorCode::NotFound, "the addressed board is unavailable"))?;
         let snapshot = render_board(board, view, size).map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
         let png_base64 = snapshot.image.to_png_base64().map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
-        let reply = json!({
+        let mut reply = json!({
             "view": view_name(view),
             "board": target.board,
             "width": snapshot.image.width(),
             "height": snapshot.image.height(),
             "thickness_nm": snapshot.thickness.nm(),
             "nominal_thickness": snapshot.thickness == Thickness::NominalFallback,
+            "copper_pours": snapshot.pours.name(),
             "mime_type": "image/png",
             "png_base64": png_base64,
         });
+        if let Pours::Unavailable(message) = &snapshot.pours {
+            reply["copper_pours_message"] = json!(message);
+        }
         check_reply_size(&reply).map_err(|_| {
             Failure::new(ErrorCode::CapExceeded, format!("The {}×{} snapshot exceeds the MCP reply limit; ask for a smaller size", size[0], size[1]))
         })?;
@@ -650,6 +655,11 @@ fn write_snapshot(project: &Path, view: StandardView, size: [u32; 2], output: &P
     }
     let nominal = if snapshot.thickness == Thickness::NominalFallback { " (thickness nominal)" } else { "" };
     println!("{} view written to {}{nominal}", board_snapshot::view_slug(view), output.display());
+    match &snapshot.pours {
+        Pours::None | Pours::Filled => {}
+        Pours::Removed => println!("Copper pours are removed on this board; use Pour copper to show them."),
+        Pours::Unavailable(message) => println!("Copper pours are not shown: {message}"),
+    }
     Ok(())
 }
 

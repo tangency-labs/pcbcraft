@@ -38,6 +38,14 @@ deterministic pixels for the same board, view and size. A board without a
 declared finished thickness is drawn 1.6 mm thick and reported as nominal
 (`thickness nominal` on the CLI, `nominal_thickness: true` in MCP metadata).
 
+Copper pours appear in snapshots as they do in the desktop 3D view. Fills are
+derived and never saved, so a snapshot reuses the board's completed fill or, when
+none has completed yet (as after opening a saved project), makes the same fill
+calculation the desktop runs, without changing the project. Pours removed with
+**Remove pours** stay removed until **Pour copper**. If the fill cannot be
+calculated, the snapshot is drawn without pours and says why (a line on the CLI,
+`copper_pours: "unavailable"` with `copper_pours_message` in MCP metadata).
+
 ```sh
 pcbcraft-cli snapshot board.pc iso iso.png --size 800x600
 ```
@@ -85,7 +93,8 @@ In headless MCP (`pcbcraft-cli mcp`, including `--read-only`), the read-only
 `pcb.render_snapshot` command takes `view` plus optional `board`, `width` and
 `height` (1–4096, default 800 × 600) and returns MCP `image/png` content with
 structured metadata (`view`, `board`, `width`, `height`, `thickness_nm`,
-`nominal_thickness`). Use `--read-only` when startup must not take a writer lock
+`nominal_thickness`, and `copper_pours`: `none`, `filled`, `removed` or
+`unavailable`). Use `--read-only` when startup must not take a writer lock
 or recover an interrupted split-project save; editable `pcbcraft-cli mcp --project`
 startup opens through the in-place reader first. Live `ui.screenshot` continues
 to refuse 3D render panes.

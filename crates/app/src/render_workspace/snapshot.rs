@@ -1,14 +1,14 @@
 //! Deterministic headless 3D board snapshots built on the shared render workspace scene,
 //! software rasterizer and `solidcraft_viewport::{Camera, StandardView}`.
 
-use std::io::Cursor;
+use std::{io::Cursor, sync::Arc};
 
 use base64::Engine as _;
 use egui::Color32;
 pub use pcbcraft_board_solid::Thickness;
 use pcbcraft_board_solid::display_board;
 use pcbcraft_chrome::render_workspace::Visibility;
-use pcbcraft_engine::board::view::BoardView;
+use pcbcraft_engine::board::{fill::Fill, view::BoardView};
 use solidcore_record::Vec3;
 pub use solidcraft_viewport::StandardView;
 use solidcraft_viewport::{Camera, vec::Vec3Ops};
@@ -188,17 +188,75 @@ impl Image {
     }
 }
 
-/// Rendered snapshot pixels paired with the board's resolved thickness provenance.
+/// What a snapshot shows of the board's copper pours. Pours are derived, never saved, so a
+/// snapshot fills them the way the desktop 3D view shows them: the same completed fill, or the
+/// same fill calculation when none has completed yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pours {
+    /// The board has no copper zones.
+    None,
+    /// The zones' current fill is drawn on its copper layers.
+    Filled,
+    /// Pours were removed with Remove pours; zone outlines stay unfilled until Pour copper.
+    Removed,
+    /// The fill could not be calculated, so the image has no pours; the message says why.
+    Unavailable(String),
+}
+
+impl Pours {
+    /// Stable lowercase name for CLI output and MCP metadata.
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Filled => "filled",
+            Self::Removed => "removed",
+            Self::Unavailable(_) => "unavailable",
+        }
+    }
+}
+
+/// Rendered snapshot pixels paired with the board's resolved thickness provenance and what the
+/// image shows of its copper pours.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub image: Image,
     pub thickness: Thickness,
+    pub pours: Pours,
+}
+
+/// The board's current copper fill through the engine's shared fill path. A completed fill
+/// (the one the desktop 3D view draws) is reused; otherwise the same calculation the desktop's
+/// fill job runs is made here, synchronously, without saving anything. Removed pours stay
+/// removed, as on the desktop.
+fn current_fill(board: BoardView<'_>) -> (Option<Arc<Fill>>, Pours) {
+    if board.zones().is_empty() {
+        return (None, Pours::None);
+    }
+    if !board.zone_fill_enabled() {
+        return (None, Pours::Removed);
+    }
+    if let Some((_, fill)) = board.completed_zone_fill() {
+        return (Some(fill), Pours::Filled);
+    }
+    match pcbcraft_engine::board::fill::compute(board) {
+        Ok(fill) => (Some(fill), Pours::Filled),
+        Err(message) => (None, Pours::Unavailable(message)),
+    }
 }
 
 /// Render a deterministic headless PNG-ready snapshot of `board` from a named `StandardView`.
 /// Reuses the shared 3D render workspace scene and software rasterizer without requiring a GPU
-/// or mutating any project state.
+/// or mutating any saved project state. Copper pours are filled as in the desktop 3D view (see
+/// [`Pours`]).
 pub fn render_board(board: BoardView<'_>, view: StandardView, size: [u32; 2]) -> Result<Snapshot, String> {
+    check_size(size)?;
+    let (fill, pours) = current_fill(board);
+    let (image, thickness) = render_with_fill(board, view, size, fill.as_deref())?;
+    Ok(Snapshot { image, thickness, pours })
+}
+
+/// Render `board` with exactly the given copper `fill` (none draws no pours).
+fn render_with_fill(board: BoardView<'_>, view: StandardView, size: [u32; 2], fill: Option<&Fill>) -> Result<(Image, Thickness), String> {
     check_size(size)?;
     let layers = scene::layers(board);
     let detail = Detail { chord_nm: CHORD_NM, footprint_references: true, board_silkscreen: true };
@@ -217,7 +275,7 @@ pub fn render_board(board: BoardView<'_>, view: StandardView, size: [u32; 2]) ->
     let light = (right * -0.35 + up * 0.55 + back).normalized().unwrap_or(back);
     let visible_layers =
         layers.iter().enumerate().filter(|(_, layer)| layer.side.is_some()).fold(0, |mask, (index, _)| mask | scene::layer_bit(index));
-    let selection = Selection { layers: visible_layers, visibility: Visibility { pours: false, ..Visibility::ALL }, fill: None, artwork_only: false };
+    let selection = Selection { layers: visible_layers, visibility: Visibility::ALL, fill, artwork_only: false };
     scene::visit_with_detail(&stock, board, thickness.nm(), RASTER_OFFSET_MM, detail, selection, |material, _, points, normals| {
         let normal = (normals[0] + normals[1] + normals[2]) * (1.0 / 3.0);
         if normal.dot(back) <= 0.0 {
@@ -247,7 +305,7 @@ pub fn render_board(board: BoardView<'_>, view: StandardView, size: [u32; 2]) ->
         }
     }
     let rgba = image.pixels.iter().flat_map(|color| color.to_array()).collect();
-    Ok(Snapshot { image: Image { width: size[0], height: size[1], rgba }, thickness })
+    Ok((Image { width: size[0], height: size[1], rgba }, thickness))
 }
 
 #[cfg(test)]
@@ -321,6 +379,23 @@ mod tests {
         session
     }
 
+    /// Up to 32 pixels whose channels differ by more than [`MAX_CHANNEL`], as
+    /// `(x, y) golden -> rendered`, so a failure shows exactly which pixels changed.
+    fn changed_pixels(golden: &Image, rendered: &Image) -> String {
+        let mut lines = String::new();
+        let mut listed = 0;
+        for y in 0..golden.height().min(rendered.height()) {
+            for x in 0..golden.width().min(rendered.width()) {
+                let (Some(a), Some(b)) = (golden.pixel(x, y), rendered.pixel(x, y)) else { continue };
+                if a.iter().zip(b).any(|(a, b)| a.abs_diff(b) > MAX_CHANNEL) && listed < 32 {
+                    listed += 1;
+                    lines.push_str(&format!("\n  ({x}, {y}) {a:?} -> {b:?}"));
+                }
+            }
+        }
+        lines
+    }
+
     fn golden_path(view: StandardView) -> std::path::PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/snapshots/board_3d").join(format!("{}.png", view_slug(view)))
     }
@@ -364,7 +439,7 @@ mod tests {
             let golden = Image::from_png(&bytes).unwrap();
             match rendered.image.difference(&golden) {
                 Some(difference) if difference.within(MAX_CHANNEL, MAX_FRACTION) => {}
-                difference => failures.push(format!("{}: {difference:?}", view_slug(view))),
+                difference => failures.push(format!("{}: {difference:?}{}", view_slug(view), changed_pixels(&golden, &rendered.image))),
             }
         }
         assert!(failures.is_empty(), "snapshots differ from committed goldens:\n{}", failures.join("\n"));
@@ -391,6 +466,48 @@ mod tests {
         assert_ne!(top.image, iso.image);
         assert_eq!(session.revision(), revision);
         assert_eq!(pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    }
+
+    /// A board with a copper pour renders that pour, as the desktop 3D view does: the completed
+    /// fill visibly changes the snapshot, a saved copy reopened without any fill (as the CLI and
+    /// headless MCP open it) calculates the same fill and the same image, and after Remove pours
+    /// the snapshot matches the pour-free rendering.
+    #[test]
+    fn copper_pours_appear_in_snapshots_as_in_the_desktop_view() {
+        let mut h = crate::tests::fill_harness();
+        let ctx = h.ctx.clone();
+        let (target, filled, bare, reopened) = {
+            let project = h.state().session.snapshot().unwrap();
+            let target = project.board_target().unwrap();
+            let board = project.board_view(target).unwrap();
+            assert!(!board.zones().is_empty());
+            assert!(board.completed_zone_fill().is_some(), "the desktop fill completed");
+            let filled = render_board(board, StandardView::Top, GOLDEN_SIZE).unwrap();
+            let bare = render_with_fill(board, StandardView::Top, GOLDEN_SIZE, None).unwrap().0;
+            let documents = pcbcraft_engine::persistence::encode_documents(Arc::clone(&project)).unwrap();
+            let saved = pcbcraft_engine::persistence::prepare_opened(pcbcraft_engine::persistence::decode_documents(&documents).unwrap()).unwrap();
+            let saved_board = saved.board_view(target).unwrap();
+            assert!(saved_board.completed_zone_fill().is_none(), "fills are not saved");
+            let reopened = render_board(saved_board, StandardView::Top, GOLDEN_SIZE).unwrap();
+            (target, filled, bare, reopened)
+        };
+        assert_eq!(filled.pours, Pours::Filled);
+        let difference = filled.image.difference(&bare).unwrap();
+        assert!(!difference.within(MAX_CHANNEL, MAX_FRACTION), "the pour must visibly change the snapshot: {difference:?}");
+        assert_eq!(reopened, filled);
+
+        h.state_mut().queue_zone_unfill(&ctx, &json!({"board": target.board})).unwrap();
+        let project = h.state().session.snapshot().unwrap();
+        let removed = render_board(project.board_view(target).unwrap(), StandardView::Top, GOLDEN_SIZE).unwrap();
+        assert_eq!(removed.pours, Pours::Removed);
+        assert_eq!(removed.image, bare);
+    }
+
+    /// A board without zones reports no pours.
+    #[test]
+    fn boards_without_zones_report_no_pours() {
+        let session = fixture(Some(1_600_000));
+        assert_eq!(render_board(board_view(&session), StandardView::Top, GOLDEN_SIZE).unwrap().pours, Pours::None);
     }
 
     /// Undeclared board thickness renders with the nominal 1.6 mm fallback provenance.
