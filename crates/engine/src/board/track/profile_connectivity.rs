@@ -84,12 +84,13 @@ fn contact(a: &PadContour, b: &PadContour, overlays: &mut usize) -> Result<Conta
     if gap < -TOLERANCE_NM {
         return Ok(Contact::Definite);
     }
-    // A small disk around an authored cap center strictly inside the other copper
-    // proves positive-area overlap. Native arcs do not use inline core points as a boundary.
-    let cap_inside = |arc: &crate::board::arc::geometry::ArcGeometry, other: &PadContour| {
-        other.arc_geometry().is_none() && [arc.start_point(), arc.end_point()].into_iter().any(|point| other.boundary_margin_nm(point) > TOLERANCE_NM)
+    // A cap proves positive overlap when its radius exceeds the signed distance to the
+    // other conductor's interior. Leave rim tangency unproven and avoid arc inline cores.
+    let cap_overlaps = |arc: &crate::board::arc::geometry::ArcGeometry, other: &PadContour| {
+        other.arc_geometry().is_none()
+            && [arc.start_point(), arc.end_point()].into_iter().any(|point| other.boundary_margin_nm(point) + arc.half_width() > TOLERANCE_NM)
     };
-    if a.arc_geometry().is_some_and(|arc| cap_inside(arc, b)) || b.arc_geometry().is_some_and(|arc| cap_inside(arc, a)) {
+    if a.arc_geometry().is_some_and(|arc| cap_overlaps(arc, b)) || b.arc_geometry().is_some_and(|arc| cap_overlaps(arc, a)) {
         return Ok(Contact::Definite);
     }
     if let Some(arc) = a.arc_geometry().or_else(|| b.arc_geometry()) {
@@ -338,10 +339,10 @@ mod tests {
         assert_eq!(contact(&left, &overlapping, &mut budget).unwrap(), Contact::Definite);
     }
 
-    /// A cap center inside a rectangular land proves contact even when its cap
-    /// straddles the boundary, while a distant pad remains separate.
+    /// An arc cap that crosses a rectangular land proves contact even when its center
+    /// is outside. Rim tangency remains possible and a distant pad is separate.
     #[test]
-    fn an_arc_ending_inside_a_pad_core_proves_contact() {
+    fn an_arc_cap_crossing_a_pad_edge_proves_contact() {
         use crate::board::arc::{ArcTrack, Direction};
 
         let arc = PadContour::circular(&ArcTrack {
@@ -371,6 +372,12 @@ mod tests {
         assert_eq!(contact(&deep, &arc, &mut budget).unwrap(), Contact::Definite);
         assert_eq!(contact(&arc, &shallow, &mut budget).unwrap(), Contact::Definite);
         assert_eq!(contact(&shallow, &arc, &mut budget).unwrap(), Contact::Definite);
+        let centered_on_edge = pad(-500_000, 2_000_000, 500_000, 4_000_000);
+        let penetrating = pad(-500_000, 2_050_000, 500_000, 4_000_000);
+        let tangent = pad(-500_000, 2_100_000, 500_000, 4_000_000);
+        assert_eq!(contact(&arc, &centered_on_edge, &mut budget).unwrap(), Contact::Definite);
+        assert_eq!(contact(&arc, &penetrating, &mut budget).unwrap(), Contact::Definite);
+        assert_eq!(contact(&arc, &tangent, &mut budget).unwrap(), Contact::Possible);
         let distant = pad(-4_000_000, -4_000_000, -2_000_000, -2_000_000);
         assert_eq!(contact(&arc, &distant, &mut budget).unwrap(), Contact::Separate);
     }
