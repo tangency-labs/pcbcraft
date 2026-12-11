@@ -203,7 +203,7 @@ fn array_refuses_existing_via_capacity_and_shorts_atomically() {
     refuse(&mut s, &params, ErrorCode::InvalidParams, "would connect nets");
 }
 
-/// Net-class via size limits and unsupported circular copper refuse the entire array atomically.
+/// An undersized array is refused atomically. A valid array preserves disjoint arcs across Undo.
 #[test]
 fn array_refuses_net_class_via_size_and_preserves_disjoint_arcs() {
     let mut s = routed_fixture();
