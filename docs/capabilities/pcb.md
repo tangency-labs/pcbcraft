@@ -302,10 +302,10 @@ integer transforms (`pcb.transform_arc_tracks`, `pcb.move_items`) and board
 clipboard (`pcbcraft-clipboard/14`). Their geometry contributes to
 connectivity, ratsnest, via inspection, clearance, DRC, zone refill and
 [native Gerber fabrication export](../pcb/circular-copper-records.md#gerber-export).
-PCB Layout renders arc boards view-only for viewing and navigation (unless
-teardrops are also present). Canvas picking and editing, copper preparation,
-route planning and other straight-only PCB edits still refuse boards containing
-arcs.
+PCB Layout lets the Track tool route on boards with circular copper.
+Walkaround and Shove treat arcs as fixed obstacles through the same route
+planner and validated track edit available to MCP. Canvas picking and
+other straight-only edits still refuse boards containing arcs.
 [Straight via teardrop intents](../pcb/teardrop-records.md) use a shared
 revision-checked add/remove command with dry-run, per-site rule reports, one
 undo step and native save/reopen. Shared native track and via edits regenerate or
@@ -313,7 +313,7 @@ remove these intents in the same undo step; browser copper edits refuse active
 intents. PCB rendering, routing queries,
 connectivity, board DRC and fabrication still refuse boards with active intents.
 [Walkaround route planning](../pcb/route-planning.md) (`pcb.plan_route`) uses the same query
-on arc-free boards to plan single-layer H/V/45° routes round existing copper with
+to plan single-layer H/V/45° routes round existing copper, including circular arcs, with
 class-aware widths, clearances and board-edge clearance without editing. The route
 tool uses resumable searches, magnetic target hysteresis and full-path validation
 before adopting clicked vertices or vias; final publication still uses one shared
