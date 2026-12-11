@@ -313,7 +313,12 @@ inspection reports them under `board.setup.stackup`.
 
 Saves use the [current board format](../formats/native-project-storage.md#current-board-records)
 for all supported stackups, including those with materials, copper roles,
-thickness qualifiers, solder mask entries, and thermal or insulation reports. Embedded material
+thickness qualifiers, and thermal or insulation reports. A stackup with a solder
+mask entry saves as `pcbcraft-board/72` (`pcbcraft-board/79` with a copper zone
+on several layers, `pcbcraft-board/75` when a zone also sets a fill minimum
+width), so an older build reports the board as
+saved by a newer release instead of failing on an unknown field; clearing both
+entries returns the board to its earlier format. Embedded material
 definitions resolve without the source library. Each material revision and
 dielectric gap has a stable record line, with ordered plies nested within
 their gap. Unknown fields, unresolved pins and duplicate JSON keys fail

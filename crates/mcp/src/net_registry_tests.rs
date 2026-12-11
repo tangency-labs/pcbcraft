@@ -139,9 +139,8 @@ fn sheet_overview_is_shared_by_live_and_headless_clients() {
     assert!(!editor.session.available("edit.undo"));
 }
 
-/// Over MCP, `nets.sheet_overview` keeps its response shape and reports only links that actually
-/// carry a net across sheets: an unmatched global label on the parent is omitted until a matching
-/// global label appears on the child.
+/// Over MCP, `nets.sheet_overview` omits an unmatched parent label from the crossing links until
+/// a matching global label appears on the child. It also omits the editor's navigation fields.
 #[test]
 fn sheet_overview_mcp_reports_only_crossing_via_links() {
     use pcbcraft_engine::{
@@ -180,6 +179,9 @@ fn sheet_overview_mcp_reports_only_crossing_via_links() {
     let sheets = &unmatched["sheet_overview"]["nets"][0]["sheets"];
     assert_eq!(sheets[0]["via"], json!(["sheet_pin"]));
     assert_eq!(sheets[1]["via"], json!(["hierarchical_label"]));
+    for sheet in sheets.as_array().unwrap() {
+        assert!(sheet.get("endpoints").is_none() && sheet.get("navigation_anchor").is_none(), "{sheet}");
+    }
 
     let child_at = setup.project().unwrap().for_sheet(child).unwrap().terminal_position(terminals[1]).unwrap();
     apply(&mut setup, net_labels::ADD, json!({"sheet":child.id(),"name":"PARENT_ONLY","style":"global","x_nm":child_at.x_nm,"y_nm":child_at.y_nm}));
@@ -1204,6 +1206,85 @@ fn route_length_shares_live_and_headless_reports() {
     assert_eq!(path["status"], "measured", "reasons: {}", path["reasons"]);
     assert_eq!(path["length_nm"], json!(2 * (above - start.y_nm) + (end.x_nm - start.x_nm)));
     assert_eq!(report["route_length"]["totals"]["tracks"], 3);
+}
+
+/// The matching-group report is one engine command on both hosts: live and headless MCP list
+/// it and return the same report with inspection suppressed, the routed member is measured
+/// between its pads, the padless member is listed with a reason, and the read changes no
+/// revision.
+#[test]
+fn matching_group_report_shares_live_and_headless_reports() {
+    use pcbcraft_engine::board::matching_groups::{CREATE, report::REPORT};
+    let RoutedPair { project, target, start, end, above, .. } = routed_pair();
+    let mut setup = Session::default();
+    setup.open_snapshot(project);
+    apply(&mut setup, pcbcraft_engine::net_labels::ADD, json!({"name":"SPARE","style":"local","x_nm":0,"y_nm":50_800_000}));
+    let spare = setup.inspect()["project"]["net_registry"]["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["primary"]["kind"] == "label")
+        .expect("the label adds its own net")["id"]
+        .clone();
+    apply(
+        &mut setup,
+        CREATE,
+        json!({"name":"lane","members":[{"kind":"net","net":target["net"]},{"kind":"net","net":spare}],
+            "tolerance":{"kind":"absolute","length_nm":1_000_000}}),
+    );
+    let snapshot = setup.snapshot().unwrap();
+    let query = json!({"command":REPORT,"inspect":false,"params":{}});
+    let mut headless = Headless::with_scope(pcbcraft_engine::SessionScope::ReadOnly, Some(snapshot.clone()));
+    let mut session = Session::default();
+    session.open_snapshot(snapshot);
+    let mut live = OpenEditor { session, blocked: false };
+    let revision = live.session.revision();
+    for catalog in
+        [headless.call("engine.commands", json!({})).unwrap(), call_editor(&mut live, &json!({"method":"engine.commands","params":{}})).unwrap()]
+    {
+        assert!(catalog.as_array().unwrap().iter().any(|entry| entry["id"] == REPORT), "the report is discoverable");
+    }
+    let report = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
+    assert_eq!(headless.call("engine.execute", query.clone()).unwrap(), report);
+    assert_eq!(live.session.revision(), revision);
+    assert_eq!(report["revision"], revision);
+    let group = &report["matching_group_report"]["groups"][0];
+    assert_eq!(group["status"], "incomplete", "{group:#}");
+    let members = group["members"].as_array().unwrap();
+    let routed = members.iter().find(|row| row["member"]["net"] == target["net"]).unwrap();
+    assert_eq!(routed["status"], "measured", "{routed:#}");
+    assert_eq!(routed["length_nm"], json!(2 * (above - start.y_nm) + (end.x_nm - start.x_nm)));
+    let padless = members.iter().find(|row| row["member"]["net"] == spare).unwrap();
+    assert_ne!(padless["status"], "measured");
+    assert!(!padless["reasons"].as_array().unwrap().is_empty());
+}
+
+/// The signal-path measurement is one engine command on both hosts: live and
+/// headless MCP list it with its required pads and return the same report with
+/// inspection suppressed. Two pads of one net are a path with no series parts.
+#[test]
+fn signal_path_shares_live_and_headless_reports() {
+    use pcbcraft_engine::board::route_length::MEASURE_SIGNAL_PATH;
+    let RoutedPair { project, source, load, start, end, above, .. } = routed_pair();
+    let query = json!({"command":MEASURE_SIGNAL_PATH,"inspect":false,"params":{"from":source,"to":load}});
+    let mut headless = Headless::with_scope(pcbcraft_engine::SessionScope::ReadOnly, Some(project.clone()));
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let mut live = OpenEditor { session, blocked: false };
+    let revision = live.session.revision();
+    for catalog in
+        [headless.call("engine.commands", json!({})).unwrap(), call_editor(&mut live, &json!({"method":"engine.commands","params":{}})).unwrap()]
+    {
+        let command = catalog.as_array().unwrap().iter().find(|entry| entry["id"] == MEASURE_SIGNAL_PATH).expect("the signal path is discoverable");
+        assert_eq!(command["params"]["required"], json!(["from", "to"]));
+    }
+    let report = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
+    assert_eq!(headless.call("engine.execute", query.clone()).unwrap(), report);
+    assert_eq!(live.session.revision(), revision);
+    let path = &report["signal_path"];
+    assert_eq!(path["status"], "measured", "reasons: {}", path["reasons"]);
+    assert_eq!(path["series_parts"], json!([]));
+    assert_eq!(path["length_nm"], json!(2 * (above - start.y_nm) + (end.x_nm - start.x_nm)));
 }
 
 /// A candidate preview returns authored matches on both adapters with project inspection off,

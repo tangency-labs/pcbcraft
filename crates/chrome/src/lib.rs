@@ -53,6 +53,7 @@ pub mod units;
 pub mod workspace;
 
 pub use menu::MenuItem;
+pub use solidcraft_ui_kit::{chord_label, chord_label_for_platform};
 pub use theme::Tokens;
 
 pub mod board_setup;
@@ -77,7 +78,11 @@ pub fn begin_frame() {
 pub(crate) fn install_text() {
     static ENGLISH: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("en", "English", include_str!("../assets/shared-ui/en.json"));
     static HEBREW: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("he", "עברית", include_str!("../assets/shared-ui/he.json"));
-    static CATALOGS: [&solidcraft_ui_text::Catalog; 2] = [&ENGLISH, &HEBREW];
+    static FRENCH: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("fr", "Français", include_str!("../assets/shared-ui/fr.json"));
+    static CHINESE: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("zh", "简体中文", include_str!("../assets/shared-ui/zh.json"));
+    static PORTUGUESE: solidcraft_ui_text::Catalog =
+        solidcraft_ui_text::Catalog::new("pt-BR", "Português do Brasil", include_str!("../assets/shared-ui/pt-BR.json"));
+    static CATALOGS: [&solidcraft_ui_text::Catalog; 5] = [&ENGLISH, &HEBREW, &FRENCH, &CHINESE, &PORTUGUESE];
     solidcraft_ui_text::install(&CATALOGS);
 }
 

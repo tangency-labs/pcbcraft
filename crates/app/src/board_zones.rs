@@ -8,7 +8,7 @@ use crate::{
 use pcbcraft_chrome::{automation, controls, properties, shell};
 use pcbcraft_engine::board::{
     view::BoardView,
-    zones::{Connection, Options},
+    zones::{Connection, Options, Zone},
 };
 use serde_json::{Value, json};
 
@@ -127,21 +127,13 @@ pub(super) fn properties(
         }));
     }
     let mut changed = net_changed;
-    let mut layer = zone.layer.to_string();
-    let layers: Vec<_> = view
-        .layers()
-        .into_iter()
-        .filter(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
-        .map(|l| (l.id.to_string(), l.name))
-        .collect();
-    let refs: Vec<_> = layers.iter().map(|(id, label)| (id.as_str(), label.clone())).collect();
-    properties::named_choice(ui, "Layer", egui::Id::unique(("zone_layer", zone.id)), &mut layer, &refs, &format!("{handle}:layer"));
-    changed |= layer != zone.layer.to_string();
+    let (layers, layers_changed) = layer_choice(ui, view, zone, &handle);
+    changed |= layers_changed;
     let mut options = zone.options.clone();
     edit_options(ui, &mut options, &handle, unit, (revision, false));
     changed |= options != zone.options;
     changed.then(|| {
-        let mut params = json!({"zone":zone.id,"layer":layer,"options":options});
+        let mut params = json!({"zone":zone.id,"layers":layers,"options":options});
         if let Some(choice) = choices.iter().find(|choice| choice.key() == net) {
             params["target"] = json!(choice.target);
         }
@@ -149,8 +141,32 @@ pub(super) fn properties(
     })
 }
 
+/// Offer every copper layer of the board in stack order as a multi-select, published as
+/// `{handle}:layers` with one `{handle}:layers:{layer UUID}` choice per layer. Returns the
+/// chosen layers and whether they differ from the zone's. Clearing the last layer is not a
+/// change: a zone keeps at least one layer, and the next commit sends the current set.
+fn layer_choice(ui: &mut egui::Ui, view: BoardView<'_>, zone: &Zone, handle: &str) -> (Vec<String>, bool) {
+    // The layer catalog is in UUID order; list the copper layers in stack order instead.
+    let stack: Vec<uuid::Uuid> = view.setup().map(|setup| setup.copper_stack().map(|copper| copper.layer).collect()).unwrap_or_default();
+    let mut copper: Vec<_> = view.layers().into_iter().filter(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper).collect();
+    copper.sort_by_key(|l| stack.iter().position(|layer| *layer == l.id).unwrap_or(usize::MAX));
+    let copper: Vec<_> = copper.into_iter().map(|l| (l.id.to_string(), l.name)).collect();
+    let refs: Vec<_> = copper.iter().map(|(id, label)| (id.as_str(), label.clone())).collect();
+    let current: Vec<String> =
+        copper.iter().filter(|(id, _)| zone.layers.iter().any(|layer| layer.to_string() == *id)).map(|(id, _)| id.clone()).collect();
+    let mut chosen = current.clone();
+    properties::named_multi_choice(ui, "Layers", egui::Id::unique(("zone_layers", zone.id)), &mut chosen, &refs, &format!("{handle}:layers"));
+    if chosen.is_empty() {
+        return (current, false);
+    }
+    let changed = chosen != current;
+    (chosen, changed)
+}
+
 /// Edit ordinary zone options without issuing a command. Explicit forms keep hidden text and
 /// use the returned pending/invalid status to prevent review of settings not yet committed by the fields.
+/// Turning on Remove unconnected islands clears `min_unconnected_island_area_nm2` and hides its
+/// field, since every unconnected island is then removed.
 pub(super) fn edit_options(ui: &mut egui::Ui, options: &mut Options, handle: &str, unit: pcbcraft_chrome::units::Unit, source: (u64, bool)) -> bool {
     use crate::board_panels::properties::{discard_zone_length, zone_length};
     ui.label("Priority");
@@ -219,7 +235,53 @@ pub(super) fn edit_options(ui: &mut egui::Ui, options: &mut Options, handle: &st
     }
     let remove = controls::checkbox(ui, &mut options.remove_unconnected_islands, "Remove unconnected islands");
     automation::publish(ui, &remove, format!("{handle}:remove_unconnected_islands"));
+    if options.remove_unconnected_islands {
+        // Every unconnected island is removed, so the area limit has nothing left to decide.
+        options.min_unconnected_island_area_nm2 = 0;
+    } else {
+        ui.label("Unconnected island area limit (mm²)");
+        let (limit, waiting) = scalar(
+            ui,
+            ("Unconnected island area limit", &format!("{handle}:unconnected_island_area_limit")),
+            options.min_unconnected_island_area_nm2,
+            (12, pcbcraft_engine::board::zones::MAX_ISLAND_AREA_NM2, "Enter an area from 0 to 1000000 mm² in whole square nanometres."),
+            source,
+        );
+        if let Some(limit) = limit {
+            options.min_unconnected_island_area_nm2 = limit;
+        }
+        pending |= waiting;
+    }
+    pending |= minimum_width(ui, handle, &mut options.min_width_nm, unit, source);
+    // Valid but probably unintended settings, such as a width that removes every spoke.
+    for warning in options.warnings() {
+        controls::warning(ui, &format!("{handle}:minimum_width_warning"), warning.message());
+    }
     pending || waiting
+}
+
+/// The optional fill minimum width: a checkbox enables it with a 0.1 mm starting value, and
+/// the length field then edits it within the shared dimension bounds. Clearing the checkbox
+/// stores 0, which turns the option off and discards any draft text. Returns whether the
+/// length field holds text that is not yet committed.
+fn minimum_width(ui: &mut egui::Ui, handle: &str, width_nm: &mut i64, unit: pcbcraft_chrome::units::Unit, source: (u64, bool)) -> bool {
+    use crate::board_panels::properties::{discard_zone_length, zone_length};
+    let key = format!("{handle}:minimum_width");
+    let mut enabled = *width_nm != 0;
+    let toggle = controls::checkbox(ui, &mut enabled, "Minimum width");
+    automation::publish(ui, &toggle, format!("{handle}:minimum_width_enabled"));
+    if !enabled {
+        if *width_nm != 0 {
+            discard_zone_length(ui, ("Minimum width", &key));
+        }
+        *width_nm = 0;
+        return false;
+    }
+    let current = if *width_nm == 0 { 100_000 } else { *width_nm };
+    ui.label("Minimum width");
+    let (next, waiting) = zone_length(ui, ("Minimum width", &key), current, unit, source);
+    *width_nm = next.unwrap_or(current);
+    waiting
 }
 
 /// Scalars commit on focus loss; stale revisions and Escape discard text without a transaction.

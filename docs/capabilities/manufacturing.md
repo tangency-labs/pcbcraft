@@ -20,6 +20,16 @@
   and coordinate frame of the Gerber X2 and Excellon files, listed in the ZIP manifest, and
   reviewed in Manufacturing as **Top assembly** and **Bottom assembly** next to the bare-board
   files. See [fabrication through MCP](../manufacturing/fabrication-mcp.md#generate-fabrication-files).
+- **Assembly drawings** through [`pcb.export_assembly_drawing`](../manufacturing/assembly-drawings.md):
+  one vector PDF with a page per side with parts, showing the board outline, that side's fabrication
+  outlines, reference designators as searchable text and notes from one chosen User layer. The bottom
+  page is mirrored and titled as the view from below.
+- [`pcb.check_fabrication_connectivity`](../manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic)
+  reads a fabrication package's copper plots, board profile and drill files and compares the
+  pads they connect with the board's accepted nets. It reports opens, shorts and pads missing
+  from the copper, or incomplete evidence when a required file is missing, the schematic and
+  board are out of sync, or the geometry is unsupported. Electrical contact comes from the
+  geometry; Gerber X2 pin attributes only identify the pads. MCP only for now.
 - The embedded manifest records member byte sizes and SHA-256. Desktop saves one ZIP and the browser
   requests one download. [Fabrication through MCP](../manufacturing/fabrication-mcp.md) returns file
   text, the resolved origin and member integrity metadata.
@@ -40,6 +50,8 @@
 - Immutable [assembly profiles](../automation/board-commands.md#assembly-output-profiles) pin
   bottom-side conventions and per-definition rotation and centroid corrections. The commands
   support a read-only correction preview, digest-checked board adoption, retirement and Undo/Redo.
+  The BOM and placement export can apply an adopted profile to the placement file, with the
+  values the preview reports.
   Project format 36 supports up to 64 profile identities, 128 retained revisions and 4,096 corrections.
   Adoptions require board format 22 or a later compatible format.
 - Read-only [`pcb.check_assembly`](../automation/board-commands.md#assembly-orientation-check)
@@ -53,7 +65,9 @@
   non-plated slot whose footprint enables a mask opening is drawn slot-shaped in Gerber solder
   mask; a plated slot gets its pad's mask aperture on each face where the pad opens mask, and that aperture can be smaller than the slot. The Outline (Profile)
   file carries only the board outline, not slot contours. Third-party archives and release
-  comparison are outside this slice. Assembly profiles in the placement file, assembly drawings,
+  comparison are outside this slice. Manufacturing has no action for the connectivity check
+  yet, and the check treats every plated hole as a through hole.
+  A Manufacture entry for assembly drawings,
   a profile management UI, and variant choices other than fitted or not fitted (such as a
   substituted value or part) remain open.
 
@@ -85,5 +99,8 @@ routing in Layout and alignment in its Modify menu.
 
 [Output recipes](../formats/native-project-storage.md#authored-output-recipes) can be saved,
 inspected and undone through the shared command set. Output Setup can generate a metric
-Gerber and drill package from those settings. The Manufacturing reviewer recognizes
-packages with selected outputs and checks the files they include.
+Gerber and drill package from unsaved settings or from a saved recipe. Run a saved recipe from
+**Manufacture › Fabrication**, from Output Setup, or by passing its UUID to
+`pcb.export_fabrication` as `recipe`. [Captured recipe runs](../design/multiboard-assembly-and-outputs.md#captured-fabrication-recipe-runs)
+identify the captured project and creation time in their Gerber headers. The
+Manufacturing reviewer recognizes packages with selected outputs and checks the files they include.

@@ -90,6 +90,14 @@ report without changing copper, revision or undo. A stale revision returns `stal
 [Unroute one connection](../pcb/unroute.md#unroute-one-connection) for the
 behavior and other refusal cases.
 
+`pcb.fanout_pads` takes `board`, `expected_revision`, and either `pads` (pad
+addresses) or `footprint` with optional `nets`. It adds a stub and a through via
+from each pad to its net's inner-layer zone in one undo step. `execute` returns
+`revision` and `fanout` with `fanned` rows (via and stub geometry, plus `via_id`
+and `track_ids` once applied) and `refused` rows with a `reason`, even with
+project inspection disabled. `dry_run` and `all_or_nothing` are supported. See
+[Fan out pads to planes](../pcb/fanout.md#fan-out-pads-to-planes).
+
 `pcb.check_design` checks the addressed board without editing it; `execute` returns
 `design_check` with the `rules` used, `violations` (each with a `kind`, `message`,
 representative `at` point and `items`), `counts` per kind and the `total`. `counts` and
@@ -127,7 +135,10 @@ maximums downward. The report includes per-property `sources`. Kinds are `short`
 are set), `unconnected`,
 `no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap`,
 `zone_fabrication` and `silkscreen_clearance`. A `silkscreen_unavailable` finding indicates that an opening could
-not be resolved or measured. `short` and `unconnected` findings also carry `nets`: each
+not be resolved or measured. An `unconnected_unavailable` finding indicates that unrouted
+connections were not checked; its message gives the reason, such as a board with footprints
+but no [accepted connectivity](../pcb/board-ratsnest.md) yet (a board imported from KiCad,
+say). `short` and `unconnected` findings also carry `nets`: each
 entry has a snapshot-local `net` index (not a saved ID), a display `name` and the involved
 component `terminals`. An unrouted connection lists its one net and both endpoint terminals,
 and its message names the net, such as "Unrouted connection on net GND". When the net has no
@@ -299,7 +310,12 @@ track edits.
 `pcb.add_via` places one standalone through via from `at`, with optional `via_diameter_nm` and
 `via_drill_nm`, in one undo step, refusing a second via at the same position, a pad
 that would join two nets, or a via inside a footprint rule area that forbids vias. Its result adds the new via's UUID as `via_id`. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and
-`dy_nm`, keeping sizes and layers. `pcb.reshape_tracks` sets new `start` and `end` points for each listed `track` at once,
+`dy_nm`, keeping sizes and layers. It moves only the addressed copper, so a track ending on a moved
+via is left behind; use `pcb.move_items` with `preserve_contacts: true` to keep it attached, as the
+editor's via drag, M move and arrow nudge do. Such a move of tracks and vias only runs as a
+prepared copper edit, like `pcb.move_tracks`, so an open editor validates it on the background
+copper worker; a `pcb.move_items` with footprints, graphics, zones or arcs, or without
+`preserve_contacts`, runs directly. `pcb.reshape_tracks` sets new `start` and `end` points for each listed `track` at once,
 keeping layers and widths; a collapsed segment is refused. `pcb.set_track_width` gives
 `tracks` one `width_nm`,
 and `pcb.set_via_size` gives `vias` one `via_diameter_nm` and `via_drill_nm`. Each is one
@@ -333,7 +349,7 @@ vias and their attached track ends. Submit the reached plan's `replacements`
 and `via_moves` together with the route and its captured revision. For a
 connected drag, `pcb.reshape_tracks` accepts the same shove modes and computes
 the displacements during preparation. A shove drag accepts up to 256 directly
-dragged segments. With pours enabled, `pcb.plan_route` keeps vias fixed.
+dragged segments. With pours enabled, a via touching a pour of its own net stays fixed.
 Connected drags can shove eligible tracks and vias on the same board. See the
 [route planning and drag contract](../pcb/route-planning.md#through-vias-and-connected-segment-drags).
 
@@ -345,6 +361,9 @@ and zoom; `inspect_editor` reports `board.flipped` per view. It changes no proje
 `view.set_layer_visibility` takes `view` and `mode` (`all` or `active`) through the
 same handler as Show all / Isolate active. Isolation reveals the active layer,
 hides the others and cancels unfinished drawing in that view.
+`view.set_dim_inactive_layers` takes `view` and `dim` and uses the same handler as
+**Layers → Dim inactive layers**. It fades copper off the active layer in that view
+only, without changing project revision or undo; `inspect_editor` reports the choice in `board.dim_inactive_layers`.
 `view.set_layer_color` takes `view`, `layer` (a layer UUID) and `color`
 (`#RRGGBB`, or null to reset). It uses the swatch form's handler and shares the
 personal board/layer palette across all views. `inspect_editor` reports effective
@@ -369,7 +388,10 @@ unavailable copper sides before changing anything.
 To start the MCP server from the repository root, run
 `cargo run --locked -p pcbcraft-cli -- mcp`. To connect an MCP client, point it
 at `pcbcraft-cli mcp`. Pass
-`--project path/to/project.json` (or a folder or `.pc`) after `mcp` to start with a saved snapshot. The
+`--project path/to/project.json` (or a folder or `.pc`) after `mcp` to start with a saved snapshot.
+Set `PCBCRAFT_MCP_TIMING=<file>` to record opt-in per-phase call timing as JSON
+Lines, and run `pcbcraft-cli timing-summary <file>` to print the per-run
+summary ([per-phase call timing](../mcp.md#per-phase-call-timing)). The
 headless session is separate from the app window. Send `inspect: false` with
 `execute` to omit inspection and return the revision for ordinary edits.
 Commands that return their own data, such as exports, clipboard queries, library
@@ -412,6 +434,11 @@ An unknown `board_view` is refused with `invalid_params`. Every other field is t
 same for each choice. For a bounded subset of footprints, pads and copper in an area,
 use `pcb.inspect_region`.
 
+The optional `effective_fields: true` adds each schematic symbol's drawn fields
+(sheet position, rotation and justification, including fields at the library
+default); see [schematic symbol fields](../mcp.md). It is off by default, so the
+default reply and its cost stay unchanged.
+
 Board outline geometry is not a footprint field. The board's edge is built from the
 Board Outline paths in `project.boards[].drawings` and `project.boards[].footprint_outline`.
 A path need not be closed: open paths from both lists join into closed contours, so three
@@ -445,7 +472,8 @@ edits writes against what the first one saved.
 The session records the project's documents (or archive bytes) when it opens it.
 If the project changed on disk since then, or since this session last saved it,
 for example because the desktop editor saved it, `file.save` returns `unavailable`
-and leaves the files as they were; use `file.save_as` to keep the session's
+and leaves the files as they were, apart from completing an earlier failed save's
+recovery journal (see below); use `file.save_as` to keep the session's
 edits elsewhere. The session does not hold the project's save lock while it runs:
 it takes the lock only while opening and while each save checks the files and
 publishes them, and fails at once rather than waiting when another writer holds
@@ -455,11 +483,17 @@ the opened one; use `file.save_as`. A session started without `--project` has no
 saved location, so `file.save` returns `unavailable`. `file.save_as` also returns `unavailable` until the session
 has a project, for example after `project.new`.
 
-If a folder save fails after publishing its recovery journal, a retry can replay
-the save and then report `Project folder changed on disk` because the session
-still has its previous baseline. Use `file.save_as` to keep any newer edits, then
-reopen the original folder in an editable session before saving to it again.
-The [shared retry fix is tracked in #1046](https://github.com/tangency-labs/pcbcraft/issues/1046).
+If an in-place folder save fails after publishing its recovery journal,
+`file.save` returns `unavailable`. The next `file.save` in the same session
+recovers any active journal under the save lock and accepts the exact documents
+that write committed, including when it had already completed. It then writes
+any newer edits. A folder whose documents match neither the earlier baseline nor
+that committed write is refused. Recovery runs before this check, so a refused
+retry may still have completed the failed save's journal. A refused save may
+also leave recovery partly completed, with some files already written and the
+journal still active; a later open or save completes it. The check compares only
+the current documents, so a change another program made and then undid is not
+detected.
 
 #### Save a headless copy
 
@@ -563,6 +597,21 @@ edits as the editor. Both accept `items: {"symbols": ["symbol-2"], "wires": []}`
 and `expected_revision`; moving also takes `dx_nm` and `dy_nm`. Obtain IDs from
 inspection. Missing IDs, stale revisions and invalid geometry reject the complete
 operation. Selecting a group and the live rectangle remain window state.
+
+`schematic.align_symbols` and `schematic.distribute_symbols` move `symbols` along one
+`axis` so their origins line up or are evenly spaced, with attached wiring kept
+orthogonal and connected, as one undo step. Targets snap to `grid_nm` when given, as the
+editor passes its active schematic grid, and otherwise to the 1.27 mm grid. `dry_run: true` reports the planned
+positions, pins landing on other pins, wires or labels, and nets that would be joined,
+split or renamed; a move that changes connectivity is refused unless
+`allow_connectivity_change` is true. Before committing, check both `refusal` and
+`connectivity_changes`: a plan can list joined, split or renamed nets without a
+`refusal`, and the commit still needs the flag. A stretched wire crossing another
+net's label reports `refusal` and no `connectivity_changes`; repeat the dry run with
+`allow_connectivity_change: true` to see the nets it would change. Other refusals,
+such as a pin leaving the sheet or wire healing failing, do not depend on the flag:
+change the arrangement instead. See
+[align and distribute symbols](../schematic/align-distribute.md#through-mcp).
 
 Library authoring actions now include atomic `replace_many`, `resize_rectangle`
 (resize one rectangle; attached symbol pins follow unless `shape_only`), `edit_pins` (symbol
