@@ -170,7 +170,8 @@ fn pages_partition_the_result_and_refuse_a_stale_continuation() {
     apply(&mut s, sheet_text::ADD, json!({"sheet":root,"text":"Later","x_nm":-30 * G,"y_nm":-30 * G}));
     let stale = query(&mut s, json!({"sheet":root,"limit":2,"offset":next["offset"],"expected_revision":next["expected_revision"]}));
     assert!(matches!(stale, Err(CommandError::StaleRevision { current }) if current == s.revision()), "{stale:?}");
-    let past = query(&mut s, json!({"sheet":root,"offset":10_000,"expected_revision":s.revision()})).unwrap();
+    let revision = s.revision();
+    let past = query(&mut s, json!({"sheet":root,"offset":10_000,"expected_revision":revision})).unwrap();
     assert_eq!((past["sheet"]["returned"].clone(), past["sheet"]["next"].clone()), (json!(0), Value::Null));
 }
 
