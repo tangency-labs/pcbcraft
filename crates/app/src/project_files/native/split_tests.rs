@@ -1102,10 +1102,10 @@ fn legacy_board_save_migrates_once_and_groups_keep_the_current_format() {
 #[test]
 fn saved_board_formats_keep_current_raw_bytes_on_desktop() {
     let dir = tempfile::tempdir().unwrap();
-    for version in ["42", "43", "59", "76"] {
+    for version in ["42", "43", "59", "85"] {
         let legacy = matches!(version, "42" | "43");
         let mut s = session();
-        if version == "76" {
+        if version == "85" {
             use pcbcraft_engine::{ADD_DRAWING, board::setup::LayerPurpose};
             let layer =
                 s.project().unwrap().boards().next().unwrap().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap();
@@ -1123,7 +1123,7 @@ fn saved_board_formats_keep_current_raw_bytes_on_desktop() {
         let canonical = encode_documents(snapshot).unwrap();
         let mut source = canonical.clone();
         let board = std::str::from_utf8(&source[&path]).unwrap();
-        assert!(board.contains(if version == "76" { "pcbcraft-board/76" } else { CURRENT_BOARD_FORMAT }));
+        assert!(board.contains(if version == "85" { "pcbcraft-board/85" } else { CURRENT_BOARD_FORMAT }));
         let board = if legacy { board.replacen(CURRENT_BOARD_FORMAT, &format!("pcbcraft-board/{version}"), 1) } else { board.to_owned() };
         source.insert(path.clone(), format!("{board}\n \t").into_bytes());
         let expected = if legacy { &canonical[&path] } else { &source[&path] };
