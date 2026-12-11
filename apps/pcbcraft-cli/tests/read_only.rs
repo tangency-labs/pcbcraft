@@ -94,7 +94,8 @@ fn headless_mcp_render_snapshot_returns_matching_png_without_mutating_archive() 
     let dir = tempfile::tempdir()?;
     let project = synthetic_board_project()?;
     let board = project.board_target().and_then(|target| project.board_view(target)).ok_or("missing synthetic board")?;
-    let expected_b64 = render_board(board, StandardView::Iso, [64, 48])?.image.to_png_base64()?;
+    let expected = render_board(board, StandardView::Iso, [64, 48])?;
+    let expected_b64 = expected.image.to_png_base64()?;
     let archive = dir.path().join("board.pc");
     let archive_bytes = persistence::encode_packed(project)?;
     fs::write(&archive, &archive_bytes)?;
@@ -136,6 +137,7 @@ fn headless_mcp_render_snapshot_returns_matching_png_without_mutating_archive() 
         (&meta["view"], &meta["width"], &meta["height"], &meta["nominal_thickness"]),
         (&serde_json::json!("isometric"), &serde_json::json!(64), &serde_json::json!(48), &serde_json::json!(true))
     );
+    assert_eq!(meta["copper_pours"], expected.pours.name());
 
     let ui_refused: serde_json::Value = serde_json::from_str(ui_refused)?;
     assert_eq!(ui_refused["result"]["isError"], true);
