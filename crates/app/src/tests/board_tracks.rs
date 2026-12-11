@@ -4800,7 +4800,7 @@ fn f_flips_footprints_between_sides() {
     let center = at(&h, position);
     click_canvas_at(&mut h, center);
     assert!(h.query_by_label("Bottom").is_some(), "Properties shows the side");
-    click(&mut h, "Flip footprint to the other side");
+    click_ribbon(&mut h, "Flip footprint to the other side", "Modify", "Flip");
     assert!(!bottom(&h), "the ribbon flips it back");
     assert_eq!(h.state().session.revision(), revision + 2);
 

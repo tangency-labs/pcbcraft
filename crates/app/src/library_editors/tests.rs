@@ -321,6 +321,8 @@ fn properties_forms_validate_atomically_and_protect_unsaved_fields() {
     crate::tests::click(&mut h, "Apply");
     assert_eq!(h.state().library_editors.documents[&id].session.snapshot().native().unwrap(), before.native().unwrap());
     assert!(h.state().library_editors.documents[&id].pending());
+    h.get_by_label("More properties…").scroll_to_me();
+    h.run();
     crate::tests::click(&mut h, "More properties…");
     assert!(matches!(h.state().dialog, Dialog::LibraryProperties(..)));
     h.state_mut().begin_project_close(&Context::default());
@@ -832,7 +834,7 @@ fn library_workspaces_share_the_picker_with_schematic_and_pcb() {
             for (workspace, kind, tool) in [("Symbol Editor", Kind::Symbol, "Pin"), ("Footprint Editor", Kind::Footprint, "Pad")] {
                 choose_workspace(&mut h, workspace);
                 assert_eq!(h.state().library_editors.active_kind(), Some(kind));
-                h.get_by_label(tool);
+                assert!(crate::tests::ribbon_enabled(&mut h, tool, "Draw", tool));
                 h.get_by_label("Library canvas");
                 h.get_by_label("Collapse Browser");
                 h.get_by_label("Collapse Properties");
