@@ -41,14 +41,19 @@ fn resistors_around_capacitor() -> (Session, [(Terminal, Point); 2]) {
     (s, pins)
 }
 
-/// The saved documents of the session's current project.
+/// The saved sheet documents of the session's current project.
 fn documents(s: &Session) -> crate::persistence::Documents {
     documents_of(&s.snapshot().unwrap())
 }
 
-/// The saved documents of `project`, for comparing states that Undo rebuilds as a new snapshot.
+/// The saved sheet documents of `project`, for comparing states that Undo rebuilds as a new
+/// snapshot. `project.json` is left out because its ID high-water mark stays raised after Undo,
+/// so IDs are never reused.
 fn documents_of(project: &Arc<crate::Project>) -> crate::persistence::Documents {
-    crate::persistence::encode_documents(project.clone()).unwrap()
+    let mut documents = crate::persistence::encode_documents(project.clone()).unwrap();
+    documents.retain(|path, _| path.starts_with("sheets/"));
+    assert!(!documents.is_empty(), "the project has a sheet document");
+    documents
 }
 
 /// The bodies and foreign pins the wire with `id` passes through or along.
