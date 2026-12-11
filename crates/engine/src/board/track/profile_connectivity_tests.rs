@@ -206,12 +206,14 @@ fn omitted_zone_copper_suppresses_unproven_disconnects() {
     let board = target.board;
     let net_target = json!({"kind":"persistent","project":target.project,"scope":{"kind":"board","id":board},"net":net});
     edit(&mut session, ADD_VIA, json!({"board":board,"at":VIA_AT,"target":net_target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
-    for (layer, points) in [(top, rect(2_000_000, 7_000_000, 15_000_000, 12_000_000)), (inner_2, rect(10_000_000, 7_000_000, 24_000_000, 12_000_000))]
-    {
+    for (layer, points, holes) in [
+        (top, rect(2_000_000, 7_000_000, 25_000_000, 12_000_000), vec![rect(22_000_000, 7_200_000, 24_000_000, 9_000_000)]),
+        (inner_2, rect(10_000_000, 7_000_000, 24_000_000, 12_000_000), Vec::new()),
+    ] {
         edit(
             &mut session,
             ADD_ZONE,
-            json!({"board":board,"layer":layer,"net":net,"points":points,"options":{
+            json!({"board":board,"layer":layer,"net":net,"points":points,"holes":holes,"options":{
                 "connection":"solid","priority":0,"thermal_gap_nm":300_000,"spoke_width_nm":300_000,
                 "min_island_area_nm2":0,"remove_unconnected_islands":false
             }}),
@@ -229,12 +231,15 @@ fn omitted_zone_copper_suppresses_unproven_disconnects() {
     edit(&mut session, ADD_DRAWING, json!({"board":board,"layer":outline,"closed":true,"points":rect(45_000_000,0,55_000_000,20_000_000)}));
     let separate_at = point(50_000_000, 8_000_000);
     edit(&mut session, ADD_VIA, json!({"board":board,"at":separate_at,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let remote_at = point(28_000_000, 16_000_000);
+    edit(&mut session, ADD_VIA, json!({"board":board,"at":remote_at,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
     let unfilled = session.project().unwrap().board_view(target).unwrap();
     let via_at = |at| unfilled.vias().iter().find(|v| v.at == at).unwrap().id;
     let (via, separate) = (via_at(VIA_AT), via_at(separate_at));
     let report = super::profile_pad_connections(unfilled, None, || Ok(())).unwrap();
     assert_eq!(report[&via], None, "unseen zone copper could bridge the pad and via");
     assert_eq!(report[&outside], Some(false), "zone copper is clipped to stock and cannot heal an outside land");
+    assert_eq!(report[&via_at(remote_at)], Some(false), "an isolated via on the same stock lies outside the omitted zones");
     assert_eq!(report[&separate], Some(false), "a separate stock region without pads remains disconnected");
     let row = session.inspect_via_contacts(&json!({"board":board,"vias":[via]})).unwrap()["vias"][0].clone();
     assert_eq!(row["connected_to_pad"], Value::Null, "the public row carries the same unknown");
@@ -243,7 +248,7 @@ fn omitted_zone_copper_suppresses_unproven_disconnects() {
     let ready = session.project().unwrap().board_view(target).unwrap();
     let (_, fill) = ready.completed_zone_fill().expect("refill produces a Ready fill");
     let report = super::profile_pad_connections(ready, Some(&fill), || Ok(())).unwrap();
-    assert_eq!(report[&via], Some(false), "with zone copper visible the separate pours stay separate");
+    assert_eq!(report[&via], Some(false), "the Ready fill observes both the hole around the via and the separate layers");
     let row = session.inspect_via_contacts(&json!({"board":board,"vias":[via]})).unwrap()["vias"][0].clone();
     assert_eq!(row["connected_to_pad"], false, "the public row answers once the fill is Ready");
 }
@@ -257,12 +262,14 @@ fn remove_pours_and_repour_rekey_the_shared_contact_report() {
     let board = target.board;
     let net_target = json!({"kind":"persistent","project":target.project,"scope":{"kind":"board","id":board},"net":net});
     edit(&mut session, ADD_VIA, json!({"board":board,"at":VIA_AT,"target":net_target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
-    for (layer, points) in [(top, rect(2_000_000, 7_000_000, 15_000_000, 12_000_000)), (inner_2, rect(10_000_000, 7_000_000, 24_000_000, 12_000_000))]
-    {
+    for (layer, points, holes) in [
+        (top, rect(2_000_000, 7_000_000, 25_000_000, 12_000_000), vec![rect(22_000_000, 7_200_000, 24_000_000, 9_000_000)]),
+        (inner_2, rect(10_000_000, 7_000_000, 24_000_000, 12_000_000), Vec::new()),
+    ] {
         edit(
             &mut session,
             ADD_ZONE,
-            json!({"board":board,"layer":layer,"net":net,"points":points,"options":{
+            json!({"board":board,"layer":layer,"net":net,"points":points,"holes":holes,"options":{
                 "connection":"solid","priority":0,"thermal_gap_nm":300_000,"spoke_width_nm":300_000,
                 "min_island_area_nm2":0,"remove_unconnected_islands":false
             }}),

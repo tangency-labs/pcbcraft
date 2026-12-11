@@ -45,10 +45,8 @@ pub(super) struct Material {
     pub(super) pad_nodes: Vec<usize>,
     /// Certified vertical joins between surviving layers of an intact plated through opening.
     pub(super) plated: Vec<(usize, usize)>,
-    /// Layers with omitted zone copper, which can only add possible connections.
-    pub(super) omitted_zone_layers: BTreeSet<Uuid>,
-    /// Conservative envelopes of separately clipped stock, needed only for omitted pours.
-    pub(super) stock_regions: Vec<[f64; 4]>,
+    /// Conservative envelopes of omitted zone copper, clipped to each stock region.
+    pub(super) omitted_zone_bounds: BTreeMap<Uuid, Vec<[f64; 4]>>,
 }
 
 /// Prepare physical copper for one immutable board without altering its authored representation.
@@ -73,7 +71,7 @@ pub(super) fn prepare(view: BoardView<'_>, fill: Option<&Fill>, check: &mut impl
     if layers.is_empty() {
         return Err("Board profile copper requires a physical copper layer.".into());
     }
-    let (zones, omitted_zone_layers) = ready_zones(view, fill)?;
+    let (zones, omitted_zones) = ready_zones(view, fill)?;
     let mut sources = view.tracks().len() + view.arc_tracks().len() + view.vias().len();
     charge(&mut sources, view.project().board.footprints().len(), MAX_SOURCES)?;
     for zone in &zones {
@@ -176,16 +174,45 @@ pub(super) fn prepare(view: BoardView<'_>, fill: Option<&Fill>, check: &mut impl
         }
     }
     check()?;
-    let mut material = candidate.material;
-    if !omitted_zone_layers.is_empty() {
-        material.stock_regions = candidate
-            .stock
-            .islands()
-            .map(|island| island.bounds_nm().ok_or("Cannot resolve bounds of a Board Outline stock region."))
-            .collect::<Result<_, _>>()?;
+    if !omitted_zones.is_empty() && !candidate.material.pad_nodes.is_empty() {
+        candidate.material.omitted_zone_bounds = omitted_zone_bounds(view, &omitted_zones, &candidate.stock, &layers, &mut sources, check)?;
     }
-    material.omitted_zone_layers = omitted_zone_layers;
-    Ok(material)
+    Ok(candidate.material)
+}
+
+/// A pour can only add copper within its authored extent and the resolved stock. Ignore
+/// holes and complex edges in this broad phase so every plausible connection is retained.
+fn omitted_zone_bounds(
+    view: BoardView<'_>,
+    omitted: &BTreeSet<Uuid>,
+    stock: &Regions,
+    layers: &[Uuid],
+    sources: &mut usize,
+    check: &mut impl FnMut() -> Result<(), String>,
+) -> Result<BTreeMap<Uuid, Vec<[f64; 4]>>, String> {
+    let stock_bounds: Vec<_> =
+        stock.islands().map(|island| island.bounds_nm().ok_or("Cannot resolve bounds of a Board Outline stock region.")).collect::<Result<_, _>>()?;
+    let stock_index = Tree::new(stock_bounds.clone());
+    let mut by_layer: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for zone in view.zones().iter().filter(|zone| omitted.contains(&zone.id)) {
+        check()?;
+        let first = zone.points.first().ok_or("Cannot resolve the bounds of an omitted zone.")?;
+        let (x, y) = (first.x_nm as f64, first.y_nm as f64);
+        let bounds = zone.points.iter().skip(1).fold([x, y, x, y], |[x0, y0, x1, y1], point| {
+            let (x, y) = (point.x_nm as f64, point.y_nm as f64);
+            [x0.min(x), y0.min(y), x1.max(x), y1.max(y)]
+        });
+        let intersections = stock_index.candidates(bounds, 0.0);
+        charge(sources, intersections.len().max(1).saturating_mul(zone.layers.len()), MAX_SOURCES)?;
+        for &layer in &zone.layers {
+            ensure_layer(layers, layer)?;
+            by_layer.entry(layer).or_default().extend(intersections.iter().map(|&i| {
+                let [x0, y0, x1, y1] = stock_bounds[i];
+                [bounds[0].max(x0), bounds[1].max(y0), bounds[2].min(x1), bounds[3].min(y1)]
+            }));
+        }
+    }
+    Ok(by_layer)
 }
 
 /// Match every complete supplied zone to its authored layer and net, or omit zone copper
@@ -195,7 +222,7 @@ pub(super) fn prepare(view: BoardView<'_>, fill: Option<&Fill>, check: &mut impl
 /// not an omission; a zone the pour could not make ready is omitted like an unfilled one.
 fn ready_zones<'a>(view: BoardView<'_>, fill: Option<&'a Fill>) -> Result<(Vec<&'a ZoneFill>, BTreeSet<Uuid>), String> {
     let Some(fill) = fill else {
-        return Ok((Vec::new(), view.zones().iter().flat_map(|zone| zone.layers.iter().copied()).collect()));
+        return Ok((Vec::new(), view.zones().iter().map(|zone| zone.id).collect()));
     };
     if fill.board != view.target {
         return Err("Supplied Ready fill belongs to a different board.".into());
@@ -220,8 +247,7 @@ fn ready_zones<'a>(view: BoardView<'_>, fill: Option<&'a Fill>) -> Result<(Vec<&
     if authored.keys().any(|(id, _)| !unavailable.contains(id)) {
         return Err("Supplied Ready fill does not cover every authored zone layer.".into());
     }
-    let omitted = view.zones().iter().filter(|zone| unavailable.contains(&zone.id)).flat_map(|zone| zone.layers.iter().copied()).collect();
-    Ok((ready, omitted))
+    Ok((ready, unavailable))
 }
 
 /// Reject unsupported authored cuts before projection can omit an out-of-range slot. Bound
@@ -548,7 +574,7 @@ mod tests {
         });
         let (ready, omitted) = ready_zones(view, Some(&partial)).unwrap();
         assert_eq!(ready.len(), 1, "the not-ready zone is omitted, not refused");
-        assert_eq!(omitted, layers.into_iter().collect::<BTreeSet<_>>());
+        assert_eq!(omitted, BTreeSet::from([both]));
         let mut foreign = (*complete).clone();
         foreign.zones[0].net = Uuid::from_u128(1);
         assert!(ready_zones(view, Some(&foreign)).unwrap_err().contains("does not match authored zone"));

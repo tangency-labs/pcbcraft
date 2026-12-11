@@ -262,9 +262,8 @@ fn connected_vias(
     Ok(results)
 }
 
-/// Treat every stock region on an omitted layer as potentially filled. Envelopes can merge
-/// nearby regions conservatively, so these joins can only yield unknown contact. They do not
-/// bridge layers without a plated connection already in the possible-contact graph.
+/// Join overlapping omitted-zone envelopes and known conductors on the same layer.
+/// These joins only establish possible contact, so they can only yield unknown results.
 fn connect_possible_omitted_zones(
     material: &profile_material::Material,
     layers: &BTreeMap<Uuid, Vec<usize>>,
@@ -272,29 +271,28 @@ fn connect_possible_omitted_zones(
     visits: &mut usize,
     check: &mut impl FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
-    if material.omitted_zone_layers.is_empty() || material.pad_nodes.is_empty() {
-        return Ok(());
-    }
-    let stock = &material.stock_regions;
-    let index = Tree::new(stock.clone());
-    let mut candidates = |bounds| -> Result<Vec<usize>, String> {
-        check()?;
-        let hits = index.candidates(bounds, TOLERANCE_NM);
-        *visits = visits.checked_sub(hits.len().max(1)).ok_or("Profile connectivity exceeded its omitted-zone visit budget")?;
-        Ok(hits)
-    };
-    let mut regions: Vec<_> = (0..stock.len()).collect();
-    for (region, &bounds) in stock.iter().enumerate() {
-        for other in candidates(bounds)?.into_iter().filter(|&other| other > region) {
-            join(&mut regions, region, other);
+    for (layer, envelopes) in &material.omitted_zone_bounds {
+        let Some(nodes) = layers.get(layer) else { continue };
+        if envelopes.is_empty() {
+            continue;
         }
-    }
-    for nodes in material.omitted_zone_layers.iter().filter_map(|layer| layers.get(layer)) {
+        let index = Tree::new(envelopes.clone());
+        let mut candidates = |bounds| -> Result<Vec<usize>, String> {
+            check()?;
+            let hits = index.candidates(bounds, TOLERANCE_NM);
+            *visits = visits.checked_sub(hits.len().max(1)).ok_or("Profile connectivity exceeded its omitted-zone visit budget")?;
+            Ok(hits)
+        };
         let first = possible.len();
-        possible.extend(first..first + stock.len());
+        possible.extend(first..first + envelopes.len());
+        for (zone, &bounds) in envelopes.iter().enumerate() {
+            for other in candidates(bounds)?.into_iter().filter(|&other| other > zone) {
+                join(possible, first + zone, first + other);
+            }
+        }
         for &node in nodes {
-            for region in candidates(material.contours[node].1.bounds())? {
-                join(possible, node, first + find(&mut regions, region));
+            for zone in candidates(material.contours[node].1.bounds())? {
+                join(possible, node, first + zone);
             }
         }
     }

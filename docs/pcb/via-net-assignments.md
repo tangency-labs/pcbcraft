@@ -121,9 +121,10 @@ survives only as a fragment still reports `true`. Three row shapes exist: `true`
 or `false` for proven contact or severance, `null` without `geometry_error` for
 an unknown (boundary-sensitive contact such as a point pinch or a disconnect
 that omitted zone copper could heal). A via wholly outside the stock stays
-disconnected. The query also reports disconnection when the omitted copper
-has no plausible path from the via to a pad. The reply uses
-`null` with `geometry_error` when the
+disconnected. For omitted pours, the query uses each zone's bounds on its
+authored layers, clipped to the board stock. A distant unfilled zone leaves a
+proven disconnection intact. Refill to resolve cases where these bounds leave
+contact possible. The reply uses `null` with `geometry_error` when the
 physical geometry cannot be resolved: an open or crossing outline, an
 unconfigured stackup, teardrops, unsupported footprint cuts, boards past the
 source budget, or a failed
