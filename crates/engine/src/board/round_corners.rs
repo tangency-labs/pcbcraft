@@ -233,7 +233,8 @@ fn parallel(a: Vec2, b: Vec2) -> bool {
 /// at one point of one layer and both are selected; it is skipped, with its reason, when an arc
 /// or a third track also ends there, a via sits on it, the widths differ or the path doubles
 /// back. Straight joints are not corners and are not reported. Corners come in board order of
-/// their points, so reports and refusals are deterministic.
+/// their points, and each corner runs from the segment whose far end is lower in (x, y), so
+/// reports, refusals and the arcs' start and end do not depend on track storage order.
 fn find_corners(tracks: &[Track], arcs: &[ArcTrack], vias: &BTreeSet<(i64, i64)>, selected: &BTreeSet<Uuid>) -> (Vec<Corner>, Vec<(Point, Skip)>) {
     let mut ends: BTreeMap<(Uuid, i64, i64), Vec<usize>> = BTreeMap::new();
     for (index, track) in tracks.iter().enumerate() {
@@ -267,7 +268,13 @@ fn find_corners(tracks: &[Track], arcs: &[ArcTrack], vias: &BTreeSet<(i64, i64)>
             continue;
         }
         let far = |track: &Track| if track.start == point { track.end } else { track.start };
-        match Corner::new(point, layer, a.width_nm, (members[0], far(a)), (members[1], far(b))) {
+        // Take the segment whose far end is lower in (x, y) first, so the arc's start, end and
+        // direction depend on the geometry, not on the order the tracks are stored in.
+        let (mut first, mut second) = ((members[0], far(a)), (members[1], far(b)));
+        if (second.1.x_nm, second.1.y_nm) < (first.1.x_nm, first.1.y_nm) {
+            std::mem::swap(&mut first, &mut second);
+        }
+        match Corner::new(point, layer, a.width_nm, first, second) {
             Ok(corner) => corners.push(corner),
             Err(Some(skip)) => skipped.push((point, skip)),
             Err(None) => {}
