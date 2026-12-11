@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/branding/pcbcraft.svg" width="120" height="120" alt="PCBcraft logo" />
+</p>
+
 <h1 align="center">PCBCraft</h1>
 
 <p align="center">

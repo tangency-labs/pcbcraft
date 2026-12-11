@@ -52,6 +52,10 @@ pub struct SchematicSheet {
     pub(crate) parameters: Arc<crate::parameters::Parameters>,
     /// Free text notes in ascending identity order; they carry no electrical meaning.
     pub(crate) texts: Arc<Vec<crate::sheet_text::Text>>,
+    /// Bus polylines in ascending identity order; they join no net.
+    pub(crate) buses: Arc<Vec<crate::buses::Bus>>,
+    /// Bus entries in ascending identity order; they join no net.
+    pub(crate) bus_entries: Arc<Vec<crate::buses::BusEntry>>,
 }
 
 impl SchematicSheet {
@@ -75,6 +79,8 @@ impl SchematicSheet {
             page: None,
             parameters: Arc::default(),
             texts: Arc::default(),
+            buses: Arc::default(),
+            bus_entries: Arc::default(),
         }
     }
 
@@ -239,6 +245,8 @@ impl Project {
                     .chain(sheet.net_labels.iter().map(|l| l.id))
                     .chain(sheet.subsheets.iter().map(|s| s.id))
                     .chain(sheet.texts.last().map(|t| t.id))
+                    .chain(sheet.buses.last().map(|b| b.id))
+                    .chain(sheet.bus_entries.last().map(|e| e.id))
                     .max()
                     .unwrap_or(0)
                     .max(
@@ -280,7 +288,8 @@ pub fn scoped_command(id: &str) -> bool {
 
 impl Session {
     /// Execute against an immutable sheet projection in an isolated transaction. A failure or
-    /// no-op preserves the exact canonical snapshot and history; success commits once project-wide.
+    /// no-op preserves the exact canonical snapshot and history; success commits once project-wide
+    /// and carries a drawn wire's lineage back for its reply.
     /// `schematic.connect_pins` without `sheet` in a multi-sheet project targets the sheet
     /// holding both terminals' symbols; every other command keeps [`Project::resolve_sheet`].
     pub(super) fn apply_to_sheet(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
@@ -308,7 +317,8 @@ impl Session {
                 return Err(CommandError::CapExceeded("project exceeds the symbol or wire limit".into()));
             }
             project.sheet_index = 0;
-            self.change(project)?;
+            self.change_with_relocated_anchors(project, transaction.relocated_net_anchors)?;
+            self.wire_lineage = transaction.wire_lineage.take();
         }
         Ok(self.revision)
     }
