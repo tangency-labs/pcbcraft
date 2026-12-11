@@ -1563,12 +1563,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let reference_format =
         matches!(board.format.as_str(), REFERENCE_INTENT_BOARD_FORMAT | EXACT_REFERENCE_REVIEW_BOARD_FORMAT | STITCH_GROUP_BOARD_FORMAT);
     if (matching_group_format && board.matching_groups.is_none())
-        || (!matching_group_format
-            && !solder_mask_format
-            && !both_format
-            && !driving_format
-            && !reference_format
-            && board.matching_groups.is_some())
+        || (!matching_group_format && !solder_mask_format && !both_format && !driving_format && !reference_format && board.matching_groups.is_some())
     {
         return Err(
             "board.json: matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84 or 85, and format 71 requires matching_groups"
