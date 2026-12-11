@@ -1594,7 +1594,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || (!reference_format && !curved_vocabulary && board.reference_intent.is_some())
         || board.reference_intent.as_ref().is_some_and(|intent| intent.is_empty())
     {
-        return Err("board.json: reference_intent requires board format 83, 84, 85, 86 or 87 and must be nonempty; formats 83 and 84 require it".into());
+        return Err(
+            "board.json: reference_intent requires board format 83, 84, 85, 86 or 87 and must be nonempty; formats 83 and 84 require it".into()
+        );
     }
     if let Some(marker) = board.pad_override_format {
         if !reference_format && !curved_vocabulary {
@@ -2148,7 +2150,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let has_driving = relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
     if (driving_format && !has_driving) || (has_driving && !driving_format && !combined_island_area_format && !curved_vocabulary && !reference_format)
     {
-        return Err("board.json: driving relations require board format 80, 82, 83, 84, 85, 86 or 87, and format 80 requires a driving relation".into());
+        return Err(
+            "board.json: driving relations require board format 80, 82, 83, 84, 85, 86 or 87, and format 80 requires a driving relation".into()
+        );
     }
     if slanted_format != relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted) {
         return Err(format!("board.json: relation witnesses on slanted edges require {SLANTED_RELATION_BOARD_FORMAT}, and that format requires one"));

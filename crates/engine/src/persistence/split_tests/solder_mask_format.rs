@@ -3,7 +3,7 @@
 use super::*;
 use crate::persistence::documents::{
     COMBINED_ISLAND_AREA_BOARD_FORMAT, CURVED_DRAWING_BOARD_FORMAT, MATCHING_MULTI_LAYER_BOARD_FORMAT, MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT,
-    SOLDER_MASK_BOARD_FORMAT, STITCH_GROUP_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT,
+    SOLDER_MASK_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT,
 };
 use crate::{INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP, SET_VIA_PROTECTION};
 
@@ -104,7 +104,10 @@ fn earlier_headers_with_solder_mask_entries_open_and_save_as_format_72() {
     // Format 87 is the slanted-edge header above the stitch-group header 86, so the
     // newer-release probe uses 88, above the reader ceiling at 87.
     let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/88");
-    assert_eq!(decode_documents(&newer_header).unwrap_err(), newer(&path, "pcbcraft-board/88", super::super::documents::SLANTED_RELATION_BOARD_FORMAT));
+    assert_eq!(
+        decode_documents(&newer_header).unwrap_err(),
+        newer(&path, "pcbcraft-board/88", super::super::documents::SLANTED_RELATION_BOARD_FORMAT)
+    );
 }
 
 /// Mask entries combine with via protection under format 72 and round-trip both. A board saved
