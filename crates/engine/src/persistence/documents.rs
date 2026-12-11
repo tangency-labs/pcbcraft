@@ -1367,6 +1367,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         asset_payloads: Arc::default(),
         board_graphics: Arc::default(),
         board_fill: Arc::default(),
+        via_contacts: Arc::default(),
         upgraded_from: None,
         layout: None,
         circuit_use: None,
