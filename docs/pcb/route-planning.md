@@ -1,5 +1,9 @@
 # Route planning
 
+For circular guide and fixed-radius copper tools and their shared commands, see
+[circular routing](radius-routing.md). The solver below plans straight
+H/V/45° routes; it can avoid existing arcs but does not generate curved corners.
+
 `board::route::walkaround` is the engine's first routing solver for
 [#246](https://github.com/tangency-labs/pcbcraft/issues/246). It plans one route on
 one copper layer around existing copper and returns points; it never edits the

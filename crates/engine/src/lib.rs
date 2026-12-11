@@ -320,6 +320,8 @@ enum ParamKind {
     OutlineCornerSize,
     /// Optional non-empty list of unique 0-based corner vertex indices on a closed outline.
     OutlineCorners,
+    CircularGuide,
+    CircularRoutePrefix,
     TrackPath,
     PreviousRoute,
     TrackWidth,
@@ -659,6 +661,17 @@ impl ParamKind {
             }
             Self::DrawingId => json!({"type":"string","format":"uuid"}),
             Self::OutlineCornerStyle => json!({"type":"string","enum":["chamfer"]}),
+            Self::CircularGuide => board::circular_guide::address_schema(),
+            Self::CircularRoutePrefix => {
+                let Some(route) = command(ADD_TRACKS) else { return json!({"not":{}}) };
+                let mut schema = route.parameter_schema(Some("expected_revision"));
+                if let Some(properties) = schema["properties"].as_object_mut() {
+                    for name in ["board", "expected_revision", "dry_run", "remove_loops"] {
+                        properties.remove(name);
+                    }
+                }
+                schema
+            }
             Self::OutlineCornerSize => json!({"type":"integer","minimum":1,"maximum":crate::schematic::MAX_CENTER_NM}),
             Self::OutlineCorners => json!({
                 "type":"array",
@@ -1530,6 +1543,23 @@ impl ParamKind {
             Self::DrawingId => Err("must identify a drawing or layer by non-nil UUID"),
             Self::OutlineCornerStyle if value.as_str().and_then(board::drawing::CornerStyle::parse).is_some() => Ok(()),
             Self::OutlineCornerStyle => Err("must be a supported corner style (chamfer)"),
+            Self::CircularRoutePrefix => {
+                if !value.is_object() || ["board", "expected_revision", "dry_run", "remove_loops"].iter().any(|name| value.get(name).is_some()) {
+                    return Err("must be an ordinary route prefix scoped by the outer board and revision");
+                }
+                {
+                    let mut checked = value.clone();
+                    checked["expected_revision"] = json!(1);
+                    let route = command(ADD_TRACKS).ok_or("ordinary routing is unavailable")?;
+                    check_params(route, &checked).map_err(|_| "must contain valid ordinary route parameters")
+                }
+            }
+            Self::CircularGuide => serde_json::from_value::<board::circular_guide::Address>(value.clone())
+                .ok()
+                .filter(board::circular_guide::Address::valid)
+                .ok_or(())
+                .map(|_| ())
+                .map_err(|_| "must address a circular guide as {kind: drawing, drawing: non-nil UUID} or {kind: hole/artwork, footprint: ID, index: revision-local index}"),
             Self::OutlineCornerSize if value.as_i64().is_some_and(|n| (1..=crate::schematic::MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::OutlineCornerSize => Err("must be a positive integer in nanometers within board coordinate bounds"),
             Self::OutlineCorners => value
@@ -3769,6 +3799,88 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::circular_guide::INSPECT_GUIDES,
+        title: "Inspect Circular Routing Guides",
+        summary: "List exact circular holes and footprint graphics with revision-local addressed subpaths. No fitted polygons or authored changes.",
+        params: &[Param { required: true, ..BOARD }],
+    },
+    Command {
+        id: board::circular_guide::ROUTE_GUIDE,
+        title: "Route Along Circular Guide",
+        summary: "Connect two points by tangent lines and a concentric native arc at an explicit copper-edge clearance. Resolves the addressed guide against expected_revision and validates all copper in one Undo step. Physical holes allow outside routing only. Graphic clearance is measured from its nominal centerline. Complete circular board drawings are also supported.",
+        params: &[
+            Param { required: true, ..BOARD },
+            Param { required: true, ..EXPECTED_REVISION },
+            Param {
+                name: "guide",
+                required: true,
+                summary: "Address from pcb.circular_guides on the captured revision",
+                kind: ParamKind::CircularGuide,
+            },
+            Param {
+                name: "prefix",
+                required: false,
+                summary: "Unpublished ordinary route ending at from, validated and placed atomically with the arc",
+                kind: ParamKind::CircularRoutePrefix,
+            },
+            Param { name: "layer", required: true, summary: "Copper layer UUID", kind: ParamKind::DrawingId },
+            Param { name: "from", required: true, summary: "Route pickup; tangent entry is computed", kind: ParamKind::Point },
+            Param { name: "to", required: true, summary: "Route destination; tangent exit is computed", kind: ParamKind::Point },
+            Param {
+                name: "clearance_nm",
+                required: true,
+                summary: "Guide circumference to copper-edge distance in nanometres",
+                kind: ParamKind::RuleLength,
+            },
+            Param { name: "width_nm", required: true, summary: "Copper width in nanometres", kind: ParamKind::TrackWidth },
+            Param {
+                name: "inside",
+                required: false,
+                summary: "Route inside a graphic circle; default outside; invalid for physical holes",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "clockwise",
+                required: false,
+                summary: "Optional fixed sweep in board coordinates; omit to choose the shorter feasible tangent construction",
+                kind: ParamKind::Flag,
+            },
+            Param { name: "dry_run", required: false, summary: "Validate without publishing or history changes", kind: ParamKind::Flag },
+        ],
+    },
+    Command {
+        id: board::radius_route::ROUTE_RADIUS,
+        title: "Route Radius Arc",
+        summary: "Add one true circular track from a start, outgoing tangent and endpoint direction at an explicit centerline radius. Checks copper and board-edge clearance and class width; one Undo step, dry_run publishes nothing. The endpoint is projected onto the radius, with native integer precision reported in the arc.",
+        params: &[
+            Param { required: true, ..BOARD },
+            Param { required: true, ..EXPECTED_REVISION },
+            Param { name: "layer", required: true, summary: "Copper layer UUID", kind: ParamKind::DrawingId },
+            Param { name: "start", required: true, summary: "Exact arc start", kind: ParamKind::Point },
+            Param { name: "tangent", required: true, summary: "Point defining the outgoing tangent from start", kind: ParamKind::Point },
+            Param {
+                name: "toward",
+                required: true,
+                summary: "Endpoint direction from the circle center; projected onto the radius",
+                kind: ParamKind::Point,
+            },
+            Param {
+                name: "radius_nm",
+                required: true,
+                summary: "Copper-centerline radius in nanometres; represented within 1 nm",
+                kind: ParamKind::OutlineCornerSize,
+            },
+            Param { name: "width_nm", required: true, summary: "Copper width in nanometres", kind: ParamKind::TrackWidth },
+            Param {
+                name: "clockwise",
+                required: false,
+                summary: "Clockwise in board coordinates (X right, Y down); default true",
+                kind: ParamKind::Flag,
+            },
+            Param { name: "dry_run", required: false, summary: "Check and report without changing the board or history", kind: ParamKind::Flag },
+        ],
+    },
+    Command {
         id: board::arc::SET_ARCS,
         title: "Store Circular Tracks",
         summary: "Replace circular copper records. Stores exact records without conductive validation. Connectivity, ratsnest, via inspection, clearance queries, DRC, zone refill, fabrication, arc transforms, item moves and board clipboard account for arcs. Route planning (pcb.plan_route), route rules (pcb.route_rules) and validated pcb.add_tracks account for arcs; other straight-only copper edits still refuse arc boards. One undo step; dry_run returns the full before/after lists without changes.",
@@ -4491,7 +4603,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::placement_report::PLACEMENT_REPORT,
         title: "Placement Report",
-        summary: "Report ratsnest length and crossings without editing. Includes total airwire length and count, crossings overall and per net pair, lengths per net and footprint, and the longest airwires with their pads for comparing placements before routing.",
+        summary: "Report ratsnest length and crossings without editing. Includes total airwire length and count, crossings overall and per net pair, lengths per net and footprint, the longest airwires with their pads, and the distance from each capacitor pad on a supply net to the nearest same-net pad of each IC, for comparing placements before routing.",
         params: &[
             BOARD,
             Param {
@@ -6488,6 +6600,7 @@ impl Session {
             | board::replication::MATCH_BLOCK_TARGETS
             | board::class_rules::ROUTE_RULES
             | board::via_nets::INSPECT_VIA_CONTACTS
+            | board::circular_guide::INSPECT_GUIDES
             | board::region::INSPECT_REGION
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
@@ -6509,6 +6622,8 @@ impl Session {
             | RESHAPE_TRACKS
             | REPLACE_TRACK_PATH
             | TUNE_TRACK_LENGTH
+            | board::radius_route::ROUTE_RADIUS
+            | board::circular_guide::ROUTE_GUIDE
             | MERGE_TRACKS
             | SET_TRACK_WIDTH
             | SET_VIA_NET
@@ -6920,6 +7035,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.inspect_net_appearance(params);
         }
+        if id == board::circular_guide::INSPECT_GUIDES {
+            self.validate_project_command(id, params)?;
+            return self.circular_guides(params);
+        }
         if id == board::class_rules::ROUTE_RULES {
             self.validate_project_command(id, params)?;
             return self.route_rule_query(params);
@@ -7035,6 +7154,12 @@ impl Session {
         }
         if id == REPLACE_TRACK_PATH {
             return self.replace_track_path(params);
+        }
+        if matches!(id, board::radius_route::ROUTE_RADIUS | board::circular_guide::ROUTE_GUIDE) {
+            return self.route_radius(
+                if id == board::circular_guide::ROUTE_GUIDE { board::circular_guide::ROUTE_GUIDE } else { board::radius_route::ROUTE_RADIUS },
+                params,
+            );
         }
         if id == TUNE_TRACK_LENGTH {
             self.validate_project_command(id, params)?;
@@ -7494,6 +7619,7 @@ impl Session {
                     | PREVIEW_REFERENCE_RENAME
                     | board::reference_check::CHECK
                     | board::via_nets::INSPECT_VIA_CONTACTS
+                    | board::circular_guide::INSPECT_GUIDES
                     | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
                     | board::replication::MATCH_BLOCK_TARGETS
             );
@@ -7522,7 +7648,19 @@ impl Session {
                     | board::route_length::MEASURE_ROUTES
                     | board::route::PLAN_ROUTE
                     | board::class_rules::ROUTE_RULES
+                    | board::circular_guide::INSPECT_GUIDES
+                    | board::circular_guide::ROUTE_GUIDE
+                    | board::radius_route::ROUTE_RADIUS
                     | ADD_TRACKS
+                    | ADD_VIA
+                    | ADD_VIA_ARRAY
+                    | MOVE_TRACKS
+                    | RESHAPE_TRACKS
+                    | REPLACE_TRACK_PATH
+                    | SET_TRACK_WIDTH
+                    | SET_VIA_SIZE
+                    | SET_VIA_NET
+                    | DELETE_TRACKS
                     | board::matching_groups::report::REPORT
                     | board::route_length::MEASURE_SIGNAL_PATH
             )
@@ -7596,6 +7734,7 @@ impl Session {
                 | board::replication::MATCH_BLOCK_TARGETS
                 | board::class_rules::ROUTE_RULES
                 | board::via_nets::INSPECT_VIA_CONTACTS
+                | board::circular_guide::INSPECT_GUIDES
                 | board::region::INSPECT_REGION
                 | board::power::TRACK_CAPACITY
                 | board::power::VOLTAGE_DROP
@@ -7617,6 +7756,8 @@ impl Session {
                 | RESHAPE_TRACKS
                 | REPLACE_TRACK_PATH
                 | TUNE_TRACK_LENGTH
+                | board::radius_route::ROUTE_RADIUS
+                | board::circular_guide::ROUTE_GUIDE
                 | MERGE_TRACKS
                 | SET_TRACK_WIDTH
                 | SET_VIA_NET
@@ -8108,6 +8249,9 @@ impl Session {
             board::fill::INSPECT_FILL => {
                 self.inspect_zone_fill(params)?;
             }
+            board::circular_guide::INSPECT_GUIDES => {
+                self.circular_guides(params)?;
+            }
             board::class_rules::ROUTE_RULES => {
                 self.route_rule_query(params)?;
             }
@@ -8177,6 +8321,12 @@ impl Session {
             REMOVE_STITCH_GROUP => self.remove_stitch_group(params)?,
             REPLACE_TRACK_PATH => {
                 self.replace_track_path(params)?;
+            }
+            board::radius_route::ROUTE_RADIUS | board::circular_guide::ROUTE_GUIDE => {
+                self.route_radius(
+                    if id == board::circular_guide::ROUTE_GUIDE { board::circular_guide::ROUTE_GUIDE } else { board::radius_route::ROUTE_RADIUS },
+                    params,
+                )?;
             }
             TUNE_TRACK_LENGTH => {
                 self.validate_project_command(id, params)?;

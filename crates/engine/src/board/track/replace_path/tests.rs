@@ -400,3 +400,37 @@ fn a_touched_pad_is_checked_on_the_destination_layer() {
     assert!(error.contains(&format!("pad {number} of {footprint_id}")), "{error}");
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
+
+/// Both straight-only and arc-bearing boards preserve midpoint via contacts. Circular
+/// contacts use their analytic sweep; a detour that keeps every contact remains undoable.
+#[test]
+fn circular_path_replacement_preserves_vias_and_arc_contacts() {
+    for variant in 0..3 {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+        let target = view(&s).target;
+        let layer = copper_layers(&s)[0];
+        let a = Point { x_nm: -2_000_000, y_nm: 0 };
+        let b = Point { x_nm: 2_000_000, y_nm: 0 };
+        s.apply(ADD_TRACKS, &json!({"layer":layer,"points":[a,b],"width_nm":250_000,"expected_revision":s.revision()})).unwrap();
+        if variant != 2 {
+            s.apply(ADD_VIA, &json!({"at":Point{x_nm:0,y_nm:0},"expected_revision":s.revision()})).unwrap();
+        }
+        let track = view(&s).tracks()[0].id;
+        if variant > 0 {
+            let x = if variant == 1 { 10_000_000 } else { 0 };
+            s.apply(crate::board::arc::SET_ARCS,&json!({"board":target.board,"arcs":[{"id":Uuid::from_u128(77),"layer":layer,"width_nm":250_000,"center":Point{x_nm:x,y_nm:1_000_000},"start":Point{x_nm:x,y_nm:0},"end":Point{x_nm:x+1_000_000,y_nm:1_000_000},"direction":"clockwise"}],"expected_revision":s.revision()})).unwrap();
+        }
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let bad = json!({"board":target.board,"tracks":[track],"points":[a,Point{x_nm:-2_000_000,y_nm:-2_000_000},Point{x_nm:2_000_000,y_nm:-2_000_000},b]});
+        let error = replace(&mut s, bad).unwrap_err();
+        assert!(error.contains("no longer touch"), "{error}");
+        assert!(error.contains(if variant == 2 { "track" } else { "via" }), "{error}");
+        assert_eq!(before, encode_documents(s.snapshot().unwrap()).unwrap());
+        let good = json!({"board":target.board,"tracks":[track],"points":[a,Point{x_nm:-1_000_000,y_nm:-1_000_000},Point{x_nm:0,y_nm:0},Point{x_nm:1_000_000,y_nm:-1_000_000},b]});
+        replace(&mut s, good).unwrap();
+        s.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(before, encode_documents(s.snapshot().unwrap()).unwrap());
+    }
+}
