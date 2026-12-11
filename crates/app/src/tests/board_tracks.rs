@@ -164,6 +164,18 @@ fn routable_with<'a>(definition: &str) -> Harness<'a, PcbApp> {
 
 /// Resolve the same command-created board at a chosen footprint pitch for routing channels.
 fn routable_spaced<'a>(definition: &str, pitch_nm: i64) -> Harness<'a, PcbApp> {
+    routable_connected(definition, pitch_nm, &["1"])
+}
+
+/// Two 0402 resistors on the routable board with two accepted nets: terminal 1 to terminal 1
+/// and terminal 2 to terminal 2, so copper can be refused for joining them.
+fn routable_two_nets<'a>() -> Harness<'a, PcbApp> {
+    routable_connected("resistor-0402", 10_160_000, &["1", "2"])
+}
+
+/// The routable board, connecting each listed terminal of the first resistor to the same
+/// terminal of the second before board setup and the accepted baseline.
+fn routable_connected<'a>(definition: &str, pitch_nm: i64, terminals: &[&str]) -> Harness<'a, PcbApp> {
     let mut h = harness();
     h.set_size(egui::vec2(1400., 900.));
     h.state_mut().run("project.new", &json!({"create_board":true}));
@@ -179,11 +191,14 @@ fn routable_spaced<'a>(definition: &str, pitch_nm: i64) -> Harness<'a, PcbApp> {
             &json!({"symbol":symbol,"definition":definition,"mapping":{"1":"2","2":"1"},"x_nm":index*pitch_nm,"y_nm":0,"expected_revision":revision}),
         );
     }
-    let revision = h.state().session.revision();
-    h.state_mut().run(
-        CONNECT_PINS,
-        &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":revision}),
-    );
+    for terminal in terminals {
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":symbols[0],"terminal":terminal},"to":{"symbol":symbols[1],"terminal":terminal},"expected_revision":revision}),
+        );
+        assert_eq!(h.state().message, None, "connect terminal {terminal}");
+    }
     let revision = h.state().session.revision();
     h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
     let revision = h.state().session.revision();
@@ -198,7 +213,7 @@ fn routable_spaced<'a>(definition: &str, pitch_nm: i64) -> Harness<'a, PcbApp> {
     h
 }
 
-/// Curved copper and straight tracks remain visible while canvas editing is unavailable.
+/// Curved copper and straight tracks remain visible with the circular-copper notice.
 #[test]
 fn circular_copper_paints_native_tracks_and_keeps_editing_guarded() {
     let mut h = routable();
@@ -249,6 +264,103 @@ fn circular_copper_paints_native_tracks_and_keeps_editing_guarded() {
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
     assert!(h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().is_empty());
+}
+
+/// The Track tool uses the arc-aware planner and commit job on the actual canvas. Walkaround
+/// detours on the active layer, and Shove moves a straight track beside a fixed arc. Undo
+/// restores the original copper in both cases.
+#[test]
+fn canvas_routes_past_fixed_circular_copper() {
+    use pcbcraft_engine::board::{route::Mode, setup::LayerPurpose};
+
+    for mode in [Mode::Walkaround, Mode::Shove] {
+        let mut h = routable();
+        let board = h.state().session.project().unwrap().board_target().unwrap();
+        let top = layer_named(&h, "Top");
+        let outline = h
+            .state()
+            .session
+            .project()
+            .unwrap()
+            .board_view(board)
+            .unwrap()
+            .layers()
+            .into_iter()
+            .find(|layer| layer.purpose == LayerPurpose::Outline)
+            .unwrap()
+            .id;
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::ADD_DRAWING,
+            &json!({"board":board.board,"layer":outline,"closed":true,"expected_revision":revision,
+            "points":[p(-2_000_000,-2_000_000),p(31_000_000,-2_000_000),p(31_000_000,13_000_000),p(-2_000_000,13_000_000)]}),
+        );
+        assert_eq!(h.state().message, None);
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"board":board.board,"layer":top,"width_nm":500_000,"expected_revision":revision,
+            "points":[p(17_780_000,7_620_000),p(27_780_000,7_620_000)]}),
+        );
+        assert_eq!(h.state().message, None);
+        let rail = tracks(&h)[0].clone();
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::board::arc::SET_ARCS,
+            &json!({"board":board.board,"expected_revision":revision,"arcs":[
+                {"id":"00000000-0000-0000-0000-000000000001","layer":top,"width_nm":300_000,
+                 "center":p(6_350_000,5_080_000),"start":p(6_350_000,2_540_000),"end":p(6_350_000,7_620_000),"direction":"clockwise"},
+                {"id":"00000000-0000-0000-0000-000000000002","layer":top,"width_nm":200_000,
+                 "center":p(24_280_000,6_320_000),"start":p(23_880_000,6_320_000),"end":p(24_680_000,6_320_000),"direction":"counterclockwise"}
+            ]}),
+        );
+        assert_eq!(h.state().message, None);
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let arcs = h.state().session.project().unwrap().board_view(board).unwrap().arc_tracks().to_vec();
+        let revision = h.state().session.revision();
+        h.run();
+        click(&mut h, "Fit board");
+        assert_eq!(h.state().views.active.board.tracks.policy().0, Mode::Walkaround);
+        click(&mut h, "Route tracks on the active copper layer");
+        assert!(h.state().views.active.board.tracks.tool, "Track should arm on an arc board");
+        let (start, end) = if mode == Mode::Shove {
+            right_click_route(&mut h, p(19_812_000, 9_652_000));
+            click(&mut h, "Shove tracks");
+            (p(19_812_000, 9_652_000), p(25_654_000, 8_128_000))
+        } else {
+            (p(2_540_000, 5_080_000), p(12_700_000, 5_080_000))
+        };
+        for point in [start, end] {
+            let pos = at(&h, point);
+            assert!(h.get_by_label("PCB canvas").rect().contains(pos), "{mode:?}: {point:?} projects off the canvas at {pos:?}");
+            assert!(!h.state().views.active.canvas_cards.iter().any(|card| card.contains(pos)), "{mode:?}: {point:?} is under a card");
+        }
+        click_route(&mut h, start);
+        assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start].as_slice()), "{mode:?}: route did not start");
+        h.hover_at(at(&h, end));
+        h.run_steps(200);
+        assert_eq!(h.state().message, None, "{mode:?}");
+        let state = &h.state().views.active.board.tracks;
+        let preview = state.preview_route_points().unwrap_or_else(|| panic!("{mode:?}: no preview, preparation {:?}", state.preparation_status()));
+        assert!(preview.len() > 2, "{mode:?} preview: {preview:?}");
+        assert_eq!(preview.first(), Some(&start));
+        assert_eq!(preview.last(), Some(&end));
+        assert_eq!(h.state().session.revision(), revision);
+        click_route(&mut h, end);
+        h.key_press(Key::Enter);
+        h.run_steps(200);
+        assert_eq!(h.state().message, None, "{mode:?}");
+        assert_eq!(h.state().session.revision(), revision + 1);
+        let laid = tracks(&h);
+        for leg in preview.windows(2) {
+            assert!(laid.iter().any(|t| [t.start, t.end] == leg || [t.end, t.start] == leg), "missing preview leg {leg:?}");
+        }
+        assert_eq!(laid.contains(&rail), mode == Mode::Walkaround);
+        assert_eq!(h.state().session.project().unwrap().board_view(board).unwrap().arc_tracks(), arcs);
+        h.state_mut().run("edit.undo", &json!({}));
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
 }
 
 /// The canvas names the teardrop recovery command and returns after the last intent is removed.
@@ -1559,6 +1671,167 @@ fn m_and_drag_move_selected_copper() {
     assert_ne!(tracks(&h).into_iter().find(|t| t.id == track).unwrap().start, after_m, "the drag moved the track");
 }
 
+/// Add a through via at `at` on the 50 mil grid and return its ID.
+fn add_via_at(h: &mut Harness<'_, PcbApp>, at: Point) -> Uuid {
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::ADD_VIA, &json!({"at":at,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":revision}));
+    h.run();
+    assert_eq!(h.state().message, None);
+    vias(h).into_iter().find(|via| via.at == at).unwrap().id
+}
+
+/// Whether the canvas drew a straight copper stroke between two board points, in any color.
+fn stroke_between(h: &Harness<'_, PcbApp>, a: Point, b: Point) -> bool {
+    let [a, b] = [at(h, a), at(h, b)];
+    h.output().shapes.iter().any(
+        |shape| matches!(&shape.shape, egui::Shape::LineSegment { points, .. } if points[0].distance(a) < 0.001 && points[1].distance(b) < 0.001),
+    )
+}
+
+/// A track ending on a via, on a 50 mil grid away from the fixture's pads. Returns the
+/// harness, the track, the via, the track's far end and the via centre.
+fn via_track_board<'a>() -> (Harness<'a, PcbApp>, Uuid, Uuid, Point, Point) {
+    let mut h = routable();
+    let id = h.state().views.active.id();
+    h.state_mut().set_view_grid(id, 50 * pcbcraft_chrome::grid::NM_PER_MIL);
+    let far = Point { x_nm: 2_540_000, y_nm: -2_540_000 };
+    let joint = Point { x_nm: 6_350_000, y_nm: -2_540_000 };
+    let track = add_track(&mut h, far, joint);
+    let via = add_via_at(&mut h, joint);
+    (h, track, via, far, joint)
+}
+
+/// Run frames until the released copper edit publishes or is refused, and return whether the
+/// release handed a new edit to copper preparation. A small board's job can start and finish
+/// within one frame, so the view's request count is compared rather than its busy state.
+fn settle_copper_release(h: &mut Harness<'_, PcbApp>, revision: u64) -> bool {
+    let requests = h.state().views.active.board.tracks.copper_requests();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        h.step();
+        let state = h.state();
+        if state.session.revision() != revision || state.message.is_some() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the released copper edit did not settle");
+        std::thread::yield_now();
+    }
+    h.run_steps(2);
+    h.state().views.active.board.tracks.copper_requests() > requests
+}
+
+/// Dragging a via moves the track end that sits on it, as an arrow nudge does, in one undo step.
+/// The ghost already shows the attached end following the via before release (#1121). The
+/// release is validated through copper preparation, off the input path, before publication.
+#[test]
+fn dragging_a_via_keeps_its_track_end_attached() {
+    let (mut h, track, via, far, joint) = via_track_board();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    let target = Point { x_nm: 6_350_000, y_nm: -5_080_000 };
+    let drop = hold_drag(&mut h, joint, target);
+    h.run_steps(5);
+    assert!(stroke_between(&h, far, target), "the preview stretches the attached track to the via");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "a preview is not an edit");
+    h.drop_at(drop);
+    assert!(settle_copper_release(&mut h, revision), "the release is prepared, not run synchronously");
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1, "one edit per drag");
+    assert_eq!(vias(&h).into_iter().find(|v| v.id == via).unwrap().at, target);
+    let moved = tracks(&h).into_iter().find(|t| t.id == track).unwrap();
+    assert_eq!((moved.start, moved.end), (far, target), "the end on the via follows it; the far end stays put");
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "one undo restores the via and track");
+}
+
+/// A contact-preserving preview draws exactly the track ends the committed `pcb.move_items`
+/// produces: a neighbour ending partway along a moved track follows it, as does a track end on
+/// the moved via. A move with nothing held on a via previews rigidly (empty).
+#[test]
+fn preserving_preview_matches_the_committed_move() {
+    let (mut h, track, via, far, joint) = via_track_board();
+    let holder = add_track(&mut h, joint, Point { x_nm: joint.x_nm + 2_540_000, y_nm: joint.y_nm });
+    let along = Point { x_nm: 3_810_000, y_nm: far.y_nm };
+    let side = add_track(&mut h, along, Point { x_nm: along.x_nm, y_nm: along.y_nm - 2_540_000 });
+    let selected = BTreeSet::from([via, track]);
+    let offset = (0, 1_270_000);
+    let before = tracks(&h);
+    let capture = |selected: &BTreeSet<Uuid>| pcbcraft_engine::board::movement::ContactPreview::capture(&before, &vias(&h), selected).unwrap();
+    assert!(capture(&BTreeSet::from([track])).is_none(), "no via held: rigid");
+    let preview = capture(&selected).unwrap().ends(offset);
+    assert!(preview.contains_key(&holder) && preview.contains_key(&side), "{preview:?}");
+    let revision = h.state().session.revision();
+    let items = json!({"tracks":[track],"vias":[via]});
+    h.state_mut().run(
+        pcbcraft_engine::board::movement::MOVE_ITEMS,
+        &json!({"items":items,"dx_nm":offset.0,"dy_nm":offset.1,"preserve_contacts":true,"expected_revision":revision}),
+    );
+    h.run();
+    assert_eq!(h.state().message, None);
+    for (original, moved) in before.iter().zip(tracks(&h)) {
+        let drawn = preview.get(&original.id).copied().unwrap_or([original.start, original.end]);
+        assert_eq!(drawn, [moved.start, moved.end], "preview and commit agree for {}", original.id);
+    }
+}
+
+/// M on a selected via behaves like the drag: the track end on the via follows, in one undo step.
+#[test]
+fn m_moving_a_via_keeps_its_track_end_attached() {
+    let (mut h, track, via, far, joint) = via_track_board();
+    let grab = at(&h, joint);
+    click_canvas_at(&mut h, grab);
+    assert_eq!(h.state().views.active.board.tracks.selected, BTreeSet::from([via]));
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    h.hover_at(grab);
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    let target = Point { x_nm: 8_890_000, y_nm: -3_810_000 };
+    let point = at(&h, target);
+    click_canvas_at(&mut h, point);
+    settle_copper_release(&mut h, revision);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1, "one edit per move");
+    assert_eq!(vias(&h).into_iter().find(|v| v.id == via).unwrap().at, target);
+    let moved = tracks(&h).into_iter().find(|t| t.id == track).unwrap();
+    assert_eq!((moved.start, moved.end), (far, target));
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// A via drag whose attached track would join two nets is refused, leaving the board unchanged.
+#[test]
+fn a_via_drag_that_would_join_nets_is_refused() {
+    let mut h = routable_two_nets();
+    let id = h.state().views.active.id();
+    h.state_mut().set_view_grid(id, 50 * pcbcraft_chrome::grid::NM_PER_MIL);
+    // Owned copies, so the project borrow ends before the board is edited below.
+    let mut pads: Vec<(Point, String)> = {
+        let project = h.state().session.project().unwrap();
+        let footprint = project.boards().next().unwrap().footprints().next().unwrap();
+        footprint.pads.iter().filter(|pad| pad.net.is_some()).map(|pad| (pad.center, format!("{:?}", pad.net))).collect()
+    };
+    pads.sort_by_key(|(center, _)| center.x_nm);
+    assert_eq!(pads.len(), 2, "both pads of the first resistor carry a net");
+    assert_ne!(pads[0].1, pads[1].1, "the two pads are on different nets");
+    let (left, right) = (Point { x_nm: -2_540_000, y_nm: -5_080_000 }, Point { x_nm: 2_540_000, y_nm: -5_080_000 });
+    add_track(&mut h, pads[0].0, left);
+    add_track(&mut h, pads[1].0, right);
+    add_via_at(&mut h, left);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    let drop = hold_drag(&mut h, left, right);
+    h.drop_at(drop);
+    assert!(settle_copper_release(&mut h, revision), "the refusal comes from copper preparation");
+    let message = h.state().message.clone().unwrap_or_default();
+    assert!(message.contains("connect nets"), "{message}");
+    assert_eq!(h.state().session.revision(), revision, "a refused move makes no edit");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "nothing detached or moved");
+}
+
 /// Two footprints, a loose track, a second unselected track and a via on a 50 mil grid.
 /// Returns the selectable track, the other track and the via.
 fn group_drag_board<'a>() -> (Harness<'a, PcbApp>, Uuid, Uuid, Uuid) {
@@ -2761,7 +3034,20 @@ fn routed_secondary_click_cancels_text_placement() {
     let mut without_routed = None;
     let mut output = ctx.run_ui(Default::default(), |ui| {
         let response = ui.allocate_rect(rect, egui::Sense::click());
-        without_routed = crate::sheet_text::input(ui, &response, view, rect, &camera, &project, Some(&tool), true, &selection, None, filters);
+        without_routed = crate::sheet_text::input(
+            ui,
+            &response,
+            view,
+            rect,
+            &camera,
+            &project,
+            Some(&tool),
+            true,
+            &selection,
+            None,
+            filters,
+            &crate::keymap::Keymap::default(),
+        );
     });
     output.textures_delta.clear();
     assert!(matches!(without_routed, Some(None)), "idle frame keeps text placement active");
@@ -2772,7 +3058,20 @@ fn routed_secondary_click_cancels_text_placement() {
         assert!(!response.secondary_clicked());
         let key = crate::editor_workspace::routed_click_key(ui.ctx());
         ui.data_mut(|data| data.insert_temp(key, rect.center()));
-        with_routed = crate::sheet_text::input(ui, &response, view, rect, &camera, &project, Some(&tool), true, &selection, None, filters);
+        with_routed = crate::sheet_text::input(
+            ui,
+            &response,
+            view,
+            rect,
+            &camera,
+            &project,
+            Some(&tool),
+            true,
+            &selection,
+            None,
+            filters,
+            &crate::keymap::Keymap::default(),
+        );
     });
     output.textures_delta.clear();
     assert!(matches!(with_routed, Some(Some(crate::schematic_canvas::Click::TextCancel))), "routed secondary click cancels Tool::Text placement");
@@ -4848,6 +5147,111 @@ fn net_highlight_respects_copper_layer_visibility() {
     assert_eq!(h.state().session.revision(), revision);
 }
 
+/// Active-layer copper is painted above other layers: with Bottom active, a Top land under a
+/// Bottom track is painted before that track, and switching to Top reverses the order. Dim
+/// inactive layers fades only copper off the active layer, which stays selectable. With a Top
+/// pour, an inactive Bottom track is painted beneath the active fill and Top tracks above it.
+#[test]
+fn active_layer_copper_paints_above_and_dims_inactive_copper() {
+    let mut h = routable();
+    let line = airwires(&h)[0].clone();
+    let a = line.from.position;
+    let (top, bottom) = (layer_named(&h, "Top"), layer_named(&h, "Bottom"));
+    let across = [Point { x_nm: a.x_nm - 1_270_000, y_nm: a.y_nm }, Point { x_nm: a.x_nm + 1_270_000, y_nm: a.y_nm }];
+    let beside = [Point { x_nm: 0, y_nm: 2_540_000 }, Point { x_nm: 7_620_000, y_nm: 2_540_000 }];
+    for (layer, path) in [(&bottom, across), (&top, beside)] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":250_000,"points":path,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.state_mut().views.active.board.set_layer(&bottom, true, None);
+    h.run();
+    let scheme = pcbcraft_chrome::canvas_scheme::active();
+    let (front, back) = (scheme.copper_front, scheme.copper_back);
+    let dim = |color| pcbcraft_chrome::board::copper_emphasis(color, Some(false));
+    // Paint positions of the Top land at `a` and of the Bottom track across it.
+    let order = |h: &Harness<'_, PcbApp>, land: egui::Color32, track: egui::Color32| {
+        let (pad, start) = (at(h, a), at(h, across[0]));
+        let shapes = &h.output().shapes;
+        let land = shapes.iter().position(|shape| match &shape.shape {
+            egui::Shape::Path(path) => path.fill == land && egui::Rect::from_points(&path.points).contains(pad),
+            _ => false,
+        });
+        let track = shapes.iter().position(|shape| match &shape.shape {
+            egui::Shape::LineSegment { points, stroke } => stroke.color == track && points[0].distance(start) < 0.001,
+            _ => false,
+        });
+        (land.expect("the Top land is painted"), track.expect("the Bottom track is painted"))
+    };
+    let (land, track) = order(&h, front, back);
+    assert!(land < track, "the inactive Top land is painted beneath the active Bottom track");
+    assert!(track_has_color(&h, beside, front), "copper keeps full strength until dimming is on");
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    let revision = h.state().session.revision();
+    h.state_mut().run_window_command(&ctx, "view.set_dim_inactive_layers", &json!({"view":view,"dim":true})).unwrap();
+    h.run();
+    assert!(track_has_color(&h, beside, dim(front)));
+    assert!(track_has_color(&h, across, back), "active copper keeps its color");
+    let (land, track) = order(&h, dim(front), back);
+    assert!(land < track, "the dimmed land stays visible beneath active copper");
+    h.state_mut().views.active.board.set_layer(&top, true, None);
+    h.run();
+    assert!(track_has_color(&h, beside, front));
+    let (land, track) = order(&h, front, dim(back));
+    assert!(track < land, "the active Top land is painted above the inactive Bottom track");
+    h.state_mut().views.active.board.set_layer(&bottom, true, None);
+    h.run();
+    let id = tracks(&h).iter().find(|track| track.layer.to_string() == top).unwrap().id;
+    let pick = at(&h, Point { x_nm: 3_810_000, y_nm: 2_540_000 });
+    click_canvas_at(&mut h, pick);
+    assert_eq!(h.state().views.active.board.tracks.selected, BTreeSet::from([id]), "dimmed copper stays selectable");
+    assert_eq!(h.state().session.revision(), revision);
+
+    // A Top pour on the airwire's net: with Top active, the Bottom track lies beneath the fill.
+    h.state_mut().run_window_command(&ctx, "view.set_dim_inactive_layers", &json!({"view":view,"dim":false})).unwrap();
+    h.state_mut().views.active.board.tracks.selected.clear();
+    h.state_mut().views.active.board.set_layer(&top, true, None);
+    let (outline, target) = {
+        let project = h.state().session.project().unwrap();
+        let board = project.board_view(project.board_target().unwrap()).unwrap();
+        let pad = format!("{}:{}", line.from.footprint, line.from.pad.inspect()["pad"].as_str().unwrap());
+        let outline = board.layers().iter().find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline).unwrap().id;
+        (outline, board.net_class_target_for_copper(&pad).unwrap().unwrap())
+    };
+    let area = [[-4_000_000, -4_000_000], [14_000_000, -4_000_000], [14_000_000, 6_000_000], [-4_000_000, 6_000_000]]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    for (command, mut params) in [
+        (pcbcraft_engine::ADD_DRAWING, json!({"layer":outline,"points":area,"closed":true})),
+        (pcbcraft_engine::board::zones::ADD_ZONE, json!({"target":target,"layer":top,"points":area})),
+    ] {
+        params["expected_revision"] = json!(h.state().session.revision());
+        h.state_mut().run(command, &params);
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+    h.run();
+    let fill = front.gamma_multiply(0.32);
+    let (bottom_start, top_start) = (at(&h, across[0]), at(&h, beside[0]));
+    let shapes = &h.output().shapes;
+    let position = |matches: &dyn Fn(&egui::Shape) -> bool| shapes.iter().position(|shape| matches(&shape.shape));
+    let fill = position(&|shape: &egui::Shape| match shape {
+        egui::Shape::Mesh(mesh) => !mesh.vertices.is_empty() && mesh.vertices.iter().all(|vertex| vertex.color == fill),
+        _ => false,
+    });
+    let under = position(&|shape: &egui::Shape| match shape {
+        egui::Shape::LineSegment { points, stroke } => stroke.color == back && points[0].distance(bottom_start) < 0.001,
+        _ => false,
+    });
+    let over = position(&|shape: &egui::Shape| match shape {
+        egui::Shape::LineSegment { points, stroke } => stroke.color == front && points[0].distance(top_start) < 0.001,
+        _ => false,
+    });
+    let (fill, under, over) = (fill.expect("the Top fill is painted"), under.expect("Bottom track"), over.expect("Top track"));
+    assert!(under < fill, "the inactive Bottom track is painted beneath the active Top fill");
+    assert!(fill < over, "active Top tracks are painted above their fill");
+}
+
 /// Routing from a track body joins it at the projected point. An island without a named net
 /// stays bright through the draft and unrelated copper returns to normal after cancellation.
 #[test]
@@ -6641,6 +7045,111 @@ fn connected_track_drags_work_after_removing_pours() {
     }
 }
 
+/// Outline the routable board, add a connected segment and its attached leg inside a zone of
+/// the first net, and pour it. Returns the dragged segment and the attached leg.
+fn poured_drag_board(h: &mut Harness<'_, PcbApp>) -> (Uuid, Uuid) {
+    use pcbcraft_engine::{ADD_DRAWING, REFILL_ZONES, board::setup::LayerPurpose};
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let joint = p(2_540_000, -5_080_000);
+    let segment = add_track(h, joint, p(7_620_000, -5_080_000));
+    let attached = add_track(h, p(2_540_000, -2_540_000), joint);
+    let layer = layer_named(h, "Top");
+    let session = &mut h.state_mut().session;
+    let target = session.project().unwrap().board_target().unwrap();
+    let outline =
+        session.project().unwrap().board_view(target).unwrap().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let corners = [p(-5_000_000, -15_000_000), p(20_000_000, -15_000_000), p(20_000_000, 10_000_000), p(-5_000_000, 10_000_000)];
+    session
+        .apply(ADD_DRAWING, &json!({"board":target.board,"layer":outline,"points":corners,"closed":true,"expected_revision":session.revision()}))
+        .unwrap();
+    let anchor = session.snapshot().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    session
+        .apply(
+            pcbcraft_engine::board::zones::ADD_ZONE,
+            &json!({"layer":layer,"target":{"kind":"derived","anchor":anchor},"expected_revision":session.revision(),
+                "points":[p(-2_000_000,-12_000_000),p(12_000_000,-12_000_000),p(12_000_000,-3_500_000),p(-2_000_000,-3_500_000)]}),
+        )
+        .unwrap();
+    assert_eq!(session.execute(REFILL_ZONES, &json!({"board":target.board})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    h.run();
+    (segment, attached)
+}
+
+/// Walkaround D-drag runs with pours enabled and poured: it places one edit through the pour of
+/// another net, keeps the attached leg, and the design check refills around the moved copper.
+#[test]
+fn walkaround_drag_moves_a_segment_through_a_poured_zone() {
+    let mut h = routable();
+    h.state_mut().views.active.board.tracks.drag_policy = crate::board_tracks::DragPolicy::Route(pcbcraft_engine::board::route::Mode::Walkaround);
+    let (segment, attached) = poured_drag_board(&mut h);
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let snapshot = h.state().session.snapshot().unwrap();
+    let zones = snapshot.boards().next().unwrap().zones().to_vec();
+    let before = encode_documents(snapshot).unwrap();
+    let revision = h.state().session.revision();
+    let target = p(5_080_000, -7_620_000);
+    h.hover_at(at(&h, p(5_080_000, -5_080_000)));
+    h.run();
+    h.key_press(Key::D);
+    h.run();
+    h.hover_at(at(&h, target));
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.preparation_status().as_deref(), Some("Route prepared"));
+    click_route(&mut h, target);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let snapshot = h.state().session.snapshot().unwrap();
+    let board = snapshot.boards().next().unwrap();
+    let moved = board.tracks().iter().find(|t| t.id == segment).unwrap();
+    let follower = board.tracks().iter().find(|t| t.id == attached).unwrap();
+    assert_eq!(moved.start, p(2_540_000, target.y_nm));
+    assert_eq!(follower.end, moved.start);
+    assert_eq!(board.zones(), zones.as_slice());
+    assert!(board.zone_fill_enabled());
+    let report = board.check_design(board.effective_rules().values);
+    use pcbcraft_engine::board::drc::Kind;
+    assert!(!report.counts.contains_key(&Kind::ZoneFillUnavailable), "{:?}", report.violations);
+    for id in [segment, attached] {
+        assert!(
+            report.violations.iter().all(|v| !matches!(v.kind, Kind::Clearance | Kind::Short) || !v.items.contains(&id.to_string())),
+            "{:?}",
+            report.violations
+        );
+    }
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// A repour while a drag preview is shown supersedes the preview's captured copper. It edits
+/// nothing, and cancelling the drag leaves copper, revision and history unchanged.
+#[test]
+fn repouring_during_a_drag_preview_changes_nothing() {
+    let mut h = routable();
+    h.state_mut().views.active.board.tracks.drag_policy = crate::board_tracks::DragPolicy::Route(pcbcraft_engine::board::route::Mode::Walkaround);
+    poured_drag_board(&mut h);
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    h.hover_at(at(&h, p(5_080_000, -5_080_000)));
+    h.run();
+    h.key_press(Key::D);
+    h.run();
+    h.hover_at(at(&h, p(5_080_000, -7_620_000)));
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.preparation_status().as_deref(), Some("Route prepared"));
+    let state = h.state_mut().session.execute(pcbcraft_engine::REFILL_ZONES, &json!({})).unwrap();
+    assert_eq!(state["zone_fill"]["result"]["state"], "ready");
+    h.run_steps(200);
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    h.key_press(Key::Escape);
+    h.run_steps(20);
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// A placement press can move far enough to be classified as a drag and the mouse can
 /// move again in its release frame. Free must publish the actual release position once.
 #[test]
@@ -8241,10 +8750,10 @@ fn place_next_section_handles_single_section_refusals_and_keeps_left_click_uncha
 #[test]
 fn place_next_section_shortcut_is_listed_and_context_menu_works() {
     let mut h = routable();
-    let listed = crate::shortcut_list(&h.ctx, crate::Navigation::default());
+    let listed = crate::preferences::supplementary_shortcut_rows(&h.ctx, crate::Navigation::default(), &h.state().keymap, "Board");
     assert!(
-        listed.iter().any(|(section, action, keys)| *section == "PCB Layout" && *action == "Place next section" && keys == "Shift+Click"),
-        "expected Place next section (Shift+Click) in shortcut_list"
+        listed.iter().any(|(action, keys)| *action == "Place next section" && keys == "Shift+Click"),
+        "expected Place next section (Shift+Click) in the Board shortcut rows"
     );
     let start = Point { x_nm: 1_270_000, y_nm: -5_080_000 };
     let elbow_goal = Point { x_nm: 6_350_000, y_nm: -2_540_000 };

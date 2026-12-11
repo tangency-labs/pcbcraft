@@ -240,15 +240,36 @@ The solver plans one copper layer at a time. The editor retains its existing thr
 and layer-change gesture, validating each proposed via with the entire path before
 changing layer. It does not search for a multilayer route or choose via locations.
 On a board with [copper zones](copper-zone-outlines.md), routing checks authored
-copper and mechanical openings. A committed route invalidates the old pour and
-the fill job derives new clearance around the committed tracks. A preview uses
-the pre-edit board's pour and does not use the plane as a pickup target. Combined
-routing and fill obstacle integration remains tracked in
-[#248](https://github.com/tangency-labs/pcbcraft/issues/248). Differential pairs
-and length tuning are outside this solver.
-A board containing [circular copper records](circular-copper-records.md) refuses
-query capture and `pcb.plan_route` rather than planning against incomplete
-straight-only copper.
+copper and mechanical openings. Filled copper is not a blocking obstacle: a pour
+of another net is derived from the committed copper, so the refill clears around
+a committed route or displaced copper with the same effective rules the design
+check applies. A preview does not use the plane as a pickup target. See
+[Filled copper](#filled-copper) for the plane connections routing keeps.
+Differential pairs and length tuning are outside this solver.
+On a board with [circular copper records](circular-copper-records.md), walkaround
+and shove treat each arc as fixed copper on its own layer
+([#780](https://github.com/tangency-labs/pcbcraft/issues/780)). The arc's hull is
+grown from its endpoints and the circle's extreme points inside the sweep in the
+eight routing directions, so it encloses the whole curve. Kept legs are confirmed
+against the exact sweep with the shared arc clearance predicates, where a gap
+within the documented contact tolerance of the rule counts as equal. Shove never
+moves an arc; it can displace unlocked straight tracks round one, and a push
+that only fits by moving copper into an arc's clearance is blocked with the arc
+as `blocker`. Route contacts (`pcb.route_rules`) and the `pcb.add_tracks`
+transaction, including shove `replacements` and `via_moves`, check the stored
+arcs too. On a board with arcs, obstacle preparation projects footprints in
+batches of 32 and advances the mixed pad, track, via and arc island walk by the
+job's budget, so the host can repaint and cancel between batches. The
+`pcb.add_tracks` job builds the candidate's arc-aware contacts the same way and
+reuses them for its short, net-tie, class-rule, via-hole and requested via
+inspection checks. Some stages are still input-sized single steps: validating
+the arcs and land materials when projection ends, grouping the finished islands
+with direct pad contacts, projecting the final obstacle query or candidate
+geometry, and the checks that run on it. The PCB canvas does not yet
+route on arc boards, because picking circular copper is follow-up work in
+[#779](https://github.com/tangency-labs/pcbcraft/issues/779). Routes are still
+made of straight legs; numeric-radius route creation is tracked in
+[#261](https://github.com/tangency-labs/pcbcraft/issues/261).
 
 ## Track shove
 
@@ -297,12 +318,10 @@ position. When a lock or fixed connection prevents placement, the drag
 ends and the status bar reports the reason. Each placement is one undo step.
 Esc cancels, and **M** translates the selection.
 
-Both drag Shove modes can leave pours enabled, as can Highlight collisions,
-Free drag and Stop at clearance. An eligible signal via and its attached tracks
-can move through a foreign-net pour, which refills at the new revision. A via
-overlapping an outline of its own net stays fixed to preserve its possible
-plane connection. Walkaround drag still requires **Remove pours** on boards with
-zones.
+Every drag policy runs with pours enabled. An eligible signal via and its
+attached tracks can move through a foreign-net pour, which refills at the new
+revision. A via touching a pour of its own net stays fixed to keep its plane
+connection; see [Filled copper](#filled-copper).
 When a drag fails and the router identifies blocking copper, the canvas
 highlights that obstacle.
 
@@ -378,7 +397,12 @@ vertex; it does not rewrite a saved board preference.
 
 `pcb.plan_route` accepts `mode: "shove"`, optional `merge_same_net` and bounded
 `fixed` segment/via geometry for an existing gesture prefix. The result includes
-source-addressed `replacements` and `shove` work counters. Submit the returned
+source-addressed `replacements` and `shove` work counters. A refused shove's
+`blocker` names the copper the user must move: an obstacle that never moves
+when the route meets one directly, or the pad, via, arc or locked track met
+while trying to displace a pushed track. When no such obstacle was met, for
+example when only the board edge or a keepout stopped the displacement, it
+names the pushed track. Submit the returned
 paths with the incoming route through `pcb.add_tracks`, retaining the same
 `merge_same_net` choice and captured revision. The fixed prefix and continuation
 share the 256-point placement limit. Each replacement retains its
@@ -478,11 +502,33 @@ overrides require Highlight mode. To inspect the violations an edit creates,
 run `pcb.check_design` against the board’s authored rules after placement.
 
 This slice covers through vias hit by the incoming geometry and up to 256
-directly dragged segments on one layer. When placing a new route, the solver keeps vias fixed while
-pours are enabled on a board with zones. For MCP, `pcb.unfill_zones` and
+directly dragged segments on one layer. For MCP, `pcb.unfill_zones` and
 `pcb.refill_zones` provide the same controls as **Remove pours** and **Pour copper**.
-Planning and validation against filled copper are tracked in
-[#612](https://github.com/tangency-labs/pcbcraft/issues/612).
+
+### Filled copper
+
+Routing reads the current fill from the same cache the design check uses, without
+starting or waiting for a pour ([#612](https://github.com/tangency-labs/pcbcraft/issues/612)).
+A through via that touches a retained island of its own net stays fixed when a
+new route or a drag would otherwise move it, so a shove never drops a plane
+connection. The fill's own island-contact test decides, on the via's layers. An
+island removed for its area or as unconnected does not hold a via. While the
+pour is pending or unavailable, the zone outline stands in for it; retained fill
+lies inside its outline, so this is never less strict. With pours removed, no
+via is held.
+
+`pcb.add_tracks` and `pcb.reshape_tracks` apply the same test to every submitted
+via move and refuse a move that would leave its own pour, without editing the
+board. A preview or prepared edit belongs to the pour it was captured with.
+**Pour copper**, **Remove pours**, a zone edit and an effective-rule change each
+supersede it: the editor withdraws the preview, `pcb.plan_route` over an old
+capture reports `stale`, and placement is refused without changing copper,
+revision or Undo history. The design check after placement pours the new
+revision around the placed copper.
+
+Filled copper does not yet act as a pickup target, and routing does not predict
+islands that a new route would cut below the zone's minimum area or thermal
+spokes it would remove; the design check reports those after placement.
 
 ## Measurement
 

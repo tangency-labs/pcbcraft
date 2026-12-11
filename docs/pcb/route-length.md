@@ -1,12 +1,13 @@
 # Route length
 
 `pcb.measure_routes` reports how long one net's routed copper is, per copper
-layer and between two of its pads. It is the measurement that length matching,
-tuning ([#85](https://github.com/tangency-labs/pcbcraft/issues/85)) and paths
-through series parts ([#909](https://github.com/tangency-labs/pcbcraft/issues/909))
-start from; [`pcb.tune_track_length`](length-tuning.md) uses it for its targets.
-`pcb.measure_routes` is read-only: it changes no revision, history or saved
-bytes, works headless and in the live editor, and keeps its report with
+layer and between two of its pads. It is the measurement that length matching
+and tuning ([#85](https://github.com/tangency-labs/pcbcraft/issues/85)) start
+from. A path through series parts
+([#909](https://github.com/tangency-labs/pcbcraft/issues/909)) is measured by
+`pcb.measure_signal_path`; see
+[signal paths](#signal-paths-through-series-parts). The command is read-only:
+it changes no revision, history or saved bytes, works headless and in the live editor, and keeps its report with
 `inspect: false`. There is no PCB Layout panel for it yet.
 
 ## Request
@@ -88,10 +89,103 @@ stubs are listed, with `stub_total` and `stubs_omitted`.
   are not listed in `path`; they count in `totals`.
 - **Zones** have no routed length; see `ambiguous` above.
 
-Lengths are geometric: no propagation delay, skew or matching-group checks are
-computed yet. Straight track records in project inspection also carry
+Lengths are geometric: no propagation delay or skew is computed.
+[Length-matching groups](../formats/matching-groups.md#evaluating-groups) are
+evaluated by `pcb.matching_group_report`, which measures each member net as
+`path` here. Straight track records in project inspection also carry
 `length_nm`, so a caller can sum a selection without this command; see
 [board commands](../automation/board-commands.md#footprint-moves-and-dragged-tracks).
+
+## Signal paths through series parts
+
+`pcb.measure_signal_path` measures one signal path whose two ends are on
+different nets, joined by two-terminal series parts such as a termination
+resistor, a series capacitor or a ferrite. Two ends on one net give a single
+segment and no series parts, unless `through` names parts: those parts would go
+unused, so the path is `unsupported`. Like `pcb.measure_routes` it is
+read-only, works headless and live, and keeps its report with `inspect: false`.
+
+```json
+{"command": "pcb.measure_signal_path", "params": {
+  "board": "<board uuid>",
+  "from": {"footprint": "footprint-2", "pad": "1"},
+  "to": {"footprint": "footprint-7", "pad": "3"},
+  "through": ["footprint-4"]}}
+```
+
+- `from` and `to` are required, must differ and must each be on a net. An
+  unplaced pad is refused with `not_found`, and a pad on no net with
+  `invalid_params`.
+- `through` is optional: the placed footprint IDs of the series parts, in any
+  order. The command orders them by walking from `from`. An unplaced footprint
+  is refused with `not_found`.
+- Footprints pending removal by a board update are never series parts, whether
+  named in `through` or found.
+- Without `through`, the series parts are found: the only chain of two-pad
+  parts between the two nets. A series part is a footprint with exactly two
+  pads, each on a net, the nets different. Parts with more than two pads and
+  the footprints that carry `from` or `to` are never followed. The chain must
+  be the only one, whatever the lengths: two shunt capacitors joined through a
+  ground net are a shorter chain than three series parts, and routing them
+  makes them look like a path. So a second chain of any length, including a
+  detour through supply nets, makes the result `ambiguous`, and the parts must
+  be named in `through`. Each net the only chain crosses between two of its
+  parts must also join only those two pads; otherwise it may be a shunt, and
+  the result is `ambiguous` too. A second chain exists exactly when some part
+  of the shortest chain is not a bridge (its nets stay joined without it), so
+  one bridge search over the parts decides it, and one more search names the
+  other chain; the cost grows with the number of parts, not with the number of
+  parts times the chain length.
+
+The reply carries `revision` and `signal_path` with `version` 1, `board`,
+`from`, `to`, `series_selection` (`explicit` or `automatic`), `status`,
+`reasons`, `candidates`, `segments`, `series_parts`, `length_nm`,
+`barrel_length_nm`, `with_vias_nm` and `conventions`.
+
+Each segment is one net crossed, measured between the pad the path enters it on
+and the pad it leaves it by, exactly as `pcb.measure_routes` measures `path`
+(see [Report](#report)): its `status`, `reasons`, `length_nm`, `layers`, `vias`,
+`barrel_length_nm`, `with_vias_nm`, `objects` and `stubs`, plus `index`, `net`
+(`name` and its persistent `target`, `null` for a board-local net), `from` and
+`to`. Copper that branches off a segment, such as a routed strap divider, is a
+stub of that segment and is not added to the path.
+
+Each entry of `series_parts` has `footprint`, `reference`, `from` and `to` (the
+pad the path enters and leaves it by) and `span_nm`.
+
+`status` is:
+
+- `measured`: every segment is measured. `length_nm` is the segments' routed
+  length plus the series spans; `barrel_length_nm` adds the segments' via
+  barrels, and `with_vias_nm` both, `null` with a reason when a barrel distance
+  is unknown.
+- `not_connected`: a segment is unrouted. The other segments keep their own
+  lengths, so the open segment's share can be read off; the totals are `null`.
+- `ambiguous`: two or more chains with the fewest parts join the nets
+  (`candidates` lists the parts on any of them, up to 16); one chain has the
+  fewest parts but another chain of any length also joins the nets
+  (`candidates` lists the parts of both, the shorter first); the only chain
+  crosses a net that joins other pads too, so it may be a shunt (`candidates`
+  lists the chain's parts); or a segment is ambiguous. For competing chains,
+  name the parts in `through` to choose;
+  `through` does not choose copper within a segment, so for an ambiguous
+  segment read its `reasons` and see [Report](#report).
+- `unsupported`: a `through` part has a number of pads other than two, a pad
+  on no net, both pads on one net, carries an end pad or is pending removal;
+  the `through` parts branch (two continue from one net), do not reach `to`,
+  return to a net or are left unused; no two-pad chain joins the nets; or a
+  segment is unsupported, including a segment whose net awaits a board update
+  or whose end pad has no copper. The other segments are still measured.
+
+A segment status outranks in the order `unsupported`, `ambiguous`,
+`not_connected`. Each `reasons` entry for a segment names its index, net and
+pads. When the chain cannot be chosen, `segments` and `series_parts` are empty.
+
+**Series span convention.** A series part adds the straight distance between
+its two pad centres, whatever its side or rotation. Copper inside its pads is
+not counted, and segment copper ending inside the pad is measured from its own
+end, as for `pcb.measure_routes`. Stored path definitions, matching groups,
+pin and package delays and tuning are not part of this command.
 
 ## How it is computed
 

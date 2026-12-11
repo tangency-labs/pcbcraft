@@ -493,6 +493,7 @@ fn reference_order(a: &str, b: &str) -> Ordering {
 }
 
 pub mod bom;
+pub mod drawing;
 pub mod variants;
 
 #[cfg(test)]

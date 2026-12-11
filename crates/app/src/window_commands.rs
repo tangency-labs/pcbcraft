@@ -52,6 +52,27 @@ impl PcbApp {
         Ok(())
     }
 
+    /// Collapse or expand the bound window's card for `panel`, as its header toggle does. Browser
+    /// and Properties use the focused view's workspace card; the Net Inspector belongs to the
+    /// window. Definition views and the Parts Catalog fail without changing state.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_panel_collapsed(&mut self, panel: Panel, collapsed: bool) -> Result<(), String> {
+        if self.views.active.auxiliary() {
+            return Err("Card collapse requires a project view".into());
+        }
+        let board = self.views.active.workspace == crate::Workspace::Board;
+        match panel {
+            Panel::Browser if board => self.views.active.board.browser_collapsed = collapsed,
+            Panel::Browser => self.browser.collapsed = collapsed,
+            Panel::Properties if board => self.views.active.board.properties_collapsed = collapsed,
+            Panel::Properties => self.views.active.schematic.properties.collapsed = collapsed,
+            Panel::Nets => self.net_inspector.collapsed = collapsed,
+            Panel::Filters => self.views.active.filters_collapsed = collapsed,
+            Panel::Parts => return Err("The Parts Catalog has no card to collapse; use window.set_catalog_mode".into()),
+        }
+        Ok(())
+    }
+
     /// Whether the bound window shows `panel`; parked filter choices in definition views are hidden.
     pub(super) fn panel_open(&self, panel: Panel) -> bool {
         match panel {
@@ -92,6 +113,45 @@ impl PcbApp {
         .to_string();
         self.views.view_mut(id).ok_or("The addressed view closed")?.board.set_layer(&chosen, true, None);
         Ok(())
+    }
+
+    /// Change one board view's per-net ratsnest filter, as the Net Inspector's eye toggles and
+    /// the board context menu do. `action` is `hide`, `show`, `only` or `all`; every action but
+    /// `all` needs `net`. `hide` and `only` need a persistent net with pads on the view's board;
+    /// `show` also accepts a net the filter still lists after it left the board. Fails without
+    /// changing anything for a view without a board or accepted connectivity, an unknown net
+    /// or a full filter. Project data, revisions and Undo are never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_ratsnest_net(&mut self, id: crate::ViewId, action: &str, net: Option<uuid::Uuid>) -> Result<(), String> {
+        use crate::editor_view::RatsnestChange;
+        let change = match (action, net) {
+            ("all", None) => RatsnestChange::All,
+            ("all", Some(_)) => return Err("`all` shows every net; omit `net`".into()),
+            ("hide" | "show" | "only", None) => return Err("Choose a persistent net UUID".into()),
+            ("hide", Some(net)) => RatsnestChange::Hide(net),
+            ("show", Some(net)) => RatsnestChange::Show(net),
+            ("only", Some(net)) => RatsnestChange::Only(net),
+            _ => return Err("`action` must be hide, show, only or all".into()),
+        };
+        let session = &self.session;
+        let view = self.views.view_mut(id).filter(|view| view.workspace == crate::Workspace::Board).ok_or("The addressed view must show a board")?;
+        let board = view
+            .board
+            .target
+            .and_then(|target| session.project().and_then(|project| project.board_view(target)))
+            .ok_or("The view's board is unavailable")?;
+        if !board.has_accepted_connectivity() {
+            return Err("This board has no accepted connectivity".into());
+        }
+        if let RatsnestChange::Hide(net) | RatsnestChange::Show(net) | RatsnestChange::Only(net) = change {
+            let input = view.input(session);
+            let on_board = view.board.copper_connectivity(board, input, true)?.board_nets().contains_key(&net);
+            let listed = matches!(change, RatsnestChange::Show(_)) && view.board.ratsnest_nets.nets().contains(&net);
+            if !on_board && !listed {
+                return Err("Unknown persistent net on this view's board".into());
+            }
+        }
+        view.board.ratsnest_nets.apply(change)
     }
 
     /// Fit the addressed view to the project on its next paint, clear of every visible card.
@@ -1331,6 +1391,26 @@ mod live {
             params: &[VIEW, Param { name: "visible", summary: "Show accepted connections", required: true, kind: Kind::Bool }],
         },
         WindowCommand {
+            id: "view.set_ratsnest_net",
+            title: "Net Ratsnest",
+            summary: "Hide or show one persistent net's airwires in this PCB view, show only that net's, or show every net's again, as the Net Inspector and board context menu do. DRC, copper and connectivity are unchanged; no project data or undo.",
+            params: &[
+                VIEW,
+                Param {
+                    name: "action",
+                    summary: "hide, show, only (hide every other net) or all (clear the filter)",
+                    required: true,
+                    kind: Kind::Choice(&["hide", "show", "only", "all"]),
+                },
+                Param {
+                    name: "net",
+                    summary: "Persistent net UUID on the view's board; required except for all",
+                    required: false,
+                    kind: Kind::Object,
+                },
+            ],
+        },
+        WindowCommand {
             id: "view.set_net_names_visibility",
             title: "Show Net Names",
             summary: "Show pad, via and track net names in this PCB view without changing document history.",
@@ -1341,6 +1421,12 @@ mod live {
             title: "Show Net Colors",
             summary: "Show personal net colors or the physical layer palette in one PCB view.",
             params: &[VIEW, Param { name: "visible", summary: "Use personal net colors", required: true, kind: Kind::Bool }],
+        },
+        WindowCommand {
+            id: "view.set_dim_inactive_layers",
+            title: "Dim Inactive Layers",
+            summary: "Dim copper that is not on the active layer in one PCB view, as the Layers card does. Dimmed copper stays visible and selectable; project data and undo are unchanged.",
+            params: &[VIEW, Param { name: "dim", summary: "Dim copper off the active layer", required: true, kind: Kind::Bool }],
         },
         WindowCommand {
             id: "view.set_net_color",
@@ -1527,11 +1613,12 @@ mod live {
         WindowCommand {
             id: "window.set_panel",
             title: "Show Panel",
-            summary: "Show or hide the Browser, Parts Catalog, Net Inspector, Properties or the focused view’s Selection filters card.",
+            summary: "Show, hide, collapse or expand the Browser, Parts Catalog, Net Inspector, Properties or the focused view’s Selection filters card. Give `open`, `collapsed` or both; the Parts Catalog cannot collapse.",
             params: &[
                 WINDOW,
                 Param { name: "panel", summary: "Which panel", required: true, kind: Kind::Choice(PANELS) },
-                Param { name: "open", summary: "Whether it shows", required: true, kind: Kind::Bool },
+                setting("open", "Whether it shows", Kind::Bool),
+                setting("collapsed", "Whether the focused view's card is folded to its header", Kind::Bool),
             ],
         },
         WindowCommand {
@@ -2015,7 +2102,25 @@ mod live {
             Tool::MoveItems { .. } => "move_items",
             Tool::Move { .. } => "move_symbol",
             Tool::Reshape { .. } => "reshape_wire",
+            Tool::Bus { .. } => "bus",
+            Tool::BusEntry { .. } => "bus_entry",
+            Tool::BusMove { .. } => "move_bus_item",
         }
+    }
+
+    /// The header state of a window's collapsible cards, for its focused view as `window.set_panel`
+    /// addresses them; null while a definition view has focus.
+    fn panels_collapsed(app: &PcbApp, focused: ViewId, panels: &crate::editor_windows::HostPanels) -> Value {
+        let Some(view) = app.views.view(focused).filter(|view| !view.auxiliary()) else {
+            return Value::Null;
+        };
+        let board = view.workspace == Workspace::Board;
+        json!({
+            "browser": if board { view.board.browser_collapsed } else { panels.browser_collapsed },
+            "nets": panels.nets_collapsed,
+            "properties": if board { view.board.properties_collapsed } else { view.schematic.properties.collapsed },
+            "selection_filters": view.filters_collapsed,
+        })
     }
 
     /// The editor's windows, visible views, panels and settings, with the IDs window commands
@@ -2049,6 +2154,7 @@ mod live {
                     "split": host.split(),
                     "panels": {"browser": panels.browser, "parts": panels.parts, "nets": panels.nets, "properties":panels.properties,
                         "selection_filters": app.views.view(host.focused).is_some_and(|view| !view.auxiliary() && view.filters_open)},
+                    "panels_collapsed": panels_collapsed(app, host.focused, &panels),
                     "catalog_mode": panels.catalog_mode,
                     "repeat_placement": panels.repeat_placement,
                     "ribbon_tab": app.inspect_library_view(host.focused).map(|v|v["ribbon_tab"].clone()).unwrap_or_else(|| json!(match panels.ribbon {
@@ -2115,9 +2221,16 @@ mod live {
                 });
                 // Added outside the literal above, which is at serde_json's macro recursion limit.
                 entry["grid_snap"] = json!(view.camera.snap_enabled());
+                if let Some(board) = entry["board"].as_object_mut() {
+                    board.insert("dim_inactive_layers".into(), json!(view.board.dim_inactive_layers()));
+                }
                 entry["selected_hierarchy"] = json!(view.schematic.selected_hierarchy.map(|(kind, id)| json!({"kind": kind.name(), "id": kind.object_id(id)})));
+                entry["selected_bus"] = json!(view.schematic.selected_bus.map(crate::bus::Item::object_id));
                 if view.workspace == Workspace::Board && !view.auxiliary() {
                     entry["board"]["target"] = json!(view.board.target);
+                    // `only` lists the nets still drawn; otherwise `nets` lists the hidden ones.
+                    entry["board"]["ratsnest_nets"] =
+                        json!({"only": view.board.ratsnest_nets.only(), "nets": view.board.ratsnest_nets.nets()});
                     entry["board"]["selected_straight_track"] = json!(view.board.target
                         .and_then(|target| app.session.project()?.board_view(target))
                         .and_then(|board| crate::board_clipboard::selected_straight_track(view, board)));
@@ -2474,6 +2587,13 @@ mod live {
                         .board
                         .set_ratsnest_visibility(params["visible"].as_bool() == Some(true));
                 }
+                ("view.set_ratsnest_net", Some((view, _)), _) => {
+                    let net = params
+                        .get("net")
+                        .map(|net| uuid::Uuid::parse_str(net.as_str().unwrap_or_default()).map_err(|_| "Expected a persistent net UUID"))
+                        .transpose()?;
+                    self.set_ratsnest_net(view, params["action"].as_str().unwrap_or_default(), net)?;
+                }
                 ("view.set_net_names_visibility", Some((view, _)), _) => {
                     let state =
                         self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
@@ -2483,6 +2603,11 @@ mod live {
                     let state =
                         self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
                     state.board.set_net_colors_visible(params["visible"].as_bool() == Some(true));
+                }
+                ("view.set_dim_inactive_layers", Some((view, _)), _) => {
+                    let state =
+                        self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
+                    state.board.set_dim_inactive_layers(params["dim"].as_bool() == Some(true));
                 }
                 ("view.set_net_color", Some((view, _)), _) => {
                     let net = uuid::Uuid::parse_str(params["net"].as_str().unwrap_or_default()).map_err(|_| "Expected a persistent net UUID")?;
@@ -2680,9 +2805,18 @@ mod live {
                         Some("selection_filters") => Panel::Filters,
                         _ => Panel::Nets,
                     };
-                    let open = params["open"].as_bool() == Some(true);
+                    let open = params.get("open").and_then(Value::as_bool);
+                    let collapsed = params.get("collapsed").and_then(Value::as_bool);
+                    if open.is_none() && collapsed.is_none() {
+                        return Err("`window.set_panel` needs `open`, `collapsed` or both".into());
+                    }
                     let mut result = Ok(());
-                    self.in_window(host, |app| result = app.set_panel(ctx, panel, open));
+                    // Collapse first: it refuses every case `set_panel` refuses, so a failed call changes nothing.
+                    self.in_window(host, |app| {
+                        result = collapsed
+                            .map_or(Ok(()), |collapsed| app.set_panel_collapsed(panel, collapsed))
+                            .and_then(|()| open.map_or(Ok(()), |open| app.set_panel(ctx, panel, open)));
+                    });
                     result?;
                 }
                 ("window.set_catalog_mode", _, Some(host)) => {

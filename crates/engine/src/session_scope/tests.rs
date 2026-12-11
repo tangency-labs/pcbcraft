@@ -162,6 +162,10 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
         let params = match id {
             netlist::EXPORT_BOARD_NETLIST | CHECK_ASSEMBLY | board::fill::INSPECT_FILL => json!({"board":board}),
             netlist::COMPARE_NETLIST => json!({"netlist":netlist_text}),
+            board::fabrication::review::connectivity::CHECK_CONNECTIVITY => {
+                // A read: both hosts check the same generated files and give the same report.
+                json!({"board":board,"files":control.execute(EXPORT_FABRICATION, &json!({})).unwrap()["fabrication"]["files"].clone()})
+            }
             crate::net_labels::bus::INSPECT => json!({"id":project.net_labels().last().unwrap().object_id()}),
             no_connect::CHECK
             | erc::RUN
@@ -185,6 +189,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | EXPORT_FABRICATION
             | EXPORT_ASSEMBLY
             | crate::INSPECT_VARIANTS
+            | crate::buses::INSPECT
             | crate::BOM => json!({}),
             crate::EXPORT_BOM => json!({"format":"xlsx","grouped":true}),
             clipboard_text::LABELS => json!({"text":"N1","style":"local","spacing_nm":2_540_000,"expected_revision":revision}),
@@ -234,6 +239,17 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             board::region::INSPECT_REGION => {
                 json!({"bounds":{"min":{"x_nm":-100_000_000,"y_nm":-100_000_000},"max":{"x_nm":100_000_000,"y_nm":100_000_000}},"layer":layer})
             }
+            board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING => {
+                // A read refused the same way on both hosts: the fixture board has no placed
+                // part. The successful runs are in board::assembly::drawing::tests.
+                let params = json!({"board":board});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             board::power::TRACK_CAPACITY => {
                 // A read: the derived target resolves identically on both hosts, never by
                 // scope. Here it has no board counterpart; the successful runs are in
@@ -268,6 +284,17 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 }
                 continue;
             }
+            board::route_length::MEASURE_SIGNAL_PATH => {
+                // A read: both hosts give the same lookup refusal, never a scope refusal;
+                // the measured runs are in board::route_length::signal_path::tests.
+                let params = json!({"from":{"footprint":"footprint-2","pad":"1"},"to":{"footprint":"footprint-3","pad":"2"}});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             board::power::VOLTAGE_DROP_CONTEXT => {
                 let params = json!({"board":board,"track":uuid::Uuid::from_u128(42)});
                 let expected = control.execute(id, &params).unwrap_err();
@@ -292,6 +319,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             }
             net_classes::RESOLVE => json!({"classes":[]}),
             board::matching_groups::INSPECT => json!({"board":board}),
+            board::matching_groups::report::REPORT => json!({"board":board}),
             nets::INSPECT_APPEARANCE => json!({"target":net}),
             nets::FIND_CLASS_CANDIDATES => json!({"pattern":"REV*"}),
             nets::intent::INSPECT => json!({"version":1,"target":{"kind":"net_class","project":project.id(),"class":class}}),

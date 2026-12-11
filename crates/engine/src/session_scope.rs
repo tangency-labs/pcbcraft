@@ -64,7 +64,8 @@ impl Session {
 /// preview keeps its proposal and Apply token only in the session. Running ERC replaces only
 /// the session's runtime report. Sheet split and wire
 /// cleanup previews cache no proposal, and zone fill inspection starts no pour. The symbol
-/// overlap check only measures drawings in the open snapshot.
+/// overlap check only measures drawings in the open snapshot. The fabrication connectivity check
+/// only reads the package it is given.
 /// Library checks only report findings. Lifecycle lookup and inspection, and symbol definition reads, only read exact pinned or loaded content.
 /// Relation listing and the reference feature catalog only resolve the open board's relations and native
 /// features; relation previews, Apply and Cancel stay edit-only because they hold or spend a review token.
@@ -106,6 +107,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_report::PLACEMENT_REPORT
             | board::route_length::MEASURE_ROUTES
+            | board::route_length::MEASURE_SIGNAL_PATH
             | board::route::PLAN_ROUTE
             | board::route_quality::ROUTE_QUALITY
             | board::fill::INSPECT_FILL
@@ -114,6 +116,8 @@ pub fn is_read_command(id: &str) -> bool {
             | CHECK_ASSEMBLY
             | EXPORT_FABRICATION
             | EXPORT_ASSEMBLY
+            | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
+            | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
             | crate::INSPECT_VARIANTS
             | crate::BOM
             | crate::EXPORT_BOM
@@ -124,10 +128,12 @@ pub fn is_read_command(id: &str) -> bool {
             | nets::intent::INSPECT
             | nets::SHEET_OVERVIEW
             | crate::net_labels::bus::INSPECT
+            | crate::buses::INSPECT
             | nets::INSPECT_APPEARANCE
             | part_groups::INSPECT
             | part_groups::INSPECT_GROUPS
             | board::matching_groups::INSPECT
+            | board::matching_groups::report::REPORT
             | part_instances::INSPECT_FIELDS
             | sources::LIST
             | sources::SEARCH

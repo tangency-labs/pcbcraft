@@ -59,6 +59,8 @@ struct Draft {
     pickup: bool,
     drag: bool,
     plan: MovePlan,
+    /// An unselected track ends on a selected via, so preview and commit keep it attached.
+    preserve: bool,
     items: BoardSelection,
     anchor: Point,
     delta: Point,
@@ -218,7 +220,8 @@ impl PcbApp {
     }
 
     /// Start Move or a held drag for an explicit group before category-specific handlers can consume it.
-    /// Cancel if input expires or the selection changes before pickup or while moving.
+    /// Cancel if input expires or the selection changes before pickup or while moving. A group whose
+    /// via holds an unselected track end is captured for the contact-preserving move.
     pub(super) fn board_move_ready(&mut self, ctx: &Context, id: ViewId, enabled: bool) -> bool {
         let Some(project) = self.session.snapshot() else { return false };
         let Some(view) = self.views.view_mut(id) else { return false };
@@ -242,7 +245,7 @@ impl PcbApp {
             let stale = drag.as_ref().is_some_and(|drag| input != Some(drag.source))
                 || view.board.movement.draft.as_ref().is_some_and(|draft| {
                     input != Some(draft.source)
-                        || draft.hidden != view.board.hidden_layers
+                        || draft.hidden != view.board.physical_hidden_layers()
                         || draft.layer != view.board.active_layer
                         || draft.filters != view.filters
                         || draft.items != crate::board_clipboard::selection(&view.board, &project)
@@ -293,6 +296,10 @@ impl PcbApp {
             .or_else(|| board.tracks().iter().find(|t| items.tracks.contains(&t.id)).map(|t| t.start))
             .or_else(|| board.vias().iter().find(|v| items.vias.contains(&v.id)).map(|v| v.at))
             .unwrap_or(Point { x_nm: 0, y_nm: 0 });
+        // Decided once per pickup: a selected via holding an unselected track end moves through
+        // the contact-preserving path, as the arrow nudge and a copper-only drag do.
+        let anchors = crate::board_tracks::via_anchors(&items.vias, board.vias());
+        let preserve = crate::board_tracks::holds_track_end(&anchors, board.tracks(), &items.tracks);
         match MovePlan::new(project.clone(), target, items.clone()) {
             Ok(plan) => {
                 view.board.movement.draft = Some(Draft {
@@ -300,12 +307,13 @@ impl PcbApp {
                     pickup: drag.is_none(),
                     drag: drag.is_some(),
                     plan,
+                    preserve,
                     items,
                     anchor: drag.map_or(fallback, |drag| drag.anchor),
                     delta: Point { x_nm: 0, y_nm: 0 },
                     shown: project,
                     error: None,
-                    hidden: view.board.hidden_layers.clone(),
+                    hidden: view.board.physical_hidden_layers(),
                     layer: view.board.active_layer.clone(),
                     filters: view.filters,
                 })
@@ -318,7 +326,9 @@ impl PcbApp {
         true
     }
     /// Paint disposable geometry from the captured source. A valid click or drag release
-    /// dispatches one revision-checked command. A secondary press on this canvas discards the preview and owns the release.
+    /// dispatches one revision-checked command; a contact-preserving group previews and commits
+    /// with its attached track ends following the moved vias. A secondary press on this canvas
+    /// discards the preview and owns the release.
     pub(super) fn board_move_canvas(&mut self, ui: &mut Ui, id: ViewId, label: &str) {
         let Some(original) = self.session.snapshot() else { return };
         let navigation = self.group_pan_navigation();
@@ -352,7 +362,8 @@ impl PcbApp {
                 let delta = Point { x_nm: at.x_nm - d.anchor.x_nm, y_nm: at.y_nm - d.anchor.y_nm };
                 if delta != d.delta {
                     d.delta = delta;
-                    match d.plan.at(delta) {
+                    let shown = if d.preserve { d.plan.connected_at(delta) } else { d.plan.at(delta) };
+                    match shown {
                         Ok(shown) => {
                             d.shown = shown;
                             d.error = None;
@@ -370,6 +381,8 @@ impl PcbApp {
             target: Some(target),
             active_layer: view.board.active_layer.clone(),
             hidden_layers: view.board.hidden_layers.clone(),
+            // Previews draw the same airwires the view does, per-net filter included.
+            ratsnest_nets: view.board.ratsnest_nets.clone(),
             selection: items.footprints,
             ..Default::default()
         };
@@ -396,6 +409,7 @@ impl PcbApp {
             &[],
             Default::default(),
             self.preferences.units,
+            &self.keymap,
             None,
         );
         view.board.rotate_requested = 0;
@@ -426,7 +440,11 @@ impl PcbApp {
                     return;
                 }
                 if self.views.active.accepts(d.source, &self.session) {
-                    self.run(MOVE_ITEMS,&serde_json::json!({"board":target.board,"items":d.items,"dx_nm":d.delta.x_nm,"dy_nm":d.delta.y_nm,"expected_revision":d.source.revision}));
+                    let mut params = serde_json::json!({"board":target.board,"items":d.items,"dx_nm":d.delta.x_nm,"dy_nm":d.delta.y_nm,"expected_revision":d.source.revision});
+                    if d.preserve {
+                        params["preserve_contacts"] = serde_json::json!(true);
+                    }
+                    self.run(MOVE_ITEMS, &params);
                 }
             } else {
                 if let Some(view) = self.views.view_mut(id) {

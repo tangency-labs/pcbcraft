@@ -47,10 +47,13 @@ use crate::{
 
 /// The active field is a temporary render/edit slot, not a second project or global focus.
 /// Binding exchanges a registry entry with that slot; each host retains its own focus/layout.
+///
+/// Views are boxed: one view is large, and keeping it inline made the app state and every
+/// by-value move of it during startup overflow Windows' 1 MiB main-thread stack in debug builds.
 #[derive(Debug)]
 pub(super) struct EditorViews {
-    pub(super) active: EditorView,
-    rest: BTreeMap<ViewId, EditorView>,
+    pub(super) active: Box<EditorView>,
+    rest: BTreeMap<ViewId, Box<EditorView>>,
     pub(super) hosts: BTreeMap<HostId, ViewHost>,
     pub(super) host: HostId,
     pub(super) main: HostId,
@@ -112,8 +115,8 @@ impl Default for EditorViews {
         let mut root = ViewHost::new(ViewId(0));
         root.parked.push(ViewId(1));
         Self {
-            active: EditorView::new(ViewId(0)),
-            rest: BTreeMap::from([(ViewId(1), EditorView::new(ViewId(1)))]),
+            active: Box::new(EditorView::new(ViewId(0))),
+            rest: BTreeMap::from([(ViewId(1), Box::new(EditorView::new(ViewId(1))))]),
             hosts: BTreeMap::from([(HostId::ROOT, root)]),
             host: HostId::ROOT,
             main: HostId::ROOT,
@@ -177,7 +180,7 @@ impl EditorViews {
         let next_host = self.next_host.checked_add(state.hosts.len().saturating_sub(1) as u64)?;
         let ids: Vec<_> = (self.next_view..next_view).map(ViewId).collect();
         let mut views: BTreeMap<_, _> =
-            ids.iter().copied().zip(&state.views).map(|(id, state)| (id, EditorView::from_state(id, state, session))).collect();
+            ids.iter().copied().zip(&state.views).map(|(id, state)| (id, Box::new(EditorView::from_state(id, state, session)))).collect();
         let host_ids: Vec<_> = std::iter::once(HostId::ROOT).chain((self.next_host..next_host).map(HostId)).collect();
         let mut hosts = BTreeMap::new();
         for (id, saved) in host_ids.into_iter().zip(&state.hosts) {
@@ -232,17 +235,17 @@ impl EditorViews {
     /// The non-active view in the existing two-view test fixtures.
     #[cfg(test)]
     pub(super) fn other_mut(&mut self) -> &mut EditorView {
-        self.rest.values_mut().next().unwrap()
+        self.rest.values_mut().next().map(Box::as_mut).unwrap()
     }
 
     /// Borrow a live or parked view without changing its host or focus.
     pub(super) fn view(&self, id: ViewId) -> Option<&EditorView> {
-        if self.active.id() == id { Some(&self.active) } else { self.rest.get(&id) }
+        if self.active.id() == id { Some(&self.active) } else { self.rest.get(&id).map(Box::as_ref) }
     }
 
     /// Mutably address a view; closed or unknown IDs cannot fall back to another view.
     pub(super) fn view_mut(&mut self, id: ViewId) -> Option<&mut EditorView> {
-        if self.active.id() == id { Some(&mut self.active) } else { self.rest.get_mut(&id) }
+        if self.active.id() == id { Some(&mut self.active) } else { self.rest.get_mut(&id).map(Box::as_mut) }
     }
 
     /// Inline drafts own text input until accepted or cancelled, including in a native host.
@@ -253,7 +256,7 @@ impl EditorViews {
 
     /// Visit every view, including hidden panes, for shared-project invalidation and preferences.
     pub(super) fn all_mut(&mut self) -> impl Iterator<Item = &mut EditorView> {
-        std::iter::once(&mut self.active).chain(self.rest.values_mut())
+        std::iter::once(&mut self.active).chain(self.rest.values_mut()).map(Box::as_mut)
     }
 
     /// Bind only the render slot. Unknown IDs leave it unchanged and cannot authorize input.
@@ -295,7 +298,7 @@ impl EditorViews {
         let source = self.view_mut(source)?;
         let view = if replacement { source.fork_replacement(id) } else { source.fork(id) };
         self.next_view = next;
-        self.rest.insert(id, view);
+        self.rest.insert(id, Box::new(view));
         Some(id)
     }
 
@@ -677,6 +680,7 @@ impl EditorViews {
         }
         self.active.inspection.clear();
         self.active.schematic.selected_hierarchy = None;
+        self.active.schematic.selected_bus = None;
         self.active.schematic.selection = selection;
         self.selection_changed(session, policy);
     }
@@ -1201,6 +1205,8 @@ impl EditorViews {
 
     /// Switch the originating pane's document, retaining prior navigation privately. Views in
     /// other panes stay independent; switching adds no tab strip or named arrangement.
+    /// The painting host is kept, so a detached window that opens a sheet stays bound and the
+    /// outer host restore still exchanges its panels.
     pub(super) fn open_document(&mut self, source: ViewId, target: DocumentTarget, session: &Session) -> Option<ViewId> {
         if !target.available(session) {
             return None;
@@ -1234,7 +1240,11 @@ impl EditorViews {
         if id != source {
             self.suspend();
         }
-        self.bind_main();
+        // Keep the painting host: a detached window that opens a sheet stays bound, so the
+        // outer host restore still exchanges its panels with the main window.
+        if let Some(host) = self.hosts.get(&self.host) {
+            self.bind(host.focused);
+        }
         Some(id)
     }
 
@@ -1698,6 +1708,8 @@ impl PcbApp {
     }
 
     /// Paint the source before delivering a same-frame click that followed its drop.
+    /// A net picked in the Net Inspector on another sheet opens that sheet in the same pane
+    /// before its net is highlighted.
     pub(super) fn editor_workspace_with_click(&mut self, ui: &mut Ui, workspace: Rect, click: Option<RoutedClick>) {
         let has_auxiliary = self
             .views
@@ -1756,12 +1768,19 @@ impl PcbApp {
         let mut properties_rect = Rect::NOTHING;
         if project_focus && !board {
             let inspector_area = properties_area;
-            if let Some(endpoint) = self.net_inspector.show(ui, self.views.active.snapshot(&self.session), inspector_area)
+            if let Some((sheet, endpoint)) = self.net_inspector.show(ui, self.views.active.snapshot(&self.session), inspector_area)
                 && !self.home
                 && !self.project_action_pending()
                 && matches!(self.dialog, Dialog::None)
             {
-                let view = self.views.active.id();
+                // A net picked on another sheet shows that sheet in the same pane first.
+                let target = crate::editor_view::DocumentTarget::Sheet(sheet);
+                let active = self.views.active.id();
+                let view = if self.views.active.target() == Some(target) {
+                    active
+                } else {
+                    self.views.open_document(active, target, &self.session).unwrap_or(active)
+                };
                 self.message = self
                     .views
                     .set_net_probe(view, &self.session, Some(crate::net_highlight::Source::Schematic(endpoint)), self.preferences.selection_follow)
@@ -2041,6 +2060,7 @@ impl PcbApp {
                                     view.schematic.selected_leg.as_ref(),
                                     view.schematic.whole_wire_drag,
                                     view.schematic.selected_hierarchy,
+                                    view.schematic.selected_bus,
                                     &highlight,
                                     net.as_deref(),
                                     &view.inspection,
@@ -2055,6 +2075,7 @@ impl PcbApp {
                                     &view.schematic.wire_draft,
                                     &label,
                                     None,
+                                    &self.keymap,
                                 );
                             }
                         });
@@ -2094,6 +2115,7 @@ impl PcbApp {
                         })
                     };
                     if self.views.active.workspace == Workspace::Board {
+                        let scheme = pcbcraft_chrome::canvas_scheme::active();
                         workspace::canvas_heading(
                             ui.painter(),
                             canvas,
@@ -2101,10 +2123,12 @@ impl PcbApp {
                             covered[2],
                             &path,
                             &count,
-                            [pcbcraft_chrome::canvas_scheme::active().text; 2],
+                            [scheme.text; 2],
+                            Some(scheme.background),
                         );
                     } else {
-                        workspace::sheet_heading(ui.painter(), canvas, covered[0], &path, &count);
+                        let backing = self.preferences.schematic_display().appearance.canvas;
+                        workspace::sheet_heading(ui.painter(), canvas, covered[0], &path, &count, backing);
                     }
                 }
             });
