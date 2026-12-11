@@ -502,7 +502,7 @@ a `pcbcraft-footprint/15` definition. Format 67 also accepts every format 66
 record. A board whose overrides list no openings keeps its earlier format, an
 older board header that carries a list is refused, and format 67 without one
 is refused. Pinned footprints keep their own format, so a library footprint
-with windows is stored as `pcbcraft-footprint/15` or `pcbcraft-footprint/21`
+with windows is stored as `pcbcraft-footprint/15`, `pcbcraft-footprint/21` or `pcbcraft-footprint/22`
 without changing the board format.
 
 Boards with board-owned copper net assignments use `pcbcraft-board/66`. The
@@ -966,10 +966,10 @@ the remaining features.
 
 ## Document ownership
 
-Plated slots and assembly label settings change the pinned footprint document,
+Plated slots, assembly label settings and courtyard metadata change the pinned footprint document,
 not the board placement or accepted baseline record. A pinned copy keeps its
 published format in both folder and archive saves; newly exported definitions
-use format 21. The placement still refers to the same library/item/revision key,
+use format 22. The placement still refers to the same library/item/revision key,
 so saving a project does not advance the format of an existing pinned footprint.
 
 | File | Format | Contents |

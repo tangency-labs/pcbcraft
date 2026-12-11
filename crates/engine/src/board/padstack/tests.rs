@@ -522,7 +522,7 @@ fn windowed_resistor() -> crate::board::definition::FootprintDefinition {
     definition
 }
 
-/// Separate openings need format 15 or 21, survive a native round trip byte for byte, and stay out
+/// Separate openings need format 15, 21 or 22, survive a native round trip byte for byte, and stay out
 /// of files without them. A single opening keeps its format 9 encoding. A format 14 file that
 /// carries a list is refused on read and write, and format 15 is refused without a list.
 #[test]

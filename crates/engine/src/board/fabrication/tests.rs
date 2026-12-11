@@ -381,7 +381,7 @@ fn gerber_x3_pins_and_closed_outlines_use_the_placed_package_geometry() {
                 (GraphicPurpose::Fabrication, Geometry::Polyline { points: vec![p(0, 0), p(8, 8), p(0, 8), p(7, 0)], closed: true }),
                 (GraphicPurpose::Silkscreen, rectangle),
             ] {
-                let artwork = Artwork { purpose, graphic: Graphic { geometry, stroke_nm: 150_000, fill: Fill::None } };
+                let artwork = Artwork::new(purpose, Graphic { geometry, stroke_nm: 150_000, fill: Fill::None });
                 editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).unwrap();
             }
         },
@@ -561,7 +561,7 @@ fn round_trip_fixture() -> Result<Session, Box<dyn std::error::Error>> {
         None,
         |editor| {
             let graphic = Graphic { geometry: Geometry::Circle { center: p(-10, 20), radius_nm: 900_019 }, stroke_nm: 150_000, fill: Fill::None };
-            let artwork = Artwork { purpose: GraphicPurpose::Courtyard, graphic };
+            let artwork = Artwork::new(GraphicPurpose::Courtyard, graphic);
             assert!(editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).is_ok());
         },
     );
@@ -3819,7 +3819,7 @@ fn configured_fabrication_appends_registered_x3_assembly_layers() {
                 (GraphicPurpose::Fabrication, Geometry::Rectangle { min: p(-600_000, -400_000), max: p(600_000, 400_000) }),
                 (GraphicPurpose::Courtyard, Geometry::Circle { center: p(0, 0), radius_nm: 1_000_000 }),
             ] {
-                let artwork = Artwork { purpose, graphic: Graphic { geometry, stroke_nm: 150_000, fill: Fill::None } };
+                let artwork = Artwork::new(purpose, Graphic { geometry, stroke_nm: 150_000, fill: Fill::None });
                 editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).unwrap();
             }
         },
@@ -4040,10 +4040,10 @@ fn configured_assembly_layers_refuse_a_package_beyond_the_review_budget() {
             for index in 0..250_i64 {
                 // Centers stay inside the 100 mm artwork bound of a footprint.
                 let center = p((index % 17 - 8) * 9_000_000, (index / 17 - 7) * 9_000_000);
-                let artwork = Artwork {
-                    purpose: GraphicPurpose::Courtyard,
-                    graphic: Graphic { geometry: Geometry::Circle { center, radius_nm: 11_000_000 }, stroke_nm: 150_000, fill: Fill::None },
-                };
+                let artwork = Artwork::new(
+                    GraphicPurpose::Courtyard,
+                    Graphic { geometry: Geometry::Circle { center, radius_nm: 11_000_000 }, stroke_nm: 150_000, fill: Fill::None },
+                );
                 editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).unwrap();
             }
         },

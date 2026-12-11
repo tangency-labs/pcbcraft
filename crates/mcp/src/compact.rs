@@ -43,8 +43,20 @@ pub const COMPACT_LIST_BUDGET: usize = 40_000;
 /// characters together whenever `budget` leaves room for the metadata part and one folded line;
 /// a smaller budget gets an empty list.
 pub fn compact_list_commands(catalog: &Catalog, scope: Option<SessionScope>, allowed_only: bool, budget: usize) -> Value {
+    compact_list_admitted(catalog, scope, &|id| scope.is_none_or(|scope| scope.admits(id)), allowed_only, budget)
+}
+
+/// [`compact_list_commands`] with the backend's own admission check `admits`, which can admit
+/// commands the backend adds beside the engine's (a headless 3D snapshot, say) under `scope`.
+pub(crate) fn compact_list_admitted(
+    catalog: &Catalog,
+    scope: Option<SessionScope>,
+    admits: &dyn Fn(&str) -> bool,
+    allowed_only: bool,
+    budget: usize,
+) -> Value {
     let metadata = chars(&about(catalog, scope));
-    let listed = budgeted(catalog, scope, allowed_only, budget.saturating_sub(metadata));
+    let listed = budgeted(catalog, admits, allowed_only, budget.saturating_sub(metadata));
     listing(Value::Array(listed), catalog, scope)
 }
 
@@ -163,13 +175,13 @@ struct Plan<'a> {
 
 /// The listed entries of every admitted command, most used first, within `budget` characters
 /// of JSON array text.
-fn budgeted(catalog: &Catalog, scope: Option<SessionScope>, allowed_only: bool, budget: usize) -> Vec<Value> {
+fn budgeted(catalog: &Catalog, admits: &dyn Fn(&str) -> bool, allowed_only: bool, budget: usize) -> Vec<Value> {
     let commands = catalog.commands();
-    let refused = |command: &Value| scope.zip(command["id"].as_str()).is_some_and(|(scope, id)| !scope.admits(id));
+    let refused = |command: &Value| command["id"].as_str().is_some_and(|id| !admits(id));
     let listed: Vec<&Value> =
         catalog.by_rank().iter().map(|&position| &commands[position]).filter(|command| !allowed_only || !refused(command)).collect();
     let marked = |mut entry: Value| {
-        mark_refused(&mut entry, scope);
+        mark_refused(&mut entry, admits);
         entry
     };
     let first: Vec<Value> = listed.iter().map(|&command| marked(brief(command))).collect();
