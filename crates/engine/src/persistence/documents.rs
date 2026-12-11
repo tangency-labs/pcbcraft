@@ -4412,6 +4412,9 @@ impl MatchingGroupSteps {
 struct BoardChecks {
     phase: u8,
     index: usize,
+    /// Copper stackup positions for reference-intent rows, present only when the board
+    /// carries intent; the row phases below consume it one row per step.
+    intent_positions: Option<BTreeMap<uuid::Uuid, usize>>,
     zones: crate::board::zones::ZoneValidation,
     keepouts: crate::board::zones::PourKeepoutSteps,
     copper_ids: BTreeSet<uuid::Uuid>,
@@ -4539,8 +4542,19 @@ impl BoardChecks {
         let zones = if self.skip_zone_rows { 0 } else { board.zones.len() };
         let definitions = board.definitions.len();
         let footprints = board.footprints().len();
+        // The intent's plane defaults, signals and saved reviews each validate one row per
+        // step; an absent intent consumes none.
+        let intent_rows = if board.reference_intent.is_empty() {
+            0
+        } else {
+            board
+                .reference_intent
+                .plane_default_count()
+                .saturating_add(board.reference_intent.signal_count())
+                .saturating_add(board.reference_intent.review_count())
+        };
         if !self.needs_copper_ids(board) {
-            return 4usize.saturating_add(zones).saturating_add(definitions).saturating_add(footprints);
+            return 4usize.saturating_add(zones).saturating_add(definitions).saturating_add(footprints).saturating_add(intent_rows);
         }
         let teardrops = if self.skip_teardrops { 0 } else { board.teardrops.len() };
         9usize
@@ -4551,6 +4565,7 @@ impl BoardChecks {
             .saturating_add(teardrops)
             .saturating_add(definitions)
             .saturating_add(footprints)
+            .saturating_add(intent_rows)
     }
 
     /// Check one pour-keepout edge batch or topology, check one board row, or release one membership entry.
@@ -4562,7 +4577,11 @@ impl BoardChecks {
                 if !self.keepouts.step(project)? {
                     return Ok(false);
                 }
-                board.reference_intent.validate(board.setup.as_ref(), &project.net_registry)?;
+                // Only the framing runs here; the intent's own rows validate one row per
+                // step in the closing phases so a large catalog stays resumable.
+                if !board.reference_intent.is_empty() {
+                    self.intent_positions = Some(crate::board::reference_intent::framing_positions(board.setup.as_ref())?);
+                }
                 self.copper_order = board.setup.as_ref().map(crate::board::padstack::copper_order);
                 self.advance();
             }
@@ -4664,15 +4683,51 @@ impl BoardChecks {
                     self.placement_format.observe(footprint);
                     self.index += 1;
                 } else if self.padstack_definitions.is_empty() {
-                    return Ok(true);
+                    if self.intent_positions.is_none() {
+                        return Ok(true);
+                    }
+                    self.advance();
                 } else {
                     self.advance();
                 }
             }
             9 => {
                 if self.padstack_definitions.pop_first().is_none() {
-                    return Ok(true);
+                    if self.intent_positions.is_none() {
+                        return Ok(true);
+                    }
+                    self.advance();
                 }
+            }
+            // One plane-default row per step: the layer must be copper and the net readable.
+            10 => {
+                let intent = &board.reference_intent;
+                if let (Some(positions), Some(row)) = (self.intent_positions.as_ref(), intent.plane_default_row(self.index)) {
+                    intent.validate_plane_default_row(row, positions, &project.net_registry, None)?;
+                    self.index += 1;
+                    return Ok(false);
+                }
+                self.advance();
+            }
+            // One profile signal row per step: the signal layer and its sides resolve, sit on
+            // their side of it, and each side's net is readable.
+            11 => {
+                let intent = &board.reference_intent;
+                if let (Some(positions), Some((profile, signal))) = (self.intent_positions.as_ref(), intent.signal_at(self.index)) {
+                    intent.validate_signal_row(profile, signal, positions, &project.net_registry, None)?;
+                    self.index += 1;
+                    return Ok(false);
+                }
+                self.advance();
+            }
+            // One saved review row per step: it still names a binding the intent carries.
+            12 => {
+                if self.intent_positions.is_some() && self.index < board.reference_intent.review_count() {
+                    board.reference_intent.validate_review_row(self.index)?;
+                    self.index += 1;
+                    return Ok(false);
+                }
+                return Ok(true);
             }
             _ => return Err("Unexpected board check phase.".into()),
         }
@@ -5260,6 +5315,55 @@ mod tests {
             assert!(total > initial_total);
         }
         assert_eq!(check.byte_count(), saved.len());
+    }
+
+    /// Reference-intent validation runs one row per board-check step: the step count grows by
+    /// the plane-default, signal and saved-review rows, and the lower bound counts them before
+    /// the phases run, so a large catalog stays resumable instead of validating in one step.
+    #[test]
+    fn reference_intent_rows_validate_one_step_each() {
+        use super::BoardChecks;
+        use crate::board::reference_intent::StoredReferenceIntent;
+
+        fn steps(project: &Project) -> (usize, usize) {
+            let mut checks = BoardChecks::default();
+            let mut bound = 0usize;
+            let mut count = 0usize;
+            loop {
+                bound = bound.max(checks.steps_lower_bound(project));
+                if checks.step(project).unwrap() {
+                    return (count, bound);
+                }
+                count += 1;
+            }
+        }
+
+        let session = routed_fixture();
+        let layers = copper_layers(&session);
+        let net = session.project().unwrap().net_registry.records.iter().map(|record| record.id).next().unwrap();
+        let plain = session.snapshot().unwrap();
+        let (plain_steps, plain_bound) = steps(&plain);
+        let intent: StoredReferenceIntent = serde_json::from_value(json!({
+            "plane_defaults":[{"layer":layers[0],"net":net}],
+            "profiles":[{"id":uuid::Uuid::from_u128(0x1157),"name":"Return","signals":[
+                {"signal_layer":layers[1],"above":{"layer":layers[0],"net":net}}]}],
+            "reviewed_lineage":[]
+        }))
+        .unwrap();
+        let rows = intent.plane_default_count() + intent.signal_count() + intent.review_count();
+        assert_eq!(rows, 2, "one plane default and one signal row");
+        let mut with_intent = (*plain).clone();
+        Arc::make_mut(&mut with_intent.board).reference_intent = Arc::new(intent);
+        let (intent_steps, intent_bound) = steps(&with_intent);
+        assert!(intent_steps >= plain_steps + rows, "each intent row takes one resumable step: {intent_steps} vs {plain_steps}+{rows}");
+        assert!(intent_steps <= plain_steps + rows + 4, "the phase transitions add only a bounded overhead: {intent_steps} vs {plain_steps}+{rows}");
+        assert_eq!(intent_bound, plain_bound + rows, "the lower bound counts the rows up front");
+
+        // An empty intent stays immediate: no row steps and no bound growth.
+        let mut empty = (*plain).clone();
+        Arc::make_mut(&mut empty.board).reference_intent =
+            Arc::new(serde_json::from_value(json!({"plane_defaults":[],"profiles":[],"reviewed_lineage":[]})).unwrap());
+        assert_eq!(steps(&empty), (plain_steps, plain_bound), "the empty-intent path is immediate");
     }
 
     /// The rows estimate counts the local-net list, so writing it does not grow the progress total:

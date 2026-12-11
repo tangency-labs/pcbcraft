@@ -291,34 +291,80 @@ impl ReferenceIntent {
         if self.is_empty() {
             return Ok(());
         }
-        let setup = setup.ok_or("reference intent requires a configured board stackup")?;
-        let positions: BTreeMap<_, _> = setup.copper_stack().enumerate().map(|(index, copper)| (copper.layer, index)).collect();
-        let position = |layer| positions.get(&layer).copied().ok_or_else(|| format!("reference intent names an absent or non-copper layer {layer}"));
-        for row in &self.plane_defaults {
-            position(row.layer)?;
-            let unchanged = previous.is_none_or(|before| before.plane_default(row.layer) == Some(row.net));
-            validate_net(registry, row.net, unchanged).map_err(|error| format!("plane default on layer {}: {error}", row.layer))?;
+        let positions = framing_positions(setup)?;
+        for index in 0..self.plane_defaults.len() {
+            self.validate_plane_default_row(index, &positions, registry, previous)?;
         }
-        for profile in &self.profiles {
-            let before = previous.and_then(|intent| intent.profile(profile.id));
-            for row in &profile.signals {
-                let context = || format!("reference profile {} for signal layer {}", profile.id, row.signal_layer);
-                let signal = position(row.signal_layer).map_err(|e| format!("{}: {e}", context()))?;
-                let old = before.and_then(|profile| profile.signal(row.signal_layer));
-                for (target, retained, direction) in [
-                    (row.above, old.and_then(|old| old.above), ReferenceSide::Above),
-                    (row.below, old.and_then(|old| old.below), ReferenceSide::Below),
-                ] {
-                    let Some(target) = target else { continue };
-                    let side = direction.as_str();
-                    let reference = position(target.layer).map_err(|e| format!("{} ({side}): {e}", context()))?;
-                    if !direction.includes(signal, reference) {
-                        return Err(format!("{}: reference layer {} must be {side} its signal layer", context(), target.layer));
-                    }
-                    let unchanged = previous.is_none() || Some(target) == retained;
-                    validate_net(registry, target.net, unchanged).map_err(|error| format!("{} ({side}): {error}", context()))?;
-                }
+        for profile in 0..self.profiles.len() {
+            for signal in 0..self.profiles[profile].signals.len() {
+                self.validate_signal_row(profile, signal, &positions, registry, previous)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Validate one plane-default row against the shared copper positions. An unchanged
+    /// selection keeps reading a net that has since retired; `previous` from an edit supplies
+    /// that comparison, and the decoder passes `None` so every saved row stays readable.
+    pub(crate) fn validate_plane_default_row(
+        &self,
+        index: usize,
+        positions: &BTreeMap<uuid::Uuid, usize>,
+        registry: &Registry,
+        previous: Option<&Self>,
+    ) -> Result<(), String> {
+        let row = &self.plane_defaults[index];
+        let position = row_position(positions, row.layer)?;
+        let _ = position;
+        let unchanged = previous.is_none_or(|before| before.plane_default(row.layer) == Some(row.net));
+        validate_net(registry, row.net, unchanged).map_err(|error| format!("plane default on layer {}: {error}", row.layer))
+    }
+
+    /// Map a flat signal cursor to its (profile, signal) pair, or `None` past the last row.
+    /// Walking the profiles needs no allocation, so the step machine can resume anywhere.
+    pub(crate) fn signal_at(&self, flat: usize) -> Option<(usize, usize)> {
+        let mut remaining = flat;
+        for (profile, row) in self.profiles.iter().enumerate() {
+            if remaining < row.signals.len() {
+                return Some((profile, remaining));
+            }
+            remaining -= row.signals.len();
+        }
+        None
+    }
+
+    /// The total signal rows across profiles; the step machine's stopping point.
+    pub(crate) fn signal_count(&self) -> usize {
+        self.profiles.iter().map(|profile| profile.signals.len()).sum()
+    }
+
+    /// Validate one profile signal row and its optional sides against the shared positions.
+    /// Each side's layer must sit on its side of the signal layer, and a changed selection
+    /// must name an active registered net; unchanged sides keep historical nets readable.
+    pub(crate) fn validate_signal_row(
+        &self,
+        profile: usize,
+        signal: usize,
+        positions: &BTreeMap<uuid::Uuid, usize>,
+        registry: &Registry,
+        previous: Option<&Self>,
+    ) -> Result<(), String> {
+        let profile = &self.profiles[profile];
+        let row = &profile.signals[signal];
+        let context = || format!("reference profile {} for signal layer {}", profile.id, row.signal_layer);
+        let signal_position = row_position(positions, row.signal_layer).map_err(|e| format!("{}: {e}", context()))?;
+        let before = previous.and_then(|intent| intent.profile(profile.id)).and_then(|profile| profile.signal(row.signal_layer));
+        for (target, retained, direction) in
+            [(row.above, before.and_then(|old| old.above), ReferenceSide::Above), (row.below, before.and_then(|old| old.below), ReferenceSide::Below)]
+        {
+            let Some(target) = target else { continue };
+            let side = direction.as_str();
+            let reference = row_position(positions, target.layer).map_err(|e| format!("{} ({side}): {e}", context()))?;
+            if !direction.includes(signal_position, reference) {
+                return Err(format!("{}: reference layer {} must be {side} its signal layer", context(), target.layer));
+            }
+            let unchanged = previous.is_none() || Some(target) == retained;
+            validate_net(registry, target.net, unchanged).map_err(|error| format!("{} ({side}): {error}", context()))?;
         }
         Ok(())
     }
@@ -438,10 +484,69 @@ impl StoredReferenceIntent {
     /// Structural binding errors still fail load; authority is determined by the live comparison.
     pub(crate) fn validate(&self, setup: Option<&BoardSetup>, registry: &Registry) -> Result<(), String> {
         self.intent.validate(setup, registry, None)?;
-        if self.reviewed_lineage.iter().any(|row| self.intent.binding_target(row.binding).is_none()) {
+        for index in 0..self.reviewed_lineage.len() {
+            self.validate_review_row(index)?;
+        }
+        Ok(())
+    }
+
+    /// Validate one saved review row: it must still name a binding the intent carries.
+    /// The decoder steps this one row at a time so large catalogs stay resumable.
+    pub(crate) fn validate_review_row(&self, index: usize) -> Result<(), String> {
+        let row = &self.reviewed_lineage[index];
+        if self.intent.binding_target(row.binding).is_none() {
             return Err("Saved reference lineage names an absent binding.".into());
         }
         Ok(())
+    }
+
+    /// Map a flat signal cursor to its (profile, signal) pair, or `None` past the last row.
+    /// Walking the profiles needs no allocation, so the step machine can resume anywhere.
+    pub(crate) fn signal_at(&self, flat: usize) -> Option<(usize, usize)> {
+        self.intent.signal_at(flat)
+    }
+
+    /// The total signal rows across profiles; the step machine's stopping point.
+    pub(crate) fn signal_count(&self) -> usize {
+        self.intent.signal_count()
+    }
+
+    /// One plane-default row per decoder step.
+    pub(crate) fn plane_default_count(&self) -> usize {
+        self.intent.plane_defaults.len()
+    }
+
+    /// The row index for a decoder step cursor, or `None` past the last plane default.
+    pub(crate) fn plane_default_row(&self, cursor: usize) -> Option<usize> {
+        (cursor < self.intent.plane_defaults.len()).then_some(cursor)
+    }
+
+    /// One plane-default row, delegating to the shared row check.
+    pub(crate) fn validate_plane_default_row(
+        &self,
+        index: usize,
+        positions: &BTreeMap<uuid::Uuid, usize>,
+        registry: &Registry,
+        previous: Option<&ReferenceIntent>,
+    ) -> Result<(), String> {
+        self.intent.validate_plane_default_row(index, positions, registry, previous)
+    }
+
+    /// One profile signal row, delegating to the shared row check.
+    pub(crate) fn validate_signal_row(
+        &self,
+        profile: usize,
+        signal: usize,
+        positions: &BTreeMap<uuid::Uuid, usize>,
+        registry: &Registry,
+        previous: Option<&ReferenceIntent>,
+    ) -> Result<(), String> {
+        self.intent.validate_signal_row(profile, signal, positions, registry, previous)
+    }
+
+    /// One saved review row per decoder step.
+    pub(crate) fn review_count(&self) -> usize {
+        self.reviewed_lineage.len()
     }
 
     /// Prepare an atomic Setup edit. Only changed sites or explicitly reaffirmed sites take a
@@ -508,6 +613,18 @@ impl StoredReferenceIntent {
             None => ReferenceBindingState::Missing,
         })
     }
+}
+
+/// The copper stackup positions shared by every reference-intent row check. Nonempty intent
+/// requires a configured stackup; each row then resolves its layers through this map.
+pub(crate) fn framing_positions(setup: Option<&BoardSetup>) -> Result<BTreeMap<uuid::Uuid, usize>, String> {
+    let setup = setup.ok_or("reference intent requires a configured board stackup")?;
+    Ok(setup.copper_stack().enumerate().map(|(index, copper)| (copper.layer, index)).collect())
+}
+
+/// Resolve one layer through the shared positions; reference intent only names copper layers.
+fn row_position(positions: &BTreeMap<uuid::Uuid, usize>, layer: uuid::Uuid) -> Result<usize, String> {
+    positions.get(&layer).copied().ok_or_else(|| format!("reference intent names an absent or non-copper layer {layer}"))
 }
 
 /// Read only canonical registry identity; never follow an ambiguity branch or successor.
