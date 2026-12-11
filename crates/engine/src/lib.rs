@@ -179,6 +179,8 @@ enum ParamKind {
     OptionalNativeId,
     NativeReference,
     PartRequirements,
+    /// Typed requirements whose quantities must name their unit.
+    CompareRequirements,
     /// Exactly two part or manufacturer-part item keys to compare.
     CompareCandidates,
     UnconnectedPads,
@@ -520,6 +522,7 @@ impl ParamKind {
                 json!({"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"required":["library","id","revision"],"properties":{"library":Self::LibrarySource.schema(),"id":Self::LibrarySource.schema(),"revision":Self::DefinitionRevision.schema()}}]})
             }
             Self::PartRequirements => crate::library::parts::requirements_schema(),
+            Self::CompareRequirements => crate::library::parts::unit_requirements_schema(),
             Self::CompareCandidates => {
                 json!({"type":"array","minItems":2,"maxItems":2,"items":{"type":"object","additionalProperties":false,"required":["kind","library","id","revision"],"properties":{"kind":{"enum":["part","manufacturer_part"]},"library":Self::LibrarySource.schema(),"id":Self::LibrarySource.schema(),"revision":Self::DefinitionRevision.schema()}}})
             }
@@ -976,13 +979,13 @@ impl ParamKind {
                 Ok(())
             }
             Self::NativeReference => Err("must be an exact native reference or null"),
-            Self::PartRequirements
+            Self::PartRequirements | Self::CompareRequirements
                 if serde_json::from_value::<BTreeMap<String, library::parts::Requirement>>(value.clone())
                     .is_ok_and(|values| values.len() <= 64 && values.keys().all(|id| library::parts::field_id(id))) =>
             {
                 Ok(())
             }
-            Self::PartRequirements => Err("must be at most 64 typed requirements keyed by category field ID"),
+            Self::PartRequirements | Self::CompareRequirements => Err("must be at most 64 typed requirements keyed by category field ID"),
             Self::CompareCandidates
                 if serde_json::from_value::<[library::sources::Key; 2]>(value.clone()).is_ok_and(|keys| {
                     keys.iter().all(|key| {

@@ -300,7 +300,7 @@ pub(crate) const COMMANDS: [Command; 20] = [
                 name: "requirements",
                 summary: "Typed requirements keyed by category field ID",
                 required: false,
-                kind: ParamKind::PartRequirements,
+                kind: ParamKind::CompareRequirements,
             },
         ],
     },

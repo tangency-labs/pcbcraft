@@ -391,6 +391,26 @@ fn requirements_preserve_precision_types_and_unknown_specifications() {
     assert_eq!(field.parse_input("100 mΩ").unwrap(), quantity("0.1"));
 }
 
+/// The advertised value shape for a quantity requires `unit`, as the parser does, in every operator branch.
+#[test]
+fn advertised_quantity_requirements_require_a_unit() {
+    let schema = unit_requirements_schema();
+    let branches = schema["additionalProperties"]["oneOf"].as_array().unwrap();
+    let mut shapes =
+        vec![branches[0]["properties"]["value"].clone(), branches[1]["properties"]["minimum"].clone(), branches[1]["properties"]["maximum"].clone()];
+    shapes.push(branches[2]["properties"]["values"]["items"].clone());
+    for shape in shapes {
+        let variants = shape["oneOf"].as_array().expect("value shape lists one variant per value type");
+        let quantity = variants.iter().find(|variant| variant["properties"]["type"]["const"] == "quantity").expect("quantity variant");
+        let required: Vec<&str> = quantity["required"].as_array().unwrap().iter().filter_map(|name| name.as_str()).collect();
+        assert!(required.contains(&"unit"), "{required:?}");
+        let others = variants.iter().find(|variant| variant["properties"]["type"]["enum"].is_array()).expect("other variant");
+        assert_eq!(others["properties"]["type"]["enum"], json!(["integer", "choice", "text", "boolean"]));
+    }
+    // The runtime parser refuses the same quantity without a unit, so the advertised shape and the parser agree.
+    assert!(serde_json::from_value::<Requirement>(json!({"operator":"exact","value":{"type":"quantity","value":"1"}})).is_err());
+}
+
 /// Manufacturer records accept only canonical declared fields and explicit native package relationships.
 #[test]
 fn manufacturer_records_validate_metadata_and_category_meaning() {

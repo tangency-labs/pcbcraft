@@ -838,27 +838,47 @@
                       ]
                     },
                     "value": {
-                      "additionalProperties": false,
-                      "properties": {
-                        "type": {
-                          "enum": [
-                            "quantity",
-                            "integer",
-                            "choice",
-                            "text",
-                            "boolean"
-                          ]
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "type": {
+                              "const": "quantity"
+                            },
+                            "unit": {
+                              "type": "string"
+                            },
+                            "value": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "value",
+                            "unit"
+                          ],
+                          "type": "object"
                         },
-                        "unit": {
-                          "type": "string"
-                        },
-                        "value": {}
-                      },
-                      "required": [
-                        "type",
-                        "value"
-                      ],
-                      "type": "object"
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "type": {
+                              "enum": [
+                                "integer",
+                                "choice",
+                                "text",
+                                "boolean"
+                              ]
+                            },
+                            "value": {}
+                          },
+                          "required": [
+                            "type",
+                            "value"
+                          ],
+                          "type": "object"
+                        }
+                      ]
                     }
                   },
                   "required": [
@@ -871,50 +891,90 @@
                   "additionalProperties": false,
                   "properties": {
                     "maximum": {
-                      "additionalProperties": false,
-                      "properties": {
-                        "type": {
-                          "enum": [
-                            "quantity",
-                            "integer",
-                            "choice",
-                            "text",
-                            "boolean"
-                          ]
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "type": {
+                              "const": "quantity"
+                            },
+                            "unit": {
+                              "type": "string"
+                            },
+                            "value": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "value",
+                            "unit"
+                          ],
+                          "type": "object"
                         },
-                        "unit": {
-                          "type": "string"
-                        },
-                        "value": {}
-                      },
-                      "required": [
-                        "type",
-                        "value"
-                      ],
-                      "type": "object"
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "type": {
+                              "enum": [
+                                "integer",
+                                "choice",
+                                "text",
+                                "boolean"
+                              ]
+                            },
+                            "value": {}
+                          },
+                          "required": [
+                            "type",
+                            "value"
+                          ],
+                          "type": "object"
+                        }
+                      ]
                     },
                     "minimum": {
-                      "additionalProperties": false,
-                      "properties": {
-                        "type": {
-                          "enum": [
-                            "quantity",
-                            "integer",
-                            "choice",
-                            "text",
-                            "boolean"
-                          ]
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "type": {
+                              "const": "quantity"
+                            },
+                            "unit": {
+                              "type": "string"
+                            },
+                            "value": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "value",
+                            "unit"
+                          ],
+                          "type": "object"
                         },
-                        "unit": {
-                          "type": "string"
-                        },
-                        "value": {}
-                      },
-                      "required": [
-                        "type",
-                        "value"
-                      ],
-                      "type": "object"
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "type": {
+                              "enum": [
+                                "integer",
+                                "choice",
+                                "text",
+                                "boolean"
+                              ]
+                            },
+                            "value": {}
+                          },
+                          "required": [
+                            "type",
+                            "value"
+                          ],
+                          "type": "object"
+                        }
+                      ]
                     },
                     "operator": {
                       "const": "range"
@@ -935,27 +995,47 @@
                     },
                     "values": {
                       "items": {
-                        "additionalProperties": false,
-                        "properties": {
-                          "type": {
-                            "enum": [
-                              "quantity",
-                              "integer",
-                              "choice",
-                              "text",
-                              "boolean"
-                            ]
+                        "oneOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "type": {
+                                "const": "quantity"
+                              },
+                              "unit": {
+                                "type": "string"
+                              },
+                              "value": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "type",
+                              "value",
+                              "unit"
+                            ],
+                            "type": "object"
                           },
-                          "unit": {
-                            "type": "string"
-                          },
-                          "value": {}
-                        },
-                        "required": [
-                          "type",
-                          "value"
-                        ],
-                        "type": "object"
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "type": {
+                                "enum": [
+                                  "integer",
+                                  "choice",
+                                  "text",
+                                  "boolean"
+                                ]
+                              },
+                              "value": {}
+                            },
+                            "required": [
+                              "type",
+                              "value"
+                            ],
+                            "type": "object"
+                          }
+                        ]
                       },
                       "maxItems": 64,
                       "minItems": 1,
