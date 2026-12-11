@@ -534,6 +534,9 @@ highlight follow that choice. The eyes at the right toggle visibility
 independently, and
 a hidden active layer is labeled **(hidden)** in the selector and status bar.
 **Show all** reveals every layer; **Isolate active** reveals only the active layer.
+Copper on the active layer is always drawn above copper on other layers. Turn on
+**Dim inactive layers** to fade the other copper layers' fills, tracks and pads while
+keeping them visible and selectable; vias and through-hole pads stay at full strength.
 Layers groups copper in physical stack order and retains visibility by layer ID.
 Click a layer swatch to change its color; the form supports a picker, **#RRGGBB**,
 Apply, Cancel and Reset to default. The swatch and supported geometry use the
@@ -1002,7 +1005,9 @@ stored value text until a real board update captures typed history.
 
 When a board has an accepted update baseline, the PCB canvas shows thin airwires
 between its mapped physical pads. **Layers → Ratsnest** hides or shows them for
-that view, and the status bar reports airwires and missing endpoints. Schematic
+that view, and the status bar reports airwires and missing endpoints. To hide only
+one net's airwires, such as GND on a poured board, use its eye in **View → Nets** or
+right-click its pad and choose **Hide ratsnest for GND**. Schematic
 changes affect those connections after a reviewed board update accepts them;
 footprint moves and rotations update the displayed geometry immediately. These
 lines show logical connections and do not establish routed copper or fabrication

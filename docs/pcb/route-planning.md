@@ -246,9 +246,32 @@ a committed route or displaced copper with the same effective rules the design
 check applies. A preview does not use the plane as a pickup target. See
 [Filled copper](#filled-copper) for the plane connections routing keeps.
 Differential pairs and length tuning are outside this solver.
-A board containing [circular copper records](circular-copper-records.md) refuses
-query capture and `pcb.plan_route` rather than planning against incomplete
-straight-only copper.
+On a board with [circular copper records](circular-copper-records.md), walkaround
+and shove treat each arc as fixed copper on its own layer
+([#780](https://github.com/tangency-labs/pcbcraft/issues/780)). The arc's hull is
+grown from its endpoints and the circle's extreme points inside the sweep in the
+eight routing directions, so it encloses the whole curve. Kept legs are confirmed
+against the exact sweep with the shared arc clearance predicates, where a gap
+within the documented contact tolerance of the rule counts as equal. Shove never
+moves an arc; it can displace unlocked straight tracks round one, and a push
+that only fits by moving copper into an arc's clearance is blocked with the arc
+as `blocker`. Route contacts (`pcb.route_rules`) and the `pcb.add_tracks`
+transaction, including shove `replacements` and `via_moves`, check the stored
+arcs too. On a board with arcs, obstacle preparation projects footprints in
+batches of 32 and advances the mixed pad, track, via and arc island walk by the
+job's budget, so the host can repaint and cancel between batches. The
+`pcb.add_tracks` job builds the candidate's arc-aware contacts the same way and
+reuses them for its short, net-tie, class-rule, via-hole and requested via
+inspection checks. When a board relation names a placed footprint, its island
+check reuses those contacts too, instead of walking the board's copper a second
+time. Some stages are still input-sized single steps: validating
+the arcs and land materials when projection ends, grouping the finished islands
+with direct pad contacts, projecting the final obstacle query or candidate
+geometry, and the checks that run on it. The PCB canvas does not yet
+route on arc boards, because picking circular copper is follow-up work in
+[#779](https://github.com/tangency-labs/pcbcraft/issues/779). Routes are still
+made of straight legs; numeric-radius route creation is tracked in
+[#261](https://github.com/tangency-labs/pcbcraft/issues/261).
 
 ## Track shove
 
@@ -376,7 +399,12 @@ vertex; it does not rewrite a saved board preference.
 
 `pcb.plan_route` accepts `mode: "shove"`, optional `merge_same_net` and bounded
 `fixed` segment/via geometry for an existing gesture prefix. The result includes
-source-addressed `replacements` and `shove` work counters. Submit the returned
+source-addressed `replacements` and `shove` work counters. A refused shove's
+`blocker` names the copper the user must move: an obstacle that never moves
+when the route meets one directly, or the pad, via, arc or locked track met
+while trying to displace a pushed track. When no such obstacle was met, for
+example when only the board edge or a keepout stopped the displacement, it
+names the pushed track. Submit the returned
 paths with the incoming route through `pcb.add_tracks`, retaining the same
 `merge_same_net` choice and captured revision. The fixed prefix and continuation
 share the 256-point placement limit. Each replacement retains its

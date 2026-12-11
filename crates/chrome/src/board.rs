@@ -735,14 +735,8 @@ pub fn footprint_in_bounds(
     let (offset, align) = if extent.height() > extent.width() { (vec2(9., 0.), Align2::LEFT_CENTER) } else { (vec2(0., 9.), Align2::CENTER_TOP) };
     for pad in pads {
         let color = copper_emphasis(pad.color.unwrap_or(copper), (!copper_focused && (selected || highlighted)).then_some(true));
-        if let Some(points) = pad.copper {
-            paint_pad_copper(p, pad, color);
-            match slots.as_deref_mut() {
-                Some(slots) if pad.plated_slot.is_some() => {
-                    slots.push(SlotOpening { pad: pad.clone(), corners: points, color, dimmed: copper_focused });
-                }
-                _ => land_opening(p, &context, pad, points, color),
-            }
+        if pad.copper.is_some() {
+            footprint_land(p, &context, pad, color, slots.as_deref_mut(), copper_focused);
         } else {
             if !plated_opening(p, &context, pad) {
                 p.circle_stroke(pad.center, 5., Stroke::new(1.5, color));
@@ -759,6 +753,29 @@ pub fn footprint_in_bounds(
         FontId::proportional(reference.size),
         copper_emphasis(s.text, (selected || highlighted).then_some(true)),
     );
+}
+
+/// Paint footprint pads that carry copper lands in an earlier pass than their footprint, such
+/// as lands on inactive layers that must stay beneath active-layer tracks. Each land and its
+/// label look as [`footprint_in_bounds`] would paint them, including the selection tint when
+/// `emphasized`; pads without copper are skipped because their markers belong to the footprint.
+pub fn footprint_lands(p: &Painter, pads: &[PadDrawing], copper: Color32, emphasized: bool, copper_focused: bool) {
+    let context = context_painter(p, copper_focused);
+    for pad in pads.iter().filter(|pad| pad.copper.is_some()) {
+        let color = copper_emphasis(pad.color.unwrap_or(copper), (!copper_focused && emphasized).then_some(true));
+        footprint_land(p, &context, pad, color, None, copper_focused);
+    }
+}
+
+/// Paint one copper land and its opening and label. With `slots`, a plated slot's opening and
+/// label are deferred to [`slot_opening`]; pads without copper paint nothing.
+fn footprint_land(p: &Painter, context: &Painter, pad: &PadDrawing, color: Color32, slots: Option<&mut Vec<SlotOpening>>, dimmed: bool) {
+    let Some(points) = pad.copper else { return };
+    paint_pad_copper(p, pad, color);
+    match slots {
+        Some(slots) if pad.plated_slot.is_some() => slots.push(SlotOpening { pad: pad.clone(), corners: points, color, dimmed }),
+        _ => land_opening(p, context, pad, points, color),
+    }
 }
 
 /// Use the supplied triangulation for a simple concave pad and the rounded convex path otherwise.
@@ -866,6 +883,13 @@ pub fn color_dialog(
 /// Returns a click intent; the caller changes visibility through its shared state handler.
 pub fn layer_visibility(ui: &mut egui::Ui, name: &str, visible: bool) -> egui::Response {
     visibility(ui, &format!("layer {name}"), visible)
+}
+
+/// The eye toggle for one net's airwires: open when they are drawn, crossed out when hidden.
+/// Its accessible name is "Show ratsnest for NET". Returns a click intent; the caller changes
+/// the view's ratsnest filter through its shared handler.
+pub fn ratsnest_net_visibility(ui: &mut egui::Ui, net: &str, visible: bool) -> egui::Response {
+    visibility(ui, &format!("ratsnest for {net}"), visible)
 }
 
 /// Shared eye toggle for authored field visibility and canvas layers, with explicit accessibility.
