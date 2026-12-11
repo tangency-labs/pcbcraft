@@ -199,7 +199,12 @@ leaves no room for it, the variant's exports are refused until you clear the
 substitution or remove fields. A variant with
 substituted parts adds two columns before **DNP**: **Substitution**, which says
 `mapping-compatible`, and **Electrical suitability**, which says `not verified`.
-The check covers the package and pin mapping only; whether the substitute is
+They follow the field columns, so a variant BOM keeps `Tolerance` and
+`Required Tolerance` when a listed part states a tolerance: a substituted row
+shows the substitute's own tolerance under `Tolerance`, and a manufacturer
+alternative of the same library part keeps the part's tolerance requirement
+under `Required Tolerance`. Another library part brings only its own
+tolerance data. The check covers the package and pin mapping only; whether the substitute is
 electrically suitable for the circuit is for you to verify.
 
 An overridden value is checked against the part the build lists: the substitute

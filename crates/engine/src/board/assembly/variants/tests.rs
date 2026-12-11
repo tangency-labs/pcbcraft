@@ -580,6 +580,13 @@ mod substitution {
         alternative["mpn"] = json!("OTHER-R100M-0603");
         alternative["datasheet"] = json!("https://example.invalid/other.pdf");
         put("manufacturer-parts/test-resistor-alt.json", alternative);
+        // A manufacturer alternative rated tighter (0.5%) than the Base record (1%).
+        let mut tight = json(MPN);
+        tight["id"] = json!("test-resistor-tight");
+        tight["manufacturer"] = json!("Tight Maker");
+        tight["mpn"] = json!("TIGHT-R100M-0603");
+        tight["specifications"]["pcbcraft:tolerance"]["value"] = json!("0.005");
+        put("manufacturer-parts/test-resistor-tight.json", tight);
         let part = |id: &str| {
             let mut part = json(PARTS);
             part["id"] = json!(id);
@@ -763,6 +770,49 @@ mod substitution {
         assert!(!base["columns"].to_string().contains("Substitution"), "{base}");
         s.apply("edit.undo", &json!({})).unwrap();
         assert_eq!(inspect(&mut s)[0]["substitutions"], json!([]));
+    }
+
+    /// A substituted part in a variant BOM that also has tolerance data keeps both: Tolerance
+    /// lists the substitute's own rating, Required Tolerance the Base requirement that a
+    /// manufacturer alternative keeps, and the Substitution and Electrical suitability columns
+    /// follow the field columns, in project.bom, its grouped form and the CSV export. Base lists
+    /// its own rating and requirement without the substitution columns.
+    #[test]
+    fn a_substituted_part_keeps_the_tolerance_columns_beside_the_substitution_columns() {
+        let (mut s, component) = placed_with("resistor", Some("test-resistor-100m"));
+        apply(&mut s, "part.set_fields", json!({"edits":[{"component":component,"tolerance":"2%"}]}));
+        let tight = request(&s, "resistor", Some("test-resistor-tight"));
+        substitute(&mut s, &component, tight).unwrap();
+        let row = &rows(&mut s)[0];
+        assert_eq!((row["Manufacturer"].as_str(), row["MPN"].as_str()), ("Tight Maker", "TIGHT-R100M-0603"), "{row:?}");
+        assert_eq!((row["Tolerance"].as_str(), row["Required Tolerance"].as_str()), ("0.5%", "2%"), "{row:?}");
+        assert_eq!((row["Substitution"].as_str(), row["Electrical suitability"].as_str()), ("mapping-compatible", "not verified"), "{row:?}");
+
+        let order = ["Description", "Tolerance", "Required Tolerance", "Substitution", "Electrical suitability"];
+        for (grouped, last) in [(false, "DNP"), (true, "Quantity")] {
+            let reply = s.execute(crate::BOM, &json!({"variant":LITE,"grouped":grouped})).unwrap();
+            let columns: Vec<String> = serde_json::from_value(reply["columns"].clone()).unwrap();
+            let at = |header: &str| columns.iter().position(|column| column == header).unwrap();
+            let positions: Vec<usize> = order.iter().chain([&last]).map(|header| at(header)).collect();
+            assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{grouped}: {columns:?}");
+            let cells: Vec<String> = serde_json::from_value(reply["rows"][0].clone()).unwrap();
+            let listed: Vec<String> = order[1..].iter().map(|header| cells[at(header)].clone()).collect();
+            assert_eq!(listed, ["0.5%", "2%", "mapping-compatible", "not verified"], "{grouped}");
+        }
+        let csv = s.execute(crate::EXPORT_BOM, &json!({"variant":LITE,"format":"csv"})).unwrap();
+        let contents = csv["file"]["contents"].as_str().unwrap();
+        let header = contents.lines().next().unwrap();
+        assert!(header.contains(",Description,Tolerance,Required Tolerance,"), "{contents}");
+        assert!(header.contains(",Substitution,Electrical suitability,DNP,"), "{contents}");
+        assert!(contents.contains(",0.5%,2%,") && contents.contains(",mapping-compatible,not verified,"), "{contents}");
+
+        let base = s.execute(crate::BOM, &json!({})).unwrap();
+        let columns: Vec<String> = serde_json::from_value(base["columns"].clone()).unwrap();
+        assert!(!columns.iter().any(|column| column == "Substitution" || column == "Electrical suitability"), "{columns:?}");
+        let cells: Vec<String> = serde_json::from_value(base["rows"][0].clone()).unwrap();
+        let at = |header: &str| columns.iter().position(|column| column == header).unwrap();
+        let listed = ["MPN", "Tolerance", "Required Tolerance"].map(|header| cells[at(header)].clone());
+        assert_eq!(listed, ["TEST-R100M-0603", "1%", "2%"]);
     }
 
     /// Another pinned library part with the same package, terminals and pad map is accepted;
