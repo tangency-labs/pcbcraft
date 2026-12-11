@@ -1116,6 +1116,9 @@ fn multi_sheet_tools_preserve_explicit_ownership_and_cross_probe() {
     assert!(before["project"]["schematic"].is_null());
     assert_eq!(before["project"]["sheets"][0]["schematic"]["symbols"], json!([]));
     assert_eq!(before["project"]["sheets"][1]["schematic"]["symbols"][0]["id"], "symbol-3");
+    let with_fields = body(&call(&mut server, "inspect_project", json!({"effective_fields":true})));
+    assert!(with_fields["project"]["schematic"].is_null());
+    assert!(with_fields["project"]["sheets"][1]["schematic"]["symbols"][0]["effective_fields"].is_array());
     let terminal = json!({"symbol":"symbol-3","terminal":"1"});
     let mapping = body(&call(&mut server, "cross_probe", json!({"terminal":terminal})));
     assert_eq!(mapping["pad"]["footprint"], "footprint-4");
@@ -3203,6 +3206,43 @@ fn inspect_project_board_view_moves_footprints_to_the_addressed_board() {
     let refused = call(&mut s, "inspect_project", json!({"board_view":"board"}));
     assert_eq!(refused["isError"], true);
     assert_eq!(refused["structuredContent"]["error"]["code"], "invalid_params");
+}
+
+/// `inspect_project` reports drawn field positions only on request: the default reply and
+/// every edit reply stay without `effective_fields`, and a non-boolean option is refused by
+/// the tool schema and by the backend that live clients call directly.
+#[test]
+fn inspect_project_reports_effective_fields_only_on_request() {
+    use crate::Backend;
+    let mut s = server();
+    call(&mut s, "execute", json!({"command":"project.new","params":{}}));
+    let placed = body(&call(&mut s, "execute", json!({"command":PLACE_RESISTOR,"params":{"x_nm":0,"y_nm":0,"expected_revision":1}})));
+    assert!(placed["project"]["schematic"]["symbols"][0].get("effective_fields").is_none());
+    let default = body(&call(&mut s, "inspect_project", json!({})));
+    assert!(default["project"]["schematic"]["symbols"][0].get("effective_fields").is_none());
+    assert!(default["project"]["sheets"][0]["schematic"]["symbols"][0].get("effective_fields").is_none());
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({"effective_fields":false}))), default);
+
+    let opted = body(&call(&mut s, "inspect_project", json!({"effective_fields":true})));
+    let symbol = &opted["project"]["schematic"]["symbols"][0];
+    let ids = symbol["effective_fields"].as_array().map(|fields| fields.iter().map(|field| field["id"].clone()).collect::<Vec<_>>());
+    assert_eq!(ids, Some(vec![json!("reference"), json!("value")]));
+    assert_eq!(opted["project"]["sheets"][0]["schematic"]["symbols"][0]["effective_fields"], symbol["effective_fields"]);
+    let mut stripped = opted.clone();
+    for path in ["/project/schematic/symbols/0", "/project/sheets/0/schematic/symbols/0"] {
+        stripped.pointer_mut(path).and_then(Value::as_object_mut).map(|symbol| symbol.remove("effective_fields"));
+    }
+    assert_eq!(stripped, default, "the option only adds the key");
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let mut headless = Headless::with_project(session.snapshot().unwrap());
+    for value in [json!("yes"), Value::Null] {
+        let refused = rpc(&mut s, "tools/call", json!({"name":"inspect_project","arguments":{"effective_fields":value}}));
+        assert_eq!(refused["error"]["code"], -32602);
+        let refused = headless.call("project.inspect", json!({"effective_fields":value})).unwrap_err();
+        assert_eq!(refused.code(), "invalid_params");
+    }
 }
 
 /// Headless clients start schematic-only and create the same addressed board as the GUI.

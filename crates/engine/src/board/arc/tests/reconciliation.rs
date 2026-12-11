@@ -260,7 +260,8 @@ fn arc_via_inspection_retains_authored_state_and_resolves_membership() {
     assert_eq!(view(&s).inspect_vias()[0], previous);
 }
 
-/// Released route planning and via assignment refuse before publishing straight-only changes.
+/// Released via assignment refuses before publishing straight-only changes. Route planning
+/// treats the arc as a fixed obstacle and still changes nothing.
 #[test]
 fn released_physical_commands_refuse_arcs_at_current_revision() {
     let (mut s, arc) = fixture();
@@ -269,16 +270,15 @@ fn released_physical_commands_refuse_arcs_at_current_revision() {
     s.apply(SET_ARCS, &params(&s, std::slice::from_ref(&arc))).unwrap();
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     let revision = s.revision();
-    for (command, mut request) in [
-        (crate::board::route::PLAN_ROUTE, json!({"layer":arc.layer,"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":10_000_000,"y_nm":0}})),
-        (crate::SET_VIA_NET, json!({"vias":[via],"automatic":true})),
-    ] {
-        request["board"] = json!(view(&s).target.board);
-        request["expected_revision"] = json!(revision);
-        assert_unavailable(s.execute(command, &request).unwrap_err(), UNSUPPORTED);
-        assert_eq!(s.revision(), revision);
-        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
-    }
+    let board = view(&s).target.board;
+    let request = json!({"board":board,"expected_revision":revision,"vias":[via],"automatic":true});
+    assert_unavailable(s.execute(crate::SET_VIA_NET, &request).unwrap_err(), UNSUPPORTED);
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+    let plan = json!({"board":board,"expected_revision":revision,"layer":arc.layer,"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":10_000_000,"y_nm":0}});
+    assert!(s.execute(crate::board::route::PLAN_ROUTE, &plan).is_ok());
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
 }
 
 /// Format 26 retains the released validation of optional profile, stack and via fields.

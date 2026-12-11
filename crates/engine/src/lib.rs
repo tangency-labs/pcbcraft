@@ -3623,7 +3623,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::arc::SET_ARCS,
         title: "Store Circular Tracks",
-        summary: "Replace circular copper records. Stores exact records without conductive validation. Connectivity, ratsnest, via inspection, clearance queries, DRC, zone refill, fabrication, arc transforms, item moves and board clipboard account for arcs. Copper preparation, route planning and other geometry-dependent PCB edits still refuse arc boards. One undo step; dry_run returns the full before/after lists without changes.",
+        summary: "Replace circular copper records. Stores exact records without conductive validation. Connectivity, ratsnest, via inspection, clearance queries, DRC, zone refill, fabrication, arc transforms, item moves and board clipboard account for arcs. Route planning (pcb.plan_route), route rules (pcb.route_rules) and validated pcb.add_tracks account for arcs; other straight-only copper edits still refuse arc boards. One undo step; dry_run returns the full before/after lists without changes.",
         params: &[
             Param { required: true, summary: "Board UUID from inspection; required even for a single board", ..BOARD },
             EXPECTED_REVISION,
@@ -5158,6 +5158,15 @@ const CATALOG: &[Command] = &[
             Param { name: "group", kind: ParamKind::ClassId, required: false, summary: "Optional matching group UUID; omit to list every group" },
         ],
     },
+    Command {
+        id: board::matching_groups::report::REPORT,
+        title: "Matching Group Report",
+        summary: "Evaluate a board's matching groups, or one group, against routed lengths without editing: each member net's routed length between its two pads, the target (longest member or reference), the deviation and whether it is within tolerance, and members that cannot be measured with the reason.",
+        params: &[
+            BOARD,
+            Param { name: "group", kind: ParamKind::ClassId, required: false, summary: "Optional matching group UUID; omit to evaluate every group" },
+        ],
+    },
     Command { id: "edit.undo", title: "Undo", summary: "Undo the last change.", params: &[] },
     Command { id: "edit.redo", title: "Redo", summary: "Redo the last undone change.", params: &[] },
 ];
@@ -5619,6 +5628,26 @@ impl Project {
             "sheet_symbols": self.subsheets.iter().map(|block| json!({"id":format!("sheet-symbol-{}",block.id), "child":block.child,"name":self.child_name(block),"at":block.at,"size":self.sheet_symbol_size(block),"pins":self.sheet_pins(block).map(|pin| json!({"endpoint":WireEndpoint::SheetPin(pin.label.id).inspect(),"name":pin.label.name,"direction":pin.label.direction,"at":pin.at})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
             "hierarchical_labels":self.labels.iter().map(|label|json!({"id":format!("label-{}",label.id),"name":label.name,"direction":label.direction,"at":label.at,"endpoint":WireEndpoint::Label(label.id).inspect()})).collect::<Vec<_>>(),
         })
+    }
+
+    /// Add `effective_fields` to each symbol of this sheet's [`Self::inspect_schematic`] reply:
+    /// every drawn field's sheet anchor, rotation and justification, including fields at their
+    /// automatic default, by the rule the canvas draws with. Computed only on request, so the
+    /// default inspection keeps its cost. A reply without `symbols` is left unchanged.
+    pub fn add_effective_fields(&self, schematic: &mut Value) {
+        let Some(symbols) = schematic.get_mut("symbols").and_then(Value::as_array_mut) else { return };
+        for (symbol, value) in self.symbols.iter().zip(symbols) {
+            value["effective_fields"] = json!(
+                self.component(symbol)
+                    .map(|part| {
+                        schematic::fields::drawn(symbol, &symbol.display_reference(part.reference()), &part.display_value(), &part.metadata)
+                            .iter()
+                            .map(|field| field.inspect(symbol.position))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            );
+        }
     }
 
     /// Whether these snapshots belong to the same project, even across revisions.
@@ -6213,9 +6242,11 @@ impl Session {
             | board::clipboard::DELETE
             | DELETE_ITEMS => self.project.is_some(),
             // Matching groups belong to a board, so a schematic-only project does not offer them.
-            board::matching_groups::CREATE | board::matching_groups::UPDATE | board::matching_groups::REMOVE | board::matching_groups::INSPECT => {
-                self.project.as_ref().is_some_and(|p| p.board_target().is_some())
-            }
+            board::matching_groups::CREATE
+            | board::matching_groups::UPDATE
+            | board::matching_groups::REMOVE
+            | board::matching_groups::INSPECT
+            | board::matching_groups::report::REPORT => self.project.as_ref().is_some_and(|p| p.board_target().is_some()),
             INITIALIZE_BOARD_SETUP => self.project.as_ref().is_some_and(|p| p.board.setup.is_none()),
             SET_BOARD_SETUP | PREVIEW_BOARD_SETUP | INSPECT_LAYER_GROUPS => self.project.as_ref().is_some_and(|p| p.board.setup.is_some()),
             CANCEL_BOARD_SETUP_PREVIEW => self.board_setup_preview().is_some(),
@@ -6268,6 +6299,22 @@ impl Session {
     /// compatibility copy, or under both. Every other field is the same for each projection.
     pub fn inspect_projected(&self, projection: board::projection::BoardProjection) -> Value {
         self.inspect_with_prepared_vias(projection, None)
+    }
+
+    /// Inspect as [`Self::inspect_projected`]; with `effective_fields`, each sheet's symbols also
+    /// report their drawn fields (see [`Project::add_effective_fields`]).
+    pub fn inspect_with(&self, projection: board::projection::BoardProjection, effective_fields: bool) -> Value {
+        let mut inspection = self.inspect_projected(projection);
+        if let (true, Some(p)) = (effective_fields, self.project.as_ref()) {
+            let sheets = &mut inspection["project"]["sheets"];
+            for (index, sheet) in p.sheets().enumerate() {
+                if let Some(sheet) = p.for_sheet(sheet.target) {
+                    sheet.add_effective_fields(&mut sheets[index]["schematic"]);
+                }
+            }
+            p.add_effective_fields(&mut inspection["project"]["schematic"]);
+        }
+        inspection
     }
 
     /// Use already inspected vias only for their matching committed board; all other fields
@@ -6585,6 +6632,10 @@ impl Session {
         if id == board::route_length::MEASURE_ROUTES {
             self.validate_project_command(id, params)?;
             return self.measure_routes_query(params);
+        }
+        if id == board::matching_groups::report::REPORT {
+            self.validate_project_command(id, params)?;
+            return self.matching_group_report(params);
         }
         if id == board::route_length::MEASURE_SIGNAL_PATH {
             self.validate_project_command(id, params)?;
@@ -7074,7 +7125,9 @@ impl Session {
     /// of copper geometry. Track capacity reads the arc-aware copper presentation, which accounts
     /// for circular arcs, so it also runs on arc boards; design checking, zone refill, removal
     /// and status, arc transforms, explicit item moves and board clipboard support circular tracks
-    /// the same way. All still refuse active teardrops. Track merge and unroute refuse active
+    /// the same way. Route planning, route-rule contacts and `pcb.add_tracks` treat circular arcs
+    /// as fixed copper; the copper job validates the route against the exact arc geometry. All
+    /// still refuse active teardrops. Track merge and unroute refuse active
     /// teardrops at admission for both preview and apply. Fabrication checks its copper support in
     /// the writer because a configured run can leave copper out. State-specific setup diagnostics
     /// remain with handlers.
@@ -7115,6 +7168,10 @@ impl Session {
                     | board::placement_report::PLACEMENT_REPORT
                     | board::region::INSPECT_REGION
                     | board::route_length::MEASURE_ROUTES
+                    | board::route::PLAN_ROUTE
+                    | board::class_rules::ROUTE_RULES
+                    | ADD_TRACKS
+                    | board::matching_groups::report::REPORT
                     | board::route_length::MEASURE_SIGNAL_PATH
             )
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
@@ -7237,6 +7294,7 @@ impl Session {
                 | board::matching_groups::UPDATE
                 | board::matching_groups::REMOVE
                 | board::matching_groups::INSPECT
+                | board::matching_groups::report::REPORT
                     if self.project.is_some() =>
                 {
                     "no physical board exists; create a board first".to_owned()
@@ -7293,6 +7351,7 @@ impl Session {
                 | board::matching_groups::UPDATE
                 | board::matching_groups::REMOVE
                 | board::matching_groups::INSPECT
+                | board::matching_groups::report::REPORT
                 | nets::PROMOTE
                 | nets::RESOLVE_AMBIGUITY
                 | PLACE_RESISTOR
@@ -7693,6 +7752,9 @@ impl Session {
             }
             board::route_length::MEASURE_ROUTES => {
                 self.measure_routes_query(params)?;
+            }
+            board::matching_groups::report::REPORT => {
+                self.matching_group_report(params)?;
             }
             board::route_length::MEASURE_SIGNAL_PATH => {
                 self.measure_signal_path_query(params)?;
@@ -8263,11 +8325,23 @@ impl Session {
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
         refuse: impl FnOnce(&board::relations::Disclosure) -> Result<(), CommandError>,
     ) -> Result<(Project, u64), CommandError> {
-        Self::prepare_change_from_snapshot_with_contacts(source, revision, defer_net_reconciliation, relation_stage, project, reconcile, refuse, None)
+        Self::prepare_change_from_snapshot_with_contacts(
+            source,
+            revision,
+            defer_net_reconciliation,
+            relation_stage,
+            project,
+            reconcile,
+            refuse,
+            None,
+            false,
+        )
     }
 
     /// Variant of [`Self::prepare_change_from_snapshot`] that passes precomputed final copper
     /// contacts from a budgeted `CopperEditJob` into relation island checking.
+    /// `allow_unchanged_arcs` accepts other edits beside an unchanged set of circular arcs; only
+    /// a copper job whose candidate passed its arc-aware checks may set it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_change_from_snapshot_with_contacts(
         source: Option<&Arc<Project>>,
@@ -8278,9 +8352,17 @@ impl Session {
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
         refuse: impl FnOnce(&board::relations::Disclosure) -> Result<(), CommandError>,
         contacts: Option<board::relations::islands::Contacts<'_>>,
+        allow_unchanged_arcs: bool,
     ) -> Result<(Project, u64), CommandError> {
         use board::relations::{RelationInput, RelationStage};
-        let (mut project, highest) = Self::prepare_core_from_snapshot(source, defer_net_reconciliation, relation_stage, project, reconcile)?;
+        let (mut project, highest) = Self::prepare_core_from_snapshot_with_arc_policy(
+            source,
+            defer_net_reconciliation,
+            relation_stage,
+            project,
+            allow_unchanged_arcs,
+            reconcile,
+        )?;
         let outer = relation_stage == RelationStage::Outer;
         if outer {
             let previous = source.map(Arc::as_ref).filter(|p| p.same_document(&project));
@@ -8290,7 +8372,7 @@ impl Session {
                 (revision + 1).max(highest),
                 &RelationInput::default(),
                 contacts,
-                false,
+                allow_unchanged_arcs,
                 false,
             )?)?;
         }
@@ -8383,20 +8465,9 @@ impl Session {
         Ok(disclosure)
     }
 
-    /// Shared pre-relation preparation and reconciliation against an immutable previous snapshot.
-    /// The candidate may not regenerate teardrops.
-    fn prepare_core_from_snapshot(
-        previous: Option<&Arc<Project>>,
-        defer_net_reconciliation: bool,
-        relation_stage: board::relations::RelationStage,
-        project: Project,
-        reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
-    ) -> Result<(Project, u64), CommandError> {
-        Self::prepare_core_from_snapshot_with_arc_policy(previous, defer_net_reconciliation, relation_stage, project, false, reconcile)
-    }
-
-    /// Prepare a candidate up through net reconciliation with an explicit unchanged-arc policy.
-    /// Only the already-validated arc-aware move and clipboard path may allow other edits
+    /// Shared pre-relation preparation and reconciliation against an immutable previous snapshot,
+    /// with an explicit unchanged-arc policy. The candidate may not regenerate teardrops. Only
+    /// the already-validated arc-aware move, clipboard and route paths may allow other edits
     /// alongside an unchanged set of arcs.
     fn prepare_core_from_snapshot_with_arc_policy(
         previous: Option<&Arc<Project>>,

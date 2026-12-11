@@ -327,11 +327,10 @@ drawings without text keep `pcbcraft-clipboard/12`. Combining circular copper
 arcs with any of the pinned features in the table is refused; curved drawings
 without copper arcs keep the pinned definitions above in `/14`. Paste transforms
 curved-drawing arc centers with the paste position and rotation. Engine and MCP
-paste rotate copper arcs in exact integer quarter turns; PCB Layout renders
-copper-arc boards view-only (without canvas picking or editing), while a saved
-board containing both copper arcs and teardrops is rejected during native
-decoding when opening the project. Schematic formats are unchanged. Older
-readers refuse `/14`.
+paste rotate copper arcs in exact integer quarter turns. PCB Layout can display
+and route around copper arcs. Canvas picking and pasting remain unavailable on
+copper-arc boards. Native decoding rejects a saved board containing both copper
+arcs and teardrops. Schematic formats are unchanged. Older readers refuse `/14`.
 
 Ordinary PCB paste duplicates logical and physical objects together. It takes
 `text`, `x_nm`, `y_nm`, `board`, `expected_revision`, and a `schematic_targets`

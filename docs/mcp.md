@@ -233,7 +233,14 @@ leaves the whole project and history unchanged. Optional `metadata` replaces the
 component's standard/custom fields and attributes; optional `field_layout`
 replaces only the addressed unit's text appearance. Omission preserves either
 map. Inspection publishes component metadata and each symbol's field layout;
-positions remain symbol-local nanometres. Optional `designator_locked` sets the
+positions remain symbol-local nanometres. With the `inspect_project` option
+`effective_fields: true`, each symbol also reports `effective_fields`: every
+drawn field (hidden or empty text is left out) with its `text`, sheet anchor
+`x_nm`/`y_nm`, `rotation`, justification `align` (`start`, `middle`, `end`) and
+`vertical_align` (`top`, `center`, `bottom`) before that rotation, `height_nm`,
+and `automatic` when the field uses the default placement. The editor draws with
+the same rule: reference above and value below a horizontal body, both to the
+right of a quarter-turned one. Optional `designator_locked` sets the
 lock for the entire part instance; omitting it retains the current lock.
 `dry_run: true` previews the full changed native documents without applying the
 edit or adding an undo step. See [designator locks and previews](quickstart.md#designator-locks)
@@ -528,6 +535,17 @@ end, arcs by swept length, and barrels separately with a `with_vias_nm` total.
 Parallel routes and pads joined through a pour are `ambiguous`, unrouted pads
 `not_connected`. The read-only report is identical headless and live and kept
 with `inspect: false`; see [Route length](pcb/route-length.md).
+
+`pcb.matching_group_report` evaluates a board's
+[length-matching groups](formats/matching-groups.md#evaluating-groups), or one
+`group`, against routed lengths: each member net's routed length between its
+two pads, the target (the longest member, or the reference), each member's
+deviation and whether it is within tolerance, and the group's `pass`, `fail` or
+`incomplete` status. Members that cannot be measured keep a status and reasons.
+The read-only report is identical headless and live for the same board and
+zone fill state, and kept with `inspect: false`. Zone contacts come from the
+current fill, so check that `pcb.inspect_zone_fill` reports `ready` first; see
+[Evaluating groups](formats/matching-groups.md#evaluating-groups).
 
 `pcb.measure_signal_path` measures a path from a `from` pad to a `to` pad on
 another net through two-pad series parts, such as a termination resistor. It
