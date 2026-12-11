@@ -260,8 +260,8 @@ pub(crate) fn save_after(
     publish(root, expected, committed, documents, checkpoint, &mut published).map_err(|message| Failure { message, published })
 }
 
-/// The body of [`save_after`]. Sets `published` once the journal rename succeeds; every later
-/// error leaves the journal for recovery.
+/// The body of [`save_after`]. Sets `published` once the journal rename succeeds. After that
+/// point the write may be complete already or may still need recovery from its active journal.
 fn publish(
     root: &Path,
     expected: Option<&Documents>,

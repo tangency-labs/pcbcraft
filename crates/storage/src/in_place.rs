@@ -40,8 +40,8 @@ pub struct Baseline {
     committed: Option<Arc<Documents>>,
 }
 
-/// A refused or failed [`Baseline::save`]. The files are as the save left them: unchanged, or
-/// with a published journal that recovery completes before any later open or save.
+/// A refused or failed [`Baseline::save`]. The write may be unpublished, already complete,
+/// or pending recovery from a published journal that the next open or save completes.
 #[derive(Debug)]
 pub struct SaveError {
     message: String,
