@@ -1013,6 +1013,61 @@ fn region_inspection_shares_live_and_headless_pages() {
     assert_eq!(headless.call("engine.execute", query).unwrap_err(), refusal);
 }
 
+/// Schematic sheet inspection is admitted by live editors, answers the same pages through live
+/// and headless dispatch with ordinary inspection suppressed, keeps each page small and refuses
+/// a stale continuation with the shared typed error.
+#[test]
+fn sheet_inspection_shares_live_and_headless_pages() {
+    use pcbcraft_engine::{DRAW_WIRE, schematic::sheet_inspect, sheets};
+    let mut setup = Session::default();
+    apply(&mut setup, "project.new", json!({"name":"Sheets"}));
+    for i in 0..6 {
+        apply(&mut setup, PLACE_RESISTOR, json!({"x_nm":i * 20_320_000,"y_nm":0}));
+    }
+    for row in 0..30 {
+        let y = 25_400_000 + row * 5_080_000;
+        apply(&mut setup, DRAW_WIRE, json!({"from":{"x_nm":0,"y_nm":y},"to":{"x_nm":101_600_000,"y_nm":y},"bends":[],"auto_heal":false}));
+    }
+    apply(&mut setup, sheets::CREATE_SHEET, json!({"name":"Second"}));
+    let sheet = setup.project().unwrap().sheets().next().unwrap().target.id();
+    let project = setup.snapshot().unwrap();
+    let mut headless = Headless::with_project(project.clone());
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let mut live = OpenEditor { session, blocked: false };
+
+    let catalog = call_editor(&mut live, &json!({"method":"engine.commands","params":{}})).unwrap();
+    assert!(catalog.as_array().unwrap().iter().any(|command| command["id"] == sheet_inspect::INSPECT_SHEET), "live discovery lists the query");
+
+    let mut query = json!({"command":sheet_inspect::INSPECT_SHEET,"inspect":false,"params":{"sheet":sheet,"limit":10}});
+    let mut seen = Vec::new();
+    let first_revision = live.session.revision();
+    loop {
+        let page = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
+        assert_eq!(headless.call("engine.execute", query.clone()).unwrap(), page);
+        assert!(page.get("project").is_none(), "ordinary inspection stays suppressed");
+        assert!(serde_json::to_vec(&page).unwrap().len() < crate::live::MAX_REPLY_BYTES / 100);
+        seen.extend(page["sheet"]["objects"].as_array().unwrap().iter().map(|o| (o["kind"].clone(), o["record"]["id"].clone())));
+        let Some(next) = page["sheet"]["next"].as_object() else { break };
+        query["params"]["offset"] = next["offset"].clone();
+        query["params"]["expected_revision"] = next["expected_revision"].clone();
+    }
+    assert_eq!(seen.iter().filter(|(kind, _)| kind == "symbol").count(), 6);
+    assert_eq!(seen.iter().filter(|(kind, _)| kind == "wire").count(), 30);
+    assert_eq!(live.session.revision(), first_revision, "the query publishes nothing");
+
+    let omitted = json!({"command":sheet_inspect::INSPECT_SHEET,"inspect":false,"params":{}});
+    let refusal = call_editor(&mut live, &json!({"method":"engine.execute","params":omitted})).unwrap_err();
+    assert_eq!(refusal.code(), pcbcraft_engine::error_codes::ErrorCode::InvalidParams.as_str());
+    assert_eq!(headless.call("engine.execute", omitted).unwrap_err(), refusal);
+
+    query["params"]["offset"] = json!(10);
+    query["params"]["expected_revision"] = json!(first_revision + 1);
+    let refusal = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap_err();
+    assert_eq!(refusal.code(), pcbcraft_engine::error_codes::ErrorCode::StaleRevision.as_str());
+    assert_eq!(headless.call("engine.execute", query).unwrap_err(), refusal);
+}
+
 /// Two placed resistors on one 35 µm two-layer board, with their connected pads
 /// joined by a three-segment front route that detours above the pads. Returns the
 /// snapshot, its board, the net's persistent target, the source and load pads, the
