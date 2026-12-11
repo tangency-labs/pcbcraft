@@ -179,8 +179,10 @@ A net key is its saved UUID or its JSON derived target. Choose
 New Zone exposes `new_zone:net` with choices under `new_zone:net:NET_KEY`,
 `new_zone:rectangle`, and `button:Draw`. Selected zones use
 `zone_properties:VIEW_ID:ZONE_ID:KEY`. Discover visible fields with
-`ui.handles`. Examples include `priority`, `layers`, `connection`, and
-`clearance_override`. The `layers` multi-select lists one checkbox per copper
+`ui.handles`. Examples include `priority`, `layers`, `connection`,
+`clearance_override`, `remove_unconnected_islands`, and
+`unconnected_island_area_limit`, which is listed only while
+`remove_unconnected_islands` is off. The `layers` multi-select lists one checkbox per copper
 layer as `zone_properties:VIEW_ID:ZONE_ID:layers:LAYER_ID`, in stack order; each
 toggle commits one edit while the list stays open. A zone keeps at least one layer:
 clicking its only checked layer changes nothing and does not advance the revision,
@@ -203,6 +205,14 @@ menu with a right click on a projected point or the canvas. Contexts include
 `board`, `route`, `schematic`, and `schematic_tool`. Schematic symbol and wire
 menus include the object ID, and wire menus also include the segment index.
 Use `ui.handles` to discover the current menu actions and their availability.
+Over a pad, copper or airwire with a persistent net, the `board` menu also has
+`ratsnest:hide` or `ratsnest:show`, `ratsnest:only` and `ratsnest:all`, for
+example `canvas_menu:VIEW_ID:board:ratsnest:only`; `all` is disabled while the
+view's filter is in its default state, with no net hidden and no show-only choice.
+In PCB Layout the Net Inspector publishes `net_inspector:VIEW_ID:net:NET` for each
+row and, once the board has accepted connectivity, `net_inspector:VIEW_ID:ratsnest:NET`
+for its ratsnest eye, keyed by persistent net UUID, and
+`net_inspector:VIEW_ID:ratsnest:all` while the filter is not in its default state.
 Net labels, text, and hierarchy objects expose the same view and object
 scoping. Hierarchy menus use `canvas_menu:VIEW_ID:schematic:hierarchy:OBJECT`,
 where `OBJECT` is `sheet-symbol-N`, or `label-N` for a hierarchical label and

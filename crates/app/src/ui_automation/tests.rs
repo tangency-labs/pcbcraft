@@ -2524,6 +2524,56 @@ fn named_zone_priority_edits_the_selected_zone() {
     }
 }
 
+/// The zone panel publishes the unconnected-island area limit as a live target that accepts
+/// named text input, and removes the target while every unconnected island is removed.
+#[test]
+fn named_zone_unconnected_island_area_limit_edits_the_selected_zone() {
+    use pcbcraft_engine::persistence::encode_documents;
+
+    let mut h = crate::tests::fill_harness();
+    h.set_size(egui::vec2(1600., 850.));
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    let zone = h.state().session.project().unwrap().boards().next().unwrap().zones()[0].clone();
+    assert!(!zone.options.remove_unconnected_islands, "the fixture leaves unconnected islands in place");
+    let view = h.state().views.active.id().0;
+    let base = format!("zone_properties:{view}:{}", zone.id);
+    let limit = format!("{base}:unconnected_island_area_limit");
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut().views.active.board.zones.selected = Some(zone.id.to_string());
+    h.state_mut().views.active.board.properties_collapsed = false;
+    h.run();
+    // The field sits at the end of the panel; bring it into view so its target is published.
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Unconnected island area limit").scroll_to_me();
+    h.run();
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":base})).unwrap();
+    assert!(handles["handles"].as_array().unwrap().iter().any(|handle| handle["name"] == limit), "{handles}");
+
+    click_handle(&mut h, &limit);
+    command(&mut h, "ui.key", json!({"window":0,"key":"A","modifiers":{"command":true}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    command(&mut h, "ui.text", json!({"window":0,"text":"1.5"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    command(&mut h, "ui.key", json!({"window":0,"key":"Enter"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let options = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().boards().next().unwrap().zones()[0].options.clone();
+    assert_eq!(options(&h).min_unconnected_island_area_nm2, 1_500_000_000_000);
+
+    click_handle(&mut h, &format!("{base}:remove_unconnected_islands"));
+    h.run();
+    assert_eq!(h.state().session.revision(), revision + 2);
+    assert_eq!(options(&h).min_unconnected_island_area_nm2, 0);
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":limit})).is_err());
+    h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+    h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// The zone Layers multi-select publishes one stable target per copper layer. Checking a second
 /// layer through named input fills the zone on both in one undoable edit (#1062).
 #[test]
@@ -3838,4 +3888,59 @@ fn named_model_binding_is_chosen_aligned_and_cleared_through_ui_handles() {
     assert!(!names(&mut h, &format!("{model}:")).contains(&format!("{model}:rotation_z")));
     click_handle(&mut h, &format!("{model}:clear"));
     assert_eq!(binding(&h), None);
+}
+
+/// The board Net Inspector's ratsnest eyes and the board context menu's ratsnest rows are live
+/// targets keyed by view and persistent net. They run the view's per-net filter without editing
+/// the project.
+#[test]
+fn named_ratsnest_net_controls_reach_the_view_filter() {
+    let (mut h, _) = crate::tests::two_nets_harness();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.state_mut().net_inspector.open = true;
+    h.run();
+    let before = h.state().session.inspect();
+    let view = h.state().views.active.id().0;
+    let nets = crate::tests::ratsnest_nets(&mut h);
+    let (net, _, pad) = nets[0].clone();
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("net_inspector:{view}:")})).unwrap();
+    let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|target| target["name"].as_str()).collect();
+    for (id, _, _) in &nets {
+        assert!(names.contains(&format!("net_inspector:{view}:ratsnest:{id}").as_str()), "{handles}");
+        assert!(names.contains(&format!("net_inspector:{view}:net:{id}").as_str()), "{handles}");
+    }
+    assert!(!names.contains(&format!("net_inspector:{view}:ratsnest:all").as_str()), "{handles}");
+
+    click_handle(&mut h, &format!("net_inspector:{view}:ratsnest:{net}"));
+    assert!(h.state().views.active.board.ratsnest_nets.hides(Some(net)));
+    click_handle(&mut h, &format!("net_inspector:{view}:ratsnest:all"));
+    assert!(h.state().views.active.board.ratsnest_nets.is_default());
+
+    // Collapsing the card through `window.set_panel` withdraws its rows; expanding republishes them.
+    let eye = format!("net_inspector:{view}:ratsnest:{net}");
+    let published = |h: &mut Harness<'_, PcbApp>| {
+        let handles = command(h, "ui.handles", json!({"window":0,"prefix":format!("net_inspector:{view}:")})).unwrap();
+        handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == eye.as_str())
+    };
+    for collapsed in [true, false] {
+        command(&mut h, "window.set_panel", json!({"window":0,"panel":"nets","collapsed":collapsed})).unwrap();
+        h.run();
+        assert_eq!(published(&mut h), !collapsed, "collapsed {collapsed}");
+    }
+
+    h.state_mut().net_inspector.open = false;
+    h.run();
+    let at = project(&mut h, view, pad.x_nm, pad.y_nm).unwrap();
+    command(&mut h, "ui.click", json!({"window":0,"button":"right","target":{"x":at["x"],"y":at["y"]}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    let menu = format!("canvas_menu:{view}:board:ratsnest");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{menu}:all")})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, &format!("{menu}:only"));
+    assert!(h.state().views.active.board.ratsnest_nets.only());
+    assert!(!h.state().views.active.board.ratsnest_nets.hides(Some(net)));
+    assert!(h.state().views.active.board.ratsnest_nets.hides(Some(nets[1].0)));
+    assert_eq!(h.state().session.inspect(), before);
 }

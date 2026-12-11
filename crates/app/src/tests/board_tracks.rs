@@ -213,7 +213,7 @@ fn routable_connected<'a>(definition: &str, pitch_nm: i64, terminals: &[&str]) -
     h
 }
 
-/// Curved copper and straight tracks remain visible while canvas editing is unavailable.
+/// Curved copper and straight tracks remain visible with the circular-copper notice.
 #[test]
 fn circular_copper_paints_native_tracks_and_keeps_editing_guarded() {
     let mut h = routable();
@@ -264,6 +264,103 @@ fn circular_copper_paints_native_tracks_and_keeps_editing_guarded() {
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
     assert!(h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().is_empty());
+}
+
+/// The Track tool uses the arc-aware planner and commit job on the actual canvas. Walkaround
+/// detours on the active layer, and Shove moves a straight track beside a fixed arc. Undo
+/// restores the original copper in both cases.
+#[test]
+fn canvas_routes_past_fixed_circular_copper() {
+    use pcbcraft_engine::board::{route::Mode, setup::LayerPurpose};
+
+    for mode in [Mode::Walkaround, Mode::Shove] {
+        let mut h = routable();
+        let board = h.state().session.project().unwrap().board_target().unwrap();
+        let top = layer_named(&h, "Top");
+        let outline = h
+            .state()
+            .session
+            .project()
+            .unwrap()
+            .board_view(board)
+            .unwrap()
+            .layers()
+            .into_iter()
+            .find(|layer| layer.purpose == LayerPurpose::Outline)
+            .unwrap()
+            .id;
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::ADD_DRAWING,
+            &json!({"board":board.board,"layer":outline,"closed":true,"expected_revision":revision,
+            "points":[p(-2_000_000,-2_000_000),p(31_000_000,-2_000_000),p(31_000_000,13_000_000),p(-2_000_000,13_000_000)]}),
+        );
+        assert_eq!(h.state().message, None);
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"board":board.board,"layer":top,"width_nm":500_000,"expected_revision":revision,
+            "points":[p(17_780_000,7_620_000),p(27_780_000,7_620_000)]}),
+        );
+        assert_eq!(h.state().message, None);
+        let rail = tracks(&h)[0].clone();
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::board::arc::SET_ARCS,
+            &json!({"board":board.board,"expected_revision":revision,"arcs":[
+                {"id":"00000000-0000-0000-0000-000000000001","layer":top,"width_nm":300_000,
+                 "center":p(6_350_000,5_080_000),"start":p(6_350_000,2_540_000),"end":p(6_350_000,7_620_000),"direction":"clockwise"},
+                {"id":"00000000-0000-0000-0000-000000000002","layer":top,"width_nm":200_000,
+                 "center":p(24_280_000,6_320_000),"start":p(23_880_000,6_320_000),"end":p(24_680_000,6_320_000),"direction":"counterclockwise"}
+            ]}),
+        );
+        assert_eq!(h.state().message, None);
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let arcs = h.state().session.project().unwrap().board_view(board).unwrap().arc_tracks().to_vec();
+        let revision = h.state().session.revision();
+        h.run();
+        click(&mut h, "Fit board");
+        assert_eq!(h.state().views.active.board.tracks.policy().0, Mode::Walkaround);
+        click(&mut h, "Route tracks on the active copper layer");
+        assert!(h.state().views.active.board.tracks.tool, "Track should arm on an arc board");
+        let (start, end) = if mode == Mode::Shove {
+            right_click_route(&mut h, p(19_812_000, 9_652_000));
+            click(&mut h, "Shove tracks");
+            (p(19_812_000, 9_652_000), p(25_654_000, 8_128_000))
+        } else {
+            (p(2_540_000, 5_080_000), p(12_700_000, 5_080_000))
+        };
+        for point in [start, end] {
+            let pos = at(&h, point);
+            assert!(h.get_by_label("PCB canvas").rect().contains(pos), "{mode:?}: {point:?} projects off the canvas at {pos:?}");
+            assert!(!h.state().views.active.canvas_cards.iter().any(|card| card.contains(pos)), "{mode:?}: {point:?} is under a card");
+        }
+        click_route(&mut h, start);
+        assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([start].as_slice()), "{mode:?}: route did not start");
+        h.hover_at(at(&h, end));
+        h.run_steps(200);
+        assert_eq!(h.state().message, None, "{mode:?}");
+        let state = &h.state().views.active.board.tracks;
+        let preview = state.preview_route_points().unwrap_or_else(|| panic!("{mode:?}: no preview, preparation {:?}", state.preparation_status()));
+        assert!(preview.len() > 2, "{mode:?} preview: {preview:?}");
+        assert_eq!(preview.first(), Some(&start));
+        assert_eq!(preview.last(), Some(&end));
+        assert_eq!(h.state().session.revision(), revision);
+        click_route(&mut h, end);
+        h.key_press(Key::Enter);
+        h.run_steps(200);
+        assert_eq!(h.state().message, None, "{mode:?}");
+        assert_eq!(h.state().session.revision(), revision + 1);
+        let laid = tracks(&h);
+        for leg in preview.windows(2) {
+            assert!(laid.iter().any(|t| [t.start, t.end] == leg || [t.end, t.start] == leg), "missing preview leg {leg:?}");
+        }
+        assert_eq!(laid.contains(&rail), mode == Mode::Walkaround);
+        assert_eq!(h.state().session.project().unwrap().board_view(board).unwrap().arc_tracks(), arcs);
+        h.state_mut().run("edit.undo", &json!({}));
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
 }
 
 /// The canvas names the teardrop recovery command and returns after the last intent is removed.
@@ -4703,7 +4800,7 @@ fn f_flips_footprints_between_sides() {
     let center = at(&h, position);
     click_canvas_at(&mut h, center);
     assert!(h.query_by_label("Bottom").is_some(), "Properties shows the side");
-    click(&mut h, "Flip footprint to the other side");
+    click_ribbon(&mut h, "Flip footprint to the other side", "Modify", "Flip");
     assert!(!bottom(&h), "the ribbon flips it back");
     assert_eq!(h.state().session.revision(), revision + 2);
 

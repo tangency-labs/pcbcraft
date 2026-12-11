@@ -26,6 +26,98 @@ fn view_overlay(id: &str) -> bool {
     matches!(id, RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY | DIM_INACTIVE_KEY)
 }
 
+/// Most persistent nets one view can list in its ratsnest filter, so a saved arrangement stays bounded.
+pub(super) const MAX_RATSNEST_NETS: usize = 1024;
+
+/// One change to a view's per-net ratsnest filter, shared by the Net Inspector, the board
+/// context menu and the `view.set_ratsnest_net` window command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RatsnestChange {
+    /// Draw this persistent net's airwires again.
+    Show(uuid::Uuid),
+    /// Stop drawing this persistent net's airwires.
+    Hide(uuid::Uuid),
+    /// Draw only this persistent net's airwires.
+    Only(uuid::Uuid),
+    /// Draw every net's airwires again.
+    All,
+}
+
+/// Which nets' airwires one board view hides, keyed by persistent net identity.
+///
+/// In the default mode `nets` lists hidden nets and every other net is drawn. After
+/// [`RatsnestChange::Only`], `only` is set and `nets` lists the nets that are still drawn.
+/// IDs that no longer resolve on the board are kept and ignored, so a net removed and restored
+/// by Undo keeps its setting. Airwires whose net has no persistent ID are drawn unless `only`
+/// is set. This is presentation only: it never changes project data, revisions or Undo.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RatsnestNets {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    only: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    nets: std::collections::BTreeSet<uuid::Uuid>,
+}
+
+impl RatsnestNets {
+    /// Whether this filter draws every airwire, so saved arrangements can omit it.
+    pub(super) fn is_default(&self) -> bool {
+        !self.only && self.nets.is_empty()
+    }
+
+    /// Whether the airwires of `net` are hidden. `None` is an airwire whose net has no persistent
+    /// ID: it is hidden only while the view shows only chosen nets.
+    pub(super) fn hides(&self, net: Option<uuid::Uuid>) -> bool {
+        net.map_or(self.only, |net| self.only != self.nets.contains(&net))
+    }
+
+    /// Count how many of `nets` this filter hides; IDs not in `nets` are not counted.
+    pub(super) fn hidden_count(&self, nets: impl IntoIterator<Item = uuid::Uuid>) -> usize {
+        nets.into_iter().filter(|net| self.hides(Some(*net))).count()
+    }
+
+    /// Whether the view shows only the listed nets.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn only(&self) -> bool {
+        self.only
+    }
+
+    /// The listed persistent nets: hidden ones, or the only shown ones when [`Self::only`] is set.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn nets(&self) -> &std::collections::BTreeSet<uuid::Uuid> {
+        &self.nets
+    }
+
+    /// Apply one change. Fails without changing anything when the list would exceed
+    /// [`MAX_RATSNEST_NETS`]; showing or hiding a net that is already so is a no-op.
+    pub(super) fn apply(&mut self, change: RatsnestChange) -> Result<(), String> {
+        match change {
+            RatsnestChange::Show(net) | RatsnestChange::Hide(net) => {
+                let visible = matches!(change, RatsnestChange::Show(_));
+                // Hidden nets are listed in the default mode; shown nets are listed in `only` mode.
+                if self.only == visible {
+                    if !self.nets.contains(&net) && self.nets.len() >= MAX_RATSNEST_NETS {
+                        return Err(format!(
+                            "A view can list at most {MAX_RATSNEST_NETS} nets in its ratsnest filter; choose Show all ratsnest first."
+                        ));
+                    }
+                    self.nets.insert(net);
+                } else {
+                    self.nets.remove(&net);
+                }
+            }
+            RatsnestChange::Only(net) => *self = Self { only: true, nets: std::collections::BTreeSet::from([net]) },
+            RatsnestChange::All => *self = Self::default(),
+        }
+        Ok(())
+    }
+
+    /// A saved filter is bounded like the rest of the view record.
+    fn valid(&self) -> bool {
+        self.nets.len() <= MAX_RATSNEST_NETS
+    }
+}
+
 /// Runtime view identity, independent of its document or native window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct ViewId(pub(super) u64);
@@ -138,6 +230,9 @@ pub(super) struct ViewState {
     router_settings_collapsed: bool,
     #[serde(default = "crate::workspace_panels::saved_defaults")]
     panels: crate::workspace_panels::SavedPanels,
+    /// Per-net ratsnest filter, saved beside the Ratsnest and Net names keys in `hidden_layers`.
+    #[serde(default, skip_serializing_if = "RatsnestNets::is_default")]
+    ratsnest_nets: RatsnestNets,
 }
 
 /// Existing arrangements predate the card and should show it when first upgraded.
@@ -153,6 +248,7 @@ impl ViewState {
             && self.camera.valid()
             && self.parked_camera.valid()
             && self.hidden_layers.len() <= 128
+            && self.ratsnest_nets.valid()
             && self.hidden_layers.iter().chain(self.active_layer.iter()).all(|id| id.len() <= 128)
     }
 }
@@ -188,6 +284,47 @@ pub(super) struct CopperConnectivityCache {
     connectivity: Arc<crate::board_appearance::Connectivity>,
     include_ids: bool,
     fill: Option<Arc<pcbcraft_engine::board::fill::Fill>>,
+}
+
+/// The persistent net of each airwire, resolved once per ratsnest and copper presentation.
+#[derive(Debug, Default)]
+pub(super) struct AirwireNets(Option<AirwireNetsEntry>);
+
+/// The snapshots one [`AirwireNets`] result was resolved from, compared by pointer.
+#[derive(Debug)]
+struct AirwireNetsEntry {
+    ratsnest: Arc<pcbcraft_engine::board::ratsnest::Ratsnest>,
+    connectivity: Arc<crate::board_appearance::Connectivity>,
+    nets: Arc<[Option<uuid::Uuid>]>,
+}
+
+impl AirwireNets {
+    /// The persistent net of each airwire in `ratsnest` order (`None` where it has no ID),
+    /// resolved through `connectivity`. Reused while both are the same snapshots, so a filtered
+    /// ratsnest does not resolve its airwires again every frame.
+    pub(super) fn get(
+        &mut self,
+        ratsnest: &Arc<pcbcraft_engine::board::ratsnest::Ratsnest>,
+        connectivity: &Arc<crate::board_appearance::Connectivity>,
+    ) -> Arc<[Option<uuid::Uuid>]> {
+        if let Some(entry) = &self.0
+            && Arc::ptr_eq(&entry.ratsnest, ratsnest)
+            && Arc::ptr_eq(&entry.connectivity, connectivity)
+        {
+            return entry.nets.clone();
+        }
+        let nets: Arc<[Option<uuid::Uuid>]> = ratsnest.lines.iter().map(|line| connectivity.airwire_net(line)).collect();
+        self.0 = Some(AirwireNetsEntry { ratsnest: ratsnest.clone(), connectivity: connectivity.clone(), nets: nets.clone() });
+        nets
+    }
+
+    /// How many airwires of `ratsnest` `filter` hides, from the nets the canvas last resolved
+    /// for that same ratsnest snapshot. `None` until the canvas has resolved them, for example
+    /// in the frame the filter first hides a net, so the caller never counts from stale nets.
+    pub(super) fn hidden(&self, ratsnest: &Arc<pcbcraft_engine::board::ratsnest::Ratsnest>, filter: &RatsnestNets) -> Option<usize> {
+        let entry = self.0.as_ref().filter(|entry| Arc::ptr_eq(&entry.ratsnest, ratsnest))?;
+        Some(entry.nets.iter().filter(|net| filter.hides(**net)).count())
+    }
 }
 
 /// Schematic interaction state is separate from board selection and input handling.
@@ -289,6 +426,8 @@ pub(super) struct BoardState {
     pub(super) context_menu_allowed: bool,
     pub(super) vertex_menu: Option<crate::board_drawing::VertexMenu>,
     pub(super) properties_menu: Option<(ViewInput, crate::board_canvas::PropertiesTarget)>,
+    /// The net under the last right click, offered by the context menu's ratsnest rows.
+    pub(super) ratsnest_menu: Option<(ViewInput, crate::board_canvas::RatsnestTarget)>,
     pub(super) move_requested: bool,
     /// Counterclockwise degrees on screen; the board camera converts this intent to model space.
     pub(super) rotate_requested: u16,
@@ -298,8 +437,12 @@ pub(super) struct BoardState {
     pub(super) net_highlight_requested: bool,
     /// Reuse derived copper connectivity while the addressed board and revision stay unchanged.
     pub(super) copper_connectivity_cache: Option<CopperConnectivityCache>,
+    /// Each airwire's persistent net for the per-net ratsnest filter, reused between frames.
+    pub(super) airwire_nets: AirwireNets,
     pub(super) selection: std::collections::BTreeSet<String>,
     pub(super) hidden_layers: std::collections::BTreeSet<String>,
+    /// Nets whose airwires this view hides, by persistent net ID; saved with the view.
+    pub(super) ratsnest_nets: RatsnestNets,
     /// The Layers panel's pending offer to finish hiding or showing one copper layer's side.
     /// View-local and never saved, like the toggle that raised it.
     pub(super) side_offer: Option<SideOffer>,
@@ -345,13 +488,14 @@ impl BoardState {
         {
             return Ok(cache.connectivity.clone());
         }
-        let pcbcraft_engine::board::track::CopperPresentation { copper, names, net_memberships, net_ids, .. } =
+        let pcbcraft_engine::board::track::CopperPresentation { copper, names, net_memberships, net_ids, pad_nets, .. } =
             board.copper_presentation(include_ids)?;
         let connectivity = Arc::new(crate::board_appearance::Connectivity {
             copper,
             nets: names,
             net_memberships,
             net_ids,
+            pad_nets,
             names_pending: board.net_names_pending(),
         });
         self.copper_connectivity_cache =
@@ -738,6 +882,7 @@ impl EditorView {
             board: self.board.target,
             schematic: self.sheet,
             hidden_layers: self.board.hidden_layers.clone(),
+            ratsnest_nets: self.board.ratsnest_nets.clone(),
             active_layer: self.board.active_layer.clone(),
             layers_collapsed: self.board.layers_collapsed,
             browser_collapsed: self.board.browser_collapsed,
@@ -771,6 +916,7 @@ impl EditorView {
         view.camera = Camera::from_state(&state.camera);
         view.parked_camera = Camera::from_state(&state.parked_camera);
         view.board.hidden_layers = state.hidden_layers.clone();
+        view.board.ratsnest_nets = state.ratsnest_nets.clone();
         view.board.layer_defaults_applied = true;
         view.board.active_layer = state.active_layer.clone();
         view.board.default_outline_active = false;
@@ -866,6 +1012,7 @@ impl EditorView {
                 router_settings_open: self.board.router_settings_open,
                 router_settings_collapsed: self.board.router_settings_collapsed,
                 hidden_layers: self.board.hidden_layers.clone(),
+                ratsnest_nets: self.board.ratsnest_nets.clone(),
                 side_hidden: self.board.side_hidden.clone(),
                 layer_defaults_applied: self.board.layer_defaults_applied,
                 active_layer: self.board.active_layer.clone(),
@@ -1073,6 +1220,7 @@ impl EditorView {
     /// sheet/board targets that no longer resolve become unavailable, closeable placeholders;
     /// undo restores their address and navigation. Only omitted targets use compatibility defaults.
     /// Inspection expires on authored revisions/openings and is pruned when copper visibility changes.
+    /// Switching to another document clears the per-net ratsnest filter.
     pub(super) fn sync(&mut self, session: &Session) -> bool {
         if self.auxiliary() {
             self.inspection.clear();
@@ -1095,6 +1243,8 @@ impl EditorView {
         }
         if self.snapshot_root.as_ref().zip(root.as_ref()).is_some_and(|(old, new)| !old.same_document(new)) {
             self.sheet = None;
+            // Another document's nets never match, and a stale "show only" would hide every airwire.
+            self.board.ratsnest_nets = RatsnestNets::default();
         }
         if self.sheet.is_none() {
             self.sheet = root.as_ref().map(|p| p.sheet_target());
