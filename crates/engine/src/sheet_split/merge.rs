@@ -3,7 +3,7 @@
 //! The preview names the objects that would move onto the parent sheet with their identities
 //! unchanged, the hierarchical ports and sheet symbol that would be removed, any coordinate
 //! offset needed to avoid landing on parent objects, and any sheet-local name or designator
-//! conflicts that block the merge. It never edits the project.
+//! conflicts or child buses and bus entries that block the merge. It never edits the project.
 //! The merge applies that plan as one undo step and refuses any result whose netlist differs
 //! from the one it started from.
 
@@ -112,6 +112,13 @@ struct MergePreview {
     /// Sheet parameters whose `@sheet` references in moved text notes would change value.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     sheet_parameter_conflicts: Vec<SheetParameterConflict>,
+    /// Buses (`bus-*`) on the child sheet. The merge does not move buses, so any of them
+    /// blocks it rather than being deleted with the child sheet.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    child_buses: Vec<String>,
+    /// Bus entries (`bus-entry-*`) on the child sheet; like buses, any of them blocks the merge.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    child_bus_entries: Vec<String>,
     /// Why Apply would refuse a merge that has no conflicts, so the preview never offers a
     /// merge the engine then refuses. Absent when the merge would apply.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -569,6 +576,8 @@ fn merge_plan(project: &Project, child_id: Uuid) -> Result<MergePreview, Command
     let junctions: Vec<String> = child.junctions.keys().map(|id| format!("junction-{id}")).collect();
     let net_labels: Vec<String> = child.net_labels.iter().map(|label| label.object_id()).collect();
     let texts: Vec<String> = child.texts.iter().map(|text| text.object_id()).collect();
+    let child_buses: Vec<String> = child.buses.iter().map(|bus| bus.object_id()).collect();
+    let child_bus_entries: Vec<String> = child.bus_entries.iter().map(|entry| entry.object_id()).collect();
     let no_connects: Vec<Attachment> = project
         .sheets()
         .find(|sheet| sheet.target.id() == child_id)
@@ -587,7 +596,11 @@ fn merge_plan(project: &Project, child_id: Uuid) -> Result<MergePreview, Command
         sheet_name: child.sheet_name.clone(),
         parent_sheet: parent.sheet_id,
         parent_sheet_name: parent.sheet_name.clone(),
-        can_merge: local_label_conflicts.is_empty() && designator_clashes.is_empty() && sheet_parameter_conflicts.is_empty(),
+        can_merge: local_label_conflicts.is_empty()
+            && designator_clashes.is_empty()
+            && sheet_parameter_conflicts.is_empty()
+            && child_buses.is_empty()
+            && child_bus_entries.is_empty(),
         symbols,
         part_instances,
         wires,
@@ -601,6 +614,8 @@ fn merge_plan(project: &Project, child_id: Uuid) -> Result<MergePreview, Command
         local_label_conflicts,
         designator_clashes,
         sheet_parameter_conflicts,
+        child_buses,
+        child_bus_entries,
         refusal: None,
         parent_index,
         child_index,
@@ -732,6 +747,13 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
         return Err(CommandError::InvalidParams(format!(
             "Merging would change what moved text notes show: the child sheet's parameter(s) {} would read differently on the parent sheet; set the same value on the parent sheet or edit the notes before merging.",
             names.join(", ")
+        )));
+    }
+    if !plan.child_buses.is_empty() || !plan.child_bus_entries.is_empty() {
+        let ids: Vec<&str> = plan.child_buses.iter().chain(&plan.child_bus_entries).map(String::as_str).collect();
+        return Err(CommandError::InvalidParams(format!(
+            "Cannot merge because the merge does not move buses or bus entries, and the child sheet has {}; delete them from the child sheet before merging.",
+            ids.join(", ")
         )));
     }
 

@@ -359,6 +359,19 @@ impl PcbApp {
                             )));
                         }
                     }
+                    if !plan.child_buses.is_empty() || !plan.child_bus_entries.is_empty() {
+                        let found: Vec<_> = [(plan.child_buses.len(), "bus", "buses"), (plan.child_bus_entries.len(), "bus entry", "bus entries")]
+                            .into_iter()
+                            .filter(|(n, _, _)| *n > 0)
+                            .map(|(n, one, many)| count(n, one, many))
+                            .collect();
+                        ui.strong("Buses on the child sheet");
+                        ui.label(shell::error(format!(
+                            "{} has {}, which the merge cannot move; delete them before merging.",
+                            plan.sheet_name,
+                            found.join(" and ")
+                        )));
+                    }
                     if let Some(refusal) = &plan.refusal {
                         ui.label(shell::error(refusal.as_str()));
                     }
@@ -426,6 +439,10 @@ struct MergePlan {
     designator_clashes: Vec<ClashRow>,
     #[serde(default)]
     sheet_parameter_conflicts: Vec<SheetParameterRow>,
+    #[serde(default)]
+    child_buses: Vec<Value>,
+    #[serde(default)]
+    child_bus_entries: Vec<Value>,
     #[serde(default)]
     refusal: Option<String>,
 }

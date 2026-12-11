@@ -164,8 +164,9 @@
 - Moved symbols, wires and part instances keep their IDs.
 - Boundary nets become or fold back through hierarchical labels and sheet pins with previewed
   names, directions, offsets and conflict checks; global or power nets need no port.
-- One undo step, refused if the netlist would change, on sheet-local name or designator conflicts, or
-  when a moved note would show a `@sheet` value (typed or nested) differently on the parent sheet.
+- One undo step, refused if the netlist would change, on sheet-local name or designator conflicts,
+  when a moved note would show a `@sheet` value (typed or nested) differently on the parent sheet,
+  or when the child sheet has buses or bus entries, which the merge does not move.
 
 ### Remaining scope
 

@@ -212,6 +212,11 @@ into its parent sheet without editing anything. Give it the child `sheet` UUID
   not define stays as typed). `@instance` references describe the page that
   shows the note, so they never conflict. `can_merge` is `false`; set the same
   value on the parent sheet or edit the notes first;
+- `child_buses` and `child_bus_entries` (each omitted when empty): the bus
+  (`bus-*`) and bus entry (`bus-entry-*`) IDs on the child sheet. The merge
+  does not move buses or bus entries, so rather than delete them with the
+  child sheet it refuses: `can_merge` is `false`; delete them from the child
+  sheet first and redraw them on the parent sheet if needed;
 - `refusal`: present only when there are no conflicts or clashes but preparing
   the merge for publication would still be refused (for example, because it
   would change the netlist, leave a single-terminal port-only net or an
@@ -234,7 +239,8 @@ When viewing a child sheet, choose **Merge into Parent Sheet…** from the
 objects move back into the parent, which hierarchical ports are removed, whether
 an offset is needed, and any sheet-local name conflicts or designator clashes.
 When conflicts or clashes exist, including sheet parameters that moved notes
-would show differently, **Merge Sheet** stays disabled. Cancel leaves
+would show differently, or the child sheet has buses or bus entries,
+**Merge Sheet** stays disabled. Cancel leaves
 the project unchanged. A successful merge opens the parent sheet in the pane
 where the merge started.
 
@@ -244,7 +250,8 @@ junctions, net labels and free text notes move onto the parent sheet with their
 IDs preserved; notes keep their text unchanged, and the merge is refused, naming
 the parameter, when a moved note would show different text on the parent sheet
 because of a `@sheet` reference it types or reaches through a `@project` or
-sheet parameter value. When no child symbol, junction, net label or text note shares an exact
+sheet parameter value. The merge does not move buses or bus entries: a child
+sheet that has any is refused, naming them. When no child symbol, junction, net label or text note shares an exact
 coordinate with a parent symbol, junction, net label or text note, moved
 objects keep their coordinates; when any of those child anchors shares an exact
 coordinate with one of those parent anchors (including preexisting coincident
@@ -265,6 +272,6 @@ onto a new sheet and immediately merging it back leaves part instance IDs,
 designators, fields, persistent IDs of nets with component terminals, and board
 update previews unchanged (and coordinates unchanged when staying and moved
 objects had distinct anchors). Any sheet-local name conflict, designator clash
-(never re-annotated silently), sheet parameter conflict, structural refusal, netlist or net-registry
+(never re-annotated silently), sheet parameter conflict, child bus or bus entry, structural refusal, netlist or net-registry
 refusal, or relation check refusal leaves the project, revision and history
 unchanged.

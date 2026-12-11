@@ -868,6 +868,58 @@ fn merge_excludes_bus_labels_from_local_name_conflicts() {
     assert_eq!(buses.len(), 2);
 }
 
+/// The merge does not move buses or bus entries, so a child sheet holding either is refused by
+/// preview and apply with each one named, leaving the project and revision unchanged. Once they
+/// are deleted the same child merges, and a bus on the parent sheet keeps its identity.
+#[test]
+fn merge_refuses_child_sheets_with_buses_or_bus_entries() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    let child = add_child(&mut s, main, "Bus");
+    resistor(&mut s, child, 40 * GRID_NM, 0);
+    let point = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    apply(&mut s, crate::buses::DRAW, json!({"sheet":main.id(),"points":[point(0, -40 * GRID_NM), point(20 * GRID_NM, -40 * GRID_NM)]}));
+    let parent_bus = s.project().unwrap().for_sheet(main).unwrap().buses()[0].clone();
+
+    let refused = |s: &mut Session, expected: &[&str]| {
+        let before = s.snapshot().unwrap();
+        let revision = s.revision();
+        let params = json!({"sheet":child.id(),"expected_revision":revision});
+        let body = s.execute(PREVIEW_MERGE, &params).unwrap()["merge_preview"].clone();
+        assert_eq!(body["can_merge"], json!(false));
+        let listed: Vec<Value> =
+            [&body["child_buses"], &body["child_bus_entries"]].into_iter().flat_map(|list| list.as_array().cloned().unwrap_or_default()).collect();
+        assert_eq!(listed, expected.iter().map(|id| json!(id)).collect::<Vec<_>>());
+        assert!(body.get("refusal").is_none());
+        let error = s.apply(MERGE, &params).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidParams);
+        assert!(error.to_string().contains(&format!("the child sheet has {};", expected.join(", "))), "{error}");
+        assert_eq!(s.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    };
+
+    apply(&mut s, crate::buses::DRAW, json!({"sheet":child.id(),"points":[point(0, -20 * GRID_NM), point(20 * GRID_NM, -20 * GRID_NM)]}));
+    let bus = s.project().unwrap().for_sheet(child).unwrap().buses()[0].object_id();
+    refused(&mut s, &[bus.as_str()]);
+    apply(&mut s, crate::buses::PLACE_ENTRY, json!({"sheet":child.id(),"x_nm":4 * GRID_NM,"y_nm":-20 * GRID_NM,"direction":"up_right"}));
+    let entry = s.project().unwrap().for_sheet(child).unwrap().bus_entries()[0].object_id();
+    refused(&mut s, &[bus.as_str(), entry.as_str()]);
+    apply(&mut s, crate::buses::DELETE, json!({"sheet":child.id(),"id":bus}));
+    refused(&mut s, &[entry.as_str()]);
+
+    apply(&mut s, crate::buses::DELETE_ENTRY, json!({"sheet":child.id(),"id":entry}));
+    let body = s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap()["merge_preview"].clone();
+    assert_eq!(body["can_merge"], json!(true));
+    assert!(body.get("child_buses").is_none() && body.get("child_bus_entries").is_none(), "{body}");
+    apply(&mut s, MERGE, json!({"sheet":child.id()}));
+    let merged = s.project().unwrap();
+    assert_eq!(merged.sheets().len(), 1);
+    let parent = merged.for_sheet(main).unwrap();
+    assert_eq!(parent.buses(), [parent_bus]);
+    assert!(parent.bus_entries().is_empty());
+}
+
 /// When a marked free stub and a terminal both wire to the same parent sheet pin (with the
 /// stub wire first) and the child port wires to another terminal, merge chooses an unmarked
 /// endpoint as the hub so the marked junction stays a degree-1 leaf with no
