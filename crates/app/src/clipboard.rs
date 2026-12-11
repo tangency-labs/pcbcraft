@@ -549,6 +549,7 @@ impl PcbApp {
             wires: project.wires().iter().map(|w| w.id()).collect(),
             net_labels: project.net_labels().iter().map(|l| l.object_id()).collect(),
             texts: project.texts().iter().map(|t| t.object_id()).collect(),
+            graphics: project.graphics().iter().map(|g| g.object_id()).collect(),
             ..Default::default()
         };
         let blocks: std::collections::BTreeSet<_> = project.sheet_symbols().iter().map(|s| s.id).collect();
@@ -564,6 +565,7 @@ impl PcbApp {
             wires: project.wires().iter().map(|w| w.id()).filter(|id| !before.wires.contains(id)).collect(),
             net_labels: project.net_labels().iter().map(|l| l.object_id()).filter(|id| !before.net_labels.contains(id)).collect(),
             texts: project.texts().iter().map(|t| t.object_id()).filter(|id| !before.texts.contains(id)).collect(),
+            graphics: project.graphics().iter().map(|g| g.object_id()).filter(|id| !before.graphics.contains(id)).collect(),
             ..Default::default()
         };
         let block = project.sheet_symbols().iter().find(|s| !blocks.contains(&s.id)).map(|s| s.id);

@@ -13,8 +13,9 @@ pub(crate) struct BoxDrag {
     pub button: PointerButton,
 }
 
-/// Pick enabled named-anchor ink, note lettering, the closest wire, then symbol bodies.
-/// A broad symbol body box must not hide a wire that is visibly under the pointer.
+/// Pick enabled named-anchor ink, note lettering, the closest wire, symbol bodies or a drawing's
+/// line in that order. A broad symbol body box must not hide a wire that is visibly under the
+/// pointer, and a drawing never hides an electrical object drawn over or inside it.
 /// Disabled types are ignored before applying precedence.
 pub(super) fn at(
     ui: &egui::Ui,
@@ -42,6 +43,8 @@ pub(super) fn at(
         Selection::one_wire(wire)
     } else if let Some((symbol, _)) = filters.symbols.then(|| super::symbol_at(project, camera, canvas, point)).flatten() {
         Selection::one_symbol(symbol.id())
+    } else if let Some(graphic) = filters.graphics.then(|| crate::sheet_graphics::at(project, camera, canvas, point)).flatten() {
+        Selection::one_graphic(graphic.id)
     } else {
         Selection::default()
     }
@@ -80,6 +83,9 @@ pub(super) fn excluded_at(
     if !filters.wires && super::wires::at(project, camera, canvas, point, appearances).is_some() {
         excluded.push("wires");
     }
+    if !filters.graphics && crate::sheet_graphics::at(project, camera, canvas, point).is_some() {
+        excluded.push("graphics");
+    }
     let all = crate::selection_filters::Filters::ALL;
     if let Some((kind, ..)) = crate::hierarchy::hit(project, camera, ui.ctx(), canvas, point, all).filter(|(kind, ..)| !kind.allowed(filters)) {
         excluded.push(match kind {
@@ -100,6 +106,7 @@ pub(super) fn excluded_in_box(ui: &egui::Ui, project: &Project, camera: &Camera,
         ("labels", hits.net_labels.is_empty()),
         ("no_connects", hits.no_connects.is_empty()),
         ("text", hits.texts.is_empty()),
+        ("graphics", hits.graphics.is_empty()),
     ]
     .into_iter()
     .filter_map(|(key, empty)| (!empty).then_some(key))
@@ -109,6 +116,7 @@ pub(super) fn excluded_in_box(ui: &egui::Ui, project: &Project, camera: &Camera,
 /// Window selection contains whole symbol bodies and complete wire paths; crossing selection
 /// touches bodies or actual orthogonal segments, never merely a wire's overall bounding box.
 /// Named-net anchors, including power/ground symbols, use their painted glyph/text bounds.
+/// Drawings are contained by their whole outline and crossed by any of its segments.
 /// Disabled categories are excluded from both containment and crossing selection.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn boxed(
@@ -152,6 +160,17 @@ pub(super) fn boxed(
         };
         if hit {
             hits.wires.insert(wire.id());
+        }
+    }
+    for graphic in project.graphics().iter().filter(|_| filters.graphics) {
+        let outline = crate::sheet_graphics::screen_outline(camera, canvas, graphic);
+        let hit = if crossing {
+            outline.windows(2).any(|pair| segment_intersects(window, pair[0], pair[1]))
+        } else {
+            outline.iter().all(|point| window.contains(*point))
+        };
+        if hit {
+            hits.graphics.insert(graphic.object_id());
         }
     }
     if filters.no_connects {

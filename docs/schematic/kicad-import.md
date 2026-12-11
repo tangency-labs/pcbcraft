@@ -288,6 +288,7 @@ file, sheet occurrence, and contact coordinates.
 | No-connect marks on pins or wire ends | No-connect intent on that terminal or wire end |
 | Buses, 2.54 mm bus entries and local labels on a bus | [Buses, bus entries and bus labels](net-labels.md#bus-wires-and-entries). An entry's bus end is whichever end lies on a bus. None of them joins a net, so the import's net check runs without them |
 | Sheet text and text boxes | [Text notes](sheet-text.md), one per KiCad text, multi-line text included, with the source position, quarter-turn rotation, letter height and horizontal alignment. A note's lines are 1.61 letter heights apart, KiCad's stroke-font pitch, and top, centre or bottom justification places the whole block: the note is anchored on its first line with text, and blank lines before and after it keep their space. A text that one note can't hold (more than 64 lines or 2048 characters after wrapping) or whose later lines reach past the schematic area is split into one note per line at the same places and reported as "multi-line sheet texts split into one text note per line". A text box's text is anchored inside its margins, or on its centre when centred, and wrapped at spaces to its width; its border is left out. A box written in the older corner form, `(start ...) (end ...)`, imports as KiCad upgrades it: anchored at its start corner and sized to its end corner, in either order. The margins stay on the box's own sides when the box is turned or its size is negative, and default to half the border width plus 0.75 letter heights. Lines longer than a note's 128-character line limit wrap at spaces within the same note; a line that fits keeps its spaces as written. Hidden or slanted text, heights outside 0.1–10 mm (resized), lines outside the schematic area and lines past a sheet's 256 notes are reported |
+| Sheet polylines and rectangles | [Sheet drawings](sheet-graphics.md) at the source coordinates with their stroke width (0 takes the native 0.1524 mm default) and dash or dot pattern. Repeated points are dropped. Dash-dot patterns become dashed, fills are left off, widths outside 0.01–2 mm are resized and polylines over 64 points are split into lines sharing their end points; each of these is reported. Drawings without length, width or height, outside the schematic area or past a sheet's 1024 drawings are left out and reported |
 | The paper (`paper`), A4 to A1, landscape or portrait | The sheet's paper and orientation, its top-left corner at the origin the file measures from, so the drawing sits on the paper as in KiCad |
 
 ## What a refusal lists
@@ -424,7 +425,7 @@ the entry.
 
 ## What is left out, and reported
 
-Sheet drawings (lines, rectangles, circles, arcs and curves), which native sheets don't hold yet; images
+Sheet circles, arcs and curves, which native sheets don't hold yet; images
 and tables; text markup and variables, kept as written; custom-field text positions,
 which use the native defaults; alternate (De Morgan) body
 styles that place, name, type and hide their pins like the normal one, and any further

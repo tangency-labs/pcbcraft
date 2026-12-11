@@ -60,6 +60,8 @@ enum Action {
     Ground,
     HierarchicalLabel,
     Text,
+    Line,
+    Rectangle,
     NewSheet,
     MoveToNewSheet,
     Subsheet,
@@ -184,6 +186,8 @@ const CAPTURE: &[Group] = &[
             tool_hint_key(Action::Symbol, "Symbol", Icon::Symbol, "Add symbol", keymap::SCHEMATIC_ADD_SYMBOL),
             tool(Action::Ground, "Ground", Icon::Ground, "Place ground", None),
             tool_hint_key(Action::Text, "Text", Icon::Text, "Place text", keymap::SCHEMATIC_ADD_TEXT),
+            tool(Action::Line, "Line", Icon::Line, "Draw graphic lines with no electrical meaning", None),
+            tool(Action::Rectangle, "Rectangle", Icon::Rectangle, "Draw graphic rectangles with no electrical meaning", None),
         ],
         extras: &[],
     },
@@ -321,6 +325,8 @@ impl Action {
                 | Self::Ground
                 | Self::Label
                 | Self::Text
+                | Self::Line
+                | Self::Rectangle
                 | Self::Symbol
                 | Self::Sources
                 | Self::Updates
@@ -398,6 +404,7 @@ impl Action {
                     && (app.views.active.schematic.selection.single_symbol().is_some()
                         || app.views.active.schematic.selection.single_net_label().is_some()
                         || app.views.active.schematic.selection.single_text().is_some()
+                        || (self == Self::Move && app.views.active.schematic.selection.single_graphic().is_some())
                         || (self == Self::Move && app.views.active.schematic.selected_hierarchy.is_some())
                         || (self == Self::Rotate && matches!(app.views.active.schematic.selected_bus, Some(crate::bus::Item::Entry(_)))))
             }
@@ -406,6 +413,7 @@ impl Action {
                     && app.views.active.schematic.tool.is_none()
                     && (app.views.active.schematic.selection.single_symbol().is_some()
                         || app.views.active.schematic.selection.single_text().is_some()
+                        || app.views.active.schematic.selection.single_graphic().is_some()
                         || app.views.active.schematic.selection.len() > 1
                         || matches!(app.views.active.schematic.selected_bus, Some(crate::bus::Item::Entry(_))))
             }
@@ -448,6 +456,9 @@ impl Action {
             Self::BusEntry => matches!(app.views.active.schematic.tool, Some(Tool::BusEntry { .. })),
             Self::NoConnect => matches!(app.views.active.schematic.tool, Some(Tool::NoConnect { .. })),
             Self::Text => matches!(app.views.active.schematic.tool, Some(Tool::Text { .. })),
+            Self::Line | Self::Rectangle => matches!(&app.views.active.schematic.tool,
+                Some(Tool::Graphic { draft: crate::sheet_graphics::Draft::Draw { kind, .. }, .. })
+                    if (*kind == crate::sheet_graphics::Kind::Line) == (self == Self::Line)),
             Self::AutoHeal => app.preferences.auto_heal_wires,
             _ => false,
         }
@@ -554,6 +565,8 @@ impl PcbApp {
             Action::Ground => self.begin_ground(ctx),
             Action::Label => self.begin_net_label(pcbcraft_engine::net_labels::Style::Local),
             Action::Text => self.begin_text(),
+            Action::Line => self.begin_graphic(crate::sheet_graphics::Kind::Line),
+            Action::Rectangle => self.begin_graphic(crate::sheet_graphics::Kind::Rectangle),
             Action::HierarchicalLabel => self.begin_hierarchy(crate::hierarchy::Kind::Label),
             Action::Subsheet => self.begin_hierarchy(crate::hierarchy::Kind::Sheet),
             Action::MoveToNewSheet => self.begin_split_sheet(),
@@ -607,6 +620,16 @@ impl PcbApp {
                             text,
                             if action == Action::Move { crate::sheet_text::Action::Move } else { crate::sheet_text::Action::Rotate },
                         );
+                    }
+                } else if action == Action::Move
+                    && let Some(graphic) = self
+                        .views
+                        .active
+                        .snapshot(&self.session)
+                        .and_then(|p| p.graphics().iter().find(|g| Some(g.id) == self.views.active.schematic.selection.single_graphic()).cloned())
+                {
+                    if let Some(source) = self.views.active.input(&self.session) {
+                        self.graphic_action(source, graphic, crate::sheet_graphics::Action::Move);
                     }
                 } else {
                     self.edit_selected(if action == Action::Move { SymbolAction::DisconnectMove } else { SymbolAction::Rotate });

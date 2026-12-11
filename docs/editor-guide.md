@@ -595,6 +595,15 @@ A note has no electrical meaning. Click its lettering to select it and edit it
 in Properties; **E**, **M**, **R** and **Delete** work on a hovered or selected
 note. See [text notes](schematic/sheet-text.md).
 
+## Lines and rectangles
+
+**Capture → Line** adds a point per click; a double click, **Enter** or **Esc**
+finishes the line. **Capture → Rectangle** draws from two opposite corners.
+Drawings have no electrical meaning and sit beneath the circuit, which keeps
+picking priority over them. Drag a drawing's line to move it or a handle of the
+selected drawing to reshape it, and edit points, width and dashed or dotted
+style in Properties. See [lines and rectangles](schematic/sheet-graphics.md).
+
 ## Symbol properties and selection
 
 The **Selection filters** card sits below Properties in schematic and PCB views.

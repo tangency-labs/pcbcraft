@@ -19,6 +19,7 @@ pub(super) struct State {
     pub(super) collapsed: bool,
     pub(super) net_draft: Option<crate::net_labels::Edit>,
     pub(super) text_draft: Option<crate::sheet_text::Edit>,
+    pub(super) graphic_draft: Option<crate::sheet_graphics::Edit>,
     pub(super) wire_appearance: Option<crate::net_appearance::Inspector>,
     /// Drafts for the sheet's Parameters table, shown while nothing is selected.
     parameters: crate::sheet_parameters::Drafts,
@@ -32,6 +33,7 @@ impl Default for State {
             collapsed: false,
             net_draft: None,
             text_draft: None,
+            graphic_draft: None,
             wire_appearance: None,
             parameters: Default::default(),
             rect: Rect::NOTHING,
@@ -198,6 +200,18 @@ impl PcbApp {
         })
     }
 
+    /// Drop a drawing's unapplied draft once that drawing is no longer the single selection.
+    /// Called every frame before either card is drawn, so it also runs while Properties is
+    /// hidden or the Net Inspector holds the card: reselecting the drawing never restores an
+    /// edit made before the selection moved.
+    pub(super) fn drop_stale_graphic_draft(&mut self) {
+        let selected = self.views.active.schematic.selection.single_graphic();
+        let properties = &mut self.views.active.schematic.properties;
+        if properties.graphic_draft.as_ref().is_some_and(|draft| Some(draft.graphic_id()) != selected) {
+            properties.graphic_draft = None;
+        }
+    }
+
     /// Keep the inspector's geometry stable across selection changes. A modal replaces its
     /// controls with a read-only summary, preserving clearance without competing field editors.
     pub(super) fn selection_properties(&mut self, ui: &mut Ui, canvas: Rect, area: Rect) -> Rect {
@@ -225,6 +239,12 @@ impl PcbApp {
             }
         } else {
             self.views.active.schematic.properties.text_draft = None;
+        }
+        if self.views.active.schematic.selection.single_graphic().is_some() {
+            self.views.active.schematic.properties.draft = None;
+            if let Some(rect) = self.graphic_inspector(ui, canvas, area) {
+                return rect;
+            }
         }
         let width = pcbcraft_chrome::workspace::panels::card_width(canvas, true);
         let Some(current) = self.read_property_edit() else {

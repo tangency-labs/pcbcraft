@@ -78,6 +78,11 @@ impl SchematicPastePreview {
                 transform_text(text, self.anchor, at, turns)?;
             }
         }
+        for graphic in Arc::make_mut(&mut sheet.graphics) {
+            if self.selected.graphics.contains(&graphic.object_id()) {
+                transform_graphic(graphic, self.anchor, at, turns)?;
+            }
+        }
         for wire in Arc::make_mut(&mut sheet.wires) {
             if self.selected.wires.contains(&wire.id()) {
                 wire.bends =

@@ -453,7 +453,7 @@ struct Connection<'a> {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     bends: Option<Vec<Point>>,
     /// Written only when true, so unlocked wires keep their earlier bytes. Valid only in
-    /// sheet/12, sheet/16 and sheet/17, which the writer selects while a sheet has a locked wire; other sheet formats
+    /// sheet/12, sheet/16, sheet/17 and sheet/19, which the writer selects while a sheet has a locked wire; other sheet formats
     /// and the legacy single document refuse it. An explicit `false` is refused in every format,
     /// so the member's presence alone marks a lock.
     #[serde(default, deserialize_with = "only_true", skip_serializing_if = "std::ops::Not::not")]
@@ -493,7 +493,7 @@ impl From<WireEndpoint> for Endpoint<'static> {
 
 /// Encode deterministic single-document JSON for migration fixtures and diagnostic tools.
 /// Legacy snapshots retain format 4; adopted allocation metadata requires format 8.
-/// Configured boards, adopted occurrence IDs and sheet paper are refused. Normal saves use
+/// Configured boards, adopted occurrence IDs, sheet paper and sheet drawings are refused. Normal saves use
 /// [`encode_documents`] or [`encode_packed`].
 pub fn encode(project: Arc<Project>) -> Result<Vec<u8>, String> {
     let mut encoder = Encoder::new(project)?;
@@ -528,8 +528,8 @@ impl Encoder {
     /// Begin incremental single-document encoding after rejecting unsupported document features.
     /// Metadata, text appearance, setup, physical definitions, silkscreen, outlines, layer
     /// drawings, rotation, active footprint and designator locks, test-point marks, board relations,
-    /// occurrence IDs, sheet paper, net classes, part groups, buses and bus entries require split
-    /// documents or an archive; refuse loss.
+    /// occurrence IDs, sheet paper, sheet drawings, net classes, part groups, buses and bus
+    /// entries require split documents or an archive; refuse loss.
     pub fn new(project: Arc<Project>) -> Result<Self, String> {
         if project.sheets.iter().any(|sheet| !sheet.buses.is_empty() || !sheet.bus_entries.is_empty()) {
             return Err("legacy single-file encoding cannot represent buses or bus entries; use split documents or a packed archive".into());
@@ -631,6 +631,9 @@ impl Encoder {
         }
         if project.sheets.iter().any(|sheet| sheet.page.is_some()) {
             return Err("legacy diagnostic encoding cannot represent sheet paper; use split documents or a packed archive".into());
+        }
+        if project.sheets.iter().any(|sheet| !sheet.graphics.is_empty()) {
+            return Err("legacy diagnostic encoding cannot represent sheet drawings; use split documents or a packed archive".into());
         }
         let mut bytes = Vec::new();
         let registrations = project.board.ownership.records();
@@ -840,7 +843,7 @@ pub fn decode(bytes: &[u8]) -> Result<Arc<Project>, String> {
         return Err("mirrored symbol placements require split sheet format 6".into());
     }
     if document.sheet.wires.iter().any(|wire| wire.locked) {
-        return Err("wire locks require split sheet format 12 or 16".into());
+        return Err("wire locks require split sheet format 12, 16, 17 or 19".into());
     }
     if document.board.as_ref().is_some_and(|b| b.footprints.iter().any(|f| f.locked)) {
         return Err("footprint locks require split board format 34".into());
@@ -1137,6 +1140,7 @@ fn validate_with_hierarchy(
             page: None,
             parameters: Arc::default(),
             texts: Arc::default(),
+            graphics: Arc::default(),
             buses: Arc::default(),
             bus_entries: Arc::default(),
         }]),

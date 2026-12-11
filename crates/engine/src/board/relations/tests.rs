@@ -1881,6 +1881,7 @@ fn a_eco_compat_exact_base_command_contracts() {
     assert_eq!((base["command_api_version"].as_u64(), current["command_api_version"].as_u64()), (Some(2), Some(3)));
     for (name, prior) in base["commands"].as_object().unwrap() {
         let mut now = current["commands"][name].clone();
+        without_graphics(&mut now);
         if name.as_str() == crate::ADD_TRACKS {
             let params = now["params"].as_object_mut().unwrap();
             assert!(params["properties"].as_object_mut().unwrap().remove("segment_widths_nm").is_some());
@@ -2008,6 +2009,24 @@ fn a_eco_compat_exact_base_command_contracts() {
             _ => {}
         }
         assert_eq!(prior, &now, "native command contract drift: {name}");
+    }
+}
+
+/// Drop the optional `graphics` list (#46) from every schematic selection schema in a contract,
+/// so selecting drawings shows as no drift while any other selection change still does.
+fn without_graphics(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if let Some(selection) = map.get_mut("items").and_then(|items| items.get_mut("properties")).and_then(Value::as_object_mut)
+                && selection.contains_key("symbols")
+                && selection.contains_key("wires")
+            {
+                selection.remove("graphics");
+            }
+            map.values_mut().for_each(without_graphics);
+        }
+        Value::Array(values) => values.iter_mut().for_each(without_graphics),
+        _ => {}
     }
 }
 
