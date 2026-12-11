@@ -608,18 +608,20 @@ the `total` number of matching records, this page's `offset`, `returned`,
 `returned_by_kind` and `bytes`, the `objects`, and `next` (null on the last
 page, otherwise `{"offset":…, "expected_revision":…}`).
 
-Each record is the sheet's own record from project inspection
-(`project.sheets[].schematic`), unchanged, with a `kind` added (`symbol`,
-`wire`, `junction`, `net_label`, `hierarchical_label`, `sheet_symbol`, `bus`,
-`bus_entry` or `text`) and, when `bounds` is given, a `relation`: `inside` when
-the item lies wholly in the rectangle, otherwise `crossing`. Records are ordered
+Each object is `{"kind":…, "record":…}`, plus `"relation"` when `bounds` is
+given. `record` is the sheet's own record from project inspection
+(`project.sheets[].schematic`), unchanged; it is wrapped because a symbol record
+already has a `kind` of its own (its definition). `kind` is `symbol`, `wire`,
+`junction`, `net_label`, `hierarchical_label`, `sheet_symbol`, `bus`,
+`bus_entry` or `text`. `relation` is `inside` when the item lies wholly in the
+rectangle, otherwise `crossing`. Objects are ordered
 by kind in the list above, then in the sheet's stored order, and all pages read
 at one revision together give the result once each. A symbol meets the
 rectangle by the box of its drawn body and pin ends, a sheet symbol by its box,
 a wire or bus by its drawn path, and a junction, label, bus entry or text by
 its anchor point.
 
-Symbol records keep the placed symbol `id`. To read the symbol's definition
+A symbol record keeps the placed symbol `id`. To read the symbol's definition
 (pins, drawings and default fields), pass that ID as `symbol` to
 `library.read_symbol`; see
 [reading a symbol definition](../libraries/native-library-sources.md#reading-a-symbol-definition).

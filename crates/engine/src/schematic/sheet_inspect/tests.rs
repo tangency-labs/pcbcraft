@@ -66,7 +66,7 @@ fn fixture() -> Session {
 
 /// IDs of the returned records of one kind.
 fn ids(reply: &Value, kind: &str) -> BTreeSet<String> {
-    objects(reply).iter().filter(|o| o["kind"] == kind).map(|o| o["id"].as_str().unwrap().to_owned()).collect()
+    objects(reply).iter().filter(|o| o["kind"] == kind).map(|o| o["record"]["id"].as_str().unwrap().to_owned()).collect()
 }
 
 fn objects(reply: &Value) -> &Vec<Value> {
@@ -103,6 +103,7 @@ fn selects_inside_and_crossing_items_with_bounds_and_kind_filters() {
     assert_eq!(ids(&around, "symbol"), BTreeSet::from([first.clone()]));
     let symbol = objects(&around).iter().find(|o| o["kind"] == "symbol").unwrap();
     assert_eq!(symbol["relation"], "inside");
+    assert_eq!(symbol["record"]["kind"], "resistor", "the record keeps its own kind, the definition");
     assert_eq!(ids(&around, "wire"), BTreeSet::from([joining.clone()]));
     assert_eq!(objects(&around).iter().find(|o| o["kind"] == "wire").unwrap()["relation"], "crossing");
     assert_eq!(around["sheet"]["total"], json!(objects(&around).len()));
@@ -158,7 +159,7 @@ fn pages_partition_the_result_and_refuse_a_stale_continuation() {
     let (paged, pages) = all_pages(&mut s, json!({"sheet":root,"limit":2}));
     assert_eq!(&paged, objects(&one), "pages of one revision partition the single-page result");
     assert_eq!(pages, objects(&one).len().div_ceil(2));
-    let keys: BTreeSet<_> = paged.iter().map(|o| format!("{}:{}", o["kind"], o["id"])).collect();
+    let keys: BTreeSet<_> = paged.iter().map(|o| format!("{}:{}", o["kind"], o["record"]["id"])).collect();
     assert_eq!(keys.len(), paged.len(), "no record repeats");
 
     let first = query(&mut s, json!({"sheet":root,"limit":2})).unwrap();
@@ -280,9 +281,8 @@ fn records_equal_the_full_inspection_records() {
                 .iter()
                 .filter(|o| o["kind"] == record_kind)
                 .map(|o| {
-                    let mut o = o.clone();
-                    o.as_object_mut().unwrap().remove("kind");
-                    o
+                    assert_eq!(o.as_object().unwrap().len(), 2, "only kind and record without bounds: {o}");
+                    o["record"].clone()
                 })
                 .collect();
             assert_eq!(&json!(listed), &full[*kind], "sheet {index} {kind}");

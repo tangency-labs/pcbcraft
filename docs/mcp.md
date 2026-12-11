@@ -585,8 +585,8 @@ its result with `inspect: false`. See
 `schematic.inspect_sheet` lists one schematic sheet's symbols, wires,
 junctions, net labels, hierarchical labels, sheet symbols, buses, bus entries
 and texts, optionally only those meeting a rectangle and of chosen kinds. Each
-record is the one project inspection reports for that sheet, with its `kind`
-and, with `bounds`, its `relation`. Use it to work on one sheet without reading
+object carries, unchanged as `record`, the record project inspection reports
+for that sheet, beside its `kind` and, with `bounds`, its `relation`. Use it to work on one sheet without reading
 every sheet's schematic. Pages and continuations follow the same rules as
 `pcb.inspect_region`. A symbol record's `id` can be passed to
 `library.read_symbol` for its definition. The command is read-only, works

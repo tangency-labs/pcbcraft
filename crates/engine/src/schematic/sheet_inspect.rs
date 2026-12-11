@@ -6,8 +6,9 @@
 //! kinds, and pages the records by count and by serialized bytes like `pcb.inspect_region`. A
 //! continuation is tied to the revision that produced it.
 //!
-//! Every record is the one project inspection reports for the sheet, built by the same
-//! function, with its `kind` and, when a rectangle is given, its `relation` to it. Selection is
+//! Every object carries, unchanged under `record`, the record project inspection reports for the
+//! sheet, built by the same function, beside its `kind` and, when a rectangle is given, its
+//! `relation` to it. Selection is
 //! a linear scan of the sheet: a symbol meets the rectangle by the box of its drawn body and pin
 //! ends, a sheet symbol by its box, a wire or bus by its drawn path, and a junction, label, bus
 //! entry or text by its anchor point. All tests are exact in integer nanometres.
@@ -235,8 +236,9 @@ impl Session {
             if objects.len() >= request.limit {
                 break;
             }
-            let mut record = (candidate.build)();
-            record["kind"] = json!(RECORD_KINDS[candidate.kind]);
+            // The record stays exactly as project inspection builds it (a symbol record has its
+            // own `kind`, the definition), so the item kind and relation wrap it.
+            let mut record = json!({"kind": RECORD_KINDS[candidate.kind], "record": (candidate.build)()});
             if let Some(relation) = candidate.relation {
                 record["relation"] = json!(relation);
             }
