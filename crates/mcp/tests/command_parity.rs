@@ -664,6 +664,7 @@ fn board_cases(coverage: &mut Coverage) {
             ),
             ("pcb.export_assembly_drawing", Payload("file"), json!({})),
             ("pcb.export_fabrication", Payload("fabrication"), json!({})),
+            ("pcb.export_specctra_dsn", Payload("specctra_dsn"), json!({})),
             ("pcb.move_items", Revision, json!({"items":items,"dx_nm":2_000_000,"dy_nm":0,"expected_revision":null})),
             (
                 "pcb.plan_route",

@@ -81,6 +81,7 @@ supported versions and deferred work before extending a format or consumer.
 | Length-matching groups | [Board-scoped groups, commands and storage](formats/matching-groups.md) · [evaluation against routed lengths](formats/matching-groups.md#evaluating-groups) |
 | KiCad interchange | [Schematic import](schematic/kicad-import.md) |
 | Altium interchange | [Altium ASCII reader](formats/altium-ascii-reader.md): schematic record framing, limits, property value decoders, inventory and single-sheet net membership |
+| Specctra interchange | [DSN export for external autorouters](formats/specctra-dsn-export.md) |
 | Netlist export | [JSON netlist format](formats/netlist-format.md) · [Schema, format 1](schemas/netlist-v1.schema.json) · [Schema, format 2 (board)](schemas/netlist-v2.schema.json) |
 | Schematic document output | [Schematic PDF writer](manufacturing/schematic-pdf.md) |
 | Object identities | [Identity inventory](formats/object-identity.md) |

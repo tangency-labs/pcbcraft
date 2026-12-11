@@ -76,6 +76,7 @@ pub mod setup;
 mod side_tests;
 pub mod silkscreen;
 pub mod slot;
+pub mod specctra;
 pub mod teardrop;
 pub mod test_points;
 pub mod track;
