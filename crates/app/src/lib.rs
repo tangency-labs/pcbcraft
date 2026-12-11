@@ -74,8 +74,12 @@ mod library_workspace;
 #[cfg(not(target_arch = "wasm32"))]
 mod live_control;
 mod manufacturing;
+#[cfg(not(target_arch = "wasm32"))]
+mod model_preview;
 mod native_part_properties;
 mod native_sources;
+#[cfg(not(target_arch = "wasm32"))]
+mod native_viewport;
 mod net_appearance;
 mod net_class_editor;
 mod net_highlight;
@@ -469,6 +473,8 @@ pub struct PcbApp {
     manufacturing_files: manufacturing::Files,
     #[cfg(not(target_arch = "wasm32"))]
     render_worker: render_workspace::Worker,
+    #[cfg(not(target_arch = "wasm32"))]
+    model_preview_worker: model_preview::Worker,
     arrangements: arrangements::Arrangements,
     views: EditorViews,
     windows: EditorWindows,
@@ -719,6 +725,8 @@ impl PcbApp {
             renderer_label,
             #[cfg(not(target_arch = "wasm32"))]
             render_worker: render_workspace::Worker::new(cc.wgpu_render_state.clone()),
+            #[cfg(not(target_arch = "wasm32"))]
+            model_preview_worker: model_preview::Worker::new(cc.wgpu_render_state.clone()),
             #[cfg(not(target_arch = "wasm32"))]
             files: project_files::ProjectFiles::with_desktop_history(
                 cc.storage.and_then(|storage| storage.get_string(RECENT_PROJECTS_KEY)).as_deref(),
@@ -3755,6 +3763,7 @@ impl PcbApp {
         self.poll_remote_screenshots(ctx);
         // Finish library and zone fill workers a hidden window started, before the next request.
         self.poll_library_sources(ctx);
+        self.poll_model_previews(ctx);
         self.poll_zone_fills(ctx);
         self.poll_live_control_unpainted(ctx);
         self.assistant.poll_chat_events(ctx);
@@ -3778,6 +3787,8 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.update_tick(&ctx);
         self.poll_library_sources(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_model_previews(&ctx);
         let before = self.frame_state();
         self.sync_style(&ctx);
         // The window showing open command search draws it in place of its ribbon control.

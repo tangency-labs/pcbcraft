@@ -233,7 +233,7 @@ optional `"style": "bus"` record in the same net-label array. It does not change
 the written format or the normal migration from older sheets. Builds without
 bus-label support refuse the record. Buses and bus entries are optional
 `buses` and `bus_entries` arrays, written one record per line only when a sheet
-has them; such a sheet is saved as sheet format 15 (18 when it also has a drawing) and other sheets keep their
+has them; such a sheet is saved as sheet format 15 (17 with a locked wire, 18 with a drawing, 19 with a drawing and a locked wire) and other sheets keep their
 format. A sheet holds at most 256 buses of up to 66 points and 512 entries.
 Builds without bus support refuse a sheet holding them as a newer format.
 Power uses the normal component budget
