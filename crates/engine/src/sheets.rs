@@ -289,10 +289,30 @@ pub fn scoped_command(id: &str) -> bool {
 impl Session {
     /// Execute against an immutable sheet projection in an isolated transaction. A failure or
     /// no-op preserves the exact canonical snapshot and history; success commits once project-wide
-    /// and carries a drawn wire's lineage back for its reply.
+    /// and carries a drawn wire's lineage back for its reply. A dry run of a net-reporting
+    /// schematic move (see [`crate::schematic::net_changes::is_dry_run`]) prepares the candidate
+    /// as the commit would, refusing what it would refuse, and publishes nothing.
     /// `schematic.connect_pins` without `sheet` in a multi-sheet project targets the sheet
     /// holding both terminals' symbols; every other command keeps [`Project::resolve_sheet`].
     pub(super) fn apply_to_sheet(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
+        if crate::schematic::net_changes::is_dry_run(id, params) {
+            self.planned_sheet_edit(id, params)?;
+            return Ok(self.revision);
+        }
+        let Some((project, mut transaction)) = self.sheet_transaction(id, params)? else {
+            return Ok(self.revision);
+        };
+        self.change(project)?;
+        self.wire_lineage = transaction.wire_lineage.take();
+        Ok(self.revision)
+    }
+
+    /// Run `id` in an isolated transaction on the addressed sheet's projection, as
+    /// [`Self::apply_to_sheet`] describes, and return the whole-project candidate (addressed
+    /// from the root sheet) with the transaction session, or `None` when the command changes
+    /// nothing. The session itself is not changed. Refuses invalid parameters, an unknown
+    /// sheet, a refused edit and a candidate over the symbol or wire limit.
+    fn sheet_transaction(&self, id: &str, params: &Value) -> Result<Option<(Project, Self)>, CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.into()))?;
         check_params(command, params)?;
         let project = self.open_project()?;
@@ -311,16 +331,25 @@ impl Session {
             ..Self::default()
         };
         transaction.apply_inner(id, params)?;
-        if transaction.revision != self.revision {
-            let mut project = transaction.open_project()?.clone();
-            if project.components.len() > MAX_SYMBOLS || project.sheets.iter().map(|s| s.wires.len()).sum::<usize>() > MAX_WIRES {
-                return Err(CommandError::CapExceeded("project exceeds the symbol or wire limit".into()));
-            }
-            project.sheet_index = 0;
-            self.change(project)?;
-            self.wire_lineage = transaction.wire_lineage.take();
+        if transaction.revision == self.revision {
+            return Ok(None);
         }
-        Ok(self.revision)
+        let mut project = transaction.open_project()?.clone();
+        if project.components.len() > MAX_SYMBOLS || project.sheets.iter().map(|s| s.wires.len()).sum::<usize>() > MAX_WIRES {
+            return Err(CommandError::CapExceeded("project exceeds the symbol or wire limit".into()));
+        }
+        project.sheet_index = 0;
+        Ok(Some((project, transaction)))
+    }
+
+    /// Plan a sheet-scoped edit without publishing it: run its transaction (see
+    /// [`Self::sheet_transaction`]) and prepare the candidate through the same validation and
+    /// net reconciliation as a commit. Returns the prepared project, or `None` when the command
+    /// would change nothing. The project, revision, Undo/Redo and the edit observer are left
+    /// untouched; a refusal is the one the commit would meet.
+    pub(crate) fn planned_sheet_edit(&self, id: &str, params: &Value) -> Result<Option<Arc<Project>>, CommandError> {
+        let Some((project, _)) = self.sheet_transaction(id, params)? else { return Ok(None) };
+        Ok(Some(self.prepare_change(project)?.snapshot))
     }
 
     /// Create, rename or delete a sheet in one project undo step. Names are unique without case;
