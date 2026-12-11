@@ -203,10 +203,10 @@ pub(crate) const MATCHING_MULTI_LAYER_BOARD_FORMAT: &str = "pcbcraft-board/79";
 /// keep their earlier format. Zone minimum widths and driving relations are refused.
 pub(crate) const UNCONNECTED_ISLAND_AREA_BOARD_FORMAT: &str = "pcbcraft-board/73";
 /// Format 75 and 79 vocabulary (zone minimum widths, multi-layer zones, matching groups and
-/// solder mask entries each optional) plus driving board relations and optional via stitch groups.
-/// Written only when a relation is driving and no zone sets an unconnected-island area limit, so
-/// boards with reference relations only keep their earlier format. A board that also has an
-/// island area limit moves to format 82.
+/// solder mask entries each optional) plus driving board relations. Written only when a relation
+/// is driving and no zone sets an unconnected-island area limit, so boards with reference
+/// relations only keep their earlier format. A board that also has an island area limit moves to
+/// format 82.
 pub(crate) const DRIVING_RELATION_BOARD_FORMAT: &str = "pcbcraft-board/80";
 /// Format 79 vocabulary (multi-layer zones, with matching groups and solder mask entries
 /// optional) plus a zone's unconnected-island area limit. Written only for a board with both a
@@ -214,20 +214,21 @@ pub(crate) const DRIVING_RELATION_BOARD_FORMAT: &str = "pcbcraft-board/80";
 /// widths and driving relations are refused.
 pub(crate) const MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT: &str = "pcbcraft-board/81";
 /// Format 80 vocabulary (zone minimum widths, multi-layer zones, matching groups, solder mask
-/// entries, driving relations and via stitch groups each optional) plus zone unconnected-island
-/// area limits. Written only when the board has a zone island area limit together with a zone
-/// minimum width (on the same or a different zone), a driving relation or a via stitch group, so
-/// a board with only one of them keeps format 69, 73, 75, 77, 80 or 81. Format 82 requires the
-/// island area limit and at least one of the other three.
+/// entries and driving relations each optional) plus zone unconnected-island area limits.
+/// Written only when the board has a zone island area limit together with a zone minimum width
+/// (on the same or a different zone) or a driving relation, so a board with only one of them
+/// keeps format 69, 73, 75, 80 or 81. Format 82 requires the island area limit and at least one
+/// of the other two.
 pub(crate) const COMBINED_ISLAND_AREA_BOARD_FORMAT: &str = "pcbcraft-board/82";
+/// Format 82 vocabulary with every record optional (zone minimum widths, multi-layer zones,
+/// matching groups, solder mask entries, driving relations and zone unconnected-island area
+/// limits) plus the via `stitch_group` member, which no earlier format accepts. Written whenever
+/// a via carries a stitch group, and required by one, so a release that reads formats up to 82
+/// reports a grouped board as newer instead of refusing an unknown via member. Removing the last
+/// group returns the board to the format its other records need.
+pub(crate) const STITCH_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/83";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
-/// Via stitch groups tag vias that belong together so they can be removed as one. Format 75
-/// vocabulary (zone minimum widths, multi-layer zones, matching groups and solder mask entries,
-/// each optional) plus the via `stitch_group` record; written only while a via carries a group,
-/// no relation is driving (format 80 carries both) and no zone sets an unconnected-island area
-/// limit (format 82 carries both). Island area limits are refused.
-pub(crate) const STITCH_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/77";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -743,16 +744,14 @@ pub fn is_document_path(path: &str) -> bool {
 /// Board format 72 accepts every format 71 record, with matching groups optional, and requires
 /// a front or back solder mask entry; formats 59 through 68 and 71 also accept the entries, as
 /// saved before format 72 existed.
-/// Board format 77 accepts every format 75 and 79 record (zone minimum widths, multi-layer zones,
-/// matching groups and solder mask entries each optional) and adds via stitch groups.
 /// Board format 80 accepts every format 75 and 79 record (zone minimum widths, multi-layer
 /// zones, matching groups and solder mask entries each optional), and requires a driving
 /// relation. Board format 82 accepts every format 80 record with driving relations optional,
 /// plus zone unconnected-island area limits, and requires an island area limit together with a
-/// zone minimum width, a driving relation or a via stitch group. Other headers refuse driving
-/// relations. Formats 80 and 82 also accept via stitch groups, optionally; only formats 77, 80
-/// and 82 accept one, and a board whose vias carry one is refused unless it also has a board
-/// setup.
+/// zone minimum width or a driving relation. Board format 83 accepts every format 82 record with
+/// each optional and requires a via stitch group, which no other header accepts; a board whose
+/// vias carry one is also refused unless it has a board setup. Other headers refuse driving
+/// relations.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
@@ -1501,17 +1500,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    // Formats 77, 80 and 82 accept every format 75 record (zone minimum widths, multi-layer zones,
-    // solder mask entries and matching groups, each optional) plus via stitch groups, which only
-    // they carry; format 80 also requires a driving relation, checked with the relations below,
-    // and format 82 an island area limit, checked with the zones.
-    let driving_format = board.format == DRIVING_RELATION_BOARD_FORMAT;
-    let supports_stitch_groups = matches!(board.format.as_str(), STITCH_GROUP_BOARD_FORMAT | COMBINED_ISLAND_AREA_BOARD_FORMAT) || driving_format;
+    // Format 83 accepts every format 82 record (zone minimum widths, multi-layer zones, solder
+    // mask entries, matching groups, driving relations and island area limits, each optional) and
+    // requires via stitch groups, which only it carries.
+    let stitch_group_format = board.format == STITCH_GROUP_BOARD_FORMAT;
     let has_stitch_groups = board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.stitch_group.is_some()));
-    if !supports_stitch_groups && has_stitch_groups {
-        return Err(format!(
-            "board.json: via stitch groups require board format {STITCH_GROUP_BOARD_FORMAT}, {DRIVING_RELATION_BOARD_FORMAT} or {COMBINED_ISLAND_AREA_BOARD_FORMAT}."
-        ));
+    if stitch_group_format != has_stitch_groups {
+        return Err(format!("board.json: via stitch groups require board format {STITCH_GROUP_BOARD_FORMAT}, which requires a via stitch group."));
     }
     if board.setup.is_none() && has_stitch_groups {
         return Err("board.json: via stitch groups require a board setup.".into());
@@ -1526,11 +1521,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // relations are decoded below. Format 73 accepts the format 72 records and requires a zone's
     // unconnected-island area limit; format 81 accepts the format 79 records and requires both a
     // multi-layer zone and that limit. Format 82 accepts every format 80 record with driving
-    // relations optional, and requires an island area limit together with a zone minimum width,
-    // a driving relation or a via stitch group. Format 70 and older refuse matching groups.
+    // relations optional, and requires an island area limit together with a zone minimum width
+    // or a driving relation. Format 70 and older refuse matching groups.
+    let driving_format = board.format == DRIVING_RELATION_BOARD_FORMAT;
     let combined_island_area_format = board.format == COMBINED_ISLAND_AREA_BOARD_FORMAT;
     let island_area_format =
         combined_island_area_format || matches!(board.format.as_str(), UNCONNECTED_ISLAND_AREA_BOARD_FORMAT | MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT);
+    let supports_island_area = island_area_format || stitch_group_format;
     let min_width_format = board.format == MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT;
     let matching_multi_layer_format = board.format == MATCHING_MULTI_LAYER_BOARD_FORMAT;
     let both_format = min_width_format || matching_multi_layer_format;
@@ -1541,23 +1538,24 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || (!matching_group_format
             && !solder_mask_format
             && !both_format
-            && !supports_stitch_groups
-            && !island_area_format
+            && !driving_format
+            && !supports_island_area
             && board.matching_groups.is_some())
     {
         return Err(
-            "board.json: matching_groups require board format 71, 72, 73, 75, 77, 79, 80, 81 or 82, and format 71 requires matching_groups".into()
+            "board.json: matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82 or 83, and format 71 requires matching_groups".into()
         );
     }
-    // Formats 69 and 75 require a zone minimum width; formats 77, 80 and 82 accept one without
+    // Formats 69 and 75 require a zone minimum width; formats 80, 82 and 83 accept one without
     // requiring it, and every other format refuses one.
     let zone_min_width_format = board.format == ZONE_MIN_WIDTH_BOARD_FORMAT || min_width_format;
-    let supports_zone_min_width = zone_min_width_format || supports_stitch_groups;
-    // Formats 70, 79 and 81 require a zone on several copper layers; formats 75, 77, 80 and 82
+    let supports_zone_min_width = zone_min_width_format || driving_format || combined_island_area_format || stitch_group_format;
+    // Formats 70, 79 and 81 require a zone on several copper layers; formats 75, 80, 82 and 83
     // accept one without requiring it, and earlier formats refuse it.
     let multi_layer_zone_format =
         matching_multi_layer_format || matches!(board.format.as_str(), MULTI_LAYER_ZONE_BOARD_FORMAT | MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT);
-    let supports_multi_layer_zones = multi_layer_zone_format || min_width_format || supports_stitch_groups;
+    let supports_multi_layer_zones =
+        multi_layer_zone_format || min_width_format || driving_format || combined_island_area_format || stitch_group_format;
     let via_protection_format = board.format == VIA_PROTECTION_BOARD_FORMAT;
     let supports_via_protection = supports_zone_min_width
         || supports_multi_layer_zones
@@ -2064,8 +2062,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         })
         .transpose()?;
     let has_driving = relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
-    if (driving_format && !has_driving) || (!driving_format && !combined_island_area_format && has_driving) {
-        return Err("board.json: driving relations require board format 80 or 82, and format 80 requires a driving relation".into());
+    if (driving_format && !has_driving) || (!driving_format && !combined_island_area_format && !stitch_group_format && has_driving) {
+        return Err("board.json: driving relations require board format 80, 82 or 83, and format 80 requires a driving relation".into());
     }
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
     if !current && grouped != has_groups {
@@ -2365,7 +2363,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         .unwrap_or_default()
         .iter()
         .map(|zone| {
-            decode_zone(zone, has_island_policy, supports_zone_holes, island_area_format, supports_zone_min_width, supports_multi_layer_zones)
+            decode_zone(zone, has_island_policy, supports_zone_holes, supports_island_area, supports_zone_min_width, supports_multi_layer_zones)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let format_number = &board.format["pcbcraft-board/".len()..];
@@ -2373,9 +2371,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         return Err(format!("board.json: board format {format_number} requires a zone with min_unconnected_island_area_nm2"));
     }
     // Format 82 is written only when an island area limit shares the board with a zone minimum
-    // width, a driving relation or a via stitch group; a limit alone belongs in format 73 or 81.
-    if combined_island_area_format && !has_driving && !has_stitch_groups && zones.iter().all(|zone| zone.options.min_width_nm == 0) {
-        return Err("board.json: board format 82 requires a zone minimum width, a driving relation or a via stitch group".into());
+    // width or a driving relation; a limit alone belongs in format 73 or 81.
+    if combined_island_area_format && !has_driving && zones.iter().all(|zone| zone.options.min_width_nm == 0) {
+        return Err("board.json: board format 82 requires a zone minimum width or a driving relation".into());
     }
     if zone_min_width_format && zones.iter().all(|zone| zone.options.min_width_nm == 0) {
         return Err(format!("board.json: board format {format_number} requires a zone minimum width"));
@@ -2409,10 +2407,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
 /// Check the stored field's presence before decoding the shared command/model record,
 /// whose default intentionally accepts omitted options from older boards and commands.
-/// `min_unconnected_island_area_nm2` is accepted only when `supports_island_area` (format 73, 81
-/// or 82) and a minimum width only when `supports_min_width` (format 69, 75, 77, 80 or 82); each
-/// is omitted, never stored as 0, when disabled. A `layers` list needs board format 70, 75, 77,
-/// 79, 80, 81 or 82 (`supports_multi_layer`); the shared record refuses it with fewer than two
+/// `min_unconnected_island_area_nm2` is accepted only when `supports_island_area` (format 73, 81,
+/// 82 or 83) and a minimum width only when `supports_min_width` (format 69, 75, 80, 82 or 83);
+/// each is omitted, never stored as 0, when disabled. A `layers` list needs board format 70, 75,
+/// 79, 80, 81, 82 or 83 (`supports_multi_layer`); the shared record refuses it with fewer than two
 /// layers, so a one-layer zone has the single `layer` encoding only.
 fn decode_zone(
     raw: &serde_json::value::RawValue,
@@ -2444,7 +2442,7 @@ fn decode_zone(
         return Err("board.json: zone holes require board format 63 and must be omitted when empty".into());
     }
     if policy.layers.is_some() && !supports_multi_layer {
-        return Err("board.json: a zone layers list requires board format 70, 75, 77, 79, 80, 81 or 82".into());
+        return Err("board.json: a zone layers list requires board format 70, 75, 79, 80, 81, 82 or 83".into());
     }
     if has_island_policy != policy.options.remove_unconnected_islands.is_some() {
         return Err(format!(
@@ -2454,10 +2452,10 @@ fn decode_zone(
     if let Some(limit) = policy.options.min_unconnected_island_area_nm2
         && (!supports_island_area || limit == 0)
     {
-        return Err("board.json: min_unconnected_island_area_nm2 requires board format 73, 81 or 82 and must be omitted when 0".into());
+        return Err("board.json: min_unconnected_island_area_nm2 requires board format 73, 81, 82 or 83 and must be omitted when 0".into());
     }
     if policy.options.min_width_nm.is_some_and(|width| !supports_min_width || width == 0) {
-        return Err("board.json: a zone minimum width requires board format 69, 75, 77, 80 or 82 and must be omitted when 0".into());
+        return Err("board.json: a zone minimum width requires board format 69, 75, 80, 82 or 83 and must be omitted when 0".into());
     }
     serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))
 }
@@ -2568,7 +2566,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = COMBINED_ISLAND_AREA_BOARD_FORMAT;
+    const NEWEST: &'static str = STITCH_GROUP_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -4412,29 +4410,26 @@ impl BoardPlacementFormat {
 }
 
 /// Select the native writer's generation, newest first, so a board without the records a
-/// header needs keeps its earlier format and bytes. A via stitch group needs format 77, 80 or 82:
-/// format 77 carries every format 75 and 79 record (zone minimum widths, multi-layer zones,
-/// matching groups and solder mask entries, each optional), and formats 80 and 82 carry stitch
-/// groups optionally:
+/// header needs keeps its earlier format and bytes. A via stitch group always needs format 83,
+/// which carries every other record below optionally:
 ///
-/// | Zone minimum width | Island area limit | Driving relation | Via stitch group | Multi-layer zone | Matching groups | Solder mask entry | Format |
-/// |--------------------|-------------------|------------------|------------------|------------------|-----------------|-------------------|--------|
-/// | yes                | yes               | any              | any              | any              | any             | any               | 82     |
-/// | any                | yes               | yes              | any              | any              | any             | any               | 82     |
-/// | any                | yes               | any              | yes              | any              | any             | any               | 82     |
-/// | no                 | yes               | no               | no               | yes              | any             | any               | 81     |
-/// | no                 | yes               | no               | no               | no               | any             | any               | 73     |
-/// | any                | no                | yes              | any              | any              | any             | any               | 80     |
-/// | any                | no                | no               | yes              | any              | any             | any               | 77     |
-/// | yes                | no                | no               | no               | yes              | any             | any               | 75     |
-/// | yes                | no                | no               | no               | any              | yes             | any               | 75     |
-/// | yes                | no                | no               | no               | any              | any             | yes               | 75     |
-/// | no                 | no                | no               | no               | yes              | yes             | any               | 79     |
-/// | no                 | no                | no               | no               | yes              | any             | yes               | 79     |
-/// | no                 | no                | no               | no               | yes              | no              | no                | 70     |
-/// | no                 | no                | no               | no               | no               | any             | yes               | 72     |
-/// | no                 | no                | no               | no               | no               | yes             | no                | 71     |
-/// | yes                | no                | no               | no               | no               | no              | no                | 69     |
+/// | Via stitch group | Zone minimum width | Island area limit | Driving relation | Multi-layer zone | Matching groups | Solder mask entry | Format |
+/// |------------------|--------------------|-------------------|------------------|------------------|-----------------|-------------------|--------|
+/// | yes              | any                | any               | any              | any              | any             | any               | 83     |
+/// | no               | yes                | yes               | any              | any              | any             | any               | 82     |
+/// | no               | any                | yes               | yes              | any              | any             | any               | 82     |
+/// | no               | no                 | yes               | no               | yes              | any             | any               | 81     |
+/// | no               | no                 | yes               | no               | no               | any             | any               | 73     |
+/// | no               | any                | no                | yes              | any              | any             | any               | 80     |
+/// | no               | yes                | no                | no               | yes              | any             | any               | 75     |
+/// | no               | yes                | no                | no               | any              | yes             | any               | 75     |
+/// | no               | yes                | no                | no               | any              | any             | yes               | 75     |
+/// | no               | no                 | no                | no               | yes              | yes             | any               | 79     |
+/// | no               | no                 | no                | no               | yes              | any             | yes               | 79     |
+/// | no               | no                 | no                | no               | yes              | no              | no                | 70     |
+/// | no               | no                 | no                | no               | no               | any             | yes               | 72     |
+/// | no               | no                 | no                | no               | no               | yes             | no                | 71     |
+/// | no               | yes                | no                | no               | no               | no              | no                | 69     |
 ///
 /// Below those, via protection needs format 68 and a windowed pad override format 67, so
 /// placement facts are always read. Metered writers supply via-feature and placement facts from
@@ -4452,7 +4447,9 @@ fn board_write_format(
     let has_solder_mask = board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
     let has_groups = !board.matching_groups.is_empty();
     let has_driving = board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
-    if island_area && (min_width || has_driving || has_stitch_groups) {
+    if has_stitch_groups {
+        STITCH_GROUP_BOARD_FORMAT
+    } else if island_area && (min_width || has_driving) {
         COMBINED_ISLAND_AREA_BOARD_FORMAT
     } else if island_area && multi_layer_zone {
         MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT
@@ -4460,8 +4457,6 @@ fn board_write_format(
         UNCONNECTED_ISLAND_AREA_BOARD_FORMAT
     } else if has_driving {
         DRIVING_RELATION_BOARD_FORMAT
-    } else if has_stitch_groups {
-        STITCH_GROUP_BOARD_FORMAT
     } else if min_width && (multi_layer_zone || has_solder_mask || has_groups) {
         MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
     } else if multi_layer_zone && (has_solder_mask || has_groups) {

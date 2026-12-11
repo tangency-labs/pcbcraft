@@ -207,7 +207,7 @@ fn command_adds_eight_reports_two_and_round_trips_intent() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_docs);
 }
 
-/// A stitch group keeps straight-via teardrops in board format 77. Like other via edits,
+/// A stitch group keeps straight-via teardrops in board format 83. Like other via edits,
 /// stitch commands are unavailable once teardrops are stored.
 #[test]
 fn stitch_format_keeps_teardrops() {
