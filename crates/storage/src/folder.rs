@@ -260,11 +260,10 @@ pub(crate) fn save_after(
     publish(root, expected, committed, documents, checkpoint, &mut published).map_err(|message| Failure { message, published })
 }
 
-/// The body of [`save_after`]. Sets `published` once the journal rename succeeds. A later error
-/// leaves either the journal for recovery or, after the `completed` checkpoint, a finished
-/// publication whose final directory syncs may not have run; the retry baseline accepts both.
+/// The body of [`save_after`]. Sets `published` once the journal rename succeeds. After that
+/// point the write may be complete already or may still need recovery from its active journal.
 /// A retry that finds the folder already holding `documents` syncs the root before reporting
-/// success, so a sync that failed after completion is not skipped.
+/// success, so a root sync that failed after the journal was retired is not skipped.
 fn publish(
     root: &Path,
     expected: Option<&Documents>,

@@ -447,12 +447,11 @@ the opened one; use `file.save_as`. A session started without `--project` has no
 saved location, so `file.save` returns `unavailable`. `file.save_as` also returns `unavailable` until the session
 has a project, for example after `project.new`.
 
-If a folder save fails after publishing its recovery journal, `file.save` returns
-`unavailable`. The files then hold that journal, or a publication that already
-completed before a final sync failed. The next `file.save` in the same session
-completes any journal under the save lock, accepts that recovered write
-as the session's own, and writes any newer edits over it. A folder another
-program changed in the meantime is still refused.
+If an in-place folder save fails after publishing its recovery journal,
+`file.save` returns `unavailable`. The next `file.save` in the same session
+recovers any active journal under the save lock and accepts the exact documents
+that write committed, including when it had already completed. It then writes
+any newer edits. A folder another program changed in the meantime is refused.
 
 #### Save a headless copy
 
