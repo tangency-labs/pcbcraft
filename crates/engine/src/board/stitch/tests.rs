@@ -603,6 +603,52 @@ fn stitch_groups_with_island_area_limits_save_as_format_83() {
     assert!(stores_limit(&board) && !stores_stitch_group(&board));
 }
 
+/// Reference intent alone saves as format 83. With a via stitch group as well the board saves as
+/// format 85, which carries the intent and reopens byte for byte; formats 83 and 84 refuse the
+/// group, format 85 refuses the intent board without a group, and clearing the group restores
+/// the exact format 83 bytes.
+#[test]
+fn stitch_groups_coexist_with_reference_intent() {
+    let mut s = routed_fixture();
+    let vias = place_vias(&mut s, 2, 0);
+    let group = Uuid::from_u128(0x8385);
+    let with_intent = |project: &Arc<crate::Project>| {
+        let layer = project.board_setup().unwrap().copper_stack().next().unwrap().layer;
+        let net = project.net_registry.records.first().unwrap().id;
+        let intent: crate::board::reference_intent::StoredReferenceIntent =
+            serde_json::from_value(json!({"plane_defaults":[{"layer":layer,"net":net}],"profiles":[],"reviewed_lineage":[]})).unwrap();
+        let mut project = (**project).clone();
+        Arc::make_mut(&mut project.board).reference_intent = Arc::new(intent);
+        Arc::new(project)
+    };
+
+    // Reference intent alone: format 83 without stitch groups.
+    let intent_only = encode_documents(with_intent(&s.snapshot().unwrap())).unwrap();
+    let (_, intent_board) = board_document(&intent_only);
+    assert_eq!(intent_board["format"], "pcbcraft-board/83");
+    assert!(!stores_stitch_group(&intent_board));
+
+    // Both together: format 85 stores the group and the intent and reopens byte for byte.
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group})).unwrap();
+    let combined = encode_documents(with_intent(&s.snapshot().unwrap())).unwrap();
+    let (_, board) = board_document(&combined);
+    assert_eq!(board["format"], STITCH_GROUP_BOARD_FORMAT);
+    assert!(stores_stitch_group(&board));
+    assert_eq!(board["reference_intent"], intent_board["reference_intent"]);
+    let reopened = decode_documents(&combined).unwrap();
+    assert!(has_current_write_formats(&combined, &reopened));
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), combined);
+    for format in ["pcbcraft-board/83", "pcbcraft-board/84"] {
+        assert!(refuses_stitch_groups(relabel(&combined, format)), "{format}");
+    }
+    assert!(matches!(relabel(&intent_only, STITCH_GROUP_BOARD_FORMAT), Err(error) if error.contains("which requires a via stitch group")));
+
+    // Clearing the group restores the exact intent-only bytes.
+    s.open_snapshot(reopened);
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": true})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), intent_only);
+}
+
 /// A grouped board's header is above format 84, the newest board format of releases without
 /// stitch groups, so those releases report it as saved by a newer PCBCraft instead of refusing
 /// the via member. Every earlier header refuses the member (including the reference-intent
