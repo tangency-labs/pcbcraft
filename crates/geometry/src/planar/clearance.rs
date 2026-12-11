@@ -141,10 +141,10 @@ impl Regions {
             return Ok(None);
         }
         guard("planar material arc gap", || {
-            let edges = edges(self)?;
+            let edges = self.boundary_edges()?;
             let arc = Arc { center, radius: radius_nm / NM_PER_MM as f64, start, sweep };
             let query = BoundaryEdge::Arc(arc);
-            let tolerance = roundoff(&edges, &[query]);
+            let tolerance = roundoff(edges, &[query]);
             let gap = edges.iter().map(|&edge| edge_gap(query, edge, tolerance)).fold(f64::INFINITY, f64::min);
             Ok(Some(if gap <= tolerance || strictly_contains(self, arc.at(arc.start)) { 0.0 } else { gap * NM_PER_MM as f64 }))
         })
@@ -160,7 +160,7 @@ impl Regions {
             return Ok(false);
         }
         guard("planar material arc penetration", || {
-            let edges = edges(self)?;
+            let edges = self.boundary_edges()?;
             let arc = Arc { center, radius: radius_nm / NM_PER_MM as f64, start, sweep };
             let span = sweep.abs();
             let sign = sweep.signum();
@@ -172,7 +172,7 @@ impl Regions {
                     cuts.push(delta);
                 }
             };
-            for edge in edges {
+            for &edge in edges {
                 match edge {
                     BoundaryEdge::Line(a, b) => {
                         let along = b - a;
