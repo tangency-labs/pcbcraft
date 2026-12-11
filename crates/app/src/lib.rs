@@ -105,6 +105,8 @@ mod recent_projects;
 #[cfg(not(target_arch = "wasm32"))]
 mod recovery_offer;
 mod render_workspace;
+#[cfg(not(target_arch = "wasm32"))]
+pub use render_workspace::snapshot as board_snapshot;
 mod requirement_input;
 mod ribbon;
 mod rule_diagram;
