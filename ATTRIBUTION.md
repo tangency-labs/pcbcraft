@@ -2191,3 +2191,22 @@ The Linux AppImage packager and runtime use [Backhand 0.25.5](https://github.com
 (MIT OR Apache-2.0) for the SquashFS payload, with its LZ4 feature enabled.
 The AppImage includes the runtime and app dependency notices in
 `usr/share/doc/pcbcraft/THIRD-PARTY-LICENSES.txt`.
+
+
+## Numeric-radius copper routing
+
+The #261 start/tangent/sweep geometry, captured canvas gesture and shared
+`pcb.route_radius` command are original PCBcraft work under MIT OR Apache-2.0.
+They reuse the existing exact arc contours, routing preparation queue, class
+resolver and guarded transaction publication. Controls compose the pinned Craft
+length field, action menu and panel adapters in `crates/chrome`; the toolkit has
+no electronics radius-routing gesture, so canvas geometry remains in the host.
+No external EDA implementation, asset, dependency or native format was added.
+
+The addressed circular-hole/graphic guide resolver, analytic tangent connections and
+Follow circle gesture are original PCBcraft MIT OR Apache-2.0 work requested by
+@travle1. They reuse native footprint transforms, circular copper, revision-checked
+copper preparation and existing Craft menu/field/painter adapters. The demonstration
+fixture is built through PCBcraft authoring/library/project commands. No external
+EDA implementation, artwork, dependency or native format was added; curved board
+drawing authoring reuses the model merged in #1097.

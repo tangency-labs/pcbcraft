@@ -9,6 +9,8 @@ use pcbcraft_engine::{
 /// A click fixes one target; pointer motion cannot replace it before its plan is adopted.
 #[derive(Clone, Debug)]
 pub(super) enum Action {
+    /// Commit an ordinary route approach before continuing along its selected guide.
+    CircleEntry,
     Vertex {
         finish: bool,
     },

@@ -1,0 +1,413 @@
+//! Circular source pickup and two-endpoint routing; engine geometry owns all tangencies.
+use super::*;
+use pcbcraft_engine::board::circular_guide::{self, Circle, Plan, Spec};
+
+#[derive(Debug)]
+pub(super) struct Guide {
+    catalog: Option<(ViewInput, Vec<Circle>)>,
+    selected: Option<(ViewInput, String, Circle)>,
+    from: Option<Point>,
+    landing: Option<Point>,
+    offset: Option<(bool, f64)>,
+    pub(super) next_start: Option<Point>,
+    pub(super) approaching: bool,
+    pub(super) temporary: bool,
+    hovered: Option<Circle>,
+    preview: Option<Plan>,
+    text: String,
+    unit: units::Unit,
+    clearance_nm: i64,
+    inside: bool,
+    clockwise: Option<bool>,
+    error: Option<String>,
+}
+impl Default for Guide {
+    fn default() -> Self {
+        Self {
+            catalog: None,
+            selected: None,
+            from: None,
+            landing: None,
+            offset: None,
+            next_start: None,
+            approaching: false,
+            temporary: false,
+            hovered: None,
+            preview: None,
+            text: "0.5 mm".into(),
+            unit: units::Unit::Mm,
+            clearance_nm: 500_000,
+            inside: false,
+            clockwise: None,
+            error: None,
+        }
+    }
+}
+impl Guide {
+    /// Release all captured source authority while retaining placement preferences.
+    pub(super) fn reset(&mut self) {
+        self.approaching = false;
+        self.temporary = false;
+        self.catalog = None;
+        self.selected = None;
+        self.hovered = None;
+        self.from = None;
+        self.landing = None;
+        self.offset = None;
+        self.next_start = None;
+        self.preview = None;
+        self.error = None;
+    }
+    /// The same visible source picker serves explicit selection and optional Alt pickup.
+    /// Catalog geometry is captured once per revision, never projected afresh per pointer frame.
+    pub(super) fn candidate(&mut self, input: Input<'_>, camera: &Camera, rect: Rect, pointer: egui::Pos2, automatic: bool) -> Option<Circle> {
+        let source = input.source?;
+        if self.catalog.as_ref().is_none_or(|(old, _)| *old != source) {
+            self.catalog = Some((source, circular_guide::circles(input.view)));
+        }
+        let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+        self.catalog
+            .as_ref()?
+            .1
+            .iter()
+            .filter(|c| c.physical_hole && c.layer.is_none() || c.layer.is_some_and(|l| !input.hidden.contains(&l.to_string())))
+            .filter_map(|c| {
+                let center = camera.screen(c.center, rect);
+                let radius = c.radius_nm as f32 * scale;
+                if automatic && !rect.intersects(Rect::from_center_size(center, egui::vec2(radius * 2., radius * 2.))) {
+                    return None;
+                }
+                let radial = pointer.distance(center);
+                let distance = (radial - radius).abs();
+                (automatic || distance <= 10.).then_some((distance, c))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, c)| c.clone())
+    }
+    pub(super) fn select(&mut self, source: ViewInput, layer: &str, circle: Circle) {
+        self.selected = Some((source, layer.to_owned(), circle));
+        self.error = None;
+    }
+    /// Recompute edge clearance for a changed width while holding the captured centerline radius.
+    fn preserved_clearance(&self, width: i64) -> Option<i64> {
+        let (inside, radius) = self.offset?;
+        let circle = &self.selected.as_ref()?.2;
+        let gap = if inside { circle.radius_nm - radius } else { radius - circle.radius_nm };
+        let clearance = gap - width as f64 / 2.;
+        (clearance >= 0. && clearance <= pcbcraft_engine::schematic::MAX_CENTER_NM as f64).then_some(clearance.round() as i64)
+    }
+    pub(super) fn landing(&self) -> Option<(String, Point)> {
+        let (_, layer, _) = self.selected.as_ref()?;
+        self.landing.or(self.next_start).map(|point| (layer.clone(), point))
+    }
+    /// Temporary follow preserves the actual route-head radius, independently of the
+    /// explicit manual clearance and the physical side forced by another guide.
+    pub(super) fn preserve_radius(&mut self, head: Point, width: i64) -> Result<(), String> {
+        let (_, _, circle) = self.selected.as_ref().ok_or("Select a guide first.")?;
+        let radius = ((head.x_nm - circle.center.x_nm) as f64).hypot((head.y_nm - circle.center.y_nm) as f64);
+        let inside = circle.material_inside.unwrap_or(radius < circle.radius_nm);
+        let gap = if inside { circle.radius_nm - radius } else { radius - circle.radius_nm };
+        let clearance = gap - width as f64 / 2.;
+        if !clearance.is_finite() || clearance < 0. || clearance > pcbcraft_engine::schematic::MAX_CENTER_NM as f64 {
+            return Err("The route endpoint must be on the copper side of the guide with room for its width.".into());
+        }
+        self.offset = Some((inside, radius));
+        self.from = Some(head);
+        self.approaching = false;
+        Ok(())
+    }
+    /// Only this view's successful publication advances the captured revision. Other edits
+    /// still invalidate the source in `interact`, rather than silently retaining authority.
+    pub(super) fn placed(&mut self, source: ViewInput) {
+        if let Some((captured, _, _)) = &mut self.selected {
+            *captured = source;
+        }
+        self.catalog = None;
+        self.from = self.next_start.take();
+        self.approaching = false;
+        self.preview = None;
+        self.error = None;
+    }
+    pub(super) fn head(&self, source: ViewInput, layer: &str) -> Option<Point> {
+        self.selected.as_ref().filter(|(captured, selected_layer, _)| *captured == source && selected_layer == layer).and(self.from)
+    }
+    /// Escape steps backward through endpoint, source selection and tool exit.
+    pub(super) fn escape(&mut self) -> bool {
+        self.preview = None;
+        self.error = None;
+        self.from.take().is_some() || self.selected.take().is_some()
+    }
+    /// Use the shared length and menu controls, retaining unit meaning on unit changes.
+    pub(super) fn controls(&mut self, ui: &mut Ui, unit: units::Unit) {
+        if self.unit != unit {
+            if let Ok(nm) = units::parse_length(&self.text, self.unit) {
+                self.text = units::edit_label(nm, unit);
+            }
+            self.unit = unit;
+        }
+        if let Some((_, radius)) = self.offset {
+            ui.label("Route-center offset");
+            let offset = self.selected.as_ref().map(|(_, _, c)| (radius - c.radius_nm).abs()).unwrap_or_default();
+            let mut text = units::edit_label(offset.round() as i64, unit);
+            let response = pcbcraft_chrome::rule_form::length_field(ui, &mut text, false, "Current route offset");
+            pcbcraft_chrome::automation::publish(ui, &response, "router:guide:current_offset");
+        } else {
+            ui.label("Guide to copper-edge clearance");
+            let r = pcbcraft_chrome::rule_form::length_field(ui, &mut self.text, true, "Guide clearance");
+            pcbcraft_chrome::automation::publish(ui, &r, "router:guide:clearance");
+            match units::parse_length(&self.text, unit) {
+                Ok(nm) if (0..=pcbcraft_engine::schematic::MAX_CENTER_NM).contains(&nm) => {
+                    self.clearance_nm = nm;
+                    self.error = None;
+                }
+                _ => self.error = Some("Enter a nonnegative guide clearance.".into()),
+            }
+        }
+        let fixed_side = self.offset.map(|(side, _)| side).or_else(|| self.selected.as_ref().and_then(|(_, _, c)| c.material_inside));
+        let mut side = fixed_side.unwrap_or(self.inside);
+        ui.add_enabled_ui(fixed_side.is_none(), |ui| {
+            menu::named_choice(ui, "Side", &mut side, &[(false, "outside", "Outside"), (true, "inside", "Inside")], "router:guide:side");
+        });
+        if fixed_side.is_none() {
+            self.inside = side;
+        }
+        menu::named_choice(
+            ui,
+            "Sweep",
+            &mut self.clockwise,
+            &[(None, "auto", "Automatic"), (Some(true), "clockwise", "Clockwise"), (Some(false), "counterclockwise", "Counterclockwise")],
+            "router:guide:sweep",
+        );
+        ui.label(if self.selected.is_none() {
+            "Select a circular edge, hole or graphic."
+        } else if self.approaching {
+            "Pick where the track meets the circle."
+        } else if self.from.is_none() {
+            "Pick the track start."
+        } else {
+            "Pick the destination."
+        });
+        if let Some(plan) = &self.preview {
+            ui.label(format!("Centerline radius: {}", units::edit_label(plan.radius_nm.round() as i64, unit)));
+        }
+        if let Some(error) = &self.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+    }
+}
+
+/// Cache source candidates once per revision, then capture a visible circumference. The start
+/// and destination snap to existing copper, while the analytic solver calculates tangent joins.
+pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state: &mut State, input: Input<'_>) -> Interaction {
+    let Input { view, active, hidden, source, enabled } = input;
+    let mut out = Interaction { consumed: true, ..Default::default() };
+    if enabled && let (Some(source), Some(layer)) = (source, active) {
+        let action = menu::named_context(response, format!("canvas_menu:{}:circle", source.view().0), |ui| {
+            if MenuItem::new("Route normally").tool_icon(ToolIcon::Track).shortcut("X").enabled(!state.committing()).show(ui) {
+                return Some(true);
+            }
+            MenuItem::new("Cancel").icon(MenuIcon::Close).shortcut("Esc").show(ui).then_some(false)
+        })
+        .and_then(|menu| menu.inner);
+        if let Some(resume) = action {
+            if resume {
+                if let Err(error) = state.resume_route(view, source, layer) {
+                    out.error = Some(error);
+                }
+            } else {
+                state.escape();
+            }
+            return out;
+        }
+        if response.context_menu_opened() || response.secondary_clicked() {
+            return out;
+        }
+    }
+    let guide = &mut state.radius.guide;
+    if guide.selected.as_ref().is_some_and(|(old, layer, c)| {
+        Some(*old) != source || Some(layer.as_str()) != active || c.layer.is_some_and(|l| hidden.contains(&l.to_string()))
+    }) {
+        let temporary = guide.temporary;
+        if guide.approaching {
+            state.draft = None;
+            state.retry_route = None;
+            state.committed = None;
+        }
+        guide.reset();
+        if temporary {
+            state.radius.active = false;
+            state.tool = true;
+            state.auto_follow_suppressed = true;
+        }
+        state.planning.cancel();
+        state.preparation.cancel();
+        return out;
+    }
+    if !enabled {
+        if guide.approaching {
+            state.retry_route = None;
+            state.committed = None;
+        }
+        state.planning.cancel();
+        state.preparation.cancel();
+        return out;
+    }
+    if state.preparation.committing() || state.planning.committing() {
+        return out;
+    }
+    let (Some(source), Some(layer), Some(pointer)) = (source, active, response.hover_pos()) else { return out };
+    let clicked = response.clicked_by(PointerButton::Primary);
+    if guide.selected.is_none() {
+        let candidate = guide.candidate(input, camera, response.rect, pointer, false);
+        guide.hovered = candidate.clone();
+        if clicked {
+            if let Some(circle) = candidate {
+                guide.select(source, layer, circle);
+            } else {
+                out.error = Some("Select a circular edge, hole or graphic.".into());
+            }
+        }
+        return out;
+    }
+    let Some((captured, _, circle)) = guide.selected.as_ref() else { return out };
+    let (point, contact) = route_target(pointer, camera, response.rect, view, layer, !ui.input(|i| i.modifiers.ctrl), true);
+    // Validate text here as well as in the settings panel, which may be closed.
+    let clearance = if guide.offset.is_some() {
+        guide.preserved_clearance(state.width_nm)
+    } else {
+        units::parse_length(&guide.text, guide.unit).ok().filter(|n| (0..=pcbcraft_engine::schematic::MAX_CENTER_NM).contains(n))
+    };
+    let Some(clearance_nm) = clearance else {
+        state.preparation.cancel();
+        if clicked {
+            out.error = Some(
+                if guide.offset.is_some() { "This width does not fit the route's preserved offset." } else { "Enter a nonnegative guide clearance." }
+                    .into(),
+            );
+        }
+        return out;
+    };
+    let mut spec = Spec {
+        from: guide.from.unwrap_or(point),
+        to: point,
+        clearance_nm,
+        inside: guide.offset.map(|(inside, _)| inside).unwrap_or(circle.material_inside.unwrap_or(guide.inside)),
+        clockwise: guide.clockwise.unwrap_or(true),
+        layer: Uuid::parse_str(layer).unwrap_or_default(),
+        width_nm: state.width_nm,
+    };
+    if contact.is_none() || guide.approaching {
+        match circular_guide::pointer_endpoint(circle, &spec, camera.unsnapped(pointer, response.rect)) {
+            Ok(point) => spec.to = point,
+            Err(error) => {
+                guide.preview = None;
+                state.preparation.cancel();
+                if clicked {
+                    out.error = Some(error.to_string());
+                }
+                return out;
+            }
+        }
+    }
+    if guide.approaching {
+        let Some(draft) = &state.draft else {
+            return out;
+        };
+        if draft.source != source || draft.layer != layer {
+            guide.reset();
+            state.draft = None;
+            state.planning.cancel();
+            state.preparation.cancel();
+            return out;
+        }
+        state.preview_target = Some((spec.to, false));
+        state.planning.request(
+            draft,
+            view.target,
+            spec.to,
+            state.diagonal_first,
+            (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
+            clicked.then_some(planning::Action::CircleEntry),
+        );
+        return out;
+    }
+    let Some(from) = guide.from else {
+        if clicked {
+            guide.from = Some(spec.to);
+        }
+        return out;
+    };
+    spec.from = from;
+    guide.next_start = contact.is_none().then_some(spec.to);
+    match if guide.clockwise.is_some() { circular_guide::plan(circle, &spec) } else { circular_guide::plan_best(circle, &spec) } {
+        Ok(plan) => {
+            guide.preview = Some(plan);
+            guide.landing = Some(spec.to);
+            guide.error = None;
+        }
+        Err(error) => {
+            guide.preview = None;
+            state.preparation.cancel();
+            if clicked {
+                out.error = Some(error.to_string());
+            }
+            return out;
+        }
+    }
+    state.preview_target = Some((spec.to, contact.is_some()));
+    let mut params = json!({"board":view.target.board,"expected_revision":captured.revision,"guide":circle.address,"layer":layer,
+        "from":from,"to":spec.to,"clearance_nm":spec.clearance_nm,"width_nm":spec.width_nm,"inside":spec.inside,"clockwise":spec.clockwise});
+    if guide.clockwise.is_none()
+        && let Some(object) = params.as_object_mut()
+    {
+        object.remove("clockwise");
+    }
+    if guide.temporary
+        && let Some(draft) = &state.draft
+        && draft.points.len() > 1
+    {
+        let mut prefix = route_params(draft, (state.width_nm, state.via_diameter_nm, state.via_drill_nm));
+        if let Some(object) = prefix.as_object_mut() {
+            object.remove("expected_revision");
+        }
+        params["prefix"] = prefix;
+    }
+    let command = Command::new(*captured, circular_guide::ROUTE_GUIDE, params);
+    if let Err(error) =
+        state.preparation.request(command, Some(layer.to_owned()), (state.width_nm, state.via_diameter_nm, state.via_drill_nm), clicked)
+    {
+        out.error = Some(error.into());
+    }
+    out
+}
+
+/// Emphasize the selected source and paint the same native arc and tangent leads the worker
+/// validates. No tessellated graphic path is used as authored routing geometry.
+pub(super) fn paint(p: &egui::Painter, response: &Response, camera: &Camera, view: BoardView<'_>, state: &State, appearance: &Appearance) {
+    let guide = &state.radius.guide;
+    let circle = guide.selected.as_ref().map(|(_, _, c)| c).or(guide.hovered.as_ref());
+    let Some(circle) = circle else { return };
+    let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+    p.circle_stroke(
+        camera.screen(circle.center, response.rect),
+        circle.radius_nm as f32 * scale,
+        egui::Stroke::new(2., pcbcraft_chrome::canvas_scheme::active().selection),
+    );
+    if let Some(from) = guide.from {
+        pcbcraft_chrome::board::drawing_target(p, camera.screen(from, response.rect));
+    }
+    let (Some(plan), Some((_, layer, _))) = (&guide.preview, &guide.selected) else { return };
+    let color =
+        if state.preparation.refusal().is_some() { pcbcraft_chrome::canvas_scheme::active().collision } else { layer_color(view, appearance, layer) };
+    paint_arc(p, camera, response.rect, &plan.arc, color, &mut pcbcraft_chrome::board::TrackLabels::new(p.clone()));
+    for t in &plan.leads {
+        pcbcraft_chrome::board::track(
+            p,
+            [camera.screen(t.start, response.rect), camera.screen(t.end, response.rect)],
+            (t.width_nm as f32 * scale).max(1.),
+            color,
+            false,
+            true,
+        );
+    }
+}

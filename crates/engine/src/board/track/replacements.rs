@@ -144,6 +144,7 @@ pub(super) struct Validation {
     origins: BTreeMap<Uuid, Uuid>,
     changed: BTreeSet<Uuid>,
     origin: Option<(Point, Uuid, i64)>,
+    route_landing: Option<(Point, Uuid, i64)>,
     joints: BTreeSet<Uuid>,
     drag_ends: BTreeMap<String, [Point; 2]>,
     bent_drags: BTreeMap<String, Vec<Point>>,
@@ -181,6 +182,11 @@ pub(super) struct CandidateGeometry {
 }
 
 impl Validation {
+    /// The enclosing typed circular command owns this explicitly picked endpoint.
+    pub(super) fn with_route_landing(mut self, at: Point, layer: Uuid, width: i64) -> Self {
+        self.route_landing = Some((at, layer, width));
+        self
+    }
     /// Capture the final contact graph and replacement ownership, including each
     /// layer-specific pad projection. No result is accepted yet.
     pub(super) fn new(
@@ -274,6 +280,7 @@ impl Validation {
             origins,
             changed,
             origin,
+            route_landing: None,
             joints,
             drag_ends,
             bent_drags,
@@ -430,10 +437,20 @@ impl Validation {
                 let moved_via = (object.kind == ObjectKind::Via && self.final_displaced[index])
                     || (other.kind == ObjectKind::Via && self.final_displaced[decision.second]);
                 let retained_only = moved_via || !self.merge_same_net && (self.final_displaced[index] || self.final_displaced[decision.second]);
+                let explicit_landing =
+                    self.route_landing.into_iter().chain(self.origin.filter(|_| self.route_landing.is_some())).any(|(at, layer, _)| {
+                        let point = PadContour::capsule(at, at, 0.);
+                        !object.mechanical
+                            && !other.mechanical
+                            && object.layers.contains(&layer)
+                            && other.layers.contains(&layer)
+                            && object.contour.touches(&point)
+                            && other.contour.touches(&point)
+                    });
                 let exempt = if retained_only {
                     needs_clearance && self.preserves_local_contact(&source, query, index, decision.second, decision.clearance_nm as f64)
                 } else {
-                    same_net || same_island
+                    same_net || same_island || explicit_landing
                 };
                 let tie_bridge = self.final_geometry.is_tie_bridge(decision.second);
                 let violates = if tie_bridge {
@@ -471,7 +488,15 @@ impl Validation {
                         }
                     }
                     let Some(collisions) = &mut self.collisions else {
-                        return Err(CommandError::InvalidParams("The compound route violates copper clearance or intended net membership.".into()));
+                        let message = if self.route_landing.is_some() {
+                            format!(
+                                "The compound route violates copper clearance or intended net membership: {} against {} (gap {:.0} nm, required {} nm; conflicting nets {}).",
+                                object.name, other.name, decision.gap_nm, decision.clearance_nm, decision.conflicting_nets
+                            )
+                        } else {
+                            "The compound route violates copper clearance or intended net membership.".into()
+                        };
+                        return Err(CommandError::InvalidParams(message));
                     };
                     if !self.final_displaced[decision.second]
                         && let Some(original) = self.final_origins[decision.second]
@@ -677,12 +702,18 @@ impl Validation {
     /// and layer projection. Only new route copper inherits the original pickup contact.
     fn with_source_intent(&mut self, source: &ClearanceQuery) -> Result<ClearanceQuery, CommandError> {
         let source_positions = ObjectPositions::<&str>::new(source.objects());
-        let contacts: Vec<_> = if let Some((at, layer, width)) = self.origin {
+        let mut contacts: Vec<_> = if let Some((at, layer, width)) = self.origin {
             let pickup = PadContour::segment(at, at, width)?;
             source.candidates(&pickup, &[layer])?.into_iter().filter(|i| source.objects()[*i].contour.touches(&pickup)).collect()
         } else {
             Vec::new()
         };
+        if let Some((at, layer, width)) = self.route_landing {
+            let landing = PadContour::segment(at, at, width)?;
+            contacts.extend(source.candidates(&landing, &[layer])?.into_iter().filter(|i| source.objects()[*i].contour.touches(&landing)));
+            contacts.sort_unstable();
+            contacts.dedup();
+        }
         let nets: Vec<_> =
             contacts.iter().flat_map(|i| source.objects()[*i].intended_nets.iter().copied()).collect::<BTreeSet<_>>().into_iter().collect();
         let island = contacts.first().map_or(usize::MAX, |i| source.objects()[*i].island);

@@ -31,6 +31,8 @@ pub fn is_copper_edit(command: &str) -> bool {
             | RESHAPE_TRACKS
             | REPLACE_TRACK_PATH
             | super::tune::TUNE_TRACK_LENGTH
+            | crate::board::radius_route::ROUTE_RADIUS
+            | crate::board::circular_guide::ROUTE_GUIDE
             | SET_TRACK_WIDTH
             | SET_VIA_SIZE
             | DELETE_TRACKS
@@ -275,6 +277,8 @@ pub struct CopperEditJob {
     replacement_geometry: Option<Arc<crate::board::clearance::BoardGeometry>>,
     replacement_validation: Option<replacements::Validation>,
     first_segment_width_nm: Option<i64>,
+    /// The normal prefix owns original contact/via intent in a compound circular route.
+    circular_prefix: Option<Value>,
     class_rules: Option<crate::board::class_rules::Context>,
     /// The candidate's circular arcs were validated by [`CopperEditJob::advance_arc_route`].
     arc_checked: bool,
@@ -303,8 +307,8 @@ fn check_teardrop_preparation(has_teardrops: bool, cooperative: bool) -> Result<
 impl Session {
     /// Capture a board's preparation context without projecting pads. Native jobs can check
     /// teardrops before publication; browser jobs refuse active intents up front. A board with
-    /// circular arcs is captured too: its jobs accept only `pcb.add_tracks`, validated against
-    /// the exact arc geometry, and refuse every other command before contact building.
+    /// circular arcs is captured too: supported ordinary track/via edits and radius routes use
+    /// mixed-copper validation, while operations lacking that support refuse before contact building.
     pub fn copper_preparation(&self, target: BoardTarget) -> Result<CopperPreparation, CommandError> {
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let view = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("unknown board target".into()))?;
@@ -476,6 +480,7 @@ impl Session {
             replacement_geometry: None,
             replacement_validation: None,
             first_segment_width_nm: None,
+            circular_prefix: None,
             class_rules: None,
             arc_checked: false,
             arc_contacts: None,
@@ -571,10 +576,11 @@ impl Session {
     }
 }
 impl CopperEditJob {
-    /// Whether this job is a `REPLACE_TRACK_PATH` dry run, whose validated candidate is dropped
+    /// Whether this replacement or radius-route job is a dry run, whose validated candidate is dropped
     /// before the result so committing it changes no board, revision or history.
     fn is_replacement_dry_run(&self) -> bool {
-        self.command == REPLACE_TRACK_PATH && self.params["dry_run"].as_bool() == Some(true)
+        matches!(self.command, REPLACE_TRACK_PATH | crate::board::radius_route::ROUTE_RADIUS | crate::board::circular_guide::ROUTE_GUIDE)
+            && self.params["dry_run"].as_bool() == Some(true)
     }
 
     /// Take the finished report, wrapped in the tune's envelope when this job is a planned
@@ -1003,9 +1009,9 @@ impl CopperEditJob {
         Ok(false)
     }
     /// Validate a route candidate on a board with circular copper arcs, in place of the
-    /// straight-only incremental contact phases. Only `pcb.add_tracks` (including shove
-    /// `replacements` and `via_moves`) is supported; any other command on an arc board fails
-    /// with the shared arc refusal before contact building.
+    /// straight-only incremental contact phases. Supported ordinary track/via edits and
+    /// radius/guide routes share this path, including compound displacements. Unsupported
+    /// commands fail with the shared arc refusal before contact building.
     ///
     /// Each call projects at most 32 footprints or advances the mixed pad, track, via and arc
     /// island walk by `budget` pair units and returns `Ok(false)`, so the host can repaint and
@@ -1017,9 +1023,23 @@ impl CopperEditJob {
     /// finalization, so no stage rebuilds the islands outside the budget. Replacements
     /// continue to the shared compound validation in phase 4, which treats the arcs as
     /// stationary copper and keeps the inspection for the result. The job publishes nothing on
-    /// failure, and the unchanged arcs are accepted only after these checks pass.
+    /// failure, and the candidate arcs are accepted only after these checks pass.
     fn advance_arc_route(&mut self, budget: usize, defer_short: bool) -> Result<bool, CommandError> {
-        if self.command != ADD_TRACKS {
+        if !matches!(
+            self.command,
+            ADD_TRACKS
+                | ADD_VIA
+                | ADD_VIA_ARRAY
+                | MOVE_TRACKS
+                | RESHAPE_TRACKS
+                | REPLACE_TRACK_PATH
+                | SET_TRACK_WIDTH
+                | SET_VIA_SIZE
+                | super::super::via_nets::SET_VIA_NET
+                | DELETE_TRACKS
+                | crate::board::radius_route::ROUTE_RADIUS
+                | crate::board::circular_guide::ROUTE_GUIDE
+        ) {
             return Err(CommandError::Unavailable(crate::board::arc::UNSUPPORTED.into()));
         }
         let candidate = self.candidate.clone().ok_or_else(|| CommandError::Unavailable("missing route candidate".into()))?;
@@ -1095,8 +1115,59 @@ impl CopperEditJob {
     /// A contact-preserving `pcb.move_items` builds and checks its candidate in one phase-0 step
     /// through the synchronous command's `move_candidate`, then needs only relation contacts.
     fn advance(&mut self, budget: usize) -> Result<bool, CommandError> {
-        // A length tuning plans on this worker against the captured snapshot, then continues as
-        // the path replacement it plans, yielding in between.
+        // Radius authoring reuses the source query across superseded pointer requests.
+        if matches!(self.command, crate::board::radius_route::ROUTE_RADIUS | crate::board::circular_guide::ROUTE_GUIDE) && self.phase == 0 {
+            let query = match self.context.replacement_source.try_lock() {
+                Ok(mut pending) => pending.step(budget)?,
+                Err(TryLockError::WouldBlock) => return Ok(false),
+                Err(TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("Radius obstacle preparation failed.".into())),
+            };
+            let Some(query) = query else { return Ok(false) };
+            let mut working = self.context.source.clone();
+            let mut prefix_ids = None;
+            if let Some(prefix) = self.params.get("prefix") {
+                if self.command != crate::board::circular_guide::ROUTE_GUIDE {
+                    return Err(CommandError::InvalidParams("Only guided routing accepts a prefix.".into()));
+                }
+                let last = prefix["points"].as_array().and_then(|p| p.last());
+                let last_layer = prefix["layer_changes"].as_array().and_then(|c| c.last()).map(|c| &c["layer"]).unwrap_or(&prefix["layer"]);
+                if last != Some(&self.params["from"]) || last_layer != &self.params["layer"] {
+                    return Err(CommandError::InvalidParams("The ordinary prefix must end at the arc pickup on its layer.".into()));
+                }
+                self.displacements =
+                    replacements::Changes::from_params(prefix)?.or(Some(replacements::Changes { tracks: Vec::new(), vias: Vec::new() }));
+                let edit = edit_candidate(&self.context.source.snapshot, ADD_TRACKS, prefix, self.displacements.as_ref())?;
+                let candidate = edit.candidate.ok_or_else(|| CommandError::InvalidParams("The route prefix adds no copper.".into()))?;
+                self.added = edit.added;
+                self.route = edit.route;
+                self.first_segment_width_nm = edit.first_segment_width_nm;
+                self.replacement_origins = Some(edit.replacements.unwrap_or_default());
+                prefix_ids = Some(self.added.iter().copied().collect::<Vec<_>>());
+                working.snapshot = Arc::new(candidate);
+                self.circular_prefix = Some(prefix.clone());
+            }
+            let (candidate, arc, mut report) = crate::board::radius_route::candidate(&working, &query, &self.params)?;
+            if let Some(ids) = prefix_ids {
+                report["guide_route"]["prefix_copper_ids"] = json!(ids);
+            }
+            self.added.insert(arc.id);
+            if let Some(tracks) = report["guide_route"]["tracks"].as_array() {
+                for track in tracks {
+                    if let Ok(id) = serde_json::from_value(track["id"].clone()) {
+                        self.added.insert(id);
+                    }
+                }
+            }
+            if self.circular_prefix.is_some() {
+                let view = candidate.board_view(self.context.source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+                crate::board::footprint_rule_area::refuse_added_copper(view, &self.added)?;
+            }
+            self.report = Some(report);
+            self.candidate = Some(Arc::new(candidate));
+            self.phase = 1;
+            return Ok(false);
+        }
+        // A length tuning plans on this worker, then continues as its path replacement.
         if self.command == super::tune::TUNE_TRACK_LENGTH {
             let plan = super::tune::plan(&self.context.source, &self.params)?;
             self.command = REPLACE_TRACK_PATH;
@@ -1204,7 +1275,9 @@ impl CopperEditJob {
                     return Ok(true);
                 }
                 if self.added.is_empty()
-                    && self.candidate.as_ref().is_some_and(|candidate| candidate.board.teardrops.is_empty() && !has_placed_net_ties(candidate))
+                    && self.candidate.as_ref().is_some_and(|candidate| {
+                        candidate.board.teardrops.is_empty() && candidate.board.arcs.is_empty() && !has_placed_net_ties(candidate)
+                    })
                 {
                     // No-op and unchanged-copper results report no displacements, as on main.
                     self.displacements = None;
@@ -1610,9 +1683,14 @@ impl CopperEditJob {
                             changed: self.added.clone(),
                             first_segment_width_nm: self.first_segment_width_nm,
                         },
-                        &self.params,
+                        self.circular_prefix.as_ref().unwrap_or(&self.params),
                         self.displacements.as_ref().ok_or_else(|| CommandError::Unavailable("Missing compound displacements.".into()))?,
                     )?;
+                    let validation = if self.command == crate::board::circular_guide::ROUTE_GUIDE && self.circular_prefix.is_some() {
+                        validation.with_route_landing(param(&self.params, "to")?, param(&self.params, "layer")?, param(&self.params, "width_nm")?)
+                    } else {
+                        validation
+                    };
                     self.replacement_validation = Some(validation.collect_collisions(self.collect_collisions));
                 }
                 if let Some(validation) = &mut self.replacement_validation

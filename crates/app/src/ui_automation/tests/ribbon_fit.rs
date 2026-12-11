@@ -15,7 +15,7 @@ const CAPTURE: &[(&str, usize, &[&str])] = &[
 /// PCB Layout groups in the same form; Modify's alignment entries are left out.
 const LAYOUT: &[(&str, usize, &[&str])] = &[
     ("Place", 2, &["Footprint", "Zone"]),
-    ("Route", 3, &["Track", "Via", "Router Settings", "Pair", "Tune"]),
+    ("Route", 3, &["Track", "Via", "Router Settings", "Follow circle", "Radius track", "Pair", "Tune"]),
     ("Board", 5, &["Update PCB", "Setup", "Pour copper", "Remove pours", "Output Setup"]),
     ("Clipboard", 2, &["Copy", "Paste", "Cut", "Paste Options…", "Duplicate"]),
     ("Modify", 3, &["Move", "Rotate", "Flip", "Delete", "Merge Tracks"]),
@@ -104,6 +104,47 @@ fn pcb_ribbon_keeps_commands_and_fields_reachable() {
             click_handle(&mut h, "toolbar:Route:Router Settings");
             assert!(h.state().views.active.board.router_settings_open);
         }
+    }
+}
+
+/// Radius routing and its radius/sweep fields remain reachable through named input in both
+/// themes, including the narrow ribbon's folded action menu.
+#[test]
+fn radius_routing_has_named_controls_in_both_themes() {
+    for theme in [crate::ThemeChoice::Dark, crate::ThemeChoice::Light] {
+        let mut h = ready_board();
+        h.state_mut().preferences.theme = theme;
+        h.set_size(egui::vec2(700., 850.));
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::INITIALIZE_BOARD_SETUP,
+            &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}),
+        );
+        h.run();
+        // This fixture starts with technical layers; configure copper and make Top active.
+        h.get_by_label("Activate layer Top").click();
+        h.run();
+        click_handle(&mut h, "tab:Layout");
+        click_handle(&mut h, "toolbar:Route:Radius track");
+        assert!(h.state().views.active.board.tracks.radius.active);
+        let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"router:radius:"})).unwrap();
+        for name in ["router:radius:value", "router:radius:sweep", "router:radius:close"] {
+            assert!(handles["handles"].as_array().unwrap().iter().any(|h| h["name"] == name), "{handles}");
+        }
+        click_handle(&mut h, "router:radius:sweep");
+        click_handle(&mut h, "router:radius:sweep:counterclockwise");
+        click_handle(&mut h, "router:radius:close");
+        assert!(h.state().views.active.board.tracks.radius.active);
+        assert!(!h.state().views.active.board.router_settings_open);
+        h.state_mut().start_circle_route();
+        h.run();
+        let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"router:guide:"})).unwrap();
+        for name in ["router:guide:clearance", "router:guide:side", "router:guide:sweep", "router:guide:close"] {
+            assert!(handles["handles"].as_array().unwrap().iter().any(|h| h["name"] == name), "{handles}");
+        }
+        click_handle(&mut h, "router:guide:side");
+        click_handle(&mut h, "router:guide:side:inside");
+        click_handle(&mut h, "router:guide:close");
     }
 }
 

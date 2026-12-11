@@ -398,7 +398,14 @@ impl PcbApp {
                             tracks.last_preview = None;
                             self.message = None;
                             match action {
-                                planning::Action::Vertex { finish: true } => {
+                                planning::Action::Vertex { finish: true } | planning::Action::CircleEntry => {
+                                    let circle_entry = matches!(action, planning::Action::CircleEntry);
+                                    if circle_entry && let Some(point) = draft.points.last().copied() {
+                                        tracks.radius.entry_prepared(point);
+                                    }
+                                    if circle_entry {
+                                        tracks.draft = Some(draft.clone());
+                                    }
                                     if let Some(mut edit) = add(tracks, draft) {
                                         if let Some(target) = target {
                                             edit.params["board"] = json!(target.board);
@@ -406,6 +413,9 @@ impl PcbApp {
                                         if let Err(error) = tracks.preparation.request(edit, layer.clone(), sizes, true) {
                                             self.message = Some(error.into());
                                         }
+                                    } else if circle_entry && let Some(source) = source {
+                                        tracks.draft = None;
+                                        tracks.radius.placed(source);
                                     }
                                 }
                                 planning::Action::Vertex { finish: false } | planning::Action::NextSection { .. } => tracks.draft = Some(draft),
@@ -445,6 +455,25 @@ impl PcbApp {
                 tracks.committed_move = None;
                 match result {
                     Ok(_) => {
+                        if let Some(mut current) = source {
+                            current.revision = self.session.revision();
+                            let landing = tracks
+                                .radius
+                                .active
+                                .then(|| tracks.radius.landing())
+                                .flatten()
+                                .or_else(|| tracks.retry_route.as_ref().and_then(|d| d.points.last().map(|p| (d.layer.clone(), *p))));
+                            if let Some((layer, point)) = landing {
+                                tracks.last_route_head = Some((current, layer, point));
+                            }
+                        }
+                        if tracks.radius.active
+                            && let Some(mut placed_source) = source
+                        {
+                            placed_source.revision = self.session.revision();
+                            tracks.draft = None;
+                            tracks.radius.placed(placed_source);
+                        }
                         tracks.retry_route = None;
                         self.message = None;
                         changed = true;

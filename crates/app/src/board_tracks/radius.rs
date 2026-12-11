@@ -1,0 +1,279 @@
+//! View-local start/tangent/sweep gesture; only the shared copper worker can place its arc.
+use super::*;
+mod guided;
+use pcbcraft_engine::board::radius_route::{self, Spec};
+
+#[derive(Debug)]
+pub(crate) struct Radius {
+    pub active: bool,
+    pub guided: bool,
+    guide: guided::Guide,
+    text: String,
+    unit: units::Unit,
+    radius_nm: i64,
+    clockwise: bool,
+    start: Option<(ViewInput, String, Point)>,
+    tangent: Option<Point>,
+    preview: Option<ArcTrack>,
+    error: Option<String>,
+}
+impl Default for Radius {
+    fn default() -> Self {
+        Self {
+            active: false,
+            guided: false,
+            guide: Default::default(),
+            text: "3 mm".into(),
+            unit: units::Unit::Mm,
+            radius_nm: 3_000_000,
+            clockwise: true,
+            start: None,
+            tangent: None,
+            preview: None,
+            error: None,
+        }
+    }
+}
+impl Radius {
+    /// Drop all captured input authority but retain the user's radius and sweep preference.
+    pub(crate) fn reset(&mut self) {
+        self.guide.reset();
+        self.start = None;
+        self.tangent = None;
+        self.preview = None;
+        self.error = None;
+    }
+    /// Keep a circular guide selected after placement, continuing free-ended arcs.
+    pub(crate) fn placed(&mut self, source: ViewInput) {
+        if self.guided {
+            self.guide.placed(source);
+        } else {
+            self.reset();
+        }
+    }
+    pub(super) fn temporary(&self) -> bool {
+        self.guided && self.guide.temporary
+    }
+    pub(super) fn auto_candidate(
+        &mut self,
+        input: Input<'_>,
+        camera: &Camera,
+        rect: Rect,
+        pointer: Pos2,
+    ) -> Option<pcbcraft_engine::board::circular_guide::Circle> {
+        self.guide.candidate(input, camera, rect, pointer, true)
+    }
+    pub(super) fn select_automatic(&mut self, source: ViewInput, layer: &str, circle: pcbcraft_engine::board::circular_guide::Circle) {
+        self.guide.select(source, layer, circle);
+        self.guide.temporary = true;
+    }
+    pub(super) fn preserve_radius(&mut self, head: Point, width: i64) -> Result<(), String> {
+        self.guide.preserve_radius(head, width)
+    }
+    pub(super) fn landing(&self) -> Option<(String, Point)> {
+        if self.guided { self.guide.landing() } else { Some((self.start.as_ref()?.1.clone(), self.preview.as_ref()?.end)) }
+    }
+    /// An ordinary draft is approaching a selected guide through the normal planner.
+    pub(crate) fn approaching(&self) -> bool {
+        self.guided && self.guide.approaching
+    }
+    pub(super) fn set_approaching(&mut self, value: bool) {
+        self.guide.approaching = value;
+    }
+    pub(super) fn entry_prepared(&mut self, point: Point) {
+        self.guide.next_start = Some(point);
+    }
+    pub(super) fn head(&self, source: ViewInput, layer: &str) -> Option<Point> {
+        self.guide.head(source, layer)
+    }
+    /// Whether the canvas gesture has captured its first point.
+    #[cfg(test)]
+    pub(crate) fn has_start(&self) -> bool {
+        self.start.is_some()
+    }
+    /// Back out of the sweep, then the pickup, then the tool without changing the board.
+    pub(crate) fn escape(&mut self) -> bool {
+        if !self.active {
+            return false;
+        }
+        if self.guided {
+            if !self.guide.escape() {
+                self.active = false;
+            }
+            return true;
+        }
+        if self.tangent.take().is_none() && self.start.take().is_none() {
+            self.active = false;
+        }
+        self.preview = None;
+        self.error = None;
+        true
+    }
+    /// Reuse the Craft length field and action choices; geometry remains owned by this view.
+    pub(crate) fn controls(&mut self, ui: &mut Ui, unit: units::Unit) {
+        if self.guided {
+            self.guide.controls(ui, unit);
+            return;
+        }
+        if self.unit != unit {
+            if let Ok(value) = units::parse_length(&self.text, self.unit)
+                && (1..=pcbcraft_engine::schematic::MAX_CENTER_NM).contains(&value)
+            {
+                self.text = units::edit_label(value, unit);
+            }
+            self.unit = unit;
+        }
+        ui.label("Copper-centerline radius");
+        let response = pcbcraft_chrome::rule_form::length_field(ui, &mut self.text, true, "Centerline radius");
+        pcbcraft_chrome::automation::publish(ui, &response, "router:radius:value");
+        if response.changed() {
+            self.preview = None;
+        }
+        match units::parse_length(&self.text, unit) {
+            Ok(value) if (1..=pcbcraft_engine::schematic::MAX_CENTER_NM).contains(&value) => {
+                self.radius_nm = value;
+                self.error = None;
+            }
+            _ => self.error = Some("Enter a positive radius within board coordinate bounds.".into()),
+        }
+        menu::named_choice(
+            ui,
+            "Sweep",
+            &mut self.clockwise,
+            &[(true, "clockwise", "Clockwise"), (false, "counterclockwise", "Counterclockwise")],
+            "router:radius:sweep",
+        );
+        ui.label(if self.start.is_none() {
+            "Pick the arc start."
+        } else if self.tangent.is_none() {
+            "Pick the outgoing tangent direction."
+        } else {
+            "Pick the endpoint on the radius."
+        });
+        if let Some(error) = &self.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+    }
+}
+
+/// Immutable canvas ownership and layer policy for this input pass; none is retained beyond
+/// the explicit start capture in the view-local gesture.
+#[derive(Clone, Copy)]
+pub(super) struct Input<'a> {
+    pub view: BoardView<'a>,
+    pub active: Option<&'a str>,
+    pub hidden: &'a BTreeSet<String>,
+    pub source: Option<ViewInput>,
+    pub enabled: bool,
+}
+
+/// Capture each click against one revision and layer. Pointer changes coalesce on the existing
+/// preparation queue; blocked clicks retain the draft so the user can move to a clear sweep.
+pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state: &mut State, input: Input<'_>) -> Interaction {
+    let Input { view, active, hidden, source, enabled } = input;
+    let mut out = Interaction { consumed: true, ..Default::default() };
+    if !can_route(view, active, hidden) {
+        state.cancel();
+        out.consumed = false;
+        return out;
+    }
+    if state.radius.guided {
+        return guided::interact(ui, response, camera, state, input);
+    }
+    if state.radius.start.as_ref().is_some_and(|(old, layer, _)| Some(*old) != source || Some(layer.as_str()) != active)
+        || active.is_none_or(|layer| hidden.contains(layer))
+    {
+        state.radius.reset();
+        state.preparation.cancel();
+        return out;
+    }
+    // Opening a routing-settings choice suspends canvas input without discarding the start
+    // and tangent. The host cancels pending work while modal operations own the view.
+    if !enabled {
+        state.preparation.cancel();
+        return out;
+    }
+    if crate::board_canvas::secondary_pressed_here(response) {
+        state.radius.escape();
+        state.preparation.cancel();
+        return out;
+    }
+    if state.preparation.committing() {
+        return out;
+    }
+    let (Some(source), Some(layer), Some(pointer)) = (source, active, response.hover_pos()) else { return out };
+    let point = route_target(pointer, camera, response.rect, view, layer, !ui.input(|i| i.modifiers.ctrl), state.radius.start.is_none()).0;
+    let clicked = response.clicked_by(PointerButton::Primary);
+    let Some((captured, start_layer, start)) = state.radius.start.clone() else {
+        if clicked {
+            state.radius.start = Some((source, layer.to_owned(), point));
+        }
+        return out;
+    };
+    let Some(tangent) = state.radius.tangent else {
+        if clicked && point != start {
+            state.radius.tangent = Some(point);
+        }
+        return out;
+    };
+    // Invalid text cannot reuse an older valid number for a placement.
+    if state.radius.error.is_some() {
+        state.preparation.cancel();
+        if clicked {
+            out.error.clone_from(&state.radius.error);
+        }
+        return out;
+    }
+    let spec = Spec {
+        start,
+        tangent,
+        toward: point,
+        radius_nm: state.radius.radius_nm,
+        clockwise: state.radius.clockwise,
+        layer: Uuid::parse_str(layer).unwrap_or_default(),
+        width_nm: state.width_nm,
+    };
+    match radius_route::geometry(spec, Uuid::from_u128(1)) {
+        Ok(arc) => state.radius.preview = Some(arc),
+        Err(error) => {
+            state.radius.preview = None;
+            state.preparation.cancel();
+            if clicked {
+                out.error = Some(error.to_string());
+            }
+            return out;
+        }
+    }
+    let params = json!({"board":view.target.board,"expected_revision":captured.revision,"layer":start_layer,
+        "start":start,"tangent":tangent,"toward":point,"radius_nm":spec.radius_nm,"width_nm":spec.width_nm,"clockwise":spec.clockwise});
+    let sizes = (state.width_nm, state.via_diameter_nm, state.via_drill_nm);
+    let command = Command::new(captured, radius_route::ROUTE_RADIUS, params);
+    if let Err(error) = state.preparation.request(command, Some(layer.to_owned()), sizes, clicked) {
+        out.error = Some(error.into());
+    }
+    out
+}
+
+/// Draw the exact constrained arc, its tangent and projected endpoint using existing copper
+/// and target painters. A refused preview stays under the cursor with collision ink.
+pub(crate) fn paint(p: &egui::Painter, response: &Response, camera: &Camera, view: BoardView<'_>, state: &State, appearance: &Appearance) {
+    if state.radius.guided {
+        guided::paint(p, response, camera, view, state, appearance);
+        return;
+    }
+    let rect = response.rect;
+    let Some((_, layer, start)) = &state.radius.start else { return };
+    let a = camera.screen(*start, rect);
+    pcbcraft_chrome::board::drawing_target(p, a);
+    if let Some(arc) = &state.radius.preview {
+        let color = if state.preparation.refusal().is_some() {
+            pcbcraft_chrome::canvas_scheme::active().collision
+        } else {
+            layer_color(view, appearance, layer)
+        };
+        paint_arc(p, camera, rect, arc, color, &mut pcbcraft_chrome::board::TrackLabels::new(p.clone()));
+        pcbcraft_chrome::board::drawing_target(p, camera.screen(arc.end, rect));
+    } else if let Some(pointer) = response.hover_pos() {
+        p.line_segment([a, pointer], egui::Stroke::new(1., pcbcraft_chrome::canvas_scheme::active().collision));
+    }
+}

@@ -173,10 +173,10 @@ impl PcbApp {
         }
     }
 
-    /// Canvas edits cannot operate on geometry that the canvas cannot pick or edit.
+    /// Refuse unsupported teardrop intents without blocking edits to ordinary objects beside arcs.
     fn require_canvas_clipboard_board(&self) -> Result<(), String> {
         let board = self.views.active.board.target.and_then(|target| self.session.project()?.board_view(target)).ok_or("No board is open.")?;
-        board.require_linear_copper()
+        board.require_no_teardrops()
     }
 
     /// Reject canvas paste if the board or clipboard fragment contains unsupported copper geometry.
@@ -620,7 +620,7 @@ impl PcbApp {
     pub(super) fn select_all_board(&mut self) {
         let Some(project) = self.session.project() else { return };
         let Some(board) = self.views.active.board.target.and_then(|t| project.board_view(t)) else { return };
-        if let Err(error) = board.require_linear_copper() {
+        if let Err(error) = board.require_no_teardrops() {
             self.message = Some(error);
             return;
         }
