@@ -281,6 +281,8 @@ fn solid_fill_keeps_holes() {
     assert_eq!(area, 2 * (100 - 16) * 1_000_000_000_000);
     // Non-zero with both squares drawn the same way fills the hole too: one polygon.
     let mut s = session();
+    // Layer IDs belong to their session.
+    let silk = layer(&s, LayerPurpose::Silkscreen);
     let same_direction = ring.replace("evenodd", "nonzero");
     let reply = import(&mut s, json!({"format":"svg","text":same_direction,"layer":silk,"fill":"solid","stroke_nm":150_000})).unwrap();
     assert!(
