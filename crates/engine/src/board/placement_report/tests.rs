@@ -1,4 +1,5 @@
 use super::*;
+use crate::schematic::ElectricalType;
 use crate::{CONNECT_PINS, PLACE_RESISTOR, PLACE_SYMBOL, SET_FOOTPRINT_TRANSFORM, Session, error_codes::ErrorCode};
 use serde_json::json;
 
@@ -376,14 +377,14 @@ fn a_part_retired_from_the_schematic_keeps_its_decoupling_rows_until_update_pcb(
 
 /// A one-pin part whose primary function is an input and whose alternate `PWR` is a power
 /// input, published through the shared symbol-edit transaction; returns its symbol ID.
-fn switchable_supply_part(session: &mut Session) -> String {
+fn switchable_supply_part(session: &mut Session, primary: ElectricalType, alternate: ElectricalType) -> String {
     use crate::authoring::{Action, Item, Kind, Primitive};
     let item = Item::new(Kind::Symbol).unwrap();
     let mut primitive = item.objects[&1].clone();
     let Primitive::Pin { name, electrical_type, alternates, .. } = &mut primitive else { panic!("expected starter pin") };
     *name = Some("IN".into());
-    *electrical_type = crate::schematic::ElectricalType::Input;
-    *alternates = vec![crate::schematic::AlternatePinFunction { name: "PWR".into(), electrical_type: crate::schematic::ElectricalType::PowerIn }];
+    *electrical_type = primary;
+    *alternates = vec![crate::schematic::AlternatePinFunction { name: "ALT".into(), electrical_type: alternate }];
     let mut editor = crate::authoring::Session::new(item, false).unwrap();
     editor.execute(0, Action::Replace { object: 1, primitive }).unwrap();
     let manifest = crate::authoring::publishing::new_library("synthetic", "Synthetic", "MIT OR Apache-2.0").unwrap();
@@ -407,10 +408,10 @@ fn switchable_supply_part(session: &mut Session) -> String {
 /// A capacitor and a part whose pin is an input by default but is switched to its power-input
 /// alternate before the baseline is accepted, joined on one net. Returns the session and the
 /// part's symbol ID.
-fn switched_supply_pair() -> (Session, String) {
+fn switched_supply_pair(primary: ElectricalType, alternate: ElectricalType) -> (Session, String) {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
-    let ic = switchable_supply_part(&mut session);
+    let ic = switchable_supply_part(&mut session, primary, alternate);
     session.apply(PLACE_SYMBOL, &json!({"definition":"capacitor","x_nm":25_400_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
     let chip = super::super::definition::basic_components("capacitor-0402").unwrap();
@@ -439,7 +440,7 @@ fn switched_supply_pair() -> (Session, String) {
         .unwrap();
     let part = session.project().unwrap().symbols().iter().find(|symbol| symbol.id() == ic).unwrap().component_id();
     session
-        .apply(crate::pin_functions::SET, &json!({"target":{"part":part,"terminal":"1"},"function":"PWR","expected_revision":session.revision()}))
+        .apply(crate::pin_functions::SET, &json!({"target":{"part":part,"terminal":"1"},"function":"ALT","expected_revision":session.revision()}))
         .unwrap();
     session.apply(super::super::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
     (session, ic)
@@ -449,10 +450,27 @@ fn switched_supply_pair() -> (Session, String) {
 /// before the baseline is accepted counts as an IC on that supply net.
 #[test]
 fn a_selected_power_input_alternate_makes_the_part_an_ic() {
-    let (mut session, _) = switched_supply_pair();
+    let (mut session, _) = switched_supply_pair(ElectricalType::Input, ElectricalType::PowerIn);
     let reply = report(&mut session, json!({}));
     assert_eq!(reply["decoupling"]["rows"].as_array().map(Vec::len), Some(1), "{reply}");
     assert_eq!((reply["decoupling_complete"].as_bool(), reply["decoupling_incomplete_reason"].is_null()), (Some(true), true));
+}
+
+/// A pin that defaults to power input but has its signal alternate selected is no supply pin;
+/// deleting the part's symbol must not turn it into one by falling back to the primary type.
+/// The report leaves the pin out of the rows and says it could not classify it.
+#[test]
+fn a_retired_pin_with_a_selected_signal_alternate_is_not_promoted_to_a_supply_pin() {
+    let (mut session, ic) = switched_supply_pair(ElectricalType::PowerIn, ElectricalType::Input);
+    let live = report(&mut session, json!({}));
+    assert_eq!((live["decoupling"]["rows"].as_array().map(Vec::len), live["decoupling_complete"].as_bool()), (Some(0), Some(true)), "{live}");
+    session.apply(crate::DELETE_SYMBOL, &json!({"symbol":ic,"expected_revision":session.revision()})).unwrap();
+    let retired = report(&mut session, json!({}));
+    assert_eq!(
+        (retired["decoupling"]["rows"].as_array().map(Vec::len), retired["decoupling_complete"].as_bool()),
+        (Some(0), Some(false)),
+        "{retired}"
+    );
 }
 
 /// A part whose symbol was deleted keeps no pin function choice, so a pin whose supply role
@@ -461,7 +479,7 @@ fn a_selected_power_input_alternate_makes_the_part_an_ic() {
 /// symbol the catalog still holds with a fixed pin type, leaves the report complete.
 #[test]
 fn decoupling_says_so_when_a_retired_part_cannot_be_classified() {
-    let (mut session, ic) = switched_supply_pair();
+    let (mut session, ic) = switched_supply_pair(ElectricalType::Input, ElectricalType::PowerIn);
     session.apply(crate::DELETE_SYMBOL, &json!({"symbol":ic,"expected_revision":session.revision()})).unwrap();
     let reply = report(&mut session, json!({}));
     assert_eq!(reply["decoupling_complete"], false, "{reply}");

@@ -478,12 +478,13 @@ impl BoardView<'_> {
                                 let pin = symbol.pins().iter().find(|pin| pin.number == key.terminal);
                                 let power = crate::schematic::ElectricalType::PowerIn;
                                 // The part's pin function choice went with it: a pin that has alternates
-                                // and could be a supply pin either way is not known to be one.
-                                unknown |= pin.is_some_and(|pin| {
+                                // and could be a supply pin either way is left out, not guessed.
+                                let ambiguous = pin.is_some_and(|pin| {
                                     !pin.alternates.is_empty()
                                         && (pin.electrical_type == power || pin.alternates.iter().any(|f| f.electrical_type == power))
                                 });
-                                (symbol.reference_prefix() == "C", pin.is_some_and(|pin| pin.electrical_type == power))
+                                unknown |= ambiguous;
+                                (symbol.reference_prefix() == "C", !ambiguous && pin.is_some_and(|pin| pin.electrical_type == power))
                             }
                             None => {
                                 unknown = true;

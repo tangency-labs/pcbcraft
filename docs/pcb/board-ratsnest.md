@@ -132,8 +132,9 @@ The reply's `placement_report` holds:
   `C`. A part whose schematic symbol was deleted keeps its accepted footprint until
   Update PCB removes it, and is classified from the symbol the accepted board names, by
   that symbol's primary pin types. Its pin function choice is gone with it, so when that
-  symbol is not loaded, or a pin's supply role depends on the choice, `decoupling_complete`
-  is `false` with a `decoupling_incomplete_reason`: `decoupling` may then lack rows. A capacitor with one pad on a supply and one on
+  symbol is not loaded, or a pin's supply role depends on the choice, that pin is left out
+  and `decoupling_complete` is `false` with a `decoupling_incomplete_reason`: `decoupling`
+  may then lack rows. A capacitor with one pad on a supply and one on
   ground gets a row for each pad. Pads are where the ratsnest draws them; unplaced or
   unmapped terminals are left out.
 - `missing_endpoints`: terminals left out because they are unplaced or unmapped.
