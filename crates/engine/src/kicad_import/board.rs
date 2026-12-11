@@ -77,6 +77,19 @@ pub fn import_standalone(
     convert(Imported { project, report: Default::default() }, text, None, resolve_model, Pairing::Standalone)
 }
 
+/// Whether a KiCad model locator starts with KiCad's 3D model directory variable:
+/// `${KICAD_3DMODEL_DIR}/` or a versioned `${KICADn_3DMODEL_DIR}/` such as
+/// `${KICAD10_3DMODEL_DIR}/`. The import cannot resolve these against the board's folder, so
+/// the report counts them apart from other unresolved model files (#1190). Other variables,
+/// including `${KIPRJMOD}`, and locators without the trailing separator do not match.
+fn uses_kicad_model_directory(path: &str) -> bool {
+    let Some((variable, rest)) = path.strip_prefix("${").and_then(|path| path.split_once('}')) else {
+        return false;
+    };
+    let version = variable.strip_prefix("KICAD").and_then(|variable| variable.strip_suffix("_3DMODEL_DIR"));
+    version.is_some_and(|version| version.bytes().all(|byte| byte.is_ascii_digit())) && rest.starts_with(['/', '\\'])
+}
+
 /// Check a board whose schematic was refused, so the same attempt names the board's own
 /// problems too (#1029): pad geometry, drills and apertures, routing records, Edge.Cuts, the
 /// copper stack and footprints that repeat a reference. Checks that need the schematic's parts
@@ -360,9 +373,15 @@ fn convert(
                 orientation: None,
                 assembly_label: None,
             };
-            let unresolved_models = definition.imported_body_models.iter().filter(|model| model.asset.is_none()).count();
-            if !diagnostic_only && unresolved_models != 0 {
-                imported.report.add("footprint model references retained without resolving model files", unresolved_models);
+            if !diagnostic_only {
+                let unresolved = definition.imported_body_models.iter().filter(|model| model.asset.is_none());
+                let (directory, other): (Vec<_>, Vec<_>) =
+                    unresolved.partition(|model| model.source_path.as_deref().is_some_and(uses_kicad_model_directory));
+                imported.report.add(
+                    "footprint model references through a KiCad 3D model directory variable retained without resolving model files",
+                    directory.len(),
+                );
+                imported.report.add("footprint model references retained without resolving model files", other.len());
             }
             let mut mapping = BTreeMap::<String, Vec<String>>::new();
             let mut unconnected = Vec::new();
@@ -4921,6 +4940,53 @@ mod tests {
         let encoded = editor.snapshot().encode().unwrap();
         let reopened = crate::authoring::Item::decode(&encoded).unwrap().footprint().unwrap();
         assert_eq!(reopened.imported_body_models, models);
+    }
+
+    /// #1190: references through KiCad's model directory variable get their own report line,
+    /// so the report says why stock models stay unresolved; other references keep the old line.
+    #[test]
+    fn kicad_model_directory_references_are_reported_apart_from_other_unresolved_models() {
+        for path in [
+            "${KICAD_3DMODEL_DIR}/R.3dshapes/R.wrl",
+            "${KICAD10_3DMODEL_DIR}/Package_TO_SOT_SMD.3dshapes/SOT-23.step",
+            "${KICAD6_3DMODEL_DIR}\\x.step",
+        ] {
+            assert!(uses_kicad_model_directory(path), "{path}");
+        }
+        for path in [
+            "",
+            "${KIPRJMOD}/body.step",
+            "${KICAD10_FOOTPRINT_DIR}/body.step",
+            "${KICAD_USER_3DMODEL_DIR}/body.step",
+            "${KICADX_3DMODEL_DIR}/body.step",
+            "${KICAD10_3DMODEL_DIR}",
+            "${KICAD10_3DMODEL_DIR}body.step",
+            "$(KICAD10_3DMODEL_DIR)/body.step",
+            "models/${KICAD10_3DMODEL_DIR}/body.step",
+        ] {
+            assert!(!uses_kicad_model_directory(path), "{path}");
+        }
+
+        let source = MECHANICAL_BOARD.replace(
+            r#"(property "Reference" "R1")"#,
+            r#"(property "Reference" "R1")
+              (model "${KICAD10_3DMODEL_DIR}/Package_TO_SOT_SMD.3dshapes/SOT-23.step")
+              (model "${KICAD_3DMODEL_DIR}/Resistor_SMD.3dshapes/R_0603_1608Metric.wrl")
+              (model "${KIPRJMOD}/body.step")
+              (model "${KICAD10_FOOTPRINT_DIR}/body.step")
+              (model "body.wrl")"#,
+        );
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Model directory").unwrap(), &source).unwrap();
+        let notes: BTreeMap<_, _> = imported.report.notes().collect();
+        assert_eq!(
+            notes.get("footprint model references through a KiCad 3D model directory variable retained without resolving model files"),
+            Some(&2)
+        );
+        assert_eq!(notes.get("footprint model references retained without resolving model files"), Some(&3));
+        let definition = imported.project.board.definitions.values().find(|definition| !definition.imported_body_models.is_empty()).unwrap();
+        assert_eq!(definition.imported_body_models.len(), 5);
+        assert!(definition.imported_body_models.iter().all(|model| model.asset.is_none()));
+        assert_eq!(definition.imported_body_models[0].source_path.as_deref(), Some("${KICAD10_3DMODEL_DIR}/Package_TO_SOT_SMD.3dshapes/SOT-23.step"));
     }
 
     /// Artwork discarded at either stage names the affected placement in a successful import.

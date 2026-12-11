@@ -280,7 +280,10 @@ Format 14 stores model offsets, rotations, scales, opacity and visibility.
 KiCad import retains the written model path and transform as provenance.
 Desktop and CLI import identify regular model files under the selected KiCad
 board's directory by their SHA-256 and retain relative links. The import report
-identifies model files that still need an explicit binding.
+identifies model files that still need an explicit binding. References through
+KiCad's 3D model directory variable, `${KICAD_3DMODEL_DIR}` or a versioned
+`${KICAD10_3DMODEL_DIR}`, have their own report line because the import does not
+yet resolve them ([#1190](https://github.com/tangency-labs/pcbcraft/issues/1190)).
 The `set_footprint_assets` action edits the asset catalog, model placements
 and reference-image records together. Validation checks that every asset ID
 matches its reference type and that file locators are portable relative paths. Explicit component model selection remains on the
