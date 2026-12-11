@@ -1578,7 +1578,7 @@ impl PcbApp {
             workspace::RibbonLayout {
                 workspaces: workspace::Workspaces { entries: &entries, search: search.as_deref(), ..WORKSPACES },
                 quick: &quick,
-                pinned_fields: if board { if self.views.active.board.tracks.via_tool { 4 } else { 3 } } else { 0 },
+                pinned_fields: if board { self.pinned_board_fields() } else { 0 },
                 controls_label: "Layer & sizes",
             },
             |ui, section| match section {
@@ -1607,6 +1607,14 @@ impl PcbApp {
             self.pick_workspace(ui.ctx(), pick);
         }
         response.background
+    }
+
+    /// How many fields [`Self::board_ribbon_controls`] draws in the PCB ribbon's controls area,
+    /// so the ribbon reserves room for each: layer, track width and via size always, plus the via
+    /// net while the via tool is armed and the pair width and gap while Route › Pair is armed.
+    fn pinned_board_fields(&self) -> usize {
+        let tracks = &self.views.active.board.tracks;
+        3 + usize::from(tracks.via_tool) + if tracks.pair.tool { 2 } else { 0 }
     }
 
     /// The View tab: control the workspace grid, contextual panels, navigation and editor layout.
