@@ -746,6 +746,14 @@ fn board_cases(coverage: &mut Coverage) {
     coverage.run(&s, &[("pcb.measure_signal_path", Payload("signal_path"), json!({"from":pad(0),"to":pad(2),"through":[series]}))]);
     // A board without matching groups still answers with the full report envelope.
     coverage.run(&s, &[("pcb.matching_group_report", Payload("matching_group_report"), json!({}))]);
+
+    let state =
+        seed(&mut s, "pcb.add_via", json!({"board":board,"at":{"x_nm":5_000_000,"y_nm":5_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let via = &state["project"]["boards"][0]["vias"][0]["id"];
+    coverage.run(
+        &s,
+        &[(pcbcraft_engine::board::via_nets::INSPECT_VIA_CONTACTS, Payload("vias"), json!({"board":board,"vias":[via],"expected_revision":null}))],
+    );
 }
 
 /// Fill the assignment and placement cases without relying on any installed library source.
