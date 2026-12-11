@@ -117,22 +117,14 @@ fn open(h: &mut Harness<'_, PcbApp>) {
     named(h, "board_setup:page:reference_planes");
 }
 
-/// Plane defaults and mappings stage together with physical setup; browsing, Cancel and no-op
-/// apply preserve exact board bytes, and clearing the final records is explicit and undoable.
+/// Reference profiles stage with physical setup; browsing, Cancel and no-op apply preserve
+/// exact board bytes, and clearing the final records is explicit and undoable.
 #[test]
 fn named_reference_intent_is_atomic_and_browsing_is_read_only() {
     let (mut h, f) = fixture(700.);
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let original_rev = h.state().session.revision();
     open(&mut h);
-    select(&mut h, &format!("{REF}:default:layer"), f.layers[1]);
-    let default = format!("{REF}:default:{}:net", f.layers[1]);
-    named(&mut h, &default);
-    let choices = handles(&mut h, &format!("{default}:"));
-    assert_eq!(choices.len(), 3, "None and two exact registered UUIDs: {choices:?}");
-    assert!(choices.iter().any(|row| row["name"] == format!("{default}:{}", f.supply)));
-    named(&mut h, &format!("{default}:{}", f.ground));
-    named(&mut h, &format!("{REF}:tab:profiles"));
     named(&mut h, &format!("{REF}:profile:add"));
     let handles_with_profile = handles(&mut h, &format!("{REF}:profile:"));
     let name = handles_with_profile.iter().find_map(|row| row["name"].as_str().filter(|name| name.ends_with(":name"))).unwrap();
@@ -157,7 +149,7 @@ fn named_reference_intent_is_atomic_and_browsing_is_read_only() {
     let board = session.project().unwrap().boards().next().unwrap();
     let intent = board.reference_intent();
     assert!(board.zones().is_empty());
-    assert_eq!(intent.plane_default(f.layers[1]), Some(f.ground));
+    assert!(intent.plane_defaults().is_empty(), "the panel no longer stages layer-wide defaults");
     let profile_row = intent.profile(profile_id).unwrap();
     assert_eq!(profile_row.name, "Signal return");
     let mapping = profile_row.signal(f.layers[2]).unwrap();
@@ -172,9 +164,6 @@ fn named_reference_intent_is_atomic_and_browsing_is_read_only() {
     assert_eq!(h.state().session.revision(), original_rev + 1);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), adopted);
     open(&mut h);
-    select(&mut h, &format!("{REF}:default:layer"), f.layers[1]);
-    select(&mut h, &default, "none");
-    named(&mut h, &format!("{REF}:tab:profiles"));
     named(&mut h, &format!("{profile}:remove"));
     named(&mut h, "button:Apply board setup");
     assert!(h.state().session.project().unwrap().boards().next().unwrap().reference_intent().is_empty());
@@ -259,9 +248,6 @@ fn named_referenced_layer_removal_requires_explicit_migration() {
     named(&mut h, &format!("board_layers:{view_id}:setup"));
     select(&mut h, "board_setup:copper_count", 2);
     named(&mut h, "board_setup:page:reference_planes");
-    select(&mut h, &format!("{REF}:default:layer"), inner);
-    select(&mut h, &format!("{REF}:default:{inner}:net"), "none");
-    named(&mut h, &format!("{REF}:tab:profiles"));
     let row = format!("{REF}:profile:{profile}:{top}:below");
     select(&mut h, &format!("{row}:layer"), bottom);
     select(&mut h, &format!("{row}:net"), gnd);
@@ -326,13 +312,11 @@ fn named_split_reaffirmation_is_explicit_per_binding() {
     let split = (ReferenceBindingState::Split, ReferenceBindingState::Split);
     assert_eq!(binding_states(&h), split);
     let revision = h.state().session.revision();
-    let reaffirm = format!("{REF}:default:{}:reaffirm", f.layers[1]);
+    let reaffirm = format!("{REF}:profile:{profile}:{}:below:reaffirm", f.layers[0]);
     open(&mut h);
-    select(&mut h, &format!("{REF}:default:layer"), f.layers[1]);
     named(&mut h, "button:Apply board setup");
     assert_eq!(h.state().session.revision(), revision);
     open(&mut h);
-    select(&mut h, &format!("{REF}:default:layer"), f.layers[1]);
     named(&mut h, &reaffirm);
     assert_eq!(h.state().session.revision(), revision);
     named(&mut h, "button:Cancel");
@@ -350,18 +334,16 @@ fn named_split_reaffirmation_is_explicit_per_binding() {
     let split_bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     assert_eq!(binding_states(&h), split);
     open(&mut h);
-    select(&mut h, &format!("{REF}:default:layer"), f.layers[1]);
     named(&mut h, &reaffirm);
     let pending = "Reaffirmation pending. Apply board setup to save it.";
     h.get_by_label(pending);
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), split_bytes);
     assert_eq!(binding_states(&h), split);
-    named(&mut h, &format!("{REF}:tab:defaults"));
     h.get_by_label(pending);
     named(&mut h, "button:Apply board setup");
     assert_eq!(h.state().session.revision(), revision + 1);
-    assert_eq!(binding_states(&h), (ReferenceBindingState::Ready, ReferenceBindingState::Split));
+    assert_eq!(binding_states(&h), (ReferenceBindingState::Split, ReferenceBindingState::Ready), "the profile side alone was reaffirmed");
     rpc(&mut h, "edit.undo", json!({})).unwrap();
     assert_eq!(binding_states(&h), split);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), split_bytes);

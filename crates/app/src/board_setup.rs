@@ -524,7 +524,7 @@ impl PcbApp {
                 #[cfg(not(target_arch = "wasm32"))]
                 let params = if command == pcbcraft_engine::SET_BOARD_SETUP {
                     let mut params = params;
-                    edit.reference.write_params(&mut params)?;
+                    edit.reference.write_params(&edit.candidate, &mut params)?;
                     params
                 } else {
                     params
