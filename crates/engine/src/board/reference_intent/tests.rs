@@ -78,7 +78,7 @@ fn round_trip_keeps_board_scope_and_preserves_unused_bytes() {
     assert!(intent.profiles()[0].signals.windows(2).all(|rows| rows[0].signal_layer < rows[1].signal_layer));
     let stored = encode_documents(authored.clone()).unwrap();
     let board: Value = serde_json::from_slice(&stored[&path]).unwrap();
-    assert_eq!(board["format"], "pcbcraft-board/73");
+    assert_eq!(board["format"], "pcbcraft-board/83");
     assert_eq!(board["reference_intent"], json!(intent));
     assert_eq!(board["setup"], setup);
     assert!(stored.iter().filter(|(file, _)| *file != &path).all(|(file, value)| bytes.get(file) == Some(value)));
@@ -138,7 +138,7 @@ fn reference_format_preserves_a_board_local_windowed_paste_override() {
     edit(&mut s, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":candidate(&layers,&nets)}));
     let combined = encode_documents(s.snapshot().unwrap()).unwrap();
     let mut combined_doc: Value = serde_json::from_slice(&combined[&path]).unwrap();
-    assert_eq!(combined_doc["format"], "pcbcraft-board/73");
+    assert_eq!(combined_doc["format"], "pcbcraft-board/83");
     let reopened = decode_documents(&combined).unwrap();
     assert_eq!(reopened.boards().next().unwrap().pad_properties(&footprint, "1").unwrap().effective, &properties);
     assert_eq!(encode_documents(reopened).unwrap(), combined);
@@ -147,7 +147,7 @@ fn reference_format_preserves_a_board_local_windowed_paste_override() {
     combined_doc["format"] = stock_doc["format"].clone();
     let mut ambiguous = combined.clone();
     ambiguous.insert(path, serde_json::to_vec(&combined_doc).unwrap());
-    assert!(decode_documents(&ambiguous).unwrap_err().contains("reference_intent requires board format 73 or 74"));
+    assert!(decode_documents(&ambiguous).unwrap_err().contains("reference_intent requires board format 83 or 84"));
     combined_doc.as_object_mut().unwrap().remove("reference_intent");
     assert_eq!(combined_doc, stock_doc);
     edit(&mut s, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":{}}));
@@ -233,7 +233,7 @@ fn reference_only_setup_keeps_arcs_and_teardrops() {
         let after = encode_documents(s.snapshot().unwrap()).unwrap();
         let mut board_doc: Value = serde_json::from_slice(&after[&path]).unwrap();
         let before_doc: Value = serde_json::from_slice(&bytes[&path]).unwrap();
-        assert_eq!(board_doc["format"], "pcbcraft-board/73");
+        assert_eq!(board_doc["format"], "pcbcraft-board/83");
         assert_eq!(board_doc["reference_intent"]["plane_defaults"].as_array().unwrap().len(), 2);
         board_doc.as_object_mut().unwrap().remove("reference_intent");
         board_doc["format"] = before_doc["format"].clone();
@@ -319,7 +319,7 @@ fn split_reference_reaffirmation_keeps_the_unrelated_arc() {
     let after = encode_documents(s.snapshot().unwrap()).unwrap();
     let mut changed: Value = serde_json::from_slice(&after[&path]).unwrap();
     let original: Value = serde_json::from_slice(&before[&path]).unwrap();
-    assert_eq!(changed["format"], "pcbcraft-board/74");
+    assert_eq!(changed["format"], "pcbcraft-board/84");
     let reviews = changed["reference_intent"].as_object_mut().unwrap().remove("reviewed_lineage").unwrap();
     assert_eq!(reviews.as_array().unwrap().len(), 1);
     assert_eq!(reviews[0]["binding"], json!(default));
@@ -448,7 +448,7 @@ fn version_gate_preserves_local_nets_and_refuses_invalid_native_fields() {
     edit(&mut s, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":candidate(&layers,&nets)}));
     let encoded = encode_documents(s.snapshot().unwrap()).unwrap();
     let valid: Value = serde_json::from_slice(&encoded[&path]).unwrap();
-    assert_eq!(valid["format"], "pcbcraft-board/73");
+    assert_eq!(valid["format"], "pcbcraft-board/83");
     assert_eq!(valid["local_nets"], local["local_nets"]);
     assert_eq!(encode_documents(decode_documents(&encoded).unwrap()).unwrap(), encoded);
     let check = |value: &Value, reason: &str| {
@@ -459,7 +459,7 @@ fn version_gate_preserves_local_nets_and_refuses_invalid_native_fields() {
     };
     let mut invalid = valid.clone();
     invalid["format"] = json!("pcbcraft-board/66");
-    check(&invalid, "requires board format 73");
+    check(&invalid, "requires board format 83");
     invalid = valid.clone();
     invalid.as_object_mut().unwrap().remove("reference_intent");
     check(&invalid, "those formats require it");
@@ -505,6 +505,47 @@ fn version_gate_preserves_local_nets_and_refuses_invalid_native_fields() {
     assert_eq!(board, local);
 }
 
+/// Reference intent and a zone island area limit share one header: the board saves under the
+/// reference-intent format, which carries the island-limit records, and reopens byte-identically.
+/// Clearing the intent restores the exact island-only format-73 bytes, so neither feature hides
+/// the other's records or numbers.
+#[test]
+fn reference_intent_carries_a_zone_island_area_limit() {
+    let (mut s, layers, nets) = fixture();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let corners = [(0, 0), (20_000_000, 0), (20_000_000, 12_000_000), (0, 12_000_000)].map(|(x_nm, y_nm)| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    edit(
+        &mut s,
+        crate::board::zones::ADD_ZONE,
+        json!({"board":board,"layer":layers[1],"net":nets[0],
+        "points":corners,"options":{"connection":"solid","priority":0,"thermal_gap_nm":300_000,"spoke_width_nm":300_000,
+        "min_island_area_nm2":0,"remove_unconnected_islands":false,"min_unconnected_island_area_nm2":250_000}}),
+    );
+    let island_only = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = s.snapshot().unwrap().board_document_path().unwrap();
+    let island_board: Value = serde_json::from_slice(&island_only[&path]).unwrap();
+    assert_eq!(island_board["format"], "pcbcraft-board/73", "the island limit alone keeps its own header");
+
+    let setup = json!(s.project().unwrap().board_setup().unwrap());
+    edit(
+        &mut s,
+        SET_BOARD_SETUP,
+        json!({"board":board,"setup":setup,
+        "reference_intent":{"plane_defaults":[{"layer":layers[2],"net":nets[1]}]}}),
+    );
+    let both = encode_documents(s.snapshot().unwrap()).unwrap();
+    let both_board: Value = serde_json::from_slice(&both[&path]).unwrap();
+    assert_eq!(both_board["format"], "pcbcraft-board/83", "reference intent outranks the island limit");
+    assert_eq!(both_board["zones"][0]["options"]["min_unconnected_island_area_nm2"], json!(250_000), "the island record survives");
+
+    let reopened = decode_documents(&both).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), both, "the combined board reopens byte-identically");
+
+    let setup = json!(reopened.board_setup().unwrap());
+    edit(&mut s, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"reference_intent":{}}));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), island_only, "clearing intent restores the island-only bytes");
+}
+
 /// The sticky pad-override compatibility marker survives behind the reference headers: the
 /// /73 write carries it explicitly, the reopen restores it, and clearing the intent returns
 /// the exact /60 bytes instead of falling to /59.
@@ -548,7 +589,7 @@ fn pad_override_marker_survives_the_reference_headers() {
     );
     let intent = encode_documents(s.snapshot().unwrap()).unwrap();
     let intent_board: Value = serde_json::from_slice(&intent[&path]).unwrap();
-    assert_eq!(intent_board["format"], "pcbcraft-board/73");
+    assert_eq!(intent_board["format"], "pcbcraft-board/83");
     assert_eq!(intent_board["pad_override_format"], true, "the marker ships as an explicit record");
 
     let reopened = decode_documents(&intent).unwrap();
@@ -685,7 +726,7 @@ fn surviving_uuid_requires_explicit_per_binding_reaffirmation() {
     assert_eq!(pair(s.project().unwrap()), (Ready, Split));
     let acknowledged = encode_documents(s.snapshot().unwrap()).unwrap();
     let native: Value = serde_json::from_slice(&acknowledged[&board_path]).unwrap();
-    assert_eq!(native["format"], "pcbcraft-board/74");
+    assert_eq!(native["format"], "pcbcraft-board/84");
     let expected = descendant_only_digest(net, &[child]);
     assert_eq!(native["reference_intent"]["reviewed_lineage"], json!([{"binding":default,"branch_fingerprint":expected}]));
     let reopened = decode_documents(&acknowledged).unwrap();
@@ -732,7 +773,7 @@ fn surviving_uuid_requires_explicit_per_binding_reaffirmation() {
     // Exercise the historical wire format in the decoder, not a hand-edit in a product workflow.
     let raw = std::str::from_utf8(&acknowledged[&board_path]).unwrap();
     let historical =
-        raw.replace("pcbcraft-board/74", "pcbcraft-board/73").replace(&format!(r#""branch_fingerprint":"{expected}""#), r#""splits_seen":1"#);
+        raw.replace("pcbcraft-board/84", "pcbcraft-board/83").replace(&format!(r#""branch_fingerprint":"{expected}""#), r#""splits_seen":1"#);
     assert_ne!(raw, historical);
     let mut old_docs = acknowledged.clone();
     old_docs.insert(board_path.clone(), historical.into_bytes());
@@ -789,9 +830,9 @@ fn surviving_uuid_requires_explicit_per_binding_reaffirmation() {
     malformed.insert(board_path.clone(), serde_json::to_vec(&invalid).unwrap());
     assert!(decode_documents(&malformed).unwrap_err().contains("well-formed review rows"));
     invalid["reference_intent"]["reviewed_lineage"][0].as_object_mut().unwrap().remove("splits_seen");
-    invalid["format"] = json!("pcbcraft-board/73");
+    invalid["format"] = json!("pcbcraft-board/83");
     malformed.insert(board_path, serde_json::to_vec(&invalid).unwrap());
-    assert!(decode_documents(&malformed).unwrap_err().contains("exact reference review requires board format 74"));
+    assert!(decode_documents(&malformed).unwrap_err().contains("exact reference review requires board format 84"));
 }
 
 /// Derive the fixture's direct branches without the production fingerprint or its traversal.

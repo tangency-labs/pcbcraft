@@ -2,6 +2,22 @@
 
 PCBCraft's own code is MIT OR Apache-2.0. This file lists what came from elsewhere. Add to it in the same PR whenever you bring something in: source, revision, license, and what changed.
 
+## Centralized keyboard shortcut registry
+
+The non-UI keymap core in `crates/app/src/keymap.rs` (sparse override model,
+`MAX_KEYS` cap, canonical chord parsing and formatting, Windows AltGr
+normalization, workspace-scoped conflict rules, reserved-key guards, binding
+mutations, and sparse JSON persistence) is ported from
+[SolidCraft](https://github.com/tangency-labs/solidcraft)
+(`crates/ui-egui/src/keymap.rs`) at commit
+`7cfef2ea6af42414ab48dc1e182523439ec364c3` (Copyright (c) 2026 SolidCraft
+contributors, MIT OR Apache-2.0), using the already-pinned `solidcraft-ui-kit`
+`chord_label` formatter (`de3c68956eebed3aa0ac0ba26e91492fa6adaea8`). PCBCraft
+adapts the scopes to `Everywhere`, `Schematic`, `Board`, and `LibraryEditor`,
+supplies its own shortcut catalog and `pcbcraft.shortcuts` storage key, omits
+SolidCraft's CAD keyboard profiles, profile import/export, and interactive
+recorder UI, and copies no `LICENSE-BRAND` artwork or SVGs.
+
 ## Blacksmith sponsorship banner
 
 The README uses the unmodified [Blacksmith sponsorship banner from SolidCraft](https://github.com/tangency-labs/solidcraft/blob/66951921a15d8b184251416b96c3262ae7c2c133/docs/sponsors/blacksmith-ci-powered.png).
@@ -2022,6 +2038,19 @@ validation are original PCBcraft work under MIT OR Apache-2.0. No external routi
 implementation, dependency or saved-format change was introduced.
 
 ## Board substrate preview
+
+The saved-model Parts Library preview reuses the existing qualified STEP reader
+and SolidCore display mesher (`solidcore-step` and `solidcore-tess`) at revision
+`f8c2d0d9db0c64e53e885526fed3247143da1c09` (Apache-2.0). It uses the SolidCraft
+camera and GPU viewport at revision `de3c68956eebed3aa0ac0ba26e91492fa6adaea8`
+(MIT OR Apache-2.0).
+The pane-local GPU callback is extracted from PCBcraft's existing board preview;
+asset verification, worker lifecycle and source-frame conversion are original
+PCBcraft work. Header controls use existing Craft chrome buttons and tokens.
+The toolkit has no library-asset loader; that read-only boundary belongs to
+PCBcraft storage. Regression STEP assets are the repository's original,
+script-generated geometry fixtures. No dependency, external model asset,
+EDA implementation source or saved format was added.
 
 The desktop 3D render workspace uses the SolidCraft camera, shaded GPU
 viewport and egui background painter at

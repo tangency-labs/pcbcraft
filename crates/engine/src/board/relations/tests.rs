@@ -362,7 +362,7 @@ fn a_format_p1_clipboard_and_driving_row_reader() {
     let mut doc = docs.clone();
     doc.insert(path.clone(), serde_json::to_vec(&changed).unwrap());
     let untouched = doc.clone();
-    assert!(decode_documents(&doc).unwrap_err().contains("reference-only reader"));
+    assert!(decode_documents(&doc).unwrap_err().contains("format 80"));
     assert_eq!(doc, untouched);
     s.open_snapshot(decode_documents(&docs).unwrap());
     run(&mut s, EDIT, json!({"id":id,"edit":{"suppressed":true}})).unwrap();
@@ -1851,8 +1851,9 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 }
 
 /// Check that existing contracts differ from the retained base only in the compatibility
-/// cases below. The fixture starts at the `076617f63e8d` pre-relations snapshot and includes
-/// the API version 2 update and `annotate.preview.options`.
+/// cases below, including the additive `segment_widths_nm` guard on `pcb.add_tracks`. The
+/// fixture starts at the `076617f63e8d` pre-relations snapshot and includes the API version 2
+/// update and `annotate.preview.options`. The zone layer selectors (#1062) raise the version to 3.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
     use sha2::{Digest, Sha256};
@@ -1876,11 +1877,28 @@ fn a_eco_compat_exact_base_command_contracts() {
     }
     let changes = crate::command_api::compare_snapshots(&base, &current).unwrap();
     assert!(!changes.is_empty());
-    assert_eq!(base["command_api_version"], current["command_api_version"]);
+    // The zone layer selectors (#1062) raised the API version from the retained base's 2.
+    assert_eq!((base["command_api_version"].as_u64(), current["command_api_version"].as_u64()), (Some(2), Some(3)));
     for (name, prior) in base["commands"].as_object().unwrap() {
         let mut now = current["commands"][name].clone();
+        if name.as_str() == crate::ADD_TRACKS {
+            let params = now["params"].as_object_mut().unwrap();
+            assert!(params["properties"].as_object_mut().unwrap().remove("segment_widths_nm").is_some());
+            assert!(params.remove("if").is_some());
+            assert!(params.remove("then").is_some());
+        }
         let props = now["params"]["properties"].as_object_mut().unwrap();
         match name.as_str() {
+            // Composed pin-number column list and optional separator (#916).
+            crate::library::sources::PREVIEW_PIN_TABLE => {
+                let mapping = props["mapping"]["properties"].as_object_mut().unwrap();
+                assert_eq!(mapping.remove("number_separator"), Some(json!({"type": "string", "maxLength": 8})));
+                let col = json!({"type": "integer", "minimum": 0, "maximum": 63});
+                assert_eq!(
+                    mapping.insert("number".into(), col.clone()),
+                    Some(json!({"oneOf": [col.clone(), {"type": "array", "minItems": 1, "maxItems": 8, "items": col}]}))
+                );
+            }
             crate::library::check::CHECK => {
                 // The optional mixed-contact warning (#968) adds one severity override. Only that
                 // rule is removed, so any other change to the check's contract still shows as drift.
@@ -1909,6 +1927,12 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             crate::board::rules::SET_RULES => {
                 assert!(props.remove("hole_spacing").is_some());
+            }
+            board::fabrication::EXPORT_FABRICATION => {
+                assert!(props.remove("recipe").is_some());
+                let params = now["params"].as_object_mut().unwrap();
+                assert_eq!(params.remove("if"), Some(json!({"required": ["recipe"]})));
+                assert_eq!(params.remove("then"), Some(json!({"properties": {"configuration": {"type": "null"}}})));
             }
             // Optional solder mask entries added to the shared stackup schema (#907). Reference
             // intent ships as optional ECO inputs on the two setup commands.
@@ -1956,6 +1980,38 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::net_labels::ADD | crate::net_labels::SET => {
                 let shape = json!({"enum": ["input", "output", "bidirectional", "tri_state", "passive", null]});
                 assert_eq!(props.remove("shape"), Some(shape), "{name}");
+            }
+            // Optional part-instance scope (#45): a unique list of part IDs; nothing else changes.
+            crate::annotation::PREVIEW => {
+                let parts = json!({"type":"array","minItems":1,"maxItems":4096,"uniqueItems":true,"items":{"type":"string","pattern":"^component-[1-9][0-9]*$"}});
+                assert_eq!(props.remove("part_instances"), Some(parts), "{name}");
+            }
+            // Optional percent text for the standard tolerance requirement (#889).
+            crate::part_instances::SET_FIELDS => {
+                let row = props["edits"]["items"]["properties"].as_object_mut().unwrap();
+                assert_eq!(row.remove("tolerance"), Some(json!({"type": "string", "maxLength": 2048})));
+            }
+            // Optional copper layer list of a zone on several layers (#1062). Creation takes
+            // exactly one of `layer` or `layers`, so `layer` is no longer required there; editing
+            // takes at most one. These selectors are the command API version 3 break; nothing
+            // else changed. The shared zone options also add the optional minimum width (#855) and
+            // unconnected-island area limit (#1108).
+            board::zones::ADD_ZONE | board::zones::SET_ZONE => {
+                let options = props["options"]["properties"].as_object_mut().unwrap();
+                assert!(options.remove("min_width_nm").is_some());
+                let limit = json!({"type": "integer", "minimum": 0, "maximum": board::zones::MAX_ISLAND_AREA_NM2});
+                assert_eq!(options.remove("min_unconnected_island_area_nm2"), Some(limit), "{name}");
+                let layers = json!({"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":crate::non_nil_uuid_schema()});
+                assert_eq!(props.remove("layers"), Some(layers), "{name}");
+                let params = now["params"].as_object_mut().unwrap();
+                if name == board::zones::ADD_ZONE {
+                    assert_eq!(params.remove("oneOf"), Some(json!([{"required":["layer"]}, {"required":["layers"]}])));
+                    let required = params["required"].as_array_mut().unwrap();
+                    assert_eq!(*required, [json!("expected_revision"), json!("points")]);
+                    *required = vec![json!("expected_revision"), json!("layer"), json!("points")];
+                } else {
+                    assert_eq!(params.remove("not"), Some(json!({"required":["layer","layers"]})));
+                }
             }
             _ => {}
         }

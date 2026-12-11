@@ -99,7 +99,7 @@ impl PlaneZonePlan {
         ];
         zones::validate_outline(&points).map_err(CommandError::InvalidParams)?;
         let plan = Self { layer, net, points, options, existing_zone: None };
-        let on_layer = view.zones().iter().filter(|zone| zone.layer == layer);
+        let on_layer = view.zones().iter().filter(|zone| zone.layers.contains(&layer));
         let coincident = on_layer.clone().filter(|zone| plan.same_envelope(zone));
         let exact = coincident.clone().filter(|zone| zone.options == plan.options).map(|zone| zone.id).min();
         if exact.is_none()
@@ -138,7 +138,7 @@ impl PlaneZonePlan {
     /// A simple four-corner zone with exactly these points is the same rectangle regardless of
     /// first point or winding. Holes mean a distinct authored region, not a coincident envelope.
     fn same_envelope(&self, zone: &Zone) -> bool {
-        zone.layer == self.layer
+        zone.layers.contains(&self.layer)
             && zone.net == self.net
             && zone.holes.is_empty()
             && zone.points.len() == self.points.len()
@@ -218,7 +218,7 @@ impl Session {
             Some(id) => id,
             None => self.add_zone_to_candidate(
                 self.open_project()?.clone(),
-                ZoneDraft { layer: plan.layer, net: plan.net, points: plan.points.into(), holes: Vec::new(), options: plan.options },
+                ZoneDraft { layers: vec![plan.layer], net: plan.net, points: plan.points.into(), holes: Vec::new(), options: plan.options },
             )?,
         };
         let target = BoardTarget { project: review.project, board: review.board };

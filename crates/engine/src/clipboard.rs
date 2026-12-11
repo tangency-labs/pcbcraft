@@ -399,7 +399,8 @@ impl Fragment {
 
     /// A hierarchy paste shares the remap across sheets so a multi-unit part is copied once.
     /// Enforces project-wide symbol and wire caps alongside per-sheet net-label and text limits
-    /// on the addressed destination sheet, returning `CapExceeded` before mutating state.
+    /// on the addressed destination sheet, returning `CapExceeded` before mutating state. The
+    /// error names the first limit exceeded, its scope, the present count and the pasted count.
     /// Report whether this placement inserted any locked owners, excluding reused owners.
     fn placed_with_parts(
         &self,
@@ -413,12 +414,22 @@ impl Fragment {
             return Err(invalid("flat fragments have no child sheets to relocate"));
         }
 
-        if destination.all_symbols().count() + self.project.all_symbols().count() > crate::schematic::MAX_SYMBOLS
-            || destination.sheets.iter().map(|s| s.wires.len()).sum::<usize>() + self.project.wires().len() > crate::schematic::wiring::MAX_WIRES
-            || destination.net_labels().len() + self.project.net_labels().len() > crate::net_labels::MAX_LABELS
-            || destination.texts().len() + self.project.texts().len() > crate::sheet_text::MAX_TEXTS
-        {
-            return Err(CommandError::CapExceeded("pasted objects exceed project limits".into()));
+        let limits = [
+            ("symbols", "project", destination.all_symbols().count(), self.project.all_symbols().count(), crate::schematic::MAX_SYMBOLS),
+            (
+                "wires",
+                "project",
+                destination.sheets.iter().map(|s| s.wires.len()).sum::<usize>(),
+                self.project.wires().len(),
+                crate::schematic::wiring::MAX_WIRES,
+            ),
+            ("named labels", "sheet", destination.net_labels().len(), self.project.net_labels().len(), crate::net_labels::MAX_LABELS),
+            ("text notes", "sheet", destination.texts().len(), self.project.texts().len(), crate::sheet_text::MAX_TEXTS),
+        ];
+        if let Some((items, scope, present, added, max)) = limits.into_iter().find(|&(_, _, present, added, max)| present + added > max) {
+            return Err(CommandError::CapExceeded(format!(
+                "paste exceeds the limit of {max} {items} per {scope}: the {scope} has {present} and the paste adds {added}"
+            )));
         }
         if options.net_name_suffix.len() > 200 || options.net_name_suffix.chars().any(char::is_control) {
             return Err(invalid("invalid net-name suffix"));

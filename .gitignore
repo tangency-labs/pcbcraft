@@ -16,3 +16,6 @@ vendor/*/target
 /pkg/
 /src/
 /*.pkg.tar.*
+
+# Local output of the CI Rust cache action.
+/.ci-rust-cache/

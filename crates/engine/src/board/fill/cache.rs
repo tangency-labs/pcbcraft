@@ -8,6 +8,14 @@ use std::sync::{
 
 pub(super) type Slot = Arc<OnceLock<Result<Arc<Fill>, String>>>;
 
+/// Derived copper-pour state frozen at one instant so a captured run cannot observe
+/// subsequent live repours, completions or removals on the shared session cache.
+#[derive(Clone, Debug)]
+pub(crate) enum CapturedZoneFill {
+    Disabled,
+    Enabled(Option<Result<Arc<Fill>, String>>),
+}
+
 /// Identity of captured fill work, without retaining material or an obsolete slot.
 #[derive(Clone, Debug)]
 pub(crate) struct SlotStamp {
@@ -137,6 +145,16 @@ impl BoardView<'_> {
         cache.current_result(self.project()).cloned()
     }
 
+    /// Snapshot derived pour state under one lock acquisition for immutable consumers.
+    pub(crate) fn capture_zone_fill(self) -> CapturedZoneFill {
+        let cache = self.project().board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.suppressed {
+            CapturedZoneFill::Disabled
+        } else {
+            CapturedZoneFill::Enabled(cache.matches(self.project()).then(|| cache.slot.get().cloned()).flatten())
+        }
+    }
+
     /// Observe explicit pour/unfill authority and current fill together, without starting work
     /// or waiting for a worker. Ready material is stamped only for this exact source slot.
     pub(crate) fn observe_zone_fill(self) -> (Arc<()>, Observation) {
@@ -253,7 +271,8 @@ impl Session {
             Observation::Pending => (serde_json::json!({"state":"pending"}), None),
             Observation::Failed { message, .. } => (serde_json::json!({"state":"unavailable","message":message}), None),
             Observation::Ready { fill, .. } => {
-                let report = serde_json::json!({"state":"ready","zones":fill.zones.iter().map(|z|serde_json::json!({"id":z.id,"net":z.net,"layer":z.layer,"islands":z.islands.len(),"dropped":z.dropped,"removed":z.removed})).collect::<Vec<_>>(),"problems":fill.problems});
+                let zones = fill.zones.iter().map(|z| zone_report(z, view.zones().iter().find(|authored| authored.id == z.id))).collect::<Vec<_>>();
+                let report = serde_json::json!({"state":"ready","zones":zones,"problems":fill.problems});
                 (report, Some(fill))
             }
         };
@@ -385,4 +404,21 @@ impl FillJob {
     pub fn take_result(&mut self) -> Result<Option<Arc<Fill>>, String> {
         self.output.take().transpose()
     }
+}
+
+/// One zone's row of a ready fill report: retained island count and removals, plus a
+/// `warnings` list of `{reason, message}` for valid but probably unintended settings of the
+/// authored zone. The list is omitted when empty, so zones without advice report as before.
+fn zone_report(fill: &ZoneFill, authored: Option<&super::super::zones::Zone>) -> serde_json::Value {
+    let mut row = serde_json::json!({"id":fill.id,"net":fill.net,"layer":fill.layer,"islands":fill.islands.len(),"dropped":fill.dropped,"removed":fill.removed});
+    let warnings: Vec<_> = authored
+        .map(|zone| zone.options.warnings())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|warning| serde_json::json!({"reason":warning,"message":warning.message()}))
+        .collect();
+    if !warnings.is_empty() {
+        row["warnings"] = serde_json::json!(warnings);
+    }
+    row
 }

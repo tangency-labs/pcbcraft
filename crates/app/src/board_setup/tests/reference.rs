@@ -337,7 +337,10 @@ fn named_plane_review_is_read_only_and_creation_matches_the_command() {
     assert_eq!(board.reference_intent().plane_default(f.layers[1]), Some(f.ground));
     let [zone] = board.zones() else { panic!("one ordinary authored zone expected") };
     let peer_zone = &peer.project().unwrap().boards().next().unwrap().zones()[0];
-    assert_eq!((&zone.points, &zone.options, zone.layer, zone.net), (&peer_zone.points, &peer_zone.options, peer_zone.layer, peer_zone.net));
+    assert_eq!(
+        (&zone.points, &zone.options, zone.layers.as_slice(), zone.net),
+        (&peer_zone.points, &peer_zone.options, peer_zone.layers.as_slice(), peer_zone.net)
+    );
     assert_eq!(zone.points.as_slice(), &expected.plan.points);
     let zone = zone.id;
     named(&mut h, &preview);
@@ -379,6 +382,8 @@ fn named_plane_generation_reviews_nondefault_ordinary_options() {
     let options = Options {
         priority: 19,
         connection: Connection::Solid,
+        min_unconnected_island_area_nm2: 0,
+        min_width_nm: 0,
         remove_unconnected_islands: true,
         clearance_nm: Some(350_001),
         thermal_gap_nm: 508_000,
@@ -471,11 +476,14 @@ fn named_plane_generation_reviews_nondefault_ordinary_options() {
     assert_eq!(session.revision(), revision + 1);
     let board = session.project().unwrap().boards().next().unwrap();
     let [zone] = board.zones() else { panic!("one ordinary zone expected") };
-    assert_eq!((zone.layer, zone.net, zone.points.as_slice(), &zone.options), (layer, f.ground, expected.plan.points.as_slice(), &options));
+    assert_eq!(
+        (zone.layers.as_slice(), zone.net, zone.points.as_slice(), &zone.options),
+        (&[layer][..], f.ground, expected.plan.points.as_slice(), &options)
+    );
     let peer_zone = &peer.project().unwrap().boards().next().unwrap().zones()[0];
     assert_eq!(
-        (&zone.points, &zone.holes, &zone.options, zone.layer, zone.net),
-        (&peer_zone.points, &peer_zone.holes, &peer_zone.options, peer_zone.layer, peer_zone.net)
+        (&zone.points, &zone.holes, &zone.options, zone.layers.as_slice(), zone.net),
+        (&peer_zone.points, &peer_zone.holes, &peer_zone.options, peer_zone.layers.as_slice(), peer_zone.net)
     );
     let id = zone.id;
     let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();

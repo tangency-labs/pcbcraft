@@ -86,7 +86,7 @@ fn reviewed_replay_uses_ordinary_fill_history_and_native_reopen() {
     let saved = s.snapshot().unwrap();
     let saved_bytes = encode_documents(saved.clone()).unwrap();
     let zone = &view(&s).zones()[0];
-    assert_eq!((zone.id, zone.net, zone.layer), (committed.zone, net, layer));
+    assert_eq!((zone.id, zone.net, zone.layers.as_slice()), (committed.zone, net, &[layer][..]));
     assert_eq!(zone.points, review.plan.points);
     assert_eq!(zone.options, options);
     assert!(zone.holes.is_empty());
@@ -207,7 +207,7 @@ fn expanding_stock_does_not_resize_generated_plane() {
     let change = accept(&mut s, args, &review);
     assert!(change.created);
     let original = view(&s).zones()[0].clone();
-    assert_eq!((original.id, original.net, original.layer), (change.zone, net, layer));
+    assert_eq!((original.id, original.net, original.layers.as_slice()), (change.zone, net, &[layer][..]));
     assert_eq!(original.points, STOCK.map(|[x_nm, y_nm]| Point { x_nm, y_nm }));
 
     let pour = |s: &mut Session| {
