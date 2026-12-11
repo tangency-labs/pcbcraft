@@ -194,7 +194,14 @@ does not determine that budget. A failed fill names the zone and says what the
 geometry kernel refused: a result with more boundary segments than one profile
 may hold, or a boundary loop that does not close, with the gap's size in
 nanometres and its position in millimetres. A combined clearance cut that leaves such a gap is
-retried one cut at a time before the fill is reported unavailable.
+retried one cut at a time before the fill is reported unavailable. When clearance
+boundaries touch or nearly touch, for example a via's clearance exactly tangent to a
+pad's, and the kernel cannot relate them, the fill retries with every clearance cut
+grown by 20 nm, then by 100 nm. The retried fill keeps at least the requested
+clearance and lies at most 100 nm further from the copper. Retrying stops at the
+first attempt that succeeds. The fill is reported unavailable when both retries
+fail, when the kernel refuses to grow a cut, or when a retry fails with a
+different error; that error is reported with the original refusal.
 
 Native calculation uses the bounded snapshot worker pool. Browser fill and
 analytic zone checking use disposable same-build Web Workers, with cancellation,
