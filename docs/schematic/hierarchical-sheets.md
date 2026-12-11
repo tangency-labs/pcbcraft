@@ -20,7 +20,10 @@ Its **Across sheets** section lists every net that reaches more than one sheet:
 each sheet's page number and name, and the links that carry the net across sheets
 there (global label, power symbol, hierarchical label, sheet pin, or a shared
 terminal of a part whose units sit on several sheets). The active sheet is highlighted, and the search box
-also matches sheet names. The list is read-only and follows edits, Undo and
+also matches sheet names. Click a sheet row to show that sheet in the same pane
+with the net highlighted, so from the root you can follow a global label shared
+by child sheets without opening each child first. A global label row is derived
+connectivity, listed apart from authored sheet pins; nothing is added or renamed. The list is read-only and follows edits, Undo and
 reopening. Matching local names alone do not join sheets. The overview omits
 nets that stay on one sheet.
 Agents read the same list with `nets.sheet_overview`. Each entry names a sheet
@@ -34,6 +37,27 @@ pins occupy the left edge; output and tri-state pins occupy the right. Direction
 does not yet enforce electrical rules. Up to 64 labels fit on a sheet, with stable
 slots so removing one does not move neighboring pins.
 
+Click a sheet pin, on its stub or its name, to select it; a click on the pin's end,
+or just outside the outline beside it, starts a wire as it does at a symbol pin.
+Drag a sheet pin from its stub or name, or select or hover it and press **M** (or
+**G**, or **Move** in the ribbon or its context menu) and then click, to move it
+along the outline. The pin snaps to the nearest grid point on the nearest edge, so
+it slides along an edge and jumps to another one as the pointer crosses over;
+a drop at a corner lands on the nearest grid point beside it, a point held by
+another pin is refused, and `schematic.move_sheet_pin` refuses a corner. Attached wires stretch with
+it, and **Esc** cancels. A moved pin keeps its place through renames, direction
+changes, other labels coming and going, sheet moves and resizes. A resize keeps
+at least one grid step between a moved pin and the corner past it, so a pin never
+lands on a corner; a corner handle stops there and `schematic.resize_sheet`
+refuses a smaller box. A pin that already sits closer than one grid step to a corner
+keeps that smaller clearance, and a pin already on a corner stays there, so a resize
+never forces a box to grow. Pins that were never moved keep the automatic
+layout above and skip a slot a moved pin holds. Agents use
+`schematic.move_sheet_pin` with the sheet symbol `id`, the pin's `label-N` and a
+point on the outline within half a grid step of a grid point away from its corners
+(corners and points beyond that tolerance are refused); `inspect_editor` reports a selected pin as the view's
+`selected_hierarchy` `{"kind":"sheet_pin","id":"label-N"}`.
+
 The sheet name sits above its outline. Drag either the body or name to move the
 sheet, preserving the initial grab offset. Click to select it, then drag any of
 its four corner handles to resize; the opposite corner stays fixed and the
@@ -41,6 +65,8 @@ minimum size leaves room for its pins. Attached wires follow both movement and
 resizing. A gesture commits on release as one undo step; **Esc**, a secondary
 click, focus loss or dropping outside the canvas cancels it.
 
+Drag a hierarchical label from anywhere but its anchor to move it, as a net label; the
+release places it as one undo step, and a drag from its anchor starts a wire.
 **M** while hovering or **Move** in the context menu also picks up a label or
 sheet symbol; click its new position or press **Esc** to cancel. Attached routes
 retain their endpoint identities. A sheet symbol's **Rename Sheet…** action renames the

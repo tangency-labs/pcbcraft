@@ -1,7 +1,7 @@
 //! Recoverable publication of the independently diffable project documents.
 
 use pcbcraft_engine::persistence::{
-    Documents, ENTRY_POINT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, decode_documents, is_document_path,
+    Documents, ENTRY_POINT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, decode_documents, is_document_path, project_owns_variants,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -379,7 +379,8 @@ fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>)
         if current != before && current != after {
             return Err(format!("{relative} changed during recovery; publication stopped."));
         }
-        let removed_owned_leaf = after.is_none() && (relative.ends_with("/board.json") || relative.ends_with("/instances.json"));
+        let removed_owned_leaf =
+            after.is_none() && (relative.ends_with("/board.json") || relative.ends_with("/instances.json") || relative.starts_with("variants/"));
         if current != after {
             if let Some(bytes) = after {
                 let temporary = format!("publication-{index}.tmp");
@@ -506,10 +507,14 @@ fn read_documents_at(root: &Path, recovering: bool, entry_point: &str) -> Result
     {
         documents.insert(path, bytes);
     }
-    for name in ["sheets", "library", "assets"] {
+    // Only a variant entry point owns this namespace. Read its direct variant documents so
+    // decode can identify missing or unregistered documents. Older projects may use the path
+    // for unrelated data or for their registered board layout.
+    let variant_folder = documents.get(entry_point).filter(|entry| project_owns_variants(entry)).map(|_| "variants");
+    for name in ["sheets", "library", "assets"].into_iter().chain(variant_folder) {
         let path = root.join(name);
         match fs::symlink_metadata(&path) {
-            Ok(_) => scan(root, &path, &mut documents, 0, multiplier, &mut entries)?,
+            Ok(_) => scan(root, &path, &mut documents, 0, name != "variants", multiplier, &mut entries)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(error(e)),
         }
@@ -522,7 +527,15 @@ fn read_documents_at(root: &Path, recovering: bool, entry_point: &str) -> Result
 
 /// Walk bounded owned subdirectories, leaving ordinary OS metadata untouched and refusing
 /// every other unexpected file before reading it. Ignored files still count toward the scan bound.
-fn scan(root: &Path, directory: &Path, documents: &mut Documents, depth: usize, multiplier: usize, entries: &mut usize) -> Result<(), String> {
+fn scan(
+    root: &Path,
+    directory: &Path,
+    documents: &mut Documents,
+    depth: usize,
+    descend: bool,
+    multiplier: usize,
+    entries: &mut usize,
+) -> Result<(), String> {
     regular_directory(directory)?;
     if depth > 3 {
         return Err(format!("{}: unexpected project directory", directory.display()));
@@ -535,11 +548,17 @@ fn scan(root: &Path, directory: &Path, documents: &mut Documents, depth: usize, 
         let path = entry.map_err(error)?.path();
         let metadata = fs::symlink_metadata(&path).map_err(error)?;
         if metadata.is_dir() {
-            scan(root, &path, documents, depth + 1, multiplier, entries)?;
+            if descend {
+                scan(root, &path, documents, depth + 1, true, multiplier, entries)?;
+            }
             continue;
         }
         let relative = path.strip_prefix(root).map_err(error)?.to_str().ok_or("Invalid document filename")?.replace(std::path::MAIN_SEPARATOR, "/");
         if metadata.is_file() && matches!(path.file_name().and_then(|name| name.to_str()), Some(".DS_Store" | "Thumbs.db" | "desktop.ini")) {
+            continue;
+        }
+        // A file directly in `variants` that is not a variant document belongs to the user.
+        if !descend && !is_document_path(&relative) {
             continue;
         }
         if !is_document_path(&relative) || !metadata.is_file() {

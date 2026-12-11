@@ -36,10 +36,10 @@ both PCB Layout and the 3D viewer for that layer.
 
 | Step | What works | Where |
 | --- | --- | --- |
-| Set up | Copper count, stackup and materials, silkscreen settings | Layout › Board › Board setup |
+| Set up | Copper count, stackup and materials, silkscreen settings | Layout › Board › Setup |
 | Place | Assign packages, place, move (M or drag), rotate (R), flip to the bottom side (F), exact X/Y/rotation/side in Properties, align and distribute | Layout › Place / Modify, Properties |
-| Draw | Active-layer lines and rectangle outlines: conductive copper segments or non-copper graphics with physical strokes; Board Outline vertex, segment and whole-shape edits | Draw |
-| Route | Tracks with an explicit width and clearance-aware 45° walkaround. Stable snapping to pads, track ends and vias. Through vias with V or PgUp/PgDn mid-route, plus standalone vias | Layout › Route |
+| Draw | Active-layer lines and rectangle outlines: conductive copper segments or non-copper graphics with physical strokes; Board Outline vertex, segment, whole-shape and corner chamfer edits | Draw |
+| Route | Tracks with an explicit width and clearance-aware 45° walkaround, **Shift+Left Click** or **Place next section** (with dimmed-tail preview while holding **Shift** or hovering the button, and **Ctrl+Shift+Click** for off-grid placement) to commit only the first previewed leg. Stable snapping to pads, track ends and vias. Through vias with V or PgUp/PgDn mid-route, plus standalone vias | Layout › Route |
 | Modify | Click, box and U (connected) selection. Selection filters for tracks and vias. M and selection moves, held track drags and D with the [active router policy](pcb/route-planning.md#track-shove), width and via size in Properties, per-track/via locks, Delete | Layout › Modify, Properties |
 | Inspect | Net highlight (`), ruler (Ctrl+Shift+M), DRC with canvas markers, [DC voltage drop](pcb/voltage-drop.md#check-a-routed-net-in-pcb-layout) for a selected track's network, board summary when nothing is selected | Analyze, Properties |
 | Output | Gerber X2 copper with net and pin attributes, mask, paste, silkscreen and outline layers, plus separate [Excellon drill files](manufacturing/drill-files.md#fabrication-drill-files) in one archive | Manufacture › Fabrication › Output Setup |
@@ -53,8 +53,17 @@ directly.
 
 For closed Board Outline graphics, select an edge, then drag the edge to move
 that side parallel to itself. Drag inside the selected outline to move the whole
-shape or drag a corner to reshape it. Right-click a selected edge or corner to
-add or remove a vertex. The [zone editing guide](pcb/copper-zone-outlines.md#drawing-and-editing)
+shape or drag a corner to reshape it. Right-click a selected edge to add a
+vertex or choose **Chamfer corners…**, or right-click a selected corner to
+remove a vertex or choose **Chamfer corner…** / **Chamfer all corners…**.
+You can also chamfer selected corners or the whole outline from **Draw → Corners →
+Chamfer** or **Properties → Chamfer corners…**. Enter the chamfer distance in the
+board's display units (remembered for the next use), review the live preview on
+the canvas and in the dialog, and apply the chamfer as one undo step. The command
+refuses without changing the board—and names the offending corner—when the
+distance does not fit an adjoining edge, two chamfers on one edge would overlap,
+a selected corner is not between two straight edges, or the outline is not a
+closed chain. The [zone editing guide](pcb/copper-zone-outlines.md#drawing-and-editing)
 describes the shared axis alignment and vertex controls.
 
 Copper connectivity is derived from overlap on shared layers. Track edits and
@@ -211,9 +220,26 @@ use the open board geometry, including edits before Save.
 - <a name="unroute-one-connection"></a>[Unroute one connection](pcb/unroute.md)
 - <a name="set-pitch-distribution"></a>[Set-pitch distribution](pcb/set-pitch-distribution.md)
 - <a name="align-to-a-reference-footprint"></a>[Align to a reference footprint](pcb/align-to-reference-footprint.md)
+- <a name="match-repeated-blocks"></a>[Match repeated blocks](pcb/match-repeated-blocks.md)
+- <a name="tidy-reference-text"></a>[Tidy reference text](pcb/tidy-reference-text.md)
 - <a name="placed-footprint-locks"></a>[Placed-footprint locks](pcb/locks.md#placed-footprint-locks) and
   <a name="fixed-tracks-and-vias"></a>[fixed tracks and vias](pcb/locks.md#fixed-tracks-and-vias)
 - <a name="fabrication-drill-files"></a>[Fabrication drill files](manufacturing/drill-files.md)
+- [Circular copper records, transforms and clipboard](pcb/circular-copper-records.md)
+
+## Place a via array
+
+Through headless or live MCP, `pcb.add_via_array` places a row or ring of new
+standalone plated through vias in one undo step. Give the first center and a signed `step` vector
+for a row, or give the circle center and `radius_nm` for a ring. Both use
+`origin`, `count`, `via_diameter_nm`, `via_drill_nm`, and `expected_revision`.
+For a 20 mm diameter ring use `radius_nm: 10000000`. The first circular position
+is on +X and the array advances toward +Y. Non-cardinal coordinates round to the
+nearest integer nanometer, with half ties away from zero.
+
+The array follows the normal copper contact rules. It is refused as a whole for
+out-of-range or coincident centers, a new short, or exceeding the board limit of
+16,384 vias. This command creates vias, not footprints or schematic part instances.
 
 ## Format changes at a glance
 
@@ -223,13 +249,14 @@ use the open board geometry, including edits before Save.
 | 2. Board rules (implemented) | board/59 | Board-scoped rule records |
 | 2. Net classes (implemented) | project/20 for definitions; project/21 with bindings; instances/3 for board-owned bindings | Project class definitions and assignments to persistent net IDs; consumers add no saved vocabulary |
 | 3. Clearance while routing | none | — |
-| 4. Zones | board/59 | Zone outlines and connection-removal settings; fills are not stored |
+| 4. Zones | board/59; board/69 with a zone minimum width; board/70 with a zone on several copper layers; board/73 with an unconnected-island area limit; board/81 with a multi-layer zone and that limit; board/82 with that limit and a minimum width or driving dimension | Zone outlines and island-removal settings; fills are not stored |
 | 5. Push-and-shove | none | — |
 | Placed-footprint lock metadata | [board/59](formats/native-project-storage.md#placed-footprint-lock-metadata) | Optional placement lock flags |
 | Named layer groups | [board/59](formats/native-project-storage.md#named-layer-groups) | Authored named groups |
 
-Current saves use board/59 even when no zone uses connection-based island
-removal. Board/43 and earlier supported boards load with the option off and
+Board/59 is the baseline for these records: it is used even when no zone uses
+connection-based island removal, and a zone with a nonzero
+`min_unconnected_island_area_nm2` needs board/73 (board/81 when the board also has a multi-layer zone, board/82 when a zone also sets a minimum width or a placement dimension is driving). Board/43 and earlier supported boards load with the option off and
 adopt board/59 on Save. Subsequent no-op saves preserve current bytes. See the
 [native board format](formats/native-project-storage.md#current-board-records).
 

@@ -27,6 +27,7 @@ while **Edit copy** authors a separate library definition.
 
 | Record | Format | Machine-readable schema |
 | --- | --- | --- |
+| Generic part definition with a package 3D model binding | `pcbcraft-part/7` | [part-v7.schema.json](../schemas/part-v7.schema.json) |
 | Current generic part definition | `pcbcraft-part/6` | [part-v6.schema.json](../schemas/part-v6.schema.json) |
 | Historical part definition with descriptive metadata, with or without device supply ranges | `pcbcraft-part/5` | [part-v5.schema.json](../schemas/part-v5.schema.json) |
 | Historical part definition with device supply ranges only | `pcbcraft-part/4` | [part-v4.schema.json](../schemas/part-v4.schema.json) |
@@ -85,7 +86,11 @@ command does not provide that path. Library validity does not imply availability
 in every placement surface.
 
 New generic part drafts and published revisions use `pcbcraft-part/6`, including
-after a symbol, rating or descriptive field is removed. Historical definitions
+after a symbol, rating or descriptive field is removed. While a package has a
+[3D model binding](../design/3d-model-records.md#binding-to-a-package-variant),
+including an explicit `no_body`, the draft uses `pcbcraft-part/7` instead;
+removing the last binding returns it to format 6. Older formats refuse a
+`model` field rather than dropping it. Historical definitions
 remain readable, and existing published and project-pinned revisions retain
 their original format and exact dependency addresses. Manufacturer parts have
 their own schema.
@@ -237,6 +242,34 @@ fields and satisfy their types, units, bounds and permitted choices. A unit
 error reports the category field ID when preparing a part or manufacturer
 record, applying an instance requirement, or editing an explicitly bound
 primary Value. This uses the category's existing field IDs and units.
+
+### Standard tolerance field
+
+`pcbcraft:tolerance` is the standard tolerance field for passive categories
+such as resistors, capacitors and inductors. Declare it as an optional ratio
+quantity with no default:
+
+```json
+"pcbcraft:tolerance": {
+  "name": "Tolerance",
+  "value_type": {"type": "quantity", "quantity": "ratio", "unit": "1"}
+}
+```
+
+A value is stored as a ratio, so 1% is `{"type": "quantity", "value": "0.01",
+"unit": "1"}`. A part can fix it, an orderable can state it as a specification,
+and a placed part can require it. Older categories without the field load and
+save unchanged, and their parts have no tolerance.
+
+When a placed part's category declares the field, `part.set_fields` takes
+`tolerance` as percent text and stores an at-most requirement (see
+[part commands](../automation/part-commands.md)). The
+component rows from `part.inspect_fields`, project inspection and the [BOM](../manufacturing/bom-and-placement.md#columns)
+show it as a percentage, from the instance requirement or the part's fixed
+value, else from the selected orderable's specification. A new or changed
+tolerance requirement must be above 0% and at most 100%. Percent text in the
+Value, as in `11k 1%`, is still refused; the message names
+`pcbcraft:tolerance`.
 
 ### Device supply range
 
@@ -411,6 +444,72 @@ and report incompatibility; they never silently pick an alternate. The part
 properties form exposes both requirements and manufacturer specifications.
 Editing the ordinary Value of a categorized native instance normalizes its
 explicit primary quantity, while symbol-only instances retain free text.
+
+### Library data in instance fields
+
+Placement and manufacturer changes copy the pinned records into the instance's
+[component fields](../formats/native-project-storage.md#component-fields-and-text-appearance),
+in the same transaction and undo step:
+
+| Instance field | Source |
+| --- | --- |
+| Manufacturer | the orderable's `manufacturer` |
+| Manufacturer part number | its `mpn` |
+| Datasheet | its `datasheet`, when present |
+| Description | the `text` specification whose category field is named "Description" (any case) and whose specification ID sorts first as text, else the generic part's `description` |
+| Custom field named after the category field | each other `text` or `choice` specification |
+
+A generic placement without an orderable fills only Description. Quantity,
+integer and Boolean specifications stay requirements and are not copied. A
+custom field with the same name, ignoring case, is reused and keeps its saved
+sheet appearance. A newly created field has none, so it stays hidden on the
+sheet until shown.
+
+`part.set_selection` fills fields only when the orderable changes, so package
+and requirement edits never bring back a removed field. A field follows the new
+record only while it is absent, empty or still holds the value the previous
+record supplied; the previous value is computed from the previously pinned
+records, with no extra saved state. Text that differs from the previous
+record's value stays, so a typed value equal to it still follows the record. A field the new
+record no longer supplies is removed, with its sheet appearance, only while it
+still holds the previous value; clearing the orderable works the same way.
+Fields are removed before new ones are added, so a swap fits the 64-field limit
+when the net count does. A value or name that would break field validation (length, control characters, a
+duplicate name or the 64-field limit) is skipped without refusing the edit.
+Projects saved before this behaviour are not changed when opened.
+
+### Showing a part number beside a typed value
+
+A categorized part's Value holds its primary quantity, such as `3.3 V` for a
+regulator, and refuses text that isn't that quantity. To show a part number on the
+sheet, use the Manufacturer part number field instead. It doesn't need a
+manufacturer record, and the stored quantity stays unchanged.
+
+In the schematic, select the symbol, fill in **Manufacturer part number** in
+Properties and turn on the visibility checkbox beside it. Leave Value visible to
+show both, or hide Value to show only the part number.
+
+Through MCP, set the field with `part.set_fields`, then show it with
+`schematic.set_symbol_fields`, passing the `revision` from the first reply as
+`expected_revision` (42 here; if the field already had this name and number, the first edit changes
+nothing and the revision stays the same):
+
+```json
+{"edits":[{"component":"component-7","fields":{"manufacturer_part_number":{"name":"Manufacturer part number","value":"TLV75533PDBVR"}}}],"expected_revision":41}
+```
+
+```json
+{"symbol":"symbol-7","field_layout":{"value":{"offset":{"x_nm":0,"y_nm":2540000},"visible":false,"show_name":false,"rotation":0,"align":"middle","height_nm":1270000},"manufacturer_part_number":{"offset":{"x_nm":0,"y_nm":2540000},"visible":true,"show_name":false,"rotation":0,"align":"middle","height_nm":1270000}},"expected_revision":42}
+```
+
+`field_layout` replaces the unit's whole appearance map, so start from the
+symbol's current layout in `inspect_project` and change only these entries.
+This example hides Value and puts the part number in its place. To show both,
+keep the current `value` entry and give the part number an offset of its own, such
+as one grid step further from the body; labels are not moved apart automatically.
+A field newly created from a pinned manufacturer part
+([above](#library-data-in-instance-fields)) starts hidden in the same way and is
+shown with the same edit; an existing field it fills keeps its sheet appearance.
 
 ## Source organization and versioning
 

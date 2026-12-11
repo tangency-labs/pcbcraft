@@ -34,6 +34,9 @@ const ZERO: Point = Point { x_nm: 0, y_nm: 0 };
 /// Maximum board input accepted by the reader.
 pub const MAX_TEXT_BYTES: usize = 32 << 20;
 
+/// The first line of a refusal of a board.
+const BOARD_REFUSED: &str = "This KiCad board can't be imported exactly:";
+
 /// Add pinned native placements to a matching schematic, including board-only mechanical parts.
 /// Validate the routing and its physical contacts before publishing the imported project.
 pub fn import(imported: Imported, text: &str) -> Result<Imported, CommandError> {
@@ -56,7 +59,7 @@ pub fn import_with_model_files(
     settings: Option<&serde_json::Value>,
     resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
 ) -> Result<Imported, CommandError> {
-    convert(imported, text, settings, resolve_model, false)
+    convert(imported, text, settings, resolve_model, Pairing::Schematic)
 }
 
 /// Import a routed board and its own electrical assignments without schematic components.
@@ -71,7 +74,48 @@ pub fn import_standalone(
     let name = super::symbols::clip(name, 200).unwrap_or_else(|| "Imported".into());
     session.apply("project.new", &serde_json::json!({"name":name}))?;
     let project = session.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
-    convert(Imported { project, report: Default::default() }, text, None, resolve_model, true)
+    convert(Imported { project, report: Default::default() }, text, None, resolve_model, Pairing::Standalone)
+}
+
+/// Check a board whose schematic was refused, so the same attempt names the board's own
+/// problems too (#1029): pad geometry, drills and apertures, routing records, Edge.Cuts, the
+/// copper stack and footprints that repeat a reference. Checks that need the schematic's parts
+/// (which footprint belongs to which part, and whether board and schematic agree on
+/// connections, including copper zones) aren't run and are named as waiting.
+///
+/// Returns the text to add to the schematic's refusal: the board's refusal, worded as a paired
+/// import's, or [`CHECKED_ALONE`] when nothing on the board blocks on its own. A size limit or an
+/// unreadable board gives its own message. Nothing is kept either way, and model files aren't
+/// read, since they change no check.
+pub fn check_alone(text: &str) -> String {
+    let checked = (|| {
+        let _ids = crate::id_entropy::SeededScope::new(&[b"kicad-board-checked-alone", text.as_bytes()]);
+        let mut session = crate::Session::default();
+        session.apply("project.new", &serde_json::json!({"name":"Imported"}))?;
+        let project = session.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
+        convert(Imported { project, report: Default::default() }, text, None, &mut |_| None, Pairing::PartsUnknown)
+    })();
+    match checked {
+        Ok(_) => CHECKED_ALONE.to_owned(),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// What [`check_alone`] reports when nothing on the board blocks the import on its own.
+pub const CHECKED_ALONE: &str = "Nothing on this KiCad board blocks the import on its own. Checked once these are fixed: connections between the board and the schematic, and any copper zones.";
+
+/// What a board is imported against.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pairing {
+    /// The converted schematic's parts: every footprint but board-only ones belongs to one.
+    Schematic,
+    /// Nothing: the board alone, keeping its own net assignments.
+    Standalone,
+    /// A schematic that was refused, so its parts aren't known. Only the board's own problems
+    /// are checked ([`check_alone`]), and nothing is returned but the refusal. A drawings-only
+    /// footprint is judged as if no part owns it, so one that can't be converted is listed as
+    /// left out; the paired import refuses it instead if a schematic part claims its reference.
+    PartsUnknown,
 }
 
 /// Resolve every distinct model path once, in source order, keyed by path. The sorted map is
@@ -89,21 +133,49 @@ fn resolve_models(
     models
 }
 
-/// Convert geometry once in either mode. Only paired imports consult schematic terminals.
+/// Convert geometry once in any [`Pairing`]. Only paired imports consult schematic terminals;
+/// with [`Pairing::PartsUnknown`] every footprint is checked as if board-only, except that a
+/// pad's net and a footprint's ownership aren't compared with any part, and the checks that need
+/// the parts (net comparison and copper zones) are named as not yet run.
+///
+/// Every problem is collected in one pass: each footprint, pad, routing record and board stage
+/// is checked, and the refusal names them all, addressed by footprint, pad or record, followed
+/// by what the import would leave out or change. A footprint that holds only drawings and text
+/// ([`drawings_only`]) and has no schematic part is left out with a report note when it can't
+/// be converted, since nothing electrical or fabricated besides its printing depends on it.
+/// The same holds for such a record the reader couldn't read
+/// ([`source::Board::left_out_footprints`]); one whose reference a board-eligible schematic part
+/// claims, or that repeats such a reference, is refused instead.
+/// Checks that need the refused items (net comparison, routed copper contacts and zones) are
+/// named as not yet run. Nothing is returned unless every check passes, so a refused import
+/// never yields a partly built project; a size limit stops at once.
+///
 /// New IDs are seeded by the incoming project's ID, the board text, the settings and the
 /// metadata `resolve_model` returns for each referenced model path, so a reproducible
 /// schematic import followed by the same board and model files gives the same project,
 /// while changed model bytes (a different SHA-256) change the imported footprint library pin.
 /// `resolve_model` is called once per distinct path, in source order.
+///
+/// A footprint's printed silkscreen reference keeps its source position on the board. A visible
+/// one also becomes the definition's default print ("Generate silkscreen reference"), with a
+/// default offset that centres the library preview (default print settings) on the source ink;
+/// the placement keeps the rest of the displacement and the source size, rotation and alignment.
+/// A hidden one leaves the definition without a default print and its offset stays on the placement.
 fn convert(
     mut imported: Imported,
     text: &str,
     settings: Option<&serde_json::Value>,
     resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
-    standalone: bool,
+    pairing: Pairing,
 ) -> Result<Imported, CommandError> {
+    let standalone = pairing == Pairing::Standalone;
+    let parts_unknown = pairing == Pairing::PartsUnknown;
     let settings_text = settings.map(serde_json::Value::to_string).unwrap_or_default();
     let source = source::read_board(text).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+    let mut refusals = super::Refusals::default();
+    for reason in &source.refused {
+        refusals.add(reason.clone());
+    }
     let models = resolve_models(&source.footprints, resolve_model);
     let models_seed = serde_json::to_vec(&models).map_err(|error| CommandError::Unavailable(format!("model metadata: {error}")))?;
     let _ids = crate::id_entropy::SeededScope::new(&[
@@ -119,9 +191,13 @@ fn convert(
         || copper.last().map(String::as_str) != Some("B.Cu")
         || copper.iter().collect::<BTreeSet<_>>().len() != copper.len()
     {
-        return Err(CommandError::InvalidParams("KiCad copper stack must have unique layers ordered from F.Cu to B.Cu".into()));
+        let error = CommandError::InvalidParams("KiCad copper stack must have unique layers ordered from F.Cu to B.Cu".into());
+        return Err(refusals.stop(error, BOARD_REFUSED, &imported.report));
     }
-    let mut setup = stackup::import(&copper, &source.stackup, &mut imported.report)?;
+    let mut setup = match stackup::import(&copper, &source.stackup, &mut imported.report) {
+        Ok(setup) => setup,
+        Err(error) => return Err(refusals.stop(error, BOARD_REFUSED, &imported.report)),
+    };
     if source
         .footprints
         .iter()
@@ -166,403 +242,567 @@ fn convert(
     // Drawn under the board seed, not taken from the schematic-derived project ID, so a
     // board-only edit that changes a saved definition also changes its library pin.
     let library = format!("kicad-{}", crate::fresh_id()?.simple());
-    for footprint in &source.footprints {
-        let error = |why: String| CommandError::InvalidParams(format!("KiCad footprint {}: {why}", footprint.reference));
-        let owner = if standalone || footprint.board_only {
-            crate::schematic::check_reference(&footprint.reference).map_err(error)?;
-            None
-        } else {
-            if !seen.insert(&footprint.reference) {
-                return Err(error("duplicate reference designator".into()));
+    // Filled silkscreen from board-only footprints, in board coordinates, imported with the
+    // board's own silkscreen polygons.
+    let mut footprint_silk = Vec::new();
+    let complete = source.footprints.iter().map(|footprint| (footprint, false));
+    let incomplete = source.incomplete_footprints.iter().map(|footprint| (footprint, true));
+    for (footprint, diagnostic_only) in complete.chain(incomplete) {
+        let decorative = drawings_only(footprint);
+        // What a drawings-only footprint left out entirely must not leave behind: its user
+        // layers, filled silkscreen, reference images, identity or notes. Its definition and
+        // placement are only added once nothing else can fail.
+        let saved = decorative.then(|| {
+            let payloads = (!footprint.images.is_empty()).then(|| asset_payloads.clone());
+            (board.setup.clone(), footprint_silk.len(), payloads, next, imported.report.clone())
+        });
+        let mut owned = false;
+        let converted = (|| -> Result<(), CommandError> {
+            let error = |why: String| CommandError::InvalidParams(format!("KiCad footprint {}: {why}", footprint.reference));
+            let owner = if standalone || footprint.board_only {
+                crate::schematic::check_reference(&footprint.reference).map_err(error)?;
+                None
+            } else if parts_unknown {
+                // Which part owns it is checked once the schematic imports; a repeat isn't.
+                if !diagnostic_only && !seen.insert(&footprint.reference) {
+                    return Err(error("duplicate reference designator".into()));
+                }
+                crate::schematic::check_reference(&footprint.reference).map_err(error)?;
+                None
+            } else {
+                // A schematic part claims this reference even when it repeats, so a repeated
+                // drawings-only footprint is refused rather than left out.
+                owned = components.contains_key(footprint.reference.as_str());
+                if !diagnostic_only && !seen.insert(&footprint.reference) {
+                    return Err(error("duplicate reference designator".into()));
+                }
+                let part =
+                    *components.get(footprint.reference.as_str()).ok_or_else(|| error("no matching board-eligible schematic component".into()))?;
+                Some(part)
+            };
+            if !diagnostic_only {
+                next = next
+                    .checked_add(1)
+                    .filter(|id| *id <= crate::MAX_OBJECT_ID)
+                    .ok_or_else(|| CommandError::CapExceeded("no remaining footprint identities".into()))?;
             }
-            Some(*components.get(footprint.reference.as_str()).ok_or_else(|| error("no matching board-eligible schematic component".into()))?)
-        };
-        next = next
-            .checked_add(1)
-            .filter(|id| *id <= crate::MAX_OBJECT_ID)
-            .ok_or_else(|| CommandError::CapExceeded("no remaining footprint identities".into()))?;
-        let bottom = match footprint.layer.as_str() {
-            "F.Cu" => false,
-            "B.Cu" => true,
-            _ => return Err(error("placement is on an unsupported layer".into())),
-        };
-        let rotation = degrees(footprint.at.angle_mdeg).map_err(|why| error(why.into()))?;
-        let id = format!("placement-{next}");
-        let outline::LocalOutline { closed, open } =
-            outline::contours(&footprint.edges, true, &mut imported.report).map_err(|why| error(why.to_string()))?;
-        let normalize_outline = |paths: Vec<Vec<Point>>| {
-            paths
-                .into_iter()
-                .map(|mut ring| {
-                    if bottom {
-                        for point in &mut ring {
-                            point.x_nm = -point.x_nm;
+            let bottom = match footprint.layer.as_str() {
+                "F.Cu" => false,
+                "B.Cu" => true,
+                _ => return Err(error("placement is on an unsupported layer".into())),
+            };
+            let rotation = degrees(footprint.at.angle_mdeg).map_err(|why| error(why.into()))?;
+            let id = format!("placement-{next}");
+            let outline::LocalOutline { closed, open } =
+                outline::contours(&footprint.edges, true, &mut imported.report).map_err(|why| error(why.to_string()))?;
+            let normalize_outline = |paths: Vec<Vec<Point>>| {
+                paths
+                    .into_iter()
+                    .map(|mut ring| {
+                        if bottom {
+                            for point in &mut ring {
+                                point.x_nm = -point.x_nm;
+                            }
+                        }
+                        ring
+                    })
+                    .collect()
+            };
+            let mut assets = Vec::new();
+            let mut imported_body_models = Vec::with_capacity(footprint.models.len());
+            for source_model in &footprint.models {
+                let mut model = convert_body_model(source_model);
+                if let Some(asset) = models.get(&source_model.path).cloned().flatten() {
+                    model.asset = Some(asset.id.clone());
+                    if !assets.iter().any(|existing| existing == &asset) {
+                        assets.push(asset);
+                    }
+                }
+                imported_body_models.push(model);
+            }
+            let mut definition = FootprintDefinition {
+                format: definition::CURRENT_FORMAT.into(),
+                library: library.clone(),
+                id,
+                revision: 1,
+                name: footprint
+                    .library_id
+                    .as_deref()
+                    .and_then(|name| super::symbols::clip(name.rsplit(':').next().unwrap_or(name), 200))
+                    .map(|name| name[..name.floor_char_boundary(200)].trim_end().to_owned())
+                    .unwrap_or_else(|| footprint.reference.clone()),
+                license: "NOASSERTION".into(),
+                source: definition::Source {
+                    kind: "kicad-board".into(),
+                    reference: footprint.library_id.clone().unwrap_or_else(|| "Embedded footprint".into()),
+                    locator: footprint.uuid.clone().unwrap_or_else(|| footprint.reference.clone()),
+                },
+                pads: Vec::new(),
+                non_plated_holes: Vec::new(),
+                mechanical_slots: Vec::new(),
+                assets,
+                imported_body_models,
+                reference_images: Vec::new(),
+                net_ties: Vec::new(),
+                jumper_groups: Vec::new(),
+                rule_areas: convert_footprint_keepouts(footprint, rotation, bottom, &copper, &mut imported.report),
+                user_layers: Vec::new(),
+                layer_artwork: Vec::new(),
+                fields: Vec::new(),
+                process: convert_pad_process(footprint.pad_process, bottom, source.version),
+                outline_cutouts: normalize_outline(closed),
+                outline_segments: normalize_outline(open),
+                graphics: Vec::new(),
+                artwork: Vec::new(),
+                silkscreen: Vec::new(),
+                reference: None,
+                reference_offset: None,
+                orientation: None,
+                assembly_label: None,
+            };
+            let unresolved_models = definition.imported_body_models.iter().filter(|model| model.asset.is_none()).count();
+            if !diagnostic_only && unresolved_models != 0 {
+                imported.report.add("footprint model references retained without resolving model files", unresolved_models);
+            }
+            let mut mapping = BTreeMap::<String, Vec<String>>::new();
+            let mut unconnected = Vec::new();
+            let mut used: BTreeSet<_> = footprint.pads.iter().filter_map(|pad| PinNumber::new(&pad.number).map(|_| pad.number.clone())).collect();
+            let mut first = BTreeSet::new();
+            let mut numbered_nets = BTreeMap::new();
+            let mut fallback_numbers = (1..=2 * footprint.pads.len()).map(|index| format!("IMP{index}"));
+            let has_pad_groups =
+                !footprint.net_tie_pad_groups.is_empty() || !footprint.jumper_pad_groups.is_empty() || footprint.duplicate_pad_numbers_are_jumpers;
+            let mut physical_pad_numbers = BTreeMap::<&str, Vec<String>>::new();
+            let mut pads_refused = diagnostic_only;
+            for pad in &footprint.pads {
+                let converted = (|| -> Result<(), CommandError> {
+                    let address = || format!("pad {:?} (record {})", pad.number, pad.record);
+                    let pad_error = |why: &str| error(format!("{}: {why}", address()));
+                    let angle = (pad.at.angle_mdeg.rem_euclid(360_000) - i32::from(rotation) * 1_000).rem_euclid(360_000);
+                    let anchor = local(pad.at.position, bottom);
+                    let net = source_net(pad.net.as_ref(), &source.net_names).map_err(pad_error)?;
+                    // Paired, only a board-only footprint has no owner.
+                    if !standalone && footprint.board_only && net.is_some() {
+                        return Err(pad_error("board-only pad has an explicit net; importing board-only net connections is unsupported"));
+                    }
+                    let has_copper = pad.layers.iter().any(|layer| layer == "*.Cu" || copper.contains(layer));
+                    if standalone && net.is_some() {
+                        if !has_copper {
+                            return Err(pad_error("its assigned net has no copper layer"));
+                        }
+                        if pad.kind == PadKind::NonPlated {
+                            return Err(pad_error("the assigned net on a non-plated hole or slot cannot be preserved"));
                         }
                     }
-                    ring
-                })
-                .collect()
-        };
-        let mut assets = Vec::new();
-        let mut imported_body_models = Vec::with_capacity(footprint.models.len());
-        for source_model in &footprint.models {
-            let mut model = convert_body_model(source_model);
-            if let Some(asset) = models.get(&source_model.path).cloned().flatten() {
-                model.asset = Some(asset.id.clone());
-                if !assets.iter().any(|existing| existing == &asset) {
-                    assets.push(asset);
-                }
-            }
-            imported_body_models.push(model);
-        }
-        let mut definition = FootprintDefinition {
-            format: definition::CURRENT_FORMAT.into(),
-            library: library.clone(),
-            id,
-            revision: 1,
-            name: footprint
-                .library_id
-                .as_deref()
-                .and_then(|name| super::symbols::clip(name.rsplit(':').next().unwrap_or(name), 200))
-                .map(|name| name[..name.floor_char_boundary(200)].trim_end().to_owned())
-                .unwrap_or_else(|| footprint.reference.clone()),
-            license: "NOASSERTION".into(),
-            source: definition::Source {
-                kind: "kicad-board".into(),
-                reference: footprint.library_id.clone().unwrap_or_else(|| "Embedded footprint".into()),
-                locator: footprint.uuid.clone().unwrap_or_else(|| footprint.reference.clone()),
-            },
-            pads: Vec::new(),
-            non_plated_holes: Vec::new(),
-            mechanical_slots: Vec::new(),
-            assets,
-            imported_body_models,
-            reference_images: Vec::new(),
-            net_ties: Vec::new(),
-            jumper_groups: Vec::new(),
-            rule_areas: convert_footprint_keepouts(footprint, rotation, bottom, &copper, &mut imported.report),
-            user_layers: Vec::new(),
-            layer_artwork: Vec::new(),
-            fields: Vec::new(),
-            process: convert_pad_process(footprint.pad_process, bottom, source.version),
-            outline_cutouts: normalize_outline(closed),
-            outline_segments: normalize_outline(open),
-            graphics: Vec::new(),
-            artwork: Vec::new(),
-            silkscreen: Vec::new(),
-            reference: None,
-            reference_offset: None,
-            orientation: None,
-            assembly_label: None,
-        };
-        let unresolved_models = definition.imported_body_models.iter().filter(|model| model.asset.is_none()).count();
-        if unresolved_models != 0 {
-            imported.report.add("footprint model references retained without resolving model files", unresolved_models);
-        }
-        let mut mapping = BTreeMap::<String, Vec<String>>::new();
-        let mut unconnected = Vec::new();
-        let mut used: BTreeSet<_> = footprint.pads.iter().filter_map(|pad| PinNumber::new(&pad.number).map(|_| pad.number.clone())).collect();
-        let mut first = BTreeSet::new();
-        let mut numbered_nets = BTreeMap::new();
-        let mut fallback_numbers = (1..=2 * footprint.pads.len()).map(|index| format!("IMP{index}"));
-        let has_pad_groups =
-            !footprint.net_tie_pad_groups.is_empty() || !footprint.jumper_pad_groups.is_empty() || footprint.duplicate_pad_numbers_are_jumpers;
-        let mut physical_pad_numbers = BTreeMap::<&str, Vec<String>>::new();
-        for (index, pad) in footprint.pads.iter().enumerate() {
-            let address = || format!("pad {:?} (record {})", pad.number, index + 1);
-            let pad_error = |why: &str| error(format!("{}: {why}", address()));
-            let angle = (pad.at.angle_mdeg.rem_euclid(360_000) - i32::from(rotation) * 1_000).rem_euclid(360_000);
-            let anchor = local(pad.at.position, bottom);
-            let net = source_net(pad.net.as_ref(), &source.net_names).map_err(pad_error)?;
-            if !standalone && owner.is_none() && net.is_some() {
-                return Err(pad_error("board-only pad has an explicit net; importing board-only net connections is unsupported"));
-            }
-            let has_copper = pad.layers.iter().any(|layer| layer == "*.Cu" || copper.contains(layer));
-            if standalone && net.is_some() {
-                if !has_copper {
-                    return Err(pad_error("its assigned net has no copper layer"));
-                }
-                if pad.kind == PadKind::NonPlated {
-                    return Err(pad_error("the assigned net on a non-plated hole or slot cannot be preserved"));
-                }
-            }
-            let non_plated_slot = pad.kind == PadKind::NonPlated && pad.drill.is_some_and(|drill| drill.oval);
-            let mut clearances = if has_copper || non_plated_slot {
-                process::Clearances::resolve(source.version, source.process_clearances, footprint.process_clearances, pad.process_clearances)
-            } else {
-                process::Clearances::default()
-            };
-            if non_plated_slot && clearances.has_mask_margin() && pad.layers.iter().any(|layer| layer.ends_with(".Mask")) {
-                return Err(pad_error("a solder-mask margin on a non-plated slot cannot be preserved"));
-            }
-            if pad.kind == PadKind::NonPlated || pad.padstack.is_some() {
-                if clearances.affects(&pad.layers) {
-                    let reference: String = footprint.reference.chars().take(64).collect();
-                    let number: String = pad.number.chars().take(32).collect();
-                    let kind = if pad.kind == PadKind::NonPlated { "non-plated hole" } else { "layered pad stack" };
-                    imported.report.note(&format!(
-                        "footprint {reference:?}, pad {number:?} (record {}): mask or paste clearance on a {kind} left out",
-                        index + 1
-                    ));
-                }
-                clearances = process::Clearances::default();
-            }
-            if pad.kind == PadKind::NonPlated {
-                let drill = pad.drill.ok_or_else(|| pad_error("missing non-plated hole"))?;
-                if drill.offset.x_nm != 0 || drill.offset.y_nm != 0 {
-                    return Err(pad_error("offset non-plated drills are unsupported"));
-                }
-                let machining = convert_machining(pad.machining, bottom);
-                if drill.oval {
-                    if !machining.is_empty() {
-                        return Err(pad_error("post-machining on non-plated slots is unsupported"));
+                    let non_plated_slot = pad.kind == PadKind::NonPlated && pad.drill.is_some_and(|drill| drill.oval);
+                    let mut clearances = if has_copper || non_plated_slot {
+                        process::Clearances::resolve(source.version, source.process_clearances, footprint.process_clearances, pad.process_clearances)
+                    } else {
+                        process::Clearances::default()
+                    };
+                    if non_plated_slot && clearances.has_mask_margin() && pad.layers.iter().any(|layer| layer.ends_with(".Mask")) {
+                        return Err(pad_error("a solder-mask margin on a non-plated slot cannot be preserved"));
                     }
-                    let [x, y] = drill.size_nm;
-                    let local_angle = if bottom { 180_000 - angle } else { angle };
-                    let has_mask = |side| pad.layers.iter().any(|layer| layer == side || layer == "*.Mask");
-                    let mounting_mask = has_mask(if bottom { "B.Mask" } else { "F.Mask" });
-                    let opposite_mask = has_mask(if bottom { "F.Mask" } else { "B.Mask" });
-                    let mask_matches_slot = pad.shape == "oval" && pad.size_nm == drill.size_nm;
-                    if (mounting_mask || opposite_mask) && !mask_matches_slot {
-                        imported.report.note(&format!(
-                            "footprint {:?}, pad record {}: mask opening differs from its non-plated slot and was left out",
-                            footprint.reference,
-                            index + 1
-                        ));
+                    if pad.kind == PadKind::NonPlated || pad.padstack.is_some() {
+                        if clearances.affects(&pad.layers) {
+                            let reference: String = footprint.reference.chars().take(64).collect();
+                            let number: String = pad.number.chars().take(32).collect();
+                            let kind = if pad.kind == PadKind::NonPlated { "non-plated hole" } else { "layered pad stack" };
+                            imported.report.note(&format!(
+                                "footprint {reference:?}, pad {number:?} (record {}): mask or paste clearance on a {kind} left out",
+                                pad.record
+                            ));
+                        }
+                        clearances = process::Clearances::default();
                     }
-                    definition.mechanical_slots.push(board::slot::MechanicalSlot {
-                        center: anchor,
-                        width_nm: x.min(y),
-                        length_nm: x.max(y),
-                        rotation_mdeg: (local_angle + if x < y { 90_000 } else { 0 }).rem_euclid(360_000) as u32,
-                        mounting_mask: mounting_mask && mask_matches_slot,
-                        opposite_mask: opposite_mask && mask_matches_slot,
-                    });
-                } else {
-                    if !machining.is_empty() {
-                        imported.report.note("post-machined non-plated holes retained; clearance and fabrication require machining support");
+                    if pad.kind == PadKind::NonPlated {
+                        let drill = pad.drill.ok_or_else(|| pad_error("missing non-plated hole"))?;
+                        if drill.offset.x_nm != 0 || drill.offset.y_nm != 0 {
+                            return Err(pad_error("offset non-plated drills are unsupported"));
+                        }
+                        let machining = convert_machining(pad.machining, bottom);
+                        if drill.oval {
+                            if !machining.is_empty() {
+                                return Err(pad_error("post-machining on non-plated slots is unsupported"));
+                            }
+                            let [x, y] = drill.size_nm;
+                            let local_angle = if bottom { 180_000 - angle } else { angle };
+                            let has_mask = |side| pad.layers.iter().any(|layer| layer == side || layer == "*.Mask");
+                            let mounting_mask = has_mask(if bottom { "B.Mask" } else { "F.Mask" });
+                            let opposite_mask = has_mask(if bottom { "F.Mask" } else { "B.Mask" });
+                            let mask_matches_slot = pad.shape == "oval" && pad.size_nm == drill.size_nm;
+                            if (mounting_mask || opposite_mask) && !mask_matches_slot {
+                                imported.report.note(&format!(
+                                    "footprint {:?}, pad record {}: mask opening differs from its non-plated slot and was left out",
+                                    footprint.reference, pad.record
+                                ));
+                            }
+                            definition.mechanical_slots.push(board::slot::MechanicalSlot {
+                                center: anchor,
+                                width_nm: x.min(y),
+                                length_nm: x.max(y),
+                                rotation_mdeg: (local_angle + if x < y { 90_000 } else { 0 }).rem_euclid(360_000) as u32,
+                                mounting_mask: mounting_mask && mask_matches_slot,
+                                opposite_mask: opposite_mask && mask_matches_slot,
+                            });
+                        } else {
+                            if !machining.is_empty() {
+                                imported.report.note("post-machined non-plated holes retained; clearance and fabrication require machining support");
+                            }
+                            definition.non_plated_holes.push(CircularNpth { center: anchor, diameter_nm: drill.size_nm[0], machining });
+                        }
+                        return Ok(());
                     }
-                    definition.non_plated_holes.push(CircularNpth { center: anchor, diameter_nm: drill.size_nm[0], machining });
-                }
-                continue;
-            }
-            let source_number = PinNumber::new(&pad.number).is_some();
-            let number = if source_number && first.insert(pad.number.as_str()) {
-                pad.number.clone()
-            } else {
-                fallback_numbers.find(|number| used.insert(number.clone())).ok_or_else(|| pad_error("no unused physical pad identity"))?
-            };
-            let native =
-                convert_pad(pad, number.clone(), anchor, angle, bottom, &copper, (clearances, source.version)).map_err(|why| pad_error(&why))?;
-            if native.shape == PadShape::Circle && pad.custom.as_ref().and_then(source::custom::Geometry::circle_land).is_some() {
-                imported.report.note("filled custom pad circle converted to a native circular land");
-            }
-            if has_pad_groups && !pad.number.is_empty() {
-                physical_pad_numbers.entry(&pad.number).or_default().push(number.clone());
-            }
-            if !native.machining.is_empty() {
-                imported.report.note("post-machined pad holes retained; clearance and fabrication require machining support");
-            }
-            if native.shape.is_polygon() && pad.custom.as_ref().is_some_and(|shape| shape.primitives.len() > 1) {
-                imported.report.note("compound straight-edged pad pieces merged into a single copper outline");
-            }
-            if !pad.number.is_empty()
-                && let Some(net) = net
-                && numbered_nets.insert(pad.number.as_str(), net).is_some_and(|first| first != net)
-            {
-                return Err(pad_error("same pad number is assigned to different nets"));
-            }
-            if let Some((component, _)) = owner.filter(|(_, part)| part.definition.pin_index(&pad.number).is_some()) {
-                let terminal = TerminalRef { part: format!("component-{component}"), terminal: pad.number.clone() };
-                terminals.insert(terminal.clone());
-                if let Some(net) = net {
-                    pad_nets.insert((format!("footprint-{next}"), number.clone()), net);
-                    source_nets.entry(net).or_default().insert(terminal);
-                }
-                mapping.entry(pad.number.clone()).or_default().push(number);
-            } else {
-                if let Some(net) = net {
-                    if !standalone {
-                        return Err(pad_error("its connected pad has no matching schematic terminal"));
+                    let source_number = PinNumber::new(&pad.number).is_some();
+                    let number = if source_number && first.insert(pad.number.as_str()) {
+                        pad.number.clone()
+                    } else {
+                        fallback_numbers.find(|number| used.insert(number.clone())).ok_or_else(|| pad_error("no unused physical pad identity"))?
+                    };
+                    let native = convert_pad(pad, number.clone(), anchor, angle, bottom, &copper, (clearances, source.version))
+                        .map_err(|why| pad_error(&why))?;
+                    if native.shape == PadShape::Circle && pad.custom.as_ref().and_then(source::custom::Geometry::circle_land).is_some() {
+                        imported.report.note("filled custom pad circle converted to a native circular land");
                     }
-                    pad_nets.insert((format!("footprint-{next}"), number.clone()), net);
+                    if has_pad_groups && !pad.number.is_empty() {
+                        physical_pad_numbers.entry(&pad.number).or_default().push(number.clone());
+                    }
+                    if !native.machining.is_empty() {
+                        imported.report.note("post-machined pad holes retained; clearance and fabrication require machining support");
+                    }
+                    if native.shape.is_polygon() && pad.custom.as_ref().is_some_and(|shape| shape.primitives.len() > 1) {
+                        imported.report.note("compound straight-edged pad pieces merged into a single copper outline");
+                    }
+                    if !pad.number.is_empty()
+                        && let Some(net) = net
+                        && numbered_nets.insert(pad.number.as_str(), net).is_some_and(|first| first != net)
+                    {
+                        return Err(pad_error("same pad number is assigned to different nets"));
+                    }
+                    if let Some((component, _)) = owner.filter(|(_, part)| part.definition.pin_index(&pad.number).is_some()) {
+                        let terminal = TerminalRef { part: format!("component-{component}"), terminal: pad.number.clone() };
+                        if !diagnostic_only {
+                            terminals.insert(terminal.clone());
+                            if let Some(net) = net {
+                                pad_nets.insert((format!("footprint-{next}"), number.clone()), net);
+                                source_nets.entry(net).or_default().insert(terminal);
+                            }
+                        }
+                        mapping.entry(pad.number.clone()).or_default().push(number);
+                    } else {
+                        if let Some(net) = net {
+                            if !standalone && !parts_unknown {
+                                return Err(pad_error("its connected pad has no matching schematic terminal"));
+                            }
+                            if !diagnostic_only {
+                                pad_nets.insert((format!("footprint-{next}"), number.clone()), net);
+                            }
+                        }
+                        unconnected.push(number);
+                    }
+                    definition.pads.push(native);
+                    Ok(())
+                })();
+                match converted {
+                    Ok(()) => {}
+                    Err(error @ CommandError::CapExceeded(_)) => return Err(error),
+                    Err(error) => {
+                        refusals.add(error.to_string());
+                        pads_refused = true;
+                    }
                 }
-                unconnected.push(number);
             }
-            definition.pads.push(native);
-        }
-        if has_pad_groups {
-            let ties = footprint.net_tie_pad_groups.iter().map(|group| group.iter().map(String::as_str).collect());
-            definition.net_ties = convert_pad_groups(ties, &physical_pad_numbers, true, &footprint.reference, &mut imported.report);
-            let duplicate_groups = physical_pad_numbers
-                .iter()
-                .filter(|(_, pads)| footprint.duplicate_pad_numbers_are_jumpers && pads.len() >= 2)
-                .map(|(&number, _)| vec![number]);
-            let jumpers = footprint.jumper_pad_groups.iter().map(|group| group.iter().map(String::as_str).collect()).chain(duplicate_groups);
-            definition.jumper_groups = convert_pad_groups(jumpers, &physical_pad_numbers, false, &footprint.reference, &mut imported.report);
-        }
-        reference_images::convert(footprint, &mut definition, bottom, &mut asset_payloads, &mut imported.report);
-        let mut omitted_artwork = 0;
-        let mut copper_artwork = Vec::new();
-        for artwork in &footprint.artwork {
-            if source::is_user_artwork_layer(&artwork.layer) {
-                if let Some((layer, item)) = convert_user_artwork(
-                    artwork,
-                    footprint.at.position,
-                    rotation,
-                    bottom,
-                    footprint.private_layers.contains(&artwork.layer),
-                    &user_layer_names,
-                ) {
+            if pads_refused {
+                // Each refused pad is named already, and the footprint is incomplete without it.
+                return Ok(());
+            }
+            if has_pad_groups {
+                let ties = footprint.net_tie_pad_groups.iter().map(|group| group.iter().map(String::as_str).collect());
+                definition.net_ties = convert_pad_groups(ties, &physical_pad_numbers, true, &footprint.reference, &mut imported.report);
+                let duplicate_groups = physical_pad_numbers
+                    .iter()
+                    .filter(|(_, pads)| footprint.duplicate_pad_numbers_are_jumpers && pads.len() >= 2)
+                    .map(|(&number, _)| vec![number]);
+                let jumpers = footprint.jumper_pad_groups.iter().map(|group| group.iter().map(String::as_str).collect()).chain(duplicate_groups);
+                definition.jumper_groups = convert_pad_groups(jumpers, &physical_pad_numbers, false, &footprint.reference, &mut imported.report);
+            }
+            reference_images::convert(footprint, &mut definition, bottom, &mut asset_payloads, &mut imported.report);
+            let mut omitted_artwork = 0;
+            let mut copper_artwork = Vec::new();
+            let mut frame = board::Footprint::new(next, 0, 0, local(footprint.at.position, false));
+            frame.rotation = rotation;
+            frame.bottom = bottom;
+            for artwork in &footprint.artwork {
+                // Only board-only footprints: in a standalone import every footprint lacks an owner,
+                // and moving a part's filled silk to the board would detach it from the part.
+                if footprint.board_only
+                    && let Some(polygon) = filled_silk_on_board(artwork, &frame, bottom)
+                {
+                    footprint_silk.push((footprint.reference.clone(), polygon));
+                } else if source::is_user_artwork_layer(&artwork.layer) {
+                    if let Some((layer, item)) = convert_user_artwork(
+                        artwork,
+                        footprint.at.position,
+                        rotation,
+                        bottom,
+                        footprint.private_layers.contains(&artwork.layer),
+                        &user_layer_names,
+                    ) {
+                        // A user layer the board can't take leaves the drawing out; it is documentation only.
+                        if bind_user_layer(&mut definition, &mut board, target.board, layer).is_ok() {
+                            if matches!(&artwork.shape, source::ArtworkShape::Dimension(dimension) if dimension.simplified_style) {
+                                imported.report.note("footprint dimension presentation converted to native reference style");
+                            }
+                            definition.layer_artwork.push(item);
+                        } else {
+                            omitted_artwork += 1;
+                        }
+                    } else {
+                        omitted_artwork += 1;
+                    }
+                } else if matches!(artwork.layer.as_str(), "F.Cu" | "B.Cu") {
+                    copper_artwork.push(artwork);
+                } else if let Some(artwork) = convert_artwork(artwork, bottom) {
+                    definition.artwork.push(artwork);
+                } else if let Some(item) = convert_technical_artwork(artwork, footprint.at.position, rotation, bottom) {
                     if matches!(&artwork.shape, source::ArtworkShape::Dimension(dimension) if dimension.simplified_style) {
                         imported.report.note("footprint dimension presentation converted to native reference style");
                     }
-                    bind_user_layer(&mut definition, &mut board, target.board, layer)?;
                     definition.layer_artwork.push(item);
                 } else {
                     omitted_artwork += 1;
                 }
-            } else if matches!(artwork.layer.as_str(), "F.Cu" | "B.Cu") {
-                copper_artwork.push(artwork);
-            } else if let Some(artwork) = convert_artwork(artwork, bottom) {
-                definition.artwork.push(artwork);
-            } else if let Some(item) = convert_technical_artwork(artwork, footprint.at.position, rotation, bottom) {
-                if matches!(&artwork.shape, source::ArtworkShape::Dimension(dimension) if dimension.simplified_style) {
-                    imported.report.note("footprint dimension presentation converted to native reference style");
-                }
-                definition.layer_artwork.push(item);
-            } else {
-                omitted_artwork += 1;
             }
-        }
-        let (copper_artwork, omitted_copper) = convert_copper_artwork(copper_artwork, &definition, bottom);
-        definition.layer_artwork.extend(copper_artwork);
-        if omitted_copper != 0 {
-            imported.report.add(
-                &format!("footprint {:?}: copper artwork has unsupported geometry or ambiguous pad ownership", footprint.reference),
-                omitted_copper,
-            );
-        }
-        let mut printed_reference = None;
-        for (index, source) in footprint.fields.iter().enumerate() {
-            if let Some(artwork) = source.artwork.as_ref().filter(|artwork| matches!(artwork.layer.as_str(), "F.SilkS" | "B.SilkS")) {
-                printed_reference =
-                    convert_printed_reference(artwork, source.visible, &definition, rotation, bottom, board.silkscreen.unwrap_or_default());
-                if printed_reference.is_none() {
-                    imported
-                        .report
-                        .note(&format!("footprint {:?}: printed reference has unsupported styling, position or face", footprint.reference));
-                }
-                continue;
+            let (copper_artwork, omitted_copper) = convert_copper_artwork(copper_artwork, &definition, bottom);
+            definition.layer_artwork.extend(copper_artwork);
+            if omitted_copper != 0 {
+                imported.report.add(
+                    &format!("footprint {:?}: copper artwork has unsupported geometry or ambiguous pad ownership", footprint.reference),
+                    omitted_copper,
+                );
             }
-            use board::user_artwork::{Artwork, Field, FieldRole};
-            let role = match source.name.as_str() {
-                "Reference" => FieldRole::Reference,
-                "Value" => FieldRole::Value,
-                _ => FieldRole::Custom,
-            };
-            let mut field = Field {
-                id: format!("field-{}", index + 1),
-                name: source.name.clone(),
-                value: source.value.clone(),
-                visible: source.visible,
-                role,
-                layer: None,
-                at: None,
-                style: None,
-            };
-            if let Some(artwork) = &source.artwork {
-                let private = footprint.private_layers.contains(&artwork.layer);
-                let converted = if source::is_fabrication_artwork_layer(&artwork.layer) {
-                    convert_technical_artwork(artwork, footprint.at.position, rotation, bottom)
-                } else if let Some((layer, item)) = convert_user_artwork(artwork, footprint.at.position, rotation, bottom, private, &user_layer_names)
-                {
-                    bind_user_layer(&mut definition, &mut board, target.board, layer)?;
-                    Some(item)
-                } else {
-                    None
+            let mut printed_reference = None;
+            for (index, source) in footprint.fields.iter().enumerate() {
+                if let Some(artwork) = source.artwork.as_ref().filter(|artwork| matches!(artwork.layer.as_str(), "F.SilkS" | "B.SilkS")) {
+                    printed_reference =
+                        convert_printed_reference(artwork, source.visible, &definition, rotation, bottom, board.silkscreen.unwrap_or_default());
+                    if printed_reference.is_none() {
+                        imported
+                            .report
+                            .note(&format!("footprint {:?}: printed reference has unsupported styling, position or face", footprint.reference));
+                    }
+                    continue;
+                }
+                use board::user_artwork::{Artwork, Field, FieldRole};
+                let role = match source.name.as_str() {
+                    "Reference" => FieldRole::Reference,
+                    "Value" => FieldRole::Value,
+                    _ => FieldRole::Custom,
                 };
-                if let Some(Artwork::Text { layer, text }) = converted {
-                    field.layer = Some(layer);
-                    field.at = Some(text.at);
-                    field.style = Some(text.style);
-                } else {
-                    omitted_artwork += 1;
+                let mut field = Field {
+                    id: format!("field-{}", index + 1),
+                    name: source.name.clone(),
+                    value: source.value.clone(),
+                    visible: source.visible,
+                    role,
+                    layer: None,
+                    at: None,
+                    style: None,
+                };
+                if let Some(artwork) = &source.artwork {
+                    let private = footprint.private_layers.contains(&artwork.layer);
+                    let converted = if source::is_fabrication_artwork_layer(&artwork.layer) {
+                        convert_technical_artwork(artwork, footprint.at.position, rotation, bottom)
+                    } else {
+                        // A user layer the board can't take leaves the field's drawing out.
+                        convert_user_artwork(artwork, footprint.at.position, rotation, bottom, private, &user_layer_names)
+                            .and_then(|(layer, item)| bind_user_layer(&mut definition, &mut board, target.board, layer).is_ok().then_some(item))
+                    };
+                    if let Some(Artwork::Text { layer, text }) = converted {
+                        field.layer = Some(layer);
+                        field.at = Some(text.at);
+                        field.style = Some(text.style);
+                    } else {
+                        omitted_artwork += 1;
+                    }
                 }
+                definition.fields.push(field);
             }
-            definition.fields.push(field);
+            if omitted_artwork > 0 {
+                imported.report.add(
+                    &format!("footprint {:?}: artwork on an unsupported layer or outside native drawing limits left out", footprint.reference),
+                    omitted_artwork,
+                );
+            }
+            if owner.is_none()
+                && definition.pads.is_empty()
+                && definition.non_plated_holes.is_empty()
+                && definition.mechanical_slots.is_empty()
+                && definition.artwork.is_empty()
+                && definition.layer_artwork.is_empty()
+                && !definition.fields.iter().any(|field| field.visible && field.layer.is_some())
+                && definition.outline_cutouts.is_empty()
+                && definition.outline_segments.is_empty()
+                && definition.rule_areas.is_empty()
+                && definition.reference_images.is_empty()
+            {
+                // Nothing electrical depends on a footprint without a schematic owner, so leave out
+                // only this one instead of refusing the board.
+                // A 3D model alone is not enough: definition validation refuses a footprint without
+                // pads, holes or artwork, so keeping it would refuse the whole board.
+                let model = if definition.imported_body_models.is_empty() { "" } else { " (its 3D model is left out too)" };
+                imported.report.note(&format!(
+                    "footprint {:?}: board-only footprint has no supported pads, holes, or artwork; left out{model}",
+                    footprint.reference
+                ));
+                return Ok(());
+            }
+            // A visible source Reference is the footprint's default print, so a library fork keeps
+            // "Generate silkscreen reference". Its offset centres the default-style preview on the
+            // source ink, and the placement keeps the rest so the board ink stays; a hidden one stays
+            // per placement.
+            let mut placed_reference_offset = None;
+            if let Some((text, offset)) = &printed_reference {
+                let mut placed = *offset;
+                if text.visible == Some(true) {
+                    let paths = definition.reference_paths_with(
+                        &footprint.reference,
+                        board.silkscreen.unwrap_or_default(),
+                        *offset,
+                        Some(text),
+                        definition.pads.iter(),
+                    );
+                    let ink = paths.iter().flatten().fold(None, |bounds: Option<(Point, Point)>, point| {
+                        Some(bounds.map_or((*point, *point), |(low, high)| {
+                            (
+                                Point { x_nm: low.x_nm.min(point.x_nm), y_nm: low.y_nm.min(point.y_nm) },
+                                Point { x_nm: high.x_nm.max(point.x_nm), y_nm: high.y_nm.max(point.y_nm) },
+                            )
+                        }))
+                    });
+                    let library = ink.and_then(|(low, high)| {
+                        let centre = Point { x_nm: (low.x_nm + high.x_nm) / 2, y_nm: (low.y_nm + high.y_nm) / 2 };
+                        let preview = board::reference::Text { visible: Some(true), ..Default::default() };
+                        // The library canvas previews "REF", so calibrate with that text's ink.
+                        definition.reference_offset_for_ink("REF", Default::default(), &preview, centre, board::drawing::VerticalAlign::Middle)
+                    });
+                    let remainder = library.map(|library| Point { x_nm: offset.x_nm - library.x_nm, y_nm: offset.y_nm - library.y_nm });
+                    if let Some((library, remainder)) = library.zip(remainder).filter(|(_, remainder)| board::valid_reference_offset(*remainder)) {
+                        definition.reference_offset = (library != board::DEFAULT_REFERENCE_OFFSET).then_some(library);
+                        placed = remainder;
+                    }
+                    definition.reference = Some("pcbcraft-technical-1".into());
+                }
+                placed_reference_offset = (placed != board::DEFAULT_REFERENCE_OFFSET).then_some(placed);
+            }
+            definition.validate().map_err(error)?;
+            let mapping = mapping.into_iter().map(|(pin, pads)| (pin, PadIds::from(pads))).collect();
+            if let Some((_, part)) = owner {
+                crate::library::parts::mapping::validate(&mapping, &unconnected, &part.definition, &definition).map_err(error)?;
+            }
+            let mut placed = board::Footprint::new(next, owner.map_or(0, |(component, _)| component), 0, local(footprint.at.position, false));
+            placed.board_reference = (standalone || parts_unknown || footprint.board_only).then(|| footprint.reference.clone());
+            placed.library = Some(library.clone());
+            placed.definition.clone_from(&definition.id);
+            placed.mapping = Some(mapping);
+            placed.unconnected_pads = unconnected;
+            placed.rotation = rotation;
+            placed.bottom = bottom;
+            if let Some((text, _)) = printed_reference {
+                placed.reference_text = Some(text);
+                placed.reference_offset = placed_reference_offset;
+            }
+            let key = definition.key();
+            board.definitions.insert(key.clone(), Arc::new(definition));
+            if let Err(why) = board.append(placed) {
+                board.definitions.remove(&key);
+                return Err(error(why.into()));
+            }
+            Ok(())
+        })();
+        match converted {
+            Ok(()) => {}
+            Err(error @ CommandError::CapExceeded(_)) => return Err(error),
+            Err(error) => match saved.filter(|_| !owned) {
+                Some((setup, silk, payloads, ids, report)) => {
+                    board.setup = setup;
+                    footprint_silk.truncate(silk);
+                    if let Some(payloads) = payloads {
+                        asset_payloads = payloads;
+                    }
+                    next = ids;
+                    imported.report = report;
+                    let reason = error.to_string();
+                    let reason = reason.strip_prefix(&format!("KiCad footprint {}: ", footprint.reference)).unwrap_or(&reason);
+                    imported.report.note(&format!("footprint {:?}: left out, as it holds only drawings and text: {reason}", footprint.reference));
+                }
+                None => refusals.add(error.to_string()),
+            },
         }
-        if omitted_artwork > 0 {
-            imported.report.add(
-                &format!("footprint {:?}: artwork on an unsupported layer or outside native drawing limits left out", footprint.reference),
-                omitted_artwork,
-            );
-        }
-        if owner.is_none()
-            && definition.pads.is_empty()
-            && definition.non_plated_holes.is_empty()
-            && definition.mechanical_slots.is_empty()
-            && definition.artwork.is_empty()
-            && definition.layer_artwork.is_empty()
-            && !definition.fields.iter().any(|field| field.visible && field.layer.is_some())
-            && definition.outline_cutouts.is_empty()
-            && definition.outline_segments.is_empty()
-            && definition.rule_areas.is_empty()
-            && definition.reference_images.is_empty()
-        {
-            return Err(error("board-only footprint has no supported pads, holes, or artwork".into()));
-        }
-        definition.validate().map_err(error)?;
-        let mapping = mapping.into_iter().map(|(pin, pads)| (pin, PadIds::from(pads))).collect();
-        if let Some((_, part)) = owner {
-            crate::library::parts::mapping::validate(&mapping, &unconnected, &part.definition, &definition).map_err(error)?;
-        }
-        let mut placed = board::Footprint::new(next, owner.map_or(0, |(component, _)| component), 0, local(footprint.at.position, false));
-        placed.board_reference = (standalone || footprint.board_only).then(|| footprint.reference.clone());
-        placed.library = Some(library.clone());
-        placed.definition.clone_from(&definition.id);
-        placed.mapping = Some(mapping);
-        placed.unconnected_pads = unconnected;
-        placed.rotation = rotation;
-        placed.bottom = bottom;
-        if let Some((text, offset)) = printed_reference {
-            placed.reference_text = Some(text);
-            placed.reference_offset = (offset != board::DEFAULT_REFERENCE_OFFSET).then_some(offset);
-        }
-        board.definitions.insert(definition.key(), Arc::new(definition));
-        board.append(placed).map_err(|why| error(why.into()))?;
     }
+    // The reader can't tell whether a schematic part owns an unreadable drawings-only footprint,
+    // so one whose reference a board-eligible part claims is refused like any owned footprint.
+    for left_out in &source.left_out_footprints {
+        let claimed =
+            !standalone && !left_out.board_only && left_out.reference.as_deref().is_some_and(|reference| components.contains_key(reference));
+        if claimed {
+            refusals.add(left_out.reason.clone());
+        } else {
+            imported.report.note(&format!("footprint record {} left out, as it holds only drawings and text: {}", left_out.record, left_out.reason));
+        }
+    }
+    // Parts whose footprints were refused, or that a refused schematic holds, can't be compared,
+    // so nets wait until they import.
     if !standalone {
-        verify_nets(&project, &terminals, &source_nets)?;
+        if refusals.is_empty() && !parts_unknown {
+            record(&mut refusals, verify_nets(&project, &terminals, &source_nets))?;
+        } else {
+            refusals.skip_check("connections between the board and the schematic");
+        }
     }
-    board::padstack::validate_board(&board).map_err(CommandError::InvalidParams)?;
+    if let Err(reason) = board::padstack::validate_board(&board) {
+        refusals.add(reason);
+    }
     project.board = Arc::new(board);
     project.asset_payloads = Arc::new(asset_payloads);
     project.numeric_id_high_water = Some(next);
     let allow_open = project.board.definitions.values().any(|definition| !definition.outline_segments.is_empty());
-    outline::import(&mut project, &source.edges, allow_open, &mut imported.report)?;
-    outline::classify_footprint_exteriors(&mut project)?;
-    if source.footprints.iter().any(|footprint| !footprint.edges.is_empty())
+    let outlined = record(&mut refusals, outline::import(&mut project, &source.edges, allow_open, &mut imported.report))?;
+    if outlined {
+        record(&mut refusals, outline::classify_footprint_exteriors(&mut project))?;
+    }
+    if outlined
+        && source.footprints.iter().any(|footprint| !footprint.edges.is_empty())
         && let Some(view) = project.boards().next()
         && let Err(error) = view.profile_drawings()
     {
         imported.report.note(&error);
     }
-    silkscreen::import(&mut project, &source.silk_polygons, &source.silk_text, &mut imported.report)?;
-    routing::import(
+    record(&mut refusals, silkscreen::import(&mut project, &source.silk_polygons, &footprint_silk, &source.silk_text, &mut imported.report))?;
+    let routed = routing::import(
         &mut project,
         &copper,
         &source.routes,
         &source.net_names,
         &pad_nets,
-        (!standalone).then_some(&source_nets),
+        (!standalone && !parts_unknown).then_some(&source_nets),
         &mut imported.report,
-    )?;
-    let complete_keepouts = zones::import_pour_keepouts(&mut project, &source.pour_keepouts, &copper, &mut imported.report)?;
+        &mut refusals,
+        source.refused_routes,
+    );
+    record(&mut refusals, routed)?;
+    let complete_keepouts = match zones::import_pour_keepouts(&mut project, &source.pour_keepouts, &copper, &mut imported.report) {
+        Ok(count) => count,
+        Err(error @ CommandError::CapExceeded(_)) => return Err(error),
+        Err(error) => {
+            refusals.add(error.to_string());
+            0
+        }
+    };
     if standalone {
         imported.report.add("standalone copper zones left out; tracks, arcs, vias and pad assignments retained", source.zones.len());
-    } else {
-        zones::import(
+    } else if refusals.is_empty() && !parts_unknown {
+        let zoned = zones::import(
             &mut project,
             &source.zones,
             &source.net_names,
@@ -570,14 +810,47 @@ fn convert(
             &source_nets,
             source.zone_record_count - complete_keepouts,
             &mut imported.report,
-        )?;
+        );
+        record(&mut refusals, zoned)?;
+    } else if !source.zones.is_empty() {
+        // Zone contacts are compared with the pads, routing and schematic parts, which aren't all
+        // there.
+        refusals.skip_check("copper zones");
     }
     for (note, count) in source.notes.iter() {
         imported.report.add(note, count);
     }
+    // Nothing is returned while anything blocks, so no partly built board leaves this function.
+    if !refusals.is_empty() {
+        return Err(refusals.into_error(BOARD_REFUSED, &imported.report));
+    }
     imported.report.note("other board drawings left out");
     imported.project = Arc::new(project);
     Ok(imported)
+}
+
+/// Record a board stage's refusal and go on, so the stages after it are checked too. `Ok(true)`
+/// when the stage passed, `Ok(false)` when its reason was added to `refusals`. A size limit
+/// stops the import and is returned.
+fn record(refusals: &mut super::Refusals, result: Result<(), CommandError>) -> Result<bool, CommandError> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(error @ CommandError::CapExceeded(_)) => Err(error),
+        Err(error) => {
+            refusals.add(error.to_string());
+            Ok(false)
+        }
+    }
+}
+
+/// Whether a footprint holds only drawings and text: no pads or holes, Board Outline items or
+/// rule areas, and no drawing or field on a layer
+/// [`is_copper_or_opening_layer`](source::is_copper_or_opening_layer) names. Leaving it out
+/// changes no connection, copper, fabricated opening or board shape; only its printing goes.
+/// The reader judges this from the source record ([`source::Footprint::drawings_only`]), so a
+/// copper or mask drawing it couldn't read and left out still counts.
+fn drawings_only(footprint: &source::Footprint) -> bool {
+    footprint.drawings_only
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -653,7 +926,8 @@ fn convert_artwork(source: &source::Artwork, bottom: bool) -> Option<Artwork> {
         return None;
     }
     let purpose = match layer {
-        "Fab" if source.filled => return None,
+        // Footprint artwork holds outlines only; board-only footprints move filled silk to the board.
+        "Fab" | "SilkS" if source.filled => return None,
         "SilkS" => GraphicPurpose::Silkscreen,
         "Fab" => GraphicPurpose::Fabrication,
         "CrtYd" => GraphicPurpose::Courtyard,
@@ -662,6 +936,45 @@ fn convert_artwork(source: &source::Artwork, bottom: bool) -> Option<Artwork> {
     let graphic = convert_artwork_shape(source, bottom)?;
     graphic.validate(definition::MAX_OFFSET_NM).ok()?;
     Some(Artwork { purpose, graphic })
+}
+
+/// A filled silkscreen polygon or rectangle of a footprint, as a board silkscreen polygon at its
+/// placed position.
+///
+/// Footprint artwork holds only outlines, while board silkscreen drawings hold solid,
+/// non-convex polygons with or without an outline stroke, which is how logo footprints are
+/// drawn. `frame` is the placed footprint whose transform maps the canonical local frame to the
+/// board, and `bottom` is its source mounting face. The polygon keeps its written face, and a
+/// zero stroke means no outline. Returns `None` for anything else, which the caller converts
+/// as ordinary footprint artwork.
+fn filled_silk_on_board(source: &source::Artwork, frame: &board::Footprint, bottom: bool) -> Option<source::SilkPolygon> {
+    let back = match source.layer.as_str() {
+        "F.SilkS" => false,
+        "B.SilkS" => true,
+        _ => return None,
+    };
+    if !source.filled {
+        return None;
+    }
+    let corners = match &source.shape {
+        source::ArtworkShape::Polygon(points) => points.clone(),
+        source::ArtworkShape::Rectangle(a, b) => {
+            vec![*a, pcbcraft_kicad::Point { x_nm: b.x_nm, y_nm: a.y_nm }, *b, pcbcraft_kicad::Point { x_nm: a.x_nm, y_nm: b.y_nm }]
+        }
+        _ => return None,
+    };
+    let mut points: Vec<_> = corners
+        .into_iter()
+        .map(|point| {
+            let placed = frame.point(local(point, bottom));
+            pcbcraft_kicad::Point { x_nm: placed.x_nm, y_nm: placed.y_nm }
+        })
+        .collect();
+    points.dedup();
+    if points.len() > 1 && points.first() == points.last() {
+        points.pop();
+    }
+    Some(source::SilkPolygon { bottom: back, filled: true, stroke_nm: (source.stroke_nm > 0).then_some(source.stroke_nm), points })
 }
 
 /// Decode a parametric drawing in the canonical footprint-local frame.
@@ -1970,6 +2283,26 @@ mod tests {
         }
     }
 
+    /// A standalone import has no schematic owners, but a part footprint's filled silkscreen
+    /// stays with the part rule: it is left out and reported, not moved to the board where it
+    /// would no longer follow the footprint.
+    #[test]
+    fn standalone_part_filled_silkscreen_is_left_out_not_detached() {
+        let source = ROUTED_BOARD.replace(
+            r#"(pad "1" smd circle (at 0 -4) (size 0.8 0.8) (layers "F.Cu"))"#,
+            r#"(pad "1" smd circle (at 0 -4) (size 0.8 0.8) (layers "F.Cu"))
+            (fp_poly (pts (xy -1 1) (xy 0 1) (xy -1 2)) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS"))"#,
+        );
+        let imported = import_standalone("Board alone", &source, &mut |_| None).unwrap();
+        let notes: Vec<_> = imported.report.notes().collect();
+        assert!(notes.contains(&("footprint \"R1\": artwork on an unsupported layer or outside native drawing limits left out", 1)), "{notes:?}");
+        assert!(!notes.iter().any(|(note, _)| note.contains("imported as board silkscreen")), "{notes:?}");
+        let project = imported.project;
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        assert!(view.drawings().iter().all(|drawing| !drawing.filled));
+        assert_eq!(view.footprints().count(), 2);
+    }
+
     /// A non-plated drill with a wildcard copper layer must still preserve or refuse its net.
     #[test]
     fn standalone_board_refuses_netted_non_plated_drills() {
@@ -2078,6 +2411,93 @@ mod tests {
         assert_eq!(layer.side, Some(board::setup::Side::Back));
         assert!(logo.filled && logo.closed && logo.stroke_nm.is_none());
         assert_eq!(logo.points[1], Point { x_nm: 5_000_000, y_nm: 2_000_000 });
+    }
+
+    /// A non-convex comb with 104 corners, centred on the footprint origin, in KiCad `xy` items.
+    /// `mirror` reflects it across the Y axis, as a back-side copy is drawn.
+    fn logo_comb(mirror: bool) -> String {
+        let sign = if mirror { -1.0 } else { 1.0 };
+        let mut points = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 1.0)];
+        for tooth in (0..25).rev() {
+            let x = 0.4 * f64::from(tooth);
+            points.extend([(x + 0.3, 1.0), (x + 0.3, 3.0), (x + 0.1, 3.0), (x + 0.1, 1.0)]);
+        }
+        points.push((0.0, 1.0));
+        points.iter().map(|(x, y)| format!("(xy {:.3} {:.3})", sign * (x - 5.0), y - 1.5)).collect::<Vec<_>>().join(" ")
+    }
+
+    /// Issue #1020: an image-converter logo has only filled, zero-stroke, non-convex silkscreen
+    /// polygons. They import as board silkscreen at the placed position; the then-empty
+    /// footprint, and one that was empty to begin with, are left out with notes.
+    #[test]
+    fn board_only_logo_silkscreen_imports_as_board_drawings() {
+        use board::setup::{LayerPurpose, Side};
+        let source = format!(
+            r#"(kicad_pcb (version 20260206)
+              (gr_rect (start 0 0) (end 40 40) (layer "Edge.Cuts"))
+              (footprint "Logos:Logo" (layer "F.Cu") (at 20 20) (attr board_only exclude_from_pos_files exclude_from_bom)
+                (property "Reference" "G1" (at 0 0) (layer "F.SilkS") (hide yes) (effects (font (size 1 1) (thickness 0.15))))
+                (property "Value" "LOGO" (at 0 1) (layer "F.Fab") (hide yes) (effects (font (size 1 1) (thickness 0.15))))
+                (fp_poly (pts {front}) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS"))
+                (fp_poly (pts {back}) (stroke (width 0) (type solid)) (fill solid) (layer "B.SilkS")))
+              (footprint "Logos:Marks" (layer "F.Cu") (at 30 30) (attr board_only)
+                (property "Reference" "G3" (at 0 0) (layer "F.SilkS") (hide yes) (effects (font (size 1 1) (thickness 0.15))))
+                (fp_poly (pts (xy 0 0) (xy 1 0) (xy 0 1)) (stroke (width 0.001) (type solid)) (fill solid) (layer "F.SilkS"))
+                (fp_poly (pts (xy 0 0) (xy 1 0) (xy 2 0)) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS")))
+              (footprint "Logos:Empty" (layer "F.Cu") (at 5 5) (attr board_only)
+                (property "Reference" "G2" (at 0 0) (layer "F.SilkS") (hide yes) (effects (font (size 1 1) (thickness 0.15))))))"#,
+            front = logo_comb(false),
+            back = logo_comb(true),
+        );
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Logo").unwrap(), &source).unwrap();
+        let notes: Vec<_> = imported.report.notes().collect();
+        assert!(notes.contains(&("footprint \"G1\": filled silkscreen polygon imported as board silkscreen at its placed position", 2)), "{notes:?}");
+        // Only polygons that pass validation count as transferred; a sub-minimum outline is
+        // left off and the fill kept, and a rejected polygon names its footprint.
+        for note in [
+            "footprint \"G3\": filled silkscreen polygon imported as board silkscreen at its placed position",
+            "footprint \"G3\": filled silkscreen polygon outline thinner than the 0.01 mm minimum left off; its fill is kept",
+            "footprint \"G3\": filled silkscreen polygon left out because its contour or stroke is outside native limits",
+        ] {
+            assert!(notes.contains(&(note, 1)), "{notes:?}");
+        }
+        for reference in ["G1", "G2", "G3"] {
+            let note = format!("footprint {reference:?}: board-only footprint has no supported pads, holes, or artwork; left out");
+            assert!(notes.contains(&(note.as_str(), 1)), "{notes:?}");
+        }
+        assert!(!notes.iter().any(|(note, _)| note.starts_with("footprint \"G1\"") && note.contains("silkscreen polygon left out")), "{notes:?}");
+
+        let packed = crate::persistence::encode_packed(imported.project).unwrap();
+        let again = import(super::super::import(MECHANICAL_SCHEMATIC, "Logo").unwrap(), &source).unwrap();
+        assert_eq!(crate::persistence::encode_packed(again.project).unwrap(), packed);
+        let project = crate::persistence::decode_packed(&packed).unwrap().project;
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        assert_eq!(view.footprints().count(), 0);
+        let layers = view.layers();
+        let drawings = view.drawings();
+        let on = |side| {
+            let found: Vec<_> = drawings
+                .iter()
+                .filter(|drawing| {
+                    drawing.points.len() == 104
+                        && layers
+                            .iter()
+                            .any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side))
+                })
+                .collect();
+            let [logo] = found.as_slice() else { panic!("expected one logo on {side:?}, got {found:?}") };
+            *logo
+        };
+        let (front, back) = (on(Side::Front), on(Side::Back));
+        assert_eq!(drawings.iter().filter(|drawing| drawing.filled).count(), 3);
+        let mark = drawings.iter().find(|drawing| drawing.filled && drawing.points.len() == 3).unwrap();
+        assert_eq!(mark.stroke_nm, None);
+        assert_eq!(mark.points[0], Point { x_nm: 30_000_000, y_nm: 30_000_000 });
+        for (logo, x_nm) in [(front, 15_000_000), (back, 25_000_000)] {
+            assert!(logo.filled && logo.closed && logo.stroke_nm.is_none());
+            assert_eq!(logo.points.len(), 104);
+            assert_eq!(logo.points[0], Point { x_nm, y_nm: 18_500_000 });
+        }
     }
 
     #[test]
@@ -2242,7 +2662,7 @@ mod tests {
         let [first, second] = view.zones() else { panic!("expected one zone on each copper face") };
         let stack = view.setup().unwrap();
         let layers = stack.copper_stack().map(|row| row.layer).collect::<Vec<_>>();
-        assert_eq!(BTreeSet::from([first.layer, second.layer]), BTreeSet::from([layers[0], layers[3]]));
+        assert_eq!(BTreeSet::from([first.layers[0], second.layers[0]]), BTreeSet::from([layers[0], layers[3]]));
         assert_eq!(first.net, second.net);
         assert_eq!(view.zone_net_state(first.net), "active");
         assert_eq!(first.points.len(), 4);
@@ -2256,23 +2676,55 @@ mod tests {
         assert_eq!(crate::persistence::encode_packed(project).unwrap(), bytes);
     }
 
-    /// An omitted island policy drops disconnected copper just like explicit mode zero.
+    /// An omitted island policy drops disconnected copper just like explicit mode zero. Mode 2
+    /// keeps connected islands and removes isolated ones below `island_area_min` (mm²); mode 2
+    /// without that value, or with one beyond the native limit, leaves the zone out.
     #[test]
     fn imported_zones_keep_kicad_default_island_removal() {
-        for (mode, expected) in [("", true), ("(island_removal_mode 0)", true), ("(island_removal_mode 1)", false)] {
-            let source = format!(
+        let source = |policy: &str| {
+            format!(
                 r#"{}{OUTLINE}
                 (zone (net "joined") (layer "F.Cu") (name "Island policy")
-                  (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.4) {mode})
+                  (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.4) {policy})
                   (polygon (pts (xy 7 8) (xy 23 8) (xy 23 14) (xy 7 14)))))"#,
                 ROUTED_BOARD.strip_suffix(')').unwrap()
-            );
-            let imported = import(super::super::import(SCHEMATIC, "Zone island policy").unwrap(), &source).unwrap();
+            )
+        };
+        for (policy, remove, limit) in [
+            ("", true, 0),
+            ("(island_removal_mode 0)", true, 0),
+            ("(island_removal_mode 1)", false, 0),
+            ("(island_removal_mode 1) (island_area_min 2)", false, 0),
+            ("(island_removal_mode 2) (island_area_min 0)", false, 0),
+            ("(island_removal_mode 2) (island_area_min 2)", false, 2_000_000_000_000),
+            ("(island_removal_mode 2) (island_area_min 0.0000005)", false, 500_000),
+            ("(island_removal_mode 2) (island_area_min 1000000)", false, 1_000_000_000_000_000_000),
+        ] {
+            let imported = import(super::super::import(SCHEMATIC, "Zone island policy").unwrap(), &source(policy)).unwrap();
+            assert!(!imported.report.notes().any(|(note, _)| note.contains("zone left out")), "{policy}");
             let bytes = crate::persistence::encode_packed(imported.project).unwrap();
             let reopened = crate::persistence::decode_packed(&bytes).unwrap().project;
             let view = reopened.boards().next().unwrap();
             let [zone] = view.zones() else { panic!("expected one imported zone") };
-            assert_eq!(zone.options.remove_unconnected_islands, expected, "{mode}");
+            assert_eq!(zone.options.remove_unconnected_islands, remove, "{policy}");
+            assert_eq!(zone.options.min_unconnected_island_area_nm2, limit, "{policy}");
+            assert_eq!(zone.options.min_island_area_nm2, 0, "{policy}: connected islands keep their copper");
+            let documents = crate::persistence::encode_documents(reopened).unwrap();
+            let board: serde_json::Value = serde_json::from_slice(&documents[&crate::persistence::test_board_path(&documents)]).unwrap();
+            // Only a set limit needs the newer board header; other policies keep their format.
+            assert_eq!(board["format"] == "pcbcraft-board/73", limit > 0, "{policy}: {}", board["format"]);
+        }
+        for (policy, reason) in [
+            ("(island_removal_mode 2)", "has no island_area_min value"),
+            ("(island_removal_mode 2) (island_area_min -1)", "invalid island_area_min"),
+            ("(island_removal_mode 2) (island_area_min 1 2)", "invalid island_area_min"),
+            ("(island_removal_mode 2) (island_area_min 1000000.000001)", "island area at most 1 m²"),
+            ("(island_removal_mode 2) (island_area_min 1e8)", "invalid island_area_min"),
+        ] {
+            let imported = import(super::super::import(SCHEMATIC, "Zone island policy").unwrap(), &source(policy)).unwrap();
+            let left_out = |note: &str| note.contains("Island policy") && note.contains(reason) && note.contains("zone left out");
+            assert!(imported.report.notes().any(|(note, _)| left_out(note)), "{policy}");
+            assert!(imported.project.boards().next().unwrap().zones().is_empty(), "{policy}");
         }
     }
 
@@ -2676,6 +3128,93 @@ mod tests {
         let moved = session.project().unwrap().boards().next().unwrap().footprints().find(|footprint| footprint.id == first_id).unwrap();
         let after = moved.graphics.iter().find(|graphic| graphic.reference).unwrap().points[0];
         assert_eq!((after.x_nm - before.x_nm, after.y_nm - before.y_nm), (2_000_000, 3_000_000));
+    }
+
+    /// A visible silkscreen Reference becomes the definition's default printed reference, so a
+    /// library fork keeps "Generate silkscreen reference" on with the same offset, and the
+    /// placed ink stays where it was. A hidden Reference leaves the definition without one.
+    #[test]
+    fn visible_printed_reference_becomes_the_definition_default() {
+        // Original fixture shaped like a three-lead SMD package, written for this test.
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts"))
+          (footprint "Original:Three_Lead" (layer "F.Cu") (at 10 10)
+            (property "Reference" "Q1" (at 0 -2.5 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+            (pad "1" smd rect (at -1 1 0) (size 0.9 0.8) (layers "F.Cu"))
+            (pad "2" smd rect (at 1 1 0) (size 0.9 0.8) (layers "F.Cu"))
+            (pad "3" smd rect (at 0 -1 0) (size 0.9 0.8) (layers "F.Cu")))
+          (footprint "Original:Hidden_Ref" (layer "F.Cu") (at 20 20)
+            (property "Reference" "Q2" (at 0 -2.5 0) (layer "F.SilkS") (hide yes) (effects (font (size 1 1) (thickness 0.15))))
+            (pad "1" smd rect (at 0 0 0) (size 0.9 0.8) (layers "F.Cu"))))"#;
+        let imported = import_standalone("Definition references", source, &mut |_| None).unwrap();
+        let project = imported.project;
+        let definition = |reference: &str| {
+            let placed = project.board.footprints().iter().find(|f| f.board_reference.as_deref() == Some(reference)).unwrap();
+            (placed, project.board.definition_for(placed).unwrap())
+        };
+        let (placed, visible) = definition("Q1");
+        assert_eq!(visible.reference.as_deref(), Some("pcbcraft-technical-1"));
+        let offset = visible.reference_offset.expect("the source anchor is not the automatic one");
+        assert!(
+            placed.reference_offset.is_none_or(|rest| rest.x_nm.abs() < 300_000 && rest.y_nm.abs() < 300_000),
+            "the definition default carries the offset; the placement keeps only the glyph difference from REF"
+        );
+        visible.validate().unwrap();
+        let item = crate::authoring::Item::from_footprint(visible).unwrap();
+        assert_eq!((item.reference_font.as_deref(), item.reference_offset), (Some("pcbcraft-technical-1"), Some(offset)));
+        let (_, hidden) = definition("Q2");
+        assert_eq!((hidden.reference.as_deref(), hidden.reference_offset), (None, None));
+
+        let mut session = crate::Session::default();
+        session.open_snapshot(project.clone());
+        let view = session.project().unwrap().boards().next().unwrap();
+        let footprint = view.footprints().find(|footprint| footprint.reference == "Q1").unwrap();
+        let ink: Vec<_> = footprint.graphics.iter().filter(|graphic| graphic.reference).flat_map(|graphic| &graphic.points).collect();
+        assert!(!ink.is_empty());
+        let top = ink.iter().map(|point| point.y_nm).min().unwrap();
+        let bottom = ink.iter().map(|point| point.y_nm).max().unwrap();
+        assert!((top + bottom) / 2 - 7_500_000 < 300_000 && 7_500_000 - (top + bottom) / 2 < 300_000, "ink centred near the source anchor");
+    }
+
+    /// A library fork previews its reference with the default print settings, so a larger source
+    /// reference calibrates the definition default to centre that preview on the source ink, and
+    /// the placement keeps the rest of the displacement so the board ink does not move.
+    #[test]
+    fn larger_printed_reference_calibrates_the_definition_default_for_the_library_preview() {
+        // Original fixture shaped like a three-lead SMD package, written for this test.
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts"))
+          (footprint "Original:Three_Lead" (layer "F.Cu") (at 10 10)
+            (property "Reference" "g1" (at 0 -3 0) (layer "F.SilkS") (effects (font (size 2 2) (thickness 0.3))))
+            (pad "1" smd rect (at -1 1 0) (size 0.9 0.8) (layers "F.Cu"))
+            (pad "2" smd rect (at 1 1 0) (size 0.9 0.8) (layers "F.Cu"))
+            (pad "3" smd rect (at 0 -1 0) (size 0.9 0.8) (layers "F.Cu"))))"#;
+        let imported = import_standalone("Library reference preview", source, &mut |_| None).unwrap();
+        let project = imported.project;
+        let placed = project.board.footprints().iter().find(|f| f.board_reference.as_deref() == Some("g1")).unwrap();
+        let definition = project.board.definition_for(placed).unwrap();
+        let centre = |points: Vec<(i64, i64)>| {
+            let (xs, ys): (Vec<_>, Vec<_>) = points.into_iter().unzip();
+            ((xs.iter().min().unwrap() + xs.iter().max().unwrap()) / 2, (ys.iter().min().unwrap() + ys.iter().max().unwrap()) / 2)
+        };
+        let (preview, _) = definition.reference_preview("REF", Default::default(), board::DEFAULT_REFERENCE_OFFSET);
+        let (x, y) = centre(preview.iter().flatten().map(|point| (point.x_nm, point.y_nm)).collect());
+        assert!(x.abs() < 20_000 && (y + 3_000_000).abs() < 20_000, "library preview centred on the source anchor, got ({x}, {y})");
+
+        let mut session = crate::Session::default();
+        session.open_snapshot(project.clone());
+        let view = session.project().unwrap().boards().next().unwrap();
+        let footprint = view.footprints().find(|footprint| footprint.reference == "g1").unwrap();
+        let (x, y) = centre(
+            footprint
+                .graphics
+                .iter()
+                .filter(|graphic| graphic.reference)
+                .flat_map(|graphic| &graphic.points)
+                .map(|point| (point.x_nm, point.y_nm))
+                .collect(),
+        );
+        assert!((x - 10_000_000).abs() < 100_000 && (y - 7_000_000).abs() < 100_000, "board ink stays on the source anchor, got ({x}, {y})");
     }
 
     #[test]
@@ -4412,6 +4951,116 @@ mod tests {
         let connected = MECHANICAL_BOARD.replace("(layers \"F.Cu\" \"F.Mask\")))", "(layers \"F.Cu\" \"F.Mask\") (net \"0\")))");
         let error = import(fresh(), &connected).unwrap_err().to_string();
         assert!(error.contains("FID1") && error.contains("board-only pad has an explicit net"), "{error}");
+    }
+
+    /// Two unrelated problems, a mounting hole's offset drill and a via to a layer the board
+    /// doesn't have, are both named in one refusal, apart from the text box the import would
+    /// leave out (#1029).
+    #[test]
+    fn unrelated_board_problems_are_refused_together() {
+        const SOURCE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/board-text-two-problems.kicad_pcb"));
+        let error = import(super::super::import(SCHEMATIC, "Two problems").unwrap(), SOURCE).unwrap_err();
+        let CommandError::InvalidParams(message) = &error else { panic!("expected a refusal, got {error:?}") };
+        let lines: Vec<&str> = message.lines().collect();
+        assert_eq!(lines[0], BOARD_REFUSED, "{message}");
+        let skipped = lines.iter().position(|line| *line == super::super::NOT_BLOCKING).expect(message);
+        let blocking = &lines[1..skipped];
+        assert!(
+            blocking
+                .iter()
+                .any(|line| line.starts_with("- KiCad footprint H1: pad \"\" (record 1)")
+                    && line.ends_with("offset non-plated drills are unsupported")),
+            "{message}"
+        );
+        assert!(
+            blocking.iter().any(|line| line.starts_with("- KiCad routing record 1") && line.ends_with("via must span F.Cu to B.Cu")),
+            "{message}"
+        );
+        assert!(blocking.iter().any(|line| line.contains("connections between the board and the schematic")), "{message}");
+        assert!(lines[skipped + 1..].iter().all(|line| line.starts_with("  left out or changed: ")), "{message}");
+        assert!(lines[skipped + 1..].contains(&"  left out or changed: board text box left out (1×)"), "{message}");
+    }
+
+    /// A pad that fails parsing must not hide a conversion failure on another pad.
+    #[test]
+    fn pad_parse_and_conversion_errors_are_reported_together() {
+        const SOURCE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/board-text-two-problems.kicad_pcb"));
+        let malformed = SOURCE.replace(
+            r#"(pad "" np_thru_hole circle (at 0 0)"#,
+            r#"(pad "1" np_thru_hole circle (at 0 3) (size 2 2) (layers "*.Cu" "*.Mask"))
+   (pad "2" np_thru_hole circle (at 0 0)"#,
+        );
+        assert_ne!(malformed, SOURCE);
+        let message = import(super::super::import(SCHEMATIC, "Pad diagnostics").unwrap(), &malformed).unwrap_err().to_string();
+        assert!(message.contains(r#"pad "1" (record 1) has an invalid or missing drill"#), "{message}");
+        assert!(message.contains(r#"pad "2" (record 2): offset non-plated drills are unsupported"#), "{message}");
+    }
+
+    /// A board whose only problems are footprints holding nothing but drawings imports without
+    /// them and lists each: one no schematic part claims, and one the reader can't read for its
+    /// empty reference. Nothing of either stays on the board (#1029).
+    #[test]
+    fn drawings_only_footprints_that_cannot_import_are_left_out_and_listed() {
+        const SOURCE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/board-text-logos.kicad_pcb"));
+        let imported = import(super::super::import(SCHEMATIC, "Logos").unwrap(), SOURCE).unwrap();
+        let notes: BTreeMap<_, _> = imported.report.notes().collect();
+        assert_eq!(
+            notes.get("footprint \"LOGO1\": left out, as it holds only drawings and text: no matching board-eligible schematic component"),
+            Some(&1),
+            "{notes:?}"
+        );
+        assert_eq!(
+            notes.get("footprint record 2 left out, as it holds only drawings and text: footprint 2 has a missing or invalid reference"),
+            Some(&1),
+            "{notes:?}"
+        );
+        assert!(imported.project.board.definitions.is_empty());
+        let board = imported.project.boards().next().unwrap();
+        assert_eq!(board.footprints().count(), 0);
+        // The board's own silkscreen labels still import.
+        assert_eq!(board.drawings().iter().filter(|drawing| drawing.text.is_some()).count(), 2);
+    }
+
+    /// A drawings-only footprint whose reference a schematic part claims is refused, not left
+    /// out: a repeat of an imported reference, and one the reader couldn't read (#1029).
+    #[test]
+    fn claimed_drawings_only_footprints_are_refused() {
+        let logo = r#"(footprint "Own:Logo" (layer "F.Cu") (at 1 1) (property "Reference" "R1")
+            (fp_line (start 0 0) (end 2 0) (stroke (width 0.15) (type solid)) (layer "F.SilkS")))"#;
+        let refusal = |extra: &str| {
+            let source = format!("{}{extra})", ROUTED_BOARD.strip_suffix(')').unwrap());
+            import(super::super::import(SCHEMATIC, "Claimed").unwrap(), &source).unwrap_err().to_string()
+        };
+        let message = refusal(logo);
+        assert!(message.contains("KiCad footprint R1: duplicate reference designator"), "{message}");
+        let message = refusal(&logo.replace("(at 1 1) ", ""));
+        assert!(message.contains("footprint R1 has an invalid or missing position"), "{message}");
+    }
+
+    /// A footprint without a schematic part whose only drawing is copper or mask the importer
+    /// can't draw is refused, not left out as drawings only: the copper it would lose is judged
+    /// from the source record (#1029).
+    #[test]
+    fn unowned_footprints_with_unreadable_copper_drawings_are_refused() {
+        for layer in ["F.Cu", "F.Mask"] {
+            let footprint = format!(
+                r#"(footprint "Own:Logo" (layer "F.Cu") (at 1 1) (property "Reference" "G1")
+                (fp_line (start 0 0) (end 2 0) (stroke (width 0.15) (type dash)) (layer "{layer}")))"#
+            );
+            let source = format!("{}{footprint})", ROUTED_BOARD.strip_suffix(')').unwrap());
+            let message = import(super::super::import(SCHEMATIC, "Copper logo").unwrap(), &source).unwrap_err().to_string();
+            assert!(message.contains("KiCad footprint G1: no matching board-eligible schematic component"), "{layer}: {message}");
+        }
+    }
+
+    /// When every routing record is refused, the refusal still says the routed-copper checks
+    /// wait for them (#1029).
+    #[test]
+    fn refused_routing_alone_names_the_waiting_copper_checks() {
+        let source = format!("{}(segment (start 1 2) (end 3 4) (layer \"F.Cu\")))", BOARD.strip_suffix(')').unwrap());
+        let message = import(super::super::import(SCHEMATIC, "Unrouted").unwrap(), &source).unwrap_err().to_string();
+        assert!(message.contains("routing record 1: width"), "{message}");
+        assert!(message.contains("routed copper as a whole and its contacts with pads"), "{message}");
     }
 
     #[test]

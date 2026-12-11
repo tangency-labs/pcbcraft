@@ -37,7 +37,9 @@ owned intent through the ordinary retirement path.
 The shared set/remove command requires an expected revision. Adding intent
 requires a live, placed terminal, while removing retained intent does not
 require the terminal to remain compatible. Repeating an unchanged action is a
-no-op. Marking an already connected terminal records the user's stated intent
+no-op. Marking a terminal that already carries intent is also a no-op, even
+when its appearance is gone or its type has changed: the captured type stays
+and the check keeps reporting it until the mark is removed and authored again. Marking an already connected terminal records the user's stated intent
 and reports the conflict; it does not alter the graph. Undo/redo restores intent
 with the owning part. Whole-part clipboard captures retain unresolved intent too;
 partial-unit captures retain only intent for terminals in those units. Duplication
@@ -52,8 +54,9 @@ Wire-end intent belongs to the live junction at a physical degree-one endpoint,
 using its project-unique `junction-N` identity. It follows moves and fresh-ID
 clipboard copies, including root routes and descendant sheets in a hierarchical
 copy. Deleting the last owning wire removes the marker; Undo restores both.
-New wires cannot start, finish or join at a marked pin or wire end. Remove the X
-before wiring there, including with W, endpoint drops or MCP. The same rule
+New wires cannot start, finish or join at a marked pin or wire end, and a bus
+entry's wire end cannot be placed or moved there. Remove the X before wiring
+there, including with W, endpoint drops or MCP. The same rule
 checks exact model positions, so coordinate and wire/at targets cannot bypass
 intent. Existing wires may still move with their marked owner. Route healing
 cannot silently drop or retarget a marker to accept a new connection. A net
@@ -62,12 +65,17 @@ named contact at an unmarked endpoint already supplies an electrical termination
 
 `schematic.set_no_connect` takes `target: {part, terminal}` or
 `target: {junction: "junction-N"}`, plus `marked` and `expected_revision`.
+A `targets` list of the same objects replaces `target` for a bulk edit: it is
+all or nothing and one Undo step (see [board and schematic
+commands](../automation/board-commands.md#intentional-no-connect-targets)).
 `schematic.check_no_connects` is a read-only project query,
 including when MCP requests `inspect:false`; both commands use project-owned
 terminal or junction addresses. GUI and MCP share the same engine edits and
 check implementation. The check is also the first rule of the ERC rule registry:
 `schematic.run_erc` evaluates it unchanged, with the same finding keys, and
 `schematic.check_no_connects` evaluates only that rule with its original response.
+The second rule, `bus`, checks bus names and bus entries; see
+[bus wires and entries](net-labels.md#bus-wires-and-entries).
 
 ## Native format review
 

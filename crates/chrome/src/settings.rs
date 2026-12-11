@@ -5,7 +5,7 @@
 //! A row is found by being drawn: nothing registers for search.
 
 use egui::{Align, FontId, Id, Key, Label, Layout, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
-use solidcraft_ui_kit::{self as kit, Container, Surface, Window};
+use solidcraft_ui_kit::{self as kit, Window};
 
 use crate::{Tokens, fonts, menu::MenuIcon};
 
@@ -110,7 +110,7 @@ pub fn paged_window<S>(
     let frame = kit::navigation_popup_frame().inner_margin(0);
     let window = Window::new(id, "settings", title).fields().actions("OK", "Cancel", Some("Apply")).apply_enabled(footer.apply_enabled);
     let mut defaults = false;
-    let modal = Container::new(ctx, Surface::Window).modal(id).frame(frame).show(ctx, |ui| {
+    let modal = crate::movable_modal::show(ctx, id, frame, |ui| {
         let width = (t.form_card_width * 10.0 / 3.0).min(ui.ctx().content_rect().width() - 2.0 * t.space_16).max(0.0);
         ui.set_width(width);
         let page_style = ui.style().clone();
@@ -303,13 +303,16 @@ fn nav_row<S>(ui: &mut Ui, page: &Page<S>, selected: bool) -> Response {
     if selected || response.hovered() || response.has_focus() {
         ui.painter().rect_filled(rect, t.control_radius, if selected { t.selected_bg } else { t.hover });
     }
-    let ink = if selected { t.form_primary } else { t.text };
+    // The selected row keeps the form ink where it reads on the selection fill; themes whose
+    // selection is the form colour, such as SolidCraft 95's navy, get the theme's selected ink.
+    let ink = crate::theme::row_ink(selected, if selected { t.form_primary } else { t.text });
     let icon = pos2(rect.left() + t.space_8 + t.space_8 + t.space_2, rect.center().y);
     let mut painter = ui.painter().clone();
     if !selected {
         painter.multiply_opacity(0.8);
     }
-    page.icon.paint_sized(&painter, icon, t.space_16, t, selected);
+    let glyph = if selected { Tokens { text: ink, accent: ink, ..t } } else { t };
+    page.icon.paint_sized(&painter, icon, t.space_16, glyph, selected);
     let font = if selected { fonts::semibold(t.font_label) } else { FontId::proportional(t.font_label) };
     let galley = ui.painter().layout_no_wrap(page.label.to_owned(), font, ink);
     let left = icon.x + t.space_8 + NAV_ROW_GAP;
@@ -359,6 +362,18 @@ pub fn heading(ui: &mut Ui, title: &str, description: &str) {
     }
 }
 
+/// A small heading for a group of rows inside a [`section`], in the toolkit's dim caption style.
+/// Hidden while searching, where matching rows show on their own. The toolkit has headings for
+/// pages and sections but none for a group within a section.
+pub fn subheading(ui: &mut Ui, title: &str) {
+    if with_search(ui, |search| !search.query.is_empty()) {
+        return;
+    }
+    let t = Tokens::get();
+    ui.add_space(t.space_8);
+    ui.label(RichText::new(title).font(fonts::semibold(t.font_label)).color(t.form_dim));
+}
+
 /// A titled group of rows under a rule. While searching it shows only when its title, its page
 /// or one of its rows matches, and a title match shows every row in it.
 pub fn section(ui: &mut Ui, title: &str, mut add: impl FnMut(&mut Ui)) {
@@ -405,24 +420,7 @@ pub fn row<R>(ui: &mut Ui, label: &str, control: impl FnOnce(&mut Ui) -> R) -> O
 /// returned when it is skipped. A row opened from search results is outlined for a moment.
 pub fn row_with_keywords<R>(ui: &mut Ui, label: &str, keywords: &[&str], control: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     let t = Tokens::get();
-    let (show, real, cursor, reveal) = with_search(ui, |search| {
-        let active = !search.query.is_empty();
-        let show = !active
-            || search.section_hit
-            || matches(&search.query, label)
-            || keywords.iter().chain(theme_keywords(label)).any(|word| matches(&search.query, word));
-        let real = search.probing == 0;
-        if show {
-            search.hits += 1;
-        }
-        let hit = Hit { page: search.page, label: label.to_owned() };
-        let cursor = active && real && show && search.last_found.get(search.cursor) == Some(&hit);
-        if active && real && show {
-            search.found.push(hit.clone());
-        }
-        let reveal = !active && search.reveal.as_ref().is_some_and(|(revealed, _)| *revealed == hit);
-        (show, real, cursor, reveal)
-    });
+    let (show, real, cursor, reveal) = search_row(ui, label, keywords);
     // A probe only counts matches. Drawing nothing keeps its rows out of the accessibility tree.
     if !show || !real {
         return None;
@@ -452,17 +450,67 @@ pub fn row_with_keywords<R>(ui: &mut Ui, label: &str, keywords: &[&str], control
             controls(ui)
         })
     };
-    let rect = inner.response.rect.expand2(vec2(t.space_6, t.space_2));
-    if cursor || reveal {
-        ui.painter().rect_stroke(rect, t.radius_sm, Stroke::new(1.5, t.form_primary), StrokeKind::Outside);
-        if reveal {
-            ui.scroll_to_rect(rect, Some(Align::Center));
-            ui.ctx().request_repaint();
-        }
-        if cursor {
-            ui.scroll_to_rect(rect, None);
-        }
+    outline_hit(ui, inner.response.rect, cursor, reveal);
+    Some(inner.inner)
+}
+
+/// Outline a row the search cursor is on or that a search result opened, and scroll it into
+/// view: a revealed row is centred and repainted until its moment passes, the cursor's row is
+/// only brought into view.
+fn outline_hit(ui: &Ui, row: Rect, cursor: bool, reveal: bool) {
+    if !(cursor || reveal) {
+        return;
     }
+    let t = Tokens::get();
+    let rect = row.expand2(vec2(t.space_6, t.space_2));
+    ui.painter().rect_stroke(rect, t.radius_sm, Stroke::new(1.5, t.form_primary), StrokeKind::Outside);
+    if reveal {
+        ui.scroll_to_rect(rect, Some(Align::Center));
+        ui.ctx().request_repaint();
+    }
+    if cursor {
+        ui.scroll_to_rect(rect, None);
+    }
+}
+
+/// Count a searchable row and say whether to draw it: whether it is shown, whether this is a real
+/// pass rather than a probe, whether the search cursor is on it and whether to reveal it.
+fn search_row(ui: &Ui, label: &str, keywords: &[&str]) -> (bool, bool, bool, bool) {
+    with_search(ui, |search| {
+        let active = !search.query.is_empty();
+        let show = !active
+            || search.section_hit
+            || matches(&search.query, label)
+            || keywords.iter().chain(theme_keywords(label)).any(|word| matches(&search.query, word));
+        let real = search.probing == 0;
+        if show {
+            search.hits += 1;
+        }
+        let hit = Hit { page: search.page, label: label.to_owned() };
+        let cursor = active && real && show && search.last_found.get(search.cursor) == Some(&hit);
+        if active && real && show {
+            search.found.push(hit.clone());
+        }
+        let reveal = !active && search.reveal.as_ref().is_some_and(|(revealed, _)| *revealed == hit);
+        (show, real, cursor, reveal)
+    })
+}
+
+/// A searchable label with a control below it across the whole form width, for a control too
+/// large for the label column, such as the theme browser. Search treats it as [`row_with_keywords`]
+/// does: during a probe or when it does not match, nothing is drawn and `None` is returned, and an
+/// opened search result is outlined and scrolled into view.
+pub fn wide_row<R>(ui: &mut Ui, label: &str, keywords: &[&str], control: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    let (show, real, cursor, reveal) = search_row(ui, label, keywords);
+    if !show || !real {
+        return None;
+    }
+    let t = Tokens::get();
+    let inner = ui.vertical(|ui| {
+        ui.label(RichText::new(label).size(t.font_label).color(t.text));
+        control(ui)
+    });
+    outline_hit(ui, inner.response.rect, cursor, reveal);
     Some(inner.inner)
 }
 

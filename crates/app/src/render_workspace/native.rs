@@ -638,34 +638,34 @@ impl PcbApp {
     }
 
     /// Paint the standard shell in a read-only host, with no PCB edit shortcuts.
-    pub(crate) fn render_frame(&mut self, ui: &mut Ui, integrated: bool) {
+    pub(crate) fn render_frame(&mut self, ui: &mut Ui, integrated: bool) -> egui::Rect {
         let ctx = ui.ctx().clone();
         let enabled = matches!(self.dialog, Dialog::None) && !self.files.busy() && !self.project_action_pending();
         let previous = std::mem::replace(&mut self.integrated_titlebar, integrated);
         self.app_bar(ui, enabled);
         self.integrated_titlebar = previous;
         let main = self.views.host == self.views.main;
-        let assistant_keys = main && self.assistant_shortcuts(&ctx);
+        // Editor actions cannot run here, so their bindings never block the Assistant chords.
+        let assistant_keys = main && self.assistant_shortcuts(&ctx, &crate::keymap::inactive_outside_editors());
         if enabled && !assistant_keys {
             self.render_shortcuts(&ctx);
         }
-        ui.add_enabled_ui(enabled, |ui| {
-            self.render_ribbon(ui);
-            let area = ui.available_rect_before_wrap();
-            self.editor_workspace(ui, area);
-            if main {
-                self.host_assistant(&ctx, Some(area), false, self.session.project().is_some());
-            }
-        });
-        let dialog_host = self
-            .arrangement_dialog_host()
-            .or_else(|| self.rule_dialog_host())
-            .or_else(|| self.render_browse_host())
-            .or_else(|| self.window_dialog_host())
-            .unwrap_or(self.views.main);
+        let area = ui
+            .add_enabled_ui(enabled, |ui| {
+                self.render_ribbon(ui);
+                let area = ui.available_rect_before_wrap();
+                self.editor_workspace(ui, area);
+                if main {
+                    self.host_assistant(&ctx, Some(area), false, self.session.project().is_some());
+                }
+                area
+            })
+            .inner;
+        let dialog_host = self.dialog_host();
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);
         }
+        area
     }
 
     /// Offer board selection and Fit through the standard workspace ribbon.
@@ -691,11 +691,17 @@ impl PcbApp {
             RibbonTool { shortcut: "F", ..tool(ToolIcon::Fit, "Fit", "Fit the board", state.mesh.is_some()) },
             toggle,
         ];
+        let search = self.command_search_shortcut();
         let mut action = None;
-        let response =
-            workspace::ribbon(ui, "3D render", &["View"], &mut 0, workspace::Workspaces { entries: &entries, ..crate::WORKSPACES }, &[], |ui, _| {
-                action = workspace::ribbon_group(ui, "Board", &tools)
-            });
+        let response = workspace::ribbon(
+            ui,
+            "3D render",
+            &["View"],
+            &mut 0,
+            workspace::Workspaces { entries: &entries, search: search.as_deref(), ..crate::WORKSPACES },
+            &[],
+            |ui, _| action = workspace::ribbon_group(ui, "Board", &tools),
+        );
         if response.search {
             self.open_command_search(ui.ctx());
         }
@@ -860,7 +866,12 @@ impl PcbApp {
         let updating = current.is_some() && current != state.displayed;
         let tokens = Tokens::get();
         let painter = ui.painter().with_clip_rect(canvas);
-        solidcraft_viewport_egui::paint_background(&painter, canvas, tokens.canvas, tokens.board_canvas.lerp_to_gamma(tokens.canvas, 0.6));
+        solidcraft_viewport_egui::paint_background(
+            &painter,
+            canvas,
+            tokens.canvas,
+            pcbcraft_chrome::canvas_scheme::classic().background.lerp_to_gamma(tokens.canvas, 0.6),
+        );
         // The bar sits clear of the cards, the compass and what the window floats over the pane;
         // the view has no selection to frame. Fit and the notices keep above it.
         let cards = [browser, layers_panel, filters_panel, navigator].into_iter().chain(covered.iter().copied()).collect::<Vec<_>>();
@@ -927,6 +938,7 @@ impl PcbApp {
                     board.name(),
                     "",
                     [tokens.text, tokens.text_dim],
+                    None,
                 );
             }
             if nominal_thickness {
@@ -1181,9 +1193,12 @@ pub(crate) fn wait_for_preview(h: &mut egui_kittest::Harness<'_, PcbApp>) {
 }
 
 /// Wait for the requested presentation when an older result is already on screen.
+///
+/// Panics after 30 s. The deadline only guards against a hung worker; fill previews take
+/// several seconds while the full app suite runs in parallel.
 #[cfg(test)]
 fn wait_for_preview_matching(h: &mut egui_kittest::Harness<'_, PcbApp>, matches: impl Fn(Request) -> bool) {
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(30);
     loop {
         h.step();
         let app = h.state();

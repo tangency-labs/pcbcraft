@@ -336,6 +336,7 @@ impl Directory {
     }
 
     /// Open a reusable writable lock through its captured parent, refusing links and devices.
+    /// On Windows a new lock file is created hidden; an existing one keeps its attributes.
     pub(super) fn lock_file(&self, name: &str) -> io::Result<File> {
         component(name)?;
         #[cfg(unix)]
@@ -352,7 +353,7 @@ impl Directory {
             #[cfg(windows)]
             {
                 use std::os::windows::fs::OpenOptionsExt;
-                options.custom_flags(0x00200000);
+                options.custom_flags(0x00200000).attributes(crate::FILE_ATTRIBUTE_HIDDEN);
             }
             options.open(self.path.join(name))?
         };
@@ -1149,6 +1150,25 @@ mod tests {
         assert!(captured.matches_path(&first).unwrap());
         assert!(captured.matches_path(&dir.path().join("second").join("..").join("first")).unwrap());
         assert!(!captured.matches_path(&second).unwrap());
+    }
+
+    /// On Windows a new directory lock is created hidden, as its leading dot hides it on Linux and
+    /// macOS (#160 did the same for project save locks). A visible lock left by an earlier build
+    /// keeps its attributes and still locks.
+    #[cfg(windows)]
+    #[test]
+    fn windows_directory_locks_are_created_hidden() {
+        use std::os::windows::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let hidden = |name: &str| std::fs::metadata(dir.path().join(name)).unwrap().file_attributes() & crate::FILE_ATTRIBUTE_HIDDEN != 0;
+        let directory = Directory::open(dir.path()).unwrap();
+        let fresh = directory.lock_file(".library-publish.pcbcraft-lock").unwrap();
+        fresh.try_lock().unwrap();
+        assert!(hidden(".library-publish.pcbcraft-lock"));
+
+        std::fs::write(dir.path().join(".earlier.pcbcraft-lock"), b"").unwrap();
+        directory.lock_file(".earlier.pcbcraft-lock").unwrap().try_lock().unwrap();
+        assert!(!hidden(".earlier.pcbcraft-lock"));
     }
 
     /// Windows denies ancestor renaming while a verified descendant binding is alive.

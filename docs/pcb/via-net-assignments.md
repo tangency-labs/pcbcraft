@@ -21,8 +21,30 @@ inherited net class supplies the default diameter and drill, and preset sizes
 must still meet the class limits. Copper the via touches decides
 first: a via on a netted pad stays Automatic. When zones of different nets
 contain the point, or a zone's net is retired, missing or ambiguous, placement
-is refused and nothing changes; choose the via net in the ribbon (or pass
-`target` to `pcb.add_via`) and place it again. The refusal names each net with
+is refused and nothing changes.
+
+In the editor, the Via tool opens a menu at the via's point when the click
+covers zones of several nets and at least one of them is active. Each row
+names one active net and the copper layers of its zones that contain the point,
+for example `GND (Top zone)` and `VCC (Bottom zone)`. Zones count on every copper
+layer, hidden layers included. Choosing a row places the via on that net as one
+Undo step, through `pcb.add_via` with that net's `target`. Escape or a click
+outside closes the menu and changes nothing. A retired, missing or ambiguous net
+is never offered. If the board changes while the menu is open (an edit, a zone
+change or a net change, also from MCP), the menu closes and nothing is placed:
+the choice keeps the click's `expected_revision`, so it cannot apply to the
+changed board. Choosing a net in the ribbon before the click places the via
+without the menu. If the click covers only zones of inactive nets, the editor
+refuses placement. Select an active net in the ribbon before placing the via.
+
+Automation gets the same choices: the refusal is `invalid_params` with
+`details.reason` `choose_via_net` and `details.choices`, one entry per active
+net with its persistent `target`, its `name` (null when it has none) and
+`zones` with one entry per copper layer of each containing zone, in board order and
+then each zone's layer order. Every entry has `zone`, `layer`, and `layer_name`, so
+one zone ID can appear more than once. Pass one `target` back
+to `pcb.add_via`. A zone of an inactive net alone has no choices and empty
+details. The refusal message names each net with
 its UUID and shows the persistent `target` form filled in with the project and
 board scope, for example
 `{"kind":"persistent","project":"<project>","scope":{"kind":"board","id":"<board>"},"net":"<net>"}`;
@@ -30,6 +52,13 @@ board scope, for example
 current name, because registry records keep none, so it is named by its UUID
 alone. A via outside every zone keeps the behavior above. The assignment is
 intent only: an unfilled zone outline makes no copper connection.
+
+On boards with [straight via teardrop records](teardrop-records.md), the editor
+blocks board editing before the Via tool can open the chooser. Remove the saved
+intents with `pcb.edit_teardrops` to resume editing. In automation, if an
+Automatic via touches copper inside a zone on such a board, `pcb.add_via`
+returns `invalid_params` without chooser details because it cannot resolve
+the copper's net. Pass an explicit active `target` to choose the via's net.
 
 An explicit target survives movement and physical disconnection. It does not
 create copper connections: an assigned island without a pad connection remains
@@ -68,13 +97,15 @@ invalid targets, stale requests and canceled preparation do not change history.
 GUI, live MCP and headless MCP share these commands.
 
 Board inspection includes `net_assignment` when authored, `assignment_mode`,
-`net_state`, resolved `net` and `connected_to_pad`. The latter describes physical
-pad contact; an assignment alone never makes it true. A conflicting island has
-no single resolved display net, while DRC retains its complete conflicting intent.
-On a board with circular copper records, geometry is unsupported: authored
+`net_state`, resolved `net`, `net_id`, `net_status` and `connected_to_pad`, the last four
+shared with tracks and arcs (see [resolved nets of routed copper](../automation/board-commands.md#resolved-nets-of-routed-copper)).
+`connected_to_pad` describes physical pad contact; an assignment alone never
+makes it true. A conflicting island has no single resolved display net
+(`net_status: conflict`), while DRC retains its complete conflicting intent.
+On a board with teardrop records, geometry is unsupported: authored
 assignment and registry state remain inspectable, but `net` and `connected_to_pad`
 are null with a `geometry_error`. Neither a false disconnection nor a partial
-straight-only membership is reported.
+membership is reported.
 
 Saves use the [current board format](../formats/native-project-storage.md#current-board-records).
 A via's optional `net_assignment` contains `project`, `scope` and `net`.
@@ -90,6 +121,8 @@ saved scopes are refused rather than silently reusing IDs; cross-project net
 remapping is not implemented. Native Undo/Redo and folder/archive codecs preserve
 authored intent, including unresolved historical targets.
 
-An anchored chooser for overlapping zones and a preview of the zone that will
-be used (#370), filled-zone connections (#232), plane defaults
+Whether a via is open, tented, plugged or filled is a separate property; see
+[via protection](via-protection.md).
+
+A preview of the zone that will be used, filled-zone connections (#232), plane defaults
 (#263), stitching arrays and advanced via constructions remain separate work.
