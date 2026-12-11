@@ -541,6 +541,25 @@ fn stale_resize_focus_disable_timeout_and_physical_input_cancel_pending_events()
     }
 }
 
+/// The window system reports the IME opening or closing as an empty preedit whenever a text
+/// field gains or loses focus. That is not a person's input and must not cancel queued UI
+/// input, while text a person commits through the IME still does.
+#[test]
+fn ime_state_changes_do_not_cancel_queued_input_but_composed_text_does() {
+    for (event, expected) in [
+        (Event::Ime(egui::ImeEvent::Preedit { text: String::new(), active_range_chars: None }), "completed"),
+        (Event::Ime(egui::ImeEvent::Commit("x".into())), "cancelled"),
+    ] {
+        let mut h = ready();
+        let from = symbol(&h);
+        command(&mut h, "ui.drag", json!({"window":0,"from":{"x":from.x,"y":from.y},"to":{"x":from.x+40.64,"y":from.y},"steps":8})).unwrap();
+        tick(&mut h);
+        tick(&mut h);
+        h.input_mut().events.push(event.clone());
+        assert_eq!(finish(&mut h)["state"], expected, "{event:?}");
+    }
+}
+
 #[test]
 fn queue_bounds_duplicate_handles_stale_layout_and_busy_commands_are_refused_atomically() {
     let mut h = ready();

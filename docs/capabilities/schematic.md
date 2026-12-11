@@ -47,7 +47,7 @@
 - M moves a selected whole wire or mixed group while disconnecting contacts to unselected objects
   and preserving internal connections/no-connect markers.
 - G and group dragging retain external connections.
-- Modify menu Align and Distribute line up or space selected symbols on the grid in one undo step,
+- Modify menu and canvas context menu Align and Distribute line up or space selected symbols on the grid in one undo step,
   moving ground stubs with their symbols, sliding T-junctions along rails and refusing connectivity
   changes unless MCP allows them. See [align and distribute symbols](../schematic/align-distribute.md).
 - Drawing-bound overlap warnings with compact amber counts, reference tooltips and a right-click
@@ -62,6 +62,9 @@
   cut relocation, stable cached previews and pan/zoom.
 - A read-only list of nets that cross sheets, with pages and how each arrives (Net Inspector
   **Across sheets**, `nets.sheet_overview`).
+- A read-only, paged list of one sheet's items, optionally only those in a rectangle and of chosen
+  kinds, each as project inspection reports it (`schematic.inspect_sheet`; see
+  [sheet inspection](../automation/board-commands.md#sheet-inspection)).
 
 ### Remaining scope
 

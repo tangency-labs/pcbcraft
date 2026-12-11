@@ -92,10 +92,22 @@ const MAX_OBJECT_ID: u64 = i64::MAX as u64;
 const MAX_NAME: usize = 200;
 const NET_NAME: Param =
     Param { name: "name", kind: ParamKind::Text, required: true, summary: "Case-sensitive electrical net name (1–200 characters)." };
+const REFERENCE_INTENT: Param = Param {
+    name: "reference_intent",
+    required: false,
+    summary: "Board-local plane defaults and signal reference profiles. Omitted preserves intent; empty object clears it.",
+    kind: ParamKind::ReferenceIntent,
+};
+const REVIEW_REFERENCE_BINDINGS: Param = Param {
+    name: "review_reference_bindings",
+    required: false,
+    summary: "Explicitly reaffirm only these existing reference bindings after reviewing their current net branches",
+    kind: ParamKind::ReviewReferenceBindings,
+};
 const REFERENCE_SIDES: Param = Param {
     name: "references",
-    required: true,
-    summary: "Chosen above/below copper layer and net pairs to compare against the track's layer",
+    required: false,
+    summary: "Chosen above/below copper layer and net pairs for this check only; choose exactly one of profile or references",
     kind: ParamKind::ReferenceSides,
 };
 
@@ -147,6 +159,9 @@ pub const UNTITLED: &str = "Untitled";
 #[derive(Clone, Copy, Debug)]
 enum ParamKind {
     ReferenceSides,
+    ReferenceIntent,
+    ReferenceProfileId,
+    ReviewReferenceBindings,
     ReferenceCopperMethod,
     /// Where `pcb.place_near_pad` puts the part relative to its anchor.
     PlacementDirection,
@@ -276,6 +291,8 @@ enum ParamKind {
     RegionBounds,
     /// Unique object kinds of a region inspection.
     RegionKinds,
+    /// Unique item kinds of a schematic sheet inspection.
+    SheetKinds,
     /// Zero-based record offset of a paged reply.
     PageOffset,
     /// Records per page of a paged reply.
@@ -474,6 +491,9 @@ impl ParamKind {
             Self::Relation(kind) => kind.schema(),
             Self::Flag => json!({"type":"boolean"}),
             Self::ReferenceSides => board::reference_check::references_schema(),
+            Self::ReferenceIntent => board::reference_intent::ReferenceIntent::schema(),
+            Self::ReferenceProfileId => crate::non_nil_uuid_schema(),
+            Self::ReviewReferenceBindings => board::reference_intent::ReferenceBinding::review_schema(),
             Self::ReferenceCopperMethod => json!({"type":"string","enum":["zone_fill"],"default":"zone_fill"}),
             Self::LogicalPartTerminal => {
                 json!({"type":"object","properties":{"part":{"type":"string","pattern":"^component-[1-9][0-9]*$"},"terminal":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}},"required":["part","terminal"],"additionalProperties":false})
@@ -588,6 +608,10 @@ impl ParamKind {
             }
             Self::RegionKinds => {
                 json!({"type":"array","minItems":1,"maxItems":board::region::KINDS.len(),"uniqueItems":true,"items":{"enum":board::region::KINDS}})
+            }
+            Self::SheetKinds => {
+                let kinds = schematic::sheet_inspect::KINDS;
+                json!({"type":"array","minItems":1,"maxItems":kinds.len(),"uniqueItems":true,"items":{"enum":kinds}})
             }
             Self::PageOffset => json!({"type":"integer","minimum":0,"maximum":u32::MAX}),
             Self::PageLimit => json!({"type":"integer","minimum":1,"maximum":board::region::MAX_LIMIT}),
@@ -876,6 +900,8 @@ impl ParamKind {
             Self::Relation(kind) => kind.validate(value),
             Self::ReferenceSides if value.is_object() => Ok(()),
             Self::ReferenceSides => Err("must contain an above or below layer/net pair"),
+            Self::ReviewReferenceBindings if value.is_array() => Ok(()),
+            Self::ReviewReferenceBindings => Err("must list distinct valid reference binding selectors"),
             Self::ReferenceCopperMethod if value == "zone_fill" => Ok(()),
             Self::ReferenceCopperMethod => Err("must be zone_fill"),
             Self::Flag => {
@@ -1096,7 +1122,11 @@ impl ParamKind {
             {
                 Ok(())
             }
-            Self::DrawingId | Self::TrackId if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) => Ok(()),
+            Self::DrawingId | Self::TrackId | Self::ReferenceProfileId
+                if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) =>
+            {
+                Ok(())
+            }
             Self::Closed | Self::Locked if value.is_boolean() => Ok(()),
             Self::DragMode => {
                 if matches!(value.as_str(), Some("shove" | "shove_vias" | "walkaround" | "highlight")) {
@@ -1194,6 +1224,15 @@ impl ParamKind {
                 })
                 .map(|_| ())
                 .ok_or("must list unique kinds from footprints, pads, tracks, arcs, vias and zones"),
+            Self::SheetKinds => value
+                .as_array()
+                .filter(|kinds| {
+                    !kinds.is_empty()
+                        && kinds.iter().all(|kind| kind.as_str().is_some_and(|kind| schematic::sheet_inspect::KINDS.contains(&kind)))
+                        && kinds.iter().filter_map(Value::as_str).collect::<std::collections::BTreeSet<_>>().len() == kinds.len()
+                })
+                .map(|_| ())
+                .ok_or("must list unique kinds from symbols, wires, junctions, net_labels, hierarchical_labels, sheet_symbols, buses, bus_entries and texts"),
             Self::PageOffset => {
                 value.as_u64().filter(|n| *n <= u64::from(u32::MAX)).map(|_| ()).ok_or("must be a record offset from 0 to 4294967295")
             }
@@ -1455,6 +1494,7 @@ impl ParamKind {
                 .map(|_| ())
                 .ok_or("must contain 1–2048 unique non-negative corner vertex indices"),
             Self::TrackId => Err("must identify a straight track by non-nil UUID"),
+            Self::ReferenceProfileId => Err("must identify a reference profile by non-nil UUID"),
             Self::Closed | Self::Locked => Err("must be a boolean"),
             Self::RoutePosture => Err("must be diagonal or orthogonal"),
             Self::RouteBudget => Err("must be a probe budget from 1 to 65536"),
@@ -1487,7 +1527,7 @@ impl ParamKind {
             {
                 Ok(())
             }
-            Self::BoardSetup | Self::SilkscreenSettings if value.is_object() => Ok(()),
+            Self::BoardSetup | Self::ReferenceIntent | Self::SilkscreenSettings if value.is_object() => Ok(()),
             Self::CopperLayers if value.as_u64().is_some_and(|n| (2..=64).contains(&n) && n.is_multiple_of(2)) => Ok(()),
             Self::AutoHeal | Self::Disconnect | Self::KeepConnected if value.is_boolean() => Ok(()),
             Self::Junctions
@@ -1595,7 +1635,7 @@ impl ParamKind {
             Self::BoardId => Err("must identify a board by UUID"),
             Self::NetId => Err("must identify a persistent net by UUID"),
             Self::NetTarget => Err("must identify a terminal, net label or hierarchical port"),
-            Self::BoardSetup | Self::SilkscreenSettings => Err("must contain a settings object"),
+            Self::BoardSetup | Self::ReferenceIntent | Self::SilkscreenSettings => Err("must contain a settings object"),
             Self::CopperLayers => Err("must select an even copper-layer count from 2 through 64"),
             Self::AutoHeal | Self::Disconnect | Self::KeepConnected => Err("must be a boolean"),
             Self::Junctions => Err("must contain at most two distinct junction IDs"),
@@ -1695,8 +1735,8 @@ pub struct Command {
 impl Command {
     /// Describe the command and its required inputs for discovery by MCP clients. Sheet-scoped
     /// commands gain an optional `sheet`. Connected reshape flags describe which drag mode accepts them.
-    /// `schematic.set_no_connect` publishes a top-level `oneOf` so exactly one of `target` and
-    /// `targets` is given, the same rule its handler enforces.
+    /// `schematic.set_no_connect` and `pcb.check_reference_copper` publish a top-level `oneOf`
+    /// so exactly one of their exclusive inputs is given, the same rule their handlers enforce.
     pub fn to_json(&self) -> Value {
         json!({"id": self.id, "title": self.title, "summary": self.summary, "params": self.parameter_schema(None)})
     }
@@ -1749,6 +1789,10 @@ impl Command {
         }
         if self.id == no_connect::SET {
             schema["oneOf"] = json!([{"required":["target"]}, {"required":["targets"]}]);
+        }
+        if self.id == board::reference_check::CHECK {
+            // Exactly one selection source: a saved profile or explicit manual references.
+            schema["oneOf"] = json!([{"required":["profile"]}, {"required":["references"]}]);
         }
         if self.id == board::fabrication::review::connectivity::CHECK_CONNECTIVITY {
             schema["oneOf"] = json!([{"required":["package"]}, {"required":["files"]}]);
@@ -2436,6 +2480,39 @@ const CATALOG: &[Command] = &[
         title: "Inspect Buses",
         summary: "Inspect a sheet's buses. Lists entries, names and members, and what each entry reaches or why not.",
         params: &[],
+    },
+    Command {
+        id: schematic::sheet_inspect::INSPECT_SHEET,
+        title: "Inspect Sheet",
+        summary: "List one sheet's symbols, wires, junctions, labels, sheet symbols, buses, bus entries and texts, optionally only those meeting a rectangle, as project inspection reports them. Replies are paged by records and bytes; a continuation names the revision it belongs to. Edits nothing.",
+        params: &[
+            Param {
+                name: "bounds",
+                required: false,
+                summary: "Sheet rectangle {min, max} in integer nanometres, edges included; omit for the whole sheet",
+                kind: ParamKind::RegionBounds,
+            },
+            Param { name: "kinds", required: false, summary: "Item kinds to list; omit for all", kind: ParamKind::SheetKinds },
+            Param {
+                name: "offset",
+                required: false,
+                summary: "First record of the page, from a previous page's next.offset; default 0",
+                kind: ParamKind::PageOffset,
+            },
+            Param { name: "limit", required: false, summary: "Most records in the page, default 200", kind: ParamKind::PageLimit },
+            Param {
+                name: "max_bytes",
+                required: false,
+                summary: "Most serialized record bytes in the page, default 32000",
+                kind: ParamKind::PageBytes,
+            },
+            Param {
+                name: "expected_revision",
+                required: false,
+                summary: "Revision of the page being continued; required with a nonzero offset",
+                kind: ParamKind::Revision,
+            },
+        ],
     },
     Command {
         id: hierarchy::ADD_LABEL,
@@ -3383,6 +3460,8 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::Text,
             },
             EXPECTED_REVISION,
+            REFERENCE_INTENT,
+            REVIEW_REFERENCE_BINDINGS,
         ],
     },
     Command {
@@ -3406,6 +3485,8 @@ const CATALOG: &[Command] = &[
             },
             Param { required: false, name: "silkscreen", summary: "Board print settings reviewed with setup", kind: ParamKind::SilkscreenSettings },
             EXPECTED_REVISION,
+            REFERENCE_INTENT,
+            REVIEW_REFERENCE_BINDINGS,
         ],
     },
     Command {
@@ -4470,6 +4551,12 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::Revision,
             },
             REFERENCE_SIDES,
+            Param {
+                name: "profile",
+                required: false,
+                summary: "Board-local reference profile UUID; choose exactly one of profile or references",
+                kind: ParamKind::ReferenceProfileId,
+            },
             Param {
                 name: "method",
                 required: false,
@@ -5598,30 +5685,61 @@ impl Project {
     /// Each symbol reports its stored `value` and the `display_value` drawn on the sheet.
     pub fn inspect_schematic(&self) -> Value {
         json!({
-            "symbols": self.symbols.iter().map(|symbol| {
-                let mut value = symbol.inspect(&self.reference(symbol), self.value(symbol), self.pin_functions.owner(symbol.component));
-                value["display_value"] = json!(self.display_value(symbol));
-                value["available_units"] = json!(self.available_units(&symbol.component_id()).iter().map(|unit| unit.unit_id()).collect::<Vec<_>>());
-                value
-            }).collect::<Vec<_>>(),
-            "wires": self.wires.iter().map(|wire| {
-                let mut inspected = wire.inspect();
-                inspected["path"] = json!(self.wire_path(wire));
-                inspected
-            }).collect::<Vec<_>>(),
-            "junctions": self.junctions().map(|(id, point)| {
-                let mut value = json!({"id": format!("junction-{id}"), "x_nm": point.x_nm, "y_nm": point.y_nm});
-                if self.no_connect_ends.contains(&id) { value["no_connect"] = json!(true); }
-                value
-            }).collect::<Vec<_>>(),
+            "symbols": self.symbols.iter().map(|symbol| self.inspect_symbol(symbol)).collect::<Vec<_>>(),
+            "wires": self.wires.iter().map(|wire| self.inspect_wire(wire)).collect::<Vec<_>>(),
+            "junctions": self.junctions().map(|(id, point)| self.inspect_junction(id, point)).collect::<Vec<_>>(),
             "net_labels": self.net_labels.iter().map(net_labels::Label::inspect).collect::<Vec<_>>(),
             "texts": self.texts.iter().map(|text| text.inspect()).collect::<Vec<_>>(),
             "buses": self.buses.iter().map(buses::Bus::inspect).collect::<Vec<_>>(),
             "bus_entries": self.inspect_bus_entries(),
             "netlist": self.connectivity().inspect(),
-            "sheet_symbols": self.subsheets.iter().map(|block| json!({"id":format!("sheet-symbol-{}",block.id), "child":block.child,"name":self.child_name(block),"at":block.at,"size":self.sheet_symbol_size(block),"pins":self.sheet_pins(block).map(|pin| json!({"endpoint":WireEndpoint::SheetPin(pin.label.id).inspect(),"name":pin.label.name,"direction":pin.label.direction,"at":pin.at})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
-            "hierarchical_labels":self.labels.iter().map(|label|json!({"id":format!("label-{}",label.id),"name":label.name,"direction":label.direction,"at":label.at,"endpoint":WireEndpoint::Label(label.id).inspect()})).collect::<Vec<_>>(),
+            "sheet_symbols": self.subsheets.iter().map(|block| self.inspect_sheet_symbol(block)).collect::<Vec<_>>(),
+            "hierarchical_labels": self.labels.iter().map(Self::inspect_hierarchical_label).collect::<Vec<_>>(),
         })
+    }
+
+    /// One `symbols` record of [`Self::inspect_schematic`], shared with sheet inspection.
+    pub(crate) fn inspect_symbol(&self, symbol: &SymbolPlacement) -> Value {
+        let mut value = symbol.inspect(&self.reference(symbol), self.value(symbol), self.pin_functions.owner(symbol.component));
+        value["display_value"] = json!(self.display_value(symbol));
+        value["available_units"] = json!(self.available_units(&symbol.component_id()).iter().map(|unit| unit.unit_id()).collect::<Vec<_>>());
+        value
+    }
+
+    /// One `wires` record of [`Self::inspect_schematic`], with its drawn `path`.
+    pub(crate) fn inspect_wire(&self, wire: &Wire) -> Value {
+        let mut inspected = wire.inspect();
+        inspected["path"] = json!(self.wire_path(wire));
+        inspected
+    }
+
+    /// One `junctions` record of [`Self::inspect_schematic`].
+    pub(crate) fn inspect_junction(&self, id: u64, point: Point) -> Value {
+        let mut value = json!({"id": format!("junction-{id}"), "x_nm": point.x_nm, "y_nm": point.y_nm});
+        if self.no_connect_ends.contains(&id) {
+            value["no_connect"] = json!(true);
+        }
+        value
+    }
+
+    /// One `sheet_symbols` record of [`Self::inspect_schematic`], with its pins.
+    pub(crate) fn inspect_sheet_symbol(&self, block: &hierarchy::SheetSymbol) -> Value {
+        let pins = self.sheet_pins(block).map(|pin| {
+            json!({"endpoint":WireEndpoint::SheetPin(pin.label.id).inspect(),"name":pin.label.name,"direction":pin.label.direction,"at":pin.at})
+        });
+        json!({
+            "id": format!("sheet-symbol-{}", block.id),
+            "child": block.child,
+            "name": self.child_name(block),
+            "at": block.at,
+            "size": self.sheet_symbol_size(block),
+            "pins": pins.collect::<Vec<_>>(),
+        })
+    }
+
+    /// One `hierarchical_labels` record of [`Self::inspect_schematic`].
+    pub(crate) fn inspect_hierarchical_label(label: &hierarchy::Label) -> Value {
+        json!({"id":format!("label-{}",label.id),"name":label.name,"direction":label.direction,"at":label.at,"endpoint":WireEndpoint::Label(label.id).inspect()})
     }
 
     /// Add `effective_fields` to each symbol of this sheet's [`Self::inspect_schematic`] reply:
@@ -6054,6 +6172,7 @@ impl Session {
             | buses::SET_ENTRY
             | buses::DELETE_ENTRY
             | buses::INSPECT
+            | schematic::sheet_inspect::INSPECT_SHEET
             | hierarchy::CREATE_CHILD
             | hierarchy::PLACE_SHEET
             | hierarchy::RESIZE_SHEET
@@ -6328,7 +6447,7 @@ impl Session {
                 "assembly_profiles":p.assembly_profiles(),
                 "boards": p.boards().map(|board| {
                     let routed = prepared.take_if(|(target, _)| *target == board.target).map_or_else(|| board.inspect_routed(), |(_, routed)| routed);
-                    let mut value = json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()});
+                    let mut value = json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "reference_intent":board.reference_intent(), "reference_bindings_needing_review":board.reference_bindings_needing_review().map(|(binding,state)| json!({"binding":binding,"state":state.as_str()})).collect::<Vec<_>>(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()});
                     let groups = board.inspect_matching_groups();
                     if !groups.is_empty() { value["matching_groups"] = json!(groups); }
                     if projection.in_boards() { value["footprints"] = json!(crate::board::projection::placed_footprints(p)); }
@@ -6589,6 +6708,10 @@ impl Session {
         if id == buses::INSPECT {
             self.validate_project_command(id, params)?;
             return self.inspect_buses(params);
+        }
+        if id == schematic::sheet_inspect::INSPECT_SHEET {
+            self.validate_project_command(id, params)?;
+            return self.sheet_query(params);
         }
         if id == nets::SHEET_OVERVIEW {
             self.validate_project_command(id, params)?;
@@ -7135,7 +7258,11 @@ impl Session {
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
+        let reviews_reference_intent = matches!(id, SET_BOARD_SETUP | PREVIEW_BOARD_SETUP)
+            && (params.get("reference_intent").is_some() || params.get("review_reference_bindings").is_some())
+            || id == CANCEL_BOARD_SETUP_PREVIEW;
         let check_copper_geometry = id.starts_with("pcb.")
+            && !reviews_reference_intent
             && !matches!(
                 id,
                 INSPECT_LAYER_GROUPS
@@ -7341,6 +7468,7 @@ impl Session {
                 | buses::SET_ENTRY
                 | buses::DELETE_ENTRY
                 | buses::INSPECT
+                | schematic::sheet_inspect::INSPECT_SHEET
                 | nets::SET_APPEARANCE
                 | nets::SET_PROPERTIES
                 | nets::INSPECT_APPEARANCE
@@ -7554,6 +7682,9 @@ impl Session {
             buses::DRAW | buses::SET | buses::DELETE | buses::PLACE_ENTRY | buses::SET_ENTRY | buses::DELETE_ENTRY => self.edit_bus(id, params)?,
             buses::INSPECT => {
                 self.inspect_buses(params)?;
+            }
+            schematic::sheet_inspect::INSPECT_SHEET => {
+                self.sheet_query(params)?;
             }
             hierarchy::CREATE_CHILD
             | hierarchy::PLACE_SHEET
@@ -8396,6 +8527,9 @@ impl Session {
         Self::needs_board_size_check_for(source, project, true)
     }
 
+    /// Decide whether a changed board needs the native byte-size check. Beyond routed copper,
+    /// package mapping, test points and relations, nonempty reference intent also triggers the
+    /// check: the persisted `reference_intent` object changes board bytes without any copper.
     fn needs_board_size_check_for(source: Option<&Project>, project: &Project, relations: bool) -> bool {
         source.is_none_or(|previous| !Arc::ptr_eq(&previous.board, &project.board))
             && (!project.board.tracks.is_empty()
@@ -8404,6 +8538,7 @@ impl Session {
                 || !project.board.assignments.is_empty()
                 || project.board.footprints().iter().any(|footprint| footprint.mapping.is_some())
                 || project.board.has_test_points()
+                || !project.board.reference_intent.is_empty()
                 || relations && project.board.relations.is_some())
     }
 
@@ -8459,7 +8594,7 @@ impl Session {
                 && !previous.board.arcs.is_empty()
                 && !Arc::ptr_eq(&previous.board, &project.board)
                 && previous.board.arcs == project.board.arcs
-                && previous.board != project.board
+                && Self::board_changed_beyond_reference_intent(&previous.board, &project.board)
             {
                 return Err(relations::reason("arc_board", board::arc::UNSUPPORTED, Value::Null));
             }
@@ -8467,7 +8602,7 @@ impl Session {
                 && !previous.board.teardrops.is_empty()
                 && !Arc::ptr_eq(&previous.board, &project.board)
                 && previous.board.teardrops == project.board.teardrops
-                && previous.board != project.board
+                && Self::board_changed_beyond_reference_intent(&previous.board, &project.board)
             {
                 return Err(CommandError::Unavailable(board::teardrop::UNSUPPORTED.into()));
             }
@@ -8560,7 +8695,7 @@ impl Session {
                 && !previous.board.arcs.is_empty()
                 && !Arc::ptr_eq(&previous.board, &project.board)
                 && previous.board.arcs == project.board.arcs
-                && previous.board != project.board
+                && Self::board_changed_beyond_reference_intent(&previous.board, &project.board)
             {
                 return Err(if relation_stage == RelationStage::Outer && (previous.board.relations.is_some() || project.board.relations.is_some()) {
                     relations::reason("arc_board", board::arc::UNSUPPORTED, Value::Null)
@@ -8572,7 +8707,7 @@ impl Session {
                 && !previous.board.teardrops.is_empty()
                 && !Arc::ptr_eq(&previous.board, &project.board)
                 && previous.board.teardrops == project.board.teardrops
-                && previous.board != project.board
+                && Self::board_changed_beyond_reference_intent(&previous.board, &project.board)
             {
                 return Err(CommandError::Unavailable(board::teardrop::UNSUPPORTED.into()));
             }
@@ -8696,6 +8831,22 @@ impl Session {
             None
         };
         Ok(relations::Prepared { snapshot: project, highest, digest, disclosure })
+    }
+
+    /// The compatibility guard still rejects all other board changes when it cannot revalidate
+    /// existing arc or teardrop geometry. Reference intent does not affect physical copper, so
+    /// compare the complete candidate with only that field temporarily restored to its old value.
+    /// The comparison runs on a private copy and never disturbs the shared board.
+    fn board_changed_beyond_reference_intent(before: &Arc<board::Board>, after: &Arc<board::Board>) -> bool {
+        if Arc::ptr_eq(before, after) {
+            return false;
+        }
+        if before.reference_intent == after.reference_intent {
+            return before != after;
+        }
+        let mut candidate = (**after).clone();
+        candidate.reference_intent = before.reference_intent.clone();
+        before.as_ref() != &candidate
     }
 
     /// A preview's private session captures one prepared candidate; ordinary callers publish

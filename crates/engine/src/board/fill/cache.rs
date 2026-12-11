@@ -76,6 +76,16 @@ impl Cache {
             && self.nets.as_ptr() == Arc::as_ptr(&project.net_registry)
             && self.classes.as_ptr() == Arc::as_ptr(&project.net_classes)
     }
+    /// A reference-only setup edit replaces the board allocation without touching any pour
+    /// input. Re-point this slot's board identity at the new allocation so a completed pour
+    /// stays served instead of blanking until a refill; every other edit keeps the old
+    /// pointer and misses as before.
+    pub(crate) fn rekey_reference_only(&mut self, old: &Arc<super::super::Board>, new: &Arc<super::super::Board>) {
+        if !self.suppressed && self.board.as_ptr() == Arc::as_ptr(old) {
+            self.board = Arc::downgrade(new);
+        }
+    }
+
     /// Borrow the matching slot's completed result; never start work or wait for it.
     fn current_result(&self, project: &Project) -> Option<&Result<Arc<Fill>, String>> {
         if self.suppressed || !self.matches(project) { None } else { self.slot.get() }
