@@ -241,7 +241,7 @@ fn shortcut_list_follows_wheel_scroll_mode() {
     let ctx = egui::Context::default();
     ctx.set_os(egui::os::OperatingSystem::Nix);
     let view_row = |navigation: Navigation, action: &str| {
-        crate::shortcut_list(&ctx, navigation).into_iter().find(|(section, row, _)| *section == "View" && *row == action).map(|(_, _, keys)| keys)
+        crate::preferences::navigation_shortcut_rows(&ctx, navigation).into_iter().find(|(row, _)| *row == action).map(|(_, keys)| keys)
     };
     let panning = Navigation { scroll: ScrollAction::Pan, middle_drag_zoom: true, ..Navigation::default() };
     assert_eq!(view_row(panning, "Pan").as_deref(), Some("mouse wheel"));

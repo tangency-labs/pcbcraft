@@ -1,10 +1,12 @@
-//! Command search: one box that finds every command the live MCP connection offers by its title
-//! or id, moves through the matches with the arrow keys and runs the highlighted one with Enter.
-//! The list and every run go through the live dispatcher MCP uses, so the box offers the same
-//! commands with the same refusals; the window fills in only what its own controls would.
+//! Command search: one box that finds every command the live MCP connection offers using the
+//! shared ranked keyword and EDA-synonym search core, moves through the matches with the arrow
+//! keys and runs the highlighted one with Enter. The list and every run go through the live
+//! dispatcher MCP uses, so the box offers the same commands with the same refusals; the window
+//! fills in only what its own controls would.
 
 use egui::{Context, Key, Modifiers};
 use pcbcraft_chrome::{controls, shell};
+use pcbcraft_engine::command_search::{SearchableCommand, search_commands};
 use pcbcraft_mcp::live::call_editor;
 use serde_json::{Value, json};
 
@@ -18,6 +20,7 @@ const ROWS_HEIGHT: f32 = 8.0 * 38.0;
 struct Entry {
     id: String,
     title: String,
+    summary: String,
     /// Required values the window does not fill in, typed as JSON after the id.
     needs: Vec<String>,
     /// An engine command that checks the project revision gets the current one.
@@ -27,10 +30,13 @@ struct Entry {
 }
 
 impl Entry {
-    /// Read a descriptor; one without an id is left out. A missing title shows the id.
+    /// Read a descriptor; one without an id is left out. A missing title shows the id. A missing
+    /// or non-string summary gives empty summary search text, so the command stays searchable by
+    /// its id and title only.
     fn from_descriptor(descriptor: &Value) -> Option<Self> {
         let id = descriptor["id"].as_str()?.to_owned();
         let title = descriptor["title"].as_str().unwrap_or(&id).to_owned();
+        let summary = descriptor["summary"].as_str().unwrap_or_default().to_owned();
         let declares = |name: &str| descriptor["params"]["properties"].get(name).is_some();
         let engine = pcbcraft_engine::command(&id).is_some();
         let revision = engine && declares("expected_revision");
@@ -43,7 +49,12 @@ impl Entry {
             .filter(|name| !(revision && *name == "expected_revision") && !(view && *name == "view"))
             .map(str::to_owned)
             .collect();
-        Some(Self { id, title, needs, revision, view })
+        Some(Self { id, title, summary, needs, revision, view })
+    }
+
+    /// Borrow the command fields consumed by the shared engine search core.
+    fn as_searchable(&self) -> SearchableCommand<'_> {
+        SearchableCommand { id: &self.id, title: &self.title, summary: &self.summary }
     }
 }
 
@@ -73,39 +84,15 @@ fn typed(query: &str) -> Option<(&str, &str)> {
 }
 
 impl Search {
-    /// The positions in `entries` of the commands the query finds, best first. A typed line
-    /// finds the command with exactly its id. Otherwise every word of the query must appear in
-    /// the title or the id, case-insensitively; titles that start with the query come first, then
-    /// titles with a word that starts with it, each group by title. An empty query lists all.
+    /// The positions in `entries` of the commands the query finds, best first. A typed `id {json}`
+    /// line finds the command with exactly its id; plain queries delegate to the shared engine
+    /// ranked keyword and EDA-synonym search core so desktop search matches MCP `list_commands`.
     fn matches(&self) -> Vec<usize> {
         if let Some((id, _)) = typed(&self.query) {
             return self.entries.iter().position(|entry| entry.id == id).into_iter().collect();
         }
-        let query = self.query.trim().to_lowercase();
-        let words: Vec<&str> = query.split_whitespace().collect();
-        let mut found: Vec<(u8, usize)> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(position, entry)| {
-                let title = entry.title.to_lowercase();
-                let text = format!("{title} {}", entry.id.to_lowercase());
-                if !words.iter().all(|word| text.contains(word)) {
-                    return None;
-                }
-                let rank = if title.starts_with(&query) {
-                    0
-                } else if title.split_whitespace().any(|word| word.starts_with(&query)) {
-                    1
-                } else {
-                    2
-                };
-                Some((rank, position))
-            })
-            .collect();
-        let title = |position: usize| self.entries.get(position).map(|entry| (&entry.title, &entry.id));
-        found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| title(a.1).cmp(&title(b.1))));
-        found.into_iter().map(|(_, position)| position).collect()
+        let searchable: Vec<SearchableCommand<'_>> = self.entries.iter().map(Entry::as_searchable).collect();
+        search_commands(&searchable, &self.query).into_iter().map(|hit| hit.index).collect()
     }
 
     /// The command at match position `row`, if there is one.
@@ -117,6 +104,12 @@ impl Search {
     #[cfg(test)]
     pub(super) fn ids(&self) -> Vec<&str> {
         self.entries.iter().map(|entry| entry.id.as_str()).collect()
+    }
+
+    /// The ids of the current ranked matches, best first.
+    #[cfg(test)]
+    pub(super) fn matched_ids(&self) -> Vec<&str> {
+        self.matches().into_iter().filter_map(|position| self.entries.get(position)).map(|entry| entry.id.as_str()).collect()
     }
 
     /// The text in the field.

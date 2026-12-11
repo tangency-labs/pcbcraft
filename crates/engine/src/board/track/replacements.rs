@@ -59,11 +59,14 @@ impl Changes {
 
 /// Apply paths to a private candidate and retain every fragment's original source for validation.
 /// Locked/unknown originals fail before their geometry is changed; source dimensions are retained.
+/// `fresh` receives the IDs of legs that do not keep their original's ID, in replacement order and
+/// then leg order; a single-leg replacement adds none.
 pub(super) fn apply(
     tracks: &mut Vec<Track>,
     replacements: &[Replacement],
     bent_drags: &BTreeSet<Uuid>,
     changed: &mut BTreeSet<Uuid>,
+    fresh: &mut Vec<Uuid>,
 ) -> Result<BTreeMap<Uuid, Uuid>, CommandError> {
     let positions: BTreeMap<_, _> = tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
     let count = tracks.len() + replacements.iter().map(|r| r.points.len() - 2).sum::<usize>();
@@ -88,6 +91,7 @@ pub(super) fn apply(
                 tracks[index] = track;
             } else {
                 tracks.push(track);
+                fresh.push(id);
             }
             changed.insert(id);
             origins.insert(id, original.id);
@@ -140,6 +144,9 @@ pub(super) struct Validation {
     origins: BTreeMap<Uuid, Uuid>,
     changed: BTreeSet<Uuid>,
     origin: Option<(Point, Uuid, i64)>,
+    route_landing: Option<(Point, Uuid, i64)>,
+    /// Request-local edge authority, resolved only when a changed contour reaches its edge check.
+    outline: Option<crate::board::drc::Outline>,
     joints: BTreeSet<Uuid>,
     drag_ends: BTreeMap<String, [Point; 2]>,
     bent_drags: BTreeMap<String, Vec<Point>>,
@@ -164,19 +171,35 @@ pub(super) struct Validation {
     chains: Option<Arc<super::chains::Chains>>,
     chain_paths: Vec<Replacement>,
     chain_checked: bool,
+    /// Vias the candidate moves, checked against the source's plane contacts.
+    moved_vias: BTreeSet<Uuid>,
+    planes: crate::board::route::pours::PlaneContacts,
 }
+/// Candidate geometry and identities carried from edit preparation into compound validation.
+pub(super) struct CandidateGeometry {
+    pub(super) geometry: Arc<BoardGeometry>,
+    pub(super) origins: BTreeMap<Uuid, Uuid>,
+    pub(super) changed: BTreeSet<Uuid>,
+    pub(super) first_segment_width_nm: Option<i64>,
+}
+
 impl Validation {
+    /// The enclosing circular command owns this landing and activates per-operand source
+    /// contact permissions while preserving the route's internal joints.
+    pub(super) fn with_route_landing(mut self, at: Point, layer: Uuid, width: i64) -> Self {
+        self.route_landing = Some((at, layer, width));
+        self
+    }
     /// Capture the final contact graph and replacement ownership, including each
     /// layer-specific pad projection. No result is accepted yet.
     pub(super) fn new(
         source: Source,
         preparation: Arc<Mutex<clearance::preparation::Preparation>>,
-        final_geometry: Arc<BoardGeometry>,
-        origins: BTreeMap<Uuid, Uuid>,
-        changed: BTreeSet<Uuid>,
+        candidate: CandidateGeometry,
         params: &Value,
         changes: &Changes,
     ) -> Result<Self, CommandError> {
+        let CandidateGeometry { geometry: final_geometry, origins, changed, first_segment_width_nm } = candidate;
         let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Missing board.".into()))?;
         let moves = &changes.vias;
         let dragged: Vec<Ends> = params.get("tracks").map(|_| param(params, "tracks")).transpose()?.unwrap_or_default();
@@ -194,9 +217,7 @@ impl Validation {
         let allow_clearance = allow_overlap || params["allow_clearance_violations"].as_bool() == Some(true);
         let direct_drag = params["mode"] == "highlight" && !dragged.is_empty() && moves.is_empty();
         let track_drag = direct_drag || !dragged.is_empty() && matches!(params["mode"].as_str(), Some("shove" | "shove_vias"));
-        if !joints.is_empty() && !track_drag {
-            crate::board::route::check_joint_drag_pours(view)?;
-        }
+        let moved_vias = moves.iter().map(|m| m.via).collect();
         let mut chain_paths = changes.tracks.clone();
         let mut centers = BTreeMap::new();
         for movement in moves {
@@ -220,17 +241,7 @@ impl Validation {
         chain_paths.retain(|r| !joints.contains(&r.track));
         let origin = if params.get("points").is_some() {
             let points: Vec<Point> = param(params, "points")?;
-            let width = match params.get("width_nm") {
-                Some(_) => param(params, "width_nm")?,
-                None => final_geometry
-                    .items
-                    .iter()
-                    .find(|item| {
-                        Uuid::parse_str(&item.name).is_ok_and(|id| changed.contains(&id) && !origins.contains_key(&id) && !joints.contains(&id))
-                    })
-                    .map(|item| (item.contour.radius * 2.) as i64)
-                    .ok_or_else(|| CommandError::Unavailable("Missing new route copper.".into()))?,
-            };
+            let width = first_segment_width_nm.ok_or_else(|| CommandError::Unavailable("Missing new route copper.".into()))?;
             Some((points[0], param(params, "layer")?, width))
         } else {
             None
@@ -248,6 +259,8 @@ impl Validation {
             }
         }
         Ok(Self {
+            moved_vias,
+            planes: Default::default(),
             chain_paths,
             chain_checked,
             chain_job: None,
@@ -270,6 +283,8 @@ impl Validation {
             origins,
             changed,
             origin,
+            route_landing: None,
+            outline: None,
             joints,
             drag_ends,
             bent_drags,
@@ -295,6 +310,8 @@ impl Validation {
     /// Preserve each source island as one final physical island, including interior pad and
     /// branch contacts. Then check changed contours with original membership/island identities,
     /// so a newly created connection cannot grant its own same-net or same-island exemption.
+    /// A moved via that touches a pour of its own net in the source is refused, judged by the
+    /// source capture's current fill or, while that is unavailable, by the zone outline.
     pub(super) fn step(&mut self, budget: usize) -> Result<bool, CommandError> {
         if budget == 0 {
             return Ok(false);
@@ -327,6 +344,14 @@ impl Validation {
                     .final_positions
                     .get(object)
                     .ok_or_else(|| CommandError::InvalidParams("A route replacement removed existing copper.".into()))?;
+                // The planner pins the same vias; a submitted move must not drop a plane connection.
+                if object.kind == ObjectKind::Via
+                    && Uuid::parse_str(&object.name).is_ok_and(|id| self.moved_vias.contains(&id))
+                    && self.planes.pins(source.authority(), object)?
+                {
+                    let message = "A via touching a copper pour of its own net cannot move. Use Remove pours first.";
+                    return Err(CommandError::InvalidParams(message.into()));
+                }
                 if !self.joints.is_empty() && Uuid::parse_str(&object.name).is_ok_and(|id| self.joints.contains(&id)) {
                     for i in source.candidates(&object.contour, &object.layers)? {
                         let other = &source.objects()[i];
@@ -379,7 +404,6 @@ impl Validation {
         }
         let query = self.final_query.as_ref().ok_or_else(|| CommandError::Unavailable("Missing replacement validation query.".into()))?;
         let view = self.source.snapshot.board_view(self.source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-        let outline = view.outline_edges();
         for (index, object) in query.objects().iter().enumerate().skip(self.cursor).take(budget.min(8)) {
             let changed = Uuid::parse_str(&object.name).is_ok_and(|id| self.changed.contains(&id));
             if !changed {
@@ -416,28 +440,43 @@ impl Validation {
                 let moved_via = (object.kind == ObjectKind::Via && self.final_displaced[index])
                     || (other.kind == ObjectKind::Via && self.final_displaced[decision.second]);
                 let retained_only = moved_via || !self.merge_same_net && (self.final_displaced[index] || self.final_displaced[decision.second]);
-                let exempt = if retained_only {
+                let explicit_landing =
+                    self.route_landing.into_iter().chain(self.origin.filter(|_| self.route_landing.is_some())).any(|(at, layer, _)| {
+                        let point = PadContour::capsule(at, at, 0.);
+                        !object.mechanical
+                            && !other.mechanical
+                            && object.layers.contains(&layer)
+                            && other.layers.contains(&layer)
+                            && object.contour.touches(&point)
+                            && other.contour.touches(&point)
+                    });
+                let circular_contact = self.circular_operand_contact(query, index, decision.second);
+                let unauthorized_circular_touch = circular_contact == Some(false) && decision.touches;
+                let exempt = if let Some(allowed) = circular_contact {
+                    allowed
+                } else if retained_only {
                     needs_clearance && self.preserves_local_contact(&source, query, index, decision.second, decision.clearance_nm as f64)
                 } else {
-                    same_net || same_island
+                    same_net || same_island || explicit_landing
                 };
                 let tie_bridge = self.final_geometry.is_tie_bridge(decision.second);
-                let violates = if tie_bridge {
-                    // The disposable query retains original intent for displacement checks.
-                    // Bridge contact instead needs the independently resolved final copper.
-                    let exact = self
-                        .final_geometry
-                        .evaluate(index, decision.second, decision.clearance_nm)
-                        .ok_or_else(|| CommandError::Unavailable("Missing copper pair in final net-tie validation.".into()))?;
-                    exact.clearance_violation || exact.conflicting_nets
-                } else {
-                    // Probe intent includes every net the candidate touches. A hit
-                    // elsewhere must not blame this unchanged, proven same-net joint.
-                    let retained_contact = self.track_drag && exempt && same_island && same_net;
-                    (decision.conflicting_nets && !retained_contact)
-                        || (other.mechanical && (decision.clearance_violation || joint_contact))
-                        || (!exempt && needs_clearance)
-                };
+                let violates = unauthorized_circular_touch
+                    || if tie_bridge {
+                        // The disposable query retains original intent for displacement checks.
+                        // Bridge contact instead needs the independently resolved final copper.
+                        let exact = self
+                            .final_geometry
+                            .evaluate(index, decision.second, decision.clearance_nm)
+                            .ok_or_else(|| CommandError::Unavailable("Missing copper pair in final net-tie validation.".into()))?;
+                        exact.clearance_violation || exact.conflicting_nets
+                    } else {
+                        // Probe intent includes every net the candidate touches. A hit
+                        // elsewhere must not blame this unchanged, proven same-net joint.
+                        let retained_contact = self.track_drag && exempt && same_island && same_net;
+                        (decision.conflicting_nets && !retained_contact)
+                            || (other.mechanical && (decision.clearance_violation || joint_contact))
+                            || (!exempt && needs_clearance)
+                    };
                 if violates {
                     if !tie_bridge && !other.mechanical && (self.allow_overlap || !decision.touches && !decision.conflicting_nets) {
                         if self.allow_clearance {
@@ -457,7 +496,15 @@ impl Validation {
                         }
                     }
                     let Some(collisions) = &mut self.collisions else {
-                        return Err(CommandError::InvalidParams("The compound route violates copper clearance or intended net membership.".into()));
+                        let message = if self.route_landing.is_some() {
+                            format!(
+                                "The compound route violates copper clearance or intended net membership: {} against {} (gap {:.0} nm, required {} nm; conflicting nets {}).",
+                                object.name, other.name, decision.gap_nm, decision.clearance_nm, decision.conflicting_nets
+                            )
+                        } else {
+                            "The compound route violates copper clearance or intended net membership.".into()
+                        };
+                        return Err(CommandError::InvalidParams(message));
                     };
                     if !self.final_displaced[decision.second]
                         && let Some(original) = self.final_origins[decision.second]
@@ -486,7 +533,7 @@ impl Validation {
             {
                 return Err(CommandError::InvalidParams(format!("The compound route violates {area}.")));
             }
-            if !outline.allows_copper(&object.contour, rules.edge_clearance_nm) {
+            if !self.outline.get_or_insert_with(|| view.outline_edges()).allows_copper(&object.contour, rules.edge_clearance_nm) {
                 return Err(CommandError::InvalidParams("The compound route violates the Board Outline clearance.".into()));
             }
         }
@@ -500,6 +547,43 @@ impl Validation {
             return Err(CommandError::CopperCollision { blockers });
         }
         Ok(true)
+    }
+
+    /// New circular-route copper retains class intent without inheriting permission to touch
+    /// an entire source island. Each operand must meet a picked endpoint itself. Internal
+    /// prefix/lead/arc joints keep the existing new-copper policy, including layer-change vias.
+    fn circular_operand_contact(&self, query: &ClearanceQuery, a: usize, b: usize) -> Option<bool> {
+        self.route_landing?;
+        let (left, right) = (&query.objects()[a], &query.objects()[b]);
+        let endpoints = |object: &Object| {
+            object
+                .contour
+                .arc_geometry()
+                .map(|arc| [arc.start_point(), arc.end_point()])
+                .or_else(|| object.contour.track_centerline())
+                .or_else(|| (object.kind == ObjectKind::Via).then_some([object.at, object.at]))
+        };
+        let layers_meet = left.layers.iter().any(|l| right.layers.contains(l));
+        match (self.final_origins[a], self.final_origins[b]) {
+            (Some(_), Some(_)) => None,
+            (None, None) => None,
+            (aa, _) => {
+                let new = if aa.is_none() { left } else { right };
+                Some(
+                    !left.mechanical
+                        && !right.mechanical
+                        && layers_meet
+                        && self.origin.into_iter().chain(self.route_landing).any(|(at, layer, _)| {
+                            let point = PadContour::capsule(at, at, 0.);
+                            endpoints(new).is_some_and(|ends| ends.contains(&at))
+                                && left.layers.contains(&layer)
+                                && right.layers.contains(&layer)
+                                && left.contour.touches(&point)
+                                && right.contour.touches(&point)
+                        }),
+                )
+            }
+        }
     }
 
     /// Within a source run, the complete stroke validator checks bends and
@@ -660,15 +744,22 @@ impl Validation {
     }
 
     /// Final contours retain the original island and membership of the same object
-    /// and layer projection. Only new route copper inherits the original pickup contact.
+    /// and layer projection. New route copper inherits pickup intent for class rules;
+    /// source contact permission is checked separately for each operand.
     fn with_source_intent(&mut self, source: &ClearanceQuery) -> Result<ClearanceQuery, CommandError> {
         let source_positions = ObjectPositions::<&str>::new(source.objects());
-        let contacts: Vec<_> = if let Some((at, layer, width)) = self.origin {
+        let mut contacts: Vec<_> = if let Some((at, layer, width)) = self.origin {
             let pickup = PadContour::segment(at, at, width)?;
             source.candidates(&pickup, &[layer])?.into_iter().filter(|i| source.objects()[*i].contour.touches(&pickup)).collect()
         } else {
             Vec::new()
         };
+        if let Some((at, layer, width)) = self.route_landing {
+            let landing = PadContour::segment(at, at, width)?;
+            contacts.extend(source.candidates(&landing, &[layer])?.into_iter().filter(|i| source.objects()[*i].contour.touches(&landing)));
+            contacts.sort_unstable();
+            contacts.dedup();
+        }
         let nets: Vec<_> =
             contacts.iter().flat_map(|i| source.objects()[*i].intended_nets.iter().copied()).collect::<BTreeSet<_>>().into_iter().collect();
         let island = contacts.first().map_or(usize::MAX, |i| source.objects()[*i].island);

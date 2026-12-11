@@ -87,7 +87,7 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
     if lines.any(|line| !line.trim().is_empty()) {
         return Err("Unexpected records after Excellon end".into());
     }
-    let layer = Layer { name: String::new(), role, marks, tools: tools.into_values().collect() };
+    let layer = Layer { name: String::new(), role, copper: None, marks, tools: tools.into_values().collect(), pads: Vec::new() };
     Ok((layer, frame.unwrap_or(CoordinateFrame::Legacy)))
 }
 

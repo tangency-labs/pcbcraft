@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    ADD_DRAWING, ADD_TRACKS, INITIALIZE_BOARD_SETUP, MOVE_SYMBOL, PLACE_RESISTOR, Project, SET_ASSEMBLY_PROFILE, authoring, catalog,
+    ADD_DRAWING, ADD_TRACKS, INITIALIZE_BOARD_SETUP, MOVE_SYMBOL, PLACE_FOOTPRINT, PLACE_RESISTOR, Project, SET_ASSEMBLY_PROFILE, authoring, catalog,
     error_codes::ErrorCode,
     library::parts::{Package, Reference},
     part_authoring::Record,
@@ -8,6 +8,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
+use uuid::Uuid;
 
 /// Create the same board and symbol through the ordinary authoring commands used by clients.
 fn fixture() -> Session {
@@ -57,6 +58,7 @@ fn publication_requests() -> (Value, Value) {
         part.packages.insert(
             "header".into(),
             Package {
+                model: None,
                 name: "Header".into(),
                 footprint: reference("header-1x02-254", 3),
                 mapping: [("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])].into(),
@@ -160,6 +162,10 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
         let params = match id {
             netlist::EXPORT_BOARD_NETLIST | CHECK_ASSEMBLY | board::fill::INSPECT_FILL => json!({"board":board}),
             netlist::COMPARE_NETLIST => json!({"netlist":netlist_text}),
+            board::fabrication::review::connectivity::CHECK_CONNECTIVITY => {
+                // A read: both hosts check the same generated files and give the same report.
+                json!({"board":board,"files":control.execute(EXPORT_FABRICATION, &json!({})).unwrap()["fabrication"]["files"].clone()})
+            }
             crate::net_labels::bus::INSPECT => json!({"id":project.net_labels().last().unwrap().object_id()}),
             no_connect::CHECK
             | erc::RUN
@@ -180,7 +186,13 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | sources::lifecycle::INSPECT
             | board::relations::commands::LIST
             | board::relations::commands::FEATURES
-            | EXPORT_FABRICATION => json!({}),
+            | EXPORT_FABRICATION
+            | EXPORT_ASSEMBLY
+            | crate::INSPECT_VARIANTS
+            | crate::buses::INSPECT
+            | crate::schematic::sheet_inspect::INSPECT_SHEET
+            | crate::BOM => json!({}),
+            crate::EXPORT_BOM => json!({"format":"xlsx","grouped":true}),
             clipboard_text::LABELS => json!({"text":"N1","style":"local","spacing_nm":2_540_000,"expected_revision":revision}),
             clipboard_text::OUTLINE => json!({"text":"0,0\n10,0\n10,10","units":"mm","closed":true,"expected_revision":revision}),
             clipboard::COPY => json!({"items":{"symbols":[symbol.id()],"wires":[]},"expected_revision":revision}),
@@ -189,6 +201,17 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             parameters::RESOLVE => json!({"text":"@project.Revision"}),
             annotation::PREVIEW => json!({"expected_revision":revision}),
             sheet_split::PREVIEW => json!({"items":{"symbols":[symbol.id()],"wires":[]},"name":"Split","expected_revision":revision}),
+            sheet_split::PREVIEW_MERGE => {
+                // A read: this one-sheet fixture has no child sheet to merge, so both hosts must
+                // give the same domain refusal, never a scope refusal.
+                let params = json!({"sheet":control.project().unwrap().sheet_target().id(),"expected_revision":revision});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::InvalidParams, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             crate::wire::cleanup::PREVIEW => {
                 json!({"items":{"symbols":[],"wires":[project.wires().last().unwrap().id()]},"expected_revision":revision})
             }
@@ -211,8 +234,46 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 continue;
             }
             CANCEL_UPDATE | CANCEL_BOARD_SETUP_PREVIEW => continue, // Tested with their corresponding preview.
+            board::back_annotation::PREVIEW_REFERENCE_RENAME => {
+                // A read: this fixture has no placed footprint, so both hosts must give the same
+                // lookup failure, never a scope refusal. The successful read-only preview is in
+                // read_only_sessions_preview_a_board_reference_rename_without_changing_the_project.
+                let params = json!({"board":board,"footprint":"footprint-999","reference":"R50","expected_revision":revision});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             PREVIEW_ASSEMBLY_PROFILE => json!({"board":board,"profile":profile,"revision":1,"expected_revision":revision}),
+            board::plane_zone::PREVIEW_PLANE_ZONE => {
+                // Without a plane default, both scopes must report the model's refusal.
+                let params = json!({"board":board,"layer":layer,"expected_revision":revision});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::InvalidParams, "{id}: {expected}");
+                assert!(expected.to_string().contains("plane default"), "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
+            board::circular_guide::INSPECT_GUIDES => json!({"board":board}),
             board::class_rules::ROUTE_RULES => json!({"at":{"x_nm":0,"y_nm":0},"layer":layer}),
+            board::region::INSPECT_REGION => {
+                json!({"bounds":{"min":{"x_nm":-100_000_000,"y_nm":-100_000_000},"max":{"x_nm":100_000_000,"y_nm":100_000_000}},"layer":layer})
+            }
+            board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING => {
+                // A read refused the same way on both hosts: the fixture board has no placed
+                // part. The successful runs are in board::assembly::drawing::tests.
+                let params = json!({"board":board});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             board::power::TRACK_CAPACITY => {
                 // A read: the derived target resolves identically on both hosts, never by
                 // scope. Here it has no board counterpart; the successful runs are in
@@ -236,6 +297,28 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 }
                 continue;
             }
+            board::route_length::MEASURE_ROUTES => {
+                // A read with the same derivation story as the power analyses; the
+                // successful runs are in board::route_length::tests.
+                let params = json!({"target":net,"from":{"footprint":"footprint-2","pad":"1"},"to":{"footprint":"footprint-3","pad":"1"}});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
+            board::route_length::MEASURE_SIGNAL_PATH => {
+                // A read: both hosts give the same lookup refusal, never a scope refusal;
+                // the measured runs are in board::route_length::signal_path::tests.
+                let params = json!({"from":{"footprint":"footprint-2","pad":"1"},"to":{"footprint":"footprint-3","pad":"2"}});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             board::power::VOLTAGE_DROP_CONTEXT => {
                 let params = json!({"board":board,"track":uuid::Uuid::from_u128(42)});
                 let expected = control.execute(id, &params).unwrap_err();
@@ -246,16 +329,64 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 continue;
             }
             board::route::PLAN_ROUTE => json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":1_000_000,"y_nm":0},"layer":layer}),
+            board::route_quality::ROUTE_QUALITY => json!({"limit":10}),
+            board::placement_report::PLACEMENT_REPORT => {
+                // A read: both hosts give the same report or the same refusal, never a scope
+                // refusal. The reported figures are checked in board::placement_report::tests.
+                let params = json!({"board":board,"limit":5});
+                let outcome = |result: Result<Value, CommandError>| result.map_err(|error| (error.code(), error.to_string()));
+                let expected = outcome(control.execute(id, &params));
+                assert!(expected.as_ref().err().is_none_or(|(code, _)| *code != ErrorCode::OutOfScope), "{id}: {expected:?}");
+                assert_eq!(outcome(reader.execute(id, &params)), expected, "{id}");
+                assert_eq!(outcome(reader.apply(id, &params).map(|revision| json!(revision))).err(), expected.err(), "{id}");
+                continue;
+            }
             net_classes::RESOLVE => json!({"classes":[]}),
+            board::matching_groups::INSPECT => json!({"board":board}),
+            board::matching_groups::report::REPORT => json!({"board":board}),
             nets::INSPECT_APPEARANCE => json!({"target":net}),
+            nets::FIND_CLASS_CANDIDATES => json!({"pattern":"REV*"}),
             nets::intent::INSPECT => json!({"version":1,"target":{"kind":"net_class","project":project.id(),"class":class}}),
             sources::SEARCH => json!({"query":"resistor"}),
             sources::RESOLVE_PART => json!({"library":"parts-demo","definition":"resistor","definition_revision":1}),
+            sources::REVIEW_PACKAGE_MAP => json!({"library":"parts-demo","definition":"resistor","definition_revision":1}),
             sources::READ_SYMBOL => json!({"symbol":symbol.id()}),
             sources::PARSE_QUANTITY => json!({"quantity":"resistance","value":"100 mΩ"}),
+            sources::COMPARE_PARTS => {
+                let part = json!({"kind":"part","library":"parts-demo","id":"resistor","revision":1});
+                json!({"candidates":[part,part]})
+            }
             sources::PREVIEW_PIN_REMAP => json!({"item":remap_item,"pins":[{"unit":"main","object":"1","number":"7"}]}),
             sources::PREVIEW_PIN_TABLE => json!({"text":"Number,Name,Type,Unit,Side\n1,VCC,power_in,main,top\n"}),
+            sources::CHECK_LAND_PATTERN_DEVIATION => json!({
+                "library": "basic-components",
+                "definition": "resistor-0603",
+                "definition_revision": 4,
+                "input": {
+                    "family": "chip",
+                    "density": "b",
+                    "nominal_length_nm": 1_600_000,
+                    "lead_span": {"min_nm": 1_500_000, "max_nm": 1_700_000},
+                    "terminal_length": {"min_nm": 200_000, "max_nm": 500_000},
+                    "terminal_width": {"min_nm": 700_000, "max_nm": 900_000},
+                    "fabrication_tolerance_nm": 100_000,
+                    "placement_tolerance_nm": 50_000
+                },
+                "tolerance_nm": 200_000
+            }),
             sources::WHERE_USED => where_used.clone(),
+            board::replication::MATCH_BLOCK_TARGETS => {
+                // A read: this fixture's board has no placed footprint, so both hosts must give the
+                // same lookup failure, never a scope refusal. Successful matching is tested in
+                // board::replication::tests.
+                let params = json!({"board":board,"footprints":["footprint-1"]});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             sources::PREVIEW_FOOTPRINT_REVISION => {
                 // A read: this fixture has no library placement, so both hosts must give the same
                 // lookup failure, never a scope refusal. The successful read-only preview is in
@@ -282,7 +413,36 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             }
             sources::PREPARE_PART_PUBLICATION => part_publication.clone(),
             sources::PREPARE_PUBLICATION => item_publication.clone(),
+            sources::PREPARE_MODEL_IMPORT => {
+                use base64::{Engine as _, engine::general_purpose::STANDARD};
+                let step = include_bytes!("../../../geometry/tests/fixtures/step/box.step");
+                json!({"documents":{"library.json":item_publication["documents"]["library.json"]},"step_base64":STANDARD.encode(step),
+                    "metadata":{"name":"Box","license":"CC0-1.0","redistribution":"unknown","source":{"kind":"original","reference":"pcbcraft","locator":"tests"}}})
+            }
             check::CHECK => json!({"documents":part_publication["documents"],"record":part_publication["record"]}),
+            board::via_nets::INSPECT_VIA_CONTACTS => {
+                // A read: this fixture has no vias, so both hosts give the same selection
+                // refusal, never a scope refusal. The successful clipped-contact inspection
+                // is in via_nets' tests.
+                let absent = Uuid::from_u128(0x949);
+                let params = json!({"board":board,"vias":[absent],"expected_revision":revision});
+                let expected = control.execute(id, &params).unwrap_err();
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
+            board::reference_check::CHECK => {
+                // A read: an absent track gives the same lookup failure on both hosts, never
+                // a scope refusal. The successful zone-only check is in reference_check's tests.
+                let params = json!({"board":board,"track":Uuid::from_u128(0x263),"expected_revision":revision});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             sources::lifecycle::LOOKUP => json!({"library":"parts-demo","assertion":"resistor-assessment","assertion_revision":1}),
             _ => {
                 let invalid = json!({"expected_revision":revision + 1,"extra":true});
@@ -310,6 +470,9 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
         } else {
             assert_eq!(actual, expected, "{id}");
         }
+        if id == nets::FIND_CLASS_CANDIDATES {
+            assert_eq!(actual["candidates"][0]["names"], json!(["REVIEW"]));
+        }
         if id == annotation::PREVIEW {
             assert_eq!(actual["annotation_preview"]["rows"].as_array().map(Vec::len), Some(1));
             assert_eq!(actual["annotation_preview"]["errors"], json!([]));
@@ -332,6 +495,11 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             assert_eq!(actual["findings"], json!([]));
             assert_eq!(actual["can_accept"], true);
             assert_eq!(actual["created"], false);
+            assert_eq!(actual["saved"], false);
+        }
+        if id == sources::CHECK_LAND_PATTERN_DEVIATION {
+            assert_eq!(actual["report"]["lands"].as_array().map(Vec::len), Some(2));
+            assert_eq!(actual["within_tolerance"], true);
             assert_eq!(actual["saved"], false);
         }
         if id == sources::WHERE_USED {
@@ -460,6 +628,50 @@ fn library_check_runs_read_only_without_changing_the_session() {
     assert_eq!(rules, ["package.terminal.unmapped", "package.pad.unaccounted"]);
     assert!(report.get("documents").is_none(), "a check never returns documents to write");
     assert_eq!(reader.apply(check::CHECK, &params).unwrap(), revision);
+    assert_eq!(reader.revision(), revision);
+    assert_eq!(reader.inspect(), before);
+    assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
+    assert_eq!(encode_documents(reader.snapshot().unwrap()).unwrap(), documents);
+}
+
+/// A read-only reviewer can preview a board reference rename without mutating the project.
+#[test]
+fn read_only_sessions_preview_a_board_reference_rename_without_changing_the_project() {
+    let mut editor = fixture();
+    let board = editor.project().unwrap().board_target().unwrap().board;
+    let symbol = editor.project().unwrap().symbols()[0].id();
+    editor
+        .apply(
+            PLACE_FOOTPRINT,
+            &json!({"board":board,"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":editor.revision()}),
+        )
+        .unwrap();
+    let project = editor.snapshot().unwrap();
+    let target = project.board_target().unwrap();
+    let footprint = project.board_view(target).unwrap().footprint_ids().next().unwrap();
+    let part = project.symbols()[0].component_id();
+    let current = project.reference(&project.symbols()[0]);
+    let documents = encode_documents(project.clone()).unwrap();
+
+    let mut reader = Session::with_scope(SessionScope::ReadOnly);
+    reader.open_snapshot(project.clone());
+    let mut control = Session::default();
+    control.open_snapshot(project.clone());
+    let before = reader.inspect();
+    let revision = reader.revision();
+    let params = json!({"board":board,"footprint":footprint,"reference":"R50","expected_revision":revision});
+
+    let expected = control.execute(board::back_annotation::PREVIEW_REFERENCE_RENAME, &params).unwrap();
+    let actual = reader.execute(board::back_annotation::PREVIEW_REFERENCE_RENAME, &params).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        actual,
+        json!({"revision":revision,"back_annotation_preview":{"board":board,"changes":[{
+            "kind":"reference","part_instance":part,"footprint":footprint,"before":current,"after":"R50"
+        }]}})
+    );
+    assert_eq!(reader.apply(board::back_annotation::PREVIEW_REFERENCE_RENAME, &params).unwrap(), revision);
+
     assert_eq!(reader.revision(), revision);
     assert_eq!(reader.inspect(), before);
     assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));

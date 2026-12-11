@@ -179,6 +179,7 @@ fn graph_marker_fixture(project: &Project, target: crate::SheetTarget, at: crate
                 id: 20_000 + index as u64,
                 name: format!("BALLAST-{index}"),
                 style: crate::net_labels::Style::Local,
+                shape: None,
                 at,
                 rotation: 0,
                 text: None,
@@ -256,6 +257,7 @@ fn graph_route_fixture(project: &Project, target: crate::SheetTarget, count: i64
             ordinal: start + 2,
             endpoints: [WireEndpoint::Junction(start), WireEndpoint::Junction(start + 1)],
             bends: Some((1..=64).map(point).collect()),
+            locked: false,
         });
     }
     snapshot
