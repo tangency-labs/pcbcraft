@@ -638,6 +638,7 @@ fn newer(path: &str, found: &str, newest: &str) -> String {
 /// Each versioned document saved by a newer release is refused as newer before any field or
 /// cross-document check, through full decoding and the entry-point path helpers alike. The input
 /// is the production encoder's output with only the format number raised.
+/// Unrecognized headers beyond the newest supported version report a newer-format error for each document kind.
 #[test]
 fn newer_document_formats_are_refused_as_newer() {
     let mut s = Session::default();
@@ -650,7 +651,7 @@ fn newer_document_formats_are_refused_as_newer() {
     let newest = |path: &str| match path {
         ENTRY_POINT => super::documents::MODEL_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => super::documents::DRIVING_RELATION_BOARD_FORMAT,
+        path if path.ends_with("/board.json") => super::documents::COMBINED_ISLAND_AREA_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V9,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
@@ -685,7 +686,7 @@ fn newer_document_formats_are_refused_as_newer() {
         value["format"] = json!("pcbcraft-board/99");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::DRIVING_RELATION_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::COMBINED_ISLAND_AREA_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();
