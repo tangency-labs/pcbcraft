@@ -1034,7 +1034,12 @@ fn merge_refuses_sheet_cap_overflows_with_cap_exceeded() {
         let wires = Arc::make_mut(&mut sheet.wires);
         'pairs: for a in 0..jids.len() {
             for b in (a + 1)..jids.len() {
-                wires.push(Wire { ordinal: wid, endpoints: [WireEndpoint::Junction(jids[a]), WireEndpoint::Junction(jids[b])], bends: None, locked: false });
+                wires.push(Wire {
+                    ordinal: wid,
+                    endpoints: [WireEndpoint::Junction(jids[a]), WireEndpoint::Junction(jids[b])],
+                    bends: None,
+                    locked: false,
+                });
                 wid += 1;
                 if wires.len() == 2050 {
                     break 'pairs;
