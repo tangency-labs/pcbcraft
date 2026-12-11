@@ -212,7 +212,7 @@ impl Thumbnail {
         if self.is_empty() || !rect.is_positive() {
             return;
         }
-        let t = Tokens::get();
+        let t = Tokens::drawing();
         let (step, screen) = fit(rect, frame);
         let painter = painter.with_clip_rect(painter.clip_rect().intersect(rect));
         painter.rect_filled(rect, 0, appearance.canvas);
@@ -303,7 +303,7 @@ const LABEL_MARKER: f32 = 4.0;
 /// Fit `frame`, in grid steps, into the card `rect`: the screen points per grid step and the
 /// mapping from a grid position to the screen.
 fn fit(rect: Rect, frame: Rect) -> (f32, impl Fn(Pos2) -> Pos2 + Copy) {
-    let target = rect.shrink(Tokens::get().space_8);
+    let target = rect.shrink(Tokens::drawing().space_8);
     let bounds = frame.expand(theme::SCHEMATIC_FIT_MARGIN / theme::SCHEMATIC_GRID_SPACING);
     let step = (target.width() / bounds.width()).min(target.height() / bounds.height()).min(theme::SCHEMATIC_PREVIEW_MAX_STEP);
     (step, move |point: Pos2| target.center() + (point - bounds.center()) * step)

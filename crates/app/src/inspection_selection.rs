@@ -132,7 +132,7 @@ pub(super) fn pad_numbers(
 
 /// Original electronics inspection geometry reuses the shared selection ink.
 fn ring(painter: &Painter, center: egui::Pos2) {
-    painter.circle_stroke(center, 7., Stroke::new(2., pcbcraft_chrome::Tokens::get().accent));
+    painter.circle_stroke(center, 7., Stroke::new(2., pcbcraft_chrome::Tokens::drawing().accent));
 }
 
 impl PcbApp {
@@ -175,12 +175,13 @@ impl PcbApp {
     }
 
     /// Inspection-only selections never turn hovered owner shortcuts into edit authority.
-    /// Explicit drawing tools and modified navigation shortcuts remain available.
+    /// Explicit drawing tools and modified navigation shortcuts remain available, and so do the
+    /// keys of a selected bus or bus entry kept beside an additive inspection.
     pub(super) fn consume_inspection_edit_keys(&self, ctx: &egui::Context) {
         let view = &self.views.active;
         let only = !view.inspection.is_empty()
             && match view.workspace {
-                Workspace::Schematic => view.schematic.tool.is_none() && view.schematic.selection.is_empty(),
+                Workspace::Schematic => view.schematic.tool.is_none() && view.schematic.selection.is_empty() && view.schematic.selected_bus.is_none(),
                 Workspace::Board => {
                     !crate::board_clipboard::busy(&view.board)
                         && view.board.selection.is_empty()
@@ -191,13 +192,31 @@ impl PcbApp {
                 }
             };
         if only {
-            ctx.input_mut(|input| {
-                for key in [egui::Key::M, egui::Key::G, egui::Key::R, egui::Key::E, egui::Key::Delete, egui::Key::Backspace] {
-                    input.consume_key(Modifiers::NONE, key);
+            let actions: &[&str] = match view.workspace {
+                Workspace::Board => {
+                    &[crate::keymap::BOARD_MOVE, crate::keymap::BOARD_ROTATE_CCW, crate::keymap::BOARD_ROTATE_CW, crate::keymap::BOARD_FLIP]
                 }
-                let keys = if view.workspace == Workspace::Board { &[egui::Key::F][..] } else { &[egui::Key::X, egui::Key::Y][..] };
-                for key in keys {
-                    input.consume_key(Modifiers::NONE, *key);
+                Workspace::Schematic => &[
+                    crate::keymap::SCHEMATIC_MOVE,
+                    crate::keymap::SCHEMATIC_GRAB,
+                    crate::keymap::SCHEMATIC_ROTATE,
+                    crate::keymap::SCHEMATIC_EDIT,
+                    crate::keymap::SCHEMATIC_MIRROR_X,
+                    crate::keymap::SCHEMATIC_MIRROR_Y,
+                ],
+            };
+            // On the board a Delete/Backspace chord bound to an action that runs there stays for that
+            // action, since the board's Delete handler yields it too; the schematic swallows them all.
+            let bound = match view.workspace {
+                Workspace::Board => crate::keymap::active_in(crate::keymap::Scope::Board),
+                Workspace::Schematic => Vec::new(),
+            };
+            ctx.input_mut(|input| {
+                for key in [egui::Key::Delete, egui::Key::Backspace] {
+                    self.keymap.consume_unbound_key(input, key, &bound);
+                }
+                for action in actions {
+                    while self.keymap.consume_in_input(input, action) {}
                 }
             });
         }

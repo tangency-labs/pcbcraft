@@ -130,6 +130,26 @@ fn an_attached_wire_follows_a_moved_sheet_pin() {
     assert_eq!(f.parent_projection().endpoint_position(end), Some(at(10 * G, 10 * G)));
 }
 
+/// A child sheet with a moved pin and a bus keeps the explicit `parent_pin` in sheet/15, reopens
+/// unchanged, and returns to its sheet/11 bytes once the bus is deleted.
+#[test]
+fn a_bus_on_a_sheet_with_a_moved_pin_saves_in_the_bus_format() {
+    let mut f = fixture();
+    let child_path = format!("sheets/{}.json", f.child.id());
+    f.move_pin(f.input, 5 * G, 0).unwrap();
+    let pinned = persistence::encode_documents(f.s.snapshot().unwrap()).unwrap();
+    let params = json!({"sheet":f.child.id(),"points":[at(40 * G, 40 * G), at(60 * G, 40 * G)],"expected_revision":f.s.revision()});
+    f.s.apply(crate::buses::DRAW, &params).unwrap();
+    let docs = persistence::encode_documents(f.s.snapshot().unwrap()).unwrap();
+    let child: Value = serde_json::from_slice(&docs[&child_path]).unwrap();
+    assert_eq!(child["format"], "pcbcraft-sheet/15");
+    assert_eq!(child["labels"][0]["parent_pin"], json!({"edge":"top","offset_nm":5*G}));
+    assert_eq!(persistence::encode_documents(persistence::decode_documents(&docs).unwrap()).unwrap(), docs);
+    let id = f.s.snapshot().unwrap().for_sheet(f.child).unwrap().buses()[0].object_id();
+    f.s.apply(crate::buses::DELETE, &json!({"sheet":f.child.id(),"id":id,"expected_revision":f.s.revision()})).unwrap();
+    assert_eq!(persistence::encode_documents(f.s.snapshot().unwrap()).unwrap()[&child_path], pinned[&child_path]);
+}
+
 /// A moved pin is an explicit `parent_pin` on the child label, saved in sheet/11 and reopened
 /// unchanged. A project without moved pins keeps its exact sheet/10 bytes.
 #[test]
@@ -192,6 +212,25 @@ fn explicit_pins_follow_sheet_moves_and_resizes() {
     apply(&mut f.s, RESIZE_SHEET, resize(20 * G));
     assert_eq!(f.pin(f.input), (at(22 * G, 5 * G), PinEdge::Top));
     assert_eq!(f.pin(f.output), (at(30 * G, 9 * G), PinEdge::Right));
+}
+
+/// A resize keeps a grid step between each moved pin and the corner past it, so it never
+/// leaves a pin where `schematic.move_sheet_pin` refuses to put one.
+#[test]
+fn a_resize_never_pushes_a_moved_pin_onto_a_corner() {
+    let mut f = fixture();
+    f.move_pin(f.input, 12 * G, 0).unwrap();
+    f.move_pin(f.output, 16 * G, 9 * G).unwrap();
+    let p = f.parent_projection();
+    assert_eq!(p.sheet_symbol_resize_min(&p.sheet_symbols()[0]), at(13 * G, 10 * G));
+    let parent = f.parent.id();
+    for (width, height) in [(12 * G, 10 * G), (16 * G, 9 * G)] {
+        let params = json!({"sheet":parent,"id":f.block,"x_nm":0,"y_nm":0,"width_nm":width,"height_nm":height,"expected_revision":f.s.revision()});
+        assert!(f.s.apply(RESIZE_SHEET, &params).is_err(), "{width} x {height}");
+    }
+    apply(&mut f.s, RESIZE_SHEET, json!({"sheet":parent,"id":f.block,"x_nm":0,"y_nm":0,"width_nm":13*G,"height_nm":10*G}));
+    assert_eq!(f.pin(f.input), (at(12 * G, 0), PinEdge::Top));
+    assert_eq!(f.pin(f.output), (at(13 * G, 9 * G), PinEdge::Right));
 }
 
 /// Taking the pin that grew a legacy-sized box off its edge keeps the box's size, so no other

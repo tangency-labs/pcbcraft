@@ -15,6 +15,16 @@ fn assert_gap(a: &Regions, b: &Regions, expected: f64) {
     }
 }
 
+/// A gap query compares the implicit closing edge as well as explicitly stored segments.
+#[test]
+fn boundary_count_includes_the_join_used_by_the_gap_query() {
+    let mut stock = rectangle(0, 0, 4 * MM, 4 * MM);
+    stock.regions[0].outer.segs.pop().unwrap();
+    assert_eq!(stock.regions[0].outer.segs.len(), 3);
+    assert_eq!(stock.boundary_edge_count().unwrap(), 4);
+    assert_gap(&stock, &Regions::circle([-2 * MM, 2 * MM], 2 * MM).unwrap(), MM as f64);
+}
+
 #[test]
 fn circular_boundaries_measure_through_holes_and_touch_at_oblique_angles() {
     let ring = Regions::circular_ring([0, 0], 5_500_000.0, 500_000.0).unwrap();

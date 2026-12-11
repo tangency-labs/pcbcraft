@@ -6,13 +6,18 @@ use pcbcraft_chrome::{automation, properties, shell, units, workspace};
 use pcbcraft_engine::{
     board::{
         clipboard::BoardSelection,
-        drc::{CheckSource, Kind, Report},
-        view::{BoardTarget, BoardView},
+        definition::GraphicPurpose,
+        drc::{CheckSource, Cursor, Kind, Report},
+        setup::{Layer, LayerPurpose, Side},
+        view::{BoardTarget, BoardView, CopperLayers, PadView},
     },
     schematic::Point,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
+
+/// Concise hint shown when a finding has finite geometry but no uncovered canvas area to frame it.
+const NARROW_PANE_HINT: &str = "Narrow view: collapse or move panels to frame the finding.";
 
 /// The last check this view ran, with the revision and board it describes.
 #[derive(Debug)]
@@ -20,9 +25,16 @@ struct Ran {
     source: CheckSource,
     outdated: bool,
     report: Report,
+    /// The `next` cursors that led from the first page to this one; empty on the first page.
+    trail: Vec<Cursor>,
 }
 
-/// Per-view DRC state: whether the card is open, the last result and the focused finding.
+/// Shown when paging or focusing is refused because the displayed result no longer describes
+/// the board.
+pub(super) const OUT_OF_DATE: &str = "This check is out of date. Run it again to inspect its findings.";
+
+/// Per-view DRC state: whether the card is open, the last result and the focused finding, by
+/// its global position in the canonical finding order.
 #[derive(Debug)]
 pub(super) struct Drc {
     pub(super) open: bool,
@@ -34,6 +46,11 @@ pub(super) struct Drc {
     generation: u64,
     waiting: bool,
     notice: Option<String>,
+    hidden_layers_hint: Option<String>,
+    hidden_layers_synced: Option<BTreeSet<String>>,
+    deferred_frame_hint: bool,
+    /// The cursor trail of the outstanding request, kept with its result when it completes.
+    requested: Vec<Cursor>,
 }
 
 impl Default for Drc {
@@ -49,6 +66,10 @@ impl Default for Drc {
             generation: 0,
             waiting: false,
             notice: None,
+            hidden_layers_hint: None,
+            hidden_layers_synced: None,
+            deferred_frame_hint: false,
+            requested: Vec::new(),
         }
     }
 }
@@ -65,6 +86,21 @@ pub(super) enum Action {
         index: usize,
     },
     Rerun,
+    /// An outstanding check was canceled; callers cancel any DRC-owned deferred camera frame so
+    /// newly uncovered canvas space does not frame the cleared finding.
+    Cancel {
+        cancel_deferred_frame: bool,
+    },
+    /// The card closed; callers cancel any DRC-owned deferred camera frame so newly uncovered
+    /// canvas space does not frame the closed finding.
+    Close {
+        cancel_deferred_frame: bool,
+    },
+    /// List the page of the displayed result after the last cursor of this trail, or the first
+    /// page when the trail is empty.
+    Page {
+        trail: Vec<Cursor>,
+    },
 }
 
 /// A short human label for each finding kind.
@@ -72,6 +108,7 @@ fn label(kind: Kind) -> &'static str {
     match kind {
         Kind::ZoneNetUnavailable => "Zone net unavailable",
         Kind::ZoneDisconnected => "Disconnected zone island",
+        Kind::ThermalSpokes => "Too few thermal spokes",
         Kind::ZoneFillUnavailable => "Zone fill unavailable",
         Kind::ZoneFabrication => "Zone fill not writable to Gerber",
         Kind::NetClassConflict => "Conflicting net-class rules",
@@ -87,6 +124,7 @@ fn label(kind: Kind) -> &'static str {
         Kind::HoleToHole => "Hole to hole",
         Kind::HoleToCopper => "Hole to copper",
         Kind::Unconnected => "Unconnected",
+        Kind::UnconnectedUnavailable => "Unrouted connections not checked",
         Kind::NoOutline => "No outline",
         Kind::AmbiguousOutline => "Ambiguous outline",
         Kind::OutsideBoard => "Outside board",
@@ -99,26 +137,63 @@ fn label(kind: Kind) -> &'static str {
 }
 
 impl Drc {
-    /// Capture read-only checker work without preparing geometry on the interactive path.
+    /// Capture read-only checker work for the first page without preparing geometry on the
+    /// interactive path.
     pub(super) fn run(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget) -> Result<(), String> {
-        let job = session.design_check_job(&serde_json::json!({"board":target.board})).map_err(|e| e.to_string())?;
+        self.request(session, target, Vec::new())
+    }
+
+    /// List another page of the displayed result by running the same check job after the last
+    /// cursor of `trail` (the first page when it is empty). A cursor page retains at most one
+    /// page of findings, so late pages cost no more memory than early ones. The result must still
+    /// describe `target` at the session's current revision, so the new page comes from the same
+    /// board and rules and keeps the same totals; an out-of-date or missing result is refused
+    /// with [`OUT_OF_DATE`] and nothing is queued. A board edit while the page is checked
+    /// discards it like any other check.
+    pub(super) fn turn_page(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget, trail: Vec<Cursor>) -> Result<(), String> {
+        let current = self.result.as_ref().is_some_and(|ran| !ran.outdated && ran.source.target() == target && ran.source.is_current(session));
+        if !current {
+            return Err(OUT_OF_DATE.into());
+        }
+        self.request(session, target, trail)
+    }
+
+    /// Queue a check of `target` listing the page after the last cursor of `trail`, replacing
+    /// any outstanding request for this view. The displayed result stays until the new one
+    /// completes.
+    fn request(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget, trail: Vec<Cursor>) -> Result<(), String> {
+        let mut params = serde_json::json!({"board":target.board});
+        if let Some(after) = trail.last() {
+            params["after"] = serde_json::to_value(after).map_err(|e| e.to_string())?;
+        }
+        let job = session.design_check_job(&params).map_err(|e| e.to_string())?;
+        self.requested = trail;
         self.generation = self.generation.wrapping_add(1);
         self.queue.submit(jobs::Request { id: self.generation, job });
         self.waiting = true;
         self.notice = None;
         self.focus = None;
+        self.clear_focus_hints();
         self.open = true;
         self.collapsed = false;
         Ok(())
     }
 
     /// Invalidate this view's generation before signaling cooperative worker cancellation.
-    pub(super) fn cancel(&mut self) {
+    /// Returns true when cancellation dropped a DRC-owned deferred camera frame that the owning
+    /// camera must cancel.
+    pub(super) fn cancel(&mut self) -> bool {
         if self.waiting {
             self.generation = self.generation.wrapping_add(1);
             self.waiting = false;
             self.notice = Some("Check canceled".into());
+            self.focus = None;
+            let cancel_deferred_frame = self.deferred_frame_hint;
+            self.clear_focus_hints();
             self.queue.cancel();
+            cancel_deferred_frame
+        } else {
+            false
         }
     }
 
@@ -126,9 +201,12 @@ impl Drc {
     pub(super) fn poll(&mut self, session: &pcbcraft_engine::Session, target: Option<BoardTarget>) -> bool {
         if let Some(ran) = &mut self.result {
             ran.outdated = !ran.source.is_current(session);
+            if ran.outdated {
+                self.clear_focus_hints();
+            }
         }
         if self.waiting && !self.queue.current(session, target) {
-            self.cancel();
+            let _ = self.cancel();
             self.notice = Some("Board changed; check discarded".into());
         }
         let completion = self.queue.poll();
@@ -137,12 +215,15 @@ impl Drc {
             && completion.id == self.generation
         {
             self.waiting = false;
+            self.focus = None;
+            self.clear_focus_hints();
             if Some(completion.source.target()) != target || !completion.source.is_current(session) {
                 self.notice = Some("Board changed; check discarded".into());
             } else {
                 match completion.report {
                     Ok(Some(report)) => {
-                        self.result = Some(Ran { source: completion.source, outdated: false, report });
+                        let trail = std::mem::take(&mut self.requested);
+                        self.result = Some(Ran { source: completion.source, outdated: false, report, trail });
                         self.notice = None;
                     }
                     Ok(None) => self.notice = Some("Check canceled".into()),
@@ -151,6 +232,107 @@ impl Drc {
             }
         }
         self.queue.busy() || changed
+    }
+
+    /// Discard any read-only focus cues (hidden-layer warning and deferred-frame hint).
+    fn clear_focus_hints(&mut self) {
+        self.hidden_layers_hint = None;
+        self.hidden_layers_synced = None;
+        self.deferred_frame_hint = false;
+    }
+
+    /// Record read-only cues for the most recently focused finding.
+    fn set_focus_hints(&mut self, index: usize, hidden_layers_hint: Option<String>, hidden_layers: &BTreeSet<String>, deferred_frame_hint: bool) {
+        self.focus = Some(index);
+        self.hidden_layers_hint = hidden_layers_hint;
+        self.hidden_layers_synced = Some(hidden_layers.clone());
+        self.deferred_frame_hint = deferred_frame_hint;
+    }
+
+    /// Whether DRC currently owns a deferred narrow-view frame request.
+    pub(super) fn has_deferred_frame_hint(&self) -> bool {
+        self.deferred_frame_hint
+    }
+
+    /// Clear the deferred-frame hint once the camera is no longer waiting for uncovered space.
+    /// Returns true when the hint transitioned from shown to cleared so callers can repaint.
+    pub(super) fn clear_deferred_frame_hint(&mut self) -> bool {
+        std::mem::take(&mut self.deferred_frame_hint)
+    }
+
+    /// Whether this view's open DRC report still backs a DRC-owned deferred frame request.
+    fn deferred_frame_current(&self, session: &pcbcraft_engine::Session, target: Option<BoardTarget>) -> bool {
+        self.open && self.result.as_ref().is_some_and(|ran| !ran.outdated && Some(ran.source.target()) == target && ran.source.is_current(session))
+    }
+
+    /// Discard a DRC-owned deferred frame request if its report is no longer open and current
+    /// for `target` on `session`. Returns true when callers must cancel the camera's pending
+    /// frame before pane layout can consume it.
+    pub(super) fn invalidate_stale_deferred_frame(&mut self, session: &pcbcraft_engine::Session, target: Option<BoardTarget>) -> bool {
+        if self.deferred_frame_hint && !self.deferred_frame_current(session, target) {
+            self.clear_focus_hints();
+            return true;
+        }
+        false
+    }
+
+    /// Recompute the focused finding's hidden-layer cue whenever view-local layer visibility
+    /// changes without a project edit. Returns true when the displayed cue changed so callers
+    /// can repaint status-bar labels rendered earlier in the frame.
+    pub(super) fn refresh_hidden_layers_hint(
+        &mut self,
+        session: &pcbcraft_engine::Session,
+        board: Option<BoardTarget>,
+        hidden: &BTreeSet<String>,
+    ) -> bool {
+        let (Some(board), Some(index)) = (board.filter(|_| self.open), self.focus) else {
+            let changed = self.hidden_layers_hint.take().is_some();
+            self.hidden_layers_synced = None;
+            return changed;
+        };
+        let current = self.result.as_ref().is_some_and(|ran| !ran.outdated && ran.source.target() == board && ran.source.is_current(session));
+        if !current {
+            let changed = self.hidden_layers_hint.take().is_some();
+            self.hidden_layers_synced = None;
+            return changed;
+        }
+        if self.hidden_layers_synced.as_ref() == Some(hidden) {
+            return false;
+        }
+        let next = self
+            .finding_items(session, board, index)
+            .zip(session.project().and_then(|project| project.board_view(board)))
+            .and_then(|(items, view)| format_hidden_layers_hint(&finding_hidden_layers(items, view, hidden)));
+        let changed = self.hidden_layers_hint != next;
+        self.hidden_layers_hint = next;
+        self.hidden_layers_synced = Some(hidden.clone());
+        changed
+    }
+
+    /// Status-bar focus cues shown only while the DRC card is collapsed, so expanded cards keep
+    /// one copy of each cue inside the card without duplicating labels in the status bar.
+    pub(super) fn collapsed_focus_hint(&self, board: Option<BoardTarget>, revision: u64, frame_pending: bool) -> Option<String> {
+        if !self.open || !self.collapsed {
+            return None;
+        }
+        let ran = self.result.as_ref()?;
+        if Some(ran.source.target()) != board || ran.source.revision() != revision || ran.outdated {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if let Some(hint) = &self.hidden_layers_hint {
+            parts.push(hint.as_str());
+        }
+        if self.deferred_frame_hint && frame_pending {
+            parts.push(NARROW_PANE_HINT);
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    /// The displayed report, for tests that compare the card with the engine's pages.
+    #[cfg(test)]
+    pub(super) fn report(&self) -> Option<&Report> {
+        self.result.as_ref().map(|ran| &ran.report)
     }
 
     /// Whether Escape should cancel an outstanding check in the focused view.
@@ -179,43 +361,55 @@ impl Drc {
         }
     }
 
-    /// Marker positions for this board while the card is open, with the focused finding
-    /// flagged. A closed card draws no markers.
+    /// Marker positions of the listed page for this board while the card is open, with the
+    /// focused finding flagged. A closed card draws no markers.
     pub(super) fn markers(&self, board: Option<BoardTarget>) -> Vec<(Point, bool)> {
         self.result
             .as_ref()
             .filter(|ran| self.open && !ran.outdated && Some(ran.source.target()) == board)
-            .map(|ran| ran.report.violations.iter().enumerate().map(|(index, violation)| (violation.at, self.focus == Some(index))).collect())
+            .map(|ran| {
+                let offset = ran.report.offset;
+                ran.report.violations.iter().enumerate().map(|(row, violation)| (violation.at, self.focus == Some(offset + row))).collect()
+            })
             .unwrap_or_default()
     }
 
-    /// Borrow the current finding addresses by index, without allocating a copy on activation.
+    /// Borrow the current finding addresses by global finding position, without allocating a
+    /// copy on activation. A position outside the listed page, or a result that is out of date
+    /// or for another board, gives `None`.
     pub(super) fn finding_items(&self, session: &pcbcraft_engine::Session, board: BoardTarget, index: usize) -> Option<&[String]> {
         let ran = self.result.as_ref()?;
         if ran.outdated || ran.source.target() != board || !ran.source.is_current(session) {
             return None;
         }
-        Some(&ran.report.violations.get(index)?.items)
+        Some(&ran.report.violations.get(index.checked_sub(ran.report.offset)?)?.items)
     }
 
     /// Float the results card inside `area`. Current findings can be focused; stale ones remain
-    /// readable without navigating to obsolete objects. Run again requests a fresh check. Each
-    /// listed finding publishes the live target `board_drc:{view}:finding:{index}`, where `view`
-    /// is the owning view and `index` the row's position in the displayed report; a stale row's
-    /// target is disabled.
+    /// readable without navigating to obsolete objects. Run again requests a fresh check from the
+    /// first page. Each listed finding publishes the live target
+    /// `board_drc:{view}:finding:{index}`, where `view` is the owning view and `index` the
+    /// finding's global position in the canonical order (page offset plus row), so a target
+    /// names the same finding on every page; a stale row's target is disabled. When the findings
+    /// span more than one page, a wrapping row shows the listed range and total with Previous
+    /// and Next page buttons, published as `board_drc:{view}:page:previous` and `:next`; they are
+    /// disabled at the ends, while a check is running and when the result is out of date.
     pub(super) fn show(&mut self, ui: &Ui, area: Rect, revision: u64, unit: units::Unit, view: crate::ViewId) -> Action {
         if !self.open {
+            let cancel_deferred_frame = self.deferred_frame_hint;
             self.rect = Rect::NOTHING;
-            return Action::None;
+            self.clear_focus_hints();
+            return if cancel_deferred_frame { Action::Close { cancel_deferred_frame: true } } else { Action::None };
         }
         let mut action = Action::None;
         let mut close = false;
+        let mut cancel_deferred_frame = false;
         let width = if area.width() < 600. { area.width() } else { 300. };
         let (rect, collapse) = workspace::floating_card_width(ui, ui.scope_id().with("board_drc"), "DRC", area, self.collapsed, true, width, |ui| {
             properties::inspector_body(ui);
             ui.horizontal(|ui| {
                 if self.waiting && pcbcraft_chrome::controls::button(ui, "Cancel check").clicked() {
-                    self.cancel();
+                    cancel_deferred_frame |= self.cancel();
                 }
                 if pcbcraft_chrome::controls::button(ui, "Run again").clicked() {
                     action = Action::Rerun;
@@ -264,8 +458,46 @@ impl Drc {
                 }
             }
             ui.label(shell::dim(rules));
-            egui::ScrollArea::vertical().id_salt("board_drc_list").max_height(320.).show(ui, |ui| {
-                for (index, violation) in report.violations.iter().enumerate() {
+            if current {
+                if let Some(hint) = &self.hidden_layers_hint {
+                    ui.label(shell::dim(hint));
+                }
+                if self.deferred_frame_hint {
+                    ui.label(shell::dim(NARROW_PANE_HINT));
+                }
+            }
+            if report.offset > 0 || report.next_offset.is_some() {
+                let pageable = current && !self.waiting;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(page_range(report));
+                    let previous = pcbcraft_chrome::controls::named_button(
+                        ui,
+                        pageable && !ran.trail.is_empty(),
+                        "Previous page",
+                        format!("board_drc:{}:page:previous", view.0),
+                    );
+                    if previous.clicked() {
+                        let mut trail = ran.trail.clone();
+                        trail.pop();
+                        action = Action::Page { trail };
+                    }
+                    let next = pcbcraft_chrome::controls::named_button(
+                        ui,
+                        pageable && report.next.is_some(),
+                        "Next page",
+                        format!("board_drc:{}:page:next", view.0),
+                    );
+                    if next.clicked()
+                        && let Some(cursor) = &report.next
+                    {
+                        action = Action::Page { trail: ran.trail.iter().cloned().chain([cursor.clone()]).collect() };
+                    }
+                });
+            }
+            // Each page keeps its own scroll position, so a new page starts at its first row.
+            egui::ScrollArea::vertical().id_salt(("board_drc_list", report.offset)).max_height(320.).show(ui, |ui| {
+                for (position, violation) in report.violations.iter().enumerate() {
+                    let index = report.offset + position;
                     let text = format!("{} · {}", label(violation.kind), violation.message);
                     let row = ui.add_enabled(current, egui::Button::selectable(self.focus == Some(index), text));
                     automation::publish(ui, &row, format!("board_drc:{}:finding:{index}", view.0));
@@ -274,9 +506,6 @@ impl Drc {
                         action = Action::Focus { at: violation.at, board: ran.source.target(), index };
                     }
                 }
-                if report.violations.len() < report.total {
-                    ui.label(shell::dim(format!("{} more not listed", report.total - report.violations.len())));
-                }
             });
         });
         self.rect = rect;
@@ -284,11 +513,26 @@ impl Drc {
             self.collapsed = !self.collapsed;
         }
         if close {
-            self.cancel();
+            cancel_deferred_frame |= self.deferred_frame_hint;
+            cancel_deferred_frame |= self.cancel();
+            self.clear_focus_hints();
+            self.focus = None;
             self.open = false;
             self.rect = Rect::NOTHING;
+            action = Action::Close { cancel_deferred_frame };
+        } else if cancel_deferred_frame && matches!(action, Action::None) {
+            action = Action::Cancel { cancel_deferred_frame: true };
         }
         action
+    }
+}
+
+/// The listed range and total of a paged report, such as "1001–2000 of 2500 findings", counted
+/// from one. A page past the last finding names only the total.
+fn page_range(report: &Report) -> String {
+    match report.violations.len() {
+        0 => format!("{} findings", report.total),
+        listed => format!("{}–{} of {} findings", report.offset + 1, report.offset + listed, report.total),
     }
 }
 
@@ -318,26 +562,178 @@ fn finding_selection(items: &[String], board: BoardView<'_>) -> BoardSelection {
     selection
 }
 
+/// Record hidden copper layer IDs for one pad when none of its effective copper lands are
+/// visible, using the same per-layer override/default rule as [`PadView::copper_land_on`].
+fn record_hidden_pad(
+    pad: &PadView,
+    board: BoardView<'_>,
+    hidden: &BTreeSet<String>,
+    copper_layers: &[Uuid],
+    all_copper_hidden: bool,
+    hidden_ids: &mut BTreeSet<Uuid>,
+) {
+    match &pad.copper_layers {
+        Some(CopperLayers::Resolved { layers: pad_layers, .. }) => {
+            let mut hidden_land_layers = Vec::new();
+            for &id in pad_layers {
+                if pad.copper_land_on(id).is_some() {
+                    if hidden.contains(&id.to_string()) {
+                        hidden_land_layers.push(id);
+                    } else {
+                        return;
+                    }
+                }
+            }
+            hidden_ids.extend(hidden_land_layers);
+        }
+        Some(CopperLayers::Unconfigured { .. }) => {}
+        None if !crate::board_canvas::pad_visible(pad, board, hidden) && all_copper_hidden => {
+            hidden_ids.extend(copper_layers.iter().copied());
+        }
+        None => {}
+    }
+}
+
+/// Record hidden technical layer IDs for one footprint graphic/courtyard item when every matching
+/// board layer for its `(purpose, side)` is currently hidden.
+fn record_hidden_technical(purpose: GraphicPurpose, side: Side, layers: &[Layer], hidden: &BTreeSet<String>, hidden_ids: &mut BTreeSet<Uuid>) {
+    let target = match purpose {
+        GraphicPurpose::Fabrication => LayerPurpose::Fabrication,
+        GraphicPurpose::Silkscreen => LayerPurpose::Silkscreen,
+        GraphicPurpose::Courtyard => LayerPurpose::Courtyard,
+    };
+    let matching: Vec<Uuid> =
+        layers.iter().filter(|layer| layer.purpose == target && (layer.side == Some(side) || layer.side.is_none())).map(|layer| layer.id).collect();
+    if !matching.is_empty() && matching.iter().all(|id| hidden.contains(&id.to_string())) {
+        hidden_ids.extend(matching);
+    }
+}
+
+/// Collect the display names of currently hidden layers containing any resolved object from a
+/// finding's reported addresses, in the Layers panel's deterministic stackup and group order.
+/// Tracks, arc tracks, zones and drawings check their own layer; pads (`owner:pad`) check their
+/// effective copper lands via [`PadView::copper_land_on`]; bare footprint IDs check every pad,
+/// technical/courtyard graphic and user graphic on the footprint; vias count as hidden only when
+/// every copper layer on the board is hidden.
+fn finding_hidden_layers(items: &[String], board: BoardView<'_>, hidden: &BTreeSet<String>) -> Vec<String> {
+    if hidden.is_empty() || items.is_empty() {
+        return Vec::new();
+    }
+    let mut owner_ids = BTreeSet::new();
+    let mut whole_owners = BTreeSet::new();
+    let mut owner_pads: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut ids = BTreeSet::new();
+    for item in items {
+        if let Some((owner, suffix)) = item.split_once(':') {
+            if board.footprint_locked(owner).is_some()
+                && !suffix.starts_with("slot:")
+                && !suffix.starts_with("np_slot:")
+                && !suffix.starts_with("hole:")
+                && !suffix.starts_with("npth:")
+            {
+                owner_ids.insert(owner.to_owned());
+                owner_pads.entry(owner).or_default().push(suffix);
+            }
+        } else if board.footprint_locked(item).is_some() {
+            owner_ids.insert(item.clone());
+            whole_owners.insert(item.as_str());
+        } else if let Ok(id) = Uuid::parse_str(item) {
+            ids.insert(id);
+        }
+    }
+    let layers = crate::board_panels::ordered_layers(board);
+    let copper_layers: Vec<Uuid> = layers.iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
+    let all_copper_hidden = !copper_layers.is_empty() && copper_layers.iter().all(|id| hidden.contains(&id.to_string()));
+    let mut hidden_ids = BTreeSet::new();
+    if !owner_ids.is_empty() {
+        let configured = board.setup().is_some();
+        for footprint in board.footprints_for_ids(&owner_ids) {
+            if whole_owners.contains(footprint.id.as_str()) {
+                for pad in &footprint.pads {
+                    record_hidden_pad(pad, board, hidden, &copper_layers, all_copper_hidden, &mut hidden_ids);
+                }
+                if configured {
+                    for graphic in &footprint.graphics {
+                        record_hidden_technical(graphic.purpose, graphic.side, &layers, hidden, &mut hidden_ids);
+                    }
+                }
+                for graphic in &footprint.user_graphics {
+                    if hidden.contains(&graphic.layer.to_string()) {
+                        hidden_ids.insert(graphic.layer);
+                    }
+                }
+            } else {
+                for pad_number in owner_pads.get(footprint.id.as_str()).into_iter().flatten() {
+                    for pad in footprint.pads.iter().filter(|pad| pad.number == *pad_number) {
+                        record_hidden_pad(pad, board, hidden, &copper_layers, all_copper_hidden, &mut hidden_ids);
+                    }
+                }
+            }
+        }
+    }
+    if !ids.is_empty() {
+        for track in board.tracks().iter().filter(|track| ids.contains(&track.id)) {
+            if hidden.contains(&track.layer.to_string()) {
+                hidden_ids.insert(track.layer);
+            }
+        }
+        for arc in board.arc_tracks().iter().filter(|arc| ids.contains(&arc.id)) {
+            if hidden.contains(&arc.layer.to_string()) {
+                hidden_ids.insert(arc.layer);
+            }
+        }
+        for zone in board.zones().iter().filter(|zone| ids.contains(&zone.id)) {
+            hidden_ids.extend(zone.layers.iter().copied().filter(|layer| hidden.contains(&layer.to_string())));
+        }
+        for drawing in board.drawings_for_ids(&ids) {
+            if hidden.contains(&drawing.layer.to_string()) {
+                hidden_ids.insert(drawing.layer);
+            }
+        }
+        if all_copper_hidden && board.vias().iter().any(|via| ids.contains(&via.id)) {
+            hidden_ids.extend(copper_layers.iter().copied());
+        }
+    }
+    if hidden_ids.is_empty() {
+        return Vec::new();
+    }
+    layers.into_iter().filter(|layer| hidden_ids.contains(&layer.id)).map(|layer| layer.name).collect()
+}
+
+/// Format the read-only hidden-layer cue for a finding's hidden layer names.
+fn format_hidden_layers_hint(hidden_layers: &[String]) -> Option<String> {
+    (!hidden_layers.is_empty()).then(|| format!("Finding includes objects on hidden layer(s): {}.", hidden_layers.join(", ")))
+}
+
 impl crate::PcbApp {
     /// Select a finding's objects in the active board view, which owns the results card, and
-    /// frame them with Zoom to selection's margin and zoom limits. The editable selection keeps
-    /// only what the view's selection filters allow, with the click path's status hint naming any
-    /// excluded categories; framing and the report highlight still cover every object. When none of them has bounded
-    /// geometry on the board, center on the finding's representative point instead. While a
-    /// canvas tool owns the view the selection is left to that tool and only the camera moves.
-    /// Peer views keep their cameras. A result that is out of date, addresses another board or
-    /// was replaced is refused with a status message, leaving the camera and selection alone.
-    /// The project, its revision and history never change.
+    /// frame their exact reported bounds with Zoom to selection's margin and zoom limits. The
+    /// editable selection keeps only what the view's selection filters allow, with the click
+    /// path's status hint naming any excluded categories; framing and the report highlight still
+    /// cover every object. When bounded objects cannot be framed immediately because floating
+    /// panels leave no uncovered canvas, queue a deferred frame request and show a narrow-view
+    /// hint; center on the representative point only when the finding has no bounded geometry.
+    /// Hidden layers involved in the finding are surfaced as a read-only cue without unhiding
+    /// them. While a canvas tool owns the view the selection is left to that tool and only the
+    /// camera moves. Peer views keep their cameras. A result that is out of date, addresses
+    /// another board or was replaced is refused with a status message, leaving the camera and
+    /// selection alone. `index` is the finding's global position in the canonical order; a
+    /// position outside the listed page is refused the same way. The project, its revision and
+    /// history never change.
     pub(super) fn focus_drc_finding(&mut self, at: Point, board: BoardTarget, index: usize) {
         let source = self.views.active.id();
-        let resolved = match (
+        let (resolved, bounds, hidden_layers) = match (
             self.views.active.board.target == Some(board),
             self.session.project().and_then(|project| project.board_view(board)),
             self.views.active.board.drc.finding_items(&self.session, board, index),
         ) {
-            (true, Some(view), Some(items)) => finding_selection(items, view),
+            (true, Some(view), Some(items)) => (
+                finding_selection(items, view),
+                self.views.active.camera.board_finding_bounds(view, items),
+                finding_hidden_layers(items, view, &self.views.active.board.hidden_layers),
+            ),
             _ => {
-                self.message = Some("This check is out of date. Run it again to inspect the finding.".into());
+                self.message = Some(OUT_OF_DATE.into());
                 return;
             }
         };
@@ -345,7 +741,7 @@ impl crate::PcbApp {
             && let Some(view) = self.session.project().and_then(|project| project.board_view(board))
         {
             // Framing and the highlight cover the whole finding; editing honours the filters.
-            let mut editable = resolved.clone();
+            let mut editable = resolved;
             let filters = self.views.active.filters;
             let excluded = filters.retain_board(view, &mut editable);
             self.select_board_items(editable);
@@ -354,11 +750,15 @@ impl crate::PcbApp {
         // The report highlight replaces the selection broadcast, so peers do not follow it.
         self.views.probe_drc_finding(source, board, index, &self.session);
         let camera = &mut self.views.active.camera;
-        let framed =
-            self.session.project().and_then(|project| project.board_view(board)).is_some_and(|view| camera.zoom_to_board_selection(view, &resolved));
-        if !framed {
+        let deferred_frame = if bounds.is_finite() {
+            if camera.frame_bounds(bounds) { false } else { camera.request_frame(bounds) }
+        } else {
             camera.center_on(at);
-        }
+            false
+        };
+        let hidden_hint = format_hidden_layers_hint(&hidden_layers);
+        let hidden = self.views.active.board.hidden_layers.clone();
+        self.views.active.board.drc.set_focus_hints(index, hidden_hint, &hidden, deferred_frame);
     }
 }
 
@@ -423,5 +823,547 @@ mod tests {
         assert!(first.result.as_ref().unwrap().outdated);
         assert!(first.markers(Some(target)).is_empty());
         assert_eq!(first.notice.as_deref(), Some("Board changed; check discarded"));
+    }
+
+    /// Mechanical opening addresses (`slot:N`, `np_slot:N`, `hole:N`, `npth:N`) and pad addresses
+    /// frame only their referenced sub-feature, while bare footprints and out-of-range indices
+    /// fall back to the whole footprint extent.
+    #[test]
+    fn board_finding_bounds_resolves_pads_openings_and_falls_back_cleanly() {
+        use pcbcraft_engine::board::{definition::CircularNpth, slot::MechanicalSlot};
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let mut definition = (*session.libraries().footprint("basic-components", "resistor-0402", 4).unwrap()).clone();
+        definition.format = "pcbcraft-footprint/21".into();
+        definition.library = "parts-demo".into();
+        definition.id = "openings-wide".into();
+        definition.revision = 1;
+        definition.pads[0].center = Point { x_nm: -20_000_000, y_nm: 0 };
+        definition.pads[1].center = Point { x_nm: 20_000_000, y_nm: 0 };
+        definition.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 15_000_000 }, diameter_nm: 2_000_000, machining: Vec::new() });
+        definition.mechanical_slots.push(MechanicalSlot {
+            center: Point { x_nm: 0, y_nm: -15_000_000 },
+            width_nm: 1_000_000,
+            length_nm: 4_000_000,
+            rotation_mdeg: 0,
+            mounting_mask: false,
+            opposite_mask: false,
+        });
+        let documents = pcbcraft_engine::library::sources::Documents::from([
+            ("library.json".into(), include_str!("../../../examples/native-parts/library.json").into()),
+            ("footprints/openings-wide.json".into(), serde_json::to_string(&definition).unwrap()),
+        ]);
+        session.execute("library.load_source", &json!({"source":"openings-wide","documents":documents})).unwrap();
+        session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let component = session.project().unwrap().components().next().unwrap().id();
+        session
+            .apply(
+                pcbcraft_engine::ASSIGN_FOOTPRINT,
+                &json!({
+                    "component":component,"library":"parts-demo","definition":"openings-wide","definition_revision":1,
+                    "mapping":{"1":"1","2":"2"},"expected_revision":session.revision()
+                }),
+            )
+            .unwrap();
+        session
+            .apply(
+                pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT,
+                &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let fp = board.footprint_ids().next().unwrap();
+        let camera = crate::canvas_camera::Camera::board();
+
+        let whole = camera.board_finding_bounds(board, std::slice::from_ref(&fp));
+        let pad1 = camera.board_finding_bounds(board, &[format!("{fp}:1")]);
+        let slot1 = camera.board_finding_bounds(board, &[format!("{fp}:slot:1")]);
+        let np_slot1 = camera.board_finding_bounds(board, &[format!("{fp}:np_slot:1")]);
+        let hole1 = camera.board_finding_bounds(board, &[format!("{fp}:hole:1")]);
+        let npth1 = camera.board_finding_bounds(board, &[format!("{fp}:npth:1")]);
+        assert!(pad1.is_finite() && pad1.width() < whole.width() / 4.0);
+        assert!(slot1.is_finite() && slot1 == np_slot1 && slot1.height() < whole.height() / 4.0);
+        assert!(hole1.is_finite() && hole1 == npth1 && hole1.height() < whole.height() / 4.0);
+        assert!(slot1.contains(camera.screen(Point { x_nm: 0, y_nm: -15_000_000 }, Rect::ZERO)));
+        assert!(hole1.contains(camera.screen(Point { x_nm: 0, y_nm: 15_000_000 }, Rect::ZERO)));
+        for fallback in [format!("{fp}:99"), format!("{fp}:slot:0"), format!("{fp}:slot:2"), format!("{fp}:hole:2"), format!("{fp}:npth:2")] {
+            assert_eq!(camera.board_finding_bounds(board, &[fallback]), whole);
+        }
+        assert!(!camera.board_finding_bounds(board, &[]).is_finite());
+    }
+
+    /// Hidden-layer detection reports tracks, arc tracks, zones, drawings, pads and vias (when
+    /// all copper layers are hidden) in board layer order, omitting visible objects.
+    #[test]
+    fn finding_hidden_layers_covers_copper_pads_vias_and_graphics() {
+        use pcbcraft_engine::board::arc::{ArcTrack, Direction, SET_ARCS};
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let layers = session.project().unwrap().board_view(target).unwrap().layers();
+        let top = layers.iter().find(|layer| layer.name == "Top").unwrap().id;
+        let bottom = layers.iter().find(|layer| layer.name == "Bottom").unwrap().id;
+        let outline = layers.iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let track_pts = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 5_000_000, y_nm: 0 }];
+        let outline_pts = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 10_000_000, y_nm: 0 }];
+        session
+            .apply(
+                pcbcraft_engine::ADD_TRACKS,
+                &json!({"layer":bottom.to_string(),"width_nm":250_000,"points":track_pts,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        session
+            .apply(
+                pcbcraft_engine::ADD_VIA,
+                &json!({"at":{"x_nm":0,"y_nm":5_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        session
+            .apply(
+                pcbcraft_engine::ADD_DRAWING,
+                &json!({"layer":outline.to_string(),"closed":false,"points":outline_pts,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let arc = ArcTrack {
+            id: Uuid::from_u128(0xa11c),
+            layer: bottom,
+            width_nm: 250_000,
+            center: Point { x_nm: 10_000_000, y_nm: 10_000_000 },
+            start: Point { x_nm: 15_000_000, y_nm: 10_000_000 },
+            end: Point { x_nm: 10_000_000, y_nm: 15_000_000 },
+            direction: Direction::Clockwise,
+        };
+        session.apply(SET_ARCS, &json!({"board":target.board,"arcs":[arc],"expected_revision":session.revision()})).unwrap();
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let track_id = board.tracks()[0].id.to_string();
+        let arc_id = board.arc_tracks()[0].id.to_string();
+        let via_id = board.vias()[0].id.to_string();
+        let drawing_id = board.drawings()[0].id.to_string();
+
+        let only_bottom = BTreeSet::from([bottom.to_string()]);
+        assert_eq!(finding_hidden_layers(std::slice::from_ref(&track_id), board, &only_bottom), vec!["Bottom"]);
+        assert_eq!(finding_hidden_layers(&[arc_id], board, &only_bottom), vec!["Bottom"]);
+        assert!(finding_hidden_layers(std::slice::from_ref(&via_id), board, &only_bottom).is_empty(), "via stays visible while Top is shown");
+        let both_copper = BTreeSet::from([top.to_string(), bottom.to_string()]);
+        assert_eq!(finding_hidden_layers(&[via_id], board, &both_copper), vec!["Top", "Bottom"]);
+        let hidden_outline = BTreeSet::from([outline.to_string()]);
+        assert_eq!(finding_hidden_layers(&[drawing_id], board, &hidden_outline), vec!["Board Outline"]);
+        assert!(finding_hidden_layers(&[track_id], board, &BTreeSet::new()).is_empty());
+    }
+
+    /// Bare footprint IDs (such as courtyard overlap items) report hidden pad copper, technical
+    /// graphic and courtyard layers in stackup/group order without altering qualified-pad checks.
+    #[test]
+    fn finding_hidden_layers_covers_bare_footprint_pads_graphics_and_courtyard() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        let documents = pcbcraft_engine::library::sources::Documents::from([
+            ("library.json".into(), include_str!("../../../examples/native-parts/library.json").into()),
+            ("footprints/resistor-0603.json".into(), include_str!("../../../examples/native-parts/footprints/resistor-0603.json").into()),
+        ]);
+        session.execute("library.load_source", &json!({"source":"resistor-0603","documents":documents})).unwrap();
+        for x_nm in [0_i64, 10_000_000] {
+            session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":x_nm,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+            let component = session.project().unwrap().components().last().unwrap().id();
+            session
+                .apply(
+                    pcbcraft_engine::ASSIGN_FOOTPRINT,
+                    &json!({
+                        "component":component,"library":"parts-demo","definition":"resistor-0603","definition_revision":1,
+                        "mapping":{"1":"1","2":"2"},"expected_revision":session.revision()
+                    }),
+                )
+                .unwrap();
+            session
+                .apply(
+                    pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT,
+                    &json!({"component":component,"x_nm":x_nm,"y_nm":0,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+        }
+        session
+            .apply(
+                pcbcraft_engine::INITIALIZE_BOARD_SETUP,
+                &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let (front_fp, back_fp) = {
+            let board = session.project().unwrap().board_view(target).unwrap();
+            let mut ids = board.footprint_ids();
+            (ids.next().unwrap(), ids.next().unwrap())
+        };
+        session
+            .apply(
+                pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+                &json!({"footprint":back_fp,"x_nm":10_000_000,"y_nm":0,"rotation":0,"side":"back","expected_revision":session.revision()}),
+            )
+            .unwrap();
+
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let layers = board.layers();
+        let layer_id = |purpose: LayerPurpose, side: Option<Side>| {
+            layers.iter().find(|layer| layer.purpose == purpose && layer.side == side).unwrap().id.to_string()
+        };
+        let bottom = layer_id(LayerPurpose::Copper, Some(Side::Back));
+        let back_courtyard = layer_id(LayerPurpose::Courtyard, Some(Side::Back));
+        let back_fab = layer_id(LayerPurpose::Fabrication, Some(Side::Back));
+        let back_silk = layer_id(LayerPurpose::Silkscreen, Some(Side::Back));
+
+        let hide_courtyard = BTreeSet::from([back_courtyard.clone()]);
+        assert_eq!(finding_hidden_layers(std::slice::from_ref(&back_fp), board, &hide_courtyard), vec!["Back courtyard"]);
+        assert!(finding_hidden_layers(std::slice::from_ref(&front_fp), board, &hide_courtyard).is_empty());
+        assert!(
+            finding_hidden_layers(&[format!("{back_fp}:1")], board, &hide_courtyard).is_empty(),
+            "qualified pad addresses still check only pad copper"
+        );
+
+        let hide_bottom = BTreeSet::from([bottom.clone()]);
+        assert_eq!(finding_hidden_layers(std::slice::from_ref(&back_fp), board, &hide_bottom), vec!["Bottom"]);
+        assert_eq!(finding_hidden_layers(&[format!("{back_fp}:1")], board, &hide_bottom), vec!["Bottom"]);
+        assert!(finding_hidden_layers(std::slice::from_ref(&front_fp), board, &hide_bottom).is_empty());
+
+        let hide_all_back = BTreeSet::from([back_silk, bottom, back_courtyard, back_fab]);
+        assert_eq!(
+            finding_hidden_layers(std::slice::from_ref(&back_fp), board, &hide_all_back),
+            vec!["Bottom", "Back courtyard", "Back fabrication", "Back silkscreen"]
+        );
+    }
+
+    /// Pad framing uses `pad.copper_lands()` so a fully overridden default land is excluded while
+    /// an inherited default land on another copper layer, drills and center fallbacks stay intact.
+    #[test]
+    fn board_finding_bounds_excludes_fully_overridden_default_pad_land() {
+        use pcbcraft_engine::board::{
+            definition::{CopperBinding, PadShape},
+            padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES},
+        };
+        let rect_land = |size_nm| LayerFeature::Shape {
+            land: OffsetLand {
+                geometry: LandGeometry { width_nm: size_nm, height_nm: size_nm, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
+                offset: Point { x_nm: 0, y_nm: 0 },
+            },
+        };
+
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let mut definition = (*session.libraries().footprint("basic-components", "resistor-0402", 4).unwrap()).clone();
+        definition.format = "pcbcraft-footprint/21".into();
+        definition.library = "parts-demo".into();
+        definition.id = "overridden-lands".into();
+        definition.revision = 1;
+        // Pad 1: SMD with a 10 mm default land completely replaced by a 0.5 mm mounting land.
+        definition.pads[0].center = Point { x_nm: -10_000_000, y_nm: 0 };
+        definition.pads[0].width_nm = 10_000_000;
+        definition.pads[0].height_nm = 10_000_000;
+        definition.pads[0].corner_radius_nm = 0;
+        definition.pads[0].shape = PadShape::Rectangle;
+        definition.pads[0].copper = CopperBinding::ComponentSide;
+        definition.pads[0].pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: rect_land(500_000) }],
+            ..PadStack::default()
+        }));
+        // Pad 2: Through-hole with a 4 mm default land inherited on Bottom and a 0.5 mm Top override.
+        definition.pads[1].center = Point { x_nm: 10_000_000, y_nm: 0 };
+        definition.pads[1].width_nm = 4_000_000;
+        definition.pads[1].height_nm = 4_000_000;
+        definition.pads[1].corner_radius_nm = 0;
+        definition.pads[1].shape = PadShape::Rectangle;
+        definition.pads[1].copper = CopperBinding::AllCopper;
+        definition.pads[1].drill_nm = Some(300_000);
+        definition.pads[1].pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: rect_land(500_000) }],
+            ..PadStack::default()
+        }));
+        let documents = pcbcraft_engine::library::sources::Documents::from([
+            ("library.json".into(), include_str!("../../../examples/native-parts/library.json").into()),
+            ("footprints/overridden-lands.json".into(), serde_json::to_string(&definition).unwrap()),
+        ]);
+        session.execute("library.load_source", &json!({"source":"overridden-lands","documents":documents})).unwrap();
+        session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let component = session.project().unwrap().components().next().unwrap().id();
+        session
+            .apply(
+                pcbcraft_engine::ASSIGN_FOOTPRINT,
+                &json!({
+                    "component":component,"library":"parts-demo","definition":"overridden-lands","definition_revision":1,
+                    "mapping":{"1":"1","2":"2"},"expected_revision":session.revision()
+                }),
+            )
+            .unwrap();
+        session
+            .apply(
+                pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT,
+                &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let fp = session.project().unwrap().board_view(target).unwrap().footprint_ids().next().unwrap();
+
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let camera = crate::canvas_camera::Camera::board();
+        let footprint = board.footprint(&fp).unwrap();
+        let pad1_center = footprint.pads.iter().find(|pad| pad.number == "1").unwrap().center;
+        let pad2_center = footprint.pads.iter().find(|pad| pad.number == "2").unwrap().center;
+
+        let pad1_bounds = camera.board_finding_bounds(board, &[format!("{fp}:1")]);
+        assert!(pad1_bounds.contains(camera.screen(Point { x_nm: pad1_center.x_nm + 200_000, y_nm: pad1_center.y_nm }, Rect::ZERO)));
+        assert!(
+            !pad1_bounds.contains(camera.screen(Point { x_nm: pad1_center.x_nm + 1_000_000, y_nm: pad1_center.y_nm }, Rect::ZERO)),
+            "fully overridden 10 mm default land must not inflate 0.5 mm pad bounds"
+        );
+
+        let pad2_bounds = camera.board_finding_bounds(board, &[format!("{fp}:2")]);
+        assert!(
+            pad2_bounds.contains(camera.screen(Point { x_nm: pad2_center.x_nm + 1_900_000, y_nm: pad2_center.y_nm }, Rect::ZERO)),
+            "through-hole pad still frames its inherited 4 mm opposite-layer default land"
+        );
+
+        // Omitting mounting copper on the SMD pad falls back to pad.center (not the 10 mm default).
+        let mut pad1 = board.pad_properties(&fp, "1").unwrap().effective.clone();
+        pad1.pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted }],
+            mounting_mask: Some(rect_land(500_000)),
+            ..PadStack::default()
+        }));
+        session.apply(SET_PAD_PROPERTIES, &json!({"footprint":fp,"pad":"1","properties":pad1,"expected_revision":session.revision()})).unwrap();
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let omitted_bounds = camera.board_finding_bounds(board, &[format!("{fp}:1")]);
+        assert_eq!(omitted_bounds, Rect::from_pos(camera.screen(pad1_center, Rect::ZERO)));
+    }
+
+    /// Bare-footprint framing includes `footprint.user_graphics` expanded by stroke half-width so
+    /// the camera frames assigned user artwork that the hidden-layer cue can report.
+    #[test]
+    fn bare_footprint_bounds_include_user_graphics_and_stroke_half_width() {
+        let schematic = r#"(kicad_sch (version 20231120)
+            (lib_symbols (symbol "Test:Guide" (property "Reference" "U")
+                (symbol "Guide_1_1"
+                    (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
+            (symbol (lib_id "Test:Guide") (at 20 20 0) (unit 1) (property "Reference" "U1")))"#;
+        let board = r#"(kicad_pcb (version 20260206)
+            (footprint "Test:Guide" (layer "F.Cu") (at 0 0) (property "Reference" "U1")
+                (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask"))
+                (fp_line (start 10 0) (end 14 0) (stroke (width 1.0) (type solid)) (layer "Dwgs.User"))))"#;
+        let imported = pcbcraft_engine::kicad_import::import(schematic, "Footprint artwork").unwrap();
+        let imported = pcbcraft_engine::kicad_import::board::import(imported, board).unwrap();
+        let mut session = Session::default();
+        session.open_snapshot(imported.project);
+        let target = session.project().unwrap().board_target().unwrap();
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let footprint = board.footprints().next().unwrap();
+        let fp = footprint.id.clone();
+        assert_eq!(footprint.user_graphics.len(), 1);
+        let user_layer = footprint.user_graphics[0].layer;
+        let user_layer_name = board.layers().into_iter().find(|layer| layer.id == user_layer).unwrap().name;
+
+        let camera = crate::canvas_camera::Camera::board();
+        let whole = camera.board_finding_bounds(board, std::slice::from_ref(&fp));
+        let pad1 = camera.board_finding_bounds(board, &[format!("{fp}:1")]);
+
+        // Centerline ends at x = 14 mm with 1.0 mm stroke (0.5 mm half-width -> x = 14.5 mm, y = ±0.5 mm).
+        assert!(whole.contains(camera.screen(Point { x_nm: 14_500_000, y_nm: 500_000 }, Rect::ZERO)));
+        assert!(whole.contains(camera.screen(Point { x_nm: 14_500_000, y_nm: -500_000 }, Rect::ZERO)));
+        assert!(
+            !whole.contains(camera.screen(Point { x_nm: 14_600_000, y_nm: 0 }, Rect::ZERO)),
+            "extent should stop at the user graphic's stroke half-width"
+        );
+        assert!(
+            !pad1.contains(camera.screen(Point { x_nm: 14_000_000, y_nm: 0 }, Rect::ZERO)),
+            "pad-only framing still excludes distant user artwork"
+        );
+
+        let hide_user = BTreeSet::from([user_layer.to_string()]);
+        assert_eq!(finding_hidden_layers(&[fp], board, &hide_user), vec![user_layer_name]);
+    }
+
+    /// A through-hole pad whose Top copper land is omitted only has copper on Bottom: hiding
+    /// Bottom while Top stays shown reports Bottom in the hidden-layer cue, hiding only Top
+    /// reports nothing, hiding both reports only Bottom, and ordinary pads without omissions keep
+    /// their existing behavior.
+    #[test]
+    fn finding_hidden_layers_omitted_top_land_reports_hidden_bottom_copper() {
+        use pcbcraft_engine::board::{
+            definition::{CopperBinding, PadShape},
+            padstack::{CopperOverride, CopperSelector, LayerFeature, PadStack, SET_PAD_PROPERTIES},
+        };
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let mut definition = (*session.libraries().footprint("basic-components", "resistor-0402", 4).unwrap()).clone();
+        definition.format = "pcbcraft-footprint/21".into();
+        definition.library = "parts-demo".into();
+        definition.id = "omitted-top-th".into();
+        definition.revision = 1;
+        for pad in &mut definition.pads {
+            pad.width_nm = 1_600_000;
+            pad.height_nm = 1_600_000;
+            pad.corner_radius_nm = 0;
+            pad.shape = PadShape::Circle;
+            pad.copper = CopperBinding::AllCopper;
+            pad.drill_nm = Some(800_000);
+        }
+        definition.pads[0].pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted }],
+            ..PadStack::default()
+        }));
+        let documents = pcbcraft_engine::library::sources::Documents::from([
+            ("library.json".into(), include_str!("../../../examples/native-parts/library.json").into()),
+            ("footprints/omitted-top-th.json".into(), serde_json::to_string(&definition).unwrap()),
+        ]);
+        session.execute("library.load_source", &json!({"source":"omitted-top-th","documents":documents})).unwrap();
+        session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let component = session.project().unwrap().components().next().unwrap().id();
+        session
+            .apply(
+                pcbcraft_engine::ASSIGN_FOOTPRINT,
+                &json!({
+                    "component":component,"library":"parts-demo","definition":"omitted-top-th","definition_revision":1,
+                    "mapping":{"1":"1","2":"2"},"expected_revision":session.revision()
+                }),
+            )
+            .unwrap();
+        session
+            .apply(
+                pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT,
+                &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let fp = board.footprint_ids().next().unwrap();
+        let layers = board.layers();
+        let top = layers.iter().find(|layer| layer.name == "Top").unwrap().id.to_string();
+        let bottom = layers.iter().find(|layer| layer.name == "Bottom").unwrap().id.to_string();
+        let hide_top = BTreeSet::from([top.clone()]);
+        let hide_bottom = BTreeSet::from([bottom.clone()]);
+        let hide_both = BTreeSet::from([top, bottom]);
+
+        assert_eq!(finding_hidden_layers(&[format!("{fp}:1")], board, &hide_bottom), vec!["Bottom"]);
+        assert!(finding_hidden_layers(&[format!("{fp}:1")], board, &hide_top).is_empty(), "Bottom copper is still visible when only Top is hidden");
+        assert_eq!(
+            finding_hidden_layers(&[format!("{fp}:1")], board, &hide_both),
+            vec!["Bottom"],
+            "omitted Top layer must not be named as hidden copper"
+        );
+        assert_eq!(finding_hidden_layers(std::slice::from_ref(&fp), board, &hide_bottom), vec!["Bottom"]);
+
+        // Ordinary through-hole pad (no omitted layers) keeps existing visibility behavior.
+        assert!(finding_hidden_layers(&[format!("{fp}:2")], board, &hide_bottom).is_empty());
+        assert!(finding_hidden_layers(&[format!("{fp}:2")], board, &hide_top).is_empty());
+        assert_eq!(finding_hidden_layers(&[format!("{fp}:2")], board, &hide_both), vec!["Top", "Bottom"]);
+
+        // Omitting every copper layer leaves no hidden copper layer to report.
+        let mut pad1 = board.pad_properties(&fp, "1").unwrap().effective.clone();
+        pad1.pad_stack = Some(Box::new(PadStack {
+            copper: vec![
+                CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted },
+                CopperOverride { layer: CopperSelector::Opposite, feature: LayerFeature::Omitted },
+            ],
+            ..PadStack::default()
+        }));
+        session.apply(SET_PAD_PROPERTIES, &json!({"footprint":fp,"pad":"1","properties":pad1,"expected_revision":session.revision()})).unwrap();
+        let board = session.project().unwrap().board_view(target).unwrap();
+        assert!(finding_hidden_layers(&[format!("{fp}:1")], board, &hide_both).is_empty());
+    }
+
+    /// Canceling a rerun clears focused row state and signals deferred-frame cancellation so
+    /// subsequent sync cannot recreate a hidden-layer cue; installing a replacement report also
+    /// clears focus; and stale deferred frames are invalidated only when the report stops being
+    /// current.
+    #[test]
+    fn drc_cancel_replacement_and_stale_invalidation_clear_focus_state() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let bottom =
+            session.project().unwrap().board_view(target).unwrap().layers().into_iter().find(|layer| layer.name == "Bottom").unwrap().id.to_string();
+        let points = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 5_000_000, y_nm: 0 }];
+        session
+            .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":bottom,"width_nm":50_000,"points":points,"expected_revision":session.revision()}))
+            .unwrap();
+
+        let mut drc = Drc::default();
+        drc.run(&session, target).unwrap();
+        for _ in 0..200 {
+            drc.poll(&session, Some(target));
+            if !drc.pending() && drc.result.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!drc.pending());
+        let initial_total = drc.result.as_ref().unwrap().report.total;
+        assert!(initial_total > 0);
+        let index = drc
+            .result
+            .as_ref()
+            .unwrap()
+            .report
+            .violations
+            .iter()
+            .position(|violation| violation.kind == Kind::TrackWidth)
+            .expect("expected narrow Bottom track violation");
+        let hide_bottom = BTreeSet::from([bottom.clone()]);
+
+        // 1. Focus a retained row during a rerun, then cancel: focus, cue and deferred frame clear
+        //    and a follow-up hidden-layer refresh does not recreate the cue.
+        drc.run(&session, target).unwrap();
+        assert!(drc.pending());
+        drc.set_focus_hints(index, format_hidden_layers_hint(&["Bottom".into()]), &hide_bottom, true);
+        assert!(drc.cancel(), "canceling while a deferred frame is owned must signal camera cancellation");
+        assert_eq!(drc.focus, None);
+        assert_eq!(drc.hidden_layers_hint, None);
+        assert!(!drc.has_deferred_frame_hint());
+        assert!(drc.markers(Some(target)).iter().all(|(_, focused)| !focused));
+        assert!(!drc.refresh_hidden_layers_hint(&session, Some(target), &hide_bottom));
+        assert_eq!(drc.hidden_layers_hint, None);
+
+        // 2. Focus a retained row during a rerun, then let the replacement report finish: focus
+        //    and cues do not carry into the replacement report.
+        // Mark the retained report so only a newly published replacement report can restore its
+        // expected total at the same revision.
+        drc.result.as_mut().unwrap().report.total = 0;
+        drc.run(&session, target).unwrap();
+        assert!(drc.pending());
+        drc.set_focus_hints(index, format_hidden_layers_hint(&["Bottom".into()]), &hide_bottom, true);
+        for _ in 0..200 {
+            drc.poll(&session, Some(target));
+            if !drc.pending() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!drc.pending());
+        assert_eq!(drc.notice, None, "replacement DRC check must publish without error or cancellation");
+        let replaced = drc.result.as_ref().expect("expected replacement DRC report");
+        assert!(!replaced.outdated);
+        assert_eq!(replaced.source.target(), target);
+        assert!(replaced.source.is_current(&session));
+        assert_eq!(replaced.report.total, initial_total, "expected Drc::poll to install the replacement report");
+        assert_eq!(drc.focus, None);
+        assert_eq!(drc.hidden_layers_hint, None);
+        assert!(!drc.has_deferred_frame_hint());
+        assert!(drc.markers(Some(target)).iter().all(|(_, focused)| !focused));
+        assert!(!drc.refresh_hidden_layers_hint(&session, Some(target), &hide_bottom));
+        assert_eq!(drc.hidden_layers_hint, None);
+
+        // 3. Stale deferred-frame validation preserves current reports and invalidates once the
+        //    board revision changes.
+        drc.set_focus_hints(index, None, &BTreeSet::new(), true);
+        assert!(!drc.invalidate_stale_deferred_frame(&session, Some(target)));
+        assert!(drc.has_deferred_frame_hint());
+        let extra = [Point { x_nm: 0, y_nm: 2_000_000 }, Point { x_nm: 5_000_000, y_nm: 2_000_000 }];
+        session
+            .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":bottom,"width_nm":250_000,"points":extra,"expected_revision":session.revision()}))
+            .unwrap();
+        assert!(drc.invalidate_stale_deferred_frame(&session, Some(target)));
+        assert!(!drc.has_deferred_frame_hint());
+        assert!(!drc.invalidate_stale_deferred_frame(&session, Some(target)));
     }
 }

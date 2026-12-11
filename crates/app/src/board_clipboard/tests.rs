@@ -237,6 +237,116 @@ fn board_previews_cancel_without_partial_mutation() {
     }
 }
 
+/// Canvas handlers must not use the engine's arc support to edit geometry that the canvas cannot pick or edit.
+#[test]
+fn unsupported_arc_canvas_edits_preserve_revision_and_history() {
+    use pcbcraft_engine::board::{
+        arc::{SET_ARCS, UNSUPPORTED},
+        setup::LayerPurpose,
+    };
+
+    let mut h = board();
+    let app = h.state_mut();
+    let target = app.views.active.board.target.unwrap();
+    let layers = app.session.project().unwrap().board_view(target).unwrap().layers();
+    let outline = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let copper = layers.iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
+    for y in [10_000_000, 12_000_000] {
+        app.session
+            .apply(
+                ADD_DRAWING,
+                &json!({"board":target.board,"layer":outline,"closed":false,
+            "points":[{"x_nm":0,"y_nm":y},{"x_nm":10_000_000,"y_nm":y}],"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+    }
+    let linear = app.session.snapshot().unwrap();
+    let drawings = BoardSelection { drawings: linear.board_view(target).unwrap().drawings().iter().map(|d| d.id).collect(), ..Default::default() };
+    let plain = BoardFragment::capture(&linear, &drawings, false).unwrap().to_text().unwrap();
+    let arc = Uuid::from_u128(1);
+    app.session
+        .apply(
+            SET_ARCS,
+            &json!({"board":target.board,"arcs":[{
+        "id":arc,"layer":copper,"width_nm":250_000,"center":{"x_nm":0,"y_nm":0},
+        "start":{"x_nm":5_000_000,"y_nm":0},"end":{"x_nm":0,"y_nm":5_000_000},"direction":"clockwise"}],
+        "expected_revision":app.session.revision()}),
+        )
+        .unwrap();
+    let curved = app.session.snapshot().unwrap();
+    let external = BoardFragment::capture(&curved, &BoardSelection { arcs: [arc].into(), ..Default::default() }, false).unwrap().to_text().unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&external).unwrap()["format"], "pcbcraft-clipboard/14");
+
+    let assert_refused = |app: &PcbApp, snapshot: &Arc<Project>, revision| {
+        assert_eq!(app.message.as_deref(), Some(UNSUPPORTED));
+        assert!(matches!(app.dialog, Dialog::None));
+        assert!(!app.views.active.board.clipboard.active());
+        assert!(!app.views.active.board.movement.active());
+        assert_eq!(app.session.revision(), revision);
+        assert!(Arc::ptr_eq(snapshot, &app.session.snapshot().unwrap()));
+        assert!(app.session.next_undo_is_authored());
+        assert!(app.session.available("edit.redo"));
+    };
+
+    app.session.apply("edit.undo", &serde_json::Value::Null).unwrap();
+    let before = app.session.snapshot().unwrap();
+    let revision = app.session.revision();
+    for special in [false, true] {
+        app.message = None;
+        app.receive_board_clipboard(external.clone(), special);
+        assert_refused(app, &before, revision);
+    }
+    app.message = None;
+    app.receive_prepared_board_clipboard(external, true);
+    assert_refused(app, &before, revision);
+
+    app.session.apply("edit.redo", &serde_json::Value::Null).unwrap();
+    assert_same_content(&curved, &app.session.snapshot().unwrap());
+    app.session.apply("project.rename", &json!({"name":"Redo sentinel"})).unwrap();
+    let renamed = app.session.snapshot().unwrap();
+    app.session.apply("edit.undo", &serde_json::Value::Null).unwrap();
+    let before = app.session.snapshot().unwrap();
+    let revision = app.session.revision();
+    app.select_board_items(BoardSelection::default());
+    app.message = None;
+    app.select_all_board();
+    assert!(selection(&app.views.active.board, &before).is_empty());
+    assert_refused(app, &before, revision);
+
+    // Seed the same valid mixed-move geometry a selection could retain across an edit.
+    app.select_board_items(drawings.clone());
+    assert_eq!(selection(&app.views.active.board, &before), drawings);
+    let ctx = Context::default();
+    for action in [Action::Copy, Action::Cut, Action::Duplicate, Action::Delete] {
+        app.message = None;
+        app.board_clipboard_action(&ctx, action);
+        assert_refused(app, &before, revision);
+    }
+    for special in [false, true] {
+        app.message = None;
+        app.receive_board_clipboard(plain.clone(), special);
+        assert_refused(app, &before, revision);
+    }
+    app.message = None;
+    app.receive_prepared_board_clipboard(plain, true);
+    assert_refused(app, &before, revision);
+    app.message = None;
+    app.views.active.board.move_requested = true;
+    let id = app.views.active.id();
+    assert!(!app.board_move_ready(&ctx, id, true));
+    assert!(!app.views.active.board.move_requested);
+    assert_refused(app, &before, revision);
+
+    // Exercise both authored history entries, not just the availability flags.
+    app.session.apply("edit.undo", &serde_json::Value::Null).unwrap();
+    assert_same_content(&linear, &app.session.snapshot().unwrap());
+    app.session.apply("edit.redo", &serde_json::Value::Null).unwrap();
+    assert_same_content(&curved, &app.session.snapshot().unwrap());
+    app.session.apply("edit.redo", &serde_json::Value::Null).unwrap();
+    assert_same_content(&renamed, &app.session.snapshot().unwrap());
+    assert!(!app.session.available("edit.redo"));
+}
+
 /// A live view action exposes the exact selected track without altering the project. A hidden
 /// or stale target must not clear a mixed selection or move the camera.
 #[test]
@@ -500,4 +610,45 @@ fn clipboard_preview_yields_to_a_new_authored_tool() {
     assert!(!h.state().views.active.board.clipboard.active());
     assert_eq!(h.state().views.active.board.drawing.tool, Some(crate::board_drawing::Tool::Lines));
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// Paste reveals its destination layers through the ordinary visibility handler: a mask
+/// drawing pasted after a side offer hid its layer takes that layer out of the offer's record,
+/// so hiding the mask again by hand later keeps it hidden when the copper is shown.
+#[test]
+fn paste_reveal_leaves_the_side_record() {
+    let mut h = board();
+    let layers = {
+        let p = h.state().session.project().unwrap();
+        p.board_view(p.board_target().unwrap()).unwrap().layers()
+    };
+    let top = layers.iter().find(|l| l.name == "Top").unwrap().clone();
+    let mask = layers.iter().find(|l| l.name == "Front mask").unwrap().id.to_string();
+    let id = top.id.to_string();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        ADD_DRAWING,
+        &json!({"layer":mask,"closed":false,"stroke_nm":150_000,"expected_revision":revision,
+        "points":[{"x_nm":0,"y_nm":10_000_000},{"x_nm":10_000_000,"y_nm":10_000_000}]}),
+    );
+    assert_eq!(h.state().message, None);
+    h.run();
+    let drawing = {
+        let p = h.state().session.project().unwrap();
+        p.board_view(p.board_target().unwrap()).unwrap().drawings()[0].id
+    };
+    h.state_mut().select_board_items(BoardSelection { drawings: [drawing].into(), ..Default::default() });
+    let board = &mut h.state_mut().views.active.board;
+    board.set_layer(&id, false, Some(false));
+    board.offer_side(&top, &layers);
+    board.accept_side_offer();
+    assert!(board.side_hidden.get(&id).is_some_and(|hid| hid.contains(&mask)), "the offer hid the mask");
+    h.state_mut().duplicate_board_clipboard();
+    h.run();
+    assert!(h.state().views.active.board.clipboard.active(), "a drawing pastes without options");
+    place(&mut h, 10_160_000, 20_320_000);
+    assert_eq!(h.state().message, None);
+    let board = &h.state().views.active.board;
+    assert!(!board.hidden_layers.contains(&mask), "the paste reveals its destination layer");
+    assert!(!board.side_hidden.get(&id).is_some_and(|hid| hid.contains(&mask)), "a revealed layer leaves the record");
 }

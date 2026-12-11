@@ -598,6 +598,7 @@ mod regeneration {
                     drill_nm: 300_000,
                     protection: None,
                     test_points: Default::default(),
+                    stitch_group: None,
                 });
                 board_data.tracks.push(Track {
                     id: track,
@@ -749,6 +750,7 @@ mod regeneration {
                     drill_nm: 300_000,
                     protection: None,
                     test_points: Default::default(),
+                    stitch_group: None,
                 });
                 board_data.tracks.push(Track {
                     id: track,
@@ -1046,6 +1048,7 @@ mod regeneration {
                     drill_nm: 300_000,
                     protection: None,
                     test_points: Default::default(),
+                    stitch_group: None,
                 });
                 board_data.tracks.push(Track {
                     id: track,
@@ -1265,6 +1268,7 @@ mod regeneration {
                     drill_nm: 300_000,
                     protection: None,
                     test_points: Default::default(),
+                    stitch_group: None,
                 });
                 board_data.tracks.push(Track {
                     id: track,
@@ -1542,6 +1546,7 @@ mod regeneration {
                 drill_nm: 300_000,
                 protection: None,
                 test_points: Default::default(),
+                stitch_group: None,
             });
             board_data.tracks.push(Track {
                 id: track,
