@@ -679,13 +679,9 @@ fn recipe_edits_succeed_on_board_with_arcs() {
         "origin": {"kind": "point", "x_nm": 100, "y_nm": -200},
         "assembly_profile": {"profile": Uuid::from_u128(12), "revision": 2},
     });
-    let add_track = json!({
-        "board": board,
-        "layer": layer,
-        "width_nm": 250_000,
-        "points": [{"x_nm": 0, "y_nm": 0}, {"x_nm": 1_000_000, "y_nm": 0}],
-    });
-    assert_recipe_edits_and_geometry_refusal(&mut session, &content, (crate::ADD_TRACKS, add_track), crate::board::arc::UNSUPPORTED);
+    // Routed tracks treat arcs as fixed obstacles; a standalone via is still straight-only.
+    let add_via = json!({"board": board, "at": {"x_nm": 0, "y_nm": 0}});
+    assert_recipe_edits_and_geometry_refusal(&mut session, &content, (crate::ADD_VIA, add_via), crate::board::arc::UNSUPPORTED);
 }
 
 /// Output recipes remain editable on boards containing teardrops, while copper geometry commands

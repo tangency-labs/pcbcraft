@@ -23,6 +23,15 @@ pub(crate) struct SlotStamp {
     slot: Weak<OnceLock<Result<Arc<Fill>, String>>>,
 }
 
+impl PartialEq for SlotStamp {
+    /// Compare the captured allocation as well as its generation, which can wrap.
+    fn eq(&self, other: &Self) -> bool {
+        self.generation == other.generation && self.slot.ptr_eq(&other.slot)
+    }
+}
+
+impl Eq for SlotStamp {}
+
 /// All per-check fill authority and work originate from one cache observation. A missing
 /// worker means pours were suppressed or no authored zones need fill, never a failed lookup.
 pub(in crate::board) struct CheckerFill {

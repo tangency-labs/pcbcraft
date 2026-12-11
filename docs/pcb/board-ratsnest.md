@@ -11,6 +11,58 @@ The Layers card's **Ratsnest** checkbox controls the overlay for that view;
 Visibility survives local arrangement saves and leaves project bytes, electrical
 revision and document Undo unchanged. Existing arrangements show it by default.
 
+## Hiding one net's airwires
+
+A ground pour can leave dozens of GND airwires that hide the few connections still
+to route. Each PCB view can hide the airwires of chosen nets while keeping the rest:
+
+- In **View → Nets**, the Net Inspector lists the board's nets, those with pads on
+  the board. The eye beside a net hides or shows its airwires and is crossed out
+  while they are hidden. While the view's filter hides a net or shows only chosen
+  nets, "Ratsnest hidden for N of M nets" above the list counts the hidden ones,
+  with **Show all ratsnest** to bring every net back. Clicking a net name
+  highlights it, as Backtick over its copper does. The eyes appear once the board
+  has accepted connectivity.
+- Right-click a pad, track, via or a drawn airwire and choose **Hide ratsnest for
+  NET** or **Show ratsnest for NET**, **Show only ratsnest for NET**, or **Show all
+  ratsnest**. A hidden net's pads and copper still offer **Show ratsnest for NET**.
+- `view.set_ratsnest_net` with `action` `hide`, `show`, `only` or `all` (and `net`,
+  the persistent net UUID, except for `all`) makes the same change from live MCP.
+  `hide` and `only` need a net with pads on the view's board; `show` also accepts a
+  net the filter still lists after it left the board. Unknown views and nets are
+  refused without changing the filter. `inspect_editor` reports the filter as
+  `board.ratsnest_nets`: `{"only": false, "nets": [...]}` lists hidden nets, and
+  after **Show only** `{"only": true, "nets": [...]}` lists the nets still drawn.
+
+The filter is keyed by the persistent net ID, resolved for each airwire through the
+accepted net of the pads it joins, never by the airwire's ratsnest index or the
+net's name. Because each pad keeps its own accepted net, a net whose copper is
+shorted to another, or whose pads have no copper layers before board setup, keeps
+its row, eye and airwire filtering. A net renamed in the
+schematic keeps its setting, and a new net does not inherit an old one's. IDs that no longer exist on the board are kept and ignored, so
+an Undo that brings a net back restores its setting. **Show only** and **Show all
+ratsnest** replace the whole list, so they drop entries kept for nets that left the
+board. After **Show only**, nets added
+later are hidden too, until **Show all ratsnest**. An airwire whose net has no
+persistent ID is always drawn unless the view shows only chosen nets.
+
+Each view keeps its own filter, so a split view can keep the full ratsnest in the
+other pane. A new pane opened beside a PCB view starts as a copy of that view's
+filter. The filter is saved with the view's other display settings in local
+arrangements, at most 1024 listed nets, and is cleared when the view opens another
+project. It is never part of the project: hiding or showing airwires changes no
+file, revision or Undo step. It changes only which airwires are drawn. The status
+bar's airwire count, **Unrouted** in Properties, DRC's unconnected report, the
+placement report, copper, connectivity and net highlighting all still include the
+hidden nets, so hiding GND never makes the board look routed. While the filter is
+not in its default state the status bar adds how many of those airwires the filter
+matches, such as "12 airwires · 9 hidden"; a selected footprint's airwires that are
+drawn despite the filter still count as hidden. While a footprint's reference is
+selected, its own airwires are drawn even when their net is hidden or the Ratsnest
+overlay is off, and right-clicking one that resolves to a persistent net offers its
+net's rows.
+The airwires previewed while placing parts from the schematic are not filtered.
+
 `BoardView::ratsnest()` resolves the accepted baseline's component/terminal groups
 through the actual placed footprints' pin-to-pad mappings and pinned geometry.
 Its endpoint addresses include the project, board, component and terminal, along

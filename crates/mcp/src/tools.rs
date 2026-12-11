@@ -14,6 +14,7 @@ use crate::timing::elapsed_ns;
 use crate::{
     Failure,
     backend::{Backend, Catalog, headless_only_refusal, is_window_command, needs_live_editor},
+    compact::{COMPACT_LIST_BUDGET, compact_list_commands},
     timing::PhaseDetails,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -49,7 +50,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "list_commands",
             "List commands",
-            "Every available command, with its summary and parameters. Set `detail` to false for a compact list of IDs and opening summary sentences, with or without a filter. `describe_command` gives the full descriptor for one command, and `describe_commands` describes several in one call. `filter` runs ranked keyword and EDA-synonym search across command IDs, titles and summaries and returns hits in ranked order; unless `detail` is false, the top 5 hits carry full summaries and parameter schemas (compact summaries for further hits) so a discovered command can be invoked in one round trip. A command this session refuses with `out_of_scope` carries `\"allowed\": false`; set `allowed_only` to true to leave those out. A second part gives the command API version, the catalog revision, the session scope and the optional features this build offers. Set `if_none_match` to a catalog revision you already hold: while it is still current and no `filter` is set, the reply is only `{\"unchanged\": true, \"catalog_revision\": ...}` (with `scope` in a scoped session), so reuse the list you have; a filtered search always returns its hits.",
+            "Every available command, with its summary and parameters. Set `detail` to false for a compact list. Without a filter it stays within 40,000 characters: the most used commands with IDs and opening summary sentences, then less common ones with IDs and titles, then lines such as `{\"namespace\": \"pcb\", \"more\": 12, \"summary\": \"12 more pcb commands: use search\"}` that count the rest, which `filter` finds and `describe_commands` describes. With a filter, every hit carries its ID and opening summary sentence. `describe_command` gives the full descriptor for one command, and `describe_commands` describes several in one call. `filter` runs ranked keyword and EDA-synonym search across command IDs, titles and summaries and returns hits in ranked order; unless `detail` is false, the top 5 hits carry full summaries and parameter schemas (compact summaries for further hits) so a discovered command can be invoked in one round trip. A command this session refuses with `out_of_scope` carries `\"allowed\": false`; set `allowed_only` to true to leave those out. A second part gives the command API version, the catalog revision, the session scope and the optional features this build offers. Set `if_none_match` to a catalog revision you already hold: while it is still current and no `filter` is set, the reply is only `{\"unchanged\": true, \"catalog_revision\": ...}` (with `scope` in a scoped session), so reuse the list you have; a filtered search always returns its hits.",
             json!({"filter": {"type": "string"}, "detail": {"type": "boolean", "default": true}, "allowed_only": {"type": "boolean", "default": false}, "if_none_match": {"type": "string"}}),
             &[],
             Effect::ReadOnly,
@@ -97,8 +98,11 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "inspect_project",
             "Inspect the project",
-            "The open project and whether undo and redo can run. `board_view` places board footprints: `compatibility` (default) under `project.board`, `boards` under each `project.boards[]` entry without that copy, or `both`.",
-            json!({"board_view": {"type": "string", "enum": pcbcraft_engine::board::projection::BoardProjection::NAMES, "default": "compatibility"}}),
+            "The open project and whether undo and redo can run. `board_view` places board footprints: `compatibility` (default) under `project.board`, `boards` under each `project.boards[]` entry without that copy, or `both`. `effective_fields: true` adds each schematic symbol's drawn fields with their sheet position, rotation and justification, including fields at the library default.",
+            json!({
+                "board_view": {"type": "string", "enum": pcbcraft_engine::board::projection::BoardProjection::NAMES, "default": "compatibility"},
+                "effective_fields": {"type": "boolean", "default": false}
+            }),
             &[],
             Effect::ReadOnly,
         ),
@@ -156,12 +160,8 @@ fn text(value: &Value) -> Value {
 /// the session scope when the backend has one. The structured result carries the same metadata
 /// with the listed commands under `commands`, so a client that reads only `structuredContent`
 /// still sees the requested list (#860).
-fn listing(commands: Value, catalog: &Catalog, scope: Option<SessionScope>) -> Value {
-    let mut about = catalog.metadata().clone();
-    about["catalog_revision"] = Value::String(catalog.revision().to_owned());
-    if let Some(scope) = scope {
-        about["scope"] = json!(scope.as_str());
-    }
+pub(crate) fn listing(commands: Value, catalog: &Catalog, scope: Option<SessionScope>) -> Value {
+    let mut about = about(catalog, scope);
     let text = about.to_string();
     let first = commands.to_string();
     about["commands"] = commands;
@@ -171,10 +171,21 @@ fn listing(commands: Value, catalog: &Catalog, scope: Option<SessionScope>) -> V
     })
 }
 
+/// The metadata part of a [`listing`]: the serving backend's command API metadata, the revision
+/// of the whole unfiltered catalog and the session scope when the backend has one.
+pub(crate) fn about(catalog: &Catalog, scope: Option<SessionScope>) -> Value {
+    let mut about = catalog.metadata().clone();
+    about["catalog_revision"] = Value::String(catalog.revision().to_owned());
+    if let Some(scope) = scope {
+        about["scope"] = json!(scope.as_str());
+    }
+    about
+}
+
 /// A command's descriptor without its parameters and title, and with only the first sentence of
 /// its summary; `describe_command` gives the rest. Full descriptors for the whole live catalog
 /// exceed what agents whose clients cannot open long tool results can read (#636).
-fn brief(command: &Value) -> Value {
+pub(crate) fn brief(command: &Value) -> Value {
     let mut command = command.clone();
     if let Some(fields) = command.as_object_mut() {
         fields.remove("params");
@@ -191,7 +202,7 @@ fn brief(command: &Value) -> Value {
 /// Mark a descriptor the session refuses with `"allowed": false`, the answer `execute` gives
 /// as `out_of_scope`, using the engine's own admission check. Admitted commands stay unchanged,
 /// as does every command when the backend attests no scope, as a live editor does not.
-fn mark_refused(command: &mut Value, scope: Option<SessionScope>) {
+pub(crate) fn mark_refused(command: &mut Value, scope: Option<SessionScope>) {
     let refused = scope.zip(command["id"].as_str()).is_some_and(|(scope, id)| !scope.admits(id));
     if refused {
         command["allowed"] = Value::Bool(false);
@@ -353,7 +364,9 @@ fn execute(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorder<'_>)
 }
 
 /// Skip an unchanged catalog fetch only for unfiltered requests. Filtered searches always
-/// return ranked results because the catalog revision does not cover search ranking.
+/// return ranked results because the catalog revision does not cover search ranking. An
+/// unfiltered compact request (`detail: false`) lists the catalog in usage-ranked tiers within
+/// [`COMPACT_LIST_BUDGET`] ([`compact_list_commands`]).
 fn list_commands(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorder<'_>) -> Value {
     let catalog = match read_catalog(backend, recorder) {
         Ok(catalog) => catalog,
@@ -364,6 +377,10 @@ fn list_commands(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorde
         let filtered = args["filter"].as_str().is_some_and(|filter| !filter.trim().is_empty());
         if !filtered && args["if_none_match"].as_str() == Some(catalog.revision()) {
             return unchanged(&catalog, scope);
+        }
+        if !filtered && args["detail"] == false {
+            let allowed_only = args["allowed_only"].as_bool().unwrap_or(false);
+            return compact_list_commands(&catalog, scope, allowed_only, COMPACT_LIST_BUDGET);
         }
         let listed = listed_commands(catalog.commands(), args, scope);
         listing(Value::Array(listed), &catalog, scope)
@@ -452,12 +469,12 @@ fn read_catalog(backend: &mut dyn Backend, _recorder: &mut Recorder<'_>) -> Resu
     backend.catalog()
 }
 
-/// The commands `list_commands` lists. Unfiltered calls preserve catalog order and
-/// honor `detail`; non-empty `filter` queries use the shared ranked keyword/synonym search core
+/// The commands `list_commands` lists. Unfiltered detailed calls preserve catalog order (an
+/// unfiltered compact call goes to [`compact_list_commands`] instead); non-empty `filter` queries use the shared ranked keyword/synonym search core
 /// and keep its ranked order in both modes. With `detail` true or omitted they expand at most
 /// [`TOP_SEARCH_DETAIL_LIMIT`] top hits (after `allowed_only` filtering) with full summaries and
 /// parameter schemas so callers can invoke a discovered command in one round trip; with `detail`
-/// false every hit stays compact, as an unfiltered compact list does.
+/// false every hit stays compact, as tier 1 of the unfiltered compact list does.
 fn listed_commands(all: &[Value], args: &Value, scope: Option<SessionScope>) -> Vec<Value> {
     let query = args["filter"].as_str().map(str::trim).filter(|q| !q.is_empty());
     let detail = args["detail"].as_bool().unwrap_or(true);
@@ -480,7 +497,7 @@ fn listed_commands(all: &[Value], args: &Value, scope: Option<SessionScope>) -> 
         all.iter()
             .filter(|command| admitted(command))
             .map(|command| {
-                let mut command = if detail { command.clone() } else { brief(command) };
+                let mut command = command.clone();
                 mark_refused(&mut command, scope);
                 command
             })
