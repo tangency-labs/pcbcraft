@@ -30,9 +30,9 @@ pub fn session() -> Result<Session, Box<dyn std::error::Error>> {
         item.revision(),
         Action::Insert {
             primitive: Primitive::Artwork {
-                artwork: engine::board::definition::Artwork {
-                    purpose: engine::board::definition::GraphicPurpose::Silkscreen,
-                    graphic: engine::library_graphics::Graphic {
+                artwork: engine::board::definition::Artwork::new(
+                    engine::board::definition::GraphicPurpose::Silkscreen,
+                    engine::library_graphics::Graphic {
                         geometry: engine::library_graphics::Geometry::Circle {
                             center: Point { x_nm: 35_000_000, y_nm: 20_000_000 },
                             radius_nm: 3_000_000,
@@ -40,7 +40,7 @@ pub fn session() -> Result<Session, Box<dyn std::error::Error>> {
                         stroke_nm: 100_000,
                         fill: engine::library_graphics::Fill::None,
                     },
-                },
+                ),
             },
         },
     )?;
