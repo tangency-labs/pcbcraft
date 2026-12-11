@@ -8883,6 +8883,10 @@
             "format": "uuid",
             "type": "string"
           },
+          "net": {
+            "format": "uuid",
+            "type": "string"
+          },
           "options": {
             "additionalProperties": false,
             "properties": {
@@ -15596,6 +15600,10 @@
             "type": "integer"
           },
           "layer": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "net": {
             "format": "uuid",
             "type": "string"
           },

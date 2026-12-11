@@ -64,6 +64,21 @@ fn accept(s: &mut Session, mut args: Value, review: &PlaneZoneReview) -> PlaneZo
 /// Replay starts read-only, creates one ordinary undoable zone, keeps the board cutout and
 /// clearance in derived fill, then replays without duplicate history after deterministic reopen.
 #[test]
+fn an_explicit_net_previews_and_applies_without_a_saved_default() {
+    let (mut s, layer, net, _) = fixture();
+    drawing(&mut s, &STOCK, true);
+    let options = Options { connection: Connection::Solid, ..Options::default() };
+    // No plane default is authored: the explicit net names the plane directly.
+    let mut args = params(&s, layer, options.clone());
+    args["net"] = json!(net);
+    let review = preview(&mut s, &args);
+    assert_eq!(review.plan.net, net);
+    args["acceptance"] = json!(review.acceptance);
+    let applied = s.execute(super::APPLY_PLANE_ZONE, &args).unwrap();
+    assert_eq!(applied["created"], true);
+}
+
+#[test]
 fn reviewed_replay_uses_ordinary_fill_history_and_native_reopen() {
     let (mut s, layer, net, _) = fixture();
     drawing(&mut s, &STOCK, true);

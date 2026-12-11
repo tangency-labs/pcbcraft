@@ -3523,7 +3523,7 @@ impl DocumentsEncoder {
                         if baseline.is_some() {
                             self.bytes.write_all(b",\n").map_err(|error| error.to_string())?;
                         }
-                        board_metadata_tail(&mut self.bytes, &self.project)?;
+                        board_metadata_tail(&mut self.bytes, &self.project, &self.board_checks.placement_format)?;
                         // Boards without groups keep their Save step count.
                         self.matching_groups = MatchingGroupSteps::default();
                         self.phase = if self.project.board.matching_groups.is_empty() { 30 } else { BOARD_MATCHING_GROUPS };
@@ -4095,7 +4095,7 @@ impl BoardSizeCheck {
                     if !board.assembly_profiles.is_empty() {
                         project.assembly_profiles.validate(&board.assembly_profiles)?;
                     }
-                    board_metadata_tail(&mut self.bytes, project)?;
+                    board_metadata_tail(&mut self.bytes, project, &self.checks.placement_format)?;
                     self.unit(&mut budget);
                     self.phase = SIZE_GROUPS;
                 }
@@ -4327,16 +4327,14 @@ impl BoardHeaderSteps {
 /// remain to restore it from, and the reference-intent headers 83 or 84 hide the format-60
 /// slot it would otherwise occupy; the reader restores the flag from that record so a
 /// flagged board keeps its exact /60 bytes after clearing the intent.
-fn board_metadata_tail(bytes: &mut impl Write, project: &Project) -> Result<(), String> {
+fn board_metadata_tail(bytes: &mut impl Write, project: &Project, placements: &BoardPlacementFormat) -> Result<(), String> {
     let board = &project.board;
     // The sticky pad-override compatibility marker picks format 60 on its own, but the
-    // reference headers 72 and 73 outrank it. With no override records left to restore the
+    // reference headers 83 and 84 outrank it. With no override records left to restore the
     // flag from, the marker would be lost on reopen; record it explicitly in that case only,
-    // so boards with active overrides keep their exact earlier bytes.
-    if board.pad_override_format
-        && !board.reference_intent.is_empty()
-        && !board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty())
-    {
+    // so boards with active overrides keep their exact earlier bytes. The placement pass
+    // already collected the fact, so this writes without rescanning every footprint.
+    if board.pad_override_format && !board.reference_intent.is_empty() && !placements.has_pad_overrides {
         bytes.write_all(b"  \"pad_override_format\": true,\n").map_err(|e| e.to_string())?;
     }
     if let Some(rules) = &board.rules {

@@ -69,26 +69,36 @@ impl PlaneZonePlan {
     /// an empty layer and the ordinary zone edit's geometry support. An exact existing match
     /// changes nothing and does not require an arc-free board, but unresolved same-layer nets
     /// must be reviewed before that match can be confirmed.
-    fn on_board(view: BoardView<'_>, layer: Uuid, options: Options) -> Result<Self, CommandError> {
+    fn on_board(view: BoardView<'_>, layer: Uuid, net: Option<Uuid>, options: Options) -> Result<Self, CommandError> {
         if !view.setup().is_some_and(|setup| setup.copper_stack().any(|copper| copper.layer == layer)) {
             return Err(CommandError::InvalidParams("Choose a copper layer on this board.".into()));
         }
-        let net = view
-            .reference_intent()
-            .plane_default(layer)
-            .ok_or_else(|| CommandError::InvalidParams("Assign a plane default net to this copper layer in Board Setup first.".into()))?;
-        match view.reference_binding_state(ReferenceBinding::PlaneDefault { layer }) {
-            Some(ReferenceBindingState::Ready) => {}
-            Some(ReferenceBindingState::Split) => {
-                return Err(CommandError::InvalidParams(format!(
-                    "Plane default net {net} split. Reaffirm the current net or choose a different active net in Board Setup."
-                )));
+        let net = match net {
+            // An explicit net is a fresh selection: it must be an active registered net, and a
+            // split or retired record can never be chosen.
+            Some(net) => match view.zone_net_state(net) {
+                "active" => net,
+                state => return Err(CommandError::InvalidParams(format!("Net {net} is {state}. Choose an active net."))),
+            },
+            // The saved default is a prefill; it must already be reviewed and ready.
+            None => {
+                let net = view.reference_intent().plane_default(layer).ok_or_else(|| {
+                    CommandError::InvalidParams("Name a plane net for this layer, or assign a plane default in Board Setup.".into())
+                })?;
+                match view.reference_binding_state(ReferenceBinding::PlaneDefault { layer }) {
+                    Some(ReferenceBindingState::Ready) => net,
+                    Some(ReferenceBindingState::Split) => {
+                        return Err(CommandError::InvalidParams(format!(
+                            "Plane default net {net} split. Reaffirm the current net or choose a different active net in Board Setup."
+                        )));
+                    }
+                    state => {
+                        let state = state.map_or("missing", ReferenceBindingState::as_str);
+                        return Err(CommandError::InvalidParams(format!("Plane default net {net} is {state}. Choose an active net in Board Setup.")));
+                    }
+                }
             }
-            state => {
-                let state = state.map_or("missing", ReferenceBindingState::as_str);
-                return Err(CommandError::InvalidParams(format!("Plane default net {net} is {state}. Choose an active net in Board Setup.")));
-            }
-        }
+        };
         options.validate().map_err(CommandError::InvalidParams)?;
         let [left, top, right, bottom] = view.closed_stock_bounds().map_err(CommandError::InvalidParams)?;
         let points = [
@@ -162,13 +172,18 @@ impl Session {
         let view = project.board_view(target).ok_or_else(|| CommandError::InvalidParams("Unknown board.".into()))?;
         let layer =
             serde_json::from_value(params["layer"].clone()).map_err(|error| CommandError::InvalidParams(format!("Invalid layer: {error}")))?;
+        let net = params
+            .get("net")
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()
+            .map_err(|error| CommandError::InvalidParams(format!("Invalid net: {error}")))?;
         let options = params
             .get("options")
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()
             .map_err(|error| CommandError::InvalidParams(format!("Invalid zone options: {error}")))?
             .unwrap_or_default();
-        let plan = PlaneZonePlan::on_board(view, layer, options)?;
+        let plan = PlaneZonePlan::on_board(view, layer, net, options)?;
         let opening = self.history_root_revision();
         let expected_revision = self.revision();
         let bytes =

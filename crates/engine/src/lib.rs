@@ -4514,6 +4514,12 @@ const CATALOG: &[Command] = &[
             Param { required: true, ..BOARD },
             EXPECTED_REVISION,
             Param { name: "layer", required: true, summary: "Reviewed copper layer UUID", kind: ParamKind::DrawingId },
+            Param {
+                name: "net",
+                required: false,
+                summary: "Active registered net UUID matching the reviewed preview; defaults to the layer's reviewed plane default",
+                kind: ParamKind::NetId,
+            },
             Param { name: "options", required: false, summary: "Identical zone options to the reviewed preview", kind: ParamKind::ZoneOptions },
             Param {
                 name: "acceptance",
@@ -4530,7 +4536,13 @@ const CATALOG: &[Command] = &[
         params: &[
             Param { required: true, ..BOARD },
             EXPECTED_REVISION,
-            Param { name: "layer", required: true, summary: "Copper layer UUID with a plane-net default", kind: ParamKind::DrawingId },
+            Param { name: "layer", required: true, summary: "Copper layer UUID for the whole-board zone", kind: ParamKind::DrawingId },
+            Param {
+                name: "net",
+                required: false,
+                summary: "Active registered net UUID for the zone; defaults to the layer's reviewed plane default",
+                kind: ParamKind::NetId,
+            },
             Param {
                 name: "options",
                 required: false,

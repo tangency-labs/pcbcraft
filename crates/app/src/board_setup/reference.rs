@@ -247,6 +247,7 @@ impl Draft {
 #[derive(Debug, Default)]
 struct Generation {
     layer: Option<Uuid>,
+    net: Option<Uuid>,
     review: Option<PlaneZoneReview>,
     notice: Option<String>,
     options: Options,
@@ -316,7 +317,8 @@ impl Edit {
                 None
             }
             Tab::Generate => {
-                draft.generation.show(ui, choices, &draft.original, nets, (self.unit, self.source.revision), self.profile_ticket.is_none())
+                let layers = copper_choices(&self.candidate);
+                draft.generation.show(ui, choices, &layers, &draft.original, nets, (self.unit, self.source.revision), self.profile_ticket.is_none())
             }
         })
         .inner
@@ -484,43 +486,50 @@ fn reference_side(ui: &mut Ui, side: &str, key: &str, copper: &[(Uuid, String)],
 }
 
 impl Generation {
-    /// Only saved defaults are offered; this shortcut creates zones on layers without authored
-    /// zones and can confirm an exact match without editing. It does not consume setup drafts.
+    /// Layers and nets are offered directly; a saved default only prefills the selection. This
+    /// shortcut creates zones on layers without authored zones and can confirm an exact match
+    /// without editing. It does not consume setup drafts.
     fn show(
         &mut self,
         ui: &mut Ui,
         choices: &BoardChoices,
+        copper: &[(Uuid, String)],
         intent: &ReferenceIntent,
         nets: &[(Uuid, String)],
         (unit, revision): (units::Unit, u64),
         available: bool,
     ) -> Option<Action> {
         let saved = &choices.saved_defaults;
-        ui.label("Use a saved plane default to preview a whole-board zone. This shortcut only creates a zone on a layer without existing zones.");
+        ui.label(
+            "Pick a copper layer and a plane net to preview a whole-board zone. This shortcut only creates a zone on a layer without existing zones.",
+        );
         ui.label("Unapplied changes in Board setup are not used.");
         form::card(ui, |ui| {
-            if saved.is_empty() {
-                ui.label("No saved plane defaults. Set a default net, Apply board setup, and reopen this page.");
-            }
             let before = self.layer;
-            if self.layer.is_none_or(|id| choice_label(saved, id).is_none()) {
-                self.layer = saved.first().map(|(id, _)| *id);
+            if self.layer.is_none_or(|id| choice_label(copper, id).is_none()) {
+                // Prefer a layer that already carries a default; any copper layer is otherwise
+                // a valid target because the net is chosen directly.
+                self.layer = saved.first().map(|(id, _)| *id).or_else(|| copper.first().map(|(id, _)| *id));
             }
-            choice(ui, "Saved plane layer", &format!("{HANDLE}:generate:layer"), &mut self.layer, saved, "No saved layers", false);
+            choice(ui, "Plane layer", &format!("{HANDLE}:generate:layer"), &mut self.layer, copper, "No copper layers", false);
             if self.layer != before {
                 self.review = None;
                 self.notice = None;
+                self.net = None;
                 self.options = Options::default();
                 self.option_input_pending = false;
                 self.reset_option_input = true;
             }
+            // A ready saved default prefills the net; any other saved default needs review and
+            // is offered only as a label, never as the selection.
+            let default_net = self.layer.and_then(|layer| intent.plane_default(layer)).filter(|&net| choice_label(nets, net).is_some());
             let needs_review = self.layer.is_some_and(|layer| choices.needs_review.contains_key(&ReferenceBinding::PlaneDefault { layer }));
-            if let Some(net) = self.layer.and_then(|layer| intent.plane_default(layer)) {
-                let label = choice_label(nets, net).map_or_else(|| net.to_string(), str::to_owned);
-                form::field(ui, "Saved default net", |ui| ui.label(label));
+            if self.net.is_none() {
+                self.net = (!needs_review).then_some(()).and(default_net);
             }
+            choice(ui, "Plane net", &format!("{HANDLE}:generate:net"), &mut self.net, nets, "Choose a net…", false);
             if needs_review {
-                ui.label("The saved default needs review. Update or reaffirm it under Plane defaults, then apply Board setup.");
+                ui.label("The saved default needs review. Choose a net above to generate anyway, or reaffirm it via the reference review commands.");
             }
             if let Some(layer) = self.layer {
                 let key = format!("{HANDLE}:generate:options");
@@ -544,7 +553,7 @@ impl Generation {
             let mut action = None;
             if controls::named_button(
                 ui,
-                available && self.layer.is_some() && !needs_review && !self.option_input_pending,
+                available && self.layer.is_some() && self.net.is_some() && !self.option_input_pending,
                 "Preview whole-board zone",
                 format!("{HANDLE}:generate:preview"),
             )
@@ -610,7 +619,8 @@ impl PcbApp {
         let Some(board) = edit.board else { return };
         let generation = &mut edit.reference.generation;
         let Some(layer) = generation.layer else { return };
-        let mut params = json!({"board":board.board,"expected_revision":edit.source.revision,"layer":layer});
+        let Some(net) = generation.net else { return };
+        let mut params = json!({"board":board.board,"expected_revision":edit.source.revision,"layer":layer,"net":net});
         generation.notice = None;
         edit.error = match action {
             Action::Preview => {
@@ -631,6 +641,7 @@ impl PcbApp {
                     review.board == board.board
                         && review.expected_revision == edit.source.revision
                         && review.plan.layer == layer
+                        && review.plan.net == net
                         && review.plan.options == generation.options
                         && !generation.option_input_pending
                 }) else {
