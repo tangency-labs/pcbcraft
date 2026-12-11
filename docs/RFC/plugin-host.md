@@ -71,16 +71,16 @@ which keeps the feature out of the engine entirely (question 1).
   tokens, the ERC report. It is dropped with the scratch, so a later run's `annotate.apply`
   gets "unknown or replaced annotation preview" (`annotation/apply.rs:98-108`). Preview and
   apply must happen in the same run; a guest that wants a human to review a proposal returns it
-  as its result. The editor's annotation review takes its selection scope from one sheet view
-  (`crates/app/src/annotation_review.rs:147-164`), so a proposal whose parts span sheets is not
-  reproduced there; the human starts a new preview in a scope the editor can express (question 9).
+  as its result. The editor's review opens in project scope and can repeat a project-scope preview
+  with the same options (`crates/app/src/annotation_review.rs:78-116,165-174`); only its selection
+  scope is one sheet's (`annotation_review.rs:151-164`): a guest's cross-sheet `part_instances` is not (question 9).
 - **Adoption.** `commit_transaction` (L443) publishes the scratch's final snapshot as one history
-  entry, and only when the live session still matches the base: the same revision, and the same
-  library catalog, its `generation()` and `cache_identity()` (`library/sources.rs:1110-1116`)
-  equal to those taken at `begin_transaction`. Every live catalog change (source load, refresh,
-  library publish, removal, failed refresh, bundled library switched off) moves the generation
-  (`sources.rs:1085`, `1172`, `1208`, `1216`) but not the revision. The check covers every run,
-  not only catalog-dependent edits; on a mismatch it fails with `stale_revision`, nothing changes.
+  entry, only when the live session still has the base revision and catalog: `generation()` equal
+  and `cache_identity()` (`library/sources.rs:1110-1116`) the same `Arc` by `Arc::ptr_eq` (as
+  `crates/app/src/parts_browser/results.rs:38`; `==` on `Arc<()>` is always true) to those taken
+  at `begin_transaction`. Every live catalog change (source load, refresh, library publish,
+  removal, failed refresh, bundled library off) moves the generation (`sources.rs:1085`, `1172`,
+  `1208`, `1216`), not the revision. Every run is checked; a mismatch fails `stale_revision`, nothing changes.
 - **Rollback.** `rollback_transaction` (L453) drops the scratch.
 - **Cancellation.** `is_cancelled` (L512) reads a flag that Stop in the editor, or the MCP
   caller's cancellation, sets. `progress` (L497) goes to the status bar or an MCP progress
@@ -220,10 +220,10 @@ Each with our proposed default.
 7. **Web.** Descriptions and inspection only, with "no execution host" refusals? *Default: yes.*
 8. **Batch.** The ordered-batch tool's name and step bound? *Default: `engine.execute_batch`, at
    most 256 steps.*
-9. **Review across runs.** Review tokens stay inside one run, and the editor cannot reproduce a
-   guest's multi-sheet scope (section 3). Library source loads and removals are a different
-   case: they are not in the catalog at all, so a run cannot make them. Should a later version
-   carry review state out of a run? *Default: no; reconsider with phase 3's host forms.*
+9. **Review across runs.** Review tokens stay inside one run; the editor can repeat a project-scope
+   preview, not a guest's selection spanning sheets (section 3). Library source loads and removals
+   are not commands, so a run cannot make them. Should a later version carry review state out of a
+   run? *Default: no; reconsider with phase 3's host forms.*
 
 [sc]: https://github.com/tangency-labs/solidcraft/tree/c8d28cfcfd7d682e6f6e97ad0e74e3eb128b4247
 [sc-cargo]: https://github.com/tangency-labs/solidcraft/blob/c8d28cfcfd7d682e6f6e97ad0e74e3eb128b4247/Cargo.toml#L11
