@@ -1615,6 +1615,76 @@
         "type": "object"
       }
     },
+    "library.review_package_map": {
+      "params": {
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "library"
+                  ]
+                },
+                {
+                  "required": [
+                    "definition"
+                  ]
+                },
+                {
+                  "required": [
+                    "definition_revision"
+                  ]
+                }
+              ]
+            },
+            "required": [
+              "record"
+            ]
+          },
+          {
+            "not": {
+              "required": [
+                "record"
+              ]
+            },
+            "required": [
+              "library",
+              "definition",
+              "definition_revision"
+            ]
+          }
+        ],
+        "properties": {
+          "definition": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "definition_revision": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "library": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "package": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "record": {
+            "type": "object"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "library.search": {
       "params": {
         "additionalProperties": false,
@@ -9189,6 +9259,105 @@
         "type": "object"
       }
     },
+    "pcb.apply_plane_zone": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "acceptance": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "layer": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "net": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "options": {
+            "additionalProperties": false,
+            "properties": {
+              "clearance_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              },
+              "connection": {
+                "enum": [
+                  "thermal",
+                  "solid",
+                  "none"
+                ]
+              },
+              "min_island_area_nm2": {
+                "maximum": 1000000000000000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min_unconnected_island_area_nm2": {
+                "maximum": 1000000000000000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min_width_nm": {
+                "anyOf": [
+                  {
+                    "const": 0
+                  },
+                  {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  }
+                ]
+              },
+              "priority": {
+                "maximum": 1000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "remove_unconnected_islands": {
+                "type": "boolean"
+              },
+              "spoke_width_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              },
+              "thermal_gap_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "priority",
+              "thermal_gap_nm",
+              "spoke_width_nm",
+              "connection",
+              "min_island_area_nm2"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "layer",
+          "acceptance"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.apply_relation_preview": {
       "params": {
         "additionalProperties": false,
@@ -15839,6 +16008,100 @@
         "required": [
           "setup",
           "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "pcb.preview_plane_zone": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "layer": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "net": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "options": {
+            "additionalProperties": false,
+            "properties": {
+              "clearance_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              },
+              "connection": {
+                "enum": [
+                  "thermal",
+                  "solid",
+                  "none"
+                ]
+              },
+              "min_island_area_nm2": {
+                "maximum": 1000000000000000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min_unconnected_island_area_nm2": {
+                "maximum": 1000000000000000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min_width_nm": {
+                "anyOf": [
+                  {
+                    "const": 0
+                  },
+                  {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  }
+                ]
+              },
+              "priority": {
+                "maximum": 1000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "remove_unconnected_islands": {
+                "type": "boolean"
+              },
+              "spoke_width_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              },
+              "thermal_gap_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "priority",
+              "thermal_gap_nm",
+              "spoke_width_nm",
+              "connection",
+              "min_island_area_nm2"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "layer"
         ],
         "type": "object"
       }

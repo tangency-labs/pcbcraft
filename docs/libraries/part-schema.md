@@ -205,6 +205,42 @@ and alphanumeric names. Names, positions and package size codes never establish
 a map. Parts support at most 64 packages; a package maps at most 1,024
 terminals and 1,024 pads, matching the symbol and footprint limits.
 
+For large package maps, `library.review_package_map` (read-only in both the
+engine and MCP) and the part editor's package-map review collect every
+unmapped pad, duplicate pad assignment, unmapped terminal, and unknown pad or
+terminal in natural identifier order (`A2` before
+`A10`, `Y32` before `AA1`), capped at 200 findings with an explicit
+`truncated_count` and `truncated_notice` (`"and N more"`) rather than stopping at the first
+error. A pad listed twice on one terminal is reported as a repeat even when
+another terminal also claims it, a pad listed twice in `unconnected_pads` is
+reported as a repeat even when a terminal also maps it, and an empty map under a symbol without
+terminals is reported as a package-level finding. The command takes either a
+draft `record` or the exact `library`, `definition` and `definition_revision`
+of a loaded part, never both, with an optional `package`; its published
+schema states the two forms as a `oneOf`. Each package's footprint is resolved
+exactly as the package references it: an unavailable footprint revision makes
+the command fail with an invalid-parameters error before any finding is
+collected, and no other revision is substituted. The command therefore never
+reports a footprint mismatch; that finding comes only from the engine's direct
+`Package::review_definitions` call (which the part editor's review uses), when
+it is given a footprint other than the one the package references. The reply is bounded before any
+inventory is built: a draft holds at most 64 packages, as on save, and the
+selected packages together may cost at most 3,072 inventory entries (footprint
+pads, symbol terminals and assigned pad entries, where a terminal row with an
+empty pad list still costs one entry), what one package at the 1,024-pad and
+1,024-terminal limits needs. Every terminal and pad ID in a
+selected package's map may be at most 64 bytes: a longer ID than a valid 1 to
+8 character pin number is still reported as a finding up to that size, and a
+draft with a longer one is refused, so the pad and terminal rows and the
+findings that copy those IDs are bounded in size as well as in number. A review
+of every package over the budget is refused and asks for one `package`, which
+reviews it alone; `package` takes a portable package ID, so when a draft has a
+package key that is not one (such as `BGA`), the refusal asks to rename it as
+save requires first. The 64-byte ID limit and the inventory budget belong to the command: the engine's
+direct `Package::review` calls apply neither, and their findings copy IDs
+of any length. Save-time validation continues to enforce the complete mapping contract
+without changing its existing error messages.
+
 Physical assignments preserve a single-pad string or a multi-pad array per
 terminal, plus optional `unconnected_pads`. Multi-pad/NC assignments require
 board format 17 and accepted baseline format 2, or project format 15 for a
