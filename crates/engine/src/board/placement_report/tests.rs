@@ -375,8 +375,8 @@ fn a_part_retired_from_the_schematic_keeps_its_decoupling_rows_until_update_pcb(
     }
 }
 
-/// A one-pin part whose primary function is an input and whose alternate `PWR` is a power
-/// input, published through the shared symbol-edit transaction; returns its symbol ID.
+/// Publishes and places a one-pin symbol with the given primary type and an `ALT` function
+/// of the given alternate type. Returns the placed symbol ID.
 fn switchable_supply_part(session: &mut Session, primary: ElectricalType, alternate: ElectricalType) -> String {
     use crate::authoring::{Action, Item, Kind, Primitive};
     let item = Item::new(Kind::Symbol).unwrap();
@@ -405,9 +405,8 @@ fn switchable_supply_part(session: &mut Session, primary: ElectricalType, altern
     session.project().unwrap().symbols().last().unwrap().id()
 }
 
-/// A capacitor and a part whose pin is an input by default but is switched to its power-input
-/// alternate before the baseline is accepted, joined on one net. Returns the session and the
-/// part's symbol ID.
+/// Connects a capacitor to a part with the given primary and alternate pin types. Selects
+/// `ALT` before accepting the baseline and returns the session and the part's symbol ID.
 fn switched_supply_pair(primary: ElectricalType, alternate: ElectricalType) -> (Session, String) {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
@@ -473,6 +472,19 @@ fn a_retired_pin_with_a_selected_signal_alternate_is_not_promoted_to_a_supply_pi
     );
 }
 
+/// Every function on the retired pin has the same supply role, so its row stays available.
+#[test]
+fn a_retired_pin_with_only_power_input_functions_keeps_its_decoupling_row() {
+    let (mut session, ic) = switched_supply_pair(ElectricalType::PowerIn, ElectricalType::PowerIn);
+    let before = report(&mut session, json!({}))["decoupling"].clone();
+    assert_eq!(before["rows"].as_array().map(Vec::len), Some(1), "{before}");
+    session.apply(crate::DELETE_SYMBOL, &json!({"symbol":ic,"expected_revision":session.revision()})).unwrap();
+    let retired = report(&mut session, json!({}));
+    assert_eq!(retired["decoupling"], before);
+    assert_eq!(retired["decoupling_complete"], true);
+    assert!(retired["decoupling_incomplete_reason"].is_null());
+}
+
 /// A capacitor renamed away from the `C` prefix whose symbol is deleted and whose definition is
 /// no longer loaded cannot be told from an IC, so the report must not call itself complete.
 #[test]
@@ -483,11 +495,18 @@ fn an_unclassifiable_retired_part_not_named_like_a_capacitor_still_flags_the_rep
         project.symbols.iter().find(|symbol| project.reference(symbol) == "C1").unwrap().id()
     };
     session.apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"X1","expected_revision":session.revision()})).unwrap();
+    let revision = session.revision();
+    let review = session.execute(crate::board::update::PREVIEW_UPDATE, &json!({"expected_revision":revision})).unwrap();
+    let token = review["board_update_preview"]["plan_token"].clone();
+    session.apply(crate::board::update::APPLY_UPDATE, &json!({"plan_token":token,"expected_revision":revision})).unwrap();
     session.apply(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
+    let resolved = report(&mut session, json!({}));
+    assert_eq!(resolved["decoupling"]["rows"][0]["capacitor"]["reference"], "X1");
     let project = session.project().unwrap();
     let view = project.board_view(project.resolve_board(None).unwrap()).unwrap();
     let report = view.placement_report_within(None, DEFAULT_LIMIT, MAX_CROSSING_CANDIDATES, &|_| None).unwrap();
     assert!(!report.decoupling_complete, "{report:?}");
+    assert!(report.decoupling.rows.is_empty(), "{report:?}");
 }
 
 /// A part whose symbol was deleted keeps no pin function choice, so a pin whose supply role

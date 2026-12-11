@@ -477,11 +477,10 @@ impl BoardView<'_> {
                             Some(symbol) => {
                                 let pin = symbol.pins().iter().find(|pin| pin.number == key.terminal);
                                 let power = crate::schematic::ElectricalType::PowerIn;
-                                // The part's pin function choice went with it: a pin that has alternates
-                                // and could be a supply pin either way is left out, not guessed.
+                                // The deleted part no longer records its chosen function. The
+                                // supply role is still known if every function agrees on it.
                                 let ambiguous = pin.is_some_and(|pin| {
-                                    !pin.alternates.is_empty()
-                                        && (pin.electrical_type == power || pin.alternates.iter().any(|f| f.electrical_type == power))
+                                    pin.alternates.iter().any(|function| (function.electrical_type == power) != (pin.electrical_type == power))
                                 });
                                 unknown |= ambiguous;
                                 (symbol.reference_prefix() == "C", !ambiguous && pin.is_some_and(|pin| pin.electrical_type == power))
