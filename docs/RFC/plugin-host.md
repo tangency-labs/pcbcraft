@@ -67,14 +67,20 @@ which keeps the feature out of the engine entirely (question 1).
   run as outside it (`lib.rs:7584-7606`). A read-only caller gets a read-only scratch, so its
   edits are refused as `out_of_scope`.
 - **Review tokens stay inside one run.** Runtime review state lives in the session that made it:
-  the `annotation.preview` token (`annotation.rs:308-310`), the relation and board setup preview
-  tokens, the ERC report. It is dropped with the scratch, so a later run's `annotation.apply`
+  the `annotate.preview` token (`annotation.rs:308-310`), the relation and board setup preview
+  tokens, the ERC report. It is dropped with the scratch, so a later run's `annotate.apply`
   gets "unknown or replaced annotation preview" (`annotation/apply.rs:98-108`). Preview and
   apply must happen in the same run; a guest that wants a human to review a proposal returns it
-  as its result, and the human applies through the editor's own preview (question 9).
+  as its result. The editor's annotation review takes its selection scope from one sheet view
+  (`crates/app/src/annotation_review.rs:147-164`), so a proposal whose parts span sheets is not
+  reproduced there; the human starts a new preview in a scope the editor can express (question 9).
 - **Adoption.** `commit_transaction` (L443) publishes the scratch's final snapshot as one history
-  entry, and only when the live session's revision still equals the base revision. Otherwise it
-  fails with `stale_revision` and nothing changes.
+  entry, and only when the live session still matches the base: the same revision, and the same
+  library catalog, its `generation()` and `cache_identity()` (`library/sources.rs:1110-1116`)
+  equal to those taken at `begin_transaction`. A source load, removal or refresh during the run
+  moves the generation (`sources.rs:1172`, `1208`, `1216`) but not the revision, so without this
+  check a guest could adopt a symbol placed from a source the live session no longer has.
+  Otherwise it fails with `stale_revision` and nothing changes.
 - **Rollback.** `rollback_transaction` (L453) drops the scratch.
 - **Cancellation.** `is_cancelled` (L512) reads a flag that Stop in the editor, or the MCP
   caller's cancellation, sets. `progress` (L497) goes to the status bar or an MCP progress
@@ -108,7 +114,8 @@ use outside tests); a later `file` group would get its own grants, never the cal
 3. A guest error, trap, cancel, exhausted fuel, memory, host calls or deadline, or invalid result
    JSON rolls back ([`native.rs` L1240-L1262][native-commit]): project, revision and history stay as they were.
 4. A human edit during the run moves the live revision; adoption then fails with `stale_revision`
-   and the project is unchanged. The run is never repeated on the UI thread.
+   and the project is unchanged. So does a library source loaded, removed or refreshed in the
+   live session during the run (section 3, Adoption). The run is never repeated on the UI thread.
 5. Runs execute off the UI thread; only the adoption touches the live session.
 6. Reads never add history: a run whose scratch revision did not move commits nothing. Its
    session-only effects (review tokens, an ERC report) are dropped with the scratch; commands
@@ -213,8 +220,10 @@ Each with our proposed default.
 7. **Web.** Descriptions and inspection only, with "no execution host" refusals? *Default: yes.*
 8. **Batch.** The ordered-batch tool's name and step bound? *Default: `engine.execute_batch`, at
    most 256 steps.*
-9. **Review across runs.** Review tokens and library source loads stay inside one run (section 3).
-   Should a later version carry them out? *Default: no; reconsider with phase 3's host forms.*
+9. **Review across runs.** Review tokens stay inside one run, and the editor cannot reproduce a
+   guest's multi-sheet scope (section 3). Library source loads and removals are a different
+   case: they are not in the catalog at all, so a run cannot make them. Should a later version
+   carry review state out of a run? *Default: no; reconsider with phase 3's host forms.*
 
 [sc]: https://github.com/tangency-labs/solidcraft/tree/c8d28cfcfd7d682e6f6e97ad0e74e3eb128b4247
 [sc-cargo]: https://github.com/tangency-labs/solidcraft/blob/c8d28cfcfd7d682e6f6e97ad0e74e3eb128b4247/Cargo.toml#L11
