@@ -202,7 +202,7 @@ fn stock_connectivity_requires_real_plating_between_layers() {
 /// never a proven false, and becomes decidable again once the fill is Ready.
 #[test]
 fn omitted_zone_copper_suppresses_unproven_disconnects() {
-    let (mut session, target, [_, top, inner_2, _], net) = stock_fixture();
+    let (mut session, target, [outline, top, inner_2, _], net) = stock_fixture();
     let board = target.board;
     let net_target = json!({"kind":"persistent","project":target.project,"scope":{"kind":"board","id":board},"net":net});
     edit(&mut session, ADD_VIA, json!({"board":board,"at":VIA_AT,"target":net_target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
@@ -226,11 +226,16 @@ fn omitted_zone_copper_suppresses_unproven_disconnects() {
         );
         session.project().unwrap().board_view(target).unwrap().vias().iter().find(|v| !before.contains(&v.id)).unwrap().id
     };
-    let via = session.project().unwrap().board_view(target).unwrap().vias().iter().find(|v| v.at == VIA_AT).unwrap().id;
+    edit(&mut session, ADD_DRAWING, json!({"board":board,"layer":outline,"closed":true,"points":rect(45_000_000,0,55_000_000,20_000_000)}));
+    let separate_at = point(50_000_000, 8_000_000);
+    edit(&mut session, ADD_VIA, json!({"board":board,"at":separate_at,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
     let unfilled = session.project().unwrap().board_view(target).unwrap();
+    let via_at = |at| unfilled.vias().iter().find(|v| v.at == at).unwrap().id;
+    let (via, separate) = (via_at(VIA_AT), via_at(separate_at));
     let report = super::profile_pad_connections(unfilled, None, || Ok(())).unwrap();
     assert_eq!(report[&via], None, "unseen zone copper could bridge the pad and via");
     assert_eq!(report[&outside], Some(false), "zone copper is clipped to stock and cannot heal an outside land");
+    assert_eq!(report[&separate], Some(false), "a separate stock region without pads remains disconnected");
     let row = session.inspect_via_contacts(&json!({"board":board,"vias":[via]})).unwrap()["vias"][0].clone();
     assert_eq!(row["connected_to_pad"], Value::Null, "the public row carries the same unknown");
     assert!(row.get("geometry_error").is_none(), "an omission is not an error");

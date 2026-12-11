@@ -1,6 +1,9 @@
-//! Prototype for shared nominal stock connectivity; not yet an inspection/publication path.
+//! Resolve pad-to-via contact through copper clipped to the board stock.
 use super::{BoardView, CopperShape, IslandBuilder, PadContour, compares_every_pair, find, join, profile_material};
-use crate::{Point, board::fill::Fill};
+use crate::{
+    Point,
+    board::{clearance::index::Tree, fill::Fill},
+};
 use pcbcraft_geometry::planar::{Operation, Regions, TOLERANCE_NM};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -241,6 +244,7 @@ fn connected_vias(
         }
         check()?;
     }
+    connect_possible_omitted_zones(&material, &layers, &mut possible, &mut visits, &mut check)?;
     let definite_pad_roots: BTreeSet<_> = material.pad_nodes.iter().map(|&node| find(&mut definite, node)).collect();
     let possible_pad_roots: BTreeSet<_> = material.pad_nodes.iter().map(|&node| find(&mut possible, node)).collect();
     let mut results = BTreeMap::new();
@@ -248,9 +252,7 @@ fn connected_vias(
         check()?;
         let answer = if nodes.iter().any(|&node| definite_pad_roots.contains(&find(&mut definite, node))) {
             Some(true)
-        } else if nodes.iter().any(|&node| possible_pad_roots.contains(&find(&mut possible, node))) || (material.zones_omitted && !nodes.is_empty()) {
-            // With zone copper omitted, an apparent disconnect it might heal is unknown. A via
-            // with no in-stock land stays decidable: zone copper is itself clipped to stock.
+        } else if nodes.iter().any(|&node| possible_pad_roots.contains(&find(&mut possible, node))) {
             None
         } else {
             Some(false)
@@ -258,6 +260,45 @@ fn connected_vias(
         results.insert(via, answer);
     }
     Ok(results)
+}
+
+/// Treat every stock region on an omitted layer as potentially filled. Envelopes can merge
+/// nearby regions conservatively, so these joins can only yield unknown contact. They do not
+/// bridge layers without a plated connection already in the possible-contact graph.
+fn connect_possible_omitted_zones(
+    material: &profile_material::Material,
+    layers: &BTreeMap<Uuid, Vec<usize>>,
+    possible: &mut Vec<usize>,
+    visits: &mut usize,
+    check: &mut impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    if material.omitted_zone_layers.is_empty() || material.pad_nodes.is_empty() {
+        return Ok(());
+    }
+    let stock = &material.stock_regions;
+    let index = Tree::new(stock.clone());
+    let mut candidates = |bounds| -> Result<Vec<usize>, String> {
+        check()?;
+        let hits = index.candidates(bounds, TOLERANCE_NM);
+        *visits = visits.checked_sub(hits.len().max(1)).ok_or("Profile connectivity exceeded its omitted-zone visit budget")?;
+        Ok(hits)
+    };
+    let mut regions: Vec<_> = (0..stock.len()).collect();
+    for (region, &bounds) in stock.iter().enumerate() {
+        for other in candidates(bounds)?.into_iter().filter(|&other| other > region) {
+            join(&mut regions, region, other);
+        }
+    }
+    for nodes in material.omitted_zone_layers.iter().filter_map(|layer| layers.get(layer)) {
+        let first = possible.len();
+        possible.extend(first..first + stock.len());
+        for &node in nodes {
+            for region in candidates(material.contours[node].1.bounds())? {
+                join(possible, node, first + find(&mut regions, region));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

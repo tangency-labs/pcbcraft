@@ -42,9 +42,10 @@ pub(super) struct Material {
     pub(super) pad_nodes: Vec<usize>,
     /// Certified vertical joins between surviving layers of an intact plated through opening.
     pub(super) plated: Vec<(usize, usize)>,
-    /// Zone copper was omitted because no current Ready fill exists. Zone copper can only
-    /// add connections, so any apparent disconnect it might heal stays unknown, never false.
-    pub(super) zones_omitted: bool,
+    /// Layers with omitted zone copper, which can only add possible connections.
+    pub(super) omitted_zone_layers: BTreeSet<Uuid>,
+    /// Conservative envelopes of separately clipped stock, needed only for omitted pours.
+    pub(super) stock_regions: Vec<[f64; 4]>,
 }
 
 /// Prepare physical copper for one immutable board without altering its authored representation.
@@ -69,7 +70,7 @@ pub(super) fn prepare(view: BoardView<'_>, fill: Option<&Fill>, check: &mut impl
     if layers.is_empty() {
         return Err("Board profile copper requires a physical copper layer.".into());
     }
-    let (zones, zones_omitted) = ready_zones(view, fill)?;
+    let (zones, omitted_zone_layers) = ready_zones(view, fill)?;
     let mut sources = view.tracks().len() + view.arc_tracks().len() + view.vias().len();
     charge(&mut sources, view.project().board.footprints().len(), MAX_SOURCES)?;
     for zone in &zones {
@@ -173,7 +174,14 @@ pub(super) fn prepare(view: BoardView<'_>, fill: Option<&Fill>, check: &mut impl
     }
     check()?;
     let mut material = candidate.material;
-    material.zones_omitted = zones_omitted;
+    if !omitted_zone_layers.is_empty() {
+        material.stock_regions = candidate
+            .stock
+            .islands()
+            .map(|island| island.bounds_nm().ok_or("Cannot resolve bounds of a Board Outline stock region."))
+            .collect::<Result<_, _>>()?;
+    }
+    material.omitted_zone_layers = omitted_zone_layers;
     Ok(material)
 }
 
@@ -182,9 +190,9 @@ pub(super) fn prepare(view: BoardView<'_>, fill: Option<&Fill>, check: &mut impl
 /// connection proven without it stays proven, while a disconnect it might heal is only
 /// unknown. A supplied fill that does not cover the authored zones is a consistency error,
 /// not an omission; a zone the pour could not make ready is omitted like an unfilled one.
-fn ready_zones<'a>(view: BoardView<'_>, fill: Option<&'a Fill>) -> Result<(Vec<&'a ZoneFill>, bool), String> {
+fn ready_zones<'a>(view: BoardView<'_>, fill: Option<&'a Fill>) -> Result<(Vec<&'a ZoneFill>, BTreeSet<Uuid>), String> {
     let Some(fill) = fill else {
-        return Ok((Vec::new(), !view.zones().is_empty()));
+        return Ok((Vec::new(), view.zones().iter().flat_map(|zone| zone.layers.iter().copied()).collect()));
     };
     if fill.board != view.target {
         return Err("Supplied Ready fill belongs to a different board.".into());
@@ -209,7 +217,7 @@ fn ready_zones<'a>(view: BoardView<'_>, fill: Option<&'a Fill>) -> Result<(Vec<&
     if authored.keys().any(|(id, _)| !unavailable.contains(id)) {
         return Err("Supplied Ready fill does not cover every authored zone layer.".into());
     }
-    let omitted = view.zones().iter().any(|zone| unavailable.contains(&zone.id));
+    let omitted = view.zones().iter().filter(|zone| unavailable.contains(&zone.id)).flat_map(|zone| zone.layers.iter().copied()).collect();
     Ok((ready, omitted))
 }
 
@@ -512,7 +520,8 @@ mod tests {
         let both = view.zones().iter().find(|zone| zone.layers.len() == layers.len()).unwrap().id;
         let complete = view.fill_for_check().unwrap();
         let (ready, omitted) = ready_zones(view, Some(&complete)).unwrap();
-        assert_eq!((ready.len(), omitted), (layers.len() + 1, false));
+        assert_eq!(ready.len(), layers.len() + 1);
+        assert!(omitted.is_empty());
         let mut partial = (*complete).clone();
         partial.zones.retain(|zone| zone.id != both);
         assert!(ready_zones(view, Some(&partial)).unwrap_err().contains("does not cover every authored zone layer"));
@@ -524,7 +533,8 @@ mod tests {
             items: Vec::new(),
         });
         let (ready, omitted) = ready_zones(view, Some(&partial)).unwrap();
-        assert_eq!((ready.len(), omitted), (1, true), "the not-ready zone is omitted, not refused");
+        assert_eq!(ready.len(), 1, "the not-ready zone is omitted, not refused");
+        assert_eq!(omitted, layers.into_iter().collect::<BTreeSet<_>>());
         let mut foreign = (*complete).clone();
         foreign.zones[0].net = Uuid::from_u128(1);
         assert!(ready_zones(view, Some(&foreign)).unwrap_err().contains("does not match authored zone"));

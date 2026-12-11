@@ -118,11 +118,11 @@ non-plated bores and certifies plated annuli, so a bridge severed by a profile
 cutout reports `false` even when a bypass would repair it, and a bridge that
 survives only as a fragment still reports `true`. Three row shapes exist: `true`
 or `false` for proven contact or severance, `null` without `geometry_error` for
-an unknown (boundary-sensitive contact such as a point pinch, or, when authored
-zones have no current Ready fill or a zone could not pour, a disconnect that
-unseen zone copper could heal — a connection proven without zone copper stays
-`true`, and a via with no land inside the stock stays decidable because zone
-copper is clipped to the stock), and `null` with `geometry_error` when the
+an unknown (boundary-sensitive contact such as a point pinch or a disconnect
+that omitted zone copper could heal). A via wholly outside the stock stays
+disconnected. The query also reports disconnection when the omitted copper
+has no plausible path from the via to a pad. The reply uses
+`null` with `geometry_error` when the
 physical geometry cannot be resolved: an open or crossing outline, an
 unconfigured stackup, teardrops, unsupported footprint cuts, bore subtraction on
 an arc with an off-circle end cap, boards past the source budget, or a failed
