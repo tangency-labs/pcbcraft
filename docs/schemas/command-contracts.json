@@ -782,6 +782,285 @@
         "type": "object"
       }
     },
+    "library.compare_parts": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "candidates": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "kind": {
+                  "enum": [
+                    "part",
+                    "manufacturer_part"
+                  ]
+                },
+                "library": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "revision": {
+                  "maximum": 4294967295,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "library",
+                "id",
+                "revision"
+              ],
+              "type": "object"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "requirements": {
+            "additionalProperties": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "operator": {
+                      "enum": [
+                        "exact",
+                        "at_least",
+                        "at_most"
+                      ]
+                    },
+                    "value": {
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "type": {
+                              "const": "quantity"
+                            },
+                            "unit": {
+                              "type": "string"
+                            },
+                            "value": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "value",
+                            "unit"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "type": {
+                              "enum": [
+                                "integer",
+                                "choice",
+                                "text",
+                                "boolean"
+                              ]
+                            },
+                            "value": {}
+                          },
+                          "required": [
+                            "type",
+                            "value"
+                          ],
+                          "type": "object"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "operator",
+                    "value"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "maximum": {
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "type": {
+                              "const": "quantity"
+                            },
+                            "unit": {
+                              "type": "string"
+                            },
+                            "value": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "value",
+                            "unit"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "type": {
+                              "enum": [
+                                "integer",
+                                "choice",
+                                "text",
+                                "boolean"
+                              ]
+                            },
+                            "value": {}
+                          },
+                          "required": [
+                            "type",
+                            "value"
+                          ],
+                          "type": "object"
+                        }
+                      ]
+                    },
+                    "minimum": {
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "type": {
+                              "const": "quantity"
+                            },
+                            "unit": {
+                              "type": "string"
+                            },
+                            "value": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "value",
+                            "unit"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "type": {
+                              "enum": [
+                                "integer",
+                                "choice",
+                                "text",
+                                "boolean"
+                              ]
+                            },
+                            "value": {}
+                          },
+                          "required": [
+                            "type",
+                            "value"
+                          ],
+                          "type": "object"
+                        }
+                      ]
+                    },
+                    "operator": {
+                      "const": "range"
+                    }
+                  },
+                  "required": [
+                    "operator",
+                    "minimum",
+                    "maximum"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "operator": {
+                      "const": "one_of"
+                    },
+                    "values": {
+                      "items": {
+                        "oneOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "type": {
+                                "const": "quantity"
+                              },
+                              "unit": {
+                                "type": "string"
+                              },
+                              "value": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "type",
+                              "value",
+                              "unit"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "type": {
+                                "enum": [
+                                  "integer",
+                                  "choice",
+                                  "text",
+                                  "boolean"
+                                ]
+                              },
+                              "value": {}
+                            },
+                            "required": [
+                              "type",
+                              "value"
+                            ],
+                            "type": "object"
+                          }
+                        ]
+                      },
+                      "maxItems": 64,
+                      "minItems": 1,
+                      "type": "array",
+                      "uniqueItems": true
+                    }
+                  },
+                  "required": [
+                    "operator",
+                    "values"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "maxProperties": 64,
+            "type": "object"
+          }
+        },
+        "required": [
+          "candidates"
+        ],
+        "type": "object"
+      }
+    },
     "library.lifecycle_assertion": {
       "params": {
         "additionalProperties": false,
@@ -3895,6 +4174,53 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "arcs": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "center": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "x_nm": {
+                      "maximum": 987300000,
+                      "minimum": -987300000,
+                      "type": "integer"
+                    },
+                    "y_nm": {
+                      "maximum": 987300000,
+                      "minimum": -987300000,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "x_nm",
+                    "y_nm"
+                  ],
+                  "type": "object"
+                },
+                "direction": {
+                  "enum": [
+                    "clockwise",
+                    "counterclockwise"
+                  ],
+                  "type": "string"
+                },
+                "edge": {
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "edge",
+                "center",
+                "direction"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
           "board": {
             "format": "uuid",
             "type": "string"
@@ -16289,6 +16615,53 @@
                   "params": {
                     "additionalProperties": false,
                     "properties": {
+                      "arcs": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "center": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "x_nm": {
+                                  "maximum": 987300000,
+                                  "minimum": -987300000,
+                                  "type": "integer"
+                                },
+                                "y_nm": {
+                                  "maximum": 987300000,
+                                  "minimum": -987300000,
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "x_nm",
+                                "y_nm"
+                              ],
+                              "type": "object"
+                            },
+                            "direction": {
+                              "enum": [
+                                "clockwise",
+                                "counterclockwise"
+                              ],
+                              "type": "string"
+                            },
+                            "edge": {
+                              "maximum": 255,
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "edge",
+                            "center",
+                            "direction"
+                          ],
+                          "type": "object"
+                        },
+                        "maxItems": 256,
+                        "type": "array"
+                      },
                       "board": {
                         "format": "uuid",
                         "type": "string"
@@ -16409,6 +16782,53 @@
                   "params": {
                     "additionalProperties": false,
                     "properties": {
+                      "arcs": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "center": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "x_nm": {
+                                  "maximum": 987300000,
+                                  "minimum": -987300000,
+                                  "type": "integer"
+                                },
+                                "y_nm": {
+                                  "maximum": 987300000,
+                                  "minimum": -987300000,
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "x_nm",
+                                "y_nm"
+                              ],
+                              "type": "object"
+                            },
+                            "direction": {
+                              "enum": [
+                                "clockwise",
+                                "counterclockwise"
+                              ],
+                              "type": "string"
+                            },
+                            "edge": {
+                              "maximum": 255,
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "edge",
+                            "center",
+                            "direction"
+                          ],
+                          "type": "object"
+                        },
+                        "maxItems": 256,
+                        "type": "array"
+                      },
                       "board": {
                         "format": "uuid",
                         "type": "string"
@@ -20009,6 +20429,53 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "arcs": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "center": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "x_nm": {
+                      "maximum": 987300000,
+                      "minimum": -987300000,
+                      "type": "integer"
+                    },
+                    "y_nm": {
+                      "maximum": 987300000,
+                      "minimum": -987300000,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "x_nm",
+                    "y_nm"
+                  ],
+                  "type": "object"
+                },
+                "direction": {
+                  "enum": [
+                    "clockwise",
+                    "counterclockwise"
+                  ],
+                  "type": "string"
+                },
+                "edge": {
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "edge",
+                "center",
+                "direction"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
           "board": {
             "format": "uuid",
             "type": "string"
@@ -24278,6 +24745,26 @@
         "type": "object"
       }
     },
+    "schematic.merge_sheet": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sheet",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "schematic.mirror_items": {
       "params": {
         "additionalProperties": false,
@@ -25703,6 +26190,25 @@
           "style",
           "text",
           "spacing_nm"
+        ],
+        "type": "object"
+      }
+    },
+    "schematic.preview_merge_sheet": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sheet"
         ],
         "type": "object"
       }

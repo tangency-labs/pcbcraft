@@ -55,8 +55,8 @@ impl BoardSolid {
     /// Use the stackup's finished thickness declaration, not the minimum or sum of stock plies.
     /// The solid is in the shared board/1 frame: the origin at board zero, +X along board X, +Y
     /// along board −Y, and Z = 0 at the finished top surface, so the body spans −thickness..0.
-    /// An invalid outline or unavailable kernel is returned to the caller without changing board
-    /// state or undo.
+    /// An invalid outline, curved Board Outline drawing, or unavailable kernel is returned to
+    /// the caller without changing board state or undo.
     pub fn build(board: BoardView<'_>) -> Result<Self> {
         let (thickness, outline, drills) = board_profile(board)?;
         // The substrate is built from Z = 0 up; lower it so the finished top lies at Z = 0.
@@ -127,18 +127,24 @@ fn slot_drills(board: BoardView<'_>) -> Vec<SlotDrill> {
 
 /// Collect the board/1 outline for both the substrate and surface artwork.
 fn outline_paths(board: BoardView<'_>) -> Result<Vec<OutlinePath>> {
-    Ok(board
+    board
         .profile_drawings()
         .map_err(|error| GeometryError::new(ErrorCode::InvalidParams, error))?
         .into_iter()
-        .map(|drawing| OutlinePath { points: drawing.points.into_iter().map(board1_point).collect(), closed: drawing.closed })
-        .collect())
+        .map(|drawing| {
+            if !drawing.arcs.is_empty() {
+                return Err(GeometryError::new(ErrorCode::InvalidParams, "board substrate does not yet support curved Board Outline drawings"));
+            }
+            Ok(OutlinePath { points: drawing.points.into_iter().map(board1_point).collect(), closed: drawing.closed })
+        })
+        .collect()
 }
 
 /// Collect precisely the same outline and round openings for both substrate geometry paths.
 fn board_profile(board: BoardView<'_>) -> Result<(Thickness, Vec<OutlinePath>, Vec<RoundDrill>)> {
     let thickness =
         board.setup().and_then(|setup| setup.stackup().finished_thickness_nm).map_or(Thickness::NominalFallback, Thickness::SpecifiedFinishedNm);
+    let outline = outline_paths(board)?;
     let vias = board.vias().iter().map(|via| RoundDrill { center: board1_point(via.at), diameter_nm: via.drill_nm });
     let footprints = board.footprints().flat_map(|footprint| {
         let pads = footprint.pads.into_iter().filter_map(|pad| Some(RoundDrill { center: board1_point(pad.center), diameter_nm: pad.drill_nm? }));
@@ -147,7 +153,7 @@ fn board_profile(board: BoardView<'_>) -> Result<(Thickness, Vec<OutlinePath>, V
         pads.chain(holes)
     });
     let drills: Vec<_> = vias.chain(footprints).collect();
-    Ok((thickness, outline_paths(board)?, drills))
+    Ok((thickness, outline, drills))
 }
 
 /// Convert an editor point to board/1 XY in nanometres. Exchange and display share the

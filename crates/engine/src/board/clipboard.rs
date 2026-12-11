@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 mod connectivity;
 
+/// Circular copper arcs and circular-arc drawing edges share one board envelope.
 const ARC_FORMAT: &str = "pcbcraft-clipboard/14";
 const NPTH_FORMAT: &str = "pcbcraft-clipboard/7";
 const SLOT_FORMAT: &str = "pcbcraft-clipboard/8";
@@ -317,6 +318,9 @@ impl BoardPastePreview {
 /// Place a drawing using the same transform for pasted geometry and its preview.
 fn transform_drawing(drawing: &mut Drawing, anchor: Point, at: Point, turns: u8) -> Result<(), CommandError> {
     drawing.points = drawing.points.iter().map(|p| crate::clipboard::transformed(*p, anchor, at, turns)).collect::<Result<_, _>>()?;
+    for arc in &mut drawing.arcs {
+        arc.center = crate::clipboard::transformed(arc.center, anchor, at, turns)?;
+    }
     if let Some(text) = &mut drawing.text {
         text.rotation_mdeg = (text.rotation_mdeg + u32::from(turns % 4) * 90_000) % 360_000;
         drawing.validate().map_err(invalid)?;
@@ -551,12 +555,15 @@ impl BoardFragment {
         let assigned = envelope.vias.iter().any(|v| v.net_assignment.is_some());
         let locked = envelope.tracks.iter().any(|track| track.locked) || envelope.vias.iter().any(|via| via.locked);
         let legacy = legacy_format(assigned, locked, envelope.drawings.iter().any(|drawing| drawing.stroke_nm.is_some()));
+        let has_drawing_arcs = envelope.drawings.iter().any(|drawing| !drawing.arcs.is_empty());
         let filled = envelope.drawings.iter().any(|drawing| drawing.filled);
         let has_arcs = !envelope.arcs.is_empty();
         let arc_format = envelope.format == ARC_FORMAT;
+        let curved = has_arcs || has_drawing_arcs;
         let text = envelope.drawings.iter().any(|drawing| drawing.text.is_some());
-        if (!has_arcs && text) != (envelope.format == TEXT_DRAWING_FORMAT) && !arc_format
-            || (!has_arcs && !text && filled) != (envelope.format == FILLED_DRAWING_FORMAT) && !arc_format
+        if (has_drawing_arcs && !arc_format)
+            || (!curved && text) != (envelope.format == TEXT_DRAWING_FORMAT) && !arc_format
+            || (!curved && !text && filled) != (envelope.format == FILLED_DRAWING_FORMAT) && !arc_format
             || (!matches!(
                 envelope.format.as_str(),
                 ARC_FORMAT | TEXT_DRAWING_FORMAT | FILLED_DRAWING_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_CIRCUIT_FORMAT | RATED_SLOT_FORMAT
@@ -609,8 +616,8 @@ impl BoardFragment {
         if !arc_format && !text && !filled && envelope.format != pinned_format.unwrap_or(legacy) {
             return Err(invalid("board clipboard format does not match its pinned footprint holes or device supply ranges"));
         }
-        if arc_format != has_arcs {
-            return Err(invalid("board clipboard format does not match its circular copper arcs"));
+        if arc_format != curved {
+            return Err(invalid("board clipboard format does not match its circular copper arcs or curved drawings"));
         }
         let mut owners = BTreeSet::new();
         for footprint in &envelope.footprints {
@@ -739,7 +746,7 @@ impl BoardFragment {
             .map(|c| Ok(CircuitEnvelope { sheet: c.source_sheet, name: c.name.clone(), text: c.fragment.to_text()? }))
             .collect::<Result<_, CommandError>>()?;
         let text = serde_json::to_string(&Envelope {
-            format: if has_arcs {
+            format: if has_arcs || self.drawings.iter().any(|drawing| !drawing.arcs.is_empty()) {
                 ARC_FORMAT
             } else if self.drawings.iter().any(|drawing| drawing.text.is_some()) {
                 TEXT_DRAWING_FORMAT

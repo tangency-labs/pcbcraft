@@ -71,6 +71,10 @@ fn resize(path: &Path, width: &str, height: &str) -> Result<()> {
     }
     let drawings = outlines(board);
     let outline = anchored_rectangle(&drawings)?;
+    // `pcb.set_drawing` without `arcs` clears them, so refuse before a curved outline is flattened.
+    if !outline.arcs.is_empty() {
+        return Err("Prototype resize supports a straight rectangle. Remove the outline's circular-arc edges first.".into());
+    }
     let width_nm = parse_length(width, Unit::Mm).map_err(|error| format!("Invalid width: {error}"))?;
     let height_nm = parse_length(height, Unit::Mm).map_err(|error| format!("Invalid height: {error}"))?;
     if width_nm <= 0 || height_nm <= 0 {

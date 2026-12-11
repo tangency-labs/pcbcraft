@@ -426,7 +426,6 @@ fn display_board_keeps_dense_interior_drills_open() {
         assert_eq!(frame_hits(&mesh, [x + 200_000, y]), [true; 2]);
     }
 }
-
 /// The kernel-free build has no solids: a model cannot even be made.
 fn no_kernel() -> bool {
     if cfg!(all(target_arch = "wasm32", not(feature = "wasm-kernel"))) {
@@ -656,4 +655,56 @@ fn component_pose_composes_in_the_documented_order() {
     let quarter = component_pose(at, 270, false, 1_000_000, &Transform::IDENTITY);
     assert_eq!(quarter.axes, [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]);
     assert_eq!(quarter.translation_nm, [5_000_000, -2_000_000, 0]);
+}
+
+/// Proves that board-solid refuses curved board outlines explicitly instead of chording arcs.
+#[test]
+fn curved_board_outline_is_refused_without_chording() {
+    let mut session = board(Some(1_600_000));
+    let layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    apply(
+        &mut session,
+        ADD_DRAWING,
+        json!({
+            "layer":layer,
+            "points":[{"x_nm":15_000_000,"y_nm":15_000_000},{"x_nm":25_000_000,"y_nm":15_000_000}],
+            "arcs":[
+                {"edge":0,"center":{"x_nm":20_000_000,"y_nm":15_000_000},"direction":"clockwise"},
+                {"edge":1,"center":{"x_nm":20_000_000,"y_nm":15_000_000},"direction":"clockwise"}
+            ],
+            "closed":true
+        }),
+    );
+    let before = pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+    let exact = BoardSolid::build(view(&session)).err().unwrap();
+    let display = display_board(view(&session), 50_000).err().unwrap();
+    let outline = display_outline(view(&session)).err().unwrap();
+    for error in [exact, display, outline] {
+        assert_eq!(error.code(), ErrorCode::InvalidParams);
+        assert!(error.message().contains("curved Board Outline"), "{error}");
+    }
+    assert_eq!(pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Curved artwork is not a substrate edge and does not change the straight substrate profile.
+#[test]
+fn curved_non_outline_artwork_does_not_block_substrate_display() {
+    let mut session = board(Some(1_600_000));
+    add_rectangle(&mut session);
+    let (before, before_thickness) = display_board(view(&session), 50_000).unwrap();
+    let layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen).unwrap().id;
+    apply(
+        &mut session,
+        ADD_DRAWING,
+        json!({"layer":layer,"closed":false,"stroke_nm":250_000,
+        "points":[{"x_nm":20_000_000,"y_nm":10_000_000},{"x_nm":25_000_000,"y_nm":15_000_000}],
+        "arcs":[{"edge":0,"center":{"x_nm":20_000_000,"y_nm":15_000_000},"direction":"clockwise"}]}),
+    );
+    let (after, after_thickness) = display_board(view(&session), 50_000).unwrap();
+    assert_eq!(after_thickness, before_thickness);
+    assert_eq!(after.positions_nm, before.positions_nm);
+    assert_eq!(after.triangles, before.triangles);
+    if cfg!(not(all(target_arch = "wasm32", not(feature = "wasm-kernel")))) {
+        assert_eq!(BoardSolid::build(view(&session)).unwrap().thickness, before_thickness);
+    }
 }
