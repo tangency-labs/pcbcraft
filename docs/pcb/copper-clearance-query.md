@@ -4,10 +4,13 @@ The engine's `board::geometry::Contour` represents convex copper as an integer
 core expanded by a floating radius. Rectangular and rounded rectangular pads
 retain their resolved cores. Circles, ovals, round-ended straight tracks and
 through vias use point or segment cores. [Native circular tracks](circular-copper-records.md)
-use their validated sweep and round ends. Shared queries and DRC evaluate that
-sweep analytically against the other copper, through holes and straight outline
-edges. A caller can build the same contour for a disposable probe with
-`Contour::circular` and supply its intended copper layers to the query.
+use their validated sweep and round ends. Shared queries evaluate that sweep
+analytically against the other copper and through holes. Only DRC also checks
+Board Outline edges (straight and circular-arc). A caller can build the same
+contour for a disposable probe with `Contour::circular` and supply its intended
+copper layers to the query. A probe checks only copper and through-hole
+obstacles on those layers, so a clean probe result does not show that the
+contour clears the Board Outline.
 
 `Session::clearance_query(BoardTarget, clearance_nm)` captures an immutable
 project snapshot, explicit board, session identity, opening, revision and effective

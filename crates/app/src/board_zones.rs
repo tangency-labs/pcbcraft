@@ -260,6 +260,24 @@ pub(super) fn edit_options(ui: &mut egui::Ui, options: &mut Options, handle: &st
     pending || waiting
 }
 
+/// Clear transient input when the generator first opens or chooses a different layer.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn discard_options_input(ui: &egui::Ui, handle: &str) {
+    use crate::board_panels::properties::discard_zone_length;
+    for (label, suffix) in [("Priority", "priority"), ("Minimum island area", "minimum_island_area")] {
+        ui.data_mut(|data| data.remove::<Scalar>(ui.scope_id().with((label, format!("{handle}:{suffix}").as_str()))));
+    }
+    for (label, suffix) in [
+        ("Clearance", "clearance"),
+        ("Thermal gap", "thermal_gap"),
+        ("Spoke width", "spoke_width"),
+        ("Unconnected island area limit", "unconnected_island_area_limit"),
+        ("Minimum width", "minimum_width"),
+    ] {
+        discard_zone_length(ui, (label, &format!("{handle}:{suffix}")));
+    }
+}
+
 /// The optional fill minimum width: a checkbox enables it with a 0.1 mm starting value, and
 /// the length field then edits it within the shared dimension bounds. Clearing the checkbox
 /// stores 0, which turns the option off and discards any draft text. Returns whether the

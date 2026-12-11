@@ -195,6 +195,10 @@ enum ParamKind {
     OptionalNativeId,
     NativeReference,
     PartRequirements,
+    /// Typed requirements whose quantities must name their unit.
+    CompareRequirements,
+    /// Exactly two part or manufacturer-part item keys to compare.
+    CompareCandidates,
     UnconnectedPads,
     FieldLayouts,
     ReferenceText,
@@ -306,6 +310,7 @@ enum ParamKind {
     /// The most findings and net rows one route-quality report lists.
     RouteQualityLimit,
     DrawingPoints,
+    DrawingArcs,
     BoardDrawingText,
     DrawingId,
     /// Corner treatment style for closed outline editing (`chamfer`; extensible to future styles).
@@ -539,6 +544,10 @@ impl ParamKind {
                 json!({"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"required":["library","id","revision"],"properties":{"library":Self::LibrarySource.schema(),"id":Self::LibrarySource.schema(),"revision":Self::DefinitionRevision.schema()}}]})
             }
             Self::PartRequirements => crate::library::parts::requirements_schema(),
+            Self::CompareRequirements => crate::library::parts::unit_requirements_schema(),
+            Self::CompareCandidates => {
+                json!({"type":"array","minItems":2,"maxItems":2,"items":{"type":"object","additionalProperties":false,"required":["kind","library","id","revision"],"properties":{"kind":{"enum":["part","manufacturer_part"]},"library":Self::LibrarySource.schema(),"id":Self::LibrarySource.schema(),"revision":Self::DefinitionRevision.schema()}}})
+            }
             Self::ReferenceText => board::reference::Text::schema(),
             Self::FieldLayouts => schematic::fields::layouts_schema(),
             Self::TextLayout => schematic::fields::layouts_schema()["additionalProperties"].clone(),
@@ -633,6 +642,7 @@ impl ParamKind {
                 schema["minItems"] = json!(1);
                 schema
             }
+            Self::DrawingArcs => board::drawing::arcs_schema(),
             Self::BoardDrawingText => {
                 json!({"type":"object","additionalProperties":false,"required":["content","height_nm","width_nm","rotation_mdeg","horizontal","vertical","mirrored"],"properties":{
                     "content":{"type":"string","minLength":1,"maxLength":128},
@@ -998,13 +1008,26 @@ impl ParamKind {
                 Ok(())
             }
             Self::NativeReference => Err("must be an exact native reference or null"),
-            Self::PartRequirements
+            Self::PartRequirements | Self::CompareRequirements
                 if serde_json::from_value::<BTreeMap<String, library::parts::Requirement>>(value.clone())
                     .is_ok_and(|values| values.len() <= 64 && values.keys().all(|id| library::parts::field_id(id))) =>
             {
                 Ok(())
             }
-            Self::PartRequirements => Err("must be at most 64 typed requirements keyed by category field ID"),
+            Self::PartRequirements | Self::CompareRequirements => Err("must be at most 64 typed requirements keyed by category field ID"),
+            Self::CompareCandidates
+                if serde_json::from_value::<[library::sources::Key; 2]>(value.clone()).is_ok_and(|keys| {
+                    keys.iter().all(|key| {
+                        matches!(key.kind, library::sources::Kind::Part | library::sources::Kind::ManufacturerPart)
+                            && library::parts::Reference { library: key.library.clone(), id: key.id.clone(), revision: key.revision }
+                                .validate()
+                                .is_ok()
+                    })
+                }) =>
+            {
+                Ok(())
+            }
+            Self::CompareCandidates => Err("must be exactly two part or manufacturer_part keys"),
             Self::PartMetadata => serde_json::from_value::<schematic::fields::Metadata>(value.clone())
                 .ok()
                 .filter(|m| m.validate().is_ok())
@@ -1121,6 +1144,26 @@ impl ParamKind {
                 }) =>
             {
                 Ok(())
+            }
+            Self::DrawingArcs => {
+                let Some(items) = value.as_array() else {
+                    return Err("must contain at most 256 circular arc edge records");
+                };
+                if items.len() > board::drawing::MAX_POINTS {
+                    return Err("must contain at most 256 circular arc edge records");
+                }
+                if !items.iter().all(|item| item.is_object() && item.get("center").is_some_and(|center| Self::Point.validate(center).is_ok())) {
+                    return Err("must contain circular arc edge objects with valid centers");
+                }
+                serde_json::from_value::<Vec<board::drawing::DrawingArc>>(value.clone())
+                    .map_err(|_| "must contain circular arc edge records")
+                    .and_then(|arcs| {
+                        if arcs.iter().all(|arc| arc.edge < board::drawing::MAX_POINTS && crate::wire::valid_point(&arc.center)) {
+                            Ok(())
+                        } else {
+                            Err("must contain circular arc edges with valid indices and bounded centers")
+                        }
+                    })
             }
             Self::DrawingId | Self::TrackId | Self::ReferenceProfileId
                 if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) =>
@@ -1737,6 +1780,8 @@ impl Command {
     /// commands gain an optional `sheet`. Connected reshape flags describe which drag mode accepts them.
     /// `schematic.set_no_connect` and `pcb.check_reference_copper` publish a top-level `oneOf`
     /// so exactly one of their exclusive inputs is given, the same rule their handlers enforce.
+    /// `library.review_package_map` publishes a top-level `oneOf` of its two input forms: `record`
+    /// alone, or the full catalog reference alone.
     pub fn to_json(&self) -> Value {
         json!({"id": self.id, "title": self.title, "summary": self.summary, "params": self.parameter_schema(None)})
     }
@@ -1789,6 +1834,13 @@ impl Command {
         }
         if self.id == no_connect::SET {
             schema["oneOf"] = json!([{"required":["target"]}, {"required":["targets"]}]);
+        }
+        if self.id == library::sources::REVIEW_PACKAGE_MAP {
+            // A draft `record` alone, or the full catalog reference alone; `package` is optional in both.
+            schema["oneOf"] = json!([
+                {"required":["record"], "not":{"anyOf":[{"required":["library"]}, {"required":["definition"]}, {"required":["definition_revision"]}]}},
+                {"required":["library", "definition", "definition_revision"], "not":{"required":["record"]}}
+            ]);
         }
         if self.id == board::reference_check::CHECK {
             // Exactly one selection source: a saved profile or explicit manual references.
@@ -2963,6 +3015,18 @@ const CATALOG: &[Command] = &[
         params: &[ITEMS, sheets::SHEET_NAME, Param { required: false, ..ANCHOR_X }, Param { required: false, ..ANCHOR_Y }, EXPECTED_REVISION],
     },
     Command {
+        id: sheet_split::PREVIEW_MERGE,
+        title: "Preview Merge into Parent Sheet",
+        summary: "Preview merging a child sheet into its parent sheet. Read-only; the child must be a single-use sheet. Reports the symbols, part instances, wires and labels that move with their IDs, the ports removed, any placement offset applied when a child anchor coincides with a parent object (including coincident anchors split across the boundary), any sheet-local name or designator conflicts, any sheet parameters that moved notes would show differently, any child buses or bus entries (which the merge does not move), and any preparation refusal.",
+        params: &[sheets::SHEET, Param { required: false, ..EXPECTED_REVISION }],
+    },
+    Command {
+        id: sheet_split::MERGE,
+        title: "Merge into Parent Sheet",
+        summary: "Merge a child sheet into its parent as one undo step. The child must be a single-use sheet. Retained objects keep their IDs and terminal connectivity is preserved; child objects shift right when any child anchor coincides with a parent object (including coincident anchors split across the boundary), boundary ports and the sheet symbol are removed, wires attached to removed ports may be replaced, and a port-derived net name may be lost. Refuses root sheets, multi-use sheets, sheets with children, sheet-local name or designator conflicts, moved notes whose @sheet references would show a different value, child sheets with buses or bus entries (which it does not move), and merges that cannot preserve netlist or persistent net identity.",
+        params: &[sheets::SHEET, EXPECTED_REVISION],
+    },
+    Command {
         id: annotation::PREVIEW,
         title: "Preview schematic annotation",
         summary: "Review reference designators without editing. Limit to a sheet or chosen parts; choose drawing order, anchor and sheet numbering; fill placeholders or renumber unlocked parts.",
@@ -3529,6 +3593,8 @@ const CATALOG: &[Command] = &[
     library::sources::COMMANDS[16],
     library::sources::COMMANDS[17],
     library::sources::COMMANDS[18],
+    library::sources::COMMANDS[19],
+    library::sources::COMMANDS[20],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -3609,6 +3675,7 @@ const CATALOG: &[Command] = &[
                 summary: "Physical stroke in nanometers; required outside Board Outline",
                 kind: ParamKind::TrackWidth,
             },
+            Param { name: "arcs", required: false, summary: "Optional circular-arc edges keyed by segment index", kind: ParamKind::DrawingArcs },
             Param { name: "closed", required: true, summary: "Join the last vertex to the first", kind: ParamKind::Closed },
             Param { name: "filled", required: false, summary: "Solid fill for a closed silkscreen polygon", kind: ParamKind::Closed },
             Param {
@@ -3633,6 +3700,12 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Physical stroke in nanometers; omitted retains the current width",
                 kind: ParamKind::TrackWidth,
+            },
+            Param {
+                name: "arcs",
+                required: false,
+                summary: "Optional circular-arc edges keyed by segment index; omitted leaves straight edges",
+                kind: ParamKind::DrawingArcs,
             },
             Param { name: "closed", required: true, summary: "Join the last vertex to the first", kind: ParamKind::Closed },
             Param { name: "filled", required: false, summary: "Solid fill for a closed silkscreen polygon", kind: ParamKind::Closed },
@@ -4562,6 +4635,51 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Coverage method; zone_fill compares retained zone copper",
                 kind: ParamKind::ReferenceCopperMethod,
+            },
+        ],
+    },
+    Command {
+        id: board::plane_zone::APPLY_PLANE_ZONE,
+        title: "Apply Reviewed Plane Zone",
+        summary: "Create a reviewed ordinary zone in one undo step, without changing the plane default or explicitly pouring copper.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "layer", required: true, summary: "Reviewed copper layer UUID", kind: ParamKind::DrawingId },
+            Param {
+                name: "net",
+                required: false,
+                summary: "Active registered net UUID matching the reviewed preview; defaults to the layer's reviewed plane default",
+                kind: ParamKind::NetId,
+            },
+            Param { name: "options", required: false, summary: "Identical zone options to the reviewed preview", kind: ParamKind::ZoneOptions },
+            Param {
+                name: "acceptance",
+                required: true,
+                summary: "Exact acceptance digest from pcb.preview_plane_zone",
+                kind: ParamKind::LibraryDigest,
+            },
+        ],
+    },
+    Command {
+        id: board::plane_zone::PREVIEW_PLANE_ZONE,
+        title: "Preview Plane Zone",
+        summary: "Review an ordinary full-board zone for the selected copper layer's active plane default. Does not publish any edits.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "layer", required: true, summary: "Copper layer UUID for the whole-board zone", kind: ParamKind::DrawingId },
+            Param {
+                name: "net",
+                required: false,
+                summary: "Active registered net UUID for the zone; defaults to the layer's reviewed plane default",
+                kind: ParamKind::NetId,
+            },
+            Param {
+                name: "options",
+                required: false,
+                summary: "Complete ordinary zone settings; omitted uses defaults",
+                kind: ParamKind::ZoneOptions,
             },
         ],
     },
@@ -5903,6 +6021,8 @@ pub struct Session {
     relation_stage: board::relations::RelationStage,
     /// Only the closed generic preview dispatcher constructs this one-use private capture.
     relation_capture: Option<(board::relations::RelationInput, Option<board::relations::Prepared>)>,
+    /// Session-local salt for plane reviews, initialized on demand and never persisted or included in history.
+    plane_review_identity: std::sync::OnceLock<uuid::Uuid>,
     /// One runtime-only setup review, never retained by authored history snapshots.
     setup_preview: Option<board::setup::preview::CachedPreview>,
     /// One runtime-only annotation review, retained across edits to diagnose stale proposals.
@@ -5912,6 +6032,9 @@ pub struct Session {
     erc: Option<Arc<erc::Report>>,
     /// Isolated sheet transactions reconcile only after returning to the canonical project.
     defer_net_reconciliation: bool,
+    /// Old-to-new anchor relocations captured during an isolated sheet transaction for
+    /// deferred net reconciliation when committing back to the canonical project.
+    relocated_net_anchors: BTreeMap<nets::Anchor, nets::Anchor>,
     /// Told about each new history root and committed edit; never part of the project.
     observer: Option<Arc<dyn edits::EditObserver>>,
     /// Wire lineage of the latest committed `schematic.draw_wire`, taken by its reply within
@@ -5937,10 +6060,12 @@ impl Default for Session {
             update_plan: None,
             relation_stage: board::relations::RelationStage::Outer,
             relation_capture: None,
+            plane_review_identity: std::sync::OnceLock::new(),
             setup_preview: None,
             annotation_preview: None,
             erc: None,
             defer_net_reconciliation: false,
+            relocated_net_anchors: BTreeMap::new(),
             observer: None,
             wire_lineage: None,
         }
@@ -6145,8 +6270,10 @@ impl Session {
             | library::sources::LIST
             | library::sources::SEARCH
             | library::sources::RESOLVE_PART
+            | library::sources::REVIEW_PACKAGE_MAP
             | library::sources::READ_SYMBOL
             | library::sources::PARSE_QUANTITY
+            | library::sources::COMPARE_PARTS
             | library::sources::PREPARE_PART_PUBLICATION
             | library::sources::PREPARE_PUBLICATION
             | library::sources::PREPARE_MODEL_IMPORT
@@ -6248,6 +6375,8 @@ impl Session {
             | annotation::APPLY
             | sheet_split::PREVIEW
             | sheet_split::SPLIT
+            | sheet_split::PREVIEW_MERGE
+            | sheet_split::MERGE
             | wire::cleanup::PREVIEW
             | wire::cleanup::CLEAN_UP
             | wire::lock::SET_WIRES_LOCKED
@@ -6298,6 +6427,8 @@ impl Session {
             | REFILL_ZONES
             | UNFILL_ZONES
             | board::fill::INSPECT_FILL
+            | board::plane_zone::PREVIEW_PLANE_ZONE
+            | board::plane_zone::APPLY_PLANE_ZONE
             | board::replication::MATCH_BLOCK_TARGETS
             | board::class_rules::ROUTE_RULES
             | board::via_nets::INSPECT_VIA_CONTACTS
@@ -6590,6 +6721,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.preview_split(params);
         }
+        if id == sheet_split::PREVIEW_MERGE {
+            self.validate_project_command(id, params)?;
+            return self.preview_merge(params);
+        }
         if id == wire::cleanup::PREVIEW {
             self.validate_project_command(id, params)?;
             return self.preview_wire_cleanup(params);
@@ -6877,6 +7012,19 @@ impl Session {
         // well would repeat the coverage geometry and discard the first report.
         if id == board::reference_check::CHECK {
             return self.check_reference_copper(params);
+        }
+        if id == board::plane_zone::PREVIEW_PLANE_ZONE {
+            self.validate_project_command(id, params)?;
+            return self.preview_plane_zone(params);
+        }
+        if id == board::plane_zone::APPLY_PLANE_ZONE {
+            self.validate_project_command(id, params)?;
+            let before = self.revision;
+            let reply = self.apply_plane_zone(params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(reply);
         }
         self.apply(id, params)?;
         if id == wire::cleanup::CLEAN_UP {
@@ -7281,6 +7429,9 @@ impl Session {
             && !matches!(
                 id,
                 board::arc::SET_ARCS
+                    | board::reference_check::CHECK
+                    | board::plane_zone::PREVIEW_PLANE_ZONE
+                    | board::plane_zone::APPLY_PLANE_ZONE
                     | board::arc::TRANSFORM_ARCS
                     | CHECK_DESIGN
                     | REFILL_ZONES
@@ -7316,6 +7467,9 @@ impl Session {
             && id != board::teardrop::EDIT_TEARDROPS
             // Unroute cannot regenerate teardrops, and merge can absorb a track referenced by
             // an intent without reporting its loss in preview. Refuse both before planning.
+            // The plane-zone commands carry their own restriction: an exact-match confirmation
+            // edits no copper and stays available, while creation refuses in its own branch.
+            && !matches!(id, board::plane_zone::PREVIEW_PLANE_ZONE | board::plane_zone::APPLY_PLANE_ZONE)
             && (matches!(id, MERGE_TRACKS | UNROUTE_CONNECTION) || !board::track::preparation::is_copper_edit(id))
             && let Some(project) = self.project().filter(|p| !p.board.teardrops.is_empty())
         {
@@ -7365,6 +7519,8 @@ impl Session {
                 | REFILL_ZONES
                 | UNFILL_ZONES
                 | board::fill::INSPECT_FILL
+                | board::plane_zone::PREVIEW_PLANE_ZONE
+                | board::plane_zone::APPLY_PLANE_ZONE
                 | board::replication::MATCH_BLOCK_TARGETS
                 | board::class_rules::ROUTE_RULES
                 | board::via_nets::INSPECT_VIA_CONTACTS
@@ -7503,6 +7659,8 @@ impl Session {
                 | annotation::APPLY
                 | sheet_split::PREVIEW
                 | sheet_split::SPLIT
+                | sheet_split::PREVIEW_MERGE
+                | sheet_split::MERGE
                 | wire::cleanup::PREVIEW
                 | wire::cleanup::CLEAN_UP
                 | wire::lock::SET_WIRES_LOCKED
@@ -7785,6 +7943,10 @@ impl Session {
                 self.preview_split(params)?;
             }
             sheet_split::SPLIT => self.split_sheet(params)?,
+            sheet_split::PREVIEW_MERGE => {
+                self.preview_merge(params)?;
+            }
+            sheet_split::MERGE => self.merge_sheet(params)?,
             wire::cleanup::PREVIEW => {
                 self.preview_wire_cleanup(params)?;
             }
@@ -7856,6 +8018,12 @@ impl Session {
             CHECK_DESIGN => self.validate_design_check(params)?,
             board::reference_check::CHECK => {
                 self.check_reference_copper(params)?;
+            }
+            board::plane_zone::PREVIEW_PLANE_ZONE => {
+                self.preview_plane_zone(params)?;
+            }
+            board::plane_zone::APPLY_PLANE_ZONE => {
+                self.apply_plane_zone(params)?;
             }
             UNFILL_ZONES => {
                 self.unfill_zones(params)?;
@@ -8759,8 +8927,19 @@ impl Session {
         if topology_changed || presentation_changed {
             project.named_graph = Arc::default();
         }
-        // Named anchors can attach to moving geometry and join other sheets.
-        if presentation_changed || project.requires_project_graph() || source.is_some_and(Project::requires_project_graph) {
+        // Named anchors can attach to moving geometry and join other sheets. A reference-only
+        // board edit changes no electrical input — the sheets, components, nets and classes
+        // allocations are shared and the graphs stay valid — so it keeps them (and a completed
+        // pour's cache key) instead of cloning the sheet list.
+        let reference_only_board = source.is_some_and(|old| {
+            !Self::board_changed_beyond_reference_intent(&old.board, &project.board)
+                && Arc::ptr_eq(&old.components, &project.components)
+                && Arc::ptr_eq(&old.sheets, &project.sheets)
+                && Arc::ptr_eq(&old.net_registry, &project.net_registry)
+                && Arc::ptr_eq(&old.net_classes, &project.net_classes)
+        });
+        if !reference_only_board && (presentation_changed || project.requires_project_graph() || source.is_some_and(Project::requires_project_graph))
+        {
             project.named_graph = Arc::default();
             for sheet in Arc::make_mut(&mut project.sheets) {
                 #[cfg(test)]
@@ -8796,6 +8975,29 @@ impl Session {
         input: &board::relations::RelationInput,
         allow_unchanged_arcs: bool,
     ) -> Result<board::relations::Prepared, CommandError> {
+        self.prepare_with_arc_policy_and_reconcile(project, input, allow_unchanged_arcs, Project::reconcile_nets)
+    }
+
+    /// Variant of [`Self::prepare_with`] that runs a caller-supplied net reconciliation step
+    /// (for example carrying relocated label anchors across a sheet merge).
+    fn prepare_with_reconcile(
+        &self,
+        project: Project,
+        input: &board::relations::RelationInput,
+        reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
+    ) -> Result<board::relations::Prepared, CommandError> {
+        self.prepare_with_arc_policy_and_reconcile(project, input, false, reconcile)
+    }
+
+    /// Shared preparation with both an unchanged-arc policy and a caller-supplied net
+    /// reconciliation step.
+    fn prepare_with_arc_policy_and_reconcile(
+        &self,
+        project: Project,
+        input: &board::relations::RelationInput,
+        allow_unchanged_arcs: bool,
+        reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
+    ) -> Result<board::relations::Prepared, CommandError> {
         use board::relations::{self, RelationStage};
         #[cfg(test)]
         relations::probes::hit(relations::probes::Op::Prepare(self.relation_stage));
@@ -8805,7 +9007,7 @@ impl Session {
             self.relation_stage,
             project,
             allow_unchanged_arcs,
-            Project::reconcile_nets,
+            reconcile,
         )?;
         let previous = self.project.as_deref().filter(|p| p.same_document(&project));
         let outer = self.relation_stage == RelationStage::Outer;
@@ -8853,6 +9055,55 @@ impl Session {
     /// without acquiring or accepting approval.
     fn change(&mut self, project: Project) -> Result<(), CommandError> {
         self.change_with_options(project, [], false)
+    }
+
+    /// Prepare a candidate with caller-supplied anchor relocations without publishing it.
+    /// Runs the same net reconciliation, relation finalization, snapshot size check, and
+    /// disclosure decision check that [`Self::change_with_relocated_anchors`] runs on Apply.
+    pub(crate) fn prepare_change_with_relocated_anchors(
+        &self,
+        project: Project,
+        relocated: &BTreeMap<nets::Anchor, nets::Anchor>,
+    ) -> Result<board::relations::Prepared, CommandError> {
+        let prepared = if relocated.is_empty() {
+            self.prepare_with(project, &board::relations::RelationInput::default())?
+        } else {
+            let reconcile = |candidate: &mut Project, before: Option<&Project>| candidate.reconcile_nets_with_anchors(before, relocated);
+            self.prepare_with_reconcile(project, &board::relations::RelationInput::default(), reconcile)?
+        };
+        prepared.disclosure.require_no_decisions()?;
+        Ok(prepared)
+    }
+
+    /// Publish or capture a candidate while carrying caller-supplied old-to-new anchor
+    /// relocations into net reconciliation. Inside a deferred sheet transaction, stash the
+    /// relocations so `apply_to_sheet` applies them when reconciling against the canonical project.
+    pub(crate) fn change_with_relocated_anchors(
+        &mut self,
+        project: Project,
+        relocated: BTreeMap<nets::Anchor, nets::Anchor>,
+    ) -> Result<(), CommandError> {
+        if self.defer_net_reconciliation {
+            self.change(project)?;
+            self.relocated_net_anchors = relocated;
+            return Ok(());
+        }
+        if let Some((input, prior)) = self.relation_capture.take() {
+            if prior.is_some() {
+                return Err(CommandError::InvalidParams("preview intent attempted more than one publication".into()));
+            }
+            let prepared = if relocated.is_empty() {
+                self.prepare_with(project, &input)?
+            } else {
+                let reconcile = |candidate: &mut Project, before: Option<&Project>| candidate.reconcile_nets_with_anchors(before, &relocated);
+                self.prepare_with_reconcile(project, &input, reconcile)?
+            };
+            self.relation_capture = Some((input, Some(prepared)));
+        } else {
+            let prepared = self.prepare_change_with_relocated_anchors(project, &relocated)?;
+            self.publish(prepared);
+        }
+        Ok(())
     }
 
     /// Carry validated native pose selections (including unchanged align anchors) to
