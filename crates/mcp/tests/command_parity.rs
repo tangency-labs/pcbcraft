@@ -489,6 +489,11 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("schematic.delete_wire", CaptureEdit, json!({"wire":wire,"expected_revision":null})),
             ("schematic.distribute_symbols", Edit, json!({"symbols":[a, b, isolated],"axis":"x","pitch_nm":15_240_000,"expected_revision":null})),
             ("schematic.inspect_buses", Read, json!({})),
+            (
+                "schematic.inspect_sheet",
+                Read,
+                json!({"bounds":{"min":{"x_nm":-5_080_000,"y_nm":-5_080_000},"max":{"x_nm":5_080_000,"y_nm":12_700_000}},"limit":3}),
+            ),
             ("schematic.mirror_symbol", Edit, json!({"symbol":a,"axis":"horizontal","expected_revision":null})),
             ("schematic.move_items", Edit, json!({"items":symbols,"dx_nm":0,"dy_nm":5_080_000,"expected_revision":null})),
             ("schematic.move_symbol", Revision, json!({"symbol":a,"x_nm":0,"y_nm":5_080_000,"expected_revision":null})),
