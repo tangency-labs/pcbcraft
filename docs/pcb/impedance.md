@@ -26,14 +26,16 @@ request overrides them:
 
 | Input | From the stackup | Request override |
 | --- | --- | --- |
-| Substrate height `h` | The dielectric next to the outer copper: its finished thickness and tolerance | `section.height_nm` |
+| Substrate height `h` | The dielectric next to the outer copper: its finished thickness and tolerance (an absent tolerance counts as zero) | `section.height_nm` |
 | Substrate Dk | That dielectric's pinned material: every core or ply must pin the same material, and all of its Dk reports must give one value | `section.dk_millionths` |
-| Copper thickness `t` | The outer copper's finished thickness and tolerance | `section.copper_thickness_nm` |
+| Copper thickness `t` | The outer copper's finished thickness and tolerance (an absent tolerance counts as zero) | `section.copper_thickness_nm` |
 | Cover | That side's solder mask entry, by the rule below | `cover`: `{thickness_nm, dk_millionths}`, or `"none"` |
 
-An override is exact and carries no tolerance. A value the stackup leaves
-unknown is never guessed. Unknown values give `status: "missing_input"` and the
-reasons say what to set. A material with Dk reports at several values is unknown
+An override is exact and carries no tolerance. An unknown height, Dk, copper
+thickness or cover is never guessed. It gives `status: "missing_input"` and the
+reasons say what to set. A stored height or copper thickness without a
+tolerance is not missing: its tolerance counts as zero, so the spread does not
+vary it. A material with Dk reports at several values is unknown
 too, because the estimate does not choose a frequency. Pass `section.dk_millionths`
 for the frequency of interest. An unrecorded solder mask is unknown, not bare
 copper. Pass `cover: "none"` for an uncoated trace.
@@ -103,14 +105,19 @@ error bound by default.
 `impedance` carries:
 
 - `status`: `estimated`, `missing_input` or `unsupported`, with `reasons`.
-- `inputs`: every value used, with its source, tolerance and, for the Dk, the
+- `width_nm`: the trace width as `{value, source}`, where `source` is `track`
+  or `request`. It is not part of `inputs`.
+- `inputs`: the height, copper thickness, substrate Dk and cover, each with its
+  source, the stored tolerance for the stackup lengths and, for the Dk, the
   material and report.
 - `method`: name, formula, sources, scope, sampled deviation and assumptions.
 - `estimate`: `z0_ohms`, `effective_dk` and `delay_ps_per_mm`.
 - `tolerance_spread`: the same figures at the two corners of the stored height
   and copper tolerances, with `applied` and `not_modeled` listing which inputs
-  were varied. Width, Dk and cover are not varied. A corner outside the scope
-  makes the spread `unsupported`.
+  were varied. Width, Dk and cover are not varied. A height or copper thickness
+  with no stored tolerance, or from the request, is not varied either and is not
+  listed in `applied`. A corner outside the scope makes the spread
+  `unsupported`.
 
 ### Band decision
 
@@ -118,9 +125,15 @@ Pass `target` (`{min_milliohm, max_milliohm}`) with `error_bound_millionths`, th
 relative model error you accept. For example, `20000` is 2%. The interval is
 `[low / (1 + r), high / (1 − r)]` over the tolerance spread, the convention
 used on #257 for an error relative to the reference. `band.decision` is then
-`keep`, `change` or `too_close_to_call`. Without an error bound, the decision is
-`null` with a reason. An unqualified point estimate is never compared, and that
-is different from `too_close_to_call`.
+`keep`, `change` or `too_close_to_call`. The interval includes only the
+variation listed in `applied`, so an input with no stored tolerance adds no
+fabrication variation to the decision.
+
+The decision is `null` with a reason whenever no qualified interval exists:
+without an error bound, when the status is `missing_input` or `unsupported`, or
+when a tolerance corner leaves the scope, even with a target and an error bound.
+Check `band.decision` before using it. An unqualified point estimate is never
+compared, and that is different from `too_close_to_call`.
 
 ```json
 {"command": "pcb.estimate_impedance", "inspect": false, "params": {

@@ -221,3 +221,20 @@ fn refuses_malformed_requests() {
     }
     assert!(matches!(estimate(&mut s, json!({"track":Uuid::from_u128(9)})), Err(CommandError::NotFound(_))));
 }
+
+/// `target`, `section` and the object form of `cover` take named fields only: positional
+/// arrays that serde would otherwise read into the same structs are refused, and the string
+/// cover `none` stays valid.
+#[test]
+fn refuses_positional_arrays_for_named_objects() {
+    let mut s = fixture();
+    for params in [
+        json!({"side":"front","width_nm":360_000,"target":[45_000,55_000]}),
+        json!({"side":"front","width_nm":360_000,"section":[200_000,4_200_000,18_000]}),
+        json!({"side":"front","width_nm":360_000,"cover":[20_000,3_800_000]}),
+    ] {
+        assert!(matches!(estimate(&mut s, params.clone()), Err(CommandError::InvalidParams(_))), "{params}");
+    }
+    let bare = estimate(&mut s, json!({"side":"front","width_nm":360_000,"cover":"none"})).unwrap();
+    assert_eq!(bare["inputs"]["cover"]["source"], "none");
+}

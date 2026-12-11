@@ -1725,6 +1725,7 @@ impl Command {
     /// when adding, at most one when editing.
     /// `pcb.tune_track_length` takes either `add_length_nm` alone or `target_length_nm` with
     /// `target` (and optional `from`/`to`).
+    /// `pcb.estimate_impedance` takes either `track` alone or `side` with `width_nm`.
     fn parameter_schema(&self, omit: Option<&str>) -> Value {
         let included = || self.params.iter().filter(|p| Some(p.name) != omit);
         let mut params: Map<String, Value> = included()
@@ -1756,6 +1757,13 @@ impl Command {
         if self.id == EXPORT_FABRICATION {
             schema["if"] = json!({"required": ["recipe"]});
             schema["then"] = json!({"properties": {"configuration": {"type": "null"}}});
+        }
+        if self.id == board::impedance::ESTIMATE_IMPEDANCE {
+            // A track alone, or a side with its width; the handler refuses any mix of the two.
+            schema["oneOf"] = json!([
+                {"required":["track"],"properties":{"side":false,"width_nm":false}},
+                {"required":["side","width_nm"],"properties":{"track":false}}
+            ]);
         }
         if self.id == board::zones::ADD_ZONE {
             schema["oneOf"] = board::zones::add_layer_selector();

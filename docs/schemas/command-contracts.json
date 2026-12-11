@@ -11475,6 +11475,26 @@
     "pcb.estimate_impedance": {
       "params": {
         "additionalProperties": false,
+        "oneOf": [
+          {
+            "properties": {
+              "side": false,
+              "width_nm": false
+            },
+            "required": [
+              "track"
+            ]
+          },
+          {
+            "properties": {
+              "track": false
+            },
+            "required": [
+              "side",
+              "width_nm"
+            ]
+          }
+        ],
         "properties": {
           "board": {
             "format": "uuid",

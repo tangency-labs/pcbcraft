@@ -190,19 +190,27 @@ pub fn estimate(section: &Section) -> Result<Estimate, Vec<String>> {
 /// must stay inside [`SCOPE`]; the returned pair is ordered by impedance in any case.
 ///
 /// # Errors
-/// Returns the reasons, prefixed with the corner, when a corner leaves the validated box or a
-/// tolerance reaches a nonpositive length.
+/// Returns one reason without estimating either corner when a tolerance is negative. Otherwise
+/// returns the reasons, prefixed with the corner, when a corner leaves the validated box, a
+/// tolerance reaches a nonpositive length, or a corner length overflows `i64`.
 pub fn spread(section: &Section, tolerances: Tolerances) -> Result<Spread, Vec<String>> {
-    let corner = |sign: i64, label: &str| {
-        let corner = Section {
-            height_nm: section.height_nm - sign * tolerances.height_nm,
-            copper_thickness_nm: section.copper_thickness_nm + sign * tolerances.copper_thickness_nm,
-            ..*section
+    if tolerances.height_nm < 0 || tolerances.copper_thickness_nm < 0 {
+        return Err(vec!["tolerances must not be negative".to_owned()]);
+    }
+    let corner = |thin_substrate: bool, label: &str| {
+        let (height, copper) = if thin_substrate {
+            (section.height_nm.checked_sub(tolerances.height_nm), section.copper_thickness_nm.checked_add(tolerances.copper_thickness_nm))
+        } else {
+            (section.height_nm.checked_add(tolerances.height_nm), section.copper_thickness_nm.checked_sub(tolerances.copper_thickness_nm))
         };
+        let (Some(height_nm), Some(copper_thickness_nm)) = (height, copper) else {
+            return Err(vec![format!("{label} corner: a tolerance takes a length outside the representable range")]);
+        };
+        let corner = Section { height_nm, copper_thickness_nm, ..*section };
         estimate(&corner).map_err(|reasons| reasons.into_iter().map(|reason| format!("{label} corner: {reason}")).collect::<Vec<_>>())
     };
-    let thin = corner(1, "thin-substrate");
-    let thick = corner(-1, "thick-substrate");
+    let thin = corner(true, "thin-substrate");
+    let thick = corner(false, "thick-substrate");
     match (thin, thick) {
         (Ok(a), Ok(b)) => Ok(if a.z0_ohms <= b.z0_ohms { Spread { low: a, high: b } } else { Spread { low: b, high: a } }),
         (thin, thick) => Err(thin.err().into_iter().chain(thick.err()).flatten().collect()),
@@ -211,10 +219,11 @@ pub fn spread(section: &Section, tolerances: Tolerances) -> Result<Spread, Vec<S
 
 /// Widen an impedance range by a caller-stated relative model error `r`, defined against the
 /// reference value as in the #257 FEM comparison: `[low / (1 + r), high / (1 − r)]`.
-/// `error_bound_millionths` must be from 1 to 500,000 (r up to 50%); otherwise, or for an
-/// invalid range, `None`.
+/// `error_bound_millionths` must be from 1 to 500,000 (r up to 50%); otherwise `None`. The
+/// endpoints are checked as given, before widening, so a nonpositive, nonfinite or reversed
+/// range is also `None` rather than repaired by the widening.
 pub fn qualified_interval(low_ohms: f64, high_ohms: f64, error_bound_millionths: u32) -> Option<ImpedanceInterval> {
-    if !(1..=500_000).contains(&error_bound_millionths) {
+    if !(1..=500_000).contains(&error_bound_millionths) || ImpedanceInterval::new(low_ohms, high_ohms).is_none() {
         return None;
     }
     let r = f64::from(error_bound_millionths) / 1e6;
@@ -375,5 +384,27 @@ mod tests {
         assert!((low - 50. / 1.02).abs() < 1e-12 && (high - 52. / 0.98).abs() < 1e-12);
         assert_eq!(qualified_interval(50., 52., 0), None);
         assert_eq!(qualified_interval(50., 52., 500_001), None);
+    }
+
+    /// A reversed or nonpositive range is refused as given, although widening by the bound
+    /// would reorder 52..50 into a valid-looking interval.
+    #[test]
+    fn qualified_interval_refuses_a_reversed_range() {
+        assert_eq!(qualified_interval(52., 50., 100_000), None);
+        assert_eq!(qualified_interval(0., 50., 100_000), None);
+        assert!(qualified_interval(50., 50., 100_000).is_some());
+    }
+
+    /// A tolerance that would overflow a corner length, or a negative one, is a reason rather
+    /// than a panic, for either corner.
+    #[test]
+    fn spread_reports_overflowing_and_negative_tolerances() {
+        let section = Section { height_nm: 200_000, ..grid(4.2, 1.8, 0.1, None) };
+        let reasons = spread(&section, Tolerances { height_nm: i64::MAX, copper_thickness_nm: 0 }).unwrap_err();
+        assert!(reasons.iter().any(|reason| reason.starts_with("thick-substrate corner: a tolerance takes a length")), "{reasons:?}");
+        let reasons = spread(&section, Tolerances { height_nm: 0, copper_thickness_nm: i64::MAX }).unwrap_err();
+        assert!(reasons.iter().any(|reason| reason.starts_with("thin-substrate corner: a tolerance takes a length")), "{reasons:?}");
+        let reasons = spread(&section, Tolerances { height_nm: -1, copper_thickness_nm: 0 }).unwrap_err();
+        assert_eq!(reasons, ["tolerances must not be negative"]);
     }
 }

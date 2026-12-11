@@ -1344,6 +1344,7 @@ fn impedance_estimate_shares_live_and_headless_reports() {
     {
         let command = catalog.as_array().unwrap().iter().find(|entry| entry["id"] == ESTIMATE_IMPEDANCE).expect("the estimate is discoverable");
         assert_eq!(command["params"]["required"], json!([]));
+        assert_eq!(command["params"]["oneOf"][1]["required"], json!(["side", "width_nm"]));
     }
     let report = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
     assert_eq!(headless.call("engine.execute", query.clone()).unwrap(), report);

@@ -4,7 +4,7 @@
 //!
 //! The adapter only reads the project snapshot; it never edits the board or its history.
 
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -74,10 +74,19 @@ fn valid_dk(value: u32) -> bool {
     value > 1_000_000 && value <= MAX_DK_MILLIONTHS
 }
 
+/// Deserialize a named-field request object. Serde's derived structs also accept a positional
+/// array, which the published contract does not allow, so anything but a JSON object is `None`.
+fn named_object<T: DeserializeOwned>(value: &Value) -> Option<T> {
+    if !value.is_object() {
+        return None;
+    }
+    serde_json::from_value(value.clone()).ok()
+}
+
 /// Parse `section`: at least one known override, each in range.
 fn parse_section(value: &Value) -> Result<SectionOverrides, &'static str> {
     const MESSAGE: &str = "must override height_nm, dk_millionths or copper_thickness_nm with lengths from 1 nm to 100 mm and Dk above 1";
-    let overrides: SectionOverrides = serde_json::from_value(value.clone()).map_err(|_| MESSAGE)?;
+    let overrides: SectionOverrides = named_object(value).ok_or(MESSAGE)?;
     let any = overrides.height_nm.is_some() || overrides.dk_millionths.is_some() || overrides.copper_thickness_nm.is_some();
     let lengths = [overrides.height_nm, overrides.copper_thickness_nm].into_iter().flatten().all(valid_length);
     (any && lengths && overrides.dk_millionths.is_none_or(valid_dk)).then_some(overrides).ok_or(MESSAGE)
@@ -89,14 +98,14 @@ fn parse_cover(value: &Value) -> Result<Option<CoverRequest>, &'static str> {
     if value == "none" {
         return Ok(None);
     }
-    let cover: CoverRequest = serde_json::from_value(value.clone()).map_err(|_| MESSAGE)?;
+    let cover: CoverRequest = named_object(value).ok_or(MESSAGE)?;
     (valid_length(cover.thickness_nm) && valid_dk(cover.dk_millionths)).then_some(Some(cover)).ok_or(MESSAGE)
 }
 
 /// Parse `target`: positive ordered whole-milliohm edges up to 10 kΩ.
 fn parse_target(value: &Value) -> Result<ImpedanceInterval, &'static str> {
     const MESSAGE: &str = "must be {min_milliohm, max_milliohm} with 1 <= min <= max <= 10,000,000";
-    let band: TargetBand = serde_json::from_value(value.clone()).map_err(|_| MESSAGE)?;
+    let band: TargetBand = named_object(value).ok_or(MESSAGE)?;
     if band.min_milliohm == 0 || band.max_milliohm > MAX_MILLIOHM {
         return Err(MESSAGE);
     }
