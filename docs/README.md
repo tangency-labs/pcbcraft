@@ -120,6 +120,7 @@ availability by themselves.
 | Earlier net-registry rollout | [Path to the registry](design/net-registry-path.md), retained as a planning record; implemented slices are linked under Reference and formats |
 | Sheet paper, title blocks and parameters | [Sheet frames, parameters and templates](design/sheet-frames-and-parameters.md), a proposal for [#46](https://github.com/tangency-labs/pcbcraft/issues/46) |
 | Parametric board (RFC, proposal) | [Parametric board RFC](RFC/parametric-board.md): first the board published to SolidCraft and refreshed in place in an assembly, then outlines linked over the Craft bridge, board parameters, parts held to edges and the update that carries their copper, for [#70](https://github.com/tangency-labs/pcbcraft/issues/70), [#86](https://github.com/tangency-labs/pcbcraft/issues/86) and [#153](https://github.com/tangency-labs/pcbcraft/issues/153) |
+| Desktop app embedding (RFC, proposal) | [Desktop embedding RFC](RFC/desktop-embedding.md): PCBcraft host/guest boundaries, upstream protocol gaps, lifecycle and staged acceptance for [#1264](https://github.com/tangency-labs/pcbcraft/issues/1264) |
 | Future multiboard and reusable circuits | [Overview](design/multiboard-and-sheet-instances.md) · [Circuit definitions and instances](design/circuit-instances.md) · [Storage and migration](design/multiboard-storage.md) · [Assembly and outputs](design/multiboard-assembly-and-outputs.md) |
 
 ## Verification and history
