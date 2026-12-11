@@ -1012,7 +1012,9 @@ impl CopperEditJob {
     /// observe cancellation between calls. Once the walk completes, one input-sized unit groups
     /// the islands, joins direct pad contacts and projects the arc-aware geometry, then runs
     /// every check against those same contacts: shorts, net-tie contacts, class dimensions and
-    /// via-hole spacing as DRC sees them, plus requested routed via inspection. Replacements
+    /// via-hole spacing as DRC sees them, plus requested routed via inspection. When a relation
+    /// names a placed footprint, the lands and pad-joined groups are kept for relation
+    /// finalization, so no stage rebuilds the islands outside the budget. Replacements
     /// continue to the shared compound validation in phase 4, which treats the arcs as
     /// stationary copper and keeps the inspection for the result. The job publishes nothing on
     /// failure, and the unchanged arcs are accepted only after these checks pass.
@@ -1051,6 +1053,16 @@ impl CopperEditJob {
         {
             let error = join.refuse(|a, b| format!("This copper would connect nets {a} and {b}."), &self.route);
             reject_short(defer_short, &mut self.deferred_short, error)?;
+        }
+        // Forward the completed lands and logical groups, in the lands, tracks, vias, arcs node
+        // order, so relation finalization in `finish_prepared` reuses them instead of a second
+        // unbudgeted mixed-island walk. Like the straight phases, keep them only when a relation
+        // names a placed footprint; the groups describe this same candidate board.
+        if self.needs_relation_islands(&candidate) {
+            self.lands = Some(Arc::new(lands.clone()));
+            self.relation_groups = Some(merged.clone());
+        } else {
+            (self.lands, self.relation_groups) = (None, None);
         }
         let geometry = BoardGeometry::project_contacts(view, lands, copper, members, merged, arcs);
         if let Err(error) = validate_tie_contacts(&source.snapshot, view.target, &geometry, &self.added, &self.moved_footprints) {

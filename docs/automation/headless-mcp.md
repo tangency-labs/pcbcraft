@@ -459,7 +459,8 @@ edits writes against what the first one saved.
 The session records the project's documents (or archive bytes) when it opens it.
 If the project changed on disk since then, or since this session last saved it,
 for example because the desktop editor saved it, `file.save` returns `unavailable`
-and leaves the files as they were; use `file.save_as` to keep the session's
+and leaves the files as they were, apart from completing an earlier failed save's
+recovery journal (see below); use `file.save_as` to keep the session's
 edits elsewhere. The session does not hold the project's save lock while it runs:
 it takes the lock only while opening and while each save checks the files and
 publishes them, and fails at once rather than waiting when another writer holds
@@ -469,11 +470,17 @@ the opened one; use `file.save_as`. A session started without `--project` has no
 saved location, so `file.save` returns `unavailable`. `file.save_as` also returns `unavailable` until the session
 has a project, for example after `project.new`.
 
-If a folder save fails after publishing its recovery journal, a retry can replay
-the save and then report `Project folder changed on disk` because the session
-still has its previous baseline. Use `file.save_as` to keep any newer edits, then
-reopen the original folder in an editable session before saving to it again.
-The [shared retry fix is tracked in #1046](https://github.com/tangency-labs/pcbcraft/issues/1046).
+If an in-place folder save fails after publishing its recovery journal,
+`file.save` returns `unavailable`. The next `file.save` in the same session
+recovers any active journal under the save lock and accepts the exact documents
+that write committed, including when it had already completed. It then writes
+any newer edits. A folder whose documents match neither the earlier baseline nor
+that committed write is refused. Recovery runs before this check, so a refused
+retry may still have completed the failed save's journal. A refused save may
+also leave recovery partly completed, with some files already written and the
+journal still active; a later open or save completes it. The check compares only
+the current documents, so a change another program made and then undid is not
+detected.
 
 #### Save a headless copy
 
