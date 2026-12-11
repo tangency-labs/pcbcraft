@@ -1883,8 +1883,9 @@ fn a_eco_compat_exact_base_command_contracts() {
     }
     let changes = crate::command_api::compare_snapshots(&base, &current).unwrap();
     assert!(!changes.is_empty());
-    // The zone layer selectors (#1062) raised the API version from the retained base's 2.
-    assert_eq!((base["command_api_version"].as_u64(), current["command_api_version"].as_u64()), (Some(2), Some(3)));
+    // The zone layer selectors (#1062) raised the API version from the retained base's 2, and
+    // the check command's exclusive-selection oneOf raised it again to 4.
+    assert_eq!((base["command_api_version"].as_u64(), current["command_api_version"].as_u64()), (Some(2), Some(4)));
     for (name, prior) in base["commands"].as_object().unwrap() {
         let mut now = current["commands"][name].clone();
         if name.as_str() == crate::ADD_TRACKS {
@@ -1940,8 +1941,16 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert_eq!(params.remove("if"), Some(json!({"required": ["recipe"]})));
                 assert_eq!(params.remove("then"), Some(json!({"properties": {"configuration": {"type": "null"}}})));
             }
-            // Optional solder mask entries added to the shared stackup schema (#907).
-            board::identity::CREATE_BOARD | crate::INITIALIZE_BOARD_SETUP | crate::PREVIEW_BOARD_SETUP | crate::SET_BOARD_SETUP => {
+            // Optional solder mask entries added to the shared stackup schema (#907). Reference
+            // intent ships as optional ECO inputs on the two setup commands.
+            board::identity::CREATE_BOARD | crate::INITIALIZE_BOARD_SETUP => {
+                let stackup = props["setup"]["properties"]["stackup"]["properties"].as_object_mut().unwrap();
+                assert!(stackup.remove("front_solder_mask").is_some());
+                assert!(stackup.remove("back_solder_mask").is_some());
+            }
+            crate::PREVIEW_BOARD_SETUP | crate::SET_BOARD_SETUP => {
+                assert!(props.remove("reference_intent").is_some());
+                assert!(props.remove("review_reference_bindings").is_some());
                 let stackup = props["setup"]["properties"]["stackup"]["properties"].as_object_mut().unwrap();
                 assert!(stackup.remove("front_solder_mask").is_some());
                 assert!(stackup.remove("back_solder_mask").is_some());

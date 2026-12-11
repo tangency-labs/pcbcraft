@@ -92,7 +92,7 @@ moves, locks and DRC are unchanged.
 
 ## Storage
 
-A board where a dimension stores a slanted edge saves as `pcbcraft-board/83`,
+A board where a dimension stores a slanted edge saves as `pcbcraft-board/85`,
 even when it also has a driving dimension. Otherwise a board with a driving
 dimension saves as board format `pcbcraft-board/80`, or `pcbcraft-board/82`
 when a zone also sets an unconnected-island area limit.
