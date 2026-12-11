@@ -126,6 +126,12 @@ pub struct PlacementReport {
     pub longest_airwires: Ranked<LongAirwire>,
     /// Capacitor pads on supply nets by distance to each IC on the same net, farthest first.
     pub decoupling: Ranked<DecouplingRow>,
+    /// Whether every part on a supply net could be classified. `false` when a part whose
+    /// schematic symbol was deleted cannot be told apart from an IC: `decoupling` may then
+    /// lack rows.
+    pub decoupling_complete: bool,
+    /// Why `decoupling` may lack rows, or `None` when it is complete.
+    pub decoupling_incomplete_reason: Option<String>,
 }
 
 /// Straight pad-to-pad length of one airwire, rounded to the nearest nanometre.
@@ -402,6 +408,7 @@ impl BoardView<'_> {
                 })
             })
             .count();
+        let (decoupling, decoupling_incomplete) = self.decoupling_rows(footprints, limit, retired_symbol);
         Ok(PlacementReport {
             airwires: lines.len(),
             length_nm: lengths.iter().sum(),
@@ -417,7 +424,9 @@ impl BoardView<'_> {
             footprints: Ranked::cut(part_rows.into_iter().map(|(_, row)| row).collect(), limit),
             crossing_net_pairs: Ranked::cut(rank_net_pairs(pairs, net_name), limit),
             longest_airwires: Ranked { omitted: lines.len() - longest.len(), rows: longest_rows },
-            decoupling: self.decoupling_rows(footprints, limit, retired_symbol),
+            decoupling,
+            decoupling_complete: decoupling_incomplete.is_none(),
+            decoupling_incomplete_reason: decoupling_incomplete,
         })
     }
 
@@ -435,17 +444,24 @@ impl BoardView<'_> {
     /// still shows a capacitor and nothing shows an IC. Only the
     /// best `limit` rows are kept while the pairs are counted, so a large board never holds
     /// every capacitor and IC pair at once.
-    fn decoupling_rows(self, footprints: Option<&BTreeSet<u64>>, limit: usize, retired_symbol: RetiredSymbol) -> Ranked<DecouplingRow> {
+    fn decoupling_rows(
+        self,
+        footprints: Option<&BTreeSet<u64>>,
+        limit: usize,
+        retired_symbol: RetiredSymbol,
+    ) -> (Ranked<DecouplingRow>, Option<String>) {
         let project = self.project();
         let board = &project.board;
-        let Some(baseline) = board.baseline.as_ref() else { return Ranked { rows: Vec::new(), omitted: 0 } };
+        let Some(baseline) = board.baseline.as_ref() else { return (Ranked { rows: Vec::new(), omitted: 0 }, None) };
         let reference = |footprint: u64| board.placement(footprint).and_then(|placement| placement.reference_on(project)).map(str::to_owned);
         let mut ranked = Vec::new();
         let mut total = 0usize;
+        let mut unclassified = false;
         for (net, state) in baseline.nets.iter().enumerate() {
             // Placed pads of each footprint on this net, and whether that part is a capacitor
             // or has a supply pin here.
             let mut parts = BTreeMap::<u64, (bool, bool, Vec<(String, Point)>)>::new();
+            let mut unknown = false;
             for key in &state.terminals {
                 let Some(footprint) = board.by_component.get(&key.component).and_then(|&index| board.footprints.get(index)) else { continue };
                 let (capacitor, supply) = match project.components.get(&key.component) {
@@ -458,14 +474,21 @@ impl BoardView<'_> {
                     ),
                     None => match baseline.components.get(&key.component) {
                         Some(retired) => match retired_symbol(retired) {
-                            Some(symbol) => (
-                                symbol.reference_prefix() == "C",
-                                symbol
-                                    .pins()
-                                    .iter()
-                                    .any(|pin| pin.number == key.terminal && pin.electrical_type == crate::schematic::ElectricalType::PowerIn),
-                            ),
-                            None => (retired.reference.split(|c: char| !c.is_ascii_alphabetic()).next() == Some("C"), false),
+                            Some(symbol) => {
+                                let pin = symbol.pins().iter().find(|pin| pin.number == key.terminal);
+                                let power = crate::schematic::ElectricalType::PowerIn;
+                                // The part's pin function choice went with it: a pin that has alternates
+                                // and could be a supply pin either way is not known to be one.
+                                unknown |= pin.is_some_and(|pin| {
+                                    !pin.alternates.is_empty()
+                                        && (pin.electrical_type == power || pin.alternates.iter().any(|f| f.electrical_type == power))
+                                });
+                                (symbol.reference_prefix() == "C", pin.is_some_and(|pin| pin.electrical_type == power))
+                            }
+                            None => {
+                                unknown = true;
+                                (retired.reference.split(|c: char| !c.is_ascii_alphabetic()).next() == Some("C"), false)
+                            }
                         },
                         None => continue,
                     },
@@ -479,6 +502,7 @@ impl BoardView<'_> {
                     }
                 }
             }
+            unclassified |= unknown && parts.values().any(|(capacitor, _, _)| *capacitor);
             let end = |footprint: u64, (pad, position): &(String, Point)| ReportEndpoint {
                 footprint: format!("footprint-{footprint}"),
                 reference: reference(footprint),
@@ -518,7 +542,11 @@ impl BoardView<'_> {
             }
         }
         settle_decoupling(&mut ranked, limit);
-        Ranked { omitted: total - ranked.len(), rows: ranked.into_iter().map(|entry| entry.1).collect() }
+        let incomplete = unclassified.then(|| {
+            "A part whose schematic symbol was deleted could not be classified from the accepted board, so decoupling rows may be missing; Update PCB accepts its removal."
+                .to_owned()
+        });
+        (Ranked { omitted: total - ranked.len(), rows: ranked.into_iter().map(|entry| entry.1).collect() }, incomplete)
     }
 }
 

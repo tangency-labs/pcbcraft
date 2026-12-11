@@ -363,6 +363,14 @@ fn a_part_retired_from_the_schematic_keeps_its_decoupling_rows_until_update_pcb(
         };
         session.apply(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
         assert_eq!(report(&mut session, json!({}))["decoupling"], before, "after deleting {reference}");
+        let revision = session.revision();
+        let review = session.execute(crate::board::update::PREVIEW_UPDATE, &json!({"expected_revision":revision})).unwrap();
+        let token = review["board_update_preview"]["plan_token"].clone();
+        session.apply(crate::board::update::APPLY_UPDATE, &json!({"plan_token":token,"expected_revision":revision})).unwrap();
+        let after = report(&mut session, json!({}))["decoupling"].clone();
+        let listed: Vec<_> =
+            after["rows"].as_array().unwrap().iter().flat_map(|row| [&row["capacitor"]["reference"], &row["ic"]["reference"]]).collect();
+        assert!(!listed.contains(&&json!(reference)), "{reference} is still listed after Update PCB: {after}");
     }
 }
 
@@ -396,10 +404,10 @@ fn switchable_supply_part(session: &mut Session) -> String {
     session.project().unwrap().symbols().last().unwrap().id()
 }
 
-/// A part whose pin is an input by default but is switched to its power-input alternate
-/// before the baseline is accepted counts as an IC on that supply net.
-#[test]
-fn a_selected_power_input_alternate_makes_the_part_an_ic() {
+/// A capacitor and a part whose pin is an input by default but is switched to its power-input
+/// alternate before the baseline is accepted, joined on one net. Returns the session and the
+/// part's symbol ID.
+fn switched_supply_pair() -> (Session, String) {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
     let ic = switchable_supply_part(&mut session);
@@ -434,6 +442,40 @@ fn a_selected_power_input_alternate_makes_the_part_an_ic() {
         .apply(crate::pin_functions::SET, &json!({"target":{"part":part,"terminal":"1"},"function":"PWR","expected_revision":session.revision()}))
         .unwrap();
     session.apply(super::super::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
-    let rows = report(&mut session, json!({}))["decoupling"]["rows"].clone();
-    assert_eq!(rows.as_array().map(Vec::len), Some(1), "{rows}");
+    (session, ic)
+}
+
+/// A part whose pin is an input by default but is switched to its power-input alternate
+/// before the baseline is accepted counts as an IC on that supply net.
+#[test]
+fn a_selected_power_input_alternate_makes_the_part_an_ic() {
+    let (mut session, _) = switched_supply_pair();
+    let reply = report(&mut session, json!({}));
+    assert_eq!(reply["decoupling"]["rows"].as_array().map(Vec::len), Some(1), "{reply}");
+    assert_eq!((reply["decoupling_complete"].as_bool(), reply["decoupling_incomplete_reason"].is_null()), (Some(true), true));
+}
+
+/// A part whose symbol was deleted keeps no pin function choice, so a pin whose supply role
+/// depends on that choice cannot be classified: the report says its decoupling rows may be
+/// missing instead of passing for a complete report. A part that classifies cleanly, or a
+/// symbol the catalog still holds with a fixed pin type, leaves the report complete.
+#[test]
+fn decoupling_says_so_when_a_retired_part_cannot_be_classified() {
+    let (mut session, ic) = switched_supply_pair();
+    session.apply(crate::DELETE_SYMBOL, &json!({"symbol":ic,"expected_revision":session.revision()})).unwrap();
+    let reply = report(&mut session, json!({}));
+    assert_eq!(reply["decoupling_complete"], false, "{reply}");
+    assert!(reply["decoupling_incomplete_reason"].as_str().is_some_and(|reason| reason.contains("Update PCB")), "{reply}");
+
+    let mut session = decoupled_amplifier();
+    let symbol = {
+        let project = session.project().unwrap();
+        project.symbols.iter().find(|symbol| project.reference(symbol) == "U1").unwrap().id()
+    };
+    session.apply(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
+    assert_eq!(report(&mut session, json!({}))["decoupling_complete"], true);
+    let project = session.project().unwrap();
+    let view = project.board_view(project.resolve_board(None).unwrap()).unwrap();
+    let report = view.placement_report_within(None, DEFAULT_LIMIT, MAX_CROSSING_CANDIDATES, &|_| None).unwrap();
+    assert!(!report.decoupling_complete && report.decoupling.rows.is_empty(), "{report:?}");
 }
