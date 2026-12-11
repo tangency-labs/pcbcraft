@@ -2205,3 +2205,10 @@ PCBcraft's renderer pins, and a test-only RenderState initializer gains the thre
 fields those pins require. No upstream crate is added to PCBcraft's application
 dependency graph, and the mock apps contain no external PCB library data/assets.
 The Python orchestration and documentation are original PCBcraft work.
+
+The opt-in hosted-pane contribution descriptor, bounded provider adapter, original
+checkerboard mock, lifecycle/input guards and regressions are original PCBcraft
+MIT OR Apache-2.0 work. Their presentation composes the existing chrome split,
+Craft panel container, buttons and ribbon fitting. No custom generic control,
+external asset or runtime dependency was added. The mock is an in-process worker,
+not a port of SolidCraft's host or a cross-process GPU implementation.

@@ -12,6 +12,57 @@ mod ribbon_fit;
 mod screenshot;
 mod window_size;
 
+/// The experimental contribution uses the real named-input path while preserving electronics.
+#[cfg(feature = "experimental-host-pane")]
+#[test]
+fn hosted_pane_actions_and_focused_keys_share_live_targets_without_editing_the_board() {
+    use crate::hosted_panes::{Contribution, Event, Port, Request, Update};
+    let mut h = ready();
+    h.set_size(egui::vec2(2400.0, 1000.0));
+    let before = h.state().session.inspect();
+    let bytes = pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let (port, provider) = Port::channel(&h.ctx);
+    let key = h
+        .state_mut()
+        .register_hosted_pane(Contribution { owner: "test-provider".into(), id: "surface".into(), title: "Test surface".into() }, port)
+        .unwrap();
+    h.run();
+    let scope = format!("hosted:{key}:");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":scope})).unwrap();
+    assert!(
+        handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == format!("{scope}start") && target["enabled"] == true),
+        "{handles}"
+    );
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":format!("{scope}start")}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    let start = provider.commands.try_iter().find(|command| matches!(command.request, Request::Start)).unwrap();
+    provider.publish(Event { generation: start.generation, update: Update::Ready }).unwrap();
+    h.run();
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":format!("{scope}surface")}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    provider.commands.try_iter().for_each(drop);
+    command(&mut h, "ui.key", json!({"window":0,"key":"Delete"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    assert!(provider.commands.try_iter().any(|command| matches!(command.request, Request::Input { focused: true, events } if events.iter().any(|event| matches!(event, egui::Event::Key { key: egui::Key::Delete, pressed: true, .. })))));
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":format!("{scope}stop")}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    assert!(provider.commands.try_iter().any(|command| matches!(command.request, Request::Stop)));
+    provider.publish(Event { generation: start.generation, update: Update::Stopped }).unwrap();
+    h.run();
+    crate::tests::click(&mut h, "View");
+    let handle = format!("{scope}toggle");
+    command(&mut h, "ui.at", json!({"window":0,"handle":handle})).unwrap();
+    for _ in 0..2 {
+        command(&mut h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap();
+        let status = finish(&mut h);
+        assert_eq!(status["state"], "completed", "{status}");
+    }
+    assert_eq!(h.state().session.inspect(), before);
+    assert_eq!(pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
+    assert!(h.state_mut().unregister_hosted_pane(&key));
+    assert!(provider.cancelled());
+}
+
 /// Use the ordinary resistor fixture and an explicitly enabled local endpoint.
 fn ready() -> Harness<'static, PcbApp> {
     let mut h = crate::tests::harness();

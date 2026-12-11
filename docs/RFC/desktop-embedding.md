@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Status | Draft, open for comment; isolated upstream probe available, no editor integration or application dependency adoption |
+| Status | Draft, open for comment; isolated upstream probe and opt-in mock pane adapter available, no external guest integration or application dependency adoption |
 | Started | 2026-12-11 |
 | Owner | @travle1 |
 | Tracking | [#1264](https://github.com/tangency-labs/pcbcraft/issues/1264) |
@@ -47,6 +47,12 @@ unchanged. The crate's README still identifies premature texture return and
 missing Vulkan ownership transfer, so short passing tests do not qualify
 embedding in the PCBcraft editor. The earlier document-only status above records
 the original RFC inspection, not the later branch's implementation inventory.
+
+The [experimental hosted pane adapter](../testing/hosted-pane-adapter.md) now
+exercises a transient pane in the actual editor with an original mock provider.
+It uses one owned contribution descriptor for workspace placement and the View
+ribbon, preserving a seam for #100's future plugin host. The adapter does not
+link `craft-embed`, launch SolidCraft or establish a released plugin interface.
 
 The draft separates shared textures and presentation/input messages from design
 updates. Its host starts the guest with a private inherited channel; GPU resource

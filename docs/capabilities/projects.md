@@ -37,6 +37,11 @@
 
 ## Navigation
 
+The opt-in [hosted pane experiment](../testing/hosted-pane-adapter.md) adds an
+original mock surface and a contribution-based View-ribbon action. It is separate
+from default builds; external SolidCraft/FieldCraft guests and a packaged plugin
+workspace/ribbon API remain unimplemented.
+
 ### Available
 
 - Dockable Layers, Properties and Selection filters with header dragging, edge stacking, per-view

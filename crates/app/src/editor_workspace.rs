@@ -1707,10 +1707,27 @@ impl PcbApp {
         self.editor_workspace_with_click(ui, workspace, None);
     }
 
+    /// Reserve contributed content before painting either normal or same-frame routed input.
+    /// Contribution placement remains outside document view identity and authored history.
+    pub(super) fn editor_workspace_with_click(&mut self, ui: &mut Ui, workspace: Rect, click: Option<RoutedClick>) {
+        #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+        if self.views.host == HostId::ROOT && self.hosted_panes.visible() {
+            let enabled = matches!(self.dialog, crate::Dialog::None) && !self.files.busy() && !self.project_action_pending();
+            let area = ui.add_enabled_ui(enabled, |ui| self.hosted_panes.paint(ui, workspace)).inner;
+            if area != workspace {
+                let mut editor = ui.new_child(egui::UiBuilder::new().id_salt("hosted_pane_editors").max_rect(area));
+                editor.set_clip_rect(area.intersect(ui.clip_rect()));
+                self.editor_workspace_contents(&mut editor, area, click);
+                return;
+            }
+        }
+        self.editor_workspace_contents(ui, workspace, click);
+    }
+
     /// Paint the source before delivering a same-frame click that followed its drop.
     /// A net picked in the Net Inspector on another sheet opens that sheet in the same pane
     /// before its net is highlighted.
-    pub(super) fn editor_workspace_with_click(&mut self, ui: &mut Ui, workspace: Rect, click: Option<RoutedClick>) {
+    fn editor_workspace_contents(&mut self, ui: &mut Ui, workspace: Rect, click: Option<RoutedClick>) {
         let has_auxiliary = self
             .views
             .hosts

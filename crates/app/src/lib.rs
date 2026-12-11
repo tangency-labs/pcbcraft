@@ -62,6 +62,8 @@ mod field_actions;
 mod footprint_assignment;
 mod hierarchy;
 mod home;
+#[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+pub mod hosted_panes;
 mod inline_text;
 mod inspection_selection;
 mod issue_report;
@@ -465,6 +467,8 @@ type FrameState = (u64, Preferences, std::mem::Discriminant<Dialog>, bool, Vec<(
 /// navigation and unfinished input separately; split panes share the project authority.
 #[derive(Debug, Default)]
 pub struct PcbApp {
+    #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+    hosted_panes: hosted_panes::Host,
     #[cfg(not(target_arch = "wasm32"))]
     automation: ui_automation::Automation,
     clipboard_request: Option<(ViewInput, bool)>,
@@ -672,6 +676,22 @@ const WORKSPACES: workspace::Workspaces<'static> = workspace::Workspaces {
 };
 
 impl PcbApp {
+    /// Install an experimental pane contribution without editing the project or its history.
+    /// The provider owns transport work; its port must never perform blocking UI-thread I/O.
+    #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+    pub fn register_hosted_pane(&mut self, contribution: hosted_panes::Contribution, port: hosted_panes::Port) -> Result<String, String> {
+        if !self.views.hosts.contains_key(&editor_layout::HostId::ROOT) {
+            return Err("The experimental pane requires the original native host.".into());
+        }
+        self.hosted_panes.register(contribution, port)
+    }
+
+    /// Withdraw a transient registration and cancel its provider without joining its worker.
+    #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+    pub fn unregister_hosted_pane(&mut self, key: &str) -> bool {
+        self.hosted_panes.unregister(key)
+    }
+
     /// The state captured at the start of a frame whose change by its end repaints the editors:
     /// the session revision, preferences, open dialog kind, home view and library editor stamp.
     fn frame_state(&self) -> FrameState {
@@ -1795,6 +1815,10 @@ impl PcbApp {
             Some(2) => self.toggle_editor_window(ui.ctx()),
             Some(3) => self.open_editor_window(ui.ctx()),
             _ => {}
+        }
+        #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+        if self.views.host == editor_layout::HostId::ROOT {
+            self.hosted_panes.ribbon(ui);
         }
     }
 
@@ -3733,6 +3757,17 @@ impl PcbApp {
     /// path uses the same monotonic clock as logic-only passes; embedded hosts use input time.
     fn frame_inner(&mut self, ui: &mut Ui, _native_framework: bool) {
         let ctx = ui.ctx().clone();
+        #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+        {
+            if !self.views.hosts.contains_key(&editor_layout::HostId::ROOT) {
+                self.hosted_panes = hosted_panes::Host::default();
+            }
+            self.hosted_panes.poll(&ctx);
+            let keymap = &self.keymap;
+            self.hosted_panes.input(&ctx, matches!(self.dialog, Dialog::None) && !self.files.busy(), |key, modifiers| {
+                keymap.matches_key_event(keymap::FILE_QUIT, key, modifiers)
+            });
+        }
         // Apply source availability before restored readers capture their catalog generation.
         self.sync_library_preferences();
         #[cfg(not(target_arch = "wasm32"))]
@@ -4021,6 +4056,13 @@ impl eframe::App for PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn logic(&mut self, ctx: &egui::Context, frame: &mut Frame) {
         if frame.is_logic_only() {
+            #[cfg(feature = "experimental-host-pane")]
+            {
+                self.hosted_panes.poll(ctx);
+                if !ctx.input(|input| input.focused) {
+                    self.hosted_panes.input(ctx, false, |_, _| false);
+                }
+            }
             let now = self.autosave.now();
             self.native_project_tick(ctx, now);
         }
@@ -4036,6 +4078,10 @@ impl eframe::App for PcbApp {
         self.frame_inner(ui, !IN_BROWSER);
         #[cfg(not(target_arch = "wasm32"))]
         if !self.views.hosts.contains_key(&editor_layout::HostId::ROOT) {
+            #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+            {
+                self.hosted_panes = hosted_panes::Host::default();
+            }
             // Release the native surface after the frame; surviving host/window IDs stay put.
             frame.retire_root_window();
         }

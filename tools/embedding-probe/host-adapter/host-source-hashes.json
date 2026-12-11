@@ -1,0 +1,9 @@
+{
+  "crates/app/Cargo.toml": "ef398338548365ed21acd10e91e8b87cd3043c506c438e54de9f6cb1df9555ca",
+  "crates/app/src/lib.rs": "7d800fc39794deacf435621e3b59fb3c7149cbd9ad3edba1836314b8a9f6950d",
+  "crates/app/src/editor_workspace.rs": "95bc0a7994a29923f04c7241c8b18cc746e61f12e170a610995e363a21a68034",
+  "crates/app/src/hosted_panes.rs": "b6fe4f3e389f940478e9d250801bf1a1a34bbc41fb8ba416d84c2266c13abc3e",
+  "crates/app/src/hosted_panes/tests.rs": "115cb2bc6b3b4c6d8451fe981c2692046024b2af671f58f10cc5a75403fd5eca",
+  "crates/app/examples/hosted_pane.rs": "c983f805ee3289c38a3861023e02181bd29d46999e263de7948822163b25351f",
+  "crates/chrome/src/workspace.rs": "54be5ab16051558f3d65ffbe36f465794597ca7948648ec6a054f99cb5d283cc"
+}

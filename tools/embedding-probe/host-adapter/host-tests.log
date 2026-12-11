@@ -1,0 +1,15 @@
+   Compiling pcbcraft-app v0.2.0 (/home/travisl/projects/PCBcraft/work/craft-embed-integration/crates/app)
+    Finished `ci` profile [optimized + debuginfo] target(s) in 1m 37s
+     Running unittests src/lib.rs (/home/travisl/projects/PCBcraft/main/target/ci/build/pcbcraft-app/5bda720cd848b97e/out/pcbcraft_app-5bda720cd848b97e)
+
+running 8 tests
+test hosted_panes::tests::input_congestion_cancels_instead_of_losing_a_focus_release ... ok
+test hosted_panes::tests::stale_completions_cannot_replace_a_restarted_session_or_revive_a_stopped_one ... ok
+test hosted_panes::tests::failed_registration_preserves_existing_owner_and_cancels_only_the_rejected_port ... ok
+test hosted_panes::tests::stalled_start_is_cancelled_without_waiting_for_or_joining_the_provider ... ok
+test hosted_panes::tests::full_request_queue_refuses_start_without_consuming_session_identity ... ok
+test hosted_panes::tests::configured_host_shortcuts_remain_local_while_surface_keys_are_consumed ... ok
+test hosted_panes::tests::registration_survives_opening_a_project_through_the_normal_startup_worker ... ok
+test ui_automation::tests::hosted_pane_actions_and_focused_keys_share_live_targets_without_editing_the_board ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 2460 filtered out; finished in 0.08s

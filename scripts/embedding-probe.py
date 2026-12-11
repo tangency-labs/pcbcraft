@@ -71,6 +71,20 @@ def require_gpu_run(output):
         raise RuntimeError("GPU tests were skipped or no adapter was reported; this is not a qualified run")
 
 
+def gpu_tests(output):
+    """Retain GPU diagnostics on failure and reject successful-but-skipped suites."""
+    try:
+        result = run(["cargo", "test", "--offline", "--locked", "-p", "craft-embed", "--test", "paths", "--", "--nocapture", "--test-threads=1"], output, timeout=120, capture_output=True, text=True)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as failure:
+        for stream in [failure.output, failure.stderr]:
+            if stream:
+                print(stream.decode(errors="replace") if isinstance(stream, bytes) else stream, end="", flush=True)
+        raise
+    report = result.stdout + result.stderr
+    print(report, end="")
+    require_gpu_run(report)
+
+
 def manifest():
     """Supply inherited dependencies using this checkout's pinned patches."""
     patches = tomllib.loads((ROOT / "Cargo.toml").read_text())["patch"]["crates-io"]
@@ -170,10 +184,7 @@ def main():
         run(["cargo", "test", "--offline", "-p", "craft-embed", "--test", "paths", "--no-run"], output)
         run(["cargo", "build", "--offline", "--locked", "-p", "craft-embed", "--examples"], output)
     elif args.action == "test":
-        result = run(["cargo", "test", "--offline", "--locked", "-p", "craft-embed", "--test", "paths", "--", "--nocapture", "--test-threads=1"], output, timeout=120, capture_output=True, text=True)
-        report = result.stdout + result.stderr
-        print(report, end="")
-        require_gpu_run(report)
+        gpu_tests(output)
     else:
         # Explicit foreground launch; the script never auto-opens or edits a project.
         run(["cargo", "run", "--offline", "--locked", "-p", "craft-embed", "--example", "mock-cad", "--", "--open"], output, timeout=600)

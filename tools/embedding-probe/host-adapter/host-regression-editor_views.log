@@ -1,0 +1,10 @@
+
+running 6 tests
+test tests::editor_views::app_state_stays_small_enough_for_the_windows_startup_stack ... ok
+test tests::editor_views::stale_and_foreign_view_input_cannot_replace_current_interactions ... ok
+test tests::editor_views::reopening_during_a_move_does_not_move_the_reopened_symbol ... ok
+test tests::editor_views::only_the_addressed_view_consumes_editor_shortcuts ... ok
+test tests::editor_views::navigation_and_selection_belong_to_the_view ... ok
+test tests::editor_views::stale_field_dialogs_cannot_edit_the_current_project ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 2461 filtered out; finished in 0.15s

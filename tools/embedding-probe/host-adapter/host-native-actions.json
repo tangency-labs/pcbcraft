@@ -1,0 +1,12 @@
+{
+  "backend": "X11 on XWayland",
+  "actions": [
+    "start",
+    "surface click",
+    "hide",
+    "show",
+    "stop",
+    "restart"
+  ],
+  "project_inspection_unchanged": true
+}
