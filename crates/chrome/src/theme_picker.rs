@@ -120,12 +120,35 @@ impl Filter {
 }
 
 /// A pair of filter buttons for one row. Choosing the button that is on turns the row's filter
-/// off; choosing the other one moves the filter to it.
+/// off; choosing the other one moves the filter to it. When the pair is wider than the toolbar,
+/// the two buttons are drawn apart so each can wrap on its own and none is clipped.
 fn pair(ui: &mut Ui, key: &str, labels: [(&str, kit::ThemeGlyph, &str); 2], counts: [usize; 2], on: Option<bool>) -> Option<bool> {
-    let [(a, a_icon, _), (b, b_icon, _)] = labels;
-    let segments = [kit::ThemeSegment::new(a, a_icon, Some(counts[0])), kit::ThemeSegment::new(b, b_icon, Some(counts[1]))];
-    let picked = kit::theme_segments(ui, key, &segments, on.map(usize::from), false);
-    publish_filters(ui, key, &labels.map(|(_, _, name)| name));
+    let t = SharedTokens::get();
+    let segment = |index: usize| {
+        let (label, icon, _) = labels[index];
+        kit::ThemeSegment::new(label, icon, Some(counts[index]))
+    };
+    // The toolkit's width of one segment: its text, padding and icon.
+    let width = |index: usize| {
+        let (label, icon, _) = labels[index];
+        let icon_width = if icon == kit::ThemeGlyph::None { 0.0 } else { t.space_12 + t.space_6 };
+        kit::ContentWidth::name(ui, &format!("{label} {}", counts[index])) + t.space_16 + icon_width
+    };
+    let picked = if width(0) + width(1) <= ui.max_rect().width() {
+        let picked = kit::theme_segments(ui, key, &[segment(0), segment(1)], on.map(usize::from), false);
+        publish_filters(ui, key, &labels.map(|(_, _, name)| name));
+        picked
+    } else {
+        let mut picked = None;
+        for (index, (_, _, name)) in labels.into_iter().enumerate() {
+            let single = format!("{key}_{index}");
+            if kit::theme_segments(ui, &single, &[segment(index)], (on == Some(index == 1)).then_some(0), false).is_some() {
+                picked = Some(index);
+            }
+            publish_filters(ui, &single, &[name]);
+        }
+        picked
+    };
     match picked {
         Some(index) => {
             let value = Some(index == 1);
@@ -278,6 +301,11 @@ pub fn show(ui: &mut Ui, choices: &[Choice], selected: &str) -> Option<Action> {
     let arrows = kit::PageLabels { previous: "Previous themes", next: "Next themes" };
     if visible.is_empty() {
         kit::theme_empty(ui, "No theme matches these filters.", "Clear filters", || next = Filter::default());
+        // The cards are not drawn now, so the grid keeps its scroll position: count the next frame as
+        // the picker coming back, which scrolls the selected theme into view.
+        if next != filter {
+            ui.data_mut(|d| d.remove::<u64>(shown_key));
+        }
         ui.data_mut(|d| d.insert_temp(filter_key, next));
         return action;
     }
