@@ -54,8 +54,9 @@ Wire-end intent belongs to the live junction at a physical degree-one endpoint,
 using its project-unique `junction-N` identity. It follows moves and fresh-ID
 clipboard copies, including root routes and descendant sheets in a hierarchical
 copy. Deleting the last owning wire removes the marker; Undo restores both.
-New wires cannot start, finish or join at a marked pin or wire end. Remove the X
-before wiring there, including with W, endpoint drops or MCP. The same rule
+New wires cannot start, finish or join at a marked pin or wire end, and a bus
+entry's wire end cannot be placed or moved there. Remove the X before wiring
+there, including with W, endpoint drops or MCP. The same rule
 checks exact model positions, so coordinate and wire/at targets cannot bypass
 intent. Existing wires may still move with their marked owner. Route healing
 cannot silently drop or retarget a marker to accept a new connection. A net
@@ -73,6 +74,8 @@ terminal or junction addresses. GUI and MCP share the same engine edits and
 check implementation. The check is also the first rule of the ERC rule registry:
 `schematic.run_erc` evaluates it unchanged, with the same finding keys, and
 `schematic.check_no_connects` evaluates only that rule with its original response.
+The second rule, `bus`, checks bus names and bus entries; see
+[bus wires and entries](net-labels.md#bus-wires-and-entries).
 
 ## Native format review
 

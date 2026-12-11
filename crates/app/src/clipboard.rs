@@ -77,7 +77,7 @@ impl PcbApp {
             || !matches!(self.dialog, Dialog::None)
             || self.parts.is_modal()
             || egui::Popup::is_any_open(ctx)
-            || ctx.egui_wants_keyboard_input()
+            || clipboard_keyboard_blocked(ctx)
             || (self.views.active.workspace == Workspace::Board && crate::board_clipboard::busy(&self.views.active.board))
             || self.views.active.schematic.tool.is_some()
             || self.views.active.schematic.text_edit.is_some()
@@ -88,14 +88,14 @@ impl PcbApp {
         self.receive_clipboard(text, special);
     }
 
-    /// Consume native Copy/Cut/Paste events only when the canvas owns input. Text editors and
+    /// Consume native Copy/Cut/Paste events for canvas and Browser focus. Text editors and
     /// assistant fields keep their normal clipboard behavior; no app-local fallback masks OS data.
     /// The board's standalone-via chord takes precedence over the generic Cut shortcut.
     pub(super) fn clipboard_shortcuts(&mut self, ctx: &Context, assistant_keys: bool) -> bool {
         if self.home
             || assistant_keys
             || self.views.active.definition.is_some()
-            || ctx.egui_wants_keyboard_input()
+            || clipboard_keyboard_blocked(ctx)
             || !matches!(self.dialog, Dialog::None)
             || egui::Popup::is_any_open(ctx)
             || self.parts.is_modal()
@@ -463,7 +463,7 @@ impl PcbApp {
         }
         if !input_enabled
             || self.views.active.schematic.tool.is_some()
-            || ui.ctx().egui_wants_keyboard_input()
+            || clipboard_keyboard_blocked(ui.ctx())
             || ui.input(|i| !i.focused || i.events.iter().any(|event| matches!(event, Event::WindowFocused(false))))
         {
             self.views.active.schematic.clipboard.paste = None;
@@ -482,7 +482,7 @@ impl PcbApp {
                 self.views.active.schematic.clipboard.paste = Some(placement.clone());
             }
         }
-        let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|pos| rect.contains(*pos));
+        let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|_| ui.rect_contains_pointer(rect));
         let at = pointer.map(|pos| self.views.active.camera.snap(pos, rect)).unwrap_or_else(|| placement.fragment.anchor());
         let Some(preview) = &placement.preview else {
             self.views.active.schematic.clipboard.paste = None;
@@ -505,6 +505,7 @@ impl PcbApp {
             None,
             false,
             block.map(|id| (crate::hierarchy::Kind::Sheet, id)),
+            None,
             &Default::default(),
             None,
             &[],
@@ -584,3 +585,8 @@ mod native_tests;
 
 #[cfg(test)]
 mod hierarchy_tests;
+
+/// Text widgets keep clipboard input. Browser rows can dispatch to the active editor.
+pub(super) fn clipboard_keyboard_blocked(ctx: &Context) -> bool {
+    ctx.egui_wants_keyboard_input() && !pcbcraft_chrome::workspace::browser_has_keyboard_focus(ctx)
+}

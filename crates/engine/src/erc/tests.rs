@@ -11,13 +11,14 @@ fn stub() -> Session {
     s
 }
 
-/// The registry has one rule today, with a stable id and title, and a run reports the rules in
-/// registry order with exact per-rule and overall totals.
+/// The registry has the no-connect and bus rules, with stable ids and titles, and a run
+/// reports the rules in registry order with exact per-rule and overall totals.
 #[test]
 fn registry_order_is_fixed_and_runs_follow_it() {
     let ids = rules().iter().map(|rule| rule.id).collect::<Vec<_>>();
-    assert_eq!(ids, ["no_connect"]);
+    assert_eq!(ids, ["no_connect", "bus"]);
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
+    assert_eq!(rules()[1].title, "Bus names and entries");
     let s = stub();
     let report = run(s.project().unwrap(), s.revision());
     assert_eq!(report.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ids);

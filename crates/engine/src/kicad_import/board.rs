@@ -2676,23 +2676,55 @@ mod tests {
         assert_eq!(crate::persistence::encode_packed(project).unwrap(), bytes);
     }
 
-    /// An omitted island policy drops disconnected copper just like explicit mode zero.
+    /// An omitted island policy drops disconnected copper just like explicit mode zero. Mode 2
+    /// keeps connected islands and removes isolated ones below `island_area_min` (mm²); mode 2
+    /// without that value, or with one beyond the native limit, leaves the zone out.
     #[test]
     fn imported_zones_keep_kicad_default_island_removal() {
-        for (mode, expected) in [("", true), ("(island_removal_mode 0)", true), ("(island_removal_mode 1)", false)] {
-            let source = format!(
+        let source = |policy: &str| {
+            format!(
                 r#"{}{OUTLINE}
                 (zone (net "joined") (layer "F.Cu") (name "Island policy")
-                  (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.4) {mode})
+                  (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.4) {policy})
                   (polygon (pts (xy 7 8) (xy 23 8) (xy 23 14) (xy 7 14)))))"#,
                 ROUTED_BOARD.strip_suffix(')').unwrap()
-            );
-            let imported = import(super::super::import(SCHEMATIC, "Zone island policy").unwrap(), &source).unwrap();
+            )
+        };
+        for (policy, remove, limit) in [
+            ("", true, 0),
+            ("(island_removal_mode 0)", true, 0),
+            ("(island_removal_mode 1)", false, 0),
+            ("(island_removal_mode 1) (island_area_min 2)", false, 0),
+            ("(island_removal_mode 2) (island_area_min 0)", false, 0),
+            ("(island_removal_mode 2) (island_area_min 2)", false, 2_000_000_000_000),
+            ("(island_removal_mode 2) (island_area_min 0.0000005)", false, 500_000),
+            ("(island_removal_mode 2) (island_area_min 1000000)", false, 1_000_000_000_000_000_000),
+        ] {
+            let imported = import(super::super::import(SCHEMATIC, "Zone island policy").unwrap(), &source(policy)).unwrap();
+            assert!(!imported.report.notes().any(|(note, _)| note.contains("zone left out")), "{policy}");
             let bytes = crate::persistence::encode_packed(imported.project).unwrap();
             let reopened = crate::persistence::decode_packed(&bytes).unwrap().project;
             let view = reopened.boards().next().unwrap();
             let [zone] = view.zones() else { panic!("expected one imported zone") };
-            assert_eq!(zone.options.remove_unconnected_islands, expected, "{mode}");
+            assert_eq!(zone.options.remove_unconnected_islands, remove, "{policy}");
+            assert_eq!(zone.options.min_unconnected_island_area_nm2, limit, "{policy}");
+            assert_eq!(zone.options.min_island_area_nm2, 0, "{policy}: connected islands keep their copper");
+            let documents = crate::persistence::encode_documents(reopened).unwrap();
+            let board: serde_json::Value = serde_json::from_slice(&documents[&crate::persistence::test_board_path(&documents)]).unwrap();
+            // Only a set limit needs the newer board header; other policies keep their format.
+            assert_eq!(board["format"] == "pcbcraft-board/73", limit > 0, "{policy}: {}", board["format"]);
+        }
+        for (policy, reason) in [
+            ("(island_removal_mode 2)", "has no island_area_min value"),
+            ("(island_removal_mode 2) (island_area_min -1)", "invalid island_area_min"),
+            ("(island_removal_mode 2) (island_area_min 1 2)", "invalid island_area_min"),
+            ("(island_removal_mode 2) (island_area_min 1000000.000001)", "island area at most 1 m²"),
+            ("(island_removal_mode 2) (island_area_min 1e8)", "invalid island_area_min"),
+        ] {
+            let imported = import(super::super::import(SCHEMATIC, "Zone island policy").unwrap(), &source(policy)).unwrap();
+            let left_out = |note: &str| note.contains("Island policy") && note.contains(reason) && note.contains("zone left out");
+            assert!(imported.report.notes().any(|(note, _)| left_out(note)), "{policy}");
+            assert!(imported.project.boards().next().unwrap().zones().is_empty(), "{policy}");
         }
     }
 

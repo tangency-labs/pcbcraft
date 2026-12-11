@@ -90,6 +90,14 @@ report without changing copper, revision or undo. A stale revision returns `stal
 [Unroute one connection](../pcb/unroute.md#unroute-one-connection) for the
 behavior and other refusal cases.
 
+`pcb.fanout_pads` takes `board`, `expected_revision`, and either `pads` (pad
+addresses) or `footprint` with optional `nets`. It adds a stub and a through via
+from each pad to its net's inner-layer zone in one undo step. `execute` returns
+`revision` and `fanout` with `fanned` rows (via and stub geometry, plus `via_id`
+and `track_ids` once applied) and `refused` rows with a `reason`, even with
+project inspection disabled. `dry_run` and `all_or_nothing` are supported. See
+[Fan out pads to planes](../pcb/fanout.md#fan-out-pads-to-planes).
+
 `pcb.check_design` checks the addressed board without editing it; `execute` returns
 `design_check` with the `rules` used, `violations` (each with a `kind`, `message`,
 representative `at` point and `items`), `counts` per kind and the `total`. `counts` and
@@ -323,6 +331,9 @@ and zoom; `inspect_editor` reports `board.flipped` per view. It changes no proje
 `view.set_layer_visibility` takes `view` and `mode` (`all` or `active`) through the
 same handler as Show all / Isolate active. Isolation reveals the active layer,
 hides the others and cancels unfinished drawing in that view.
+`view.set_dim_inactive_layers` takes `view` and `dim` and uses the same handler as
+**Layers → Dim inactive layers**. It fades copper off the active layer in that view
+only, without changing project revision or undo; `inspect_editor` reports the choice in `board.dim_inactive_layers`.
 `view.set_layer_color` takes `view`, `layer` (a layer UUID) and `color`
 (`#RRGGBB`, or null to reset). It uses the swatch form's handler and shares the
 personal board/layer palette across all views. `inspect_editor` reports effective
@@ -347,7 +358,10 @@ unavailable copper sides before changing anything.
 To start the MCP server from the repository root, run
 `cargo run --locked -p pcbcraft-cli -- mcp`. To connect an MCP client, point it
 at `pcbcraft-cli mcp`. Pass
-`--project path/to/project.json` (or a folder or `.pc`) after `mcp` to start with a saved snapshot. The
+`--project path/to/project.json` (or a folder or `.pc`) after `mcp` to start with a saved snapshot.
+Set `PCBCRAFT_MCP_TIMING=<file>` to record opt-in per-phase call timing as JSON
+Lines, and run `pcbcraft-cli timing-summary <file>` to print the per-run
+summary ([per-phase call timing](../mcp.md#per-phase-call-timing)). The
 headless session is separate from the app window. Send `inspect: false` with
 `execute` to omit inspection and return the revision for ordinary edits.
 Commands that return their own data, such as exports, clipboard queries, library
@@ -390,6 +404,11 @@ An unknown `board_view` is refused with `invalid_params`. Every other field is t
 same for each choice. For a bounded subset of footprints, pads and copper in an area,
 use `pcb.inspect_region`.
 
+The optional `effective_fields: true` adds each schematic symbol's drawn fields
+(sheet position, rotation and justification, including fields at the library
+default); see [schematic symbol fields](../mcp.md). It is off by default, so the
+default reply and its cost stay unchanged.
+
 Board outline geometry is not a footprint field. The board's edge is built from the
 Board Outline paths in `project.boards[].drawings` and `project.boards[].footprint_outline`.
 A path need not be closed: open paths from both lists join into closed contours, so three
@@ -423,7 +442,8 @@ edits writes against what the first one saved.
 The session records the project's documents (or archive bytes) when it opens it.
 If the project changed on disk since then, or since this session last saved it,
 for example because the desktop editor saved it, `file.save` returns `unavailable`
-and leaves the files as they were; use `file.save_as` to keep the session's
+and leaves the files as they were, apart from completing an earlier failed save's
+recovery journal (see below); use `file.save_as` to keep the session's
 edits elsewhere. The session does not hold the project's save lock while it runs:
 it takes the lock only while opening and while each save checks the files and
 publishes them, and fails at once rather than waiting when another writer holds
@@ -433,11 +453,17 @@ the opened one; use `file.save_as`. A session started without `--project` has no
 saved location, so `file.save` returns `unavailable`. `file.save_as` also returns `unavailable` until the session
 has a project, for example after `project.new`.
 
-If a folder save fails after publishing its recovery journal, a retry can replay
-the save and then report `Project folder changed on disk` because the session
-still has its previous baseline. Use `file.save_as` to keep any newer edits, then
-reopen the original folder in an editable session before saving to it again.
-The [shared retry fix is tracked in #1046](https://github.com/tangency-labs/pcbcraft/issues/1046).
+If an in-place folder save fails after publishing its recovery journal,
+`file.save` returns `unavailable`. The next `file.save` in the same session
+recovers any active journal under the save lock and accepts the exact documents
+that write committed, including when it had already completed. It then writes
+any newer edits. A folder whose documents match neither the earlier baseline nor
+that committed write is refused. Recovery runs before this check, so a refused
+retry may still have completed the failed save's journal. A refused save may
+also leave recovery partly completed, with some files already written and the
+journal still active; a later open or save completes it. The check compares only
+the current documents, so a change another program made and then undid is not
+detected.
 
 #### Save a headless copy
 
