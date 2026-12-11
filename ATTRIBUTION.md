@@ -2,11 +2,44 @@
 
 PCBCraft's own code is MIT OR Apache-2.0. This file lists what came from elsewhere. Add to it in the same PR whenever you bring something in: source, revision, license, and what changed.
 
+## Centralized keyboard shortcut registry
+
+The non-UI keymap core in `crates/app/src/keymap.rs` (sparse override model,
+`MAX_KEYS` cap, canonical chord parsing and formatting, Windows AltGr
+normalization, workspace-scoped conflict rules, reserved-key guards, binding
+mutations, and sparse JSON persistence) is ported from
+[SolidCraft](https://github.com/tangency-labs/solidcraft)
+(`crates/ui-egui/src/keymap.rs`) at commit
+`7cfef2ea6af42414ab48dc1e182523439ec364c3` (Copyright (c) 2026 SolidCraft
+contributors, MIT OR Apache-2.0), using the already-pinned `solidcraft-ui-kit`
+`chord_label` formatter (`de3c68956eebed3aa0ac0ba26e91492fa6adaea8`). PCBCraft
+adapts the scopes to `Everywhere`, `Schematic`, `Board`, and `LibraryEditor`,
+supplies its own shortcut catalog and `pcbcraft.shortcuts` storage key, omits
+SolidCraft's CAD keyboard profiles, profile import/export, and interactive
+recorder UI, and copies no `LICENSE-BRAND` artwork or SVGs.
+
 ## Blacksmith sponsorship banner
 
 The README uses the unmodified [Blacksmith sponsorship banner from SolidCraft](https://github.com/tangency-labs/solidcraft/blob/66951921a15d8b184251416b96c3262ae7c2c133/docs/sponsors/blacksmith-ci-powered.png).
 The banner is used to recognize PCBcraft's CI sponsorship. The Blacksmith logo
 and brand remain Blacksmith's.
+
+## Bottom-right frame-rate counter and frame-time details
+
+The bottom-right FPS readout, EWMA smoothing, zero-wake idle repaint discipline,
+pane-avoidance layout (`beside_panes`), 240-frame bar graph and 9-bucket
+frame-time histogram in `crates/chrome/src/frame_rate.rs` are ported from
+[SolidCraft](https://github.com/tangency-labs/solidcraft) at revision
+`7cfef2ea6af42414ab48dc1e182523439ec364c3` (`crates/ui-egui/src/frame_rate.rs`,
+MIT OR Apache-2.0, copyright 2026 SolidCraft contributors), alongside the
+`show_frame_rate` and `frame_rate_details` preference semantics from
+`crates/ui-egui/src/prefs/fields/graphics.rs` and `crates/ui-egui/src/prefs/graphics.rs`.
+PCBCraft adapts the module to `crates/chrome` with explicit workspace, card,
+navigation-bar and telemetry inputs; removes SolidCraft's 3D triangle,
+line-segment, draw-call and scene-build rows; wires Preferences under
+Appearance; and publishes PCBCraft UI automation handles (`viewport:frame_rate`,
+`viewport:frame_details`, `prefs:show_frame_rate`, `prefs:frame_rate_details`).
+No SolidCraft brand assets, icons or dependency pin changes were imported.
 
 ## Planar copper intersections
 
@@ -309,6 +342,29 @@ zoom slots and leaves out the customisable bar and its context menu. The
 plus, a minus or a filled square. The toolkit and look revision was already a
 dependency, so this adds no package.
 
+The theme picker in `crates/chrome/src/theme_picker.rs` (#1035) follows the
+host composition of SolidCraft's Appearance theme browser in
+`crates/ui-egui/src/prefs/theme_picker.rs` and its import handling in
+`crates/ui-egui/src/prefs.rs` (`import_theme`, `remove_theme`) at revision
+`de3c68956eebed3aa0ac0ba26e91492fa6adaea8` (MIT OR Apache-2.0, copyright (c)
+2026 SolidCraft contributors). Kept: cards drawn from each theme's resolved
+tokens, the 20:1 high-contrast mark, revealing the theme in use when the picker
+comes back into view, importing through `theme_files::parse` and `add`, and an
+imported theme's removal handing over to its base. PCBcraft offers System, Dark
+and Light as cards, leaves out the Day/Night slots, filters, carousel, export,
+paste, drop, follow and theme options, and keeps its own canvas and layer
+colours. The built-in theme files and the picker parts come from the pinned
+`solidcraft-look` and `solidcraft-ui-kit`, already dependencies under the
+licence recorded in [the shared UI migration notes](docs/design/shared-ui-migration.md#source-and-licence-record),
+so this adds no package.
+
+The theme-matched PCB canvas schemes in `crates/chrome/src/canvas_scheme_themes.rs`
+(#1074) copy no colours into PCBcraft's source. At first use they read the
+built-in theme files of the pinned `solidcraft-look`
+(`solidcraft_look::themes::BUILTIN`, same revision and licence as above) and map
+named theme colours to canvas items; the scheme names and IDs are the themes'.
+No theme file, palette or other asset is added.
+
 `crates/craft-agents/` recreates SolidCraft's agent chat core from
 `crates/ui-egui/src/agent_chat/` at `c553365a2197a689e749389a6fbf707a38df9b61`
 (MIT OR Apache-2.0, copyright (c) 2026 SolidCraft contributors) until SolidCraft
@@ -446,11 +502,13 @@ the drawing glyph from `assets/icons/ui/design/svg/workspace/ws_drawing.svg`
 at that same revision, rendered with theme colors in `crates/chrome/src/workspace.rs`.
 
 The application bar follows the brand, quick actions and document title in
-PCBcraft Next's `src/desktop/mod.rs` at the revision above. The mark in
-`crates/chrome/src/shell.rs` adapts its original `assets/original/pcbcraft.svg`.
-The desktop icon `crates/app/assets/icon/io.tangencylabs.pcbcraft.svg` and its
-256 px PNG render that same title-bar mark, using its coordinates and the light
-theme's colors.
+PCBcraft Next's `src/desktop/mod.rs` at the revision above. The former title-bar
+mark adapted its original `assets/original/pcbcraft.svg`. The current logo in
+`assets/branding/pcbcraft.svg` is original PCBcraft vector artwork selected by
+@travle1 on December 7, 2026, under MIT OR Apache-2.0. It depicts three rounded
+green/gold boards without traces. The title bar embeds that master; the desktop
+SVG, 256 px PNG and macOS ICNS are generated from it. No external artwork or
+SolidCraft brand mark is included. See [the asset guide](assets/branding/README.md).
 The right-side utilities follow SolidCraft's `toolbar.rs::app_bar`. The File
 popup follows PCBcraft Next's `src/desktop/controls.rs` and `src/desktop/mod.rs`.
 The glyphs in `crates/chrome/src/menu/icons.rs` are simplified,
@@ -1980,6 +2038,19 @@ validation are original PCBcraft work under MIT OR Apache-2.0. No external routi
 implementation, dependency or saved-format change was introduced.
 
 ## Board substrate preview
+
+The saved-model Parts Library preview reuses the existing qualified STEP reader
+and SolidCore display mesher (`solidcore-step` and `solidcore-tess`) at revision
+`f8c2d0d9db0c64e53e885526fed3247143da1c09` (Apache-2.0). It uses the SolidCraft
+camera and GPU viewport at revision `de3c68956eebed3aa0ac0ba26e91492fa6adaea8`
+(MIT OR Apache-2.0).
+The pane-local GPU callback is extracted from PCBcraft's existing board preview;
+asset verification, worker lifecycle and source-frame conversion are original
+PCBcraft work. Header controls use existing Craft chrome buttons and tokens.
+The toolkit has no library-asset loader; that read-only boundary belongs to
+PCBcraft storage. Regression STEP assets are the repository's original,
+script-generated geometry fixtures. No dependency, external model asset,
+EDA implementation source or saved format was added.
 
 The desktop 3D render workspace uses the SolidCraft camera, shaded GPU
 viewport and egui background painter at

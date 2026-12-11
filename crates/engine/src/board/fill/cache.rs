@@ -8,6 +8,14 @@ use std::sync::{
 
 pub(super) type Slot = Arc<OnceLock<Result<Arc<Fill>, String>>>;
 
+/// Derived copper-pour state frozen at one instant so a captured run cannot observe
+/// subsequent live repours, completions or removals on the shared session cache.
+#[derive(Clone, Debug)]
+pub(crate) enum CapturedZoneFill {
+    Disabled,
+    Enabled(Option<Result<Arc<Fill>, String>>),
+}
+
 /// Identity of captured fill work, without retaining material or an obsolete slot.
 #[derive(Clone, Debug)]
 pub(crate) struct SlotStamp {
@@ -22,6 +30,15 @@ pub(in crate::board) struct CheckerFill {
     pub(in crate::board) stamp: Option<SlotStamp>,
     pub(in crate::board) ready: Option<Arc<Fill>>,
     pub(in crate::board) worker: Option<FillJob>,
+}
+
+/// Read-only state of one addressed board's current fill, without calculating or claiming it.
+/// Pending describes the observation only; a worker may still complete the same slot.
+pub(crate) enum Observation {
+    Suppressed,
+    Pending,
+    Failed { stamp: SlotStamp, message: String },
+    Ready { stamp: SlotStamp, fill: Arc<Fill> },
 }
 
 /// Weak allocation identities prevent ABA while allowing old project history to be released.
@@ -118,6 +135,33 @@ impl BoardView<'_> {
         cache.current_result(self.project()).cloned()
     }
 
+    /// Snapshot derived pour state under one lock acquisition for immutable consumers.
+    pub(crate) fn capture_zone_fill(self) -> CapturedZoneFill {
+        let cache = self.project().board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.suppressed {
+            CapturedZoneFill::Disabled
+        } else {
+            CapturedZoneFill::Enabled(cache.matches(self.project()).then(|| cache.slot.get().cloned()).flatten())
+        }
+    }
+
+    /// Observe explicit pour/unfill authority and current fill together, without starting work
+    /// or waiting for a worker. Ready material is stamped only for this exact source slot.
+    pub(crate) fn observe_zone_fill(self) -> (Arc<()>, Observation) {
+        let cache = self.project().board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let observation = if cache.suppressed {
+            Observation::Suppressed
+        } else {
+            match cache.current_result(self.project()) {
+                None => Observation::Pending,
+                Some(Err(message)) => Observation::Failed { stamp: cache.stamp(), message: message.clone() },
+                Some(Ok(fill)) if fill.board == self.target => Observation::Ready { stamp: cache.stamp(), fill: fill.clone() },
+                Some(Ok(_)) => Observation::Failed { stamp: cache.stamp(), message: "Completed fill belongs to a different board.".into() },
+            }
+        };
+        (cache.authority.clone(), observation)
+    }
+
     /// Capture a successful fill and its slot generation together. The generation changes on
     /// repour independently of authored revision, and is scoped to this project's fill cache.
     pub fn completed_zone_fill(self) -> Option<(u64, Arc<Fill>)> {
@@ -201,7 +245,6 @@ impl Session {
         let target = self.open_project()?.resolve_board(params.get("board").and_then(serde_json::Value::as_str))?;
         self.prepare_zone_fill(target, true)
     }
-    /// Inspect current source-derived fill state without waiting, calculating or editing.
     pub fn zone_fill_status(&self, target: BoardTarget) -> Result<serde_json::Value, CommandError> {
         self.zone_fill_report(target).map(|(report, _)| report)
     }
@@ -212,16 +255,15 @@ impl Session {
     pub(super) fn zone_fill_report(&self, target: BoardTarget) -> Result<(serde_json::Value, Option<Arc<Fill>>), CommandError> {
         let project = self.open_project()?;
         let view = project.board_view(target).ok_or_else(|| CommandError::InvalidParams("Unknown board.".into()))?;
-        let (fill, ready) = if !view.zone_fill_enabled() {
-            (serde_json::json!({"state":"unfilled"}), None)
-        } else {
-            match view.filled_zones() {
-                None => (serde_json::json!({"state":"pending"}), None),
-                Some(Err(message)) => (serde_json::json!({"state":"unavailable","message":message}), None),
-                Some(Ok(fill)) => {
-                    let report = serde_json::json!({"state":"ready","zones":fill.zones.iter().map(|z|serde_json::json!({"id":z.id,"net":z.net,"layer":z.layer,"islands":z.islands.len(),"dropped":z.dropped,"removed":z.removed})).collect::<Vec<_>>(),"problems":fill.problems});
-                    (report, Some(fill))
-                }
+        let (_, observation) = view.observe_zone_fill();
+        let (fill, ready) = match observation {
+            Observation::Suppressed => (serde_json::json!({"state":"unfilled"}), None),
+            Observation::Pending => (serde_json::json!({"state":"pending"}), None),
+            Observation::Failed { message, .. } => (serde_json::json!({"state":"unavailable","message":message}), None),
+            Observation::Ready { fill, .. } => {
+                let zones = fill.zones.iter().map(|z| zone_report(z, view.zones().iter().find(|authored| authored.id == z.id))).collect::<Vec<_>>();
+                let report = serde_json::json!({"state":"ready","zones":zones,"problems":fill.problems});
+                (report, Some(fill))
             }
         };
         Ok((serde_json::json!({"revision":self.revision(),"zone_fill":{"board":target,"result":fill}}), ready))
@@ -352,4 +394,21 @@ impl FillJob {
     pub fn take_result(&mut self) -> Result<Option<Arc<Fill>>, String> {
         self.output.take().transpose()
     }
+}
+
+/// One zone's row of a ready fill report: retained island count and removals, plus a
+/// `warnings` list of `{reason, message}` for valid but probably unintended settings of the
+/// authored zone. The list is omitted when empty, so zones without advice report as before.
+fn zone_report(fill: &ZoneFill, authored: Option<&super::super::zones::Zone>) -> serde_json::Value {
+    let mut row = serde_json::json!({"id":fill.id,"net":fill.net,"layer":fill.layer,"islands":fill.islands.len(),"dropped":fill.dropped,"removed":fill.removed});
+    let warnings: Vec<_> = authored
+        .map(|zone| zone.options.warnings())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|warning| serde_json::json!({"reason":warning,"message":warning.message()}))
+        .collect();
+    if !warnings.is_empty() {
+        row["warnings"] = serde_json::json!(warnings);
+    }
+    row
 }

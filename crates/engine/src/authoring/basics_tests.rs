@@ -126,7 +126,7 @@ fn footprint_arrays_and_layered_artwork_roundtrip() {
 fn failed_batches_stale_edits_and_empty_drafts_are_safe() {
     let mut s = Session::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
     let before = s.snapshot();
-    for (columns, step) in [(513, 2_540_000), (3, 50_800_000), (2, 0)] {
+    for (columns, step) in [(513, 2_540_000), (3, 300_000_000), (2, 0)] {
         assert!(
             s.execute(0, Action::Array { objects: vec![1], columns, rows: 1, column_step: p(step, 0), row_step: p(0, 0), numbering: None }).is_err()
         );

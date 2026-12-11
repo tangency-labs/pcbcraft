@@ -475,6 +475,34 @@ fn occupied_drawings_and_zone_outlines_are_reviewed_before_apply() {
     );
 }
 
+/// A zone on several layers is listed with its whole authored layer list when only one of
+/// those layers changes, like a pad's whole copper span (#1062).
+#[test]
+fn multi_layer_zone_review_lists_every_authored_layer() {
+    let mut s = session();
+    for x in [0, 25000000] {
+        edit(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x,"y_nm":0}));
+    }
+    let symbols = s.inspect()["project"]["schematic"]["symbols"].clone();
+    edit(&mut s, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[0]["id"],"terminal":"1"},"to":{"symbol":symbols[1]["id"],"terminal":"1"}}));
+    let (top, inner, anchor) = {
+        let p = s.project().unwrap();
+        let mut stack = p.board_setup().unwrap().copper_stack().map(|layer| layer.layer);
+        let (top, inner) = (stack.next().unwrap(), stack.next().unwrap());
+        (top, inner, p.inspect_net_registry().unwrap()["nets"][0]["anchor"].clone())
+    };
+    let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":1000000,"y_nm":0},{"x_nm":1000000,"y_nm":1000000}]);
+    edit(&mut s, crate::board::zones::ADD_ZONE, json!({"layers":[top, inner],"points":points,"target":{"kind":"derived","anchor":anchor}}));
+    let authored = json!(s.project().unwrap().board.zones[0].layers);
+    let candidate = reduced(&s);
+    let report = preview(&mut s, candidate, false);
+    let objects = report["changes"]["affected_objects"].as_array().unwrap();
+    let zones: Vec<_> = objects.iter().filter(|o| o["kind"] == "zone").collect();
+    assert_eq!(zones.len(), 1);
+    assert_eq!(zones[0]["layers"], authored);
+    assert_eq!(authored.as_array().unwrap().len(), 2);
+}
+
 /// At the authored track limit and 64 copper layers, one complete review stays bounded.
 /// The queued test's wall time includes command-generated fixture construction, not just review.
 #[test]

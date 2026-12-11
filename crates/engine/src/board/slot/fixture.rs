@@ -213,6 +213,53 @@ fn four_shell_slots_keep_geometry_and_ground_through_native_commands() {
     crate::assert_same_content(&after, &session.snapshot().unwrap());
 }
 
+/// Slot-only fragments keep /8 even on an arc board, but cannot transport arcs and slots together.
+#[test]
+fn arc_clipboard_refuses_mixed_slots_without_cutting() {
+    use crate::board::{
+        arc::{ArcTrack, Direction, SET_ARCS},
+        clipboard::CUT,
+        track::tests::copper_layers,
+    };
+    use uuid::Uuid;
+
+    let mut session = placed();
+    let target = view(&session).target;
+    let footprint = view(&session).footprints().next().unwrap().id;
+    let arc = ArcTrack {
+        id: Uuid::from_u128(0xa11c),
+        layer: copper_layers(&session)[0],
+        width_nm: 250_000,
+        center: Point { x_nm: 30_000_000, y_nm: 30_000_000 },
+        start: Point { x_nm: 35_000_000, y_nm: 30_000_000 },
+        end: Point { x_nm: 30_000_000, y_nm: 35_000_000 },
+        direction: Direction::Clockwise,
+    };
+    session.apply(SET_ARCS, &json!({"board":target.board,"arcs":[arc],"expected_revision":session.revision()})).unwrap();
+    let revision = session.revision();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let copied = session.execute(COPY, &json!({"board":target.board,"items":{"footprints":[footprint]},"expected_revision":revision})).unwrap();
+    let text = copied["clipboard"].as_str().unwrap();
+    let envelope: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(envelope["format"], "pcbcraft-clipboard/8");
+    assert_eq!(BoardFragment::from_text(text).unwrap().to_text().unwrap(), text);
+
+    let items = json!({"footprints":[footprint],"arcs":[arc.id]});
+    for command in [COPY, CUT] {
+        let result = session.execute(command, &json!({"board":target.board,"items":items,"expected_revision":revision}));
+        assert!(matches!(result, Err(CommandError::InvalidParams(message)) if message.contains("combining circular copper arcs")));
+        assert_eq!(session.revision(), revision);
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    }
+    for format in ["pcbcraft-clipboard/14", "pcbcraft-clipboard/8"] {
+        let mut mixed = envelope.clone();
+        mixed["format"] = json!(format);
+        mixed["arcs"] = json!([arc]);
+        assert!(matches!(BoardFragment::from_text(&mixed.to_string()),
+            Err(CommandError::InvalidParams(message)) if message.contains("combining circular copper arcs")));
+    }
+}
+
 /// Front and back tracks contacting opposite ends of one shell land join its plated island.
 /// The other shell lands retain the same intended GND without magically becoming routed.
 #[test]

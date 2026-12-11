@@ -12,15 +12,20 @@ mod failure;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod live;
 mod server;
+pub mod timing;
 mod tools;
 
-pub use backend::{Backend, Headless, SAVE, SAVE_AS, Save, SaveAs, SavedProject, WINDOW_NAMESPACES, is_window_command};
+pub use backend::{Backend, Catalog, Headless, SAVE, SAVE_AS, Save, SaveAs, SavedProject, WINDOW_NAMESPACES, is_window_command};
 pub use failure::Failure;
 pub use server::{PROTOCOL_VERSION, SUPPORTED_VERSIONS, Server};
-pub use tools::{call_tool, tool_definitions};
+pub use timing::{TIMING_ENV, TimingSink};
+pub use tools::{MAX_DESCRIBE_COMMANDS, call_tool, tool_definitions};
 
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod net_registry_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod timing_tests;

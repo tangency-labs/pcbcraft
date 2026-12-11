@@ -6,6 +6,7 @@ mod capacity_tests;
 mod designator_tests;
 pub(crate) mod wiring;
 
+pub mod align;
 pub mod fields;
 pub mod overlaps;
 pub mod pins;

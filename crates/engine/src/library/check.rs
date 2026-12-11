@@ -1,7 +1,8 @@
-//! Read-only library checks: typed findings over exactly authored pad occurrences and package maps.
+//! Read-only library checks: typed findings over exactly authored pad occurrences, package maps
+//! and the contacts of symbol units.
 //!
-//! Strict loaders, editors and publication keep refusing every defect reported here. The check
-//! only explains one: it decodes the transported documents structurally, keeps every authored pad
+//! Strict loaders, editors and publication keep refusing every defect that an error rule reports
+//! here. The check only explains one: it decodes the transported documents structurally, keeps every authored pad
 //! in its authored order without deduplication, and reports each defect with its measured count,
 //! limit and basis. It writes no file, changes no project and records no history step.
 mod assignments;
@@ -19,6 +20,7 @@ use crate::{
     board::definition::{FootprintDefinition, RectPad},
     part_authoring::Record,
     persistence::reject_duplicate_json_keys,
+    schematic::{ElectricalType, SymbolDefinition},
 };
 pub use assignments::{PadLabels, TerminalMapping};
 use budget::{Budget, MAX_REPORT_BYTES, MAX_WORK};
@@ -94,6 +96,49 @@ pub struct PackageCapture {
     pub terminals: Arc<[String]>,
 }
 
+/// One pin position in a unit of a transported symbol where terminals that do not belong
+/// together share a contact (`pcbcraft-symbol/7` and later join them electrically).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ContactCapture {
+    pub symbol: Reference,
+    pub unit: String,
+    /// The shared pin position, in nanometers from the symbol origin.
+    pub at_nm: [i64; 2],
+    /// Every terminal at the contact, in native terminal order.
+    pub terminals: Vec<ContactTerminal>,
+    /// How many groups the contact joins; see [`contact_groups`]. Always more than one.
+    pub groups: usize,
+    pub source: CaptureSource,
+}
+
+/// One terminal at a shared contact: its pin number, its name if it has one, and its type.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ContactTerminal {
+    pub terminal: String,
+    pub name: Option<String>,
+    pub electrical_type: ElectricalType,
+}
+
+impl ContactTerminal {
+    /// Order by the terminal's identity, then its declaration, so subjects sort without
+    /// giving electrical types an order of their own.
+    fn key(&self) -> (&str, Option<&str>, &'static str) {
+        (&self.terminal, self.name.as_deref(), self.electrical_type.as_str())
+    }
+}
+
+impl PartialOrd for ContactTerminal {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ContactTerminal {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
 /// An immutable capture of everything one check reads. Its digest binds a report to it.
 /// Construction also completes the raw findings: those that fit the report budget, in report
 /// order, and a count per rule of the rest. Reporting only selects and labels them.
@@ -101,6 +146,7 @@ pub struct PackageCapture {
 pub struct Capture {
     footprints: Vec<FootprintCapture>,
     packages: Vec<PackageCapture>,
+    contacts: Vec<ContactCapture>,
     digest: String,
     findings: Vec<Finding>,
     /// Findings past the listed ones in report order, per rule.
@@ -164,6 +210,10 @@ pub enum RuleId {
     /// A package assigns the same pad number more than once.
     #[serde(rename = "package.pad.repeated")]
     PackagePadRepeated,
+    /// Terminals with different names or different electrical types share one contact of a
+    /// symbol unit, so every net that touches the contact joins them.
+    #[serde(rename = "symbol.contact.mixed")]
+    SymbolContactMixed,
     /// A footprint requires a courtyard, has pads and draws no courtyard outline.
     #[serde(rename = "footprint.courtyard.missing")]
     FootprintCourtyardMissing,
@@ -178,14 +228,16 @@ impl RuleId {
             Self::PackagePadUnaccounted => "package.pad.unaccounted",
             Self::PackagePadNotInFootprint => "package.pad.not_in_footprint",
             Self::PackagePadRepeated => "package.pad.repeated",
+            Self::SymbolContactMixed => "symbol.contact.mixed",
             Self::FootprintCourtyardMissing => "footprint.courtyard.missing",
         }
     }
 
-    /// Repetition rules allow at most one; presence rules require at least one.
+    /// Repetition rules allow at most one; presence rules require at least one. A contact may
+    /// join at most one group of terminals.
     fn limit(self) -> Limit {
         let comparator = match self {
-            Self::PadNumberRepeated | Self::PackagePadRepeated => Comparator::Max,
+            Self::PadNumberRepeated | Self::PackagePadRepeated | Self::SymbolContactMixed => Comparator::Max,
             Self::PackageTerminalUnmapped | Self::PackagePadUnaccounted | Self::PackagePadNotInFootprint | Self::FootprintCourtyardMissing => {
                 Comparator::Min
             }
@@ -203,6 +255,7 @@ impl RuleId {
             Self::PackageTerminalUnmapped | Self::PackagePadUnaccounted | Self::PackagePadNotInFootprint | Self::PackagePadRepeated => {
                 Basis::ProjectRule { doc: "docs/libraries/part-schema.md", section: "Package maps" }
             }
+            Self::SymbolContactMixed => Basis::ProjectRule { doc: "docs/libraries/symbol-schema.md", section: "Identity and ownership" },
         }
     }
 }
@@ -268,15 +321,17 @@ impl Rule {
     }
 }
 
-/// The built-in rules, in report order. The five required errors explain defects that strict
-/// loading and publication refuse; `footprint.courtyard.missing` is a nonblocking warning for
-/// footprints that opt into courtyard checking with `courtyard_required`.
+/// The built-in rules, in report order. Strict loading and publication refuse each defect of the
+/// required errors. A mixed symbol contact loads and publishes, so its rule is an optional warning;
+/// `footprint.courtyard.missing` is an optional warning for footprints that opt into courtyard
+/// checking with `courtyard_required`.
 pub const RULES: &[Rule] = &[
     Rule { id: RuleId::PadNumberRepeated, severity: Severity::Error, stages: ALL_STAGES, required: true },
     Rule { id: RuleId::PackageTerminalUnmapped, severity: Severity::Error, stages: ALL_STAGES, required: true },
     Rule { id: RuleId::PackagePadUnaccounted, severity: Severity::Error, stages: ALL_STAGES, required: true },
     Rule { id: RuleId::PackagePadNotInFootprint, severity: Severity::Error, stages: ALL_STAGES, required: true },
     Rule { id: RuleId::PackagePadRepeated, severity: Severity::Error, stages: ALL_STAGES, required: true },
+    Rule { id: RuleId::SymbolContactMixed, severity: Severity::Warning, stages: ALL_STAGES, required: false },
     Rule { id: RuleId::FootprintCourtyardMissing, severity: Severity::Warning, stages: ALL_STAGES, required: false },
 ];
 
@@ -343,6 +398,7 @@ pub enum Subject {
     Pad { footprint: Reference, number: String, source: CaptureSource },
     Terminal { part: Reference, package: String, terminal: String, source: CaptureSource },
     PackagePad { part: Reference, package: String, number: String, source: CaptureSource },
+    Contact { symbol: Reference, unit: String, at_nm: [i64; 2], terminals: Vec<ContactTerminal>, source: CaptureSource },
 }
 
 /// One authored pad occurrence named by a finding.
@@ -488,6 +544,7 @@ struct Header {
 struct Transported {
     footprints: BTreeMap<Reference, FootprintCapture>,
     symbols: BTreeMap<Reference, Arc<[String]>>,
+    contacts: Vec<ContactCapture>,
     parts: Vec<CapturedPart>,
 }
 
@@ -543,6 +600,8 @@ impl Transported {
                 let reference = Reference { library: library.into(), id: symbol.id.clone(), revision: symbol.revision() };
                 work.reference(&reference)?;
                 let terminals = copy_terminals(symbol.pins().iter().map(|pin| &pin.number), work)?;
+                let source = CaptureSource::Document { path: path.clone() };
+                transported.contacts.extend(mixed_contacts(&reference, &symbol, &source, work)?);
                 if transported.symbols.insert(reference, terminals).is_some() {
                     return Err(malformed("Another document defines the same symbol revision"));
                 }
@@ -590,6 +649,54 @@ fn copy_terminals<'a>(terminals: impl IntoIterator<Item = &'a String>, work: &mu
         copy.push(terminal.clone());
     }
     Ok(copy.into())
+}
+
+/// The contacts of `symbol` that join more than one group of terminals, in unit order and then
+/// by position. Charges every pin and keeps nothing for a contact with one group, such as
+/// several GND `passive` terminals stacked on purpose.
+fn mixed_contacts(
+    reference: &Reference,
+    symbol: &SymbolDefinition,
+    source: &CaptureSource,
+    work: &mut Budget,
+) -> Result<Vec<ContactCapture>, CheckError> {
+    let mut contacts = Vec::new();
+    for unit in symbol.units() {
+        work.text(unit.unit_id())?;
+        let mut positions: BTreeMap<[i64; 2], Vec<&crate::schematic::PinDefinition>> = BTreeMap::new();
+        for pin in unit.pins() {
+            work.charge(64)?;
+            work.text(&pin.number)?;
+            work.text(pin.name.as_deref().unwrap_or_default())?;
+            work.text(pin.electrical_type.as_str())?;
+            positions.entry([pin.offset.x_nm, pin.offset.y_nm]).or_default().push(pin);
+        }
+        for (at_nm, pins) in positions {
+            let groups = contact_groups(pins.iter().map(|pin| (pin.name.as_deref(), pin.electrical_type)));
+            if groups > 1 {
+                let terminals = pins
+                    .iter()
+                    .map(|pin| ContactTerminal { terminal: pin.number.clone(), name: pin.name.clone(), electrical_type: pin.electrical_type })
+                    .collect();
+                contacts.push(ContactCapture {
+                    symbol: reference.clone(),
+                    unit: unit.unit_id().into(),
+                    at_nm,
+                    terminals,
+                    groups,
+                    source: source.clone(),
+                });
+            }
+        }
+    }
+    Ok(contacts)
+}
+
+/// How many groups of terminals one contact joins. Terminals with the same name and the same
+/// electrical type form one group, so different pin numbers alone never make a contact mixed;
+/// unnamed terminals of one type form one group of their own.
+fn contact_groups<'a>(terminals: impl IntoIterator<Item = (Option<&'a str>, ElectricalType)>) -> usize {
+    terminals.into_iter().map(|(name, electrical_type)| (name, electrical_type.as_str())).collect::<BTreeSet<_>>().len()
 }
 
 /// Read the format first, then check identity and pad-number spelling without requiring
@@ -806,7 +913,7 @@ impl Capture {
         work: &mut Budget,
         output: &mut Budget,
     ) -> Result<Self, CheckError> {
-        let Transported { mut footprints, mut symbols, mut parts } = Transported::read(documents, work)?;
+        let Transported { mut footprints, mut symbols, mut contacts, mut parts } = Transported::read(documents, work)?;
         let draft = item.map(|item| draft_footprint(item, work)).transpose()?;
         match record {
             Some(Record::Part(part)) => {
@@ -856,7 +963,8 @@ impl Capture {
         packages.sort_unstable_by(|a, b| (&a.part, &a.package, &a.source).cmp(&(&b.part, &b.package, &b.source)));
         // Evaluation charges each package's traversal of its symbol terminals. Share the
         // terminal list itself, including when it is serialized into the capture digest.
-        let (findings, omitted) = evaluate_with_symbols(&footprints, &packages, Some(&symbols), work, output)?;
+        contacts.sort_by(|a, b| (&a.symbol, &a.unit, a.at_nm, &a.source).cmp(&(&b.symbol, &b.unit, b.at_nm, &b.source)));
+        let (findings, omitted) = evaluate_with_symbols(&footprints, &packages, &contacts, Some(&symbols), work, output)?;
         for package in &mut packages {
             if let Some(symbol) = &package.symbol {
                 work.checkpoint()?;
@@ -864,11 +972,11 @@ impl Capture {
             }
         }
         let mut hash = CaptureHash { sha: Sha256::new(), work: &*work, until_checkpoint: 0 };
-        let encoded = serde_json::to_writer(&mut hash, &(&footprints, &packages));
+        let encoded = serde_json::to_writer(&mut hash, &(&footprints, &packages, &contacts));
         work.checkpoint()?;
         encoded.map_err(|error| CheckError::Malformed { file: "capture".into(), reason: error.to_string() })?;
         let digest = format!("{:x}", hash.sha.finalize());
-        Ok(Self { footprints, packages, digest, findings, omitted })
+        Ok(Self { footprints, packages, contacts, digest, findings, omitted })
     }
 
     /// Captured footprints sorted by exact reference and source.
@@ -878,6 +986,10 @@ impl Capture {
     /// Captured packages sorted by part, package and source.
     pub fn packages(&self) -> &[PackageCapture] {
         &self.packages
+    }
+    /// Mixed contacts of transported symbols, sorted by symbol, unit, position and source.
+    pub fn contacts(&self) -> &[ContactCapture] {
+        &self.contacts
     }
     /// SHA-256 of the canonical capture.
     pub fn digest(&self) -> &str {
@@ -994,15 +1106,17 @@ fn evaluate(
     work: &mut Budget,
     output: &mut Budget,
 ) -> Result<Vec<Finding>, CheckError> {
-    evaluate_with_symbols(footprints, packages, None, work, output).map(|(findings, _)| findings)
+    evaluate_with_symbols(footprints, packages, &[], None, work, output).map(|(findings, _)| findings)
 }
 
 /// Evaluate every built-in rule. With `symbols`, read resolved symbol terminals from it and
-/// charge each package's traversal before checking those terminals. Return the findings that
-/// fit the report budget, in report order, and a count per rule of the rest.
+/// charge each package's traversal before checking those terminals. Each captured contact is one
+/// mixed-contact finding. Return the findings that fit the report budget, in report order, and a
+/// count per rule of the rest.
 fn evaluate_with_symbols(
     footprints: &[FootprintCapture],
     packages: &[PackageCapture],
+    contacts: &[ContactCapture],
     symbols: Option<&BTreeMap<Reference, Arc<[String]>>>,
     work: &mut Budget,
     output: &mut Budget,
@@ -1119,6 +1233,37 @@ fn evaluate_with_symbols(
                 })?;
             }
         }
+    }
+    for contact in contacts {
+        work.checkpoint()?;
+        let terminals = contact
+            .terminals
+            .iter()
+            .map(|terminal| {
+                let name = terminal.name.as_deref().map_or(0, budget::text_cost);
+                [budget::text_cost(&terminal.terminal), name, budget::text_cost(terminal.electrical_type.as_str()), 64]
+                    .into_iter()
+                    .fold(0, usize::saturating_add)
+            })
+            .fold(64, usize::saturating_add);
+        let bytes = Budget::finding_bytes(&contact.symbol, &contact.source, Some(&contact.unit), "", 0).saturating_add(terminals);
+        let key = SubjectKey::Contact {
+            symbol: &contact.symbol,
+            unit: &contact.unit,
+            at_nm: contact.at_nm,
+            terminals: &contact.terminals,
+            source: &contact.source,
+        };
+        listing.offer(RuleId::SymbolContactMixed, key, None, bytes, || {
+            let subject = Subject::Contact {
+                symbol: contact.symbol.clone(),
+                unit: contact.unit.clone(),
+                at_nm: contact.at_nm,
+                terminals: contact.terminals.clone(),
+                source: contact.source.clone(),
+            };
+            Finding::new(RuleId::SymbolContactMixed, subject, contact.groups, Vec::new())
+        })?;
     }
     Ok(listing.finish())
 }
