@@ -9,7 +9,6 @@ use pcbcraft_engine::{
     persistence::encode_documents,
     schematic::Point,
 };
-use std::collections::BTreeSet;
 
 const MM: i64 = 1_000_000;
 /// Centre-to-centre distance of the two 0402 footprints.
@@ -20,22 +19,25 @@ fn p(x_nm: i64, y_nm: i64) -> Point {
     Point { x_nm, y_nm }
 }
 
-/// The persistent net IDs the registry stores. Read from `records`, where `nets::PROMOTE` adds
-/// each ID; the derived `nets` rows need not carry it (the MCP pair test reads them the same way).
-fn net_ids(h: &Harness<'_, PcbApp>) -> BTreeSet<String> {
-    let registry = h.state().session.project().unwrap().inspect_net_registry().unwrap();
-    registry["records"].as_array().unwrap().iter().filter_map(|net| net["id"].as_str().map(str::to_owned)).collect()
-}
-
-/// Promote the net at `anchor` and return its new persistent ID.
-fn promote(h: &mut Harness<'_, PcbApp>, anchor: Value) -> String {
-    let before = net_ids(h);
+/// Promote the net joining both parts' `terminal` pins and return its persistent ID. A
+/// connectivity edit in a project with a board already gives every meaningful net a record
+/// (generated net names), so `nets::PROMOTE` is usually a no-op here; the ID is read from the
+/// registry's `nets` row whose identity anchor is that terminal. Both parts join pin to pin, so
+/// the token alone picks the net.
+fn promote(h: &mut Harness<'_, PcbApp>, symbol: &str, terminal: &str) -> String {
     let revision = h.state().session.revision();
-    h.state_mut().run(nets::PROMOTE, &json!({"anchor":anchor,"expected_revision":revision}));
-    assert_eq!(h.state().message, None, "promote {anchor}");
-    let added: Vec<_> = net_ids(h).difference(&before).cloned().collect();
-    assert_eq!(added.len(), 1, "{added:?}");
-    added[0].clone()
+    h.state_mut().run(nets::PROMOTE, &json!({"anchor":{"symbol":symbol,"terminal":terminal},"expected_revision":revision}));
+    assert_eq!(h.state().message, None, "promote terminal {terminal}");
+    let registry = h.state().session.project().unwrap().inspect_net_registry().unwrap();
+    let ids: Vec<_> = registry["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|net| net["anchor"]["kind"] == "terminal" && net["anchor"]["terminal"] == terminal)
+        .map(|net| net["id"].as_str().expect("the promoted net has a persistent ID").to_owned())
+        .collect();
+    assert_eq!(ids.len(), 1, "one net for terminal {terminal}: {registry}");
+    ids[0].clone()
 }
 
 /// Two 0402 resistors 10.16 mm apart on Top copper, opened in PCB Layout. Terminal 1 joins pad 2
@@ -73,8 +75,9 @@ fn pair_board<'a>(pair: bool) -> Harness<'a, PcbApp> {
     let revision = h.state().session.revision();
     h.state_mut().run(INITIALIZE_BASELINE, &json!({"expected_revision":revision}));
     assert_eq!(h.state().message, None);
-    let positive = promote(&mut h, json!({"symbol":symbols[0],"terminal":"1"}));
-    let negative = promote(&mut h, json!({"symbol":symbols[0],"terminal":"2"}));
+    let positive = promote(&mut h, &symbols[0], "1");
+    let negative = promote(&mut h, &symbols[0], "2");
+    assert_ne!(positive, negative);
     if pair {
         let revision = h.state().session.revision();
         let id = nets::new_pair_id().unwrap();
