@@ -489,6 +489,7 @@ impl Generation {
     /// Layers and nets are offered directly; a saved default only prefills the selection. This
     /// shortcut creates zones on layers without authored zones and can confirm an exact match
     /// without editing. It does not consume setup drafts.
+    #[allow(clippy::too_many_arguments)]
     fn show(
         &mut self,
         ui: &mut Ui,

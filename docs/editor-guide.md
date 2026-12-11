@@ -1445,6 +1445,23 @@ width into one segment per run, in one undo step. Two segments join only at an
 end where no other track ends and no via or pad touches, so junctions and
 connections stay where they are; locked segments are left alone.
 
+When re-routing an existing connection through `pcb.add_tracks`, passing
+`remove_loops: true` deletes the redundant old segments (and any now-redundant
+internal vias, reporting any removed authored teardrops in `removed_teardrops`)
+of the cycle closed by the new route in the same undo step, leaving pad
+connectivity and copper outside the cycle unchanged; a ring that already had two
+old paths keeps both. Loop removal keeps and reports old paths that are wider
+than the new route, contain locked copper, or contain an internal via with an
+explicit net assignment (including board-local net assignments) or a test-point
+mark, or a segment whose board-local net no pad, via or new copper on the same
+island also carries (every such old segment is kept, so the island never loses
+that net), or copper that touches a copper pour of the same net (or of a net
+that cannot be confirmed), since the pour may connect it to other pads. Locked
+copper is reported in place of the wider-path reason when a path has both.
+Previewing loop removals without changing the board requires both
+`remove_loops: true` and `dry_run: true`, with `replacements` and `via_moves`
+omitted.
+
 The **Tracks** and **Vias**
 selection filters turn picking of each off, by click, drag, U or box, and drop that kind
 from the current selection. Tracks stay on their layer, so a back-side track does

@@ -4752,6 +4752,77 @@ fn merging_tracks_over_mcp_returns_the_diff() {
     assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
 }
 
+/// Re-routing with `remove_loops` over MCP returns the loop-removal diff for both dry runs and
+/// applied edits, removes the old redundant segments in the same undo step, and restores them
+/// on one `edit.undo`.
+#[test]
+fn rerouting_with_loop_removal_over_mcp_returns_the_diff() {
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":setup.revision()})).unwrap();
+    let board = setup.project().unwrap().board_target().unwrap();
+    let layer = setup
+        .project()
+        .unwrap()
+        .board_view(board)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+        .unwrap()
+        .id;
+    let old_points = json!([{"x_nm":0,"y_nm":0},{"x_nm":0,"y_nm":5_000_000},{"x_nm":10_000_000,"y_nm":5_000_000},{"x_nm":10_000_000,"y_nm":0}]);
+    setup
+        .apply(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"board":board.board,"layer":layer,"width_nm":250_000,"points":old_points,"expected_revision":setup.revision()}),
+        )
+        .unwrap();
+    let old_tracks: Vec<_> = setup.project().unwrap().board_view(board).unwrap().tracks().iter().map(|track| track.id).collect();
+    assert_eq!(old_tracks.len(), 3);
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let new_points = json!([{"x_nm":0,"y_nm":0},{"x_nm":0,"y_nm":-5_000_000},{"x_nm":10_000_000,"y_nm":-5_000_000},{"x_nm":10_000_000,"y_nm":0}]);
+    let mut params = json!({
+        "board": board.board,
+        "layer": layer,
+        "width_nm": 250_000,
+        "points": new_points,
+        "remove_loops": true,
+        "dry_run": true,
+        "expected_revision": before["revision"],
+    });
+    let preview = call(&mut server, "execute", json!({"command":pcbcraft_engine::ADD_TRACKS,"params":params}));
+    assert_ne!(preview["isError"], true, "{preview}");
+    let preview = body(&preview);
+    assert_eq!(preview["revision"], before["revision"]);
+    assert_eq!(preview["loop_removal"]["dry_run"], true);
+    assert_eq!(preview["loop_removal"]["changed"], true);
+    assert_eq!(preview["loop_removal"]["removed_tracks"], json!(old_tracks));
+    assert!(preview.get("track_ids").is_none() && preview.get("via_ids").is_none() && preview.get("replacement_track_ids").is_none(), "{preview}");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+
+    params["dry_run"] = json!(false);
+    let applied = call(&mut server, "execute", json!({"command":pcbcraft_engine::ADD_TRACKS,"params":params}));
+    assert_ne!(applied["isError"], true, "{applied}");
+    let applied = body(&applied);
+    assert_eq!(applied["loop_removal"]["dry_run"], false);
+    assert_eq!(applied["loop_removal"]["changed"], true);
+    assert_eq!(applied["loop_removal"]["removed_tracks"], json!(old_tracks));
+    let mut created_tracks: Vec<_> = applied["track_ids"].as_array().unwrap().iter().map(|id| id.as_str().unwrap()).collect();
+    assert_eq!(created_tracks.len(), 3);
+    created_tracks.sort_unstable();
+    assert_eq!(json!(created_tracks), applied["loop_removal"]["added_tracks"]);
+    assert_eq!(applied["via_ids"], json!([]));
+    assert_eq!(applied["replacement_track_ids"], json!([]));
+    let after = body(&call(&mut server, "inspect_project", json!({})));
+    assert_eq!(after["revision"], applied["revision"]);
+    assert_eq!(after["project"]["boards"][0]["tracks"].as_array().unwrap().len(), 3);
+
+    let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
+    assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
+}
+
 /// Headless and live dispatch both list `pcb.replace_track_path` and answer it with the same
 /// removed/added report when inspection is suppressed; one Undo restores the original run.
 #[cfg(not(target_arch = "wasm32"))]

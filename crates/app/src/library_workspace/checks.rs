@@ -173,7 +173,7 @@ fn finding_text(finding: &Value) -> String {
     };
     let text = |field| subject[field].as_str().unwrap_or_default();
     let target = if subject["footprint"].is_object() {
-        format!("{} · pad {}", identity("footprint"), text("number"))
+        subject["number"].as_str().map_or_else(|| identity("footprint"), |number| format!("{} · pad {number}", identity("footprint")))
     } else if subject["symbol"].is_object() {
         let terminals: Vec<_> = subject["terminals"]
             .as_array()
@@ -389,5 +389,26 @@ mod tests {
         let notice = omitted_notice(rows.len(), omitted).unwrap();
         assert!(notice.contains(&format!("first {}", rows.len())) && notice.contains(&format!("{omitted} more")), "{notice}");
         assert_eq!(omitted_notice(3, 0), None);
+    }
+
+    /// Footprint-level findings (such as `footprint.courtyard.missing`) format cleanly without a
+    /// blank pad suffix.
+    #[test]
+    fn finding_text_formats_footprint_level_courtyard_finding() {
+        use serde_json::json;
+
+        let finding = json!({
+            "rule": "footprint.courtyard.missing",
+            "severity": "warning",
+            "subject": {
+                "kind": "footprint",
+                "footprint": {"library": "acme", "id": "r0603", "revision": 1},
+                "source": {"kind": "document", "path": "footprints/r0603.json"}
+            },
+            "occurrences": [],
+            "measured": {"value": 0, "unit": "count"},
+            "limit": {"value": 1, "unit": "count", "comparator": "min"}
+        });
+        assert_eq!(finding_text(&finding), "warning · footprint.courtyard.missing: acme/r0603 r1 (count 0, min 1)");
     }
 }

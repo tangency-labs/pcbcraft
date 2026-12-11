@@ -96,8 +96,9 @@ moves, locks and DRC are unchanged.
 ## Storage
 
 A board where a dimension stores a slanted edge saves as `pcbcraft-board/87`,
-even when it also has a driving dimension, drawing arcs, reference intent or exact
-lineage. Without a slanted edge, drawing arcs save as `pcbcraft-board/85`, then
+even when it also has a driving dimension, via stitch groups, drawing arcs,
+reference intent or exact lineage. Without a slanted edge, via stitch groups save
+as `pcbcraft-board/86`, then drawing arcs as `pcbcraft-board/85`, then
 reference intent as `pcbcraft-board/83` (or `pcbcraft-board/84` with exact
 lineage), ahead of the driving formats. Otherwise a board with a driving dimension
 saves as board format `pcbcraft-board/80`, or `pcbcraft-board/82` when a zone

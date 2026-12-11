@@ -1907,10 +1907,12 @@ fn a_eco_compat_exact_base_command_contracts() {
                 );
             }
             crate::library::check::CHECK => {
-                // The optional mixed-contact warning (#968) adds one severity override. Only that
-                // rule is removed, so any other change to the check's contract still shows as drift.
+                // The optional mixed-contact warning (#968) adds one severity override. Only the
+                // new rules are removed, so any other change to the check's contract still shows as drift.
                 let severity = props["severity"]["properties"].as_object_mut().unwrap();
                 assert!(severity.remove("symbol.contact.mixed").is_some());
+                // The optional missing-courtyard warning adds one more override the same way.
+                assert!(severity.remove("footprint.courtyard.missing").is_some());
             }
             update::PREVIEW_UPDATE => {
                 assert!(props.remove("remap_choices").is_some());
@@ -1918,6 +1920,10 @@ fn a_eco_compat_exact_base_command_contracts() {
             update::APPLY_UPDATE => {
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
+            }
+            board::track::ADD_TRACKS => {
+                assert!(props.remove("remove_loops").is_some());
+                assert!(props.remove("dry_run").is_some());
             }
             board::clipboard::COPY | board::clipboard::CUT | board::clipboard::DELETE | board::movement::MOVE_ITEMS => {
                 assert!(props["items"]["properties"].as_object_mut().unwrap().remove("arcs").is_some());

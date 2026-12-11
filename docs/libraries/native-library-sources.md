@@ -486,12 +486,13 @@ validate those files; use `library.load_source` to validate the whole source.
 
 Every footprint format this build reads is accepted, including footprints with
 plated slots, opposite-side copper (`pcbcraft-footprint/8`), per-layer pad
-stacks (`pcbcraft-footprint/9`), polygon pads (`pcbcraft-footprint/10`) and assembly label settings
-(`pcbcraft-footprint/21`). Format `pcbcraft-footprint/7` and later accept
+stacks (`pcbcraft-footprint/9`), polygon pads (`pcbcraft-footprint/10`), assembly label settings
+(`pcbcraft-footprint/21`) and courtyard height metadata (`pcbcraft-footprint/22`). Format `pcbcraft-footprint/7` and later accept
 any supported mix of holes and optional orientation metadata;
 `pcbcraft-footprint/6` refuses orientation metadata, formats 8 and 9 must
-match their authored pad-stack fields, and only `pcbcraft-footprint/21`
-accepts `assembly_label` (with optional per-layer pad stacks). An older format
+match their authored pad-stack fields, only `pcbcraft-footprint/21` and `pcbcraft-footprint/22`
+accept `assembly_label` (with optional per-layer pad stacks), and only `pcbcraft-footprint/22`
+accepts courtyard height bands and `courtyard_required`. An older format
 must match the authored holes. Part documents and
 drafts must meet the [native format requirements](part-schema.md#native-format-requirements),
 including the format-specific rules for symbols, ratings and descriptive metadata.
@@ -561,7 +562,7 @@ The result has `capture_digest`, the SHA-256 of the canonical capture, the
 number of findings of each rule that ran. A report with no findings, listed or
 omitted, is clean. Findings are sorted by rule and exact
 identity, independent of document or authored order. Each finding has `rule`, its `severity` in this run, a
-`subject` (`kind` is `pad`, `terminal`, `package_pad` or `contact`, with its exact
+`subject` (`kind` is `footprint`, `pad`, `terminal`, `package_pad` or `contact`, with its exact
 footprint, part or symbol reference and a `source` whose `kind` is `document` with its
 `path`, `draft` or `catalog`; a `contact` also has the symbol `unit`, the shared
 position `at_nm` and the `terminals` there, each with its pin number `terminal`, its
@@ -577,12 +578,14 @@ the authored pad `occurrences` it involves (`index` and 1-based `ordinal`), the
 | `package.pad.not_in_footprint` | A package names a pad number its footprint does not have. |
 | `package.pad.repeated` | A package assigns the same pad number more than once. |
 | `symbol.contact.mixed` | Terminals share one pin position in a unit of a transported symbol (`pcbcraft-symbol/7` and later) but do not belong together: they have different names or different electrical types, for example a `power_out` with a `power_in`. The measured count is the number of groups the contact joins. Terminals with the same name and electrical type form one group and stay silent whatever their pin numbers, such as GND pins 1, 2 and 3; unnamed terminals of one type form one group of their own. |
+| `footprint.courtyard.missing` | A footprint with `courtyard_required: true` and at least one pad draws no courtyard outline. |
 
 Every rule has a severity (`error`, `warning` or `info`), the stages it runs at
 (`edit`, `publish` and `place`) and whether it is required. Every rule runs at
 every stage. The five footprint and package rules are required errors.
 `symbol.contact.mixed` is an optional warning, because such a symbol loads and
-publishes; symbols resolved only from the loaded catalog are not checked for it. The optional `stage` parameter
+publishes; symbols resolved only from the loaded catalog are not checked for it.
+`footprint.courtyard.missing` is also an optional warning. The optional `stage` parameter
 (default `edit`) runs only the rules for that stage. `blocks_publish` is true
 when a finding is an error from a rule that also runs at `publish`.
 
@@ -590,7 +593,7 @@ The optional `severity` parameter maps rule IDs to a severity for this run, for
 example `{"package.pad.repeated": "warning"}`. Discovery lists each registered
 rule and its allowed override values. An unknown rule or `info` for a required
 rule returns `invalid_params`. The five required rules accept `error` or
-`warning`, and `symbol.contact.mixed` also accepts `info`. Overrides change only the report, never the capture digest,
+`warning`; `symbol.contact.mixed` and `footprint.courtyard.missing` also accept `info`. Overrides change only the report, never the capture digest,
 loading or publication. An override applies to every finding of the rule in that run;
 a single intentional contact cannot be acknowledged on its own yet. Rules are registered by ID; user-written rules are not
 supported yet.

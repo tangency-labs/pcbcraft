@@ -14,7 +14,7 @@ use crate::timing::elapsed_ns;
 use crate::{
     Failure,
     backend::{Backend, Catalog, headless_only_refusal, is_window_command, needs_live_editor},
-    compact::{COMPACT_LIST_BUDGET, compact_list_commands},
+    compact::{COMPACT_LIST_BUDGET, compact_list_admitted},
     timing::PhaseDetails,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -200,10 +200,10 @@ pub(crate) fn brief(command: &Value) -> Value {
 }
 
 /// Mark a descriptor the session refuses with `"allowed": false`, the answer `execute` gives
-/// as `out_of_scope`, using the engine's own admission check. Admitted commands stay unchanged,
+/// as `out_of_scope`, using the backend's admission check. Admitted commands stay unchanged,
 /// as does every command when the backend attests no scope, as a live editor does not.
-pub(crate) fn mark_refused(command: &mut Value, scope: Option<SessionScope>) {
-    let refused = scope.zip(command["id"].as_str()).is_some_and(|(scope, id)| !scope.admits(id));
+pub(crate) fn mark_refused(command: &mut Value, admits: &dyn Fn(&str) -> bool) {
+    let refused = command["id"].as_str().is_some_and(|id| !admits(id));
     if refused {
         command["allowed"] = Value::Bool(false);
     }
@@ -265,7 +265,7 @@ fn described(backend: &dyn Backend, id: &str, catalog: Result<Arc<Catalog>, Fail
         Some(command) => Ok(match backend.scope() {
             Some(scope) => {
                 let mut command = command.clone();
-                mark_refused(&mut command, Some(scope));
+                mark_refused(&mut command, &|id| backend.admits_command(id));
                 let about = json!({"scope":scope.as_str()});
                 json!({
                     "content": [{"type":"text","text":command.to_string()}, {"type":"text","text":about.to_string()}],
@@ -300,7 +300,7 @@ fn describe_commands(backend: &mut dyn Backend, args: &Value, recorder: &mut Rec
             .map(|id| match catalog.get(id) {
                 Some(command) => {
                     let mut command = command.clone();
-                    mark_refused(&mut command, scope);
+                    mark_refused(&mut command, &|id| backend.admits_command(id));
                     command
                 }
                 None => json!({"id": id, "error": missing_command(&*backend, id).to_json()}),
@@ -337,18 +337,18 @@ fn screenshot(mut result: Value, warnings: Vec<Value>) -> Value {
     json!({"content": [{"type": "image", "data": data, "mimeType": mime}, {"type": "text", "text": result.to_string()}], "structuredContent": result})
 }
 
-/// Run `execute` on the backend. A screenshot becomes image content. Otherwise the first text
-/// part is the command's result. A warned success appends `{"warnings": [...]}` as a second
-/// text part and returns `{"result": ..., "warnings": [...]}` as the structured result, so a
-/// client that reads only `structuredContent` still sees the result (#860); a success without
-/// warnings is text only. A failure is a coded tool error.
+/// Run `execute` on the backend. A screenshot or headless 3D snapshot becomes image content.
+/// Otherwise the first text part is the command's result. A warned success appends
+/// `{"warnings": [...]}` as a second text part and returns `{"result": ..., "warnings": [...]}`
+/// as the structured result, so a client that reads only `structuredContent` still sees the
+/// result (#860); a success without warnings is text only. A failure is a coded tool error.
 fn execute(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorder<'_>) -> Value {
     let (request, picture) = measure(recorder, check_args_slot, || {
         let mut request = json!({"command": args["command"], "params": args["params"], "inspect": args["inspect"]});
         if let Some(version) = args.get("version") {
             request["version"] = version.clone();
         }
-        (request, args["command"] == "ui.screenshot")
+        (request, matches!(args["command"].as_str(), Some("ui.screenshot" | "pcb.render_snapshot")))
     });
     let executed = on_backend(backend, recorder, |backend| backend.execute(request));
     measure(recorder, serialize_slot, || match executed {
@@ -366,7 +366,7 @@ fn execute(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorder<'_>)
 /// Skip an unchanged catalog fetch only for unfiltered requests. Filtered searches always
 /// return ranked results because the catalog revision does not cover search ranking. An
 /// unfiltered compact request (`detail: false`) lists the catalog in usage-ranked tiers within
-/// [`COMPACT_LIST_BUDGET`] ([`compact_list_commands`]).
+/// [`COMPACT_LIST_BUDGET`] ([`crate::compact::compact_list_commands`]).
 fn list_commands(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorder<'_>) -> Value {
     let catalog = match read_catalog(backend, recorder) {
         Ok(catalog) => catalog,
@@ -380,9 +380,9 @@ fn list_commands(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorde
         }
         if !filtered && args["detail"] == false {
             let allowed_only = args["allowed_only"].as_bool().unwrap_or(false);
-            return compact_list_commands(&catalog, scope, allowed_only, COMPACT_LIST_BUDGET);
+            return compact_list_admitted(&catalog, scope, &|id| backend.admits_command(id), allowed_only, COMPACT_LIST_BUDGET);
         }
-        let listed = listed_commands(catalog.commands(), args, scope);
+        let listed = listed_commands(catalog.commands(), args, &*backend);
         listing(Value::Array(listed), &catalog, scope)
     })
 }
@@ -470,16 +470,16 @@ fn read_catalog(backend: &mut dyn Backend, _recorder: &mut Recorder<'_>) -> Resu
 }
 
 /// The commands `list_commands` lists. Unfiltered detailed calls preserve catalog order (an
-/// unfiltered compact call goes to [`compact_list_commands`] instead); non-empty `filter` queries use the shared ranked keyword/synonym search core
+/// unfiltered compact call goes to [`crate::compact::compact_list_commands`] instead); non-empty `filter` queries use the shared ranked keyword/synonym search core
 /// and keep its ranked order in both modes. With `detail` true or omitted they expand at most
 /// [`TOP_SEARCH_DETAIL_LIMIT`] top hits (after `allowed_only` filtering) with full summaries and
 /// parameter schemas so callers can invoke a discovered command in one round trip; with `detail`
 /// false every hit stays compact, as tier 1 of the unfiltered compact list does.
-fn listed_commands(all: &[Value], args: &Value, scope: Option<SessionScope>) -> Vec<Value> {
+fn listed_commands(all: &[Value], args: &Value, backend: &dyn Backend) -> Vec<Value> {
     let query = args["filter"].as_str().map(str::trim).filter(|q| !q.is_empty());
     let detail = args["detail"].as_bool().unwrap_or(true);
     let allowed_only = args["allowed_only"].as_bool().unwrap_or(false);
-    let admitted = |command: &Value| !allowed_only || !scope.zip(command["id"].as_str()).is_some_and(|(s, id)| !s.admits(id));
+    let admitted = |command: &Value| !allowed_only || command["id"].as_str().is_none_or(|id| backend.admits_command(id));
 
     if let Some(query) = query {
         search_descriptors(all, query)
@@ -489,7 +489,7 @@ fn listed_commands(all: &[Value], args: &Value, scope: Option<SessionScope>) -> 
             .enumerate()
             .map(|(rank, command)| {
                 let mut command = if detail && rank < TOP_SEARCH_DETAIL_LIMIT { command.clone() } else { brief(command) };
-                mark_refused(&mut command, scope);
+                mark_refused(&mut command, &|id| backend.admits_command(id));
                 command
             })
             .collect()
@@ -498,7 +498,7 @@ fn listed_commands(all: &[Value], args: &Value, scope: Option<SessionScope>) -> 
             .filter(|command| admitted(command))
             .map(|command| {
                 let mut command = command.clone();
-                mark_refused(&mut command, scope);
+                mark_refused(&mut command, &|id| backend.admits_command(id));
                 command
             })
             .collect()
