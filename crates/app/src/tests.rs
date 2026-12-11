@@ -2078,6 +2078,7 @@ fn dragging_a_symbol_preserves_connectivity_and_is_one_undo_step() {
 #[cfg(not(target_arch = "wasm32"))]
 mod live_mcp {
     mod catalog_cache;
+    mod compact_list;
     mod coordinate_properties;
     mod describe_commands;
     mod file_commands;
@@ -2165,15 +2166,26 @@ mod live_mcp {
         click(&mut harness, "Close");
 
         let connection = (port, token);
-        // Give the full compact catalog room to grow during development. The 50,000-character
-        // client cutoff described in #636 is a separate compatibility concern.
+        // The whole live catalog, the largest one, stays readable by agents whose clients move a
+        // text result over 50,000 characters to a file they cannot open (#636): the compact list
+        // is generated to 40,000 characters (`COMPACT_LIST_BUDGET`), which leaves room for the
+        // JSON escaping of the reply (a backslash per quote) under 50,000 however many commands
+        // there are, and lists every command or counts it in a folded namespace line.
         let listed = tool(&mut harness, connection, "list_commands", json!({"detail": false}));
         let size: usize = listed["content"].as_array().unwrap().iter().map(|part| part["text"].as_str().unwrap().chars().count()).sum();
-        assert!(size < 70_000, "compact list_commands without a filter returned {size} characters");
-        let commands = payload(listed);
-        let ids: Vec<&str> = commands.as_array().unwrap().iter().filter_map(|command| command["id"].as_str()).collect();
+        assert!(size <= 40_000, "compact list_commands without a filter returned {size} characters");
+        assert_eq!(pcbcraft_mcp::COMPACT_LIST_BUDGET, 40_000);
+        let escaped: usize = listed["content"].as_array().unwrap().iter().map(|part| part["text"].to_string().chars().count()).sum();
+        assert!(escaped < 50_000, "compact list_commands without a filter is {escaped} characters JSON-escaped");
+        let compact = payload(listed);
+        let listed_ids = compact.as_array().unwrap().iter().filter(|command| command.get("id").is_some()).count();
+        let folded: u64 = compact.as_array().unwrap().iter().filter_map(|line| line["more"].as_u64()).sum();
         let live_engine = pcbcraft_engine::catalog().iter().filter(|command| !pcbcraft_engine::headless_only(command.id)).count();
-        assert_eq!(ids.len(), live_engine + window_commands::window_catalog().len() + crate::ui_automation::catalog().len());
+        let live = live_engine + window_commands::window_catalog().len() + crate::ui_automation::catalog().len();
+        assert_eq!(listed_ids + usize::try_from(folded).unwrap(), live);
+        let commands = payload(tool(&mut harness, connection, "list_commands", json!({})));
+        let ids: Vec<&str> = commands.as_array().unwrap().iter().filter_map(|command| command["id"].as_str()).collect();
+        assert_eq!(ids.len(), live);
         assert!(!ids.contains(&pcbcraft_engine::kicad_import::IMPORT));
         for id in [
             MOVE_SYMBOL,

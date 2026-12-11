@@ -28,7 +28,10 @@ and unrelated panes should be left alone. This is guidance for the agent;
 the editor does not automatically move the camera when an agent edits.
 
 When discovering commands, browse the catalog with `list_commands`
-(`{"detail": false}`) and use `describe_commands` (`{"commands": [...]}`) when
+(`{"detail": false}`), which stays within 40,000 characters by listing the most
+used commands with their opening summary sentences, less common ones by title,
+and folding the rest into lines such as `"12 more pcb commands: use search"`
+that a `filter` search reaches, and use `describe_commands` (`{"commands": [...]}`) when
 inspecting multiple commands so their full descriptors are fetched in one round
 trip (up to 64 IDs per call; keep batches small — around 8–10 commands, or fewer
 for large schemas — in clients that cap tool output, such as the built-in API

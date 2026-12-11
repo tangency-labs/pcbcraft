@@ -1006,14 +1006,15 @@ impl PcbApp {
         );
         self.apply_utilities(&ctx, picked);
         // Like the project workspaces, Assistant focus withholds editing keys but not Preferences.
-        if enabled && !ctx.egui_wants_keyboard_input() && self.keymap.consume_ignoring(&ctx, crate::keymap::FILE_PREFERENCES, &inactive) {
+        let shortcut_focus = || !ctx.egui_wants_keyboard_input() || pcbcraft_chrome::workspace::browser_has_keyboard_focus(&ctx);
+        if enabled && shortcut_focus() && self.keymap.consume_ignoring(&ctx, crate::keymap::FILE_PREFERENCES, &inactive) {
             self.open_preferences();
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if enabled && !ctx.egui_wants_keyboard_input() && self.keymap.consume_ignoring(&ctx, crate::keymap::FILE_COMMAND_SEARCH, &inactive) {
+        if enabled && shortcut_focus() && self.keymap.consume_ignoring(&ctx, crate::keymap::FILE_COMMAND_SEARCH, &inactive) {
             self.open_command_search(&ctx);
         }
-        if enabled && !assistant_keys && !ctx.egui_wants_keyboard_input() {
+        if enabled && !assistant_keys && shortcut_focus() {
             // Preserve #418's Shift+Save Publish alias: Save As, Open and the other actions these
             // editors never dispatch are ignored, so extra Shift on FILE_SAVE's chord still reaches
             // Publish unless an action active here is bound to it.
