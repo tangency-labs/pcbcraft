@@ -248,7 +248,9 @@ the source board; a foreign destination refuses the whole paste. See
 [via net assignments](../pcb/via-net-assignments.md).
 No board clipboard format carries [via protection](../pcb/via-protection.md):
 copies follow the destination's board default, and text that names one is refused.
-Cut refuses a via with its own protection rather than discard it.
+Cut refuses a via with its own protection rather than discard it. Board
+clipboard text never carries a via's [stitch group](../pcb/stitch-groups.md):
+Copy leaves it behind, and Cut refuses a grouped via.
 
 Placed-footprint flags are separate storage metadata. Copy, Cut and Duplicate
 refuse a selection containing an active footprint lock, and Paste refuses

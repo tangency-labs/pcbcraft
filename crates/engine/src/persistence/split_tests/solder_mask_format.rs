@@ -3,7 +3,7 @@
 use super::*;
 use crate::persistence::documents::{
     COMBINED_ISLAND_AREA_BOARD_FORMAT, CURVED_DRAWING_BOARD_FORMAT, MATCHING_MULTI_LAYER_BOARD_FORMAT, MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT,
-    SOLDER_MASK_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT,
+    SOLDER_MASK_BOARD_FORMAT, STITCH_GROUP_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT,
 };
 use crate::{INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP, SET_VIA_PROTECTION};
 
@@ -101,10 +101,10 @@ fn earlier_headers_with_solder_mask_entries_open_and_save_as_format_72() {
     let unmasked = with_board_header(&documents(&board_session()), CURRENT_BOARD_FORMAT, SOLDER_MASK_BOARD_FORMAT);
     assert!(decode_documents(&unmasked).unwrap_err().contains("format 72 requires a front or back solder mask entry"));
     assert!(decode_documents(&with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/43")).unwrap_err().contains("solder mask"));
-    // Format 83 is the reference-intent header, so the newer-release probe sits above the
-    // reader ceiling at 85.
-    let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/86");
-    assert_eq!(decode_documents(&newer_header).unwrap_err(), newer(&path, "pcbcraft-board/86", CURVED_DRAWING_BOARD_FORMAT));
+    // Format 86 is the stitch-group header above the curved-drawing header 85, so the
+    // newer-release probe uses 87, above the reader ceiling at 86.
+    let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/87");
+    assert_eq!(decode_documents(&newer_header).unwrap_err(), newer(&path, "pcbcraft-board/87", STITCH_GROUP_BOARD_FORMAT));
 }
 
 /// Mask entries combine with via protection under format 72 and round-trip both. A board saved

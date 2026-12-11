@@ -321,7 +321,8 @@ edges), so an older build reports the board as
 saved by a newer release instead of failing on an unknown field. After both
 entries are cleared, the remaining board content selects the format: a board
 with a curved drawing stays at `pcbcraft-board/85`, and one without returns to
-the format its other records need. Embedded material
+the format its other records need. A board that also has
+[via stitch groups](stitch-groups.md) saves as `pcbcraft-board/86`. Embedded material
 definitions resolve without the source library. Each material revision and
 dielectric gap has a stable record line, with ordered plies nested within
 their gap. Unknown fields, unresolved pins and duplicate JSON keys fail
