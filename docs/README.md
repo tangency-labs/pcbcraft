@@ -59,6 +59,7 @@ before treating an older plan as implemented behavior.
 | Connect pads to inner-layer planes | [Fan out pads to planes](pcb/fanout.md#fan-out-pads-to-planes) |
 | Space footprints or protect placed copper | [Set-pitch distribution](pcb/set-pitch-distribution.md) · [PCB locks](pcb/locks.md) |
 | Align footprints to one that stays fixed | [Align to a reference footprint](pcb/align-to-reference-footprint.md) |
+| Place a footprint by a dimension's value | [Placement dimensions](pcb/placement-dimensions.md) |
 | Find copies of a placed block | [Match repeated blocks](pcb/match-repeated-blocks.md) |
 | Move reference text off neighbouring pads | [Tidy reference text](pcb/tidy-reference-text.md) |
 | Check retained reference copper under a track | [Reference copper check](pcb/reference-copper-check.md) |
@@ -77,7 +78,7 @@ supported versions and deferred work before extending a format or consumer.
 | --- | --- |
 | Native files and compatibility | [Project storage](formats/native-project-storage.md) · [Reading a saved project](formats/reading-native-projects.md) · [Optional single-board foundation](formats/single-board-storage.md) · [Single-use sheet occurrences](formats/sheet-occurrence-storage.md) |
 | Persistent net records and differential pairs | [Sparse net registry](formats/net-registry-storage.md) |
-| Length-matching groups | [Board-scoped groups, commands and storage](formats/matching-groups.md); authoring only, not evaluated against routed lengths |
+| Length-matching groups | [Board-scoped groups, commands and storage](formats/matching-groups.md) · [evaluation against routed lengths](formats/matching-groups.md#evaluating-groups) |
 | KiCad interchange | [Schematic import](schematic/kicad-import.md) |
 | Altium interchange | [Altium ASCII reader](formats/altium-ascii-reader.md): schematic record framing, limits, property value decoders, inventory and single-sheet net membership |
 | Netlist export | [JSON netlist format](formats/netlist-format.md) · [Schema, format 1](schemas/netlist-v1.schema.json) · [Schema, format 2 (board)](schemas/netlist-v2.schema.json) |

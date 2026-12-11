@@ -261,9 +261,11 @@ enum Protected<'a> {
 /// `--project`) has no saved location. Every refusal is `unavailable` and leaves the files and
 /// `saved` as they were: a different project than the one opened (after `project.new`, say), a
 /// project changed on disk since it was opened or last saved, a writer lock held by another
-/// saver (not waited for), or an I/O failure.
+/// saver (not waited for), or an I/O failure. The exception is a folder save that fails after
+/// publishing its recovery journal: `saved` then keeps its snapshot with the storage retry
+/// baseline, so the next `file.save` accepts this session's own recovered write (#1046).
 fn save_in_place(saved: &mut Option<(Arc<Project>, Baseline)>, project: Arc<Project>) -> Result<SavedProject, Failure> {
-    let Some((previous, baseline)) = saved.as_ref() else {
+    let Some((previous, baseline)) = saved.as_mut() else {
         return Err(Failure::new(ErrorCode::Unavailable, "This session has no saved location; use file.save_as to write a new project."));
     };
     if !previous.same_document(&project) {
@@ -272,9 +274,17 @@ fn save_in_place(saved: &mut Option<(Arc<Project>, Baseline)>, project: Arc<Proj
             "The open project is not the one this session opened; use file.save_as to write it as a new project.",
         ));
     }
-    let (written, next) = baseline
-        .save(project, Some(previous), &mut |_| Ok(()))
-        .map_err(|error| Failure::new(ErrorCode::Unavailable, format!("could not save {}: {error}", baseline.path().display())))?;
+    let (written, next) = match baseline.save(project, Some(&*previous), &mut |_| Ok(())) {
+        Ok(written) => written,
+        Err(error) => {
+            let path = baseline.path().display().to_string();
+            let (message, retry) = error.into_parts();
+            if let Some(retry) = retry {
+                *baseline = retry;
+            }
+            return Err(Failure::new(ErrorCode::Unavailable, format!("could not save {path}: {message}")));
+        }
+    };
     let result = SavedProject { snapshot: Arc::clone(&written), path: next.path().to_owned(), encoding: next.encoding() };
     *saved = Some((written, next));
     Ok(result)

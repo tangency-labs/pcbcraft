@@ -1016,6 +1016,7 @@ pub fn browser_row(ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, handle: Option<
     response.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), row.selected, row.accessibility_label.unwrap_or(row.label)));
     // The toolkit row paints no keyboard focus; outline it as panel header controls do.
     if response.has_focus() {
+        remember_browser_keyboard_focus(ui, response.id);
         ui.painter().add(solidcraft_ui_kit::native_button_focus(ui, &response, rect.shrink(1.0)));
     }
     // A target over the toolkit's arrow, which keeps drawing it; only focus is painted here.
@@ -1025,6 +1026,7 @@ pub fn browser_row(ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, handle: Option<
         let disclosure = ui.interact(target, id.with("fold"), Sense::click());
         browser_pointer_focus(ui, &disclosure, disclosure.clicked());
         if disclosure.has_focus() {
+            remember_browser_keyboard_focus(ui, disclosure.id);
             ui.painter().add(solidcraft_ui_kit::native_button_focus(ui, &disclosure, target.shrink(1.0)));
         }
         disclosure.widget_info(|| WidgetInfo::selected(Role::DisclosureTriangle, ui.is_enabled(), open, &label));
@@ -1052,6 +1054,22 @@ pub fn browser_row(ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, handle: Option<
         }
     }
     TreeResponse { clicked: out.clicked && !fold, icon: None, icon_clicked: false, fold, response }
+}
+
+/// Identify Browser row or disclosure focus in the current viewport. These controls retain
+/// their own navigation keys while allowing the editor to handle its registered shortcuts.
+pub fn browser_has_keyboard_focus(ctx: &egui::Context) -> bool {
+    let target = browser_keyboard_focus_id(ctx);
+    ctx.memory(|memory| memory.focused()).is_some_and(|focused| ctx.data(|data| data.get_temp::<egui::Id>(target)) == Some(focused))
+}
+
+fn browser_keyboard_focus_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("browser_keyboard_focus", ctx.viewport_id()))
+}
+
+fn remember_browser_keyboard_focus(ui: &Ui, focused: egui::Id) {
+    let target = browser_keyboard_focus_id(ui.ctx());
+    ui.data_mut(|data| data.insert_temp(target, focused));
 }
 
 /// Focus on the pass after a click so the remainder of the pointer pass cannot clear it.
