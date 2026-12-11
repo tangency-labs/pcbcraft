@@ -14,14 +14,18 @@ pub const MAX_MAP_REVIEW_FINDINGS: usize = 200;
 
 /// Inventory entries one package-map review may build: the footprint pads, the symbol terminals
 /// and the assigned pad entries (`mapping` lists plus `unconnected_pads`) of every selected
-/// package together. One valid package at the footprint and symbol limits costs exactly this much,
+/// package together; a `mapping` row costs at least one entry even when its pad list is empty,
+/// since review reports each row. One valid package at the footprint and symbol limits costs exactly this much,
 /// so it always fits when it is named alone.
 pub const MAX_MAP_REVIEW_INVENTORY_ENTRIES: usize = MAX_PADS + MAX_TERMINALS + MAX_PADS;
 
-/// Longest terminal or pad ID, in bytes, that a package-map review copies into its inventories
-/// and findings. Valid pin numbers are 1 to 8 characters; a longer ID up to this size is still
-/// reviewed and reported as a finding, and a draft holding a longer one is refused, so every
-/// inventory entry and finding copies a bounded ID.
+/// Longest terminal or pad ID, in bytes, that a catalog package-map review
+/// (`Catalog::review_part_packages`, behind `library.review_package_map`) copies into its
+/// inventories and findings. Valid pin numbers are 1 to 8 characters; a longer ID up to this size
+/// is still reviewed and reported as a finding, and that review refuses a selected package holding
+/// a longer one, so every inventory entry and finding it returns copies a bounded ID. The direct
+/// [`Package::review`], [`Package::review_without_symbol`] and [`Package::review_definitions`]
+/// calls do not apply this limit: their findings copy IDs of any length.
 pub const MAX_MAP_REVIEW_ID_BYTES: usize = 64;
 
 /// Category of one finding produced while reviewing a package's terminal-to-pad map.
@@ -260,7 +264,10 @@ impl Package {
                     terminals: sorted.into_iter().map(str::to_owned).collect(),
                     message: format!("Pad {pad} cannot be both mapped and unconnected."),
                 });
-            } else if count > 1 {
+            }
+            // A repeat in `unconnected_pads` is its own error, reported even when the pad is also
+            // mapped: removing the mapping claim would still leave the repeat.
+            if count > 1 {
                 findings.push(PackageMapFinding {
                     kind: PackageMapFindingKind::PadMappedTwice,
                     pad: Some(pad.to_owned()),

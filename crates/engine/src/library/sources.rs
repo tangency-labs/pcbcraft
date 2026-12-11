@@ -1083,7 +1083,14 @@ impl Catalog {
     /// [`super::parts::MAX_MAP_REVIEW_ID_BYTES`] bytes, so the entries and findings built from
     /// those IDs are bounded in size as well as in number. These limits are checked before any
     /// review or inventory is built; an all-packages request over the budget is refused and names
-    /// the `package` selector, under which one valid 1,024-pad package fits.
+    /// the `package` selector, under which one valid 1,024-pad package fits. When a draft package
+    /// key is not a portable ID, which `package` cannot name, that refusal asks for the rename
+    /// first. A `mapping` row costs at least one entry even with an empty pad list.
+    ///
+    /// The package footprint is resolved exactly: an unavailable revision is an
+    /// [`CommandError::InvalidParams`] error, never a substituted revision, so the
+    /// `FootprintMismatch` finding of [`super::parts::Package::review_definitions`] does not
+    /// arise on this path.
     pub fn review_part_packages(&self, part: &PartDefinition, package_filter: Option<&str>) -> Result<Value, CommandError> {
         use super::{
             check::MAX_PACKAGES,
@@ -1128,14 +1135,23 @@ impl Catalog {
                 .exact(&package.footprint, Kind::Footprint)
                 .and_then(|item| item.footprint().ok_or_else(|| "Expected a footprint record.".to_owned()))
                 .map_err(CommandError::InvalidParams)?;
-            let assigned = package.mapping.values().map(Vec::len).fold(package.unconnected_pads.len(), usize::saturating_add);
+            // Every mapping row costs at least one entry: review reports each row (an empty pad
+            // list or a terminal missing from the symbol) even when it lists no pad.
+            let assigned = package.mapping.values().map(|pads| pads.len().max(1)).fold(package.unconnected_pads.len(), usize::saturating_add);
             cost = cost.saturating_add(footprint.pads.len()).saturating_add(terminal_count).saturating_add(assigned);
             resolved.push((pkg_id, package, footprint));
         }
         if cost > MAX_MAP_REVIEW_INVENTORY_ENTRIES {
+            // `package` takes a portable package ID; a draft key that is not one cannot be named,
+            // so the refusal asks for a rename (as save requires) instead of an impossible retry.
+            let unselectable = part.packages.keys().filter(|id| !crate::board::definition::valid_id(id)).count();
             let message = match package_filter {
                 Some(pkg_id) => format!(
                     "Package {pkg_id} needs {cost} review inventory entries (footprint pads, symbol terminals and assigned pads); the limit is {MAX_MAP_REVIEW_INVENTORY_ENTRIES}."
+                ),
+                None if unselectable > 0 => format!(
+                    "Reviewing all {} packages needs {cost} inventory entries (footprint pads, symbol terminals and assigned pads); the limit is {MAX_MAP_REVIEW_INVENTORY_ENTRIES}. {unselectable} package key(s) are not portable package IDs (1 to 64 lowercase letters, digits and inner hyphens) and cannot be named with `package`; rename them as save requires, then name one `package` to review it alone.",
+                    resolved.len()
                 ),
                 None => format!(
                     "Reviewing all {} packages needs {cost} inventory entries (footprint pads, symbol terminals and assigned pads); the limit is {MAX_MAP_REVIEW_INVENTORY_ENTRIES}. Name one `package` to review it alone.",

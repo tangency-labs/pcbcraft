@@ -878,6 +878,20 @@ fn package_map_review_bga_1024_done_test() {
         assert_eq!(named["packages"][0]["pad_count"], 1024);
         assert_eq!(named["packages"][0]["review"], result["packages"][0]["review"]);
     }
+
+    // A draft key that `package` cannot name (not a portable ID) turns the refusal into a rename
+    // request rather than a retry the selector would refuse; portable keys still review alone.
+    let mut upper = part.clone();
+    upper.packages.insert("BGA".into(), upper.packages["bga"].clone());
+    let aggregate = session.execute(crate::library::sources::REVIEW_PACKAGE_MAP, &json!({"record": &upper}));
+    assert!(
+        matches!(&aggregate, Err(crate::CommandError::InvalidParams(message))
+            if message == &format!("Reviewing all 2 packages needs 6134 inventory entries (footprint pads, symbol terminals and assigned pads); the limit is {MAX_MAP_REVIEW_INVENTORY_ENTRIES}. 1 package key(s) are not portable package IDs (1 to 64 lowercase letters, digits and inner hyphens) and cannot be named with `package`; rename them as save requires, then name one `package` to review it alone.")),
+        "{aggregate:?}"
+    );
+    assert!(session.execute(crate::library::sources::REVIEW_PACKAGE_MAP, &json!({"record": &upper, "package": "BGA"})).is_err());
+    let named = session.execute(crate::library::sources::REVIEW_PACKAGE_MAP, &json!({"record": &upper, "package": "bga"})).unwrap();
+    assert_eq!(named["packages"][0]["review"], result["packages"][0]["review"]);
     assert_eq!(session.revision(), revision);
 }
 
@@ -912,6 +926,26 @@ fn review_package_map_refuses_oversized_drafts() {
             "{refused:?}"
         );
     }
+
+    // A mapping row with an empty pad list costs one entry, so rows that list no pad cannot
+    // carry unknown-terminal findings past the budget: three packages of 1,024 rows (1,022 of
+    // them empty) cost 3 × (2 pads + 2 terminals + 1,024 rows) = 3,084 entries.
+    let mut empty_rows = part.clone();
+    let package = empty_rows.packages.get_mut("0603").unwrap();
+    for index in package.mapping.len()..crate::library::MAX_TERMINALS {
+        package.mapping.insert(format!("e{index}"), Vec::new());
+    }
+    let template = package.clone();
+    empty_rows.packages.insert("copy-1".into(), template.clone());
+    empty_rows.packages.insert("copy-2".into(), template);
+    let refused = session.execute(REVIEW_PACKAGE_MAP, &json!({"record": &empty_rows}));
+    assert!(
+        matches!(&refused, Err(CommandError::InvalidParams(message))
+            if message == &format!("Reviewing all 3 packages needs 3084 inventory entries (footprint pads, symbol terminals and assigned pads); the limit is {MAX_MAP_REVIEW_INVENTORY_ENTRIES}. Name one `package` to review it alone.")),
+        "{refused:?}"
+    );
+    let alone = session.execute(REVIEW_PACKAGE_MAP, &json!({"record": &empty_rows, "package": "copy-1"})).unwrap();
+    assert_eq!(alone["packages"][0]["review"]["total_findings"], 2 * 1022);
 
     let mut flooded = part.clone();
     let package = flooded.packages.get_mut("0603").unwrap();
@@ -1128,6 +1162,27 @@ fn package_map_review_reports_in_terminal_repeats_beside_cross_terminal_claims()
     assert_eq!(
         twice(&once_each.review_definitions(&symbol, &footprint)),
         vec![(None, vec!["1".into(), "2".into()], "Pad 1 is mapped to two terminals (1, 2).".into())]
+    );
+
+    // Mapped pad 1 listed twice in `unconnected_pads`: the conflict and the repeat.
+    let mut repeated = base.clone();
+    repeated.unconnected_pads = vec!["1".into(), "1".into()];
+    for review in [repeated.review(), repeated.review_definitions(&symbol, &footprint)] {
+        assert_eq!(
+            twice(&review),
+            vec![
+                (None, vec!["1".into()], "Pad 1 cannot be both mapped and unconnected.".into()),
+                (None, Vec::new(), "Pad 1 is listed more than once in unconnected_pads.".into()),
+            ]
+        );
+    }
+
+    // Mapped pad 1 listed once in `unconnected_pads`: only the conflict.
+    let mut listed_once = base.clone();
+    listed_once.unconnected_pads = vec!["1".into()];
+    assert_eq!(
+        twice(&listed_once.review_definitions(&symbol, &footprint)),
+        vec![(None, vec!["1".into()], "Pad 1 cannot be both mapped and unconnected.".into())]
     );
 }
 
