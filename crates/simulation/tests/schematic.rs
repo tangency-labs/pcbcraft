@@ -1,0 +1,164 @@
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use pcbcraft_engine::netlist::TerminalRef;
+use pcbcraft_simulation::{Element, Model, Step, simulate_step};
+
+#[test]
+fn simulates_an_existing_native_schematic_as_a_voltage_divider() {
+    let archive = Path::new(env!("CARGO_MANIFEST_DIR")).join("../app/tests/fixtures/split/two-resistors.pc");
+    let project = pcbcraft_storage::preview(&archive).unwrap();
+    let netlist = project.netlist().unwrap().netlist;
+    assert_eq!(netlist.components.len(), 2);
+    assert_eq!(netlist.nets.len(), 1);
+
+    let models = netlist
+        .components
+        .iter()
+        .map(|component| (component.id.clone(), Model { pins: vec!["1".into(), "2".into()], element: Element::Resistor { ohms: 1_000.0 } }))
+        .collect::<BTreeMap<_, _>>();
+    let step = Step {
+        source_component: None,
+        positive: TerminalRef { part: netlist.components[0].id.clone(), terminal: "1".into() },
+        negative: TerminalRef { part: netlist.components[1].id.clone(), terminal: "2".into() },
+        volts: 5.0,
+        switch_on_s: 0.0,
+        rise_s: 1e-6,
+        release_s: None,
+        stop_s: 1e-3,
+        max_step_s: 5e-6,
+    };
+
+    let missing = simulate_step(&netlist, &BTreeMap::new(), &step);
+    assert!(matches!(missing, Err(message) if message.contains("needs a simulation model")));
+    let result = simulate_step(&netlist, &models, &step).unwrap();
+    let midpoint = result.net_volts[0].as_ref().unwrap().last().unwrap();
+    let supply = result.bare_pin_volts[&step.positive].last().unwrap();
+    let current = result.component_amps[&netlist.components[1].id].last().unwrap();
+    assert!((midpoint - 2.5).abs() < 1e-8);
+    assert!((supply - 5.0).abs() < 1e-8);
+    assert!((current - 2.5e-3).abs() < 1e-8);
+    assert_eq!(project.netlist().unwrap().netlist, netlist);
+}
+
+#[test]
+fn dc_sweep_and_ac_response_share_schematic_ports() {
+    use pcbcraft_simulation::{Analysis, analyze};
+
+    let archive = Path::new(env!("CARGO_MANIFEST_DIR")).join("../app/tests/fixtures/split/two-resistors.pc");
+    let project = pcbcraft_storage::preview(&archive).unwrap();
+    let netlist = project.netlist().unwrap().netlist;
+    let first = &netlist.components[0].id;
+    let second = &netlist.components[1].id;
+    let positive = TerminalRef { part: first.clone(), terminal: "1".into() };
+    let negative = TerminalRef { part: second.clone(), terminal: "2".into() };
+    let model = |element| Model { pins: vec!["1".into(), "2".into()], element };
+    let mut models =
+        BTreeMap::from([(first.clone(), model(Element::Resistor { ohms: 1000.0 })), (second.clone(), model(Element::Resistor { ohms: 1000.0 }))]);
+    let dc = analyze(&netlist, &models, None, &positive, &negative, Analysis::Dc { volts: 5.0 }).unwrap();
+    assert!((dc.net_volts[0].as_ref().unwrap()[0].re - 2.5).abs() < 1e-9);
+    assert!((dc.component_amps[second][0].re - 0.0025).abs() < 1e-9);
+    let sweep = analyze(&netlist, &models, None, &positive, &negative, Analysis::DcSweep { start: 0.0, stop: 5.0, step: 1.0 }).unwrap();
+    assert_eq!(sweep.axis, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
+    for (&input, midpoint) in sweep.axis.iter().zip(sweep.net_volts[0].as_ref().unwrap()) {
+        assert!((input / 2.0 - midpoint.re).abs() < 1e-9);
+    }
+    models.insert(second.clone(), model(Element::Capacitor { farads: 1e-6 }));
+    let cutoff = 1000.0 / std::f64::consts::TAU;
+    let ac = analyze(
+        &netlist,
+        &models,
+        None,
+        &positive,
+        &negative,
+        Analysis::Ac { volts: 1.0, bias: 0.0, start_hz: cutoff, stop_hz: cutoff, points_per_decade: 24 },
+    )
+    .unwrap();
+    assert!((ac.axis[0] - cutoff).abs() < 1e-9);
+    let midpoint = ac.net_volts[0].as_ref().unwrap()[0];
+    assert!((midpoint.re - 0.5).abs() < 1e-9);
+    assert!((midpoint.im + 0.5).abs() < 1e-9);
+}
+
+#[test]
+fn transient_fft_reports_peak_frequency_and_amplitude() {
+    use pcbcraft_simulation::spectrum;
+    let time: Vec<_> = (0..=2048).map(|sample| f64::from(sample) / 2048.0).collect();
+    let data: Vec<_> = time.iter().map(|seconds| 2.0 * (std::f64::consts::TAU * 50.0 * seconds).sin()).collect();
+    let bins = spectrum::hann(&time, &data, 0.0, 1.0, 1024).unwrap();
+    let (frequency, amplitude) = bins.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+    assert_eq!(frequency, 50.0);
+    assert!((amplitude - 2.0).abs() < 1e-8);
+}
+
+#[test]
+fn live_expressions_evaluate_differential_and_complex_probes() {
+    use pcbcraft_simulation::{
+        Complex64,
+        expression::{Signal, evaluate},
+    };
+    let lookup = |signal: Signal, name: &str| match (signal, name) {
+        (Signal::Voltage, "one") => Some(Complex64::new(2.0, 1.0)),
+        (Signal::Voltage, "two") => Some(Complex64::new(1.0, 1.0)),
+        (Signal::Current, "R1") => Some(Complex64::new(0.001, 0.0)),
+        _ => None,
+    };
+    assert_eq!(evaluate("V(one, two) - 1e3 * I(R1)", lookup).unwrap(), Complex64::ZERO);
+    assert_eq!(evaluate("phase(V(one) - 2)", lookup).unwrap(), Complex64::new(90.0, 0.0));
+    assert!(evaluate("V(missing)", lookup).is_err());
+    assert!(evaluate("1 / 0", lookup).is_err());
+}
+
+#[test]
+fn spice_directives_and_source_clauses_drive_the_native_fixture() {
+    use pcbcraft_simulation::{
+        Analysis, analyze,
+        spice::{Directive, VoltageSource, Wave},
+    };
+
+    let archive = Path::new(env!("CARGO_MANIFEST_DIR")).join("../app/tests/fixtures/split/two-resistors.pc");
+    let project = pcbcraft_storage::preview(&archive).unwrap();
+    let netlist = project.netlist().unwrap().netlist;
+    let models = netlist
+        .components
+        .iter()
+        .map(|component| (component.id.clone(), Model { pins: vec!["1".into(), "2".into()], element: Element::Resistor { ohms: 1_000.0 } }))
+        .collect::<BTreeMap<_, _>>();
+    let positive = TerminalRef { part: netlist.components[0].id.clone(), terminal: "1".into() };
+    let negative = TerminalRef { part: netlist.components[1].id.clone(), terminal: "2".into() };
+    let source = VoltageSource::parse("DC 5 AC 1 90 PULSE(0 4 1m 10u 10u 2m 8m)").unwrap();
+    assert_eq!(source, VoltageSource::parse(&source.clause().unwrap()).unwrap());
+    assert_eq!(Directive::parse(".op", "V1").unwrap(), Directive::OperatingPoint);
+    assert!(Directive::parse(".dc V7 0 5 0.1", "V1").is_err());
+    assert!(Directive::parse(".tran 5u 4m\n.include extra.cir", "V1").is_err());
+    assert!(VoltageSource::parse("DC 5 foo").is_err());
+
+    let solve = |source, directive: &str| {
+        analyze(&netlist, &models, None, &positive, &negative, Analysis::Configured { source, directive: Directive::parse(directive, "V1").unwrap() })
+            .unwrap()
+    };
+    let dc = solve(source, ".op");
+    assert!((dc.bare_pin_volts[&positive][0].re - 5.0).abs() < 1e-9);
+    let ac = solve(source, ".ac lin 3 1k 3k");
+    assert_eq!(ac.axis, [1000.0, 2000.0, 3000.0]);
+    assert!((ac.net_volts[0].as_ref().unwrap()[0].im - 0.5).abs() < 1e-9);
+
+    let transient = solve(source, ".tran 5u 4m 0 5u");
+    let supply = &transient.bare_pin_volts[&positive];
+    let sample = |time| transient.axis.partition_point(|point| *point <= time).saturating_sub(1);
+    assert!(supply[sample(0.5e-3)].re.abs() < 1e-8);
+    assert!((supply[sample(2.0e-3)].re - 4.0).abs() < 1e-8);
+    assert!(supply[sample(3.5e-3)].re.abs() < 1e-8);
+
+    let constant = VoltageSource::parse("DC 3").unwrap();
+    assert_eq!(constant.wave, Wave::Constant);
+    let held = solve(constant, ".tran 5u 4m");
+    assert!(held.bare_pin_volts[&positive].iter().all(|value| (value.re - 3.0).abs() < 1e-8));
+
+    let sine = VoltageSource::parse("SIN(0 2 1k)").unwrap();
+    let transient = solve(sine, ".tran 1u 1m");
+    let maximum = transient.bare_pin_volts[&positive].iter().map(|sample| sample.re).fold(0.0, f64::max);
+    assert!((maximum - 2.0).abs() < 1e-4);
+}

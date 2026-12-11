@@ -31,6 +31,8 @@ FORMATS = {
     "pcbcraft-symbol/7": "urn:pcbcraft:schema:symbol:7",
     "pcbcraft-symbol/8": "urn:pcbcraft:schema:symbol:8",
     "pcbcraft-symbol/9": "urn:pcbcraft:schema:symbol:9",
+    "pcbcraft-symbol/10": "urn:pcbcraft:schema:symbol:10",
+    "pcbcraft-symbol/11": "urn:pcbcraft:schema:symbol:11",
     "pcbcraft-symbol/3": "urn:pcbcraft:schema:symbol:3",
     "pcbcraft-footprint/1": "urn:pcbcraft:schema:footprint:1",
     "pcbcraft-footprint/4": "urn:pcbcraft:schema:footprint:4",

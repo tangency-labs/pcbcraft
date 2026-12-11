@@ -1,0 +1,111 @@
+//! Typed SPICE analysis cards. Only validated numeric tokens are written to the deck.
+pub use pcbcraft_engine::schematic::source::{VoltageSource, Wave};
+use pcbcraft_engine::schematic::source::{number, scalar, validate_line};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Scale {
+    Linear,
+    Decade,
+    Octave,
+}
+
+impl Scale {
+    fn keyword(self) -> &'static str {
+        match self {
+            Self::Linear => "lin",
+            Self::Decade => "dec",
+            Self::Octave => "oct",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Directive {
+    OperatingPoint,
+    Dc { start: f64, stop: f64, step: f64 },
+    Ac { scale: Scale, points: u16, start: f64, stop: f64 },
+    Transient { step: f64, stop: f64, start: f64, max_step: f64 },
+}
+
+impl Directive {
+    pub fn parse(text: &str, source: &str) -> Result<Self, String> {
+        validate_line(text)?;
+        let values: Vec<_> = text.split_ascii_whitespace().collect();
+        let card = values.first().ok_or("Enter an analysis directive.")?.to_ascii_lowercase();
+        let directive = match (card.as_str(), &values[1..]) {
+            (".op", []) => Self::OperatingPoint,
+            (".dc", [name, start, stop, step]) if name.eq_ignore_ascii_case(source) => {
+                Self::Dc { start: scalar(start)?, stop: scalar(stop)?, step: scalar(step)? }
+            }
+            (".dc", _) => return Err(format!("Use .dc {source} start stop step to sweep the schematic source.")),
+            (".ac", [scale, points, start, stop]) => Self::Ac {
+                scale: match scale.to_ascii_lowercase().as_str() {
+                    "lin" => Scale::Linear,
+                    "dec" => Scale::Decade,
+                    "oct" => Scale::Octave,
+                    _ => return Err("Use LIN, DEC or OCT for the AC spacing.".into()),
+                },
+                points: points.parse().map_err(|_| "The AC point count must be an integer.")?,
+                start: scalar(start)?,
+                stop: scalar(stop)?,
+            },
+            (".tran", [step, stop, optional @ ..]) if optional.len() <= 2 => {
+                let step = scalar(step)?;
+                let stop = scalar(stop)?;
+                let start = optional.first().map_or(Ok(0.0), |value| scalar(value))?;
+                let max_step = optional.get(1).map_or(Ok(step.min((stop - start) / 50.0)), |value| scalar(value))?;
+                Self::Transient { step, stop, start, max_step }
+            }
+            _ => return Err("Use one .op, .dc, .ac or .tran directive.".into()),
+        };
+        directive.validate()?;
+        Ok(directive)
+    }
+
+    pub fn line(self, source: &str) -> String {
+        match self {
+            Self::OperatingPoint => ".op".into(),
+            Self::Dc { start, stop, step } => format!(".dc {source} {} {} {}", number(start), number(stop), number(step)),
+            Self::Ac { scale, points, start, stop } => format!(".ac {} {points} {} {}", scale.keyword(), number(start), number(stop)),
+            Self::Transient { step, stop, start, max_step } => {
+                format!(".tran {} {} {} {}", number(step), number(stop), number(start), number(max_step))
+            }
+        }
+    }
+
+    pub fn validate(self) -> Result<(), String> {
+        let valid = match self {
+            Self::OperatingPoint => true,
+            Self::Dc { start, stop, step } => {
+                [start, stop, step].iter().all(|x| x.is_finite()) && step > 0.0 && (step..=4096.0 * step).contains(&(stop - start))
+            }
+            Self::Ac { scale, points, start, stop } => {
+                start.is_finite()
+                    && stop.is_finite()
+                    && start > 0.0
+                    && stop >= start
+                    && (1..=4096).contains(&points)
+                    && (scale == Scale::Linear || ((stop / start).log2() * f64::from(points)) <= 4096.0)
+            }
+            Self::Transient { step, stop, start, max_step } => {
+                [step, stop, start, max_step].iter().all(|x| x.is_finite())
+                    && start >= 0.0
+                    && start < stop
+                    && step > 0.0
+                    && max_step > 0.0
+                    && stop / step.min(max_step) <= 250_000.0
+            }
+        };
+        if valid { Ok(()) } else { Err("Invalid analysis range or sample count.".into()) }
+    }
+
+    pub(crate) fn axis(self) -> Option<&'static str> {
+        match self {
+            Self::OperatingPoint => None,
+            Self::Dc { .. } => Some("v(v-sweep)"),
+            Self::Ac { .. } => Some("frequency"),
+            Self::Transient { .. } => Some("time"),
+        }
+    }
+}

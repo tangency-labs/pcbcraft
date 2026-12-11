@@ -68,7 +68,7 @@ before treating an older plan as implemented behavior.
 | Board rules and materials | [Board rules](pcb/board-rules.md) · [Materials and dielectric construction](pcb/board-materials.md) |
 | Create classes, assign nets and inspect effective rules | [Shared net-class editor](pcb/net-class-editor.md) |
 | Parts, sources and definition editing | [Native library sources](libraries/native-library-sources.md) · [Parts Library workspace](libraries/library-workspace.md) · [Properties and library editors](libraries/properties-and-library-editors.md) |
-| Included and example definitions | [Bundled symbol libraries](libraries/builtin-symbol-libraries.md) · [Symbol libraries](libraries/symbol-library.md) · [Starter footprints](libraries/footprint-library.md) · [Native-parts example](../examples/native-parts/README.md) |
+| Included and example definitions | [Bundled symbol libraries](libraries/builtin-symbol-libraries.md) · [Symbol libraries](libraries/symbol-library.md) · [Starter footprints](libraries/footprint-library.md) · [Native-parts example](../examples/native-parts/README.md) · [Simulation library](../libraries/simulation/README.md) |
 
 ## Reference and formats
 

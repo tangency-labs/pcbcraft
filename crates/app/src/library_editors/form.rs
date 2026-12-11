@@ -436,6 +436,11 @@ fn label(path: &str) -> String {
         return if axis == "x_nm" { "Reference X offset (mm)" } else { "Reference Y offset (mm)" }.into();
     }
     match path {
+        "symbol_settings.defaults.metadata.attributes.do_not_populate" => return "Do not populate".into(),
+        "symbol_settings.defaults.metadata.attributes.exclude_from_board" => return "Exclude from board".into(),
+        "symbol_settings.defaults.metadata.attributes.exclude_from_bom" => return "Exclude from bill of materials".into(),
+        "symbol_settings.defaults.metadata.attributes.exclude_from_position_files" => return "Exclude from pick-and-place files".into(),
+        "symbol_settings.defaults.metadata.attributes.exclude_from_simulation" => return "Exclude from simulation".into(),
         "assembly_label.position.x_nm" => return "Assembly label X (mm)".into(),
         "assembly_label.position.y_nm" => return "Assembly label Y (mm)".into(),
         "assembly_label.rotation" => return "Assembly label rotation (°)".into(),

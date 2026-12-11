@@ -32,6 +32,19 @@ impl PcbApp {
             return;
         }
         let Some(project) = self.views.active.snapshot(&self.session) else { return };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Target::Symbol { symbol, field } = &target
+            && field == "value"
+            && project
+                .symbol(symbol)
+                .and_then(|placement| project.component(placement))
+                .and_then(|component| component.definition.simulation.as_ref())
+                .is_some_and(|binding| binding.model.is_source())
+        {
+            self.select(pcbcraft_engine::selection::Selection::one_symbol(symbol.clone()));
+            self.edit_selected(crate::schematic_canvas::SymbolAction::EditFields);
+            return;
+        }
         let content = match &target {
             Target::Symbol { symbol, field } => {
                 project.symbols().iter().find(|s| s.id() == *symbol).and_then(|s| project.component(s)).and_then(|c| match field.as_str() {

@@ -1787,7 +1787,13 @@ impl PcbApp {
                     .err();
                 self.repaint_editors(ui.ctx());
             }
-            properties_rect = if self.net_inspector.open { self.net_inspector.rect } else { self.selection_properties(ui, area, properties_area) };
+            properties_rect = if self.net_inspector.open {
+                self.net_inspector.rect
+            } else if self.views.active.is_simulation() && !self.views.active.any_selected() {
+                Rect::NOTHING
+            } else {
+                self.selection_properties(ui, area, properties_area)
+            };
             covered.push(properties_rect);
         }
         // Compact columns close up beneath the Properties or Net Inspector card drawn above.
@@ -1858,6 +1864,16 @@ impl PcbApp {
                 let trial_area = workspace::catalog::uncovered(area, &covered);
                 covered.push(self.voltage_drop_card(ui, trial_area, self.views.active.id()));
             }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.views.active.is_simulation() {
+            let mut simulation_area = area;
+            for obstacle in [self.browser.rect(), self.parts.rect(), properties_rect, filters_rect] {
+                if obstacle.is_positive() && obstacle.left() < area.left() + (area.width() * 0.4).min(270.0) {
+                    simulation_area.min.y = simulation_area.top().max(obstacle.bottom());
+                }
+            }
+            covered.push(self.simulation_controls(ui, simulation_area));
         }
         let mut previous_render_cards = None;
         if let Some(host) = self.views.hosts.get_mut(&self.views.host) {
@@ -2047,9 +2063,11 @@ impl PcbApp {
                                 if let Some(point) = super::pointer_on_canvas(ui, &view.camera) {
                                     self.pointer_next = Some(point);
                                 }
+                                let sources = view.source_labels(&project);
                                 schematic_canvas::show(
                                     ui,
                                     &project,
+                                    &sources,
                                     self.session.revision(),
                                     view.id(),
                                     &mut view.camera,

@@ -106,7 +106,8 @@ Folder saves and packed exports write `pcbcraft-project/68` for `project.json`
 (`pcbcraft-project/69` while the project has
 [assembly variants](#assembly-variants) without pinned 3D model records, and
 `pcbcraft-project/70` while any placed part pins a 3D model record, with
-assembly variants optional), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/17 for the
+assembly variants optional, or `pcbcraft-project/71` when a placed component
+has simulation source settings), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/17 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
 `pcbcraft-board/59` for `board.json` unless its authored records require one of the
 [other current board write formats](#current-board-records). The instance document uses `pcbcraft-instances/12`.
@@ -2353,3 +2354,15 @@ terminal model to specify a new fixture.
 [codec reference](https://github.com/travle1/pcbcraft-next/blob/568cd495397a91563e563e7163efb226d84fa83a/src/persistence.rs),
 [schematic test contracts](https://github.com/travle1/pcbcraft-next/blob/568cd495397a91563e563e7163efb226d84fa83a/tests/schematic.rs),
 [project test contracts](https://github.com/travle1/pcbcraft-next/blob/568cd495397a91563e563e7163efb226d84fa83a/tests/sheets.rs).
+
+
+### Simulation source settings
+
+Project format `pcbcraft-project/71` allows a component-owned
+`simulation_source` object for a symbol with an independent voltage or current
+model binding. Earlier project formats refuse that field. The object stores
+finite DC and AC magnitudes in SI units, AC phase in degrees, and the typed
+constant, pulse or sine waveform. Its settings follow the component as it is
+moved, renamed or copied. Analysis type, sweep selection and probe placements
+are saved separately in the simulation setup. The project also supports the
+optional assembly variants and pinned 3D models from format 70.

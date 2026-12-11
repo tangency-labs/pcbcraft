@@ -30833,6 +30833,129 @@
             "format": "uuid",
             "type": "string"
           },
+          "simulation_source": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "ac": {
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "dc": {
+                    "type": "number"
+                  },
+                  "phase_deg": {
+                    "type": "number"
+                  },
+                  "wave": {
+                    "oneOf": [
+                      {
+                        "const": "Constant",
+                        "type": "string"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "Pulse": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "delay": {
+                                "type": "number"
+                              },
+                              "fall": {
+                                "type": "number"
+                              },
+                              "high": {
+                                "type": "number"
+                              },
+                              "low": {
+                                "type": "number"
+                              },
+                              "period": {
+                                "type": "number"
+                              },
+                              "rise": {
+                                "type": "number"
+                              },
+                              "width": {
+                                "type": "number"
+                              }
+                            },
+                            "required": [
+                              "low",
+                              "high",
+                              "delay",
+                              "rise",
+                              "fall",
+                              "width",
+                              "period"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "Pulse"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "Sine": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "amplitude": {
+                                "type": "number"
+                              },
+                              "damping": {
+                                "type": "number"
+                              },
+                              "delay": {
+                                "type": "number"
+                              },
+                              "hz": {
+                                "type": "number"
+                              },
+                              "offset": {
+                                "type": "number"
+                              },
+                              "phase_deg": {
+                                "type": "number"
+                              }
+                            },
+                            "required": [
+                              "offset",
+                              "amplitude",
+                              "hz",
+                              "delay",
+                              "damping",
+                              "phase_deg"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "Sine"
+                        ],
+                        "type": "object"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "dc",
+                  "ac",
+                  "phase_deg",
+                  "wave"
+                ],
+                "type": "object"
+              }
+            ]
+          },
           "symbol": {
             "pattern": "^symbol-[1-9][0-9]*$",
             "type": "string"
@@ -31703,6 +31826,37 @@
                 "if": {
                   "properties": {
                     "operation": {
+                      "const": "set_simulation_parameters"
+                    }
+                  },
+                  "required": [
+                    "operation"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "parameters": {
+                      "additionalProperties": {
+                        "maxLength": 64,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "maxProperties": 128,
+                      "propertyNames": {
+                        "pattern": "^[A-Za-z][A-Za-z0-9_]{0,31}$"
+                      },
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "parameters"
+                  ]
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "operation": {
                       "const": "set_footprint_pad_groups"
                     }
                   },
@@ -31789,6 +31943,7 @@
                   "paste",
                   "array",
                   "metadata",
+                  "set_simulation_parameters",
                   "set_user_artwork",
                   "set_footprint_outline",
                   "set_footprint_fields",
@@ -32672,6 +32827,9 @@
           "builtin_power": {
             "type": "boolean"
           },
+          "builtin_simulation": {
+            "type": "boolean"
+          },
           "canvas_scheme": {
             "maxLength": 192,
             "minLength": 1,
@@ -32954,7 +33112,8 @@
               "footprint_editor",
               "library",
               "manufacturing",
-              "render"
+              "render",
+              "simulate"
             ],
             "type": "string"
           }
