@@ -540,7 +540,7 @@ It pins a footprint definition, has an empty terminal mapping, and lists all
 its physical pads as unconnected. Reviewed schematic updates leave these
 placements on the board. Boards with filled silkscreen polygons use
 `pcbcraft-board/62` and retain the `/59`–`/61` vocabulary. Boards with circular-arc drawing edges use `pcbcraft-board/76` and retain the full
-`/59`–`/72`, `/75`, `/79` and `/80` vocabulary.
+`/59`–`/73`, `/75` and `/79`–`/82` vocabulary.
 Format 59 retains the board/43 vocabulary, including optional
 [test-point marks](#test-point-records), and adds an explicit
 `remove_unconnected_islands` boolean to each zone's options. Format 42 remains
@@ -569,10 +569,12 @@ board-only footprints, 62 with filled silkscreen polygons, 63 with zone holes,
 64 with copper-pour keepouts, 65 with standalone silkscreen text, 66 with local
 nets, 67 with windowed paste openings, 68 with via protection, 69 with a zone
 minimum width, 70 with a zone on several copper layers, 71 with length-matching
-groups, 72 with solder mask entries, 75 with a zone minimum width together with a
-multi-layer zone, length-matching groups or solder mask entries, 76 with drawing
+groups, 72 with solder mask entries, 73 with an unconnected-island area limit,
+75 with a zone minimum width together with a multi-layer zone, length-matching groups or solder mask entries, 76 with drawing
 arcs, 79 with a multi-layer zone and length-matching groups or solder mask
-entries, or 80 with a driving relation. Pinned assets,
+entries, 80 with a driving relation, 81 with an unconnected-island area limit and a
+multi-layer zone, or 82 with an unconnected-island area limit and a zone minimum
+width or driving relation. Pinned assets,
 accepted baselines, and object identities retain their original content.
 No-op saves and edits confined to other documents preserve current board bytes,
 including valid custom formatting. Explicit legacy layout conversion
@@ -630,10 +632,12 @@ format 59–73, 75, 76 and 79–82 vocabulary, including optional test-point mar
 island-removal option for each zone, board-local pad overrides (including
 windowed paste openings), board-only footprints, filled silkscreen polygons,
 zone holes, copper-pour keepouts, standalone silkscreen text, local nets, via protection,
-length-matching groups, solder mask entries, zones on several copper layers, zone minimum widths and
-driving relations, without requiring any of the last five. Empty `arcs` arrays, format 76 documents
+length-matching groups, solder mask entries, zones on several copper layers, zone minimum widths,
+driving relations and unconnected-island area limits, without requiring any of the last six. Empty `arcs` arrays, format 76 documents
 with no drawing arcs, and drawing arcs in older formats are refused. Removing
-all drawing arcs restores format 80 (with a driving relation), 75 (with a zone minimum width and a multi-layer zone,
+all drawing arcs restores format 82 (with an unconnected-island area limit and a zone minimum width
+or driving relation), 81 (with an unconnected-island area limit and a multi-layer zone), 73 (with an
+unconnected-island area limit), 80 (with a driving relation), 75 (with a zone minimum width and a multi-layer zone,
 length-matching groups or solder mask entries), 79 (with a multi-layer zone and length-matching groups
 or solder mask entries), 72 (with solder mask entries), 71 (with length-matching
 groups), 70 (with a multi-layer zone), 69 (with a zone minimum width), 68 (with via protection), 67 (with windowed paste openings), 66 (with
