@@ -606,7 +606,9 @@ optional `board`, `units` (`mm`, `cm`, `m`, `in`, `mil`, `ft`, `um`, `pt` or
 `px`; omit to use the file's own units), `scale` (0.001 to 1000), `anchor`
 (`file_origin`, `center`, `top_left`, `top_right`, `bottom_left` or
 `bottom_right`), `origin` (`{x_nm, y_nm}`), `mirror`, `fill` (`outline` or
-`solid`; solid on silkscreen only), `stroke_nm` (required off Board Outline),
+`solid`; solid on silkscreen only), `stroke_nm` (required off Board Outline
+unless `fill` is `solid`; solid fill makes filled drawings without a stroke, so
+the artwork keeps its exact size, and a passed width is noted as unused),
 `tolerance_nm` (curve chord tolerance, 1000 to 1000000, default 10000),
 `source_layers` (names of file layers to import), `replace_outline` (Board
 Outline only), `skip_unsupported` and `dry_run`.

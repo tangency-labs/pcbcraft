@@ -221,7 +221,8 @@ impl Edit {
 
     /// The command options from the dialog's fields, without the file text, revision or
     /// `dry_run`, or the first field that doesn't parse. Fields that don't apply to the chosen
-    /// layer are left out: stroke width and fill off Board Outline, replace on it only.
+    /// layer are left out: fill and stroke width on Board Outline, replace elsewhere, and stroke
+    /// width with solid fill, which draws filled areas without a stroke.
     fn options(&self, layers: &[LayerChoice]) -> Result<Value, String> {
         let layer = self.layer.and_then(|id| layers.iter().find(|layer| layer.id == id)).ok_or("Choose a layer.")?;
         let outline = layer.purpose == LayerPurpose::Outline;
@@ -256,10 +257,12 @@ impl Edit {
         if outline {
             options["replace_outline"] = json!(self.replace_outline);
         } else {
-            let stroke = units::parse_length(self.stroke.trim(), self.unit).map_err(|error| format!("Line width: {error}"))?;
-            options["stroke_nm"] = json!(stroke);
             let fill = if layer.purpose == LayerPurpose::Silkscreen { self.fill } else { Fill::Outline };
             options["fill"] = json!(fill.key());
+            if fill == Fill::Outline {
+                let stroke = units::parse_length(self.stroke.trim(), self.unit).map_err(|error| format!("Line width: {error}"))?;
+                options["stroke_nm"] = json!(stroke);
+            }
         }
         if !self.excluded.is_empty() {
             let chosen: Vec<&String> = self.source_layers.iter().filter(|name| !self.excluded.contains(*name)).collect();
@@ -571,11 +574,13 @@ impl PcbApp {
             let symbol = edit.unit.symbol();
             properties::named_text(ui, &format!("X ({symbol})"), &mut edit.x, format!("{scope}:x"));
             properties::named_text(ui, &format!("Y ({symbol})"), &mut edit.y, format!("{scope}:y"));
-            if chosen.is_some_and(|purpose| purpose != LayerPurpose::Outline) {
-                properties::named_text(ui, &format!("Width ({symbol})"), &mut edit.stroke, format!("{scope}:stroke"));
-            }
             if chosen == Some(LayerPurpose::Silkscreen) {
                 pick(ui, "Fill", &mut edit.fill, &FILL_CHOICES, &format!("{scope}:fill"));
+            }
+            // Solid fill draws exact filled areas without a stroke, so it has no line width.
+            let solid = chosen == Some(LayerPurpose::Silkscreen) && edit.fill == Fill::Solid;
+            if chosen.is_some_and(|purpose| purpose != LayerPurpose::Outline) && !solid {
+                properties::named_text(ui, &format!("Width ({symbol})"), &mut edit.stroke, format!("{scope}:stroke"));
             }
             properties::named_text(ui, &format!("Tolerance ({symbol})"), &mut edit.tolerance, format!("{scope}:tolerance"));
             ui.add_space(4.0);

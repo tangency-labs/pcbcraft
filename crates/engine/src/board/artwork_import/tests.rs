@@ -205,9 +205,13 @@ fn dxf_polyline_bulges_trace_arcs() {
     for p in &contour.points {
         assert!(((p[0] - 5.).hypot(p[1]) - 5.).abs() < 1e-9, "{p:?}");
     }
-    // Both semicircles are traced, reaching 5 mm on either side of the chord.
-    assert!(contour.points.iter().any(|p| (p[1] + 5.).abs() < 1e-9));
-    assert!(contour.points.iter().any(|p| (p[1] - 5.).abs() < 1e-9));
+    // Both semicircles are traced, one on either side of the chord. Each reaches within the
+    // 0.001 chord tolerance of its 5 mm extreme; an odd piece count needn't sample it exactly.
+    let low = contour.points.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+    let high = contour.points.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+    assert!((low + 5.).abs() <= 0.001, "{low}");
+    assert!((high - 5.).abs() <= 0.001, "{high}");
+    assert!(contour.points.iter().filter(|p| p[1] < -1.).count() > 4 && contour.points.iter().filter(|p| p[1] > 1.).count() > 4);
 }
 
 /// A clamped cubic B-spline passes through its end control points.
@@ -262,7 +266,8 @@ fn outline_refuses_crossings_and_open_contours() {
 }
 
 /// Solid silkscreen keeps an even-odd hole by dividing the ring into simple filled polygons
-/// whose areas add up to the ring's.
+/// whose areas add up to the ring's. Filled drawings need no line width and carry none, even
+/// when one is passed.
 #[test]
 fn solid_fill_keeps_holes() {
     let mut s = session();
@@ -277,9 +282,13 @@ fn solid_fill_keeps_holes() {
     // Non-zero with both squares drawn the same way fills the hole too: one polygon.
     let mut s = session();
     let same_direction = ring.replace("evenodd", "nonzero");
-    import(&mut s, json!({"format":"svg","text":same_direction,"layer":silk,"fill":"solid"})).unwrap();
+    let reply = import(&mut s, json!({"format":"svg","text":same_direction,"layer":silk,"fill":"solid","stroke_nm":150_000})).unwrap();
+    assert!(
+        reply["artwork_import"]["notes"].as_array().unwrap().iter().any(|note| note["what"].as_str().unwrap().starts_with("line width not used"))
+    );
     let drawings = drawings_on(&s, silk);
     assert_eq!(drawings.len(), 1);
+    assert!(drawings[0].filled && drawings[0].stroke_nm.is_none());
     assert_eq!(twice_area(&drawings[0].points).abs(), 2 * 100 * 1_000_000_000_000);
 }
 

@@ -27,8 +27,8 @@ DXF first.
 | Scale | A factor from 0.001 to 1000 applied after the units. |
 | Anchor | The point of the artwork placed at X and Y: the file's own origin, the centre, or a corner of its bounding box. |
 | X, Y | Where the anchor lands, in the board display units. |
-| Width | The line width of the drawings, on layers other than Board Outline. |
 | Fill | On silkscreen layers, **Solid** fills closed shapes; holes stay open. |
+| Width | The line width of the drawings, on layers other than Board Outline. Solid fill has no width: filled shapes keep the artwork's exact edges. |
 | Tolerance | The largest distance between a curve and the straight pieces that replace it. |
 | Mirror horizontally | Flip the artwork left to right before it is placed. |
 | Replace the existing board outline | On Board Outline, remove the current outline in the same step. |

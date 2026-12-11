@@ -11,7 +11,8 @@
 //!   another contour, and the result must form a valid outline, also together with the existing
 //!   outline unless it is replaced in the same step.
 //! - Solid fill (silkscreen only) follows each SVG element's fill rule, or even-odd for DXF, and
-//!   keeps holes by splitting each filled region into simple polygons.
+//!   keeps holes by splitting each filled region into simple polygons. Filled drawings carry no
+//!   stroke, so the artwork keeps its exact size and `stroke_nm` isn't needed.
 //! - Point and drawing counts stay within the board drawing limits; the refusal says by how much
 //!   an import exceeds them.
 //!
@@ -802,8 +803,11 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
     if options.fill == Fill::Solid && record.purpose != LayerPurpose::Silkscreen {
         return Err(invalid("Solid fill is available on silkscreen layers only; import outlines on this layer instead."));
     }
-    if !outline && options.stroke_nm.is_none() {
-        return Err(invalid("`stroke_nm` is required on layers other than Board Outline."));
+    // Solid fill draws exact filled areas: a stroke would grow the artwork by half its width
+    // and narrow its holes, so filled drawings carry none and need no width.
+    let solid = options.fill == Fill::Solid;
+    if !outline && !solid && options.stroke_nm.is_none() {
+        return Err(invalid("`stroke_nm` is required on layers other than Board Outline, unless `fill` is solid."));
     }
     if options.replace_outline && !outline {
         return Err(invalid("`replace_outline` applies to Board Outline layers only."));
@@ -863,7 +867,8 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
                 reasons.push(format!("the contours don't form a valid board outline: {error}"));
             }
         }
-    } else if options.fill == Fill::Solid {
+    } else if solid {
+        note("line width not used: solid fill draws filled areas without an outline stroke", usize::from(options.stroke_nm.is_some()));
         for (shape_index, shape) in parsed.shapes.iter().enumerate() {
             let mut members: Vec<Ring> = Vec::new();
             for ring in rings.iter().filter(|ring| ring.shape == shape_index) {
@@ -912,7 +917,7 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
                         ));
                         continue;
                     }
-                    items.push(new_drawing(options.layer, piece, true, true, options.stroke_nm)?);
+                    items.push(new_drawing(options.layer, piece, true, true, None)?);
                 }
             }
         }
