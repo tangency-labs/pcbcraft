@@ -115,6 +115,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::fill::INSPECT_FILL
             | CHECK_DESIGN
             | board::reference_check::CHECK
+            | board::plane_zone::PREVIEW_PLANE_ZONE
             | CHECK_ASSEMBLY
             | EXPORT_FABRICATION
             | EXPORT_ASSEMBLY
@@ -144,6 +145,7 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::PREVIEW_ADOPTION
             | sources::WHERE_USED
             | sources::RESOLVE_PART
+            | sources::REVIEW_PACKAGE_MAP
             | sources::READ_SYMBOL
             | sources::PARSE_QUANTITY
             | sources::COMPARE_PARTS

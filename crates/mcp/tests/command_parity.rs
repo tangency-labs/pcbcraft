@@ -429,6 +429,28 @@ fn schematic_cases(coverage: &mut Coverage) {
     let sheet = &state["project"]["sheets"][0]["id"];
     let label = &state["project"]["schematic"]["net_labels"][0]["id"];
     let wire = &state["project"]["schematic"]["wires"][0]["id"];
+    let library_key = |session: &mut Session, kind: &str, id: &str| {
+        let items = session.execute("library.search", &json!({"kind":kind,"query":id})).unwrap();
+        let key = &items.as_array().unwrap().iter().find(|item| item["key"]["id"] == id).unwrap()["key"];
+        json!({"library":key["library"],"id":key["id"],"revision":key["revision"]})
+    };
+    let review_part = json!({
+        "format": "pcbcraft-part/2",
+        "library": "parity-check",
+        "id": "resistor-parity",
+        "revision": 1,
+        "name": "Parity resistor",
+        "license": "MIT OR Apache-2.0",
+        "source": {"kind": "original", "reference": "Parity fixture", "locator": "resistor-parity"},
+        "symbol": library_key(&mut s, "symbol", "resistor"),
+        "packages": {
+            "0402": {
+                "name": "0402",
+                "footprint": library_key(&mut s, "footprint", "resistor-0402"),
+                "mapping": {"1": ["1"], "2": ["2"]}
+            }
+        }
+    });
     seed(&mut s, "schematic.draw_bus", json!({"points":[{"x_nm":0,"y_nm":-25_400_000},{"x_nm":25_400_000,"y_nm":-25_400_000}]}));
     let buses = seed(&mut s, "schematic.place_bus_entry", json!({"x_nm":2_540_000,"y_nm":-25_400_000,"direction":"down_right"}));
     let bus = buses["project"]["schematic"]["buses"][0]["id"].clone();
@@ -460,6 +482,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("library.check_land_pattern_deviation", Payload("report"), land_pattern_check),
             ("library.list_sources", Read, json!({})),
             ("library.parse_quantity", Read, json!({"quantity":"resistance","value":"100 mΩ"})),
+            ("library.review_package_map", Payload("packages"), json!({"record":review_part,"package":"0402"})),
             ("library.search", Read, json!({"kind":"symbol","query":"resistor"})),
             (
                 "net_classes.create",
@@ -956,7 +979,7 @@ fn arc_cases(coverage: &mut Coverage) {
 // unavailable. Keep the reasons attached to the IDs so gaps cannot go unreported.
 const EXCLUSIONS: &[(&str, &[&str])] = &[
     (
-        "desktop defers these commands through the copper edit or design check workers; this harness does not compare those paths",
+        "desktop defers these commands through the copper edit, design check or reference check workers; this harness does not compare those paths",
         &[
             "pcb.add_tracks",
             "pcb.add_via",
@@ -978,6 +1001,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "project.new",
             "nets.promote",
             "pcb.add_zone",
+            "pcb.apply_plane_zone",
             "pcb.create_board",
             "pcb.initialize_board_setup",
             "pcb.initialize_update_baseline",
@@ -1007,6 +1031,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.cancel_update",
             "pcb.preview_assembly_profile",
             "pcb.preview_board_setup",
+            "pcb.preview_plane_zone",
             "pcb.preview_update",
         ],
     ),

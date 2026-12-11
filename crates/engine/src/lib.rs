@@ -1780,6 +1780,8 @@ impl Command {
     /// commands gain an optional `sheet`. Connected reshape flags describe which drag mode accepts them.
     /// `schematic.set_no_connect` and `pcb.check_reference_copper` publish a top-level `oneOf`
     /// so exactly one of their exclusive inputs is given, the same rule their handlers enforce.
+    /// `library.review_package_map` publishes a top-level `oneOf` of its two input forms: `record`
+    /// alone, or the full catalog reference alone.
     pub fn to_json(&self) -> Value {
         json!({"id": self.id, "title": self.title, "summary": self.summary, "params": self.parameter_schema(None)})
     }
@@ -1832,6 +1834,13 @@ impl Command {
         }
         if self.id == no_connect::SET {
             schema["oneOf"] = json!([{"required":["target"]}, {"required":["targets"]}]);
+        }
+        if self.id == library::sources::REVIEW_PACKAGE_MAP {
+            // A draft `record` alone, or the full catalog reference alone; `package` is optional in both.
+            schema["oneOf"] = json!([
+                {"required":["record"], "not":{"anyOf":[{"required":["library"]}, {"required":["definition"]}, {"required":["definition_revision"]}]}},
+                {"required":["library", "definition", "definition_revision"], "not":{"required":["record"]}}
+            ]);
         }
         if self.id == board::reference_check::CHECK {
             // Exactly one selection source: a saved profile or explicit manual references.
@@ -3585,6 +3594,7 @@ const CATALOG: &[Command] = &[
     library::sources::COMMANDS[17],
     library::sources::COMMANDS[18],
     library::sources::COMMANDS[19],
+    library::sources::COMMANDS[20],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -4625,6 +4635,51 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Coverage method; zone_fill compares retained zone copper",
                 kind: ParamKind::ReferenceCopperMethod,
+            },
+        ],
+    },
+    Command {
+        id: board::plane_zone::APPLY_PLANE_ZONE,
+        title: "Apply Reviewed Plane Zone",
+        summary: "Create a reviewed ordinary zone in one undo step, without changing the plane default or explicitly pouring copper.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "layer", required: true, summary: "Reviewed copper layer UUID", kind: ParamKind::DrawingId },
+            Param {
+                name: "net",
+                required: false,
+                summary: "Active registered net UUID matching the reviewed preview; defaults to the layer's reviewed plane default",
+                kind: ParamKind::NetId,
+            },
+            Param { name: "options", required: false, summary: "Identical zone options to the reviewed preview", kind: ParamKind::ZoneOptions },
+            Param {
+                name: "acceptance",
+                required: true,
+                summary: "Exact acceptance digest from pcb.preview_plane_zone",
+                kind: ParamKind::LibraryDigest,
+            },
+        ],
+    },
+    Command {
+        id: board::plane_zone::PREVIEW_PLANE_ZONE,
+        title: "Preview Plane Zone",
+        summary: "Review an ordinary full-board zone for the selected copper layer's active plane default. Does not publish any edits.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "layer", required: true, summary: "Copper layer UUID for the whole-board zone", kind: ParamKind::DrawingId },
+            Param {
+                name: "net",
+                required: false,
+                summary: "Active registered net UUID for the zone; defaults to the layer's reviewed plane default",
+                kind: ParamKind::NetId,
+            },
+            Param {
+                name: "options",
+                required: false,
+                summary: "Complete ordinary zone settings; omitted uses defaults",
+                kind: ParamKind::ZoneOptions,
             },
         ],
     },
@@ -5966,6 +6021,8 @@ pub struct Session {
     relation_stage: board::relations::RelationStage,
     /// Only the closed generic preview dispatcher constructs this one-use private capture.
     relation_capture: Option<(board::relations::RelationInput, Option<board::relations::Prepared>)>,
+    /// Session-local salt for plane reviews, initialized on demand and never persisted or included in history.
+    plane_review_identity: std::sync::OnceLock<uuid::Uuid>,
     /// One runtime-only setup review, never retained by authored history snapshots.
     setup_preview: Option<board::setup::preview::CachedPreview>,
     /// One runtime-only annotation review, retained across edits to diagnose stale proposals.
@@ -6003,6 +6060,7 @@ impl Default for Session {
             update_plan: None,
             relation_stage: board::relations::RelationStage::Outer,
             relation_capture: None,
+            plane_review_identity: std::sync::OnceLock::new(),
             setup_preview: None,
             annotation_preview: None,
             erc: None,
@@ -6212,6 +6270,7 @@ impl Session {
             | library::sources::LIST
             | library::sources::SEARCH
             | library::sources::RESOLVE_PART
+            | library::sources::REVIEW_PACKAGE_MAP
             | library::sources::READ_SYMBOL
             | library::sources::PARSE_QUANTITY
             | library::sources::COMPARE_PARTS
@@ -6368,6 +6427,8 @@ impl Session {
             | REFILL_ZONES
             | UNFILL_ZONES
             | board::fill::INSPECT_FILL
+            | board::plane_zone::PREVIEW_PLANE_ZONE
+            | board::plane_zone::APPLY_PLANE_ZONE
             | board::replication::MATCH_BLOCK_TARGETS
             | board::class_rules::ROUTE_RULES
             | board::via_nets::INSPECT_VIA_CONTACTS
@@ -6952,6 +7013,19 @@ impl Session {
         if id == board::reference_check::CHECK {
             return self.check_reference_copper(params);
         }
+        if id == board::plane_zone::PREVIEW_PLANE_ZONE {
+            self.validate_project_command(id, params)?;
+            return self.preview_plane_zone(params);
+        }
+        if id == board::plane_zone::APPLY_PLANE_ZONE {
+            self.validate_project_command(id, params)?;
+            let before = self.revision;
+            let reply = self.apply_plane_zone(params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(reply);
+        }
         self.apply(id, params)?;
         if id == wire::cleanup::CLEAN_UP {
             let mut result = self.inspect();
@@ -7355,6 +7429,9 @@ impl Session {
             && !matches!(
                 id,
                 board::arc::SET_ARCS
+                    | board::reference_check::CHECK
+                    | board::plane_zone::PREVIEW_PLANE_ZONE
+                    | board::plane_zone::APPLY_PLANE_ZONE
                     | board::arc::TRANSFORM_ARCS
                     | CHECK_DESIGN
                     | REFILL_ZONES
@@ -7390,6 +7467,9 @@ impl Session {
             && id != board::teardrop::EDIT_TEARDROPS
             // Unroute cannot regenerate teardrops, and merge can absorb a track referenced by
             // an intent without reporting its loss in preview. Refuse both before planning.
+            // The plane-zone commands carry their own restriction: an exact-match confirmation
+            // edits no copper and stays available, while creation refuses in its own branch.
+            && !matches!(id, board::plane_zone::PREVIEW_PLANE_ZONE | board::plane_zone::APPLY_PLANE_ZONE)
             && (matches!(id, MERGE_TRACKS | UNROUTE_CONNECTION) || !board::track::preparation::is_copper_edit(id))
             && let Some(project) = self.project().filter(|p| !p.board.teardrops.is_empty())
         {
@@ -7439,6 +7519,8 @@ impl Session {
                 | REFILL_ZONES
                 | UNFILL_ZONES
                 | board::fill::INSPECT_FILL
+                | board::plane_zone::PREVIEW_PLANE_ZONE
+                | board::plane_zone::APPLY_PLANE_ZONE
                 | board::replication::MATCH_BLOCK_TARGETS
                 | board::class_rules::ROUTE_RULES
                 | board::via_nets::INSPECT_VIA_CONTACTS
@@ -7936,6 +8018,12 @@ impl Session {
             CHECK_DESIGN => self.validate_design_check(params)?,
             board::reference_check::CHECK => {
                 self.check_reference_copper(params)?;
+            }
+            board::plane_zone::PREVIEW_PLANE_ZONE => {
+                self.preview_plane_zone(params)?;
+            }
+            board::plane_zone::APPLY_PLANE_ZONE => {
+                self.apply_plane_zone(params)?;
             }
             UNFILL_ZONES => {
                 self.unfill_zones(params)?;
@@ -8839,8 +8927,19 @@ impl Session {
         if topology_changed || presentation_changed {
             project.named_graph = Arc::default();
         }
-        // Named anchors can attach to moving geometry and join other sheets.
-        if presentation_changed || project.requires_project_graph() || source.is_some_and(Project::requires_project_graph) {
+        // Named anchors can attach to moving geometry and join other sheets. A reference-only
+        // board edit changes no electrical input — the sheets, components, nets and classes
+        // allocations are shared and the graphs stay valid — so it keeps them (and a completed
+        // pour's cache key) instead of cloning the sheet list.
+        let reference_only_board = source.is_some_and(|old| {
+            !Self::board_changed_beyond_reference_intent(&old.board, &project.board)
+                && Arc::ptr_eq(&old.components, &project.components)
+                && Arc::ptr_eq(&old.sheets, &project.sheets)
+                && Arc::ptr_eq(&old.net_registry, &project.net_registry)
+                && Arc::ptr_eq(&old.net_classes, &project.net_classes)
+        });
+        if !reference_only_board && (presentation_changed || project.requires_project_graph() || source.is_some_and(Project::requires_project_graph))
+        {
             project.named_graph = Arc::default();
             for sheet in Arc::make_mut(&mut project.sheets) {
                 #[cfg(test)]
