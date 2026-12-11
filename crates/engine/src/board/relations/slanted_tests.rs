@@ -289,15 +289,18 @@ fn a_perpendicular_distance_across_the_whole_envelope_adds_and_reopens() {
 
 /// A flat shorter than a micrometre cannot be told from a turn of one degree less or more once its
 /// ends round to whole nanometres, so a turned pad offers no edge there; an unturned one still does.
+/// A 10 nm flat at a small turn rounds to ends on one axis and is still a turned flat.
 #[test]
 fn a_turned_flat_too_short_to_tell_one_degree_apart_is_not_offered() {
     let s = fixture(false);
-    for turn in 0..360 {
-        let p = with_pad(s.project().unwrap(), |pad| {
-            (pad.shape, pad.width_nm, pad.height_nm, pad.corner_radius_nm, pad.rotation) =
-                (PadShape::RoundedRectangle, 1_000_300, 1_000_300, 500_000, turn);
-        });
-        assert_eq!(offered_edges(&p), if turn % 90 == 0 { 4 } else { 0 }, "turn {turn}");
+    for flat_nm in [300, 10] {
+        for turn in 0..360 {
+            let p = with_pad(s.project().unwrap(), |pad| {
+                (pad.shape, pad.width_nm, pad.height_nm, pad.corner_radius_nm, pad.rotation) =
+                    (PadShape::RoundedRectangle, 1_000_000 + flat_nm, 1_000_000 + flat_nm, 500_000, turn);
+            });
+            assert_eq!(offered_edges(&p), if turn % 90 == 0 { 4 } else { 0 }, "flat {flat_nm} nm, turn {turn}");
+        }
     }
 }
 

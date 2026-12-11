@@ -133,7 +133,8 @@ const MIN_SLANTED_FLAT_NM: i64 = 1_000;
 /// Select the pad-local side and trim its endpoints by the corner radius along the side, to the
 /// finite straight flat. Axis sides trim exactly; slanted sides round the trimmed ends to whole
 /// nanometres. A side no longer than both radii has no flat: that is decided on the unturned
-/// `width` and `height`, never on the rounded length of a turned side.
+/// `width` and `height`, never on the rounded length of a turned side. Whether a side is turned
+/// is read from its untrimmed ends, since a short flat can round to ends on one axis.
 fn segment(corners: [Point; 4], side: Side, radius: i64, (width, height): (i64, i64)) -> Option<Witness> {
     let (a, b) = match side {
         Side::Left => (corners[0], corners[3]),
@@ -152,8 +153,8 @@ fn segment(corners: [Point; 4], side: Side, radius: i64, (width, height): (i64, 
     }
     let (x, y) = ((dx * radius as f64 / length).round() as i64, (dy * radius as f64 / length).round() as i64);
     let (a, b) = (Point { x_nm: a.x_nm + x, y_nm: a.y_nm + y }, Point { x_nm: b.x_nm - x, y_nm: b.y_nm - y });
-    let witness = Witness::Segment { a, b };
-    (a != b && !(witness.slanted() && local - 2 * radius < MIN_SLANTED_FLAT_NM)).then_some(witness)
+    let turned = dx != 0. && dy != 0.;
+    (a != b && !(turned && local - 2 * radius < MIN_SLANTED_FLAT_NM)).then_some(Witness::Segment { a, b })
 }
 
 /// Project the one effective land once; catalog enumeration and individual picks share eligibility.
