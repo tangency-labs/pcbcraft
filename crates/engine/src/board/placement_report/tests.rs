@@ -473,6 +473,23 @@ fn a_retired_pin_with_a_selected_signal_alternate_is_not_promoted_to_a_supply_pi
     );
 }
 
+/// A capacitor renamed away from the `C` prefix whose symbol is deleted and whose definition is
+/// no longer loaded cannot be told from an IC, so the report must not call itself complete.
+#[test]
+fn an_unclassifiable_retired_part_not_named_like_a_capacitor_still_flags_the_report() {
+    let (mut session, _) = switched_supply_pair(ElectricalType::Input, ElectricalType::PowerIn);
+    let symbol = {
+        let project = session.project().unwrap();
+        project.symbols.iter().find(|symbol| project.reference(symbol) == "C1").unwrap().id()
+    };
+    session.apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"X1","expected_revision":session.revision()})).unwrap();
+    session.apply(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
+    let project = session.project().unwrap();
+    let view = project.board_view(project.resolve_board(None).unwrap()).unwrap();
+    let report = view.placement_report_within(None, DEFAULT_LIMIT, MAX_CROSSING_CANDIDATES, &|_| None).unwrap();
+    assert!(!report.decoupling_complete, "{report:?}");
+}
+
 /// A part whose symbol was deleted keeps no pin function choice, so a pin whose supply role
 /// depends on that choice cannot be classified: the report says its decoupling rows may be
 /// missing instead of passing for a complete report. A part that classifies cleanly, or a

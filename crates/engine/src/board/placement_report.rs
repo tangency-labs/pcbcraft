@@ -503,7 +503,8 @@ impl BoardView<'_> {
                     }
                 }
             }
-            unclassified |= unknown && parts.values().any(|(capacitor, _, _)| *capacitor);
+            // An unclassified part could be a capacitor or an IC, so it matters on any net it shares.
+            unclassified |= unknown && parts.len() > 1;
             let end = |footprint: u64, (pad, position): &(String, Point)| ReportEndpoint {
                 footprint: format!("footprint-{footprint}"),
                 reference: reference(footprint),
