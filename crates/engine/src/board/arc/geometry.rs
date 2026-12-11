@@ -181,6 +181,23 @@ impl ArcGeometry {
     }
 
     /// Representative midpoint along the circular centerline, rounded to the nearest nanometer.
+    /// The exact planar sweep of this arc's stroke, optionally expanded. The sweep keeps
+    /// the authored circular edges; callers subtract openings or clip stock by boolean.
+    pub fn stroke_regions(&self, expansion: f64) -> pcbcraft_geometry::Result<pcbcraft_geometry::planar::Regions> {
+        let (x, y) = self.center();
+        let direction = match self.direction() {
+            Direction::Clockwise => 1.0,
+            Direction::Counterclockwise => -1.0,
+        };
+        pcbcraft_geometry::planar::Regions::circular_stroke(
+            [x as i64, y as i64],
+            self.radius(),
+            self.start_angle(),
+            direction * self.sweep(),
+            self.half_width() + expansion,
+        )
+    }
+
     pub fn midpoint(&self) -> Point {
         let mid_angle = match self.direction {
             Direction::Clockwise => self.start_angle + self.sweep / 2.0,

@@ -394,17 +394,32 @@ impl Candidate {
                 self.add_node(layer, fragment)?;
                 continue;
             }
-            if fragment.arc_geometry().is_some() {
-                for bore in nearby {
+            // A native arc only enters the subtraction path when a bore actually reaches it:
+            // an arc ending at its own via keeps the copper crossing the plated land after the
+            // drill bore is subtracted, the same rule straight copper follows. The subtraction
+            // uses the arc's exact circular sweep. An arc that is merely near a bore keeps its
+            // authored geometry and no island splitting.
+            let arc_sweep = fragment
+                .arc_geometry()
+                .map(|geometry| geometry.stroke_regions(0.0).map_err(|error| format!("Cannot resolve {label} material: {error}")));
+            if arc_sweep.is_some() {
+                let mut touching = false;
+                for &bore in &nearby {
                     check()?;
                     if fragment.gap(&self.bores[bore].disk()) <= PROOF_MARGIN_NM {
-                        return Err(format!("Board profile copper cannot clip the native arc at a through opening: {label}."));
+                        touching = true;
+                        break;
                     }
                 }
-                self.add_node(layer, fragment)?;
-                continue;
+                if !touching {
+                    self.add_node(layer, fragment)?;
+                    continue;
+                }
             }
-            let mut remaining = planar_copper(&fragment).map_err(|error| format!("Cannot resolve {label} material: {error}"))?;
+            let mut remaining = match &arc_sweep {
+                Some(sweep) => sweep.clone()?,
+                None => planar_copper(&fragment).map_err(|error| format!("Cannot resolve {label} material: {error}"))?,
+            };
             for bore in nearby {
                 check()?;
                 let bore = &self.bores[bore];

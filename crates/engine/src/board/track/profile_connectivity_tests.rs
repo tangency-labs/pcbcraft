@@ -282,6 +282,33 @@ fn remove_pours_and_repour_rekey_the_shared_contact_report() {
     assert_eq!(answer(&session), false, "the repoured fill answers the same geometry the same way");
 }
 
+/// An ordinary arc ending at the center of its own plated via connects through the land: the
+/// drill bore removes only the copper inside it, and the remaining arc material crosses the
+/// plated annulus on every layer the via plates.
+#[test]
+fn an_arc_ending_at_its_own_via_connects_through_the_land() {
+    let (mut session, target, [_, _, _, bottom], net) = stock_fixture();
+    let board = target.board;
+    let net_target = json!({"kind":"persistent","project":target.project,"scope":{"kind":"board","id":board},"net":net});
+    edit(&mut session, ADD_VIA, json!({"board":board,"at":VIA_AT,"target":net_target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    // A 200 µm arc from the pad toward the via, ending exactly at the via center. The sweep
+    // stays inside the stock rectangle, so only the via's own drill reaches its copper.
+    let arc_start = PAD_AT;
+    let center = point((PAD_AT.x_nm + VIA_AT.x_nm) / 2, PAD_AT.y_nm);
+    edit(
+        &mut session,
+        crate::board::arc::SET_ARCS,
+        json!({"board":board,"arcs":[{
+            "id":Uuid::from_u128(0x949),"layer":bottom,"width_nm":200_000,
+            "center":center,"start":arc_start,"end":VIA_AT,"direction":"counterclockwise"
+        }]}),
+    );
+    let view = session.project().unwrap().board_view(target).unwrap();
+    let via = view.vias().iter().find(|via| via.at == VIA_AT).unwrap().id;
+    let report = super::profile_pad_connections(view, None, || Ok(())).unwrap();
+    assert_eq!(report[&via], Some(true), "the arc crosses the plated land after its own drill is subtracted");
+}
+
 /// A bottom track that overshoots the board edge still connects the pad and via inside its
 /// surviving in-stock fragment: pruning every crossing primitive would answer wrong, and the
 /// ordinary edge violation stays a separate finding.
