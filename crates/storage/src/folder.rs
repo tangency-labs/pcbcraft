@@ -279,7 +279,8 @@ fn publish(
         sync_dir(root.parent().ok_or("missing project parent")?)?;
     }
     regular_directory(root)?;
-    recover(root, &mut |_| Ok(()))?;
+    // A journal left by an earlier failed save is completed first, reporting the same phases.
+    recover(root, checkpoint)?;
     let baseline = read_documents(root, false)?;
     match expected {
         None if !baseline.is_empty() => return Err("That folder already contains a project. Choose a new or empty folder.".to_owned()),
@@ -294,6 +295,7 @@ fn publish(
         // earlier save's final root sync may not have happened.
         if committed.is_some() {
             sync_dir(root)?;
+            checkpoint("root-synced")?;
         }
         return Ok(());
     }
@@ -423,10 +425,13 @@ fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>)
             } else {
                 bound.parent.remove_file(&bound.name).map_err(error)?;
             }
+            // Exercises a failure between the leaf change and its parent sync.
+            checkpoint(&format!("replaced:{relative}"))?;
         }
         // Sync even when the leaf already holds `after`: an interrupted earlier recovery may
         // have replaced it without syncing its parent, and the journal is retired below.
         bound.parent.sync().map_err(error)?;
+        checkpoint(&format!("synced:{relative}"))?;
         if removed_owned_leaf {
             bound.remove_empty_parent()?;
         }

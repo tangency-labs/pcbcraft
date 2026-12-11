@@ -191,6 +191,56 @@ fn retry_without_newer_edits_finishes_the_failed_save() {
     }
 }
 
+/// Records every checkpoint a save reaches.
+fn recorder(reached: &mut Vec<String>) -> impl FnMut(&str) -> Result<(), String> + '_ {
+    move |phase: &str| {
+        reached.push(phase.to_owned());
+        Ok(())
+    }
+}
+
+/// A save that fails after replacing a document but before syncing its parent leaves matching
+/// bytes and an active journal. The retry's recovery still syncs that parent before it retires
+/// the journal, although it has nothing left to write there (#1046).
+#[test]
+fn retry_after_a_failed_parent_sync_syncs_it_before_retiring_the_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    let (snapshot, baseline) = published(&root, Encoding::Json);
+    let first = moved(&snapshot, 1_270_000);
+    let failed = baseline.save(first.clone(), Some(&snapshot), &mut interrupt_at("replaced:")).unwrap_err();
+    let path = failed.message().rsplit_once("replaced:").expect("interrupted after a replacement").1.to_owned();
+    assert!(root.join(".pcbcraft-save").exists(), "the journal stays active");
+    let retry = failed.retry().expect("a published failure hands back a retry baseline").clone();
+
+    let mut reached = Vec::new();
+    let (_, next) = retry.save(first, Some(&snapshot), &mut recorder(&mut reached)).unwrap();
+    let synced = reached.iter().position(|phase| *phase == format!("synced:{path}")).unwrap_or_else(|| panic!("{path} parent synced: {reached:?}"));
+    assert!(!reached.contains(&format!("replaced:{path}")), "{path} already held its new bytes: {reached:?}");
+    let completed = reached.iter().position(|phase| phase == "completed").expect("the journal was retired");
+    assert!(synced < completed, "{reached:?}");
+    assert!(!root.join(".pcbcraft-save").exists());
+    assert_eq!(open(&root).unwrap().1.documents(), next.documents());
+}
+
+/// An identical retry after the failed save already retired its journal has nothing to write,
+/// but still syncs the project root before it reports success (#1046).
+#[test]
+fn identical_retry_after_journal_retirement_syncs_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    let (snapshot, baseline) = published(&root, Encoding::Json);
+    let first = moved(&snapshot, 1_270_000);
+    let failed = baseline.save(first.clone(), Some(&snapshot), &mut interrupt_at("completed")).unwrap_err();
+    assert!(!root.join(".pcbcraft-save").exists(), "the journal was already retired");
+    let retry = failed.retry().expect("a published failure hands back a retry baseline").clone();
+
+    let mut reached = Vec::new();
+    let (_, next) = retry.save(first, Some(&snapshot), &mut recorder(&mut reached)).unwrap();
+    assert_eq!(reached, ["root-synced"], "nothing left to write, only the root sync");
+    assert_eq!(open(&root).unwrap().1.documents(), next.documents());
+}
+
 /// A failure before the journal is published leaves the folder as it was and hands back no
 /// retry baseline: the baseline that was used still matches the disk.
 #[test]
