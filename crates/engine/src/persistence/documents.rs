@@ -2970,7 +2970,7 @@ impl DocumentsEncoder {
     /// Number of board drawings checked for curved write-format selection in phase 31.
     #[cfg(test)]
     pub(crate) fn board_drawing_checks_progress(&self) -> Option<usize> {
-        (self.phase == 31 && self.board_checks.phase == 10).then_some(self.board_checks.index)
+        (self.phase == 31 && self.board_checks.phase == BOARD_DRAWING_CHECK_PHASE).then_some(self.board_checks.index)
     }
 
     /// Advance within the caller's record budget, checking the active buffer against the document byte limit.
@@ -4463,6 +4463,9 @@ impl MatchingGroupSteps {
     }
 }
 
+/// The last [`BoardChecks`] phase: one board drawing per step, after the reference-intent rows.
+const BOARD_DRAWING_CHECK_PHASE: u8 = 13;
+
 /// Check zone, arc, teardrop, pad-stack and write-format facts before the header without visiting
 /// all board records in one encoder step.
 #[derive(Default)]
@@ -4816,7 +4819,7 @@ impl BoardChecks {
             }
             // One drawing per step gathers the write-format facts; the first circular-arc edge
             // settles the curved header, so the scan stops there.
-            13 => {
+            BOARD_DRAWING_CHECK_PHASE => {
                 if let Some(item) = board.drawings.as_ref().and_then(|data| data.items.get(self.index)) {
                     self.drawing_format.observe(item);
                     if self.drawing_format.has_curved {
@@ -4852,7 +4855,7 @@ impl BoardChecks {
     /// Start the drawing scan when the board has drawings. Returns whether the pass is complete.
     fn enter_drawings(&mut self, board: &Board) -> bool {
         if board.drawings.as_ref().is_some_and(|data| !data.items.is_empty()) {
-            self.phase = 13;
+            self.phase = BOARD_DRAWING_CHECK_PHASE;
             self.index = 0;
             false
         } else {
