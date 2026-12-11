@@ -126,11 +126,18 @@ impl Guide {
     /// Reject automatic guides that cannot preserve the route head on their physical copper side.
     fn offset_for(circle: &Circle, head: Point, width: i64) -> Result<(bool, f64), String> {
         let radius = ((head.x_nm - circle.center.x_nm) as f64).hypot((head.y_nm - circle.center.y_nm) as f64);
+        if !(1. ..=pcbcraft_engine::schematic::MAX_CENTER_NM as f64).contains(&radius) {
+            return Err("The route head needs a supported nonzero guide radius.".into());
+        }
         let inside = circle.material_inside.unwrap_or(radius < circle.radius_nm);
         let gap = if inside { circle.radius_nm - radius } else { radius - circle.radius_nm };
         let clearance = gap - width as f64 / 2.;
         if !clearance.is_finite() || clearance < 0. || clearance > pcbcraft_engine::schematic::MAX_CENTER_NM as f64 {
             return Err("The route endpoint must be on the copper side of the guide with room for its width.".into());
+        }
+        let reconstructed = circle.radius_nm + if inside { -1. } else { 1. } * (clearance.round() + width as f64 / 2.);
+        if !(1. ..=pcbcraft_engine::schematic::MAX_CENTER_NM as f64).contains(&reconstructed) {
+            return Err("The preserved radius cannot be represented at this width.".into());
         }
         Ok((inside, radius))
     }
@@ -146,9 +153,6 @@ impl Guide {
         self.approaching = false;
         self.preview = None;
         self.error = None;
-    }
-    pub(super) fn head(&self, source: ViewInput, layer: &str) -> Option<Point> {
-        self.selected.as_ref().filter(|(captured, selected_layer, _)| *captured == source && selected_layer == layer).and(self.from)
     }
     /// Escape steps backward through endpoint, source selection and tool exit.
     pub(super) fn escape(&mut self) -> bool {
@@ -218,7 +222,7 @@ impl Guide {
 /// Cache source candidates once per revision, then capture a visible circumference. The start
 /// and destination snap to existing copper, while the analytic solver calculates tangent joins.
 pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state: &mut State, input: Input<'_>) -> Interaction {
-    let Input { view, active, hidden, source, enabled } = input;
+    let Input { view, active, hidden, source, enabled, popup_suspended } = input;
     let mut out = Interaction { consumed: true, ..Default::default() };
     if enabled && let (Some(source), Some(layer)) = (source, active) {
         let action = menu::named_context(response, format!("canvas_menu:{}:circle", source.view().0), |ui| {
@@ -263,6 +267,9 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         return out;
     }
     if !enabled {
+        if popup_suspended && (state.preparation.committing() || state.planning.committing()) {
+            return out;
+        }
         if guide.approaching {
             state.retry_route = None;
             state.committed = None;
@@ -319,9 +326,8 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         layer: Uuid::parse_str(layer).unwrap_or_default(),
         width_nm: state.width_nm,
     };
-    if contact.is_none() || guide.approaching {
-        let project = if guide.from.is_some() && !guide.approaching { circular_guide::pointer_endpoint } else { circular_guide::pointer_pickup };
-        match project(circle, &spec, camera.unsnapped(pointer, response.rect)) {
+    if (contact.is_none() || guide.approaching) && (guide.from.is_none() || guide.approaching) {
+        match circular_guide::pointer_pickup(circle, &spec, camera.unsnapped(pointer, response.rect)) {
             Ok(point) => spec.to = point,
             Err(error) => {
                 guide.preview = None;
@@ -362,10 +368,20 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         return out;
     };
     spec.from = from;
-    guide.next_start = contact.is_none().then_some(spec.to);
-    match if guide.clockwise.is_some() { circular_guide::plan(circle, &spec) } else { circular_guide::plan_best(circle, &spec) } {
+    let candidate = if contact.is_none() {
+        circular_guide::plan_pointer(circle, &spec, camera.unsnapped(pointer, response.rect), guide.clockwise.is_none()).map(|(chosen, plan)| {
+            spec = chosen;
+            plan
+        })
+    } else if guide.clockwise.is_some() {
+        circular_guide::plan(circle, &spec)
+    } else {
+        circular_guide::plan_best(circle, &spec)
+    };
+    match candidate {
         Ok(plan) => {
             guide.preview = Some(plan);
+            guide.next_start = contact.is_none().then_some(spec.to);
             guide.landing = Some(spec.to);
             guide.error = None;
         }
@@ -382,6 +398,7 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
     let mut params = json!({"board":view.target.board,"expected_revision":captured.revision,"guide":circle.address,"layer":layer,
         "from":from,"to":spec.to,"clearance_nm":spec.clearance_nm,"width_nm":spec.width_nm,"inside":spec.inside,"clockwise":spec.clockwise});
     if guide.clockwise.is_none()
+        && contact.is_some()
         && let Some(object) = params.as_object_mut()
     {
         object.remove("clockwise");
@@ -474,12 +491,17 @@ mod tests {
         let mut guide = Guide { catalog: Some((source, vec![near.clone(), feasible.clone()])), ..Default::default() };
         let layer = layer.to_string();
         let hidden = BTreeSet::new();
-        let input = Input { view, active: Some(&layer), hidden: &hidden, source: Some(source), enabled: true };
+        let input = Input { view, active: Some(&layer), hidden: &hidden, source: Some(source), enabled: true, popup_suspended: false };
         let camera = Camera::default();
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 1000.));
         let head = Point { x_nm: 1_000_000, y_nm: 0 };
         let pointer = camera.screen(head, rect);
         assert_eq!(guide.candidate(input, &camera, rect, pointer, Some((head, 250_000))).unwrap().address, feasible.address);
         assert_eq!(guide.candidate(input, &camera, rect, pointer, None).unwrap().address, near.address);
+        let zero = circle(3, head.x_nm, 1_000_000.);
+        guide.catalog = Some((source, vec![zero.clone(), feasible.clone()]));
+        let pointer = camera.screen(Point { x_nm: 2_000_000, y_nm: 0 }, rect);
+        assert_eq!(guide.candidate(input, &camera, rect, pointer, Some((head, 250_000))).unwrap().address, feasible.address);
+        assert_eq!(guide.candidate(input, &camera, rect, pointer, None).unwrap().address, zero.address);
     }
 }

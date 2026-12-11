@@ -1011,6 +1011,31 @@ impl CopperEditJob {
         self.displacements = Some(replacements::Changes { tracks: plan.replacements, vias: plan.via_moves });
         Ok(false)
     }
+    /// Capture original pad lands incrementally for contact preservation on straight or arc boards.
+    fn capture_source_lands(&mut self, budget: usize) -> Result<bool, CommandError> {
+        let source = &self.context.source;
+        let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let mut base = match self.context.base.try_lock() {
+            Ok(base) => base,
+            Err(TryLockError::WouldBlock) => return Ok(false),
+            Err(TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("copper preparation state is unavailable".into())),
+        };
+        if base.ready.is_none() {
+            let next = base.next;
+            let count = budget.min(32);
+            let projected = lands_from_footprints(view.footprints_batch(&mut base.projection, next, count));
+            base.lands.extend(projected);
+            base.next = base.next.saturating_add(count);
+            if base.next < source.snapshot.board.footprints.len() {
+                return Ok(false);
+            }
+            base.lands.iter().try_for_each(Land::validate_material).map_err(CommandError::Unavailable)?;
+            base.ready = Some(Arc::new(std::mem::take(&mut base.lands)));
+        }
+        self.lands = base.ready.clone();
+        Ok(true)
+    }
+
     /// Validate a route candidate on a board with circular copper arcs, in place of the
     /// straight-only incremental contact phases. Supported ordinary track/via edits and
     /// radius/guide routes share this path, including compound displacements. Unsupported
@@ -1044,6 +1069,24 @@ impl CopperEditJob {
                 | crate::board::circular_guide::ROUTE_GUIDE
         ) {
             return Err(CommandError::Unavailable(crate::board::arc::UNSUPPORTED.into()));
+        }
+        if self.contact_check.is_some() {
+            if !self.capture_source_lands(budget)? {
+                return Ok(false);
+            }
+            let view = self
+                .context
+                .source
+                .snapshot
+                .board_view(self.context.source.target)
+                .ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+            if let (Some(check), Some(lands)) = (self.contact_check.as_mut(), self.lands.as_deref())
+                && check.step(view, lands, budget)?
+            {
+                self.contact_check = None;
+            }
+            self.work = self.work.saturating_add(budget);
+            return Ok(false);
         }
         let candidate = self.candidate.clone().ok_or_else(|| CommandError::Unavailable("missing route candidate".into()))?;
         let source = &self.context.source;
@@ -1313,26 +1356,9 @@ impl CopperEditJob {
                 self.lands = Some(Arc::new(projected));
             }
             1 => {
-                let source = &self.context.source;
-                let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-                let mut base = match self.context.base.try_lock() {
-                    Ok(base) => base,
-                    Err(TryLockError::WouldBlock) => return Ok(false),
-                    Err(TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("copper preparation state is unavailable".into())),
-                };
-                if base.ready.is_none() {
-                    let next = base.next;
-                    let count = budget.min(32);
-                    let projected = lands_from_footprints(view.footprints_batch(&mut base.projection, next, count));
-                    base.lands.extend(projected);
-                    base.next = base.next.saturating_add(count);
-                    if base.next < source.snapshot.board.footprints.len() {
-                        return Ok(false);
-                    }
-                    base.lands.iter().try_for_each(Land::validate_material).map_err(CommandError::Unavailable)?;
-                    base.ready = Some(Arc::new(std::mem::take(&mut base.lands)));
+                if !self.capture_source_lands(budget)? {
+                    return Ok(false);
                 }
-                self.lands = base.ready.clone();
                 if let (Some(lands), Some(candidate)) = (&self.lands, &self.candidate) {
                     self.builder = Some(IslandBuilder::new(lands, &candidate.board.tracks, &candidate.board.vias));
                 }

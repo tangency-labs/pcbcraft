@@ -1553,7 +1553,7 @@ impl ParamKind {
                 .filter(board::circular_guide::Address::valid)
                 .ok_or(())
                 .map(|_| ())
-                .map_err(|_| "must address a circular guide by footprint, kind and revision-local index"),
+                .map_err(|_| "must address a circular guide as {kind: drawing, drawing: non-nil UUID} or {kind: hole/artwork, footprint: ID, index: revision-local index}"),
             Self::OutlineCornerSize if value.as_i64().is_some_and(|n| (1..=crate::schematic::MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::OutlineCornerSize => Err("must be a positive integer in nanometers within board coordinate bounds"),
             Self::OutlineCorners => value

@@ -9107,11 +9107,14 @@ fn circular_guide_canvas_routes_around_hole_and_undoes_once() {
 #[cfg(feature = "performance-harness")]
 fn capture_circular_guide(h: &mut Harness<'_, PcbApp>, stage: &str) {
     let Some(directory) = std::env::var_os("PCBCRAFT_GUIDE_CAPTURE_DIR") else { return };
+    let original_theme = h.state().preferences.theme;
     for (theme, name) in [(crate::ThemeChoice::Dark, "dark"), (crate::ThemeChoice::Light, "light")] {
         h.state_mut().preferences.theme = theme;
         h.run_steps(2);
         h.render().unwrap().save(std::path::Path::new(&directory).join(format!("guided-{stage}-{name}.png"))).unwrap();
     }
+    h.state_mut().preferences.theme = original_theme;
+    h.run_steps(2);
 }
 
 /// One real canvas project exercises both the circular perimeter and the internal hole.
@@ -9273,7 +9276,10 @@ fn circular_board_dynamic_mode_preserves_the_route() {
         assert!(prefix.len() >= 2);
         right_click_route(&mut h, Point { x_nm: 6_000_000, y_nm: 8_000_000 });
         #[cfg(feature = "performance-harness")]
-        capture_circular_guide(&mut h, "normal-route-menu");
+        {
+            capture_circular_guide(&mut h, "normal-route-menu");
+            assert_eq!(h.state().preferences.theme, theme);
+        }
         click(&mut h, "Follow circle");
         assert!(h.state().views.active.board.tracks.radius.guided);
         assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some(prefix.as_slice()));
@@ -9477,10 +9483,25 @@ fn radius_closed_panel_rechecks_text_after_escape() {
     click_route(&mut h, Point { x_nm: 2_540_000, y_nm: -7_620_000 });
     h.key_press(Key::Escape);
     h.run();
+    assert!(h.state().views.active.board.tracks.radius.active);
+
     click_route(&mut h, Point { x_nm: 2_540_000, y_nm: -7_620_000 });
     click_route(&mut h, Point { x_nm: 3_810_000, y_nm: -5_080_000 });
     h.run_steps(100);
     assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
+    assert!(h.state().views.active.board.tracks.radius.active);
+    assert!(h.state().message.as_deref().is_some_and(|m| m.contains("positive radius")));
+    h.state_mut().views.active.board.router_settings_open = true;
+    h.run();
+    click(&mut h, "Centerline radius");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.get_by_label("Centerline radius").type_text("2.54 mm");
+    h.run();
+    click(&mut h, "Close");
+    click_route(&mut h, Point { x_nm: 3_810_000, y_nm: -5_080_000 });
+    h.run_steps(100);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().len(), 1);
 }
 
 /// An unrelated property publication cannot adopt the arc endpoint being hovered. A radius
@@ -9544,6 +9565,7 @@ fn circular_hover_does_not_advance_after_property_publication() {
     let board = h.state().session.project().unwrap().board_view(target).unwrap();
     assert!(board.arc_tracks().is_empty());
     assert_eq!(board.tracks().iter().find(|t| t.id == track).unwrap().width_nm, 300_000);
+    assert!(h.state().views.active.board.tracks.remembered_route_head().is_none());
     h.state_mut().start_route();
     assert!(h.state().views.active.board.tracks.fixed_route_points().is_none());
 }

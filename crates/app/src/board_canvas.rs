@@ -485,6 +485,13 @@ pub(super) fn show(
         state.tracks.move_requested = true;
     }
     // An actual pad can claim its click. The footprint envelope never masks exposed copper.
+    let route_eligible = state.draft.is_none()
+        && state.box_drag.is_none()
+        && !footprint_drag
+        && state.zones.tool.is_none()
+        && state.zones.source().is_none()
+        && state.drawing.tool.is_none()
+        && state.drawing.source().is_none();
     let route = crate::board_tracks::interact(
         ui,
         &response,
@@ -494,14 +501,8 @@ pub(super) fn show(
         state.active_layer.as_deref(),
         &state.hidden_layers,
         source,
-        (enabled || owner_enabled && route_menu_open)
-            && state.draft.is_none()
-            && state.box_drag.is_none()
-            && !footprint_drag
-            && state.zones.tool.is_none()
-            && state.zones.source().is_none()
-            && state.drawing.tool.is_none()
-            && state.drawing.source().is_none(),
+        (enabled || owner_enabled && route_menu_open) && route_eligible,
+        owner_enabled && popup_open && route_eligible,
         if primary_drag { press_on_pad } else { over_pad.is_some() },
         copper_kinds,
     );

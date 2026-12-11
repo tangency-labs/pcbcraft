@@ -2121,8 +2121,9 @@ fn connected_drag_does_not_highlight_its_own_forward_bend() {
     }
 }
 
-/// Touching a foreign via must light up that via alone, even while the proposed
-/// segment still touches the original via and a fixed leg on its own net.
+/// With and without an unrelated arc, the foreign via is the only blocker while the
+/// segment retains its own via/leg. The explicit collision override permits the short
+/// as a warning and Undo restores the original board.
 #[test]
 fn highlight_drag_identifies_only_the_foreign_contact() {
     for with_arc in [false, true] {

@@ -409,7 +409,7 @@ impl PcbApp {
                 label: "Follow circle",
                 description: "Route around a circular hole or graphic with tangent connections",
                 shortcut: "",
-                enabled: enabled && self.can_route() && !editing,
+                enabled: enabled && self.can_route_circular() && !editing,
                 active: self.views.active.board.tracks.radius.active && self.views.active.board.tracks.radius.guided,
                 menu_check: None,
             },
@@ -418,7 +418,7 @@ impl PcbApp {
                 label: "Radius track",
                 description: "Route a circular track at a specified centerline radius",
                 shortcut: "",
-                enabled: enabled && self.can_route() && !editing,
+                enabled: enabled && self.can_route_circular() && !editing,
                 active: self.views.active.board.tracks.radius.active && !self.views.active.board.tracks.radius.guided,
                 menu_check: None,
             },
@@ -974,12 +974,18 @@ impl PcbApp {
         self.views.active.board.tracks.start();
     }
 
+    /// Circular placement additionally requires geometry without active teardrops.
+    fn can_route_circular(&self) -> bool {
+        self.can_route()
+            && self.views.active.board.target.and_then(|t| self.session.project()?.board_view(t)).is_some_and(|b| b.require_no_teardrops().is_ok())
+    }
+
     /// Arm circular-guide routing with the same owner checks and cancellation as Track.
     pub(super) fn start_circle_route(&mut self) {
         if self.views.active.board.tracks.committing() {
             return;
         }
-        if self.views.active.workspace != Workspace::Board || self.views.active.board.editing_footprint() || !self.can_route() {
+        if self.views.active.workspace != Workspace::Board || self.views.active.board.editing_footprint() || !self.can_route_circular() {
             return;
         }
         self.views.active.board.drawing.cancel();
@@ -997,7 +1003,7 @@ impl PcbApp {
         if self.views.active.board.tracks.committing() {
             return;
         }
-        if self.views.active.workspace != Workspace::Board || self.views.active.board.editing_footprint() || !self.can_route() {
+        if self.views.active.workspace != Workspace::Board || self.views.active.board.editing_footprint() || !self.can_route_circular() {
             return;
         }
         let board = &mut self.views.active.board;

@@ -88,9 +88,6 @@ impl Radius {
     pub(super) fn entry_prepared(&mut self, point: Point) {
         self.guide.next_start = Some(point);
     }
-    pub(super) fn head(&self, source: ViewInput, layer: &str) -> Option<Point> {
-        self.guide.head(source, layer)
-    }
     /// Whether the canvas gesture has captured its first point.
     #[cfg(test)]
     pub(crate) fn has_start(&self) -> bool {
@@ -170,12 +167,14 @@ pub(super) struct Input<'a> {
     pub hidden: &'a BTreeSet<String>,
     pub source: Option<ViewInput>,
     pub enabled: bool,
+    /// An unrelated nonmodal popup owns pointer input while this view keeps authority.
+    pub popup_suspended: bool,
 }
 
 /// Capture each click against one revision and layer. Pointer changes coalesce on the existing
 /// preparation queue; blocked clicks retain the draft so the user can move to a clear sweep.
 pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state: &mut State, input: Input<'_>) -> Interaction {
-    let Input { view, active, hidden, source, enabled } = input;
+    let Input { view, active, hidden, source, enabled, popup_suspended } = input;
     let mut out = Interaction { consumed: true, ..Default::default() };
     if !can_route(view, active, hidden) {
         state.cancel();
@@ -195,7 +194,9 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
     // Opening a routing-settings choice suspends canvas input without discarding the start
     // and tangent. The host cancels pending work while modal operations own the view.
     if !enabled {
-        state.preparation.cancel();
+        if !popup_suspended || !state.preparation.committing() {
+            state.preparation.cancel();
+        }
         return out;
     }
     if crate::board_canvas::secondary_pressed_here(response) {
@@ -292,5 +293,82 @@ pub(crate) fn paint(p: &egui::Painter, response: &Response, camera: &Camera, vie
         pcbcraft_chrome::board::drawing_target(p, camera.screen(arc.end, rect));
     } else if let Some(pointer) = response.hover_pos() {
         p.line_segment([a, pointer], egui::Stroke::new(1., pcbcraft_chrome::canvas_scheme::active().collision));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor_view::{EditorView, ViewId, Workspace};
+
+    /// Numeric and guided requests survive nonmodal pointer suspension, while ownership or
+    /// source loss still revokes them before publication. No worker is polled in this test.
+    #[test]
+    fn circular_pending_placements_distinguish_popups_from_authority_loss() {
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let mut editor = EditorView::new(ViewId(781));
+        editor.bind_opened_project(&session);
+        editor.switch(Workspace::Board, &session);
+        let source = editor.input(&session).unwrap();
+        let board = session.project().unwrap().board_view(editor.board.target.unwrap()).unwrap();
+        let layer = board.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id.to_string();
+        let hidden = BTreeSet::new();
+        for guided in [false, true] {
+            for (popup, stale) in [(true, false), (false, false), (true, true)] {
+                let mut state = State::default();
+                state.radius.active = true;
+                state.radius.guided = guided;
+                if guided {
+                    state.radius.select_automatic(
+                        source,
+                        &layer,
+                        pcbcraft_engine::board::circular_guide::Circle {
+                            board: board.target,
+                            address: pcbcraft_engine::board::circular_guide::Address::Drawing { drawing: Uuid::from_u128(1) },
+                            center: Point { x_nm: 0, y_nm: 0 },
+                            radius_nm: 3_000_000.,
+                            physical_hole: false,
+                            material_inside: None,
+                            label: String::new(),
+                            layer: None,
+                        },
+                    );
+                } else {
+                    state.radius.start = Some((source, layer.clone(), Point { x_nm: 0, y_nm: 0 }));
+                }
+                state
+                    .preparation
+                    .request(
+                        Command::new(
+                            source,
+                            pcbcraft_engine::ADD_TRACKS,
+                            json!({"layer":layer,"points":[{"x_nm":0,"y_nm":0},{"x_nm":1_000_000,"y_nm":0}],"expected_revision":source.revision}),
+                        ),
+                        Some(layer.clone()),
+                        (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
+                        true,
+                    )
+                    .unwrap();
+                let mut captured = source;
+                if stale {
+                    captured.revision += 1;
+                }
+                let ctx = egui::Context::default();
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let response = ui.allocate_rect(ui.max_rect(), egui::Sense::hover());
+                    interact(
+                        ui,
+                        &response,
+                        &Camera::default(),
+                        &mut state,
+                        Input { view: board, active: Some(&layer), hidden: &hidden, source: Some(captured), enabled: false, popup_suspended: popup },
+                    );
+                });
+                output.textures_delta.clear();
+                assert_eq!(state.preparation.committing(), popup && !stale, "guided={guided}, popup={popup}, stale={stale}");
+            }
+        }
     }
 }

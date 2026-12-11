@@ -119,11 +119,18 @@ fn circular_guide_refuses_obstacles_and_invalid_sources() {
     current["expected_revision"] = json!(s.revision());
     let before = encode_documents(s.snapshot().unwrap()).unwrap();
     assert!(s.execute(ROUTE_GUIDE, &current).is_err());
-    current["inside"] = json!(true);
-    assert!(s.execute(ROUTE_GUIDE, &current).is_err());
-    current["guide"]["index"] = json!(999);
-    assert!(s.execute(ROUTE_GUIDE, &current).is_err());
     assert_eq!(before, encode_documents(s.snapshot().unwrap()).unwrap());
+    let mut clear = fixture::session().unwrap();
+    let known_good = request(&clear);
+    let mut preview = known_good.clone();
+    preview["dry_run"] = json!(true);
+    clear.execute(ROUTE_GUIDE, &preview).unwrap();
+    let mut inside = known_good.clone();
+    inside["inside"] = json!(true);
+    assert!(clear.execute(ROUTE_GUIDE, &inside).unwrap_err().to_string().contains("physical hole"));
+    let mut invalid = known_good;
+    invalid["guide"]["index"] = json!(254);
+    assert!(clear.execute(ROUTE_GUIDE, &invalid).unwrap_err().to_string().contains("unavailable"));
 }
 
 /// Source pose is resolved analytically after rotation and bottom mirroring, not from paths.
@@ -475,5 +482,77 @@ fn circular_guide_excludes_intersecting_outline_drawings() {
     assert!(circles(v).is_empty());
     for d in v.drawings() {
         assert!(resolve(v, &Address::Drawing { drawing: d.id }).is_err());
+    }
+}
+
+/// Automatic free endpoints retain the shorter counterclockwise posture even when native
+/// tangent rounding gives the two starts different radii.
+#[test]
+fn circular_pointer_projects_each_automatic_posture_independently() {
+    let s = fixture::session().unwrap();
+    let req = request(&s);
+    let mut circle = circles(s.project().unwrap().boards().next().unwrap()).into_iter().find(|c| c.physical_hole).unwrap();
+    circle.center = point(0, 0);
+    circle.radius_nm = 3_000_000.;
+    circle.physical_hole = false;
+    circle.material_inside = None;
+    let spec = Spec {
+        from: point(8_958_954, 1_857_543),
+        to: point(0, 0),
+        clearance_nm: 500_000,
+        inside: false,
+        clockwise: true,
+        layer: serde_json::from_value(req["layer"].clone()).unwrap(),
+        width_nm: 250_000,
+    };
+    let (chosen, arc) = plan_pointer(&circle, &spec, point(4 * MM, 2 * MM), true).unwrap();
+    assert!(!chosen.clockwise);
+    assert_eq!(chosen.to, pointer_endpoint(&circle, &chosen, point(4 * MM, 2 * MM)).unwrap());
+    assert_eq!(arc.arc.end, plan(&circle, &chosen).unwrap().arc.end);
+    // Exact/snapped destinations remain unchanged by the ordinary best-plan API.
+    let original = point(-10 * MM, -4 * MM);
+    let exact = Spec { to: original, ..spec };
+    assert!(plan_best(&circle, &exact).unwrap().leads.iter().any(|t| t.end == original));
+}
+
+/// A prefix touching a stationary island cannot grant its arc permission to rejoin that
+/// island mid-sweep. The same request without the incidental source stroke remains placeable.
+#[test]
+fn circular_prefix_does_not_authorize_mid_sweep_rejoins() {
+    for variant in 0..3 {
+        let blocked = variant != 0;
+        let mut s = crate::Session::default();
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+        let view = s.project().unwrap().boards().next().unwrap();
+        let target = view.target;
+        let layer = view.layers().into_iter().find(|l| l.purpose == super::super::setup::LayerPurpose::Copper).unwrap().id;
+        let silk = view.layers().into_iter().find(|l| l.purpose == super::super::setup::LayerPurpose::Silkscreen).unwrap().id;
+        s.apply(super::super::drawing::ADD_DRAWING,&json!({"board":target.board,"layer":silk,"closed":true,"stroke_nm":100_000,"points":[point(-3*MM,0),point(3*MM,0)],"arcs":[{"edge":0,"center":point(0,0),"direction":"clockwise"},{"edge":1,"center":point(0,0),"direction":"clockwise"}],"expected_revision":s.revision()})).unwrap();
+        let circle = circles(s.project().unwrap().board_view(target).unwrap()).remove(0);
+        let radius = 3_625_000;
+        let source_y = radius + if variant == 2 { 250_000 } else { 0 };
+        if variant == 2 {
+            let rules = crate::board::rules::Values { clearance_nm: 0, ..Default::default() };
+            s.apply(crate::SET_RULES, &json!({"board":target.board,"rules":rules,"expected_revision":s.revision()})).unwrap();
+        }
+        if blocked {
+            s.apply(
+                crate::ADD_TRACKS,
+                &json!({"layer":layer,"width_nm":250_000,"points":[point(-5*MM,source_y),point(5*MM,source_y)],"expected_revision":s.revision()}),
+            )
+            .unwrap();
+        }
+        let params = json!({"board":target.board,"guide":circle.address,"layer":layer,"from":point(radius,0),"to":point(-radius,0),"width_nm":250_000,"clearance_nm":500_000,"clockwise":true,"prefix":{"layer":layer,"width_nm":250_000,"points":[point(radius,source_y),point(radius,0)]},"expected_revision":s.revision()});
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let result = s.execute(ROUTE_GUIDE, &params);
+        if blocked {
+            assert!(result.is_err(), "mid-sweep join must refuse");
+            assert_eq!(before, encode_documents(s.snapshot().unwrap()).unwrap());
+        } else {
+            result.unwrap();
+            s.apply("edit.undo", &json!({})).unwrap();
+            assert_eq!(before, encode_documents(s.snapshot().unwrap()).unwrap());
+        }
     }
 }

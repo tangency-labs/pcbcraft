@@ -273,7 +273,7 @@ pub(super) struct State {
     via_diameter_override: Option<i64>,
     via_drill_override: Option<i64>,
     pub(super) radius: radius::Radius,
-    /// Opt-in, view-local routing preference; Ctrl retains its existing free-position meaning.
+    /// Enabled by default with a view-local opt-out; Ctrl retains free-position behavior.
     pub(super) auto_follow_circle: bool,
     auto_follow_suppressed: bool,
     auto_follow_released: bool,
@@ -621,6 +621,12 @@ impl State {
         }
         self.rules_source = Some(key);
     }
+    /// Published endpoint retained for regression checks before a new tool clears it.
+    #[cfg(test)]
+    pub(crate) fn remembered_route_head(&self) -> Option<Point> {
+        self.last_route_head.as_ref().map(|(_, _, p)| *p)
+    }
+
     /// Arm the route tool with no authored changes; the first click captures revision and layer.
     pub(super) fn start(&mut self) {
         self.cancel();
@@ -1222,12 +1228,13 @@ pub(super) fn interact(
     hidden: &BTreeSet<String>,
     source: Option<ViewInput>,
     enabled: bool,
+    popup_suspended: bool,
     over_pad: bool,
     kinds: Kinds,
 ) -> Interaction {
     state.sync_rules(view);
     state.sync_snap_source(source);
-    match state.auto_circle(ui, response, camera, radius::Input { view, active, hidden, source, enabled }) {
+    match state.auto_circle(ui, response, camera, radius::Input { view, active, hidden, source, enabled, popup_suspended }) {
         Ok(true) => {
             state.take_key_requests();
             return Interaction { consumed: true, ..Default::default() };
@@ -1241,7 +1248,7 @@ pub(super) fn interact(
     if state.radius.active {
         // Unsupported shortcuts belong to this frame, never to a later tool or selection.
         state.take_key_requests();
-        return radius::interact(ui, response, camera, state, radius::Input { view, active, hidden, source, enabled });
+        return radius::interact(ui, response, camera, state, radius::Input { view, active, hidden, source, enabled, popup_suspended });
     }
     let mut out = Interaction::default();
     if !state.preparation.committing() {

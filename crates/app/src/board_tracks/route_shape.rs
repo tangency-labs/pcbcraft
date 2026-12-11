@@ -24,11 +24,7 @@ impl State {
         let (Some(source), Some(layer)) = (input.source, input.active) else { return Ok(false) };
         if self.radius.temporary() {
             if exit_follow {
-                let resumed = self.resume_route(input.view, source, layer)?;
-                if held {
-                    self.auto_follow_suppressed = false;
-                }
-                return Ok(resumed);
+                return self.resume_follow(input.view, source, layer, held);
             }
             return Ok(false);
         }
@@ -65,6 +61,17 @@ impl State {
     fn follow_exit_requested(&mut self, held: bool) -> bool {
         self.auto_follow_released |= !held;
         (self.auto_follow_released || !self.auto_follow_circle || self.auto_follow_suppressed) && !self.committing()
+    }
+
+    /// A genuinely new hold can recapture after pending publication; explicit cancellation
+    /// keeps suppression until physical Alt release, regardless of the current held state.
+    fn resume_follow(&mut self, view: BoardView<'_>, source: ViewInput, layer: &str, held: bool) -> Result<bool, String> {
+        let fresh_hold = self.auto_follow_released && held && !self.auto_follow_suppressed;
+        let resumed = self.resume_route(view, source, layer)?;
+        if fresh_hold {
+            self.auto_follow_suppressed = false;
+        }
+        Ok(resumed)
     }
 
     /// Construct both fresh pickups and resumed arc endpoints through the same class defaults.
@@ -142,11 +149,7 @@ impl State {
             self.draft.clone().filter(|d| d.source == source && d.layer == layer)
         } else if let Some(draft) = self.draft.as_ref().filter(|d| d.source == source && d.layer == layer) {
             Some(draft.clone())
-        } else if let Some(point) = self
-            .radius
-            .head(source, layer)
-            .or_else(|| self.last_route_head.as_ref().filter(|(captured, l, _)| *captured == source && l == layer).map(|(_, _, p)| *p))
-        {
+        } else if let Some(point) = self.last_route_head.as_ref().filter(|(captured, l, _)| *captured == source && l == layer).map(|(_, _, p)| *p) {
             Some(self.new_draft(view, source, layer, point, None)?)
         } else {
             None
@@ -248,5 +251,48 @@ mod tests {
         assert!(!state.follow_exit_requested(true));
         state.preparation.cancel();
         assert!(state.follow_exit_requested(true));
+    }
+    /// An unplaced manual pickup never becomes the ordinary router's head, and an explicit
+    /// Alt cancellation remains suppressed. A new hold after release restores published copper.
+    #[test]
+    fn circular_resume_uses_published_authority_and_keeps_cancel_suppression() {
+        let mut s = pcbcraft_engine::Session::default();
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        s.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+        let mut editor = EditorView::new(ViewId(780));
+        editor.bind_opened_project(&s);
+        editor.switch(Workspace::Board, &s);
+        let source = editor.input(&s).unwrap();
+        let view = s.project().unwrap().board_view(editor.board.target.unwrap()).unwrap();
+        let layer = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id.to_string();
+        let circle = pcbcraft_engine::board::circular_guide::Circle {
+            board: view.target,
+            address: pcbcraft_engine::board::circular_guide::Address::Drawing { drawing: Uuid::from_u128(1) },
+            center: Point { x_nm: 0, y_nm: 0 },
+            radius_nm: 3_000_000.,
+            physical_hole: false,
+            material_inside: None,
+            label: String::new(),
+            layer: None,
+        };
+        let pickup = Point { x_nm: 4_000_000, y_nm: 0 };
+        let published = Point { x_nm: 0, y_nm: 4_000_000 };
+        let mut state = State::default();
+        state.follow_circle();
+        state.radius.select_automatic(source, &layer, circle.clone());
+        state.radius.preserve_radius(pickup, 250_000).unwrap();
+        state.escape();
+        state.resume_follow(view, source, &layer, true).unwrap();
+        assert!(state.fixed_route_points().is_none());
+        assert!(state.auto_follow_suppressed);
+        state.follow_circle();
+        state.radius.select_automatic(source, &layer, circle);
+        state.radius.preserve_radius(pickup, 250_000).unwrap();
+        state.last_route_head = Some((source, layer.clone(), published));
+        state.auto_follow_suppressed = false;
+        state.auto_follow_released = true;
+        state.resume_follow(view, source, &layer, true).unwrap();
+        assert_eq!(state.fixed_route_points(), Some([published].as_slice()));
+        assert!(!state.auto_follow_suppressed);
     }
 }

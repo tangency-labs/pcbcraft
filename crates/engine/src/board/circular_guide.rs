@@ -135,7 +135,8 @@ pub fn resolve(view: BoardView<'_>, address: &Address) -> Result<Circle, Command
 }
 
 /// Inputs shared by the canvas and engine command. `clearance_nm` is the shortest distance
-/// from guide circumference to the route's copper edge, with inside/outside chosen explicitly.
+/// from the guide circumference to the concentric arc's copper edge. Tangent leads have
+/// separate worker clearance checks; an inside artwork lead may approach the guide more closely.
 #[derive(Clone, Debug)]
 pub struct Spec {
     pub from: Point,
@@ -230,15 +231,39 @@ pub fn plan_best(circle: &Circle, spec: &Spec) -> Result<Plan, CommandError> {
     let first = plan(circle, spec);
     let second = plan(circle, &reversed);
     match (first, second) {
-        (Ok(a), Ok(b)) => {
-            let length = |p: &Plan| {
-                p.arc.length_nm().map_or(f64::INFINITY, |n| n as f64)
-                    + p.leads.iter().map(|t| ((t.end.x_nm - t.start.x_nm) as f64).hypot((t.end.y_nm - t.start.y_nm) as f64)).sum::<f64>()
-            };
-            let ordering = length(&a).total_cmp(&length(&b));
-            Ok(if ordering.is_lt() || ordering.is_eq() && spec.clockwise { a } else { b })
-        }
+        (Ok(a), Ok(b)) => Ok(if prefer_plan(&a, &b) { a } else { b }),
         (Ok(p), Err(_)) | (Err(_), Ok(p)) => Ok(p),
+        (Err(error), Err(_)) => Err(error),
+    }
+}
+
+/// Compare complete tangent paths, retaining the clockwise sweep on an exact length tie.
+fn prefer_plan(a: &Plan, b: &Plan) -> bool {
+    let length = |p: &Plan| {
+        p.arc.length_nm().map_or(f64::INFINITY, |n| n as f64)
+            + p.leads.iter().map(|t| ((t.end.x_nm - t.start.x_nm) as f64).hypot((t.end.y_nm - t.start.y_nm) as f64)).sum::<f64>()
+    };
+    let order = length(a).total_cmp(&length(b));
+    order.is_lt() || order.is_eq() && a.arc.direction == super::arc::Direction::Clockwise
+}
+
+/// Project and plan each automatic free-end sweep on its own rounded pickup radius.
+/// Return its endpoint and direction together for authoritative submission; exact copper
+/// destinations continue to use `plan` or `plan_best` without pointer projection.
+pub fn plan_pointer(circle: &Circle, spec: &Spec, pointer: Point, automatic: bool) -> Result<(Spec, Plan), CommandError> {
+    let candidate = |clockwise| {
+        let mut chosen = spec.clone();
+        chosen.clockwise = clockwise;
+        chosen.to = pointer_endpoint(circle, &chosen, pointer)?;
+        let plan = plan(circle, &chosen)?;
+        Ok::<_, CommandError>((chosen, plan))
+    };
+    if !automatic {
+        return candidate(spec.clockwise);
+    }
+    match (candidate(true), candidate(false)) {
+        (Ok(a), Ok(b)) => Ok(if prefer_plan(&a.1, &b.1) { a } else { b }),
+        (Ok(a), Err(_)) | (Err(_), Ok(a)) => Ok(a),
         (Err(error), Err(_)) => Err(error),
     }
 }

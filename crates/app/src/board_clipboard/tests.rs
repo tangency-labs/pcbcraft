@@ -651,6 +651,10 @@ fn teardrop_board_clipboard_preserves_revision_and_history() {
     app.session
         .apply(EDIT_TEARDROPS, &json!({"board":target.board,"edits":{"add":[intent],"remove":[]},"expected_revision":app.session.revision()}))
         .unwrap();
+    app.start_circle_route();
+    assert!(!app.views.active.board.tracks.radius.active);
+    app.start_radius_route();
+    assert!(!app.views.active.board.tracks.radius.active);
     app.session.apply("project.rename", &json!({"name":"History sentinel"})).unwrap();
     app.session.apply("edit.undo", &json!({})).unwrap();
     let before = app.session.snapshot().unwrap();
