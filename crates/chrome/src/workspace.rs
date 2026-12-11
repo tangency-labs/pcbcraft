@@ -1870,6 +1870,20 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
             p.circle(at(32.0, 32.0), 7.0 * size / 64.0, t.panel, stroke(3.0, ink));
         }
         ToolIcon::Sheet | ToolIcon::HierarchicalLabel | ToolIcon::Symbol | ToolIcon::Wire => {}
+        // Schematic and EDA glyphs that `ribbon_icons::paint` draws above in the theme palette.
+        ToolIcon::Subsheet
+        | ToolIcon::Power
+        | ToolIcon::Text
+        | ToolIcon::Bus
+        | ToolIcon::NetLabel
+        | ToolIcon::Move
+        | ToolIcon::Rotate
+        | ToolIcon::Mirror
+        | ToolIcon::Rules
+        | ToolIcon::Erc
+        | ToolIcon::Annotate
+        | ToolIcon::Bom
+        | ToolIcon::Sync => {}
         // Generic commands draw their shared master above.
         ToolIcon::Shared(_)
         | ToolIcon::Select
