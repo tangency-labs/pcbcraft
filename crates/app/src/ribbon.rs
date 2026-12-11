@@ -62,6 +62,7 @@ enum Action {
     Text,
     NewSheet,
     MoveToNewSheet,
+    MergeIntoParentSheet,
     Subsheet,
     Wire,
     NoConnect,
@@ -323,8 +324,10 @@ const LIBRARIES: &[Group] = &[
         extras: &[],
     },
 ];
-const SHEET_EXTRAS: &[ToolSpec] =
-    &[tool(Action::MoveToNewSheet, "Move to New Sheet…", Icon::Sheet, "Move the selected symbols and net labels to a new child sheet", None)];
+const SHEET_EXTRAS: &[ToolSpec] = &[
+    tool(Action::MoveToNewSheet, "Move to New Sheet…", Icon::Sheet, "Move the selected symbols and net labels to a new child sheet", None),
+    tool(Action::MergeIntoParentSheet, "Merge into Parent Sheet…", Icon::Sheet, "Merge the active child sheet back into its parent sheet", None),
+];
 const SHEET_GROUPS: &[Group] = &[Group { title: "Sheets", tools: SHEETS, extras: SHEET_EXTRAS }];
 
 impl Action {
@@ -350,6 +353,7 @@ impl Action {
                 | Self::HierarchicalLabel
                 | Self::NewSheet
                 | Self::MoveToNewSheet
+                | Self::MergeIntoParentSheet
                 | Self::Subsheet
                 | Self::Wire
                 | Self::Bus
@@ -411,6 +415,11 @@ impl Action {
                 schematic
                     && app.views.active.schematic.tool.is_none()
                     && (!app.views.active.schematic.selection.symbols.is_empty() || !app.views.active.schematic.selection.net_labels.is_empty())
+            }
+            Self::MergeIntoParentSheet => {
+                schematic
+                    && app.views.active.schematic.tool.is_none()
+                    && app.views.active.snapshot(&app.session).is_some_and(|project| project.parent_sheet(project.sheet_target()).is_some())
             }
             Self::Move | Self::Rotate => {
                 schematic
@@ -587,6 +596,7 @@ impl PcbApp {
             Action::HierarchicalLabel => self.begin_hierarchy(crate::hierarchy::Kind::Label),
             Action::Subsheet => self.begin_hierarchy(crate::hierarchy::Kind::Sheet),
             Action::MoveToNewSheet => self.begin_split_sheet(),
+            Action::MergeIntoParentSheet => self.begin_merge_sheet(),
             Action::NewSheet => {
                 self.begin_sheet_edit(self.views.active.id(), pcbcraft_engine::sheets::CREATE_SHEET, None);
                 if matches!(self.dialog, Dialog::Sheet(_)) {

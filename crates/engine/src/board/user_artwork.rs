@@ -243,6 +243,7 @@ impl Text {
             closed: false,
             filled: false,
             stroke_nm: Some(self.style.stroke_nm),
+            arcs: Vec::new(),
             text: Some(drawing::Text {
                 content: self.resolved_content(component, fields).into_owned(),
                 height_nm: self.style.height_nm,

@@ -95,11 +95,14 @@ The existing UI toolkit's SolidCore dependency remains separate from this bounda
 the solid-body adapter. It uses the centre lines of Board
 Outline drawings, mapped into the board/1 frame described below. Open paths can join only at exactly
 coincident endpoints. Nested contours alternate material and void regardless of
-winding; crossings, touches and unfinished contours are refused. Round through
-pad and via drills are removed at their resolved board centres, using drill
-rather than copper-land diameters. Circular footprint non-plated holes are removed
-at their resolved board centres using their finished diameters. The substrate
-uses the placed profiles of both plated and non-plated through slots.
+winding; crossings, touches and unfinished contours are refused. Board Outline
+drawings with circular-arc edges are refused with `invalid_params` by both
+exact and display substrate generation; graphics on other layers are not
+substrate inputs. Round through pad and via drills are removed at their resolved
+board centres, using drill rather than copper-land diameters. Circular footprint
+non-plated holes are removed at their resolved board centres using their
+finished diameters. The substrate uses the placed profiles of both plated and
+non-plated through slots.
 
 The solid is in the shared board/1 frame: the origin at board zero, +X along
 board X, +Y along board −Y, and Z = 0 at the finished top surface. The body spans

@@ -76,10 +76,12 @@ on arc boards: that mode only checks contacts between pads, straight tracks and
 vias. `pcb.paste` takes the clipboard `text` and a destination, with optional quarter-turn
 `rotation`; it has no `items` argument. Board clipboard fragments with circular
 arcs use `pcbcraft-clipboard/14`, which can also carry filled silkscreen
-drawings and editable silkscreen text. Combining arcs with pinned non-plated holes, plated slots or device
-supply ranges in one fragment is refused. Fragments without arcs keep their
+drawings, editable silkscreen text and board drawings with circular-arc edges.
+Combining arcs with pinned non-plated holes, plated slots or device
+supply ranges in one fragment is refused. Fragments without arcs omit `arcs`;
+those with curved drawings still use `/14`, and the rest keep their
 existing clipboard format (including `pcbcraft-clipboard/13` for text or `/12`
-for filled silkscreen without text) and omit `arcs`.
+for filled silkscreen without text).
 
 ## Supported and unsupported consumers
 
@@ -114,8 +116,11 @@ end caps.
 The PCB Layout Track tool can route around arcs with Walkaround or Shove.
 Canvas picking and other canvas edits remain unavailable while any arc exists. Shared
 [clearance queries](copper-clearance-query.md) and both DRC paths check arc
-spacing on common copper layers, track width, electrical shorts and spacing
-to straight Board Outline edges. When a current zone fill cannot be computed,
+spacing on common copper layers and electrical shorts. Only the two DRC paths
+also check arc track width and arc spacing to Board Outline edges (straight
+and circular-arc); clearance queries check copper spacing, shorts and
+clearance to through-hole obstacles, including non-plated holes, but not
+track width or the outline. When a current zone fill cannot be computed,
 DRC reports the affected zones as unavailable. Route-rule contact queries
 (`pcb.route_rules`), [route planning](route-planning.md) (`pcb.plan_route`,
 walkaround and shove) and `pcb.add_tracks` treat each arc as fixed copper and
