@@ -563,6 +563,7 @@ fn synonym_word_score(cmd: &IndexedCommand, word: &str, stem: &str) -> u32 {
     }
 
     let mut title_syn_hits = 0u32;
+    let mut id_only_syn_hits = 0u32;
     let mut id_syn_hit = false;
     for group in SYNONYM_GROUPS {
         if !group.iter().any(|&entry| entry == word || entry == stem) {
@@ -572,12 +573,16 @@ fn synonym_word_score(cmd: &IndexedCommand, word: &str, stem: &str) -> u32 {
             if syn == word || syn == stem {
                 continue;
             }
-            if cmd.title_tokens.iter().any(|tok| tok == syn || stem_token(tok) == syn) {
+            let in_title = cmd.title_tokens.iter().any(|tok| tok == syn || stem_token(tok) == syn);
+            if in_title {
                 title_syn_hits = title_syn_hits.saturating_add(1);
                 best = best.max(600);
             }
             if cmd.id_tokens.iter().any(|tok| tok == syn || stem_token(tok) == syn) {
                 id_syn_hit = true;
+                if !in_title {
+                    id_only_syn_hits = id_only_syn_hits.saturating_add(1);
+                }
                 best = best.max(550);
             }
             if cmd.summary_tokens.iter().any(|tok| tok == syn || stem_token(tok) == syn) {
@@ -587,8 +592,14 @@ fn synonym_word_score(cmd: &IndexedCommand, word: &str, stem: &str) -> u32 {
     }
 
     // Small tie-break bonus when multiple terms from the synonym group reinforce the match
-    // (for example "Route Track" matching both "route" and "track" for query "trace").
-    if title_syn_hits >= 2 {
+    // (for example "Route Track" matching both "route" and "track" for query "trace"). Three or
+    // more distinct terms across a matching title and its ID rank highest, so "Pour Copper"
+    // (`pcb.refill_zones`) for query "polygon" stays above titles that only repeat two terms, such
+    // as "Preview Plane Zone". A title synonym hit with this bonus (690) stays below an ID phrase
+    // hit (700).
+    if title_syn_hits >= 1 && title_syn_hits.saturating_add(id_only_syn_hits) >= 3 {
+        best = best.saturating_add(90);
+    } else if title_syn_hits >= 2 {
         best = best.saturating_add(60);
     } else if title_syn_hits >= 1 && id_syn_hit {
         best = best.saturating_add(30);
