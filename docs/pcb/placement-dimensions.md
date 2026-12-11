@@ -64,7 +64,8 @@ moves, locks and DRC are unchanged.
 
 ## Storage
 
-A board with a driving dimension saves as board format `pcbcraft-board/80`, or
-`pcbcraft-board/82` when a zone also sets an unconnected-island area limit.
+A board with a driving dimension saves as board format `pcbcraft-board/80`,
+`pcbcraft-board/82` when a zone also sets an unconnected-island area limit, or
+`pcbcraft-board/85` when a board drawing also has circular-arc edges.
 Boards with reference dimensions only keep their earlier format and bytes. See
 [native project storage](../formats/native-project-storage.md#reference-only-board-relations).

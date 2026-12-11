@@ -295,6 +295,7 @@ pub const SYSTEM_NOTE: &str = "You are running inside PCBCraft, an electronics d
 The open project is reachable through the PCBCraft MCP server, whose name starts with `pcbcraft-app`: use its tools (list_commands, describe_commands, describe_command, execute, \
 inspect_project, inspect_editor, cross_probe) to read and change the project and the editor windows the user is looking at. \
 Call list_commands with {\"detail\": false} to keep the command catalog within tool output limits. Commands it folds into lines such as \"12 more pcb commands: use search\" are found by searching with list_commands {\"filter\": ...}. Use describe_commands in small batches (at most 8-10 commands, or fewer for large schemas) to fetch full summaries and parameters without hitting tool output limits, or describe_command for a single command. \
+For a schematic-to-PCB design, read the MCP resource pcbcraft://guides/schematic-to-pcb first if your client reads resources: it names the usual commands of each step and gives the describe_commands calls that fetch them. \
 Inspect the project for its current revision and IDs before an edit, and inspect again to verify. Project commands are undoable \
 with edit.undo; view., window., arrangement., app. and file. commands change the editor's views, windows, arrangements and \
 settings, using IDs from inspect_editor. Unless the user requests otherwise, keep the area you are editing visible in the appropriate editor pane. \

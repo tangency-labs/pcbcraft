@@ -17,7 +17,7 @@ mod quantity;
 mod reference;
 mod requirement;
 pub use manufacturer::{MANUFACTURER_PART_FORMAT, ManufacturerPart};
-pub use requirement::{Requirement, requirements_schema};
+pub use requirement::{Requirement, requirements_schema, unit_requirements_schema};
 mod supply_range;
 pub mod tolerance;
 mod value;

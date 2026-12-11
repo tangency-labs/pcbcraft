@@ -201,6 +201,17 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             parameters::RESOLVE => json!({"text":"@project.Revision"}),
             annotation::PREVIEW => json!({"expected_revision":revision}),
             sheet_split::PREVIEW => json!({"items":{"symbols":[symbol.id()],"wires":[]},"name":"Split","expected_revision":revision}),
+            sheet_split::PREVIEW_MERGE => {
+                // A read: this one-sheet fixture has no child sheet to merge, so both hosts must
+                // give the same domain refusal, never a scope refusal.
+                let params = json!({"sheet":control.project().unwrap().sheet_target().id(),"expected_revision":revision});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::InvalidParams, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             crate::wire::cleanup::PREVIEW => {
                 json!({"items":{"symbols":[],"wires":[project.wires().last().unwrap().id()]},"expected_revision":revision})
             }
@@ -328,6 +339,10 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             sources::RESOLVE_PART => json!({"library":"parts-demo","definition":"resistor","definition_revision":1}),
             sources::READ_SYMBOL => json!({"symbol":symbol.id()}),
             sources::PARSE_QUANTITY => json!({"quantity":"resistance","value":"100 mΩ"}),
+            sources::COMPARE_PARTS => {
+                let part = json!({"kind":"part","library":"parts-demo","id":"resistor","revision":1});
+                json!({"candidates":[part,part]})
+            }
             sources::PREVIEW_PIN_REMAP => json!({"item":remap_item,"pins":[{"unit":"main","object":"1","number":"7"}]}),
             sources::PREVIEW_PIN_TABLE => json!({"text":"Number,Name,Type,Unit,Side\n1,VCC,power_in,main,top\n"}),
             sources::CHECK_LAND_PATTERN_DEVIATION => json!({

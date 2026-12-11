@@ -840,8 +840,17 @@ diagnostics rather than silently choosing another revision.
 | --- | --- |
 | `library.resolve_part` | `library`, `definition`, `definition_revision`. Returns the exact part, symbol, category and package footprints after semantic validation. |
 | `library.parse_quantity` | `quantity`, `value`. Normalizes compatible unit-aware input into exact canonical base-unit JSON. |
+| `library.compare_parts` | `candidates` (exactly two `part` or `manufacturer_part` keys of one category) and optional typed `requirements`. Returns each candidate's part, manufacturer, MPN and packages, then one row per category field with both values, `same`, the requirement and a `pass`, `fail` or `unknown` result per candidate. |
 
-Both are read-only shared engine operations and need no open project. Resolving
+All three are read-only shared engine operations and need no open project.
+A comparison covers loaded sources only, and both candidates need one shared
+category. Values are canonical, so 0.1 µF and 100 nF compare as the same value.
+A missing value is `null`. When that field has a requirement, its result is
+`unknown` and it never satisfies the requirement; a field without a requirement
+has `results: null` and does not affect `suitability`. A candidate's
+`suitability` is `fail` when any result fails, else `unknown` when any required
+value is missing, else `pass`; it is `null` without requirements. Package names are shown as authored;
+they do not establish mapping compatibility or an approved substitution. Resolving
 a definition neither pins it into a project nor changes assignment/placement.
 Native part Value controls normalize the explicit primary quantity. The part
 selection form edits typed requirements, package and MPN; symbol-only Value
