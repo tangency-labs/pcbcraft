@@ -321,6 +321,8 @@ fn properties_forms_validate_atomically_and_protect_unsaved_fields() {
     crate::tests::click(&mut h, "Apply");
     assert_eq!(h.state().library_editors.documents[&id].session.snapshot().native().unwrap(), before.native().unwrap());
     assert!(h.state().library_editors.documents[&id].pending());
+    h.get_by_label("More properties…").scroll_to_me();
+    h.run();
     crate::tests::click(&mut h, "More properties…");
     assert!(matches!(h.state().dialog, Dialog::LibraryProperties(..)));
     h.state_mut().begin_project_close(&Context::default());
@@ -832,7 +834,7 @@ fn library_workspaces_share_the_picker_with_schematic_and_pcb() {
             for (workspace, kind, tool) in [("Symbol Editor", Kind::Symbol, "Pin"), ("Footprint Editor", Kind::Footprint, "Pad")] {
                 choose_workspace(&mut h, workspace);
                 assert_eq!(h.state().library_editors.active_kind(), Some(kind));
-                h.get_by_label(tool);
+                assert!(crate::tests::ribbon_enabled(&mut h, tool, "Draw", tool));
                 h.get_by_label("Library canvas");
                 h.get_by_label("Collapse Browser");
                 h.get_by_label("Collapse Properties");
@@ -1539,6 +1541,22 @@ fn normalized_clipboard_events_drive_library_copy_and_paste() {
             matches!(h.state().library_editors.documents[&id].tool, canvas::Tool::Select),
             "{kind:?} events away from the canvas must not arm paste"
         );
+        let label = if kind == Kind::Symbol { "Pin 1 · 1" } else { "Pad 1 · 1" };
+        crate::tests::click(&mut h, label);
+        let row = h.get_by_label(label).rect().center();
+        h.hover_at(row);
+        h.run();
+        assert!(pcbcraft_chrome::workspace::browser_has_keyboard_focus(&h.ctx));
+        h.event(egui::Event::Copy);
+        h.run();
+        h.event(egui::Event::Paste(String::new()));
+        h.run();
+        assert!(
+            matches!(h.state().library_editors.documents[&id].tool, canvas::Tool::Paste { .. }),
+            "{kind:?} Browser focus must allow clipboard events over its row"
+        );
+        h.key_press(egui::Key::Escape);
+        h.run();
         let area = h.get_by_label("Library canvas").rect();
         h.hover_at(area.center());
         h.run();

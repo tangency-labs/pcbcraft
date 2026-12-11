@@ -2827,7 +2827,10 @@ impl PcbApp {
                 let _ = self.navigate_board_layer(view, direction);
             }
         }
-        if self.parts.is_modal() || ctx.egui_wants_keyboard_input() || !matches!(self.dialog, Dialog::None) {
+        if self.parts.is_modal()
+            || (ctx.egui_wants_keyboard_input() && !pcbcraft_chrome::workspace::browser_has_keyboard_focus(ctx))
+            || !matches!(self.dialog, Dialog::None)
+        {
             return;
         }
         if self.clipboard_shortcuts(ctx, assistant_keys) {
