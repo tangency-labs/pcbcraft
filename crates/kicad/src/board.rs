@@ -612,6 +612,11 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes, refused: &mu
             if outline::is_edge(item) {
                 continue;
             }
+            // A property with an empty value, such as the hidden "Datasheet" "" that KiCad
+            // gives every footprint, prints nothing, so nothing is left out.
+            if item.head() == Some("property") && item.text(1).is_some_and(|value| value.trim().is_empty()) {
+                continue;
+            }
             if let Some(graphic) = read_artwork(item).filter(|_| artwork.len() < 256) {
                 artwork.push(graphic);
             } else {
