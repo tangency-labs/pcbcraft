@@ -221,7 +221,7 @@ unconnected-island area limit moves it to `pcbcraft-board/73`, to
 zone fill minimum width or a driving relation. It stores a nonempty
 `matching_groups` array in `board.json`, one group per line in UUID order.
 A board that also has [via stitch groups](../pcb/stitch-groups.md) saves as
-`pcbcraft-board/83`. Boards without groups keep their earlier format and bytes. Removing the last
+`pcbcraft-board/85`. Boards without groups keep their earlier format and bytes. Removing the last
 group restores the format required by the board’s other records. Older builds
 identify a board saved with groups as a newer board format. The reader applies
 the same rules as the commands, apart from

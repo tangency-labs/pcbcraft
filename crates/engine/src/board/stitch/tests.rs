@@ -105,7 +105,7 @@ fn group_of_twenty_vias_saves_and_removes_only_its_vias() {
     assert_eq!(ids(&s), hand.iter().copied().collect());
 }
 
-/// Group-free boards keep `CURRENT_BOARD_FORMAT` (59); adding a group upgrades lazily to 83,
+/// Group-free boards keep `CURRENT_BOARD_FORMAT` (59); adding a group upgrades lazily to 85,
 /// and clearing the last group restores the exact original bytes.
 #[test]
 fn boards_without_groups_keep_current_format_and_step_down_on_clear() {
@@ -134,7 +134,7 @@ fn boards_without_groups_keep_current_format_and_step_down_on_clear() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), plain);
 }
 
-/// Format 83 carries stitch groups together with format 60 pad overrides and format 61 board-only
+/// Format 85 carries stitch groups together with format 60 pad overrides and format 61 board-only
 /// footprints, and steps back down to 60 or 61 when the last stitch group is cleared.
 #[test]
 fn stitch_groups_coexist_with_pad_overrides_and_board_only_footprints() {
@@ -142,7 +142,7 @@ fn stitch_groups_coexist_with_pad_overrides_and_board_only_footprints() {
     let vias = place_vias(&mut s, 2, 0);
     let group = Uuid::from_u128(0x0060_6177);
 
-    // Format 60 (pad overrides) + stitch group -> 83, then clear -> 60.
+    // Format 60 (pad overrides) + stitch group -> 85, then clear -> 60.
     let fp_id = format!("footprint-{}", s.project().unwrap().board.footprints()[0].id);
     let mut revised = view(&s).pad_properties(&fp_id, "1").unwrap().default.clone();
     revised.height_nm += 100_000;
@@ -163,7 +163,7 @@ fn stitch_groups_coexist_with_pad_overrides_and_board_only_footprints() {
     assert_eq!(board_document(&stepped_down).1["format"], PAD_OVERRIDE_BOARD_FORMAT);
     assert_eq!(stepped_down, with_override);
 
-    // Format 61 (board-only footprint) + pad overrides + stitch group -> 83, then clear -> 61.
+    // Format 61 (board-only footprint) + pad overrides + stitch group -> 85, then clear -> 61.
     let mut board_only_project = s.snapshot().unwrap().as_ref().clone();
     let mut board_only_fp = board_only_project.board.footprints()[0].clone();
     board_only_fp.id = 999;
@@ -194,7 +194,7 @@ fn stitch_groups_coexist_with_pad_overrides_and_board_only_footprints() {
     assert_eq!(board_document(&after_remove).1["format"], BOARD_ONLY_FORMAT);
 }
 
-/// Format 83 carries stitch groups together with format 62 filled silkscreen polygons, and steps
+/// Format 85 carries stitch groups together with format 62 filled silkscreen polygons, and steps
 /// back down to 62 when the last stitch group is cleared or removed.
 #[test]
 fn stitch_groups_coexist_with_filled_silkscreen_drawings() {
@@ -233,7 +233,7 @@ fn stitch_groups_coexist_with_filled_silkscreen_drawings() {
     assert_eq!(board_document(&after_remove).1["format"], FILLED_DRAWING_BOARD_FORMAT);
 }
 
-/// Format 83 carries stitch groups together with format 63 copper-zone holes, and steps back down
+/// Format 85 carries stitch groups together with format 63 copper-zone holes, and steps back down
 /// to 63 when the last stitch group is cleared or removed.
 #[test]
 fn stitch_groups_coexist_with_zone_holes() {
@@ -300,7 +300,7 @@ fn stores_stitch_group(board: &Value) -> bool {
     board["vias"].as_array().is_some_and(|vias| vias.iter().any(|via| via.get("stitch_group").is_some()))
 }
 
-/// Single feature: a board with a via stitch group and only one-layer zones saves as format 83,
+/// Single feature: a board with a via stitch group and only one-layer zones saves as format 85,
 /// round-trips byte for byte, and stores no zone `layers` list.
 #[test]
 fn stitch_group_alone_keeps_format_83_without_zone_layers() {
@@ -335,8 +335,8 @@ fn multi_layer_zone_alone_keeps_format_70_without_stitch_groups() {
 }
 
 /// Both features: a board with a via stitch group AND a zone on several copper layers saves as
-/// format 83 with both records, round-trips byte for byte, and steps back down to 70 when the
-/// last stitch group is cleared or removed (or stays at 83 when the zone returns to one layer).
+/// format 85 with both records, round-trips byte for byte, and steps back down to 70 when the
+/// last stitch group is cleared or removed (or stays at 85 when the zone returns to one layer).
 #[test]
 fn stitch_groups_and_multi_layer_zones_round_trip_together() {
     let mut s = routed_fixture();
@@ -357,7 +357,7 @@ fn stitch_groups_and_multi_layer_zones_round_trip_together() {
     assert!(reopened.board.zones.iter().any(|zone| zone.layers.len() > 1));
     assert!(vias.iter().all(|id| reopened.board.vias.iter().find(|via| via.id == *id).unwrap().stitch_group == Some(group)));
 
-    // The multi-layer zone alone back to one layer: the stitch group keeps format 83.
+    // The multi-layer zone alone back to one layer: the stitch group keeps format 85.
     s.open_snapshot(reopened.clone());
     let single = s.project().unwrap().board.zones.iter().find(|z| z.id == zone).unwrap().layers[0];
     run(&mut s, crate::board::zones::SET_ZONE, json!({"zone": zone, "layers": [single]})).unwrap();
@@ -378,8 +378,8 @@ fn stitch_groups_and_multi_layer_zones_round_trip_together() {
     assert_eq!(board_document(&after_remove).1["format"], MULTI_LAYER_ZONE_BOARD_FORMAT);
 }
 
-/// Format 83 also carries zone fill minimum widths: a stitch group added to a format 69 board
-/// (minimum width alone) or a format 75 board (minimum width with a multi-layer zone) saves as 83
+/// Format 85 also carries zone fill minimum widths: a stitch group added to a format 69 board
+/// (minimum width alone) or a format 75 board (minimum width with a multi-layer zone) saves as 85
 /// with both records, round-trips byte for byte, and steps back to the exact earlier bytes.
 #[test]
 fn stitch_groups_coexist_with_zone_min_widths() {
@@ -391,7 +391,7 @@ fn stitch_groups_coexist_with_zone_min_widths() {
     let narrowed = crate::board::zones::Options { connection: crate::board::zones::Connection::Solid, min_width_nm: 150_000, ..Default::default() };
     let stores_min_width = |board: &Value| board["zones"][0]["options"]["min_width_nm"] == json!(150_000);
 
-    // Minimum width on a one-layer zone alone: format 69, then 83 with a group, then back to 69.
+    // Minimum width on a one-layer zone alone: format 69, then 85 with a group, then back to 69.
     run(&mut s, crate::board::zones::SET_ZONE, json!({"zone": zone, "layers": [layers[0]], "options": narrowed})).unwrap();
     let min_width_only = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(board_document(&min_width_only).1["format"], ZONE_MIN_WIDTH_BOARD_FORMAT);
@@ -407,7 +407,7 @@ fn stitch_groups_coexist_with_zone_min_widths() {
     run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": true})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), min_width_only);
 
-    // Minimum width with a multi-layer zone: format 75, then 83 with a group, then back to 75.
+    // Minimum width with a multi-layer zone: format 75, then 85 with a group, then back to 75.
     run(&mut s, crate::board::zones::SET_ZONE, json!({"zone": zone, "layers": layers, "options": narrowed})).unwrap();
     let min_width_layers = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(board_document(&min_width_layers).1["format"], MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT);
@@ -419,7 +419,7 @@ fn stitch_groups_coexist_with_zone_min_widths() {
     let reopened = decode_documents(&all_three).unwrap();
     assert_eq!(encode_documents(reopened.clone()).unwrap(), all_three);
     // The grouped board under the headers that accept a minimum width without a group is
-    // refused: only format 83 carries groups.
+    // refused: only format 85 carries groups.
     for format in [ZONE_MIN_WIDTH_BOARD_FORMAT, MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT, "pcbcraft-board/80", "pcbcraft-board/82"] {
         assert!(refuses_stitch_groups(relabel(&all_three, format)), "{format}");
     }
@@ -444,9 +444,9 @@ fn refuses_stitch_groups(decoded: Result<Arc<crate::Project>, String>) -> bool {
 }
 
 /// Driving placement dimensions alone keep format 80. With a via stitch group as well the board
-/// saves as format 83, which carries the driving row, the multi-layer zone and the group and
+/// saves as format 85, which carries the driving row, the multi-layer zone and the group and
 /// reopens byte for byte. Clearing the group restores the exact driving-only format 80 bytes,
-/// switching the dimension back to reference keeps the grouped board at 83, and removing the
+/// switching the dimension back to reference keeps the grouped board at 85, and removing the
 /// group then returns it to format 70. Formats 80 and 82 refuse the group.
 #[test]
 fn stitch_groups_coexist_with_driving_relations() {
@@ -469,7 +469,7 @@ fn stitch_groups_coexist_with_driving_relations() {
     assert_eq!(board["format"], "pcbcraft-board/80");
     assert!(stores_driving(&driving_only) && stores_zone_layers(&board) && !stores_stitch_group(&board));
 
-    // Every feature together: format 83 stores the group, the zone layers and the driving row.
+    // Every feature together: format 85 stores the group, the zone layers and the driving row.
     run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group})).unwrap();
     let combined = encode_documents(s.snapshot().unwrap()).unwrap();
     let (_, board) = board_document(&combined);
@@ -488,7 +488,7 @@ fn stitch_groups_coexist_with_driving_relations() {
     run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": true})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), driving_only);
 
-    // Back to reference with the group kept: still format 83, now without a driving row.
+    // Back to reference with the group kept: still format 85, now without a driving row.
     run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group})).unwrap();
     driving(&mut s, false);
     let grouped = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -508,9 +508,9 @@ fn stitch_groups_coexist_with_driving_relations() {
 }
 
 /// A zone's unconnected-island area limit needs format 73 (81 with a multi-layer zone, 82 with a
-/// zone minimum width); with a via stitch group as well the board saves as format 83, which
+/// zone minimum width); with a via stitch group as well the board saves as format 85, which
 /// carries every record and reopens byte for byte. Clearing the group restores the exact format
-/// 73, 81 or 82 bytes, clearing the limit keeps the grouped board at 83, and removing the group
+/// 73, 81 or 82 bytes, clearing the limit keeps the grouped board at 85, and removing the group
 /// returns it to 81. Formats 73, 81 and 82 refuse the group.
 #[test]
 fn stitch_groups_with_island_area_limits_save_as_format_83() {
@@ -531,7 +531,7 @@ fn stitch_groups_with_island_area_limits_save_as_format_83() {
         board["zones"].as_array().is_some_and(|zones| zones.iter().any(|zone| zone["options"].get("min_unconnected_island_area_nm2").is_some()))
     };
 
-    // The limit on a one-layer zone alone: format 73, then 83 with a group, then back to 73.
+    // The limit on a one-layer zone alone: format 73, then 85 with a group, then back to 73.
     run(&mut s, crate::board::zones::SET_ZONE, json!({"zone": zone, "layers": [layers[0]], "options": limited})).unwrap();
     let limit_only = encode_documents(s.snapshot().unwrap()).unwrap();
     let (_, board) = board_document(&limit_only);
@@ -553,7 +553,7 @@ fn stitch_groups_with_island_area_limits_save_as_format_83() {
     run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": true})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), limit_only);
 
-    // The limit with a zone minimum width: format 82, then 83 with a group, then back to 82.
+    // The limit with a zone minimum width: format 82, then 85 with a group, then back to 82.
     run(&mut s, crate::board::zones::SET_ZONE, json!({"zone": zone, "options": narrowed_limited})).unwrap();
     let width_limit = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(board_document(&width_limit).1["format"], "pcbcraft-board/82");
@@ -569,7 +569,7 @@ fn stitch_groups_with_island_area_limits_save_as_format_83() {
     run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": true})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), width_limit);
 
-    // The limit on a multi-layer zone: format 81, then 83 with a group, then back to 81.
+    // The limit on a multi-layer zone: format 81, then 85 with a group, then back to 81.
     run(&mut s, crate::board::zones::SET_ZONE, json!({"zone": zone, "layers": layers, "options": limited})).unwrap();
     let layered_limit = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(board_document(&layered_limit).1["format"], "pcbcraft-board/81");
@@ -585,7 +585,7 @@ fn stitch_groups_with_island_area_limits_save_as_format_83() {
     run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": true})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), layered_limit);
 
-    // Clearing the limit with the group kept: format 83 with the zone layers and no limit.
+    // Clearing the limit with the group kept: format 85 with the zone layers and no limit.
     s.open_snapshot(reopened.clone());
     run(&mut s, crate::board::zones::SET_ZONE, json!({"zone": zone, "options": plain_options})).unwrap();
     let grouped = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -603,12 +603,13 @@ fn stitch_groups_with_island_area_limits_save_as_format_83() {
     assert!(stores_limit(&board) && !stores_stitch_group(&board));
 }
 
-/// A grouped board's header is above format 82, the newest board format of releases without
+/// A grouped board's header is above format 84, the newest board format of releases without
 /// stitch groups, so those releases report it as saved by a newer PCBCraft instead of refusing
-/// the via member. Every earlier header refuses the member, format 83 refuses a board without a
-/// group, and a header above 83 is reported as newer.
+/// the via member. Every earlier header refuses the member (including the reference-intent
+/// headers 83 and 84), format 85 refuses a board without a group, and a header above 85 is
+/// reported as newer.
 #[test]
-fn grouped_boards_use_a_header_above_format_82() {
+fn grouped_boards_use_a_header_above_format_84() {
     let mut s = routed_fixture();
     let vias = place_vias(&mut s, 2, 0);
     let plain = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -616,20 +617,29 @@ fn grouped_boards_use_a_header_above_format_82() {
     let grouped = encode_documents(s.snapshot().unwrap()).unwrap();
     let format = board_document(&grouped).1["format"].as_str().unwrap().to_owned();
     assert_eq!(format, STITCH_GROUP_BOARD_FORMAT);
-    assert!(format.strip_prefix("pcbcraft-board/").unwrap().parse::<u32>().unwrap() > 82, "{format}");
+    assert!(format.strip_prefix("pcbcraft-board/").unwrap().parse::<u32>().unwrap() > 84, "{format}");
 
-    for older in ["pcbcraft-board/71", "pcbcraft-board/72", "pcbcraft-board/75", "pcbcraft-board/79", "pcbcraft-board/80", "pcbcraft-board/82"] {
+    for older in [
+        "pcbcraft-board/71",
+        "pcbcraft-board/72",
+        "pcbcraft-board/75",
+        "pcbcraft-board/79",
+        "pcbcraft-board/80",
+        "pcbcraft-board/82",
+        "pcbcraft-board/83",
+        "pcbcraft-board/84",
+    ] {
         assert!(refuses_stitch_groups(relabel(&grouped, older)), "{older}");
     }
     assert!(relabel(&grouped, "pcbcraft-board/77").is_err());
     assert!(matches!(relabel(&plain, STITCH_GROUP_BOARD_FORMAT), Err(error) if error.contains("which requires a via stitch group")));
     assert!(matches!(
-        relabel(&grouped, "pcbcraft-board/84"),
-        Err(error) if error.contains("saved by a newer PCBCraft in format pcbcraft-board/84; this version reads formats up to pcbcraft-board/83")
+        relabel(&grouped, "pcbcraft-board/86"),
+        Err(error) if error.contains("saved by a newer PCBCraft in format pcbcraft-board/86; this version reads formats up to pcbcraft-board/85")
     ));
 }
 
-/// Format 83 carries stitch groups together with format 64 copper-pour keepouts, and steps back
+/// Format 85 carries stitch groups together with format 64 copper-pour keepouts, and steps back
 /// down to 64 when the last stitch group is cleared or removed.
 #[test]
 fn stitch_groups_coexist_with_pour_keepouts() {
@@ -669,7 +679,7 @@ fn stitch_groups_coexist_with_pour_keepouts() {
     assert_eq!(board_document(&after_remove).1["format"], POUR_KEEPOUT_BOARD_FORMAT);
 }
 
-/// Format 83 carries stitch groups together with format 67 windowed paste overrides, and steps
+/// Format 85 carries stitch groups together with format 67 windowed paste overrides, and steps
 /// back down to 67 when the last stitch group is cleared or removed.
 #[test]
 fn stitch_groups_coexist_with_windowed_paste_overrides() {
@@ -713,7 +723,7 @@ fn stitch_groups_coexist_with_windowed_paste_overrides() {
     assert_eq!(board_document(&after_remove).1["format"], WINDOWED_PASTE_BOARD_FORMAT);
 }
 
-/// Format 83 carries stitch groups together with format 68 via protection (both per-via
+/// Format 85 carries stitch groups together with format 68 via protection (both per-via
 /// protection and board default), and steps back down to 68 when the last stitch group is cleared
 /// or removed.
 #[test]
@@ -751,8 +761,8 @@ fn stitch_groups_coexist_with_via_protection() {
     assert_eq!(board_document(&after_remove).1["format"], VIA_PROTECTION_BOARD_FORMAT);
 }
 
-/// Grouped vias need format 83, a board setup and a non-nil group UUID.
-/// An explicit null group is not omission, even under format 83.
+/// Grouped vias need format 85, a board setup and a non-nil group UUID.
+/// An explicit null group is not omission, even under format 85.
 #[test]
 fn decode_refuses_groups_outside_their_format() {
     let mut s = routed_fixture();
@@ -783,6 +793,8 @@ fn decode_refuses_groups_outside_their_format() {
         "pcbcraft-board/80",
         "pcbcraft-board/81",
         "pcbcraft-board/82",
+        "pcbcraft-board/83",
+        "pcbcraft-board/84",
     ] {
         let mut smuggled = value.clone();
         smuggled["format"] = json!(format);
@@ -792,7 +804,7 @@ fn decode_refuses_groups_outside_their_format() {
         assert!(matches!(decode_documents(&bad), Err(error) if error.contains("via stitch groups require board format")), "{format}");
     }
     // Older feature formats without their required record keep their own refusals (not reported as
-    // newer than 83), and formats 58 and 69 without their records are not reported as newer.
+    // newer than 85), and formats 58 and 69 without their records are not reported as newer.
     {
         let mut bare_filled = value.clone();
         bare_filled["format"] = json!(FILLED_DRAWING_BOARD_FORMAT);
@@ -857,7 +869,7 @@ fn decode_refuses_groups_outside_their_format() {
         let mut bad = plain.clone();
         bad.insert(key.clone(), serde_json::to_vec(&empty_keepouts).unwrap());
         let err = decode_documents(&bad).unwrap_err();
-        assert!(err.contains("nonempty pour_keepouts") && !err.contains("newer"), "unexpected empty pour_keepouts refusal on 83: {err}");
+        assert!(err.contains("nonempty pour_keepouts") && !err.contains("newer"), "unexpected empty pour_keepouts refusal on 85: {err}");
     }
     {
         let mut empty_local_nets = value.clone();
@@ -867,7 +879,7 @@ fn decode_refuses_groups_outside_their_format() {
         let mut bad = plain.clone();
         bad.insert(key.clone(), serde_json::to_vec(&empty_local_nets).unwrap());
         let err = decode_documents(&bad).unwrap_err();
-        assert!(err.contains("local net table") && !err.contains("newer"), "unexpected empty local_nets refusal on 83: {err}");
+        assert!(err.contains("local net table") && !err.contains("newer"), "unexpected empty local_nets refusal on 85: {err}");
     }
     for skipped_format in ["pcbcraft-board/58", "pcbcraft-board/69"] {
         let mut skipped = value.clone();

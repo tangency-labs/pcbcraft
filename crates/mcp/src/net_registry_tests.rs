@@ -6,6 +6,41 @@ use pcbcraft_engine::{CONNECT_PINS, PLACE_RESISTOR, Session, nets, selection::Se
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+/// Physical via inspection is explicit, works with inspection suppressed, and is available
+/// in a read-only headless session and through the same live command catalog.
+#[test]
+fn physical_via_contacts_share_live_and_read_only_headless_replies() {
+    use pcbcraft_engine::{ADD_DRAWING, ADD_VIA, INITIALIZE_BOARD_SETUP, SessionScope, board::via_nets::INSPECT_VIA_CONTACTS};
+
+    let mut setup = Session::default();
+    apply(&mut setup, "project.new", json!({"create_board":true}));
+    apply(&mut setup, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let board = setup.project().unwrap().board_target().unwrap().board;
+    let outline = setup.project().unwrap().board_setup().unwrap().layers().iter().find(|layer| layer.name == "Board Outline").unwrap().id;
+    let point = |x_nm, y_nm| json!({"x_nm":x_nm,"y_nm":y_nm});
+    apply(
+        &mut setup,
+        ADD_DRAWING,
+        json!({"board":board,"layer":outline,"closed":true,
+        "points":[point(0,0),point(10_000_000,0),point(10_000_000,10_000_000),point(0,10_000_000)]}),
+    );
+    apply(&mut setup, ADD_VIA, json!({"board":board,"at":point(5_000_000,5_000_000),"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let via = setup.project().unwrap().boards().next().unwrap().vias()[0].id;
+    let snapshot = setup.snapshot().unwrap();
+    let mut headless = Headless::with_scope(SessionScope::ReadOnly, Some(snapshot.clone()));
+    let mut session = Session::default();
+    session.open_snapshot(snapshot);
+    let mut live = OpenEditor { session, blocked: false };
+    let catalog = call_editor(&mut live, &json!({"method":"engine.commands","params":{}})).unwrap();
+    assert!(catalog.as_array().unwrap().iter().any(|row| row["id"] == INSPECT_VIA_CONTACTS));
+    let revision = live.session.revision();
+    let params = json!({"command":INSPECT_VIA_CONTACTS,"inspect":false,"params":{"board":board,"vias":[via],"expected_revision":revision}});
+    let reply = call_editor(&mut live, &json!({"method":"engine.execute","params":params})).unwrap();
+    assert_eq!(reply, headless.call("engine.execute", params).unwrap());
+    assert_eq!(reply["vias"], json!([{"id":via,"connected_to_pad":false}]));
+    assert_eq!(live.session.revision(), revision);
+}
+
 /// Catalog edits and explicit-class reads share live/headless authority, including modal refusal,
 /// query results with inspection disabled, stale revisions and the editor's ordinary Undo history.
 #[test]

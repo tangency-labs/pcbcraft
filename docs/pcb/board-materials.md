@@ -319,7 +319,7 @@ on several layers, `pcbcraft-board/75` when a zone also sets a fill minimum
 width), so an older build reports the board as
 saved by a newer release instead of failing on an unknown field; clearing both
 entries returns the board to its earlier format. A board that also has
-[via stitch groups](stitch-groups.md) saves as `pcbcraft-board/83`. Embedded material
+[via stitch groups](stitch-groups.md) saves as `pcbcraft-board/85`. Embedded material
 definitions resolve without the source library. Each material revision and
 dielectric gap has a stable record line, with ordered plies nested within
 their gap. Unknown fields, unresolved pins and duplicate JSON keys fail

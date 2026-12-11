@@ -250,7 +250,7 @@ out-of-range or coincident centers, a new short, or exceeding the board limit of
 | 5. Push-and-shove | none | — |
 | Placed-footprint lock metadata | [board/59](formats/native-project-storage.md#placed-footprint-lock-metadata) | Optional placement lock flags |
 | Named layer groups | [board/59](formats/native-project-storage.md#named-layer-groups) | Authored named groups |
-| Via stitch groups | [board/83](formats/native-project-storage.md#via-stitch-groups) | Optional stitch group UUID on each via |
+| Via stitch groups | [board/85](formats/native-project-storage.md#via-stitch-groups) | Optional stitch group UUID on each via |
 
 Board/59 is the baseline for these records: it is used even when no zone uses
 connection-based island removal, and a zone with a nonzero

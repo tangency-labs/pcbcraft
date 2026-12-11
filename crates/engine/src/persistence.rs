@@ -1156,6 +1156,7 @@ fn validate_with_hierarchy(
         asset_payloads: Arc::default(),
         board_graphics: Arc::default(),
         board_fill: Arc::default(),
+        via_contacts: Arc::default(),
         upgraded_from,
         layout: None,
         circuit_use: None,
