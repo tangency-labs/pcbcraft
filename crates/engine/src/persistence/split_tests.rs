@@ -1416,6 +1416,15 @@ fn no_pairs_cold_save_step_256_is_linear_and_byte_exact() {
     );
 }
 
+/// A footprint definition shared by many placements is scanned for layer-specific pads once
+/// per board pass, not once per placement: stepped Save, `encode_documents`,
+/// `check_board_document_size` and `validate_board` each visit the 1,024 pads of the shared
+/// definition exactly once for 512 placements, and the mixed board adds only the one pad
+/// scanned in the padstack definition. Cancelling a stepped Save while it is between pinned
+/// definitions leaves the snapshot clean, so the next Save writes the same documents. The
+/// missing-stackup, inner-layer-override and invalid-override errors stay the same on all
+/// three paths with the same scan count, and an unplaced padstack definition without a
+/// stackup does not reject the ordinary placements.
 #[test]
 fn shared_definition_padstack_scan_runs_once_per_board_pass() {
     use crate::board::{
@@ -1478,6 +1487,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
         reference_offset: None,
         orientation: None,
         assembly_label: None,
+        courtyard_required: false,
     });
     ordinary_def.validate().unwrap();
 
@@ -1561,6 +1571,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
         reference_offset: None,
         orientation: None,
         assembly_label: None,
+        courtyard_required: false,
     });
     padstack_def.validate().unwrap();
 
