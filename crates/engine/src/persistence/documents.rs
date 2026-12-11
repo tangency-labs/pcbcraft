@@ -1517,7 +1517,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             && board.matching_groups.is_some())
     {
         return Err(
-            "board.json: matching_groups require board format 71, 72, 73, 75, 76, 79, 80, 81 or 82, and format 71 requires matching_groups".into(),
+            "board.json: matching_groups require board format 71, 72, 73, 75, 76, 79, 80, 81 or 82, and format 71 requires matching_groups".into()
         );
     }
     // Formats 69 and 75 require a zone minimum width; formats 76, 80 and 82 also accept one, and
@@ -2054,7 +2054,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
     if !current && grouped != has_groups {
         return Err(
-            "board.json: named layer groups require board format 41, 42, 43, 59–73, 75, 76 or 79–82; format 41 requires at least one group.".into(),
+            "board.json: named layer groups require board format 41, 42, 43, 59–73, 75, 76 or 79–82; format 41 requires at least one group.".into()
         );
     }
     let material_reports = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_report_format);
