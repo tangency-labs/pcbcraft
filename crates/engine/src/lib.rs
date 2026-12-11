@@ -292,6 +292,8 @@ enum ParamKind {
     RegionBounds,
     /// Unique object kinds of a region inspection.
     RegionKinds,
+    /// Unique item kinds of a schematic sheet inspection.
+    SheetKinds,
     /// Zero-based record offset of a paged reply.
     PageOffset,
     /// Records per page of a paged reply.
@@ -609,6 +611,10 @@ impl ParamKind {
             }
             Self::RegionKinds => {
                 json!({"type":"array","minItems":1,"maxItems":board::region::KINDS.len(),"uniqueItems":true,"items":{"enum":board::region::KINDS}})
+            }
+            Self::SheetKinds => {
+                let kinds = schematic::sheet_inspect::KINDS;
+                json!({"type":"array","minItems":1,"maxItems":kinds.len(),"uniqueItems":true,"items":{"enum":kinds}})
             }
             Self::PageOffset => json!({"type":"integer","minimum":0,"maximum":u32::MAX}),
             Self::PageLimit => json!({"type":"integer","minimum":1,"maximum":board::region::MAX_LIMIT}),
@@ -1224,6 +1230,15 @@ impl ParamKind {
                 })
                 .map(|_| ())
                 .ok_or("must list unique kinds from footprints, pads, tracks, arcs, vias and zones"),
+            Self::SheetKinds => value
+                .as_array()
+                .filter(|kinds| {
+                    !kinds.is_empty()
+                        && kinds.iter().all(|kind| kind.as_str().is_some_and(|kind| schematic::sheet_inspect::KINDS.contains(&kind)))
+                        && kinds.iter().filter_map(Value::as_str).collect::<std::collections::BTreeSet<_>>().len() == kinds.len()
+                })
+                .map(|_| ())
+                .ok_or("must list unique kinds from symbols, wires, junctions, net_labels, hierarchical_labels, sheet_symbols, buses, bus_entries and texts"),
             Self::PageOffset => {
                 value.as_u64().filter(|n| *n <= u64::from(u32::MAX)).map(|_| ()).ok_or("must be a record offset from 0 to 4294967295")
             }
@@ -2477,6 +2492,39 @@ const CATALOG: &[Command] = &[
         title: "Inspect Buses",
         summary: "Inspect a sheet's buses. Lists entries, names and members, and what each entry reaches or why not.",
         params: &[],
+    },
+    Command {
+        id: schematic::sheet_inspect::INSPECT_SHEET,
+        title: "Inspect Sheet",
+        summary: "List one sheet's symbols, wires, junctions, labels, sheet symbols, buses, bus entries and texts, optionally only those meeting a rectangle, as project inspection reports them. Replies are paged by records and bytes; a continuation names the revision it belongs to. Edits nothing.",
+        params: &[
+            Param {
+                name: "bounds",
+                required: false,
+                summary: "Sheet rectangle {min, max} in integer nanometres, edges included; omit for the whole sheet",
+                kind: ParamKind::RegionBounds,
+            },
+            Param { name: "kinds", required: false, summary: "Item kinds to list; omit for all", kind: ParamKind::SheetKinds },
+            Param {
+                name: "offset",
+                required: false,
+                summary: "First record of the page, from a previous page's next.offset; default 0",
+                kind: ParamKind::PageOffset,
+            },
+            Param { name: "limit", required: false, summary: "Most records in the page, default 200", kind: ParamKind::PageLimit },
+            Param {
+                name: "max_bytes",
+                required: false,
+                summary: "Most serialized record bytes in the page, default 32000",
+                kind: ParamKind::PageBytes,
+            },
+            Param {
+                name: "expected_revision",
+                required: false,
+                summary: "Revision of the page being continued; required with a nonzero offset",
+                kind: ParamKind::Revision,
+            },
+        ],
     },
     Command {
         id: hierarchy::ADD_LABEL,
@@ -5681,30 +5729,61 @@ impl Project {
     /// Each symbol reports its stored `value` and the `display_value` drawn on the sheet.
     pub fn inspect_schematic(&self) -> Value {
         json!({
-            "symbols": self.symbols.iter().map(|symbol| {
-                let mut value = symbol.inspect(&self.reference(symbol), self.value(symbol), self.pin_functions.owner(symbol.component));
-                value["display_value"] = json!(self.display_value(symbol));
-                value["available_units"] = json!(self.available_units(&symbol.component_id()).iter().map(|unit| unit.unit_id()).collect::<Vec<_>>());
-                value
-            }).collect::<Vec<_>>(),
-            "wires": self.wires.iter().map(|wire| {
-                let mut inspected = wire.inspect();
-                inspected["path"] = json!(self.wire_path(wire));
-                inspected
-            }).collect::<Vec<_>>(),
-            "junctions": self.junctions().map(|(id, point)| {
-                let mut value = json!({"id": format!("junction-{id}"), "x_nm": point.x_nm, "y_nm": point.y_nm});
-                if self.no_connect_ends.contains(&id) { value["no_connect"] = json!(true); }
-                value
-            }).collect::<Vec<_>>(),
+            "symbols": self.symbols.iter().map(|symbol| self.inspect_symbol(symbol)).collect::<Vec<_>>(),
+            "wires": self.wires.iter().map(|wire| self.inspect_wire(wire)).collect::<Vec<_>>(),
+            "junctions": self.junctions().map(|(id, point)| self.inspect_junction(id, point)).collect::<Vec<_>>(),
             "net_labels": self.net_labels.iter().map(net_labels::Label::inspect).collect::<Vec<_>>(),
             "texts": self.texts.iter().map(|text| text.inspect()).collect::<Vec<_>>(),
             "buses": self.buses.iter().map(buses::Bus::inspect).collect::<Vec<_>>(),
             "bus_entries": self.inspect_bus_entries(),
             "netlist": self.connectivity().inspect(),
-            "sheet_symbols": self.subsheets.iter().map(|block| json!({"id":format!("sheet-symbol-{}",block.id), "child":block.child,"name":self.child_name(block),"at":block.at,"size":self.sheet_symbol_size(block),"pins":self.sheet_pins(block).map(|pin| json!({"endpoint":WireEndpoint::SheetPin(pin.label.id).inspect(),"name":pin.label.name,"direction":pin.label.direction,"at":pin.at})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
-            "hierarchical_labels":self.labels.iter().map(|label|json!({"id":format!("label-{}",label.id),"name":label.name,"direction":label.direction,"at":label.at,"endpoint":WireEndpoint::Label(label.id).inspect()})).collect::<Vec<_>>(),
+            "sheet_symbols": self.subsheets.iter().map(|block| self.inspect_sheet_symbol(block)).collect::<Vec<_>>(),
+            "hierarchical_labels": self.labels.iter().map(Self::inspect_hierarchical_label).collect::<Vec<_>>(),
         })
+    }
+
+    /// One `symbols` record of [`Self::inspect_schematic`], shared with sheet inspection.
+    pub(crate) fn inspect_symbol(&self, symbol: &SymbolPlacement) -> Value {
+        let mut value = symbol.inspect(&self.reference(symbol), self.value(symbol), self.pin_functions.owner(symbol.component));
+        value["display_value"] = json!(self.display_value(symbol));
+        value["available_units"] = json!(self.available_units(&symbol.component_id()).iter().map(|unit| unit.unit_id()).collect::<Vec<_>>());
+        value
+    }
+
+    /// One `wires` record of [`Self::inspect_schematic`], with its drawn `path`.
+    pub(crate) fn inspect_wire(&self, wire: &Wire) -> Value {
+        let mut inspected = wire.inspect();
+        inspected["path"] = json!(self.wire_path(wire));
+        inspected
+    }
+
+    /// One `junctions` record of [`Self::inspect_schematic`].
+    pub(crate) fn inspect_junction(&self, id: u64, point: Point) -> Value {
+        let mut value = json!({"id": format!("junction-{id}"), "x_nm": point.x_nm, "y_nm": point.y_nm});
+        if self.no_connect_ends.contains(&id) {
+            value["no_connect"] = json!(true);
+        }
+        value
+    }
+
+    /// One `sheet_symbols` record of [`Self::inspect_schematic`], with its pins.
+    pub(crate) fn inspect_sheet_symbol(&self, block: &hierarchy::SheetSymbol) -> Value {
+        let pins = self.sheet_pins(block).map(|pin| {
+            json!({"endpoint":WireEndpoint::SheetPin(pin.label.id).inspect(),"name":pin.label.name,"direction":pin.label.direction,"at":pin.at})
+        });
+        json!({
+            "id": format!("sheet-symbol-{}", block.id),
+            "child": block.child,
+            "name": self.child_name(block),
+            "at": block.at,
+            "size": self.sheet_symbol_size(block),
+            "pins": pins.collect::<Vec<_>>(),
+        })
+    }
+
+    /// One `hierarchical_labels` record of [`Self::inspect_schematic`].
+    pub(crate) fn inspect_hierarchical_label(label: &hierarchy::Label) -> Value {
+        json!({"id":format!("label-{}",label.id),"name":label.name,"direction":label.direction,"at":label.at,"endpoint":WireEndpoint::Label(label.id).inspect()})
     }
 
     /// Add `effective_fields` to each symbol of this sheet's [`Self::inspect_schematic`] reply:
@@ -6137,6 +6216,7 @@ impl Session {
             | buses::SET_ENTRY
             | buses::DELETE_ENTRY
             | buses::INSPECT
+            | schematic::sheet_inspect::INSPECT_SHEET
             | hierarchy::CREATE_CHILD
             | hierarchy::PLACE_SHEET
             | hierarchy::RESIZE_SHEET
@@ -6674,6 +6754,10 @@ impl Session {
         if id == buses::INSPECT {
             self.validate_project_command(id, params)?;
             return self.inspect_buses(params);
+        }
+        if id == schematic::sheet_inspect::INSPECT_SHEET {
+            self.validate_project_command(id, params)?;
+            return self.sheet_query(params);
         }
         if id == nets::SHEET_OVERVIEW {
             self.validate_project_command(id, params)?;
@@ -7432,6 +7516,7 @@ impl Session {
                 | buses::SET_ENTRY
                 | buses::DELETE_ENTRY
                 | buses::INSPECT
+                | schematic::sheet_inspect::INSPECT_SHEET
                 | nets::SET_APPEARANCE
                 | nets::SET_PROPERTIES
                 | nets::INSPECT_APPEARANCE
@@ -7645,6 +7730,9 @@ impl Session {
             buses::DRAW | buses::SET | buses::DELETE | buses::PLACE_ENTRY | buses::SET_ENTRY | buses::DELETE_ENTRY => self.edit_bus(id, params)?,
             buses::INSPECT => {
                 self.inspect_buses(params)?;
+            }
+            schematic::sheet_inspect::INSPECT_SHEET => {
+                self.sheet_query(params)?;
             }
             hierarchy::CREATE_CHILD
             | hierarchy::PLACE_SHEET

@@ -530,7 +530,9 @@ the descriptor or filtered list in `structuredContent.command` or
 `structuredContent.commands`, with the same `allowed` markings.
 Queries, data exports and transient previews remain available, including
 `pcb.inspect_region` for one board rectangle
-([region inspection](board-commands.md#region-inspection)). In a read-only
+([region inspection](board-commands.md#region-inspection)) and
+`schematic.inspect_sheet` for one schematic sheet
+([sheet inspection](board-commands.md#sheet-inspection)). In a read-only
 session, `pcb.export_fabrication` pours a missing zone fill in memory, as
 `pcb.check_design` does, so an unpoured board exports without `pcb.refill_zones`
 ([zone output](../pcb/copper-zone-outlines.md#fabrication-output)). Project edits,
