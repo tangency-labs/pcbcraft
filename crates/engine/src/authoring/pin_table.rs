@@ -290,12 +290,14 @@ impl ColumnMapping {
         Self::auto_detect_records(headers, &[], column_count, has_header)
     }
 
-    /// Infer assignments from recognized header names and parsed data rows, guarding `unit`
-    /// against unrelated numeric columns such as I/O bank numbers.
+    /// Infer assignments from recognized header names and parsed data rows. The first explicit
+    /// `Unit` or `Subpart` header always takes `unit`, whatever its values and wherever it is;
+    /// without one, an ambiguous unit alias maps only when [`looks_like_unit_column`] accepts it.
     fn auto_detect_records(headers: &[String], data_records: &[ParsedRecord], column_count: usize, has_header: bool) -> Self {
         if !has_header {
             return Self::positional(column_count);
         }
+        let explicit_unit = headers.iter().position(|header| matches!(normalize_header(header).as_str(), "unit" | "subpart"));
         let mut mapping = Self::default();
         for (index, header) in headers.iter().enumerate() {
             let norm = normalize_header(header);
@@ -315,8 +317,10 @@ impl ColumnMapping {
             {
                 mapping.electrical_type = Some(index);
             } else if mapping.unit.is_none()
-                && matches!(norm.as_str(), "unit" | "part" | "section" | "bank" | "subpart" | "group")
-                && looks_like_unit_column(&norm, data_records, index)
+                && match explicit_unit {
+                    Some(explicit) => index == explicit,
+                    None => matches!(norm.as_str(), "part" | "section" | "bank" | "group") && looks_like_unit_column(&norm, data_records, index),
+                }
             {
                 mapping.unit = Some(index);
             } else if mapping.side.is_none() && matches!(norm.as_str(), "side" | "edge" | "position" | "orientation" | "location") {
@@ -353,14 +357,10 @@ impl ColumnMapping {
     }
 }
 
-/// Whether a unit-alias column maps to the unit field. An explicit `Unit` or `Subpart` header
-/// always maps, so unit normalization and its findings run on every value. An ambiguous header
-/// (`Bank`, `Part`, `Section`, `Group`) maps only when its sampled values look like symbol unit
-/// names or small 1-based contiguous unit counts (`1..=k`), not unrelated numbers such as I/O banks.
+/// Whether an ambiguous unit-alias column (`Bank`, `Part`, `Section`, `Group`) maps to the unit
+/// field: its sampled values must look like symbol unit names, or, except for `Bank`, small 1-based
+/// contiguous unit counts (`1..=k`). A numeric `Bank` column never maps, since it holds I/O banks.
 fn looks_like_unit_column(header_norm: &str, data_records: &[ParsedRecord], column: usize) -> bool {
-    if matches!(header_norm, "unit" | "subpart") {
-        return true;
-    }
     let mut saw_value = false;
     let mut all_have_letter = true;
     let mut any_valid_unit_id = false;
@@ -2036,6 +2036,14 @@ mod tests {
             assert_eq!(reply["mapping"]["unit"], 1, "{header}");
             assert_eq!(reply["rows"][0]["unit"], "a", "{header}");
             assert_eq!(reply["can_accept"], false, "{header}");
+            assert!(reply["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "invalid_unit_name"), "{header}: {}", reply["findings"]);
+        }
+
+        // An explicit header wins over an earlier ambiguous column whose values also look like units.
+        for header in ["Unit", "Subpart"] {
+            let reply = preview(&mut session, &format!("Pin,Name,Part,{header}\n1,IO_1,1,A\n2,IO_2,2,/\n"));
+            assert_eq!(reply["mapping"]["unit"], 3, "{header}");
+            assert_eq!(reply["guessed_columns"]["unit"], json!({"column": 3, "header": header}));
             assert!(reply["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "invalid_unit_name"), "{header}: {}", reply["findings"]);
         }
     }

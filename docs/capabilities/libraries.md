@@ -120,12 +120,13 @@ tables (up to 256 KiB, 4096 rows, 1024 pins, 32 units) with per-row findings and
 grid-aligned unit body estimates. In `library.preview_pin_table`, `mapping.number` accepts either
 a single zero-based column index or a list of 1 to 8 indices joined in order with optional
 `mapping.number_separator` (empty by default, up to 8 characters), validated like a single
-column. Auto-detection always maps an explicit `Unit` or `Subpart` header to `unit`, so its
-values are normalized and checked; an ambiguous header such as `Bank`, `Part`, `Section` or
-`Group` maps only when its values look like unit names or small 1-based contiguous counts
-(skipping arbitrary numeric columns such as I/O bank numbers), and
-the reply includes `guessed_columns` (each auto-detected field mapped to its column index and
-header) so clients can override guesses. Staging keeps the validated plan in memory with the
+column. Auto-detection maps the first explicit `Unit` or `Subpart` header to `unit`, ahead of
+any ambiguous header, so its values are normalized and checked. Without one, an ambiguous
+header maps by a value heuristic: a `Bank` column maps only when its values look like unit
+names (a numeric `Bank` column never maps), and a `Part`, `Section` or `Group` column maps when
+its values look like unit names or small 1-based contiguous counts such as `1,2`, even when
+they are really I/O banks. The reply includes `guessed_columns` (each auto-detected field mapped
+to its column index and header) so clients can override guesses. Staging keeps the validated plan in memory with the
 open symbol, without creating pins, altering symbol history or writing to disk; it is
 the input for multi-unit symbol generation, which with re-import diffing remains a
 subsequent step.
