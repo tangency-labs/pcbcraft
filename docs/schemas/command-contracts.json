@@ -8050,6 +8050,11 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "min_unconnected_island_area_nm2": {
+                "maximum": 1000000000000000000,
+                "minimum": 0,
+                "type": "integer"
+              },
               "min_width_nm": {
                 "anyOf": [
                   {
@@ -20734,6 +20739,11 @@
                 ]
               },
               "min_island_area_nm2": {
+                "maximum": 1000000000000000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min_unconnected_island_area_nm2": {
                 "maximum": 1000000000000000000,
                 "minimum": 0,
                 "type": "integer"
