@@ -317,7 +317,7 @@ impl Parameter {
             Self::SourceLayers => value.as_array().is_some_and(|names| {
                 names.len() <= MAX_SOURCE_LAYERS
                     && names.iter().all(|name| name.as_str().is_some_and(|name| (1..=256).contains(&name.chars().count())))
-                    && names.iter().collect::<BTreeSet<_>>().len() == names.len()
+                    && names.iter().filter_map(Value::as_str).collect::<BTreeSet<_>>().len() == names.len()
             }),
         };
         if ok {
