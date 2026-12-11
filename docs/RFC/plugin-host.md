@@ -222,8 +222,8 @@ Each with our proposed default.
    most 256 steps.*
 9. **Review across runs.** Review tokens stay inside one run; the editor can repeat a project-scope
    preview, not a guest's selection spanning sheets (section 3). Library source loads and removals
-   are not commands, so a run cannot make them. Should a later version carry review state out of a
-   run? *Default: no; reconsider with phase 3's host forms.*
+   are commands kept out of the plugin catalog (section 3), so a run cannot make them. Should a
+   later version carry review state out of a run? *Default: no; reconsider with phase 3's host forms.*
 
 [sc]: https://github.com/tangency-labs/solidcraft/tree/c8d28cfcfd7d682e6f6e97ad0e74e3eb128b4247
 [sc-cargo]: https://github.com/tangency-labs/solidcraft/blob/c8d28cfcfd7d682e6f6e97ad0e74e3eb128b4247/Cargo.toml#L11
