@@ -3,7 +3,10 @@
 //! `.pc` encoder; `run` reports raw elapsed samples of the whole `Session::apply` and, when the
 //! engine is built with `command-phase-timing`, of each nested engine phase. These are elapsed
 //! synchronous service times, not isolated CPU, MCP transport, journal or presentation timing.
-use pcbcraft_engine::{CONNECT_PINS, PLACE_SYMBOL, Project, Session, clipboard, persistence, phase_timing, schematic::Terminal};
+use pcbcraft_engine::{
+    CONNECT_PINS, PLACE_SYMBOL, Project, Session, clipboard, persistence, phase_timing,
+    schematic::{Point, Terminal},
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -128,8 +131,16 @@ fn generate(name: &str, path: &str) -> Result<()> {
     }
     let project = session.snapshot().ok_or("missing project")?;
     let expected_wires = recipe.columns * (recipe.rows - 1) + recipe.columns / 2;
-    if project.wires().len() as i64 != expected_wires || project.wires().iter().any(|wire| wire.bends().is_some()) {
-        return Err("generated wires are not the expected straight pin-to-pin links".into());
+    // Pasted wires keep explicit points even when straight, so judge the drawn path: every
+    // point on one vertical or one horizontal line.
+    let straight = |path: &[Point]| path.iter().all(|at| at.x_nm == path[0].x_nm) || path.iter().all(|at| at.y_nm == path[0].y_nm);
+    let bent = project.wires().iter().filter(|wire| !straight(&project.wire_path(wire))).count();
+    if project.wires().len() as i64 != expected_wires || bent > 0 {
+        let found = project.wires().len();
+        return Err(format!(
+            "generated wires are not the expected straight pin-to-pin links: {found} wires (expected {expected_wires}), {bent} not straight"
+        )
+        .into());
     }
     write_new(path, &persistence::encode_packed(Arc::clone(&project))?)?;
     println!("{}: {} symbols, {} wires on one sheet -> {path}", recipe.name, project.symbols().len(), project.wires().len());
