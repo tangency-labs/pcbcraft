@@ -183,13 +183,23 @@ file…** asks you to finish it first. Right-click an imported card and choose *
 in use, its light or dark base takes over. Removing is not undone by **Cancel**:
 to use that theme again, import its file again.
 
+The **Theme** heading says how many themes there are, such as "28 themes". The
+filter buttons above the cards limit them: **Light** or **Dark**, **Standard** or
+**High contrast**, and **Imported**. Each button shows how many themes it would
+leave with the other filters kept. Click a button again to turn it off. When no
+theme matches, the picker says so; **Clear filters** shows every theme again.
+Filters only change which cards show, never the theme in use, and they are not
+saved.
+
 A theme changes the interface: panels, text, accents, fields, the Home page and
 dialogs. The schematic and stackup material colours keep PCBCraft's own, picked
 by the theme's light or dark base. PCB canvas colours have their own section on
 the same page, described under [PCB colour scheme](#pcb-colour-scheme).
 Agents choose a theme with `app.set_preferences` `theme_file` (an ID from
 `inspect_editor` `preferences.themes`), import one with `theme_import`, or click
-the live targets `preferences:theme:<id>` and `preferences:theme_import`.
+the live targets `preferences:theme:<id>` and `preferences:theme_import`. The
+filter buttons are `preferences:theme_filter:light`, `:dark`, `:standard`,
+`:high_contrast` and `:imported`.
 
 The PCB canvas starts with its grid hidden; **Appearance → PCB grid** chooses
 **Off**, **Dots** or **Lines** for all PCB views and windows. This choice is remembered
