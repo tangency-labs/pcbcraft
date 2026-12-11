@@ -250,17 +250,11 @@ out-of-range or coincident centers, a new short, or exceeding the board limit of
 | 5. Push-and-shove | none | — |
 | Placed-footprint lock metadata | [board/59](formats/native-project-storage.md#placed-footprint-lock-metadata) | Optional placement lock flags |
 | Named layer groups | [board/59](formats/native-project-storage.md#named-layer-groups) | Authored named groups |
-| Via stitch groups | [board/77](formats/native-project-storage.md#via-stitch-groups) | Optional stitch group UUID on each via |
+| Via stitch groups | [board/83](formats/native-project-storage.md#via-stitch-groups) | Optional stitch group UUID on each via |
 
 Board/59 is the baseline for these records: it is used even when no zone uses
-connection-based island removal. Boards with pad overrides use board/60, boards
-with board-only footprints use board/61, boards with filled silkscreen polygons
-use board/62, boards with authored copper-zone holes use board/63, boards with
-copper-pour keepouts use board/64, boards with standalone silkscreen text use
-board/65, boards with board-owned local nets use board/66, boards with windowed
-paste openings use board/67, boards with via protection use board/68, and boards
-with via stitch groups use board/77. A zone with a nonzero
-`min_unconnected_island_area_nm2` needs board/73 (board/81 when the board also has a multi-layer zone, board/82 when a zone also sets a minimum width, a placement dimension is driving or a via has a stitch group). Board/43 and earlier supported boards load with the option off and
+connection-based island removal, and a zone with a nonzero
+`min_unconnected_island_area_nm2` needs board/73 (board/81 when the board also has a multi-layer zone, board/82 when a zone also sets a minimum width or a placement dimension is driving). Board/43 and earlier supported boards load with the option off and
 adopt board/59 on Save. Subsequent no-op saves preserve current bytes. See the
 [native board format](formats/native-project-storage.md#current-board-records).
 

@@ -373,11 +373,9 @@ is a polygon in board coordinates. Pass an empty array to clear existing holes.
 
 Current board files use [format 59](../formats/native-project-storage.md#current-board-records),
 or format 70 when a zone has several copper layers (79 when the board also has
-length-matching groups or a solder mask entry, 77 when it also has
-[via stitch groups](stitch-groups.md)). A zone minimum width uses format
+length-matching groups or a solder mask entry). A zone minimum width uses format
 69, or format 75 when the board also has a multi-layer zone, length-matching
-groups or a solder mask entry, or format 77 when it also has via stitch groups.
-A one-layer zone stores
+groups or a solder mask entry. A one-layer zone stores
 `layer`; a zone on several layers stores `layers` instead, so projects whose
 zones each have one layer save with unchanged bytes. Releases that predate
 format 70 refuse such a board as newer.
@@ -385,10 +383,11 @@ Each zone is one JSON line in UUID order and contains only authored intent,
 including whether to remove unconnected islands. Older boards load with that
 option off. A board with an unconnected-island area limit on any zone saves as
 format 73, or format 81 when the board also has a zone on several copper layers.
-A board with an unconnected-island area limit and a zone minimum width, a
-driving placement dimension or [via stitch groups](stitch-groups.md) saves as
-format 82. Each field is omitted when
-its option is off, so other boards keep their format and bytes.
+A board with an unconnected-island area limit and either a zone minimum width
+or a driving placement dimension saves as format 82. Each field is omitted when
+its option is off, so other boards keep their format and bytes. A board with
+[via stitch groups](stitch-groups.md) saves as format 83, which carries each of
+these zone records.
 Removing the final zone omits the array. Historical format 20 requires a
 nonempty `zones` array. Folder and archive codecs, recovery, and Undo/Redo
 use the authored records. Fill and preview are derived in memory.
