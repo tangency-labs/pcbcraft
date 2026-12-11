@@ -1338,6 +1338,10 @@ mod tests {
             .unwrap();
         let rev_after_bg = h.state().library_editors.documents[&id].session.revision();
         let before = doc_state(h.state(), id);
+        // One frame shows the outline that appeared under the dialog (Replace existing
+        // courtyard); the dialog's revision is still the captured one.
+        h.run();
+        assert!(matches!(&h.state().dialog, Dialog::LibraryCourtyard(draft) if draft.has_existing && draft.revision == 0));
 
         crate::tests::click(&mut h, "Generate");
         assert_eq!(doc_state(h.state(), id), before);
@@ -1903,6 +1907,7 @@ mod tests {
                 },
             )
             .unwrap();
+        h.run();
         crate::tests::click(&mut h, "Generate");
         assert!(matches!(&h.state().dialog, Dialog::LibraryCourtyard(draft) if draft.error.is_some()));
     }
