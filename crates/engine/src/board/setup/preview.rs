@@ -1,7 +1,13 @@
 //! Disposable review of a complete setup candidate through the ordinary setup validator.
 
-use super::{BoardSetup, Layer};
-use crate::{CommandError, Project, Session, board::view::CopperLayers};
+use super::{BoardSetup, Layer, SetupRequest};
+use crate::{
+    CommandError, Project, Session,
+    board::{
+        reference_intent::ReferenceTarget,
+        view::{BoardView, CopperLayers},
+    },
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -16,7 +22,8 @@ pub const PREVIEW_BOARD_SETUP: &str = "pcb.preview_board_setup";
 /// Revoke the named session-local setup review without an authored edit.
 pub const CANCEL_BOARD_SETUP_PREVIEW: &str = "pcb.cancel_board_setup_preview";
 const MAX_REPORT_BYTES: usize = 8 * 1024 * 1024;
-// Bound the complete changes list independently of report metadata and refusal text.
+// Keep the affected layer/object review bounded independently of the typed reference records.
+// Those records have model limits and still count towards the complete transport envelope.
 const MAX_CHANGES_BYTES: usize = 2 * 1024 * 1024;
 
 /// Changes to stable layer identities and physical copper positions.
@@ -29,6 +36,31 @@ pub struct SetupChanges {
     pub affected_groups: Vec<super::groups::UserLayerGroup>,
     /// Memberships discarded during normalization, keyed by proposed group UUID.
     pub pruned_group_memberships: Vec<super::groups::PrunedGroupMembership>,
+    /// Complete replacement when intent changes; `{}` means clear, omission means unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_intent: Option<crate::board::reference_intent::ReferenceIntent>,
+    /// Unchanged binding targets whose current net lineage this candidate explicitly reaffirms.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub review_reference_bindings: Vec<crate::board::reference_intent::ReferenceBinding>,
+    /// Advisory differences between effective defaults and unchanged authored zones.
+    /// Empty or refused candidates omit this field; this never disallows Apply.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plane_default_zone_differences: Vec<PlaneDefaultZoneDifference>,
+}
+
+/// One proposed default differing from ordinary zone assignments on its layer.
+#[derive(Debug, Serialize)]
+pub struct PlaneDefaultZoneDifference {
+    pub layer: Uuid,
+    pub default_net: Uuid,
+    pub zones: Vec<DifferingZone>,
+}
+
+/// An unchanged authored zone and its exact assigned net, independent of retained fill.
+#[derive(Debug, Serialize)]
+pub struct DifferingZone {
+    pub zone: Uuid,
+    pub net: Uuid,
 }
 
 /// A surviving copper layer whose one-based physical position changes.
@@ -73,7 +105,7 @@ pub struct SetupPreview {
 pub(crate) struct CachedPreview {
     snapshot: Arc<Project>,
     opening: u64,
-    request: Value,
+    request: SetupRequest,
     report: SetupPreview,
 }
 
@@ -117,23 +149,26 @@ impl Session {
         self.refuse_stale(PREVIEW_BOARD_SETUP, params)?;
         self.validate_project_command(PREVIEW_BOARD_SETUP, params)?;
         self.check_revision(params)?;
-        let (setup, pruned) = super::groups::candidate(self.open_project()?, &params["setup"])?;
-        let request = setup_request(&setup, params)?;
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
+        let (request, pruned) = SetupRequest::parse(&snapshot, params)?;
         let before = snapshot.board_setup().ok_or_else(|| CommandError::Unavailable("initialize board setup first".into()))?;
         let target = snapshot.resolve_board(params.get("board").and_then(Value::as_str))?;
-        let changes = changes(&snapshot, before, &setup, pruned)?;
+        let mut changes = changes(&snapshot, before, &request, pruned)?;
         let refusal = self
             .board_setup_candidate(params)
-            .and_then(|candidate| candidate.map(|project| self.prepare_change(project)).transpose())
+            .and_then(|candidate| candidate.map(|(project, _reference_only)| self.prepare_change(project)).transpose())
             .err()
             .map(refusal);
+        if refusal.is_none() {
+            let view = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("Unknown board.".into()))?;
+            changes.plane_default_zone_differences = default_zone_differences(view, &request);
+        }
         let report = SetupPreview {
             plan_token: crate::fresh_id()?,
             revision: self.revision(),
             project: target.project,
             board: target.board,
-            requires_populated_board_consent: !snapshot.board.footprints().is_empty() && !before.same_topology(&setup),
+            requires_populated_board_consent: !snapshot.board.footprints().is_empty() && !before.same_topology(&request.setup),
             can_apply: refusal.is_none(),
             refusal,
             changes,
@@ -145,12 +180,13 @@ impl Session {
         Ok(())
     }
 
-    /// Check optional review authority before any adoption. The token freezes the complete
-    /// canonical setup, consent and silkscreen request; it cannot authorize a different candidate.
-    pub(crate) fn validate_board_setup_token(&self, params: &Value) -> Result<(), CommandError> {
+    /// Check optional review authority before any adoption. The token freezes the canonical
+    /// setup and any explicit replacements; it cannot authorize a different candidate.
+    pub(super) fn validate_board_setup_token(&self, params: &Value) -> Result<(), CommandError> {
         if params.get("plan_token").is_none() {
             return Ok(());
         }
+        let request = SetupRequest::parse(self.open_project()?, params)?.0;
         let token = token(params)?;
         let preview = self
             .setup_preview
@@ -160,9 +196,10 @@ impl Session {
         if !preview.matches(self) {
             return Err(CommandError::Unavailable("board setup preview is stale; preview again".into()));
         }
-        let (setup, _) = super::groups::candidate(self.open_project()?, &params["setup"])?;
-        if preview.request != setup_request(&setup, params)? {
-            return Err(CommandError::InvalidParams("board setup preview does not match the candidate, consent or silkscreen settings".into()));
+        if preview.request != request {
+            return Err(CommandError::InvalidParams(
+                "board setup preview does not match the candidate, consent, silkscreen settings, reference intent or reaffirmed bindings".into(),
+            ));
         }
         Ok(())
     }
@@ -176,17 +213,6 @@ impl Session {
         self.setup_preview = None;
         Ok(())
     }
-}
-
-/// Canonical candidate data excludes transport addressing, revisions and the capability itself.
-fn setup_request(setup: &BoardSetup, params: &Value) -> Result<Value, CommandError> {
-    let mut request = json!({"setup":setup,"resolve_existing_footprints":params["resolve_existing_footprints"].as_bool() == Some(true)});
-    if let Some(silk) = params.get("silkscreen") {
-        let silk: crate::board::silkscreen::Settings =
-            serde_json::from_value(silk.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
-        request["silkscreen"] = json!(silk);
-    }
-    Ok(request)
 }
 
 /// Parse only non-nil UUID capabilities; arbitrary text and persistent IDs are not authority.
@@ -225,14 +251,33 @@ fn append(objects: &mut Vec<AffectedObject>, budget: &mut ReportSize, kind: &'st
     Ok(())
 }
 
+/// Compare all effective defaults on a validated candidate; omitted intent keeps the
+/// saved values. Only UUIDs are copied. Each authored zone can appear in at most one row,
+/// since the candidate has at most one default per copper layer. Both inputs are UUID ordered.
+fn default_zone_differences(board: BoardView<'_>, request: &SetupRequest) -> Vec<PlaneDefaultZoneDifference> {
+    request
+        .reference_intent
+        .as_ref()
+        .unwrap_or_else(|| board.reference_intent())
+        .plane_defaults()
+        .iter()
+        .filter_map(|default| {
+            let target = ReferenceTarget { layer: default.layer, net: default.net };
+            let zones: Vec<_> = board.plane_default_zone_differences(target).map(|zone| DifferingZone { zone: zone.id, net: zone.net }).collect();
+            (!zones.is_empty()).then_some(PlaneDefaultZoneDifference { layer: target.layer, default_net: target.net, zones })
+        })
+        .collect()
+}
+
 /// Enumerate layer-addressed authored objects without computing geometry or electrical connectivity.
 /// Through vias and all-copper pads are affected when their resolved physical spans change.
 fn changes(
     project: &Project,
     before: &BoardSetup,
-    after: &BoardSetup,
+    request: &SetupRequest,
     pruned_group_memberships: Vec<super::groups::PrunedGroupMembership>,
 ) -> Result<SetupChanges, CommandError> {
+    let after = &request.setup;
     let positions = |setup: &BoardSetup| setup.copper_stack().enumerate().map(|(i, layer)| (layer.layer, i + 1)).collect::<BTreeMap<_, _>>();
     let (old, new) = (positions(before), positions(after));
     let changed: BTreeSet<_> = before
@@ -257,6 +302,9 @@ fn changes(
         affected_objects: Vec::new(),
         affected_groups: before.stackup.layer_groups.iter().filter(|group| !after.stackup.layer_groups.contains(group)).cloned().collect(),
         pruned_group_memberships,
+        reference_intent: None,
+        review_reference_bindings: Vec::new(),
+        plane_default_zone_differences: Vec::new(),
     };
     let mut budget = ReportSize::new(MAX_CHANGES_BYTES);
     serde_json::to_writer(&mut budget, &report).map_err(report_budget)?;
@@ -307,6 +355,10 @@ fn changes(
     }
     objects.sort_by(|a, b| (a.kind, &a.id).cmp(&(b.kind, &b.id)));
     report.affected_objects = objects;
+    // These typed, size-limited inputs are not enumerated affected objects. Keep the complete
+    // choices in both the report and its cached request; MAX_REPORT_BYTES still caps the reply.
+    report.reference_intent = request.reference_intent.as_ref().filter(|intent| *intent != project.board.reference_intent.intent()).cloned();
+    report.review_reference_bindings = request.review_reference_bindings.clone();
     Ok(report)
 }
 

@@ -376,7 +376,13 @@ pub fn subheading(ui: &mut Ui, title: &str) {
 
 /// A titled group of rows under a rule. While searching it shows only when its title, its page
 /// or one of its rows matches, and a title match shows every row in it.
-pub fn section(ui: &mut Ui, title: &str, mut add: impl FnMut(&mut Ui)) {
+pub fn section(ui: &mut Ui, title: &str, add: impl FnMut(&mut Ui)) {
+    counted_section(ui, title, None, add);
+}
+
+/// A [`section`] whose heading is followed by `count`, such as "28 themes", in the heading's
+/// dim style.
+pub fn counted_section(ui: &mut Ui, title: &str, count: Option<&str>, mut add: impl FnMut(&mut Ui)) {
     let active = with_search(ui, |search| !search.query.is_empty());
     if active {
         let section_hit = with_search(ui, |search| search.page_hit || matches(&search.query, title));
@@ -386,16 +392,32 @@ pub fn section(ui: &mut Ui, title: &str, mut add: impl FnMut(&mut Ui)) {
         }
         with_search(ui, |search| search.section_hit = section_hit);
     }
-    form_section(ui, title, |ui| add(ui));
+    section_heading(ui, title, count, |ui| add(ui));
     with_search(ui, |search| search.section_hit = search.page_hit);
 }
 
 /// Draw the Preferences section treatment without search state or repeated probe calls.
 /// Object-property forms share its heading, rule and row rhythm while owning their own draft.
 pub fn form_section<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    section_heading(ui, title, None, add)
+}
+
+/// The section heading, followed by `count` when there is one, its rule, and the rows `add` draws.
+fn section_heading<R>(ui: &mut Ui, title: &str, count: Option<&str>, add: impl FnOnce(&mut Ui) -> R) -> R {
     let t = Tokens::get();
     ui.add_space(t.space_16);
-    ui.label(RichText::new(title.to_uppercase()).font(fonts::semibold(t.font_small)).color(t.form_dim));
+    let heading = RichText::new(title.to_uppercase()).font(fonts::semibold(t.font_small)).color(t.form_dim);
+    match count {
+        Some(count) => {
+            ui.horizontal(|ui| {
+                ui.label(heading);
+                ui.label(RichText::new(count).size(t.font_small).color(t.form_dim));
+            });
+        }
+        None => {
+            ui.label(heading);
+        }
+    }
     let (rule, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.space_6), Sense::hover());
     ui.painter().hline(rule.x_range(), rule.center().y, Stroke::new(1., t.dialog_rule));
     ui.scope(|ui| {

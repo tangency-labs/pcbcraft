@@ -1877,8 +1877,9 @@ fn a_eco_compat_exact_base_command_contracts() {
     }
     let changes = crate::command_api::compare_snapshots(&base, &current).unwrap();
     assert!(!changes.is_empty());
-    // The zone layer selectors (#1062) raised the API version from the retained base's 2.
-    assert_eq!((base["command_api_version"].as_u64(), current["command_api_version"].as_u64()), (Some(2), Some(3)));
+    // The zone layer selectors (#1062) raised the API version from the retained base's 2, and
+    // the check command's exclusive-selection oneOf raised it again to 4.
+    assert_eq!((base["command_api_version"].as_u64(), current["command_api_version"].as_u64()), (Some(2), Some(4)));
     for (name, prior) in base["commands"].as_object().unwrap() {
         let mut now = current["commands"][name].clone();
         if name.as_str() == crate::ADD_TRACKS {
@@ -1900,10 +1901,12 @@ fn a_eco_compat_exact_base_command_contracts() {
                 );
             }
             crate::library::check::CHECK => {
-                // The optional mixed-contact warning (#968) adds one severity override. Only that
-                // rule is removed, so any other change to the check's contract still shows as drift.
+                // The optional mixed-contact warning (#968) adds one severity override. Only the
+                // new rules are removed, so any other change to the check's contract still shows as drift.
                 let severity = props["severity"]["properties"].as_object_mut().unwrap();
                 assert!(severity.remove("symbol.contact.mixed").is_some());
+                // The optional missing-courtyard warning adds one more override the same way.
+                assert!(severity.remove("footprint.courtyard.missing").is_some());
             }
             update::PREVIEW_UPDATE => {
                 assert!(props.remove("remap_choices").is_some());
@@ -1911,6 +1914,10 @@ fn a_eco_compat_exact_base_command_contracts() {
             update::APPLY_UPDATE => {
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
+            }
+            board::track::ADD_TRACKS => {
+                assert!(props.remove("remove_loops").is_some());
+                assert!(props.remove("dry_run").is_some());
             }
             board::clipboard::COPY | board::clipboard::CUT | board::clipboard::DELETE | board::movement::MOVE_ITEMS => {
                 assert!(props["items"]["properties"].as_object_mut().unwrap().remove("arcs").is_some());
@@ -1934,8 +1941,16 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert_eq!(params.remove("if"), Some(json!({"required": ["recipe"]})));
                 assert_eq!(params.remove("then"), Some(json!({"properties": {"configuration": {"type": "null"}}})));
             }
-            // Optional solder mask entries added to the shared stackup schema (#907).
-            board::identity::CREATE_BOARD | crate::INITIALIZE_BOARD_SETUP | crate::PREVIEW_BOARD_SETUP | crate::SET_BOARD_SETUP => {
+            // Optional solder mask entries added to the shared stackup schema (#907). Reference
+            // intent ships as optional ECO inputs on the two setup commands.
+            board::identity::CREATE_BOARD | crate::INITIALIZE_BOARD_SETUP => {
+                let stackup = props["setup"]["properties"]["stackup"]["properties"].as_object_mut().unwrap();
+                assert!(stackup.remove("front_solder_mask").is_some());
+                assert!(stackup.remove("back_solder_mask").is_some());
+            }
+            crate::PREVIEW_BOARD_SETUP | crate::SET_BOARD_SETUP => {
+                assert!(props.remove("reference_intent").is_some());
+                assert!(props.remove("review_reference_bindings").is_some());
                 let stackup = props["setup"]["properties"]["stackup"]["properties"].as_object_mut().unwrap();
                 assert!(stackup.remove("front_solder_mask").is_some());
                 assert!(stackup.remove("back_solder_mask").is_some());
@@ -1948,6 +1963,9 @@ fn a_eco_compat_exact_base_command_contracts() {
                 for field in ["net", "net_id", "net_status", "connected_to_pad", "geometry_error"] {
                     assert_eq!(item.remove(field), Some(json!({})), "{field}");
                 }
+            }
+            crate::ADD_DRAWING | crate::SET_DRAWING => {
+                assert!(props.remove("arcs").is_some());
             }
             // Optional multi-unit placement (#917): which units, columns and the gap between them.
             crate::part_instances::PLACE_PART => {

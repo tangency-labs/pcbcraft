@@ -66,8 +66,8 @@ fn splits_of(project: &Project, net: Uuid) -> u32 {
     splits_in(&project.net_registry.records, net)
 }
 
-/// Count the records whose lineage names this net, for a registry that is not yet installed.
-fn splits_in(records: &[Record], net: Uuid) -> u32 {
+/// Count the records whose immutable lineage names this net, including historical descendants.
+pub(crate) fn splits_in(records: &[Record], net: Uuid) -> u32 {
     let count = records.iter().filter(|record| record.lineage.iter().any(|source| source.net == Some(net))).count();
     u32::try_from(count).unwrap_or(u32::MAX)
 }
@@ -191,7 +191,7 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for NamedFields<T> {
 /// Decode a record from an object only. A positional array is refused rather than read in field
 /// declaration order (or, for an internally tagged enum, with its first element as the tag),
 /// which is not part of the command contract or the native format.
-fn named<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<T, D::Error> {
+pub(crate) fn named<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<T, D::Error> {
     de.deserialize_map(NamedFields(PhantomData))
 }
 
@@ -213,6 +213,11 @@ fn named_address<'de, D: serde::Deserializer<'de>>(de: D) -> Result<NetAddress, 
 /// Decode an optional input record: null means unset, and any other value must be an object.
 fn named_or_null<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
     Option::<Named<T>>::deserialize(de).map(|value| value.map(|Named(value)| value))
+}
+
+/// Decode an array of named records without permitting positional arrays for its elements.
+pub(crate) fn named_rows<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Vec<T>, D::Error> {
+    Vec::<Named<T>>::deserialize(de).map(|rows| rows.into_iter().map(|Named(row)| row).collect())
 }
 
 /// Decode a saved field that is present only when authored; null is refused and the value must be
@@ -407,7 +412,7 @@ impl IntentV1 {
     }
 
     /// Return the local net UUID referenced by an authored working voltage, if any.
-    pub(super) fn referenced_net(&self) -> Option<Uuid> {
+    pub(crate) fn referenced_net(&self) -> Option<Uuid> {
         match self.reference()? {
             Reference::Net { net } => Some(net),
             Reference::Earth {} => None,
