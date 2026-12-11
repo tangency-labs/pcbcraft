@@ -1,7 +1,7 @@
 //! Authored wire geometry and atomic edits shared by the editor and MCP.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -20,6 +20,7 @@ pub use changes::{WireChanges, WirePiece, WireSplit};
 pub mod cleanup;
 mod heal;
 pub(crate) use heal::Lineage;
+pub mod lock;
 pub use heal::normalized_path;
 mod join;
 pub use join::WireJoin;
@@ -350,7 +351,7 @@ impl Project {
                         && path.windows(2).all(|leg| route.windows(2).all(|other| heal::overlap(leg, other).is_none()))
                 })
         };
-        if clear(&wire_path(&Wire { ordinal: 0, endpoints: ends, bends: None }, a, b)) {
+        if clear(&wire_path(&Wire { ordinal: 0, endpoints: ends, bends: None, locked: false }, a, b)) {
             return Ok(None);
         }
         let mut detours: Vec<_> = detours
@@ -368,6 +369,62 @@ impl Project {
 }
 
 impl Project {
+    /// Keep each followed wire on the fixed named-net anchors it passed through. A wire whose
+    /// end moved but whose authored bends did not change is redrawn from its new ends, so a
+    /// label or power pin that stayed in place partway along its old route could fall off the
+    /// new one and silently leave the net. Such a wire keeps its old route as bends, and each
+    /// moved end joins that route with one orthogonal leg. Anchors at the wire's own ends, and
+    /// wires whose ends stayed put or whose bends the edit set itself, are left unchanged.
+    /// Only unchanged wires with an end that may have moved ([`MovedEnds`]) are routed, and
+    /// nothing is routed when no fixed anchor exists, so a drag frame does not visit every wire.
+    pub(crate) fn kept_anchor_routes(&self, before: &Project) -> Result<Project, CommandError> {
+        let ends = MovedEnds::between(before, self);
+        let candidates: Vec<(usize, &Wire)> = self
+            .wires
+            .iter()
+            .enumerate()
+            .filter_map(|(index, wire)| {
+                let old = before.wires.binary_search_by_key(&wire.ordinal(), |wire| wire.ordinal()).ok().map(|index| &before.wires[index])?;
+                (old == wire && wire.endpoints.iter().any(|&end| ends.may_move(end))).then_some((index, old))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(self.clone());
+        }
+        // Label positions are resolved in one pass, and only when one of them may have moved.
+        let labels_now: Option<HashMap<WireEndpoint, Point>> = ends.hierarchy.then(|| self.hierarchy_endpoints().collect());
+        let label_fixed = |id: u64, at: Point| labels_now.as_ref().is_none_or(|now| now.get(&WireEndpoint::NetLabel(id)) == Some(&at));
+        let anchors: Vec<Point> = before
+            .net_labels()
+            .iter()
+            .filter(|label| label.style.contact() && label_fixed(label.id, label.at))
+            .map(|label| label.at)
+            .chain(before.power_terminals().filter(|&(end, _, _)| !ends.may_move(end)).map(|(_, _, at)| at))
+            .collect();
+        if anchors.is_empty() {
+            return Ok(self.clone());
+        }
+        let mut next = None;
+        for (index, old) in candidates {
+            let [Some(from), Some(to)] = old.endpoints().map(|end| self.endpoint_position(end)) else { continue };
+            let old_path = before.wire_path(old);
+            let (Some(&start), Some(&end)) = (old_path.first(), old_path.last()) else { continue };
+            if start == from && end == to {
+                continue;
+            }
+            if !anchors.iter().any(|&at| at != start && at != end && path_contains_point(&old_path, at)) {
+                continue;
+            }
+            let path = orthogonal_path(std::iter::once(from).chain(old_path).chain(std::iter::once(to)), true);
+            if path.len() < 2 || path.len() > MAX_BENDS + 2 {
+                return Err(CommandError::InvalidParams("moved wire route exceeds its bounds".to_owned()));
+            }
+            let next = next.get_or_insert_with(|| self.clone());
+            Arc::make_mut(&mut next.sheet_mut().wires)[index].bends = Some(path[1..path.len() - 1].to_vec());
+        }
+        Ok(next.unwrap_or_else(|| self.clone()))
+    }
+
     /// Refuse a candidate in which a wire that follows a moved pin now runs over a net label or
     /// power pin of another net. Such a wire keeps its bends, or derives them from its ends, so
     /// its end legs can sweep across a marker, and a marker on a wire joins the two nets. Wires
@@ -724,13 +781,13 @@ impl Session {
         let list = Arc::make_mut(&mut candidate.sheet_mut().wires);
         let mut wires = wires.into_iter();
         match wires.next() {
-            Some((endpoints, bends)) => list[index] = Wire { ordinal: original.ordinal, endpoints, bends: Some(bends) },
+            Some((endpoints, bends)) => list[index] = Wire { ordinal: original.ordinal, endpoints, bends: Some(bends), locked: original.locked },
             None => {
                 list.remove(index);
             }
         }
         for (endpoints, bends) in wires {
-            list.push(Wire { ordinal: next, endpoints, bends: Some(bends) });
+            list.push(Wire { ordinal: next, endpoints, bends: Some(bends), locked: original.locked });
             next += 1;
         }
         candidate.prune_junctions();
@@ -888,7 +945,7 @@ mod tests {
         let sheet = project.sheet_mut();
         Arc::make_mut(&mut sheet.junctions).extend([(first, from), (first + 1, to)]);
         let endpoints = [WireEndpoint::Junction(first), WireEndpoint::Junction(first + 1)];
-        Arc::make_mut(&mut sheet.wires).push(Wire { ordinal: first + 2, endpoints, bends: Some(Vec::new()) });
+        Arc::make_mut(&mut sheet.wires).push(Wire { ordinal: first + 2, endpoints, bends: Some(Vec::new()), locked: false });
         sheet.connectivity = Arc::default();
         project.numeric_id_high_water = Some(first + 2);
         session.change(project).unwrap();

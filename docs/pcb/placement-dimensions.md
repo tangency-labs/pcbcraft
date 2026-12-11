@@ -1,0 +1,70 @@
+# Placement dimensions
+
+A placement dimension (a board relation) measures between two picked features:
+the board origin or a feature of one footprint first, a feature of another
+footprint second. `pcb.add_relation` adds it as a reference, which only
+measures. `pcb.relations` lists each one with its live measure.
+
+## Driving dimensions
+
+A horizontal or vertical dimension can be driving. Its value then places the
+second pick along that axis, in closed form, with no solver:
+
+- `pcb.edit_relation` with `"edit": {"driving": true}` makes a reference
+  driving. Its value becomes the current measure, so nothing moves.
+- `"edit": {"value_nm": N}` sets the distance of a driving dimension, a whole
+  number of nanometres from 1. The second pick's footprint moves along the
+  axis until the measure is `N` on its current side. The first pick never
+  moves. Footprints placed from the moved one by other driving dimensions on
+  the same axis move with it, so their dimensions keep their values.
+- Both fields can be sent in one edit. If the picks have the same coordinate
+  along the driving axis, a positive value places the second pick on the stored side.
+  `"driving": false` makes the dimension a reference again without moving the part.
+- A reference dimension only measures: `value_nm` on it is refused.
+- A `repick` makes the dimension a reference again.
+
+The reply adds `driving`, the dimension's state after the edit, and `moved`,
+the footprint IDs that moved, in ID order. `"dry_run": true` returns the same
+reply and changes nothing. Attached track ends follow the moved footprints, as
+in a [footprint move](../automation/board-commands.md#footprint-moves-and-dragged-tracks).
+The edit, its moves and its track ends are one undo step.
+
+The second pick moves because a dimension always measures from its first pick,
+and the board origin can only be a first pick. A dimension from the board
+origin therefore always moves the footprint.
+
+## One driving dimension per axis
+
+Each footprint axis takes at most one driving dimension, the one whose second
+pick is on that footprint. The driving dimensions of an axis form a tree: from
+the board origin, or from a footprint that no dimension places, to the
+footprints placed from it. A driving dimension with a lost reference places
+nothing, so it does not count for these rules.
+
+- A second driving dimension on an axis that is already set is refused, and
+  the refusal names the first dimension (`axis_already_set`).
+- When the existing dimensions already imply the new one, because both
+  footprints hang from the same root, and its value is the current measure,
+  the dimension stays a reference and the reply has `"driving": false`.
+- A dimension that would close a loop is handled the same way: kept as a
+  reference when its value is the current measure, otherwise refused with the
+  dimension that places its first pick named.
+- Slanted (`aligned`) distances only measure and cannot drive. Alignment,
+  point-to-edge and gap dimensions also stay reference only.
+- A locked footprint that would move refuses the edit, with the dimension and
+  the [locked footprint](locks.md) named. Nothing changes.
+
+## What does not re-place parts
+
+Nothing is re-solved on undo, save or open, or by another edit. Moving or
+turning a footprint with the native commands keeps every dimension's value;
+`pcb.relations` then shows a driving dimension with its `target_nm` beside the
+live `measure` until its value is set again. On a board without dimensions,
+moves, locks and DRC are unchanged.
+
+## Storage
+
+A board with a driving dimension saves as board format `pcbcraft-board/80`, or
+`pcbcraft-board/82` when a zone also sets an unconnected-island area limit.
+Boards with reference dimensions only keep their earlier format and bytes. See
+[native project storage](../formats/native-project-storage.md#reference-only-board-relations).

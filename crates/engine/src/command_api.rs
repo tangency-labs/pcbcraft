@@ -265,6 +265,10 @@ const RESTRICTIONS: &[&str] = &["pattern", "format", "const", "multipleOf"];
 ///   is compatible when one alternative names only old required parameters and every other one
 ///   requires a parameter the old schema refused, so each old call matches exactly one (see
 ///   `is_exclusive_required_one_of`).
+/// - wrapping a typed schema without `default` in a pure `oneOf` that keeps the old schema verbatim
+///   as one arm and adds only arms with disjoint JSON `type`s (`integer` overlapping `number`) is
+///   compatible, because every old value matches that one arm and no other (see
+///   `is_disjoint_type_one_of_widening`).
 /// - `not`, `$ref`, `patternProperties`, `dependentRequired`, `dependentSchemas`,
 ///   `dependencies`: compared as a whole; any change is breaking.
 /// - any other keyword: any change is breaking, because the classifier cannot tell.
@@ -350,6 +354,10 @@ fn schema(walk: &mut Walk, path: &str, old: &Value, new: &Value) {
         walk.push(!loosened, path, format!("changed from {old} to {new}"));
         return;
     };
+    if is_disjoint_type_one_of_widening(old, old_object, new_object) {
+        walk.push(false, path, format!("changed from {old} to {new}"));
+        return;
+    }
     let closed = old_object.get("additionalProperties") == Some(&Value::Bool(false)) && !old_object.contains_key("patternProperties");
     let compatible_if_then = is_disjoint_if_then(old_object, new_object, closed);
     let compatible_all_of = is_disjoint_all_of(old_object, new_object, closed);
@@ -441,6 +449,41 @@ fn is_exclusive_required_one_of(old: &Map<String, Value>, new: &Map<String, Valu
         }
     }
     always == 1
+}
+
+/// Whether `new_object` widens `old` into a pure `oneOf` keeping `old` verbatim as one arm and
+/// adding only arms whose JSON `type` is disjoint from `old`'s `type` (`integer` overlaps
+/// `number`). Every value `old` accepted then matches that one arm and no other. A `default` on
+/// `old` disqualifies the widening so default-value semantics are not moved.
+fn is_disjoint_type_one_of_widening(old: &Value, old_object: &Map<String, Value>, new_object: &Map<String, Value>) -> bool {
+    if has_default(old) || new_object.len() != 1 {
+        return false;
+    }
+    let Some(old_types) = types(old_object.get("type")).filter(|set| !set.is_empty()) else {
+        return false;
+    };
+    let Some(arms) = new_object.get("oneOf").and_then(Value::as_array).filter(|arms| arms.len() >= 2) else {
+        return false;
+    };
+    let mut matched_old = 0usize;
+    for arm in arms {
+        if arm == old {
+            matched_old += 1;
+            continue;
+        }
+        let Some(arm_types) = arm.as_object().and_then(|obj| types(obj.get("type"))).filter(|set| !set.is_empty()) else {
+            return false;
+        };
+        if types_overlap(&old_types, &arm_types) {
+            return false;
+        }
+    }
+    matched_old == 1
+}
+
+/// Whether two JSON Schema `type` sets can match a common JSON value (`integer` is a subset of `number`).
+fn types_overlap(left: &BTreeSet<&str>, right: &BTreeSet<&str>) -> bool {
+    left.iter().any(|&a| right.iter().any(|&b| a == b || (a == "integer" && b == "number") || (a == "number" && b == "integer")))
 }
 
 /// Whether the object guard `if_obj` cannot match any input the old object schema accepted:

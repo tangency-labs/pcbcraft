@@ -199,6 +199,87 @@ fn rotated_led_labels_clear_the_drawing() {
     }
 }
 
+/// The canvas draws each field text on the anchor and justification project inspection
+/// reports, for library-default fields at every quarter turn, plain and mirrored. Only the
+/// turned body's value carries the canvas's small screen nudge below its reported anchor.
+#[test]
+fn drawn_fields_match_inspected_effective_fields() {
+    let mut session = Session::default();
+    session.execute("project.new", &json!({"name": "Field anchors"})).unwrap();
+    session
+        .execute("schematic.place_symbol", &json!({"definition": "resistor", "x_nm": 0, "y_nm": 0, "expected_revision": session.revision()}))
+        .unwrap();
+    let ctx = egui::Context::default();
+    pcbcraft_chrome::fonts::install(&ctx);
+    let (center, step) = (pos2(250., 250.), 20.0);
+    let mut poses = Vec::new();
+    for mirror in [false, true] {
+        if mirror {
+            session
+                .execute(
+                    pcbcraft_engine::MIRROR_SYMBOL,
+                    &json!({"symbol": "symbol-2", "axis": "horizontal", "expected_revision": session.revision()}),
+                )
+                .unwrap();
+        }
+        for turns in 0..4u16 {
+            session
+                .execute(
+                    pcbcraft_engine::SET_SYMBOL_FIELDS,
+                    &json!({"symbol": "symbol-2", "rotation": turns * 90, "expected_revision": session.revision()}),
+                )
+                .unwrap();
+            let project = session.snapshot().unwrap();
+            let symbol = &project.symbols()[0];
+            poses.push((symbol.turns(), symbol.is_mirrored()));
+            let inspected = session.inspect_with(pcbcraft_engine::board::projection::BoardProjection::default(), true);
+            let fields = inspected["project"]["schematic"]["symbols"][0]["effective_fields"].as_array().cloned().unwrap_or_default();
+            assert_eq!(fields.len(), 2);
+            ctx.begin_pass(egui::RawInput::default());
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let component = project.component(symbol).unwrap();
+            let value = component.display_value();
+            fields::paint_labels(
+                &painter,
+                symbol,
+                fields::Content { reference: component.reference(), value: &value, metadata: &component.metadata },
+                center,
+                step,
+                egui::Color32::WHITE,
+            );
+            let mut output = ctx.end_pass();
+            output.textures_delta.clear();
+            for field in fields {
+                let shape = output
+                    .shapes
+                    .iter()
+                    .find_map(|item| match &item.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == field["text"] => Some(text),
+                        _ => None,
+                    })
+                    .unwrap();
+                let align = |name: &serde_json::Value| match name.as_str() {
+                    Some("start" | "top") => egui::Align::Min,
+                    Some("end" | "bottom") => egui::Align::Max,
+                    _ => egui::Align::Center,
+                };
+                let drawn = Align2([align(&field["align"]), align(&field["vertical_align"])])
+                    .pos_in_rect(&Rect::from_min_size(shape.pos, shape.galley.size()));
+                let at = |key: &str| field[key].as_i64().unwrap() as f32 / GRID_NM as f32 * step;
+                let nudge = if field["id"] == "value" && symbol.turns() % 2 == 1 { pcbcraft_chrome::Tokens::plain().space_2 } else { 0. };
+                let expected = center + vec2(at("x_nm"), at("y_nm") + nudge);
+                assert!(
+                    drawn.distance(expected) < 0.01,
+                    "{} drawn at {drawn:?}, inspected {expected:?}, pose {:?}",
+                    field["id"],
+                    (symbol.turns(), symbol.is_mirrored())
+                );
+            }
+        }
+    }
+    assert_eq!(poses.iter().filter(|(_, mirrored)| *mirrored).count(), 4, "{poses:?}");
+}
+
 /// Pin labels affect Fit, but must not enlarge body selection into empty wire space.
 #[test]
 fn integrated_pin_labels_do_not_enlarge_the_symbol_body_hitbox() {
@@ -280,6 +361,7 @@ fn disabled_no_connect_canvas_returns_focus_loss_cancellation() {
             &Selection::default(),
             None,
             false,
+            None,
             None,
             &Selection::default(),
             None,

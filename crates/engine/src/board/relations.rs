@@ -1,9 +1,10 @@
-//! Board-local reference dimensions. This module reads native geometry and owns
-//! annotations only; it never writes placements, copper, or outline geometry.
+//! Board-local placement dimensions. A reference row only measures; a driving row places its
+//! second pick through its edit command (see `driving`). Nothing is re-solved on any other edit.
 
 pub(super) mod advisory;
 mod catalog;
 pub(crate) mod commands;
+mod driving;
 pub(crate) mod islands;
 #[cfg(test)]
 pub(crate) mod probes;
@@ -295,17 +296,20 @@ impl Relations {
         self.relations.iter().flat_map(|row| &row.refs).filter_map(Reference::footprint).any(|(fp, _)| catalog::footprint(board, fp).is_some())
     }
 
+    /// Whether any row is driving; such a board needs its own board format.
+    pub(crate) fn has_driving(&self) -> bool {
+        self.relations.iter().any(|row| row.driving)
+    }
+
     /// Strict F1 ingestion: validate saved rows structurally without resolving or settling.
-    /// In particular a known-kind future driving row is refused, not silently downgraded.
+    /// Driving rows must be axis kinds, one per placement axis, without a loop.
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.relations.is_empty() || self.relations.len() > MAX_RELATIONS {
             return Err(format!("expected 1 through {MAX_RELATIONS} board relations"));
         }
+        driving::validate(&self.relations)?;
         let mut ids = BTreeSet::new();
         for row in &self.relations {
-            if row.driving {
-                return Err("driving relations are not supported by this reference-only reader".into());
-            }
             if row.id.is_nil()
                 || !ids.insert(row.id)
                 || row.datum != 0
@@ -334,6 +338,8 @@ impl Relations {
 mod capacity_tests;
 #[cfg(test)]
 mod catalog_tests;
+#[cfg(test)]
+mod driving_tests;
 #[cfg(test)]
 mod eco_tests;
 #[cfg(test)]

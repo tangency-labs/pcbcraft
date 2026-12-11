@@ -28,7 +28,10 @@ and unrelated panes should be left alone. This is guidance for the agent;
 the editor does not automatically move the camera when an agent edits.
 
 When discovering commands, browse the catalog with `list_commands`
-(`{"detail": false}`) and use `describe_commands` (`{"commands": [...]}`) when
+(`{"detail": false}`), which stays within 40,000 characters by listing the most
+used commands with their opening summary sentences, less common ones by title,
+and folding the rest into lines such as `"12 more pcb commands: use search"`
+that a `filter` search reaches, and use `describe_commands` (`{"commands": [...]}`) when
 inspecting multiple commands so their full descriptors are fetched in one round
 trip (up to 64 IDs per call; keep batches small — around 8–10 commands, or fewer
 for large schemas — in clients that cap tool output, such as the built-in API
@@ -233,7 +236,14 @@ leaves the whole project and history unchanged. Optional `metadata` replaces the
 component's standard/custom fields and attributes; optional `field_layout`
 replaces only the addressed unit's text appearance. Omission preserves either
 map. Inspection publishes component metadata and each symbol's field layout;
-positions remain symbol-local nanometres. Optional `designator_locked` sets the
+positions remain symbol-local nanometres. With the `inspect_project` option
+`effective_fields: true`, each symbol also reports `effective_fields`: every
+drawn field (hidden or empty text is left out) with its `text`, sheet anchor
+`x_nm`/`y_nm`, `rotation`, justification `align` (`start`, `middle`, `end`) and
+`vertical_align` (`top`, `center`, `bottom`) before that rotation, `height_nm`,
+and `automatic` when the field uses the default placement. The editor draws with
+the same rule: reference above and value below a horizontal body, both to the
+right of a quarter-turned one. Optional `designator_locked` sets the
 lock for the entire part instance; omitting it retains the current lock.
 `dry_run: true` previews the full changed native documents without applying the
 edit or adding an undo step. See [designator locks and previews](quickstart.md#designator-locks)
@@ -529,6 +539,17 @@ Parallel routes and pads joined through a pour are `ambiguous`, unrouted pads
 `not_connected`. The read-only report is identical headless and live and kept
 with `inspect: false`; see [Route length](pcb/route-length.md).
 
+`pcb.matching_group_report` evaluates a board's
+[length-matching groups](formats/matching-groups.md#evaluating-groups), or one
+`group`, against routed lengths: each member net's routed length between its
+two pads, the target (the longest member, or the reference), each member's
+deviation and whether it is within tolerance, and the group's `pass`, `fail` or
+`incomplete` status. Members that cannot be measured keep a status and reasons.
+The read-only report is identical headless and live for the same board and
+zone fill state, and kept with `inspect: false`. Zone contacts come from the
+current fill, so check that `pcb.inspect_zone_fill` reports `ready` first; see
+[Evaluating groups](formats/matching-groups.md#evaluating-groups).
+
 `pcb.measure_signal_path` measures a path from a `from` pad to a `to` pad on
 another net through two-pad series parts, such as a termination resistor. It
 reports each net's segment as `pcb.measure_routes` reports a path, each series
@@ -571,6 +592,60 @@ optional `footprints` list limits it to airwires touching those parts, and
 `limit` caps the rows of every ranked list. A dense board can leave crossings as a lower bound,
 flagged by `crossings_complete: false`. It is read-only, runs headless and live, and keeps its
 report with `inspect: false`. See [Placement report](pcb/board-ratsnest.md#placement-report).
+
+## Per-phase call timing
+
+Per-phase call timing is off by default and changes no MCP tool result, error
+shape or command catalog entry. To record where agent calls spend their time,
+set `PCBCRAFT_MCP_TIMING` to a JSON Lines output file path before starting
+`pcbcraft-cli mcp` (headless or live) or the desktop `pcbcraft` editor:
+
+```sh
+PCBCRAFT_MCP_TIMING=mcp-timing.jsonl pcbcraft-cli mcp --project path/to/project.pc
+```
+
+For a live session, setting `PCBCRAFT_MCP_TIMING` on `pcbcraft-cli mcp --connect`
+(or `--connection-file`) automatically collects both the bridge phases and the
+live editor's internal phases in one record per MCP call. Setting
+`PCBCRAFT_MCP_TIMING` on `pcbcraft` itself also records direct loopback requests
+that do not ask for inline timing (without duplicating records for MCP clients
+that already record them).
+
+Each completed call appends one JSON object with:
+
+- `record_version`, `run_id` and `started_at`: the record format version (1;
+  the format is versioned so a future exporter can tell layouts apart), one id
+  shared by every record of a process, and the call's start time in UTC RFC 3339
+  from the system clock
+- `method`, optional `tool` and `command`, `session` (`headless`, `live` or
+  `live_editor`), `ok`, `total_ns`, `request_bytes` and `reply_bytes`
+- `phases`: the four top-level phase totals in nanoseconds:
+  - `transport_ns`: stdio framing, and on the live path loopback connect,
+    authentication, send and receive
+  - `dispatch_ns`: JSON-RPC/request parsing, argument checks, and on the live
+    path socket-to-UI wait until the editor thread takes the request
+  - `command_execution_ns`: engine or window command execution, including a
+    deferred background job's queue wait and run time
+  - `response_preparation_ns`: post-edit project inspection, reply-size checks,
+    catalog revision hashing and response serialization
+- `details`: the granular sub-phase breakdown, including separate
+  `deferred_queue_wait_ns` and `deferred_run_ns` values for deferred background
+  jobs (`pcb.check_design`, prepared copper edits, footprint revisions, pair
+  edits, `schematic.complete_packages` and `ui.screenshot`).
+- `clamped_ns`: nanoseconds by which the measured sub-phases exceeded
+  `total_ns` and were scaled down to fit. Phases are disjoint, so this is 0
+  unless two of them overlapped; `timing-summary` reports any such calls.
+
+A direct request to the editor that ends without a reply (it outlived its wait,
+the client closed, or the editor stopped) is still recorded once, with `ok`
+false and `reply_bytes` 0.
+
+Summarize a recorded run into per-method/command and per-phase call counts and
+totals with:
+
+```sh
+pcbcraft-cli timing-summary mcp-timing.jsonl
+```
 
 ## MCP reference
 
