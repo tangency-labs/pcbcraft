@@ -488,6 +488,10 @@ fn footprint_board_only(node: &Node<'_>) -> bool {
 /// fields doesn't stop reading: each such pad's reason goes to `refused`, and the returned
 /// footprint is marked incomplete so the converter can diagnose the remaining pads. Any other
 /// invalid field is an [`Error::InvalidRecord`]; a size limit is [`Error::TooLarge`].
+///
+/// Footprint graphics that can't be represented add one "artwork left out" entry per footprint
+/// to `notes`. A property whose value is empty or blank prints nothing, so it is skipped without
+/// a note.
 fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes, refused: &mut Vec<String>) -> Result<(Footprint, bool), Error> {
     let reference = footprint_reference(node).ok_or_else(|| Error::InvalidRecord(format!("footprint {index} has a missing or invalid reference")))?;
     let edges = node
