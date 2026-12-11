@@ -134,6 +134,17 @@ impl ArcGeometry {
         self.end_point
     }
 
+    /// Whether the exact authored end lies off the circle through the authored start.
+    /// Use integer squared distances so rounding the projection cannot hide a separate cap.
+    pub(crate) fn has_off_circle_end(&self) -> bool {
+        let squared = |point: Point| {
+            let x = i128::from(point.x_nm) - self.center.0 as i128;
+            let y = i128::from(point.y_nm) - self.center.1 as i128;
+            x * x + y * y
+        };
+        squared(self.start_point) != squared(self.end_point)
+    }
+
     /// Start angle in radians (`atan2(y - cy, x - cx)` in X-right, Y-down coordinates).
     pub fn start_angle(&self) -> f64 {
         self.start_angle
@@ -180,9 +191,9 @@ impl ArcGeometry {
         (self.center.0 + self.radius * angle.cos(), self.center.1 + self.radius * angle.sin())
     }
 
-    /// Representative midpoint along the circular centerline, rounded to the nearest nanometer.
-    /// The exact planar sweep of this arc's stroke, optionally expanded. The sweep keeps
-    /// the authored circular edges; callers subtract openings or clip stock by boolean.
+    /// The planar stroke of the projected circular sweep with optional radial expansion.
+    /// It includes the cap on the projected endpoint and omits any separate off-circle
+    /// authored end cap.
     pub fn stroke_regions(&self, expansion: f64) -> pcbcraft_geometry::Result<pcbcraft_geometry::planar::Regions> {
         let (x, y) = self.center();
         let direction = match self.direction() {
@@ -198,6 +209,7 @@ impl ArcGeometry {
         )
     }
 
+    /// Representative midpoint along the circular centerline, rounded to the nearest nanometer.
     pub fn midpoint(&self) -> Point {
         let mid_angle = match self.direction {
             Direction::Clockwise => self.start_angle + self.sweep / 2.0,

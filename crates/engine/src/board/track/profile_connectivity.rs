@@ -125,9 +125,9 @@ fn arc_recipe(arc: &crate::board::arc::geometry::ArcGeometry) -> Result<Regions,
 }
 
 /// Resolve pad-to-via continuity from physical pieces and pre-proved plated edges, not
-/// authored island IDs. Require this immutable source's current Ready slot at both ends (no
-/// refill). A future host must still check that the source is its active session at publication.
-/// `None` for a via means only a boundary-sensitive path could connect it.
+/// authored island IDs. A supplied fill must be the immutable source's current Ready slot at
+/// both ends. No refill is started. `None` for a via means a boundary-sensitive path or omitted
+/// zone copper could connect it.
 pub(in crate::board) fn profile_pad_connections(
     view: BoardView<'_>,
     fill: Option<&Fill>,

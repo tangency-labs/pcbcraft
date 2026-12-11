@@ -18,6 +18,9 @@ fn edit(session: &mut Session, command: &str, mut params: Value) {
     session.apply(command, &params).unwrap();
 }
 
+/// Time ordinary inspection separately from the opt-in physical query. `PROFILE_VARIANT`
+/// selects Ready, no-zones, or unfilled copper. `PROFILE_INSPECT_ITERS` and `PROFILE_EDIT_ITERS`
+/// control the read and edit sample counts, respectively.
 fn main() {
     let count = 120usize;
     let variant = std::env::var("PROFILE_VARIANT").ok();
@@ -81,8 +84,7 @@ fn main() {
     }
 
     println!("board: {count} footprints, {zones} zones, 30 vias, 30 tracks, variant={variant:?}");
-    // The first inspection builds and caches the physical contact report for this snapshot and
-    // fill; repeated reads of the same snapshot share it.
+    // Ordinary inspection does not build the physical contact report, even with a Ready fill.
     let mut samples = Vec::new();
     let iters: usize = std::env::var("PROFILE_INSPECT_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
     for _ in 0..iters {
@@ -92,6 +94,20 @@ fn main() {
         samples.push(started.elapsed().as_secs_f64() * 1000.0);
     }
     println!("first_then_repeated_inspect_ms: {:?}", samples);
+
+    let vias: Vec<_> = {
+        let project = session.project().unwrap();
+        project.board_view(project.board_target().unwrap()).unwrap().vias().iter().map(|via| via.id).collect()
+    };
+    let params = json!({"board":board,"vias":vias});
+    let mut samples = Vec::new();
+    for _ in 0..iters {
+        let started = Instant::now();
+        let report = session.execute(pcbcraft_engine::board::via_nets::INSPECT_VIA_CONTACTS, &params).unwrap();
+        assert_eq!(report["vias"].as_array().unwrap().len(), vias.len());
+        samples.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    println!("first_then_repeated_physical_query_ms: {:?}", samples);
 
     let mut samples = Vec::new();
     let edits: usize = std::env::var("PROFILE_EDIT_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(10);

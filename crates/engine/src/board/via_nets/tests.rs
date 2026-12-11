@@ -983,8 +983,10 @@ fn an_unresolvable_profile_refuses_physical_contact_honestly() {
         json!({"layer":outline,"points":vec![Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 5_000_000, y_nm: 0 }],"closed":false}),
     )
     .unwrap();
-    let refused = view(&s).inspect_vias().into_iter().find(|row| row["id"] == json!(via_id)).unwrap();
+    let refused = s.execute(super::INSPECT_VIA_CONTACTS, &json!({"vias":[via_id]})).unwrap()["vias"][0].clone();
     assert_eq!(refused["connected_to_pad"], Value::Null);
     assert!(refused["geometry_error"].as_str().unwrap().contains("Cannot resolve strict Board Outline"), "{}", refused["geometry_error"]);
-    assert!(refused["net"].is_string(), "the authored net channel is unaffected");
+    let row = view(&s).inspect_vias().into_iter().find(|row| row["id"] == json!(via_id)).unwrap();
+    assert!(row["net"].is_string(), "the authored net channel is unaffected");
+    assert!(row.get("geometry_error").is_none());
 }

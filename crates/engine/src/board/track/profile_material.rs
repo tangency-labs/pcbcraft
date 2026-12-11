@@ -340,12 +340,21 @@ impl Candidate {
                 return Ok(());
             }
             // An inconclusive box only means a diagonal or curved outline edge crosses it.
-            // Decide exactly: the land is intact precisely when none of it lies off board.
+            // Decide exactly whether the land is intact, absent or partially off board.
             let land = planar_copper(&outer).map_err(|error| format!("Cannot derive the plated land for {label}: {error}"))?;
             let off_board = land
                 .boolean(&self.stock, Operation::Difference)
                 .map_err(|error| format!("Cannot compare the plated land with the Board Outline for {label}: {error}"))?;
             if !off_board.is_empty() {
+                let on_board = land
+                    .boolean(&self.stock, Operation::Intersection)
+                    .map_err(|error| format!("Cannot compare the plated land with the Board Outline for {label}: {error}"))?;
+                if on_board.is_empty() {
+                    if let Some(via) = via {
+                        self.material.via_nodes.insert(via, Vec::new());
+                    }
+                    return Ok(());
+                }
                 return Err(format!("Cannot prove an intact plated land and bore inside the Board Outline for {label}."));
             }
         }
@@ -386,6 +395,8 @@ impl Candidate {
 
     /// Apply the board profile before same-layer joins. Round openings remove material from
     /// every intersected layer, including track or fill extending into a plated drill bore.
+    /// An off-circle authored arc end cap makes bore subtraction unavailable because the
+    /// planar sweep alone cannot preserve that cap.
     fn add_surface(&mut self, layer: Uuid, label: &str, contour: &PadContour, check: &mut impl FnMut() -> Result<(), String>) -> Result<(), String> {
         for fragment in fragments(&self.stock, contour).map_err(|error| format!("Cannot clip {label} to the Board Outline: {error}"))? {
             check()?;
@@ -399,10 +410,7 @@ impl Candidate {
             // drill bore is subtracted, the same rule straight copper follows. The subtraction
             // uses the arc's exact circular sweep. An arc that is merely near a bore keeps its
             // authored geometry and no island splitting.
-            let arc_sweep = fragment
-                .arc_geometry()
-                .map(|geometry| geometry.stroke_regions(0.0).map_err(|error| format!("Cannot resolve {label} material: {error}")));
-            if arc_sweep.is_some() {
+            let mut remaining = if let Some(geometry) = fragment.arc_geometry() {
                 let mut touching = false;
                 for &bore in &nearby {
                     check()?;
@@ -415,10 +423,12 @@ impl Candidate {
                     self.add_node(layer, fragment)?;
                     continue;
                 }
-            }
-            let mut remaining = match &arc_sweep {
-                Some(sweep) => sweep.clone()?,
-                None => planar_copper(&fragment).map_err(|error| format!("Cannot resolve {label} material: {error}"))?,
+                if geometry.has_off_circle_end() {
+                    return Err(format!("Cannot subtract a through opening from {label} and preserve its off-circle authored end cap."));
+                }
+                geometry.stroke_regions(0.0).map_err(|error| format!("Cannot resolve {label} material: {error}"))?
+            } else {
+                planar_copper(&fragment).map_err(|error| format!("Cannot resolve {label} material: {error}"))?
             };
             for bore in nearby {
                 check()?;

@@ -1918,7 +1918,7 @@ pub struct LayerChange {
 }
 
 /// Parse an optional list of unique existing IDs; absent means none.
-fn ids(params: &Value, name: &str, existing: impl Fn(&Uuid) -> bool) -> Result<BTreeSet<Uuid>, CommandError> {
+pub(super) fn ids(params: &Value, name: &str, existing: impl Fn(&Uuid) -> bool) -> Result<BTreeSet<Uuid>, CommandError> {
     if params.get(name).is_none() {
         return Ok(BTreeSet::new());
     }

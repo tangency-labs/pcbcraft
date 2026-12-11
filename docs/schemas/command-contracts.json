@@ -13001,6 +13001,35 @@
         "type": "object"
       }
     },
+    "pcb.inspect_via_contacts": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "vias": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 65536,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "vias"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.inspect_zone_fill": {
       "params": {
         "additionalProperties": false,

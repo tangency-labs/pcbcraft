@@ -46,16 +46,15 @@ fn observe(session: &mut Session, target: BoardTarget, via: Uuid, case: &str, ex
     let physical = super::profile_pad_connections(view, fill, || Ok(())).unwrap_or_else(|error| panic!("{case}: {error}"));
     assert_eq!(physical, BTreeMap::from([(via, Some(expected))]), "{case}: nominal profile connectivity");
 
-    // The public row now answers from the same board-profile-clipped model: the #937 replay's
-    // severed case reports the physical severance instead of the authored island merge.
+    // This fixture is edited and inspected repeatedly. Start each assertion with a cold cache.
+    *session.project().unwrap().via_contacts.lock().unwrap() = None;
     let inspection = session.inspect();
-    let board_id = json!(target.board);
-    let board = inspection["project"]["boards"].as_array().unwrap().iter().find(|row| row["id"] == board_id).unwrap();
-    let vias = board["vias"].as_array().unwrap();
-    assert_eq!(vias.len(), 1, "{case}");
-    assert_eq!(vias[0]["id"], json!(via), "{case}");
-    assert_eq!(vias[0]["at"], json!(VIA_AT), "{case}");
-    assert_eq!(vias[0]["connected_to_pad"], expected, "{case}: public board-profile-clipped connectivity");
+    assert_eq!(inspection["project"]["boards"][0]["vias"][0]["id"], json!(via), "{case}");
+    assert!(session.project().unwrap().via_contacts.lock().unwrap().is_none(), "ordinary inspection never runs the profile query");
+
+    let reply = session.execute(crate::board::via_nets::INSPECT_VIA_CONTACTS, &json!({"board":target.board,"vias":[via]})).unwrap();
+    assert_eq!(reply["fill_state"], "ready", "{case}");
+    assert_eq!(reply["vias"], json!([{"id":via,"connected_to_pad":expected}]), "{case}");
 
     let mut drc = session.execute(CHECK_DESIGN, &board_params).unwrap();
     assert_eq!(session.revision(), revision, "{case}: derived calls must not create edits");
@@ -232,7 +231,7 @@ fn omitted_zone_copper_suppresses_unproven_disconnects() {
     let report = super::profile_pad_connections(unfilled, None, || Ok(())).unwrap();
     assert_eq!(report[&via], None, "unseen zone copper could bridge the pad and via");
     assert_eq!(report[&outside], Some(false), "zone copper is clipped to stock and cannot heal an outside land");
-    let row = unfilled.inspect_vias().into_iter().find(|row| row["id"] == json!(via)).unwrap();
+    let row = session.inspect_via_contacts(&json!({"board":board,"vias":[via]})).unwrap()["vias"][0].clone();
     assert_eq!(row["connected_to_pad"], Value::Null, "the public row carries the same unknown");
     assert!(row.get("geometry_error").is_none(), "an omission is not an error");
     session.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
@@ -240,7 +239,7 @@ fn omitted_zone_copper_suppresses_unproven_disconnects() {
     let (_, fill) = ready.completed_zone_fill().expect("refill produces a Ready fill");
     let report = super::profile_pad_connections(ready, Some(&fill), || Ok(())).unwrap();
     assert_eq!(report[&via], Some(false), "with zone copper visible the separate pours stay separate");
-    let row = ready.inspect_vias().into_iter().find(|row| row["id"] == json!(via)).unwrap();
+    let row = session.inspect_via_contacts(&json!({"board":board,"vias":[via]})).unwrap()["vias"][0].clone();
     assert_eq!(row["connected_to_pad"], false, "the public row answers once the fill is Ready");
 }
 
@@ -268,7 +267,7 @@ fn remove_pours_and_repour_rekey_the_shared_contact_report() {
     let answer = |session: &Session| {
         let view = session.project().unwrap().board_view(target).unwrap();
         let via = view.vias().iter().find(|v| v.at == VIA_AT).unwrap().id;
-        let row = view.inspect_vias().into_iter().find(|row| row["id"] == json!(via)).unwrap();
+        let row = session.inspect_via_contacts(&json!({"board":board,"vias":[via]})).unwrap()["vias"][0].clone();
         row["connected_to_pad"].clone()
     };
     assert_eq!(answer(&session), false, "the Ready fill answers from the separate pours");
@@ -307,6 +306,19 @@ fn an_arc_ending_at_its_own_via_connects_through_the_land() {
     let via = view.vias().iter().find(|via| via.at == VIA_AT).unwrap().id;
     let report = super::profile_pad_connections(view, None, || Ok(())).unwrap();
     assert_eq!(report[&via], Some(true), "the arc crosses the plated land after its own drill is subtracted");
+
+    edit(
+        &mut session,
+        crate::board::arc::SET_ARCS,
+        json!({"board":board,"arcs":[{
+            "id":Uuid::from_u128(0x949),"layer":bottom,"width_nm":200_000,
+            "center":center,"start":VIA_AT,"end":point(PAD_AT.x_nm,PAD_AT.y_nm+1),"direction":"clockwise"
+        }]}),
+    );
+    let reply = session.execute(crate::board::via_nets::INSPECT_VIA_CONTACTS, &json!({"board":board,"vias":[via]})).unwrap();
+    let row = &reply["vias"][0];
+    assert_eq!(row["connected_to_pad"], Value::Null);
+    assert!(row["geometry_error"].as_str().unwrap().contains("off-circle authored end cap"));
 }
 
 /// A bottom track that overshoots the board edge still connects the pad and via inside its
@@ -380,7 +392,7 @@ fn stock_connectivity_around_cutter_tips_needs_a_neck() {
             120_000 => assert_eq!(observed.unwrap(), Some(false)),
             _ => {
                 assert_eq!(observed.unwrap(), None, "a point pinch is boundary ambiguity, not a verdict");
-                let row = view.inspect_vias().into_iter().find(|row| row["id"] == json!(via)).unwrap();
+                let row = session.inspect_via_contacts(&json!({"board":board,"vias":[via]})).unwrap()["vias"][0].clone();
                 assert_eq!(row["connected_to_pad"], Value::Null, "the public row carries the ambiguity");
                 assert!(row.get("geometry_error").is_none(), "an unknown is not an error");
             }
@@ -427,7 +439,8 @@ fn unavailable_zones_are_omitted_and_failed_slots_report_their_message() {
     }
     let job = session.prepare_zone_fill(target, false).unwrap();
     assert!(session.fail_zone_fill(job.source(), "Worker could not load".into()));
-    let row = session.project().unwrap().board_view(target).unwrap().inspect_vias().into_iter().find(|row| row["at"] == json!(VIA_AT)).unwrap();
+    let via = session.project().unwrap().board_view(target).unwrap().vias()[0].id;
+    let row = session.inspect_via_contacts(&json!({"board":board,"vias":[via]})).unwrap()["vias"][0].clone();
     assert_eq!(row["connected_to_pad"], Value::Null);
     assert!(row["geometry_error"].as_str().unwrap().contains("Worker could not load"), "{}", row["geometry_error"]);
 }
@@ -451,6 +464,14 @@ fn a_land_inside_a_diagonal_outline_is_decided_exactly() {
     let via = view.vias().iter().find(|v| v.at == inside).unwrap().id;
     let report = super::profile_pad_connections(view, None, || Ok(())).unwrap();
     assert_eq!(report[&via], Some(false), "a land 0.33 mm inside the diagonal is intact");
+
+    let outside = point(15_000_000, 10_400_000);
+    edit(&mut session, ADD_VIA, json!({"board":board,"at":outside,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let view = session.project().unwrap().board_view(target).unwrap();
+    let outside = view.vias().iter().find(|v| v.at == outside).unwrap().id;
+    let report = super::profile_pad_connections(view, None, || Ok(())).unwrap();
+    assert_eq!(report[&outside], Some(false), "the outside land's box crosses the diagonal but its copper does not");
+    assert_eq!(report[&via], Some(false), "an outside via must not invalidate other rows");
 
     edit(&mut session, ADD_VIA, json!({"board":board,"at":point(15_700_000, 9_600_000),"via_diameter_nm":600_000,"via_drill_nm":300_000}));
     let view = session.project().unwrap().board_view(target).unwrap();

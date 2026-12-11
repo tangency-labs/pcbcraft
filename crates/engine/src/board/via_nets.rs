@@ -5,7 +5,7 @@ use super::{
     view::BoardView,
 };
 use crate::{
-    CommandError, Project,
+    CommandError, Project, Session,
     nets::{ClassTarget, NetAddress, State},
 };
 use serde_json::{Value, json};
@@ -15,6 +15,9 @@ use uuid::Uuid;
 
 /// Assign selected vias to one current scoped net, or return them to automatic mode.
 pub const SET_VIA_NET: &str = "pcb.set_via_net";
+
+/// Resolve selected vias' physical contacts after clipping copper to the Board Outline.
+pub const INSPECT_VIA_CONTACTS: &str = "pcb.inspect_via_contacts";
 
 /// Snapshot-local memberships include synthetic indices for active intent with no accepted pads.
 /// These indices are never persisted and never join physically separate islands.
@@ -79,11 +82,8 @@ impl BoardView<'_> {
     /// Each via reports its authored `protection` (null follows the board default) and the
     /// `effective_protection` it is manufactured with (null when unspecified).
     /// Unsupported teardrop geometry leaves derived fields null and reports its error, while
-    /// retaining the authored assignment and its registry state. On boards with an authored
-    /// Board Outline, `connected_to_pad` comes from the board-profile-clipped physical model
-    /// instead: zone copper is omitted without a current Ready fill (a proven connection stays
-    /// proven; an apparent disconnect it could heal stays unknown), and a refusal to resolve
-    /// the physical geometry leaves the field null with `geometry_error`.
+    /// retaining the authored assignment and its registry state. Use `pcb.inspect_via_contacts`
+    /// to account for board-profile clipping and current poured copper.
     pub fn inspect_vias(self) -> Vec<Value> {
         if self.vias().is_empty() {
             return Vec::new();
@@ -171,11 +171,6 @@ impl BoardView<'_> {
             }
             value
         };
-        // Derived contact geometry is scoped to the same fill observation for every via in
-        // this reply. The authored channel decides the row when it cannot resolve.
-        let profile_contacts =
-            (!vias.is_empty() && membership.is_ok() && (!self.authored_outline().is_empty() || self.footprint_outline().next().is_some()))
-                .then(|| self.profile_contact_report(&self.observe_zone_fill().1));
         RoutedInspection {
             tracks: tracks.iter().map(|track| resolve(track.inspect(), track.id)).collect(),
             arcs: arcs.iter().map(|arc| resolve(json!(arc), arc.id)).collect(),
@@ -187,11 +182,7 @@ impl BoardView<'_> {
                     value["net_state"] = json!(via.net_assignment.map(|a| self.project().via_net_state(a)).unwrap_or("automatic"));
                     value["protection"] = json!(via.protection);
                     value["effective_protection"] = json!(self.via_protection(via));
-                    let mut value = resolve(value, via.id);
-                    if let Some(contacts) = &profile_contacts {
-                        Self::apply_profile_contacts(&mut value, via.id, contacts);
-                    }
-                    value
+                    resolve(value, via.id)
                 })
                 .collect(),
         }
@@ -242,6 +233,34 @@ impl BoardView<'_> {
         .map(Arc::new);
         *cache = Some(ViaContactCache { board, components, observation, report: report.clone() });
         report
+    }
+}
+
+impl Session {
+    /// Answer the selected vias against one captured board and zone fill. Ordinary project
+    /// inspection continues to use its authored island projection and never runs this query.
+    pub(crate) fn inspect_via_contacts(&self, params: &Value) -> Result<Value, CommandError> {
+        let project = self.open_project()?;
+        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+        let vias = super::track::ids(params, "vias", |id| view.vias().binary_search_by_key(id, |via| via.id).is_ok())?;
+        let (_, fill) = view.observe_zone_fill();
+        let fill_state = match &fill {
+            FillObservation::Pending => "pending",
+            FillObservation::Suppressed => "suppressed",
+            FillObservation::Ready { .. } => "ready",
+            FillObservation::Failed { .. } => "failed",
+        };
+        let contacts = view.profile_contact_report(&fill);
+        let rows: Vec<_> = vias
+            .into_iter()
+            .map(|via| {
+                let mut row = json!({"id":via});
+                BoardView::apply_profile_contacts(&mut row, via, &contacts);
+                row
+            })
+            .collect();
+        Ok(json!({"revision":self.revision(),"board":target.board,"fill_state":fill_state,"vias":rows}))
     }
 }
 
