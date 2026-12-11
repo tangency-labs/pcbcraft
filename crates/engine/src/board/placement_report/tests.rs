@@ -229,9 +229,9 @@ fn report_marks_crossings_incomplete_when_the_budget_runs_out() {
     transform(&mut session, &upper, 4_000_000, 180);
     let project = session.project().unwrap();
     let view = project.board_view(project.resolve_board(None).unwrap()).unwrap();
-    let complete = view.placement_report_within(None, DEFAULT_LIMIT, 1).unwrap();
+    let complete = view.placement_report_within(None, DEFAULT_LIMIT, 1, &|_| None).unwrap();
     assert_eq!((complete.crossings, complete.crossings_complete, complete.crossings_incomplete_reason.as_deref()), (1, true, None));
-    let cut = view.placement_report_within(None, DEFAULT_LIMIT, 0).unwrap();
+    let cut = view.placement_report_within(None, DEFAULT_LIMIT, 0, &|_| None).unwrap();
     assert_eq!((cut.crossings, cut.crossings_complete), (0, false));
     assert!(cut.crossings_incomplete_reason.as_deref().is_some_and(|reason| reason.contains("lower bound")));
     assert_eq!((cut.airwires, cut.length_nm), (complete.airwires, complete.length_nm));
@@ -350,18 +350,20 @@ fn decoupling_lists_capacitor_pads_on_supply_nets_by_distance_to_each_ic() {
     assert_eq!(scoped, [json!("C1"), json!("C1")]);
 }
 
-/// Deleting a capacitor's symbol after the baseline is accepted keeps its footprint and
-/// airwires until Update PCB accepts the removal, so its decoupling rows stay too.
+/// Deleting a capacitor's or an IC's symbol after the baseline is accepted keeps its footprint
+/// and airwires until Update PCB accepts the removal, so its decoupling rows stay too.
 #[test]
-fn a_capacitor_retired_from_the_schematic_keeps_its_decoupling_rows_until_update_pcb() {
-    let mut session = decoupled_amplifier();
-    let before = report(&mut session, json!({}))["decoupling"].clone();
-    let symbol = {
-        let project = session.project().unwrap();
-        project.symbols.iter().find(|symbol| project.reference(symbol) == "C1").unwrap().id()
-    };
-    session.apply(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
-    assert_eq!(report(&mut session, json!({}))["decoupling"], before);
+fn a_part_retired_from_the_schematic_keeps_its_decoupling_rows_until_update_pcb() {
+    for reference in ["C1", "U1"] {
+        let mut session = decoupled_amplifier();
+        let before = report(&mut session, json!({}))["decoupling"].clone();
+        let symbol = {
+            let project = session.project().unwrap();
+            project.symbols.iter().find(|symbol| project.reference(symbol) == reference).unwrap().id()
+        };
+        session.apply(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
+        assert_eq!(report(&mut session, json!({}))["decoupling"], before, "after deleting {reference}");
+    }
 }
 
 /// A one-pin part whose primary function is an input and whose alternate `PWR` is a power

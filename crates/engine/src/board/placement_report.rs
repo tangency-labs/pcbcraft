@@ -282,6 +282,9 @@ fn rank_net_pairs(pairs: BTreeMap<(usize, usize), usize>, name: impl Fn(usize) -
     rows.into_iter().map(|(row, _)| row).collect()
 }
 
+/// Finds the symbol an accepted part names once its schematic part is deleted.
+pub type RetiredSymbol<'a> = &'a dyn Fn(&super::update::PartInstanceState) -> Option<std::sync::Arc<crate::schematic::SymbolDefinition>>;
+
 impl BoardView<'_> {
     /// Summarise the airwires the ratsnest draws on this board. `footprints` keeps only
     /// airwires with an end on one of those placements and lists only those placements;
@@ -291,15 +294,27 @@ impl BoardView<'_> {
     /// errors, such as a board without accepted connectivity, are `unavailable`; crossings
     /// among more than [`MAX_CROSSING_NET_PAIRS`] net pairs are `cap_exceeded`, with no
     /// partial totals. A crossing sweep that examines [`MAX_CROSSING_CANDIDATES`] candidate
-    /// pairs stops there and reports crossings as incomplete.
-    pub fn placement_report(self, footprints: Option<&BTreeSet<u64>>, limit: usize) -> Result<PlacementReport, crate::CommandError> {
-        self.placement_report_within(footprints, limit, MAX_CROSSING_CANDIDATES)
+    /// pairs stops there and reports crossings as incomplete. `retired_symbol` finds the symbol
+    /// an accepted part names once its schematic part is deleted, to classify it for `decoupling`.
+    pub fn placement_report(
+        self,
+        footprints: Option<&BTreeSet<u64>>,
+        limit: usize,
+        retired_symbol: RetiredSymbol,
+    ) -> Result<PlacementReport, crate::CommandError> {
+        self.placement_report_within(footprints, limit, MAX_CROSSING_CANDIDATES, retired_symbol)
     }
 
     /// [`Self::placement_report`] with an explicit crossing candidate budget. When the sweep
     /// stops at `budget`, the report keeps the crossings found so far, sets
     /// `crossings_complete` to `false` and names the reason; every other figure is exact.
-    fn placement_report_within(self, footprints: Option<&BTreeSet<u64>>, limit: usize, budget: u64) -> Result<PlacementReport, crate::CommandError> {
+    fn placement_report_within(
+        self,
+        footprints: Option<&BTreeSet<u64>>,
+        limit: usize,
+        budget: u64,
+        retired_symbol: RetiredSymbol,
+    ) -> Result<PlacementReport, crate::CommandError> {
         let ratsnest = self.ratsnest().map_err(crate::CommandError::Unavailable)?;
         let project = self.project();
         let baseline = project.board.baseline.as_ref();
@@ -402,7 +417,7 @@ impl BoardView<'_> {
             footprints: Ranked::cut(part_rows.into_iter().map(|(_, row)| row).collect(), limit),
             crossing_net_pairs: Ranked::cut(rank_net_pairs(pairs, net_name), limit),
             longest_airwires: Ranked { omitted: lines.len() - longest.len(), rows: longest_rows },
-            decoupling: self.decoupling_rows(footprints, limit),
+            decoupling: self.decoupling_rows(footprints, limit, retired_symbol),
         })
     }
 
@@ -414,11 +429,13 @@ impl BoardView<'_> {
     /// uses. Unplaced or unmapped terminals are left out. `footprints` keeps rows whose
     /// capacitor or IC is one of those placements. Ties rank by capacitor reference and pad,
     /// then IC reference, then footprint IDs and net index. A part whose symbol was deleted
-    /// keeps its accepted footprint until Update PCB, but its definition is gone: its saved
-    /// reference still shows it is a capacitor, while nothing shows it is an IC. Only the
+    /// keeps its accepted footprint until Update PCB, so it is classified from the symbol the
+    /// accepted baseline names (`retired_symbol`), by primary pin types because its pin
+    /// function choices went with it; when that symbol is not loaded, its saved reference
+    /// still shows a capacitor and nothing shows an IC. Only the
     /// best `limit` rows are kept while the pairs are counted, so a large board never holds
     /// every capacitor and IC pair at once.
-    fn decoupling_rows(self, footprints: Option<&BTreeSet<u64>>, limit: usize) -> Ranked<DecouplingRow> {
+    fn decoupling_rows(self, footprints: Option<&BTreeSet<u64>>, limit: usize, retired_symbol: RetiredSymbol) -> Ranked<DecouplingRow> {
         let project = self.project();
         let board = &project.board;
         let Some(baseline) = board.baseline.as_ref() else { return Ranked { rows: Vec::new(), omitted: 0 } };
@@ -440,7 +457,16 @@ impl BoardView<'_> {
                             .any(|pin| pin.number == key.terminal && project.effective_pin(part, pin).1 == crate::schematic::ElectricalType::PowerIn),
                     ),
                     None => match baseline.components.get(&key.component) {
-                        Some(retired) => (retired.reference.split(|c: char| !c.is_ascii_alphabetic()).next() == Some("C"), false),
+                        Some(retired) => match retired_symbol(retired) {
+                            Some(symbol) => (
+                                symbol.reference_prefix() == "C",
+                                symbol
+                                    .pins()
+                                    .iter()
+                                    .any(|pin| pin.number == key.terminal && pin.electrical_type == crate::schematic::ElectricalType::PowerIn),
+                            ),
+                            None => (retired.reference.split(|c: char| !c.is_ascii_alphabetic()).next() == Some("C"), false),
+                        },
                         None => continue,
                     },
                 };
@@ -529,7 +555,8 @@ impl crate::Session {
                     .collect::<Result<BTreeSet<u64>, _>>()?,
             ),
         };
-        let report = view.placement_report(footprints.as_ref(), limit)?;
+        let report =
+            view.placement_report(footprints.as_ref(), limit, &|state| self.libraries.symbol(&state.library, &state.definition, state.revision))?;
         let mut value = serde_json::to_value(&report).map_err(|error| crate::CommandError::Unavailable(error.to_string()))?;
         value["version"] = json!(REPORT_VERSION);
         value["board"] = json!(board.board);
