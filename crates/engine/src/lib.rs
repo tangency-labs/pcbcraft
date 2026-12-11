@@ -4384,7 +4384,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::impedance::ESTIMATE_IMPEDANCE,
         title: "Estimate Impedance",
-        summary: "Estimate one outer-layer trace's characteristic impedance, effective Dk and delay per millimetre, bare or under solder mask, with the closed-form Hammerstad-Jensen method. Width and layer come from a track or from side and width_nm; substrate height, Dk and copper thickness from the stackup unless overridden; the cover from the request or the stackup mask by a stated rule. Edits nothing. Inner layers and sections outside the validated scope are unsupported, unknown inputs missing_input, each with reasons and no impedance. With a target band and an explicit error bound it reports keep, change or too_close_to_call.",
+        summary: "Estimate one outer-layer trace's characteristic impedance, effective Dk and delay per millimetre, bare or under solder mask, with the closed-form Hammerstad-Jensen method. Width and layer come from a track or from side and width_nm; substrate height, Dk and copper thickness from the stackup unless overridden; the cover from the request or the stackup mask by a stated rule. Edits nothing. Inner layers and sections outside the validated scope are unsupported, unknown inputs missing_input, each with reasons and no impedance. With a target band and an explicit error bound it reports keep, change or too_close_to_call while every tolerance corner stays in scope.",
         params: &[
             BOARD,
             Param {
