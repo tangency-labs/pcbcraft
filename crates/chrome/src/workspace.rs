@@ -1057,10 +1057,38 @@ fn browser_pointer_focus(ui: &Ui, response: &Response, clicked: bool) {
     let pass = ui.ctx().cumulative_pass_nr();
     if ui.data_mut(|data| data.remove_temp::<u64>(pending)) == Some(pass) && !ui.input(|input| input.pointer.any_pressed()) {
         response.request_focus();
+        ui.data_mut(|data| data.insert_temp(response.id.with(BROWSER_FOCUS), true));
     }
     if clicked {
         ui.data_mut(|data| data.insert_temp(pending, pass.saturating_add(1)));
         ui.ctx().request_repaint();
+    }
+}
+
+/// Marks a Browser row or disclosure that took keyboard focus from a click.
+const BROWSER_FOCUS: &str = "browser_focus_target";
+
+/// A Browser row keeps keyboard focus after a click only for its own keys: the arrows, Tab,
+/// Enter and Space. Any other key press, and Copy, Cut or Paste, releases that focus before the
+/// host reads this pass's input, so editor and application shortcuts still reach the editor.
+pub fn release_browser_focus_for_editor_input(ctx: &egui::Context) {
+    let Some(focused) = ctx.memory(|memory| memory.focused()) else { return };
+    if !ctx.data(|data| data.get_temp::<bool>(focused.with(BROWSER_FOCUS)).unwrap_or(false)) {
+        return;
+    }
+    let editor_input = ctx.input(|input| {
+        input.events.iter().any(|event| match event {
+            egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => true,
+            egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                use egui::Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Enter, Space, Tab};
+                let row_key = matches!(key, ArrowDown | ArrowLeft | ArrowRight | ArrowUp | Enter | Space | Tab);
+                !(row_key && (modifiers.is_none() || modifiers.shift_only()))
+            }
+            _ => false,
+        })
+    });
+    if editor_input {
+        ctx.memory_mut(|memory| memory.surrender_focus(focused));
     }
 }
 

@@ -3827,6 +3827,8 @@ impl PcbApp {
     /// enabled above project dialogs and still route Close through the shared lifecycle policy.
     fn editor_host_frame(&mut self, ui: &mut Ui, integrated_titlebar: bool) {
         let ctx = ui.ctx().clone();
+        // Editor keys and clipboard events pass a Browser row that kept focus from a click.
+        pcbcraft_chrome::workspace::release_browser_focus_for_editor_input(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         let observing = self.automation.observing;
         #[cfg(target_arch = "wasm32")]
