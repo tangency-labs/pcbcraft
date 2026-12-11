@@ -56,9 +56,22 @@ which keeps the feature out of the engine entirely (question 1).
   The window namespaces (`backend.rs:33`: `view.`, `window.`, `arrangement.`, `app.`, `file.`,
   `ui.`) and `plugin.*` stay out of the first catalog; if added later, they carry permission
   groups, as SolidCraft's `file`, `doc`, `app` and `plugin` groups do ([`plugin-runtime.md` L119-L135][runtime-surface]).
+  So do `library.load_source` and `library.remove_source` (`library/sources.rs:1556-1563`): they
+  change the session's library catalog without moving the project revision (`lib.rs:6500-6506`,
+  `sources.rs:1447-1449`), so a run could not adopt them as a history entry (section 5, rule 6).
 - **Scratch session.** `begin_transaction` (L442) builds the scratch from the committed
-  `Arc<Project>` and revision, as `preview_edit` does, with the caller's `SessionScope`.
-  A read-only caller gets a read-only scratch, so its edits are refused as `out_of_scope`.
+  `Arc<Project>` and revision, as `preview_edit` does, with the caller's `SessionScope` and the
+  caller's library catalog, custom sources included: it shares the caller's `Arc<Catalog>`
+  rather than taking the bundled default that `preview_edit`'s `..Self::default()` gives
+  (`lib.rs:8027`, `lib.rs:5811`), so `schematic.place_symbol` resolves the same definitions in a
+  run as outside it (`lib.rs:7584-7606`). A read-only caller gets a read-only scratch, so its
+  edits are refused as `out_of_scope`.
+- **Review tokens stay inside one run.** Runtime review state lives in the session that made it:
+  the `annotation.preview` token (`annotation.rs:308-310`), the relation and board setup preview
+  tokens, the ERC report. It is dropped with the scratch, so a later run's `annotation.apply`
+  gets "unknown or replaced annotation preview" (`annotation/apply.rs:98-108`). Preview and
+  apply must happen in the same run; a guest that wants a human to review a proposal returns it
+  as its result, and the human applies through the editor's own preview (question 9).
 - **Adoption.** `commit_transaction` (L443) publishes the scratch's final snapshot as one history
   entry, and only when the live session's revision still equals the base revision. Otherwise it
   fails with `stale_revision` and nothing changes.
@@ -97,7 +110,9 @@ use outside tests); a later `file` group would get its own grants, never the cal
 4. A human edit during the run moves the live revision; adoption then fails with `stale_revision`
    and the project is unchanged. The run is never repeated on the UI thread.
 5. Runs execute off the UI thread; only the adoption touches the live session.
-6. Reads never add history: a run whose scratch revision did not move commits nothing.
+6. Reads never add history: a run whose scratch revision did not move commits nothing. Its
+   session-only effects (review tokens, an ERC report) are dropped with the scratch; commands
+   whose only effect is session state, the library source loads, are not in the catalog.
 
 ## 6. Discovery gap
 
@@ -198,6 +213,8 @@ Each with our proposed default.
 7. **Web.** Descriptions and inspection only, with "no execution host" refusals? *Default: yes.*
 8. **Batch.** The ordered-batch tool's name and step bound? *Default: `engine.execute_batch`, at
    most 256 steps.*
+9. **Review across runs.** Review tokens and library source loads stay inside one run (section 3).
+   Should a later version carry them out? *Default: no; reconsider with phase 3's host forms.*
 
 [sc]: https://github.com/tangency-labs/solidcraft/tree/c8d28cfcfd7d682e6f6e97ad0e74e3eb128b4247
 [sc-cargo]: https://github.com/tangency-labs/solidcraft/blob/c8d28cfcfd7d682e6f6e97ad0e74e3eb128b4247/Cargo.toml#L11
