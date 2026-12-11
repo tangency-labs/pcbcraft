@@ -8724,8 +8724,19 @@ impl Session {
         if topology_changed || presentation_changed {
             project.named_graph = Arc::default();
         }
-        // Named anchors can attach to moving geometry and join other sheets.
-        if presentation_changed || project.requires_project_graph() || source.is_some_and(Project::requires_project_graph) {
+        // Named anchors can attach to moving geometry and join other sheets. A reference-only
+        // board edit changes no electrical input — the sheets, components, nets and classes
+        // allocations are shared and the graphs stay valid — so it keeps them (and a completed
+        // pour's cache key) instead of cloning the sheet list.
+        let reference_only_board = source.is_some_and(|old| {
+            !Self::board_changed_beyond_reference_intent(&old.board, &project.board)
+                && Arc::ptr_eq(&old.components, &project.components)
+                && Arc::ptr_eq(&old.sheets, &project.sheets)
+                && Arc::ptr_eq(&old.net_registry, &project.net_registry)
+                && Arc::ptr_eq(&old.net_classes, &project.net_classes)
+        });
+        if !reference_only_board && (presentation_changed || project.requires_project_graph() || source.is_some_and(Project::requires_project_graph))
+        {
             project.named_graph = Arc::default();
             for sheet in Arc::make_mut(&mut project.sheets) {
                 #[cfg(test)]
