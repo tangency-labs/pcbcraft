@@ -169,6 +169,13 @@ pub(crate) const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
 /// Format 67 vocabulary plus via protection on a via or as the board default. Written only
 /// when protection is present, so boards without it keep their earlier format.
 pub(crate) const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
+/// Format 71 vocabulary plus whole-layer defaults or named reference profiles, which require
+/// an intent-aware reader. Written only when intent is present, so boards without reference
+/// records keep the format their other features require. Format 71 stays exactly as #978
+/// shipped it and carries no reference records.
+pub(crate) const REFERENCE_INTENT_BOARD_FORMAT: &str = "pcbcraft-board/83";
+/// Branch-specific review authority must not be accepted by a count-only reader.
+pub(super) const EXACT_REFERENCE_REVIEW_BOARD_FORMAT: &str = "pcbcraft-board/84";
 /// Format 68 vocabulary plus a zone fill minimum width. Written only when a zone sets one and the
 /// board has no record that needs format 70, 71 or 72 and no zone island area limit (format 82),
 /// so boards without one keep their earlier format.
@@ -179,6 +186,7 @@ pub(crate) const ZONE_MIN_WIDTH_BOARD_FORMAT: &str = "pcbcraft-board/69";
 pub(crate) const MULTI_LAYER_ZONE_BOARD_FORMAT: &str = "pcbcraft-board/70";
 /// Format 68 vocabulary plus authored length-matching groups; every zone keeps one layer and zone
 /// minimum widths are refused.
+/// Format 68 vocabulary plus authored length-matching groups.
 pub(crate) const MATCHING_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/71";
 /// Format 79 vocabulary (matching groups, solder mask entries and multi-layer zones each
 /// optional) plus zone fill minimum widths. Written only when a zone sets a minimum width and the
@@ -621,6 +629,14 @@ struct BoardDocument {
     #[serde(default, deserialize_with = "present")]
     relations: Option<Box<serde_json::value::RawValue>>,
     #[serde(default, deserialize_with = "present")]
+    reference_intent: Option<crate::board::reference_intent::StoredReferenceIntent>,
+    /// The sticky pad-override compatibility marker, hidden by higher headers that choose
+    /// their own format number. Only the reference formats 73 and 74 write it explicitly;
+    /// every older header keeps restoring it from the format number or the override records.
+    /// Presence-aware: the field itself is out of vocabulary for older headers even when false.
+    #[serde(default, deserialize_with = "present")]
+    pad_override_format: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
     local_nets: Option<Vec<crate::board::local_nets::Row>>,
     #[serde(default, deserialize_with = "present")]
     via_protection: Option<crate::board::via_protection::ViaProtection>,
@@ -729,6 +745,8 @@ pub fn is_document_path(path: &str) -> bool {
 /// Board format 72 accepts every format 71 record, with matching groups optional, and requires
 /// a front or back solder mask entry; formats 59 through 68 and 71 also accept the entries, as
 /// saved before format 72 existed.
+/// Board formats 73 and 74 require nonempty reference intent and validate it against the board's
+/// copper stack and net registry. Only format 74 permits (and requires) an exact lineage review.
 /// Board format 80 accepts every format 75 and 79 record (zone minimum widths, multi-layer
 /// zones, matching groups and solder mask entries each optional), and requires a driving
 /// relation. Board format 82 accepts every format 80 record with driving relations optional,
@@ -1457,6 +1475,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     } else {
         BoardDocument {
             format: BOARD_FORMAT.into(),
+            reference_intent: None,
+            pad_override_format: None,
             relations: None,
             local_nets: None,
             via_protection: None,
@@ -1505,30 +1525,58 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let has_matching_groups = board.matching_groups.is_some();
     let solder_mask_format = board.format == SOLDER_MASK_BOARD_FORMAT;
     let matching_group_format = board.format == MATCHING_GROUP_BOARD_FORMAT;
+    // Format 71 exists for matching groups and requires them; the solder-mask format 72 and
+    // the reference formats 73 and 74 carry the group vocabulary with the groups optional.
+    let reference_format = board.format == REFERENCE_INTENT_BOARD_FORMAT || board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
     if (matching_group_format && board.matching_groups.is_none())
         || (!matching_group_format
             && !solder_mask_format
             && !both_format
             && !driving_format
             && !island_area_format
+            && !reference_format
             && board.matching_groups.is_some())
     {
         return Err(
-            "board.json: matching_groups require board format 71, 72, 73, 75, 79, 80, 81 or 82, and format 71 requires matching_groups".into()
+            "board.json: matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83 or 84, and format 71 requires matching_groups"
+                .into(),
         );
     }
-    // Formats 69 and 75 require a zone minimum width; formats 80 and 82 accept one optionally.
+    let exact_reference_review = board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
+    let intent_format = board.format == REFERENCE_INTENT_BOARD_FORMAT;
+    // Formats 83 and 84 require a nonempty reference intent and carry the whole ladder below
+    // them — island area limits, zone minimum widths, multi-layer zones, matching groups and
+    // solder mask included — so a board with several feature kinds reopens on one header.
+    // Formats through 82 stay exactly as shipped: no reference records.
+    if (exact_reference_review || intent_format) != board.reference_intent.is_some()
+        || board.reference_intent.as_ref().is_some_and(|intent| intent.is_empty())
+    {
+        return Err("board.json: reference_intent requires board format 83 or 84 and must be nonempty; those formats require it, and they carry the whole ladder below".into());
+    }
+    if let Some(marker) = board.pad_override_format {
+        if !reference_format {
+            return Err("board.json: pad_override_format is a board format 83 or 84 record".into());
+        }
+        if !marker {
+            return Err("board.json: pad_override_format must be true when present".into());
+        }
+    }
+    if exact_reference_review != board.reference_intent.as_ref().is_some_and(|intent| intent.has_exact_lineage()) {
+        return Err("board.json: exact reference review requires board format 84; format 84 requires at least one exact review".into());
+    }
+    // Formats 69 and 75 require a zone minimum width; formats 80, 82, 83 and 84 accept one.
     let zone_min_width_format = board.format == ZONE_MIN_WIDTH_BOARD_FORMAT || min_width_format;
-    let supports_zone_min_width = zone_min_width_format || driving_format || combined_island_area_format;
-    // Formats 70, 79 and 81 require a zone on several copper layers; formats 75, 80 and 82 accept
-    // one.
+    let supports_zone_min_width = zone_min_width_format || driving_format || combined_island_area_format || reference_format;
+    // Formats 70, 79 and 81 require a zone on several copper layers; formats 75, 80, 82, 83 and 84 accept one.
     let multi_layer_zone_format =
         matching_multi_layer_format || matches!(board.format.as_str(), MULTI_LAYER_ZONE_BOARD_FORMAT | MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT);
-    let supports_multi_layer_zones = multi_layer_zone_format || min_width_format || driving_format || combined_island_area_format;
+    let supports_multi_layer_zones = multi_layer_zone_format || min_width_format || driving_format || combined_island_area_format || reference_format;
+    // Formats 73, 81 and 82 require an island area limit; formats 83 and 84 accept one.
+    let supports_island_area = island_area_format || reference_format;
     let via_protection_format = board.format == VIA_PROTECTION_BOARD_FORMAT;
     let supports_via_protection = supports_zone_min_width
         || supports_multi_layer_zones
-        || island_area_format
+        || supports_island_area
         || solder_mask_format
         || matching_group_format
         || via_protection_format;
@@ -1891,7 +1939,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            COMBINED_ISLAND_AREA_BOARD_FORMAT
+            EXACT_REFERENCE_REVIEW_BOARD_FORMAT
+            | REFERENCE_INTENT_BOARD_FORMAT
+            | COMBINED_ISLAND_AREA_BOARD_FORMAT
             | MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT
             | DRIVING_RELATION_BOARD_FORMAT
             | UNCONNECTED_ISLAND_AREA_BOARD_FORMAT
@@ -1917,7 +1967,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            COMBINED_ISLAND_AREA_BOARD_FORMAT
+            EXACT_REFERENCE_REVIEW_BOARD_FORMAT
+            | REFERENCE_INTENT_BOARD_FORMAT
+            | COMBINED_ISLAND_AREA_BOARD_FORMAT
             | MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT
             | DRIVING_RELATION_BOARD_FORMAT
             | UNCONNECTED_ISLAND_AREA_BOARD_FORMAT
@@ -2003,11 +2055,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     };
     // Formats 59 through 71 keep reading the solder mask entries saved before format 72 existed;
     // the next save moves such a board to format 72, 79 with a multi-layer zone, 75 with a zone
-    // minimum width, 73 or 81 with a zone island area limit, or 82 with both a minimum width and an
-    // island area limit. Format 72 itself requires an entry, and format 79 requires an entry or
-    // matching groups.
+    // minimum width, 73 or 81 with a zone island area limit, 82 with both a minimum width and an
+    // island area limit, or 83 and 84 with reference intent. Format 72 itself requires an entry,
+    // and format 79 requires an entry or matching groups; formats 83 and 84 accept entries
+    // optionally.
     let has_solder_mask = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
-    if (!has_island_policy && has_solder_mask) || (solder_mask_format && !has_solder_mask) {
+    if !has_island_policy && has_solder_mask || solder_mask_format && !has_solder_mask {
         return Err(format!(
             "board.json: solder mask stackup entries require board format {CURRENT_BOARD_FORMAT} or later, and format 72 requires a front or back solder mask entry"
         ));
@@ -2029,8 +2082,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         })
         .transpose()?;
     let has_driving = relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
-    if (driving_format && !has_driving) || (!driving_format && !combined_island_area_format && has_driving) {
-        return Err("board.json: driving relations require board format 80 or 82, and format 80 requires a driving relation".into());
+    if (driving_format && !has_driving) || (!driving_format && !combined_island_area_format && !reference_format && has_driving) {
+        return Err("board.json: driving relations require board format 80, 82, 83 or 84, and format 80 requires a driving relation".into());
     }
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
     if !current && grouped != has_groups {
@@ -2262,7 +2315,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     Arc::make_mut(&mut project_data.board).assembly_profiles = board.assembly_profiles.unwrap_or_default();
     Arc::make_mut(&mut project_data.board).outline = board.outline;
     Arc::make_mut(&mut project_data.board).via_protection = board.via_protection;
-    Arc::make_mut(&mut project_data.board).pad_override_format = board.format == PAD_OVERRIDE_BOARD_FORMAT
+    Arc::make_mut(&mut project_data.board).pad_override_format = board.pad_override_format == Some(true)
+        || board.format == PAD_OVERRIDE_BOARD_FORMAT
         || (supports_board_only && project_data.board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty()));
     for assignment in board.assignments.into_iter().flatten() {
         if assignment.check(project_data).is_err() || project_data.board.assignments.contains_key(&assignment.component) {
@@ -2330,7 +2384,14 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         .unwrap_or_default()
         .iter()
         .map(|zone| {
-            decode_zone(zone, has_island_policy, supports_zone_holes, island_area_format, supports_zone_min_width, supports_multi_layer_zones)
+            decode_zone(
+                zone,
+                has_island_policy,
+                supports_zone_holes,
+                island_area_format || reference_format,
+                supports_zone_min_width,
+                supports_multi_layer_zones,
+            )
         })
         .collect::<Result<Vec<_>, _>>()?;
     let format_number = &board.format["pcbcraft-board/".len()..];
@@ -2368,14 +2429,18 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         Arc::make_mut(&mut project_data.board).matching_groups = Arc::new(groups);
         crate::board::matching_groups::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
     }
+    if let Some(intent) = board.reference_intent {
+        intent.validate(project_data.board.setup.as_ref(), &project_data.net_registry).map_err(|e| format!("board.json: {e}"))?;
+        Arc::make_mut(&mut project_data.board).reference_intent = Arc::new(intent);
+    }
     validate_watermark(&project)?;
     Ok(project)
 }
 
 /// Check the stored field's presence before decoding the shared command/model record,
 /// whose default intentionally accepts omitted options from older boards and commands.
-/// `min_unconnected_island_area_nm2` is accepted only when `supports_island_area` (format 73, 81
-/// or 82) and a minimum width only when `supports_min_width` (format 69, 75, 80 or 82); each is
+/// `min_unconnected_island_area_nm2` is accepted only when `supports_island_area` (format 73, 81,
+/// 82, 83 or 84) and a minimum width only when `supports_min_width` (format 69, 75, 80 or 82); each is
 /// omitted, never stored as 0, when disabled. A `layers` list needs board format 70, 75, 79, 80,
 /// 81 or 82 (`supports_multi_layer`); the shared record refuses it with fewer than two layers, so
 /// a one-layer zone has the single `layer` encoding only.
@@ -2419,7 +2484,7 @@ fn decode_zone(
     if let Some(limit) = policy.options.min_unconnected_island_area_nm2
         && (!supports_island_area || limit == 0)
     {
-        return Err("board.json: min_unconnected_island_area_nm2 requires board format 73, 81 or 82 and must be omitted when 0".into());
+        return Err("board.json: min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83 or 84 and must be omitted when 0".into());
     }
     if policy.options.min_width_nm.is_some_and(|width| !supports_min_width || width == 0) {
         return Err("board.json: a zone minimum width requires board format 69, 75, 80 or 82 and must be omitted when 0".into());
@@ -2533,7 +2598,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = COMBINED_ISLAND_AREA_BOARD_FORMAT;
+    const NEWEST: &'static str = EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -4257,8 +4322,23 @@ impl BoardHeaderSteps {
 
 /// Emit the optional board fields after accepted history and before matching groups and the
 /// streamed arrays.
+/// Write the optional board records that follow the streamed arrays. The sticky
+/// pad-override compatibility marker is emitted only when it is set, no override records
+/// remain to restore it from, and the reference-intent headers 83 or 84 hide the format-60
+/// slot it would otherwise occupy; the reader restores the flag from that record so a
+/// flagged board keeps its exact /60 bytes after clearing the intent.
 fn board_metadata_tail(bytes: &mut impl Write, project: &Project) -> Result<(), String> {
     let board = &project.board;
+    // The sticky pad-override compatibility marker picks format 60 on its own, but the
+    // reference headers 72 and 73 outrank it. With no override records left to restore the
+    // flag from, the marker would be lost on reopen; record it explicitly in that case only,
+    // so boards with active overrides keep their exact earlier bytes.
+    if board.pad_override_format
+        && !board.reference_intent.is_empty()
+        && !board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty())
+    {
+        bytes.write_all(b"  \"pad_override_format\": true,\n").map_err(|e| e.to_string())?;
+    }
     if let Some(rules) = &board.rules {
         rules.validate()?;
         writeln!(bytes, "  \"rules\": {},", serde_json::to_string(rules).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -4332,6 +4412,9 @@ impl MatchingGroupSteps {
 struct BoardChecks {
     phase: u8,
     index: usize,
+    /// Copper stackup positions for reference-intent rows, present only when the board
+    /// carries intent; the row phases below consume it one row per step.
+    intent_positions: Option<BTreeMap<uuid::Uuid, usize>>,
     zones: crate::board::zones::ZoneValidation,
     keepouts: crate::board::zones::PourKeepoutSteps,
     copper_ids: BTreeSet<uuid::Uuid>,
@@ -4365,7 +4448,9 @@ impl BoardPlacementFormat {
 }
 
 /// Select the native writer's generation, newest first, so a board without the records a
-/// header needs keeps its earlier format and bytes:
+/// header needs keeps its earlier format and bytes. Exact lineage needs the newest header and
+/// reference intent the one below it — both carry every feature record below them, island area
+/// limits and driving relations included. Without reference intent:
 ///
 /// | Zone minimum width | Island area limit | Driving relation | Multi-layer zone | Matching groups | Solder mask entry | Format |
 /// |--------------------|-------------------|------------------|------------------|-----------------|-------------------|--------|
@@ -4395,7 +4480,11 @@ fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPla
     let has_solder_mask = board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
     let has_groups = !board.matching_groups.is_empty();
     let has_driving = board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
-    if island_area && (min_width || has_driving) {
+    if board.reference_intent.has_exact_lineage() {
+        EXACT_REFERENCE_REVIEW_BOARD_FORMAT
+    } else if !board.reference_intent.is_empty() {
+        REFERENCE_INTENT_BOARD_FORMAT
+    } else if island_area && (min_width || has_driving) {
         COMBINED_ISLAND_AREA_BOARD_FORMAT
     } else if island_area && multi_layer_zone {
         MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT
@@ -4453,8 +4542,19 @@ impl BoardChecks {
         let zones = if self.skip_zone_rows { 0 } else { board.zones.len() };
         let definitions = board.definitions.len();
         let footprints = board.footprints().len();
+        // The intent's plane defaults, signals and saved reviews each validate one row per
+        // step; an absent intent consumes none.
+        let intent_rows = if board.reference_intent.is_empty() {
+            0
+        } else {
+            board
+                .reference_intent
+                .plane_default_count()
+                .saturating_add(board.reference_intent.signal_count())
+                .saturating_add(board.reference_intent.review_count())
+        };
         if !self.needs_copper_ids(board) {
-            return 4usize.saturating_add(zones).saturating_add(definitions).saturating_add(footprints);
+            return 4usize.saturating_add(zones).saturating_add(definitions).saturating_add(footprints).saturating_add(intent_rows);
         }
         let teardrops = if self.skip_teardrops { 0 } else { board.teardrops.len() };
         9usize
@@ -4465,6 +4565,7 @@ impl BoardChecks {
             .saturating_add(teardrops)
             .saturating_add(definitions)
             .saturating_add(footprints)
+            .saturating_add(intent_rows)
     }
 
     /// Check one pour-keepout edge batch or topology, check one board row, or release one membership entry.
@@ -4475,6 +4576,11 @@ impl BoardChecks {
                 self.zones.check_count(project)?;
                 if !self.keepouts.step(project)? {
                     return Ok(false);
+                }
+                // Only the framing runs here; the intent's own rows validate one row per
+                // step in the closing phases so a large catalog stays resumable.
+                if !board.reference_intent.is_empty() {
+                    self.intent_positions = Some(crate::board::reference_intent::framing_positions(board.setup.as_ref())?);
                 }
                 self.copper_order = board.setup.as_ref().map(crate::board::padstack::copper_order);
                 self.advance();
@@ -4577,15 +4683,51 @@ impl BoardChecks {
                     self.placement_format.observe(footprint);
                     self.index += 1;
                 } else if self.padstack_definitions.is_empty() {
-                    return Ok(true);
+                    if self.intent_positions.is_none() {
+                        return Ok(true);
+                    }
+                    self.advance();
                 } else {
                     self.advance();
                 }
             }
             9 => {
                 if self.padstack_definitions.pop_first().is_none() {
-                    return Ok(true);
+                    if self.intent_positions.is_none() {
+                        return Ok(true);
+                    }
+                    self.advance();
                 }
+            }
+            // One plane-default row per step: the layer must be copper and the net readable.
+            10 => {
+                let intent = &board.reference_intent;
+                if let (Some(positions), Some(row)) = (self.intent_positions.as_ref(), intent.plane_default_row(self.index)) {
+                    intent.validate_plane_default_row(row, positions, &project.net_registry, None)?;
+                    self.index += 1;
+                    return Ok(false);
+                }
+                self.advance();
+            }
+            // One profile signal row per step: the signal layer and its sides resolve, sit on
+            // their side of it, and each side's net is readable.
+            11 => {
+                let intent = &board.reference_intent;
+                if let (Some(positions), Some((profile, signal))) = (self.intent_positions.as_ref(), intent.signal_at(self.index)) {
+                    intent.validate_signal_row(profile, signal, positions, &project.net_registry, None)?;
+                    self.index += 1;
+                    return Ok(false);
+                }
+                self.advance();
+            }
+            // One saved review row per step: it still names a binding the intent carries.
+            12 => {
+                if self.intent_positions.is_some() && self.index < board.reference_intent.review_count() {
+                    board.reference_intent.validate_review_row(self.index)?;
+                    self.index += 1;
+                    return Ok(false);
+                }
+                return Ok(true);
             }
             _ => return Err("Unexpected board check phase.".into()),
         }
@@ -4609,11 +4751,21 @@ struct BoardRows {
 
 impl BoardRows {
     /// Lower bound on this pass's steps from list lengths alone: one per graphics layer and item,
-    /// zone, pour keepout, arc, teardrop, track, footprint, via and local-net row plus the delimiters. Each
-    /// test-point mark on a footprint pad adds one more step, found only while stepping.
+    /// zone, pour keepout, arc, teardrop, track, footprint, via and local-net row plus the delimiters,
+    /// and the reference-intent framing with its plane-default, profile and reviewed-lineage rows.
+    /// Each test-point mark on a footprint pad adds one more step, found only while stepping.
     fn steps_lower_bound(board: &crate::board::Board) -> usize {
         let list = |len: usize| if len == 0 { 1 } else { len.saturating_add(2) };
         let graphics = board.drawings.as_ref().map_or(0, |graphics| graphics.layers.len().saturating_add(graphics.items.len()).saturating_add(2));
+        // The intent object frames its three sibling lists; an absent intent consumes no step.
+        let intent = if board.reference_intent.is_empty() {
+            0
+        } else {
+            list(board.reference_intent.intent().plane_defaults().len())
+                .saturating_add(list(board.reference_intent.intent().profiles().len()))
+                .saturating_add(list(board.reference_intent.reviewed_lineage().len()))
+                .saturating_add(2)
+        };
         1usize
             .saturating_add(graphics)
             .saturating_add(list(board.zones.len()))
@@ -4625,6 +4777,7 @@ impl BoardRows {
             .saturating_add(board.footprints().len().saturating_add(1))
             .saturating_add(board.vias.len().saturating_add(1))
             .saturating_add(list(board.local_nets.rows().len()))
+            .saturating_add(intent)
             .saturating_add(1)
     }
 
@@ -4689,6 +4842,36 @@ impl BoardRows {
             10 => self.optional_rows(bytes, b"  \"pour_keepouts\": [\n", &board.pour_keepouts)?,
             11 => self.optional_rows(bytes, b"  \"local_nets\": [\n", board.local_nets.rows())?,
             12 => {
+                if board.reference_intent.is_empty() {
+                    // An absent intent writes no field, so it must not consume a step either.
+                    self.phase = 17;
+                    return self.step(bytes, board);
+                }
+                bytes.write_all(b"  \"reference_intent\": {\n").map_err(|error| error.to_string())?;
+                self.advance();
+            }
+            13 => self.optional_rows_with_end(
+                bytes,
+                b"    \"plane_defaults\": [\n",
+                if board.reference_intent.intent().profiles().is_empty() && board.reference_intent.reviewed_lineage().is_empty() {
+                    b"    ]\n"
+                } else {
+                    b"    ],\n"
+                },
+                board.reference_intent.intent().plane_defaults(),
+            )?,
+            14 => self.optional_rows_with_end(
+                bytes,
+                b"    \"profiles\": [\n",
+                if board.reference_intent.reviewed_lineage().is_empty() { b"    ]\n" } else { b"    ],\n" },
+                board.reference_intent.intent().profiles(),
+            )?,
+            15 => self.optional_rows_with_end(bytes, b"    \"reviewed_lineage\": [\n", b"    ]\n", board.reference_intent.reviewed_lineage())?,
+            16 => {
+                bytes.write_all(b"  },\n").map_err(|error| error.to_string())?;
+                self.advance();
+            }
+            17 => {
                 let open: &[u8] = if board.assignments.is_empty() { b"  \"footprints\": [\n" } else { b"  \"assignments\": [\n" };
                 bytes.write_all(open).map_err(|error| error.to_string())?;
                 return Ok(true);
@@ -4719,6 +4902,11 @@ impl BoardRows {
 
     /// An optional list adds its native opening delimiter before doing any item work.
     fn optional_rows<T: Serialize>(&mut self, bytes: &mut impl Write, prefix: &[u8], values: &[T]) -> Result<(), String> {
+        self.optional_rows_with_end(bytes, prefix, b"  ],\n", values)
+    }
+
+    /// Support both top-level and nested lists with the same per-row framing and metering.
+    fn optional_rows_with_end<T: Serialize>(&mut self, bytes: &mut impl Write, prefix: &[u8], end: &[u8], values: &[T]) -> Result<(), String> {
         if values.is_empty() {
             self.advance();
         } else if self.index == 0 {
@@ -4728,7 +4916,7 @@ impl BoardRows {
             record(bytes, &mut (self.index == 1), row)?;
             self.index += 1;
         } else {
-            bytes.write_all(b"  ],\n").map_err(|error| error.to_string())?;
+            bytes.write_all(end).map_err(|error| error.to_string())?;
             self.advance();
         }
         Ok(())
@@ -5127,6 +5315,55 @@ mod tests {
             assert!(total > initial_total);
         }
         assert_eq!(check.byte_count(), saved.len());
+    }
+
+    /// Reference-intent validation runs one row per board-check step: the step count grows by
+    /// the plane-default, signal and saved-review rows, and the lower bound counts them before
+    /// the phases run, so a large catalog stays resumable instead of validating in one step.
+    #[test]
+    fn reference_intent_rows_validate_one_step_each() {
+        use super::BoardChecks;
+        use crate::board::reference_intent::StoredReferenceIntent;
+
+        fn steps(project: &Project) -> (usize, usize) {
+            let mut checks = BoardChecks::default();
+            let mut bound = 0usize;
+            let mut count = 0usize;
+            loop {
+                bound = bound.max(checks.steps_lower_bound(project));
+                if checks.step(project).unwrap() {
+                    return (count, bound);
+                }
+                count += 1;
+            }
+        }
+
+        let session = routed_fixture();
+        let layers = copper_layers(&session);
+        let net = session.project().unwrap().net_registry.records.iter().map(|record| record.id).next().unwrap();
+        let plain = session.snapshot().unwrap();
+        let (plain_steps, plain_bound) = steps(&plain);
+        let intent: StoredReferenceIntent = serde_json::from_value(json!({
+            "plane_defaults":[{"layer":layers[0],"net":net}],
+            "profiles":[{"id":uuid::Uuid::from_u128(0x1157),"name":"Return","signals":[
+                {"signal_layer":layers[1],"above":{"layer":layers[0],"net":net}}]}],
+            "reviewed_lineage":[]
+        }))
+        .unwrap();
+        let rows = intent.plane_default_count() + intent.signal_count() + intent.review_count();
+        assert_eq!(rows, 2, "one plane default and one signal row");
+        let mut with_intent = (*plain).clone();
+        Arc::make_mut(&mut with_intent.board).reference_intent = Arc::new(intent);
+        let (intent_steps, intent_bound) = steps(&with_intent);
+        assert!(intent_steps >= plain_steps + rows, "each intent row takes one resumable step: {intent_steps} vs {plain_steps}+{rows}");
+        assert!(intent_steps <= plain_steps + rows + 4, "the phase transitions add only a bounded overhead: {intent_steps} vs {plain_steps}+{rows}");
+        assert_eq!(intent_bound, plain_bound + rows, "the lower bound counts the rows up front");
+
+        // An empty intent stays immediate: no row steps and no bound growth.
+        let mut empty = (*plain).clone();
+        Arc::make_mut(&mut empty.board).reference_intent =
+            Arc::new(serde_json::from_value(json!({"plane_defaults":[],"profiles":[],"reviewed_lineage":[]})).unwrap());
+        assert_eq!(steps(&empty), (plain_steps, plain_bound), "the empty-intent path is immediate");
     }
 
     /// The rows estimate counts the local-net list, so writing it does not grow the progress total:
