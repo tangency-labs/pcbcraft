@@ -249,7 +249,7 @@ fn a_cat_ref_transforms_and_closed_catalog() {
                 .collect();
             assert_eq!(corners, vec![expected[3], expected[2], expected[1], expected[0]]);
             let edges = available.iter().filter(|(r, _)| matches!(r, Reference::PadEdge {pad,..} if pad == &number)).count();
-            assert_eq!(edges, if angle % 90 == 0 && pad_turn % 90 == 0 { 4 } else { 0 });
+            assert_eq!(edges, 4, "a rectangle offers its four sides at any whole-degree turn");
         }
     }
     let mut p = base.clone();
@@ -1254,7 +1254,8 @@ fn a_format_arc_relations_allow_unchanged_arc_edits_and_disclose_loss() {
     assert_eq!(err.details()["reason"], "arc_board");
 }
 
-/// Real native alignment and quarter turns remeasure only; a non-quarter turn discloses loss.
+/// Real native alignment and turns remeasure only: a quarter turn changes the projection axis,
+/// any other whole-degree turn measures across the slanted edge, and none discloses a loss.
 #[test]
 fn a_preview_edge_align_and_reference_axis_turn_without_follow() {
     let mut s = fixture(false);
@@ -1277,9 +1278,12 @@ fn a_preview_edge_align_and_reference_axis_turn_without_follow() {
     run(&mut s, APPLY, decision(&p)).unwrap();
     assert_eq!(run(&mut s, LIST, json!({})).unwrap()["relations"][0]["measure"]["axis"], "y");
     let p = reviewed(&mut s, crate::SET_FOOTPRINT_TRANSFORM, transform(0, y, 37));
+    assert_eq!(p["disclosure"]["losses"], json!([]));
     run(&mut s, APPLY, decision(&p)).unwrap();
+    assert_eq!(run(&mut s, LIST, json!({})).unwrap()["relations"][0]["measure"]["kind"], "perpendicular");
     run(&mut s, crate::SET_FOOTPRINT_TRANSFORM, transform(0, y, 0)).unwrap();
-    assert_eq!(run(&mut s, LIST, json!({})).unwrap()["relations"][0]["status"], "lost");
+    let row = run(&mut s, LIST, json!({})).unwrap()["relations"][0].clone();
+    assert_eq!((&row["status"], &row["measure"]["axis"]), (&json!("reference"), &json!("x")));
     assert_eq!(s.project().unwrap().board.footprints()[2], p0);
 }
 
@@ -1499,10 +1503,12 @@ fn a_drc_relation_advisory_matches_sync_resumable_and_captured_history() {
     let first = pick(&mut s, 0, "fp.origin", None);
     let second = pick(&mut s, 1, "fp.origin", None);
     let edge = pick(&mut s, 2, "pad.edge", Some("1"));
-    let live = add(&mut s, "aligned", origin(), first.clone());
+    let parallel = pick(&mut s, 1, "pad.edge", Some("1"));
+    let live = add(&mut s, "aligned", origin(), first);
     let suppressed = add(&mut s, "horizontal", origin(), second.clone());
     run(&mut s, EDIT, json!({"id":suppressed,"edit":{"suppressed":true}})).unwrap();
-    let lost = add(&mut s, "point_edge", first, edge);
+    // Turning one edge out of parallel loses the gap.
+    let lost = add(&mut s, "gap", parallel, edge);
     let f = &s.project().unwrap().board.footprints()[2];
     let transform = json!({"footprint":format!("footprint-{}",f.id),"x_nm":f.x_nm,"y_nm":f.y_nm,"rotation":37});
     let review = reviewed(&mut s, crate::SET_FOOTPRINT_TRANSFORM, transform);
@@ -2193,7 +2199,7 @@ fn gap_parallel_saved_witness_remains_readable_when_original_features_are_missin
     assert_eq!(relations.relations.len(), 1);
     assert_eq!(relations.relations[0].kind, Kind::Gap);
     assert!(matches!(relations.relations[0].state, State::Lost { since_revision } if since_revision > 0));
-    assert!(relations.relations[0].last_resolved[0].parallel_segments(relations.relations[0].last_resolved[1]));
+    assert!(catalog::parallel(relations.relations[0].last_resolved[0], relations.relations[0].last_resolved[1]));
 
     // Horizontal parallel saved witnesses remain equally readable when original features are absent.
     let path = test_board_path(&docs);

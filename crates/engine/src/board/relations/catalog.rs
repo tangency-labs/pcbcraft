@@ -41,11 +41,14 @@ pub(super) enum Axis {
     Y,
 }
 
+/// A live measure: a signed projection on a board axis, an aligned point distance, or a signed
+/// distance across a slanted edge, rounded to whole nanometres (see `perpendicular`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum Measure<Distance = f64> {
     Projection { axis: Axis, signed_nm: i64, witnesses: [Witness; 2] },
     Aligned { distance_nm: Distance, witnesses: [Witness; 2] },
+    Perpendicular { signed_nm: i64, witnesses: [Witness; 2] },
 }
 
 impl Definition {
@@ -111,18 +114,20 @@ fn pad_land(board: &Board, fp: &Footprint, p: &RectPad) -> Option<(Point, LandGe
     Some((land.center(p.center)?, land.geometry))
 }
 
-/// A courtyard edge needs a sole graphic rectangle, no courtyard artwork, and exact quarter turns.
+/// A courtyard edge needs a sole graphic rectangle and no courtyard artwork, at any whole-degree turn.
 fn courtyard<'a>(board: &'a Board, fp: &Footprint) -> Option<(usize, &'a GraphicRect)> {
     let def = board.definition_for(fp)?;
-    if !fp.rotation.is_multiple_of(90) || def.artwork.iter().any(|a| a.purpose == GraphicPurpose::Courtyard) {
+    if def.artwork.iter().any(|a| a.purpose == GraphicPurpose::Courtyard) {
         return None;
     }
     let mut rects = def.graphics.iter().enumerate().filter(|(_, rect)| rect.purpose == GraphicPurpose::Courtyard);
     let (index, rect) = rects.next()?;
-    (rects.next().is_none() && rect.rotation.is_multiple_of(90)).then_some((index, rect))
+    rects.next().is_none().then_some((index, rect))
 }
 
-/// Select the pad-local side and trim its endpoints to the finite straight flat.
+/// Select the pad-local side and trim its endpoints by the corner radius along the side, to the
+/// finite straight flat. Axis sides trim exactly; slanted sides round the trimmed ends to whole
+/// nanometres. A side no longer than both radii has no flat.
 fn segment(corners: [Point; 4], side: Side, radius: i64) -> Option<Witness> {
     let (a, b) = match side {
         Side::Left => (corners[0], corners[3]),
@@ -130,12 +135,12 @@ fn segment(corners: [Point; 4], side: Side, radius: i64) -> Option<Witness> {
         Side::Top => (corners[0], corners[1]),
         Side::Bottom => (corners[3], corners[2]),
     };
-    let dx = b.x_nm - a.x_nm;
-    let dy = b.y_nm - a.y_nm;
-    if dx.abs() + dy.abs() <= 2 * radius || (dx != 0 && dy != 0) {
+    let (dx, dy) = ((b.x_nm - a.x_nm) as f64, (b.y_nm - a.y_nm) as f64);
+    let length = dx.hypot(dy);
+    if length <= 2. * radius as f64 {
         return None;
     }
-    let (x, y) = (dx.signum() * radius, dy.signum() * radius);
+    let (x, y) = ((dx * radius as f64 / length).round() as i64, (dy * radius as f64 / length).round() as i64);
     Some(Witness::Segment { a: Point { x_nm: a.x_nm + x, y_nm: a.y_nm + y }, b: Point { x_nm: b.x_nm - x, y_nm: b.y_nm - y } })
 }
 
@@ -143,7 +148,7 @@ fn segment(corners: [Point; 4], side: Side, radius: i64) -> Option<Witness> {
 struct PadOutline {
     corners: [Point; 4],
     rectangle: bool,
-    edge_radius: Option<i64>,
+    edge_radius: i64,
 }
 
 impl PadOutline {
@@ -156,7 +161,7 @@ impl PadOutline {
         Some(Self {
             corners: rectangle_points(fp, center, land.width_nm, land.height_nm, land.rotation),
             rectangle,
-            edge_radius: (fp.rotation.is_multiple_of(90) && land.rotation.is_multiple_of(90)).then_some(land.corner_radius_nm),
+            edge_radius: land.corner_radius_nm,
         })
     }
 
@@ -171,7 +176,7 @@ impl PadOutline {
     }
 
     fn edge(&self, side: Side) -> Option<Witness> {
-        segment(self.corners, side, self.edge_radius?)
+        segment(self.corners, side, self.edge_radius)
     }
 }
 
@@ -237,13 +242,50 @@ pub(super) fn features(project: &Project, fp: &Footprint) -> Vec<(Reference, Wit
 }
 
 /// Return the measurement axis perpendicular to an axis-aligned segment witness,
-/// or `None` for points, diagonal edges, and zero-length segments.
+/// or `None` for points, slanted edges, and zero-length segments.
 fn edge_axis(w: Witness) -> Option<Axis> {
     match w {
         Witness::Segment { a, b } if a.x_nm == b.x_nm && a.y_nm != b.y_nm => Some(Axis::X),
         Witness::Segment { a, b } if a.y_nm == b.y_nm && a.x_nm != b.x_nm => Some(Axis::Y),
         _ => None,
     }
+}
+
+/// Whether two edge witnesses are parallel: axis edges exactly, slanted edges within the
+/// rounding of their whole-nanometre ends. An axis edge is never parallel to a slanted one.
+pub(super) fn parallel(first: Witness, second: Witness) -> bool {
+    match (first, second, edge_axis(first), edge_axis(second)) {
+        (_, _, Some(a), Some(b)) => a == b,
+        (Witness::Segment { a: a0, b: b0 }, Witness::Segment { a: a1, b: b1 }, None, None) => {
+            let (x0, y0) = ((b0.x_nm - a0.x_nm) as f64, (b0.y_nm - a0.y_nm) as f64);
+            let (x1, y1) = ((b1.x_nm - a1.x_nm) as f64, (b1.y_nm - a1.y_nm) as f64);
+            // shortcut: each end rounds by under a nanometre, so 4 nm per unit of length covers it;
+            // whole-degree turns keep non-parallel edges of real lands far outside this bound.
+            (x0 * y1 - y0 * x1).abs() <= 4. * (x0.hypot(y0) + x1.hypot(y1))
+        }
+        _ => false,
+    }
+}
+
+/// Measure across a slanted edge: second pick minus first along the edge's unit normal, rounded
+/// to whole nanometres. Of the two normals, the one with a positive x + y is used (on a tie, the
+/// one with a positive y), so the sign follows the axis rule of a near-vertical edge (+x) and a
+/// near-horizontal one (+y). An edge pick contributes its first end; for parallel edges any point
+/// of the second edge gives the same distance.
+fn perpendicular(edge: Witness, witnesses: [Witness; 2]) -> Option<Measure> {
+    let Witness::Segment { a, b } = edge else { return None };
+    let (dx, dy) = (b.x_nm - a.x_nm, b.y_nm - a.y_nm);
+    let sign = if dy != dx { (dy - dx).signum() } else { -dx.signum() };
+    let length = (dx as f64).hypot(dy as f64);
+    if sign == 0 || length == 0. {
+        return None;
+    }
+    let (nx, ny) = ((sign * dy) as f64 / length, (-sign * dx) as f64 / length);
+    let [first, second] = witnesses.map(|w| match w {
+        Witness::Point { at } | Witness::Segment { a: at, .. } => at,
+    });
+    let signed = (second.x_nm - first.x_nm) as f64 * nx + (second.y_nm - first.y_nm) as f64 * ny;
+    Some(Measure::Perpendicular { signed_nm: signed.round() as i64, witnesses })
 }
 
 impl Witness {
@@ -267,14 +309,18 @@ pub(super) fn measure(resolver: &Resolver<'_>, kind: Kind, refs: &[Reference; 2]
     let axis = match kind {
         Kind::Horizontal | Kind::AlignV => Axis::X,
         Kind::Vertical | Kind::AlignH => Axis::Y,
-        Kind::PointEdge => edge_axis(witnesses[0]).or_else(|| edge_axis(witnesses[1]))?,
-        Kind::Gap => {
-            let axis = edge_axis(witnesses[0])?;
-            if edge_axis(witnesses[1])? != axis {
-                return None;
+        Kind::PointEdge => {
+            let edge = if matches!(witnesses[0], Witness::Segment { .. }) { witnesses[0] } else { witnesses[1] };
+            match edge_axis(edge) {
+                Some(axis) => axis,
+                None => return perpendicular(edge, witnesses),
             }
-            axis
         }
+        Kind::Gap if !parallel(witnesses[0], witnesses[1]) => return None,
+        Kind::Gap => match edge_axis(witnesses[0]) {
+            Some(axis) => axis,
+            None => return perpendicular(witnesses[0], witnesses),
+        },
         Kind::Aligned => {
             let [Witness::Point { at: a }, Witness::Point { at: b }] = witnesses else { return None };
             return Some(Measure::Aligned { distance_nm: ((b.x_nm - a.x_nm) as f64).hypot((b.y_nm - a.y_nm) as f64), witnesses });
@@ -296,13 +342,14 @@ impl Measure {
         match self {
             Self::Projection { axis, signed_nm, witnesses } => Measure::Projection { axis, signed_nm, witnesses },
             Self::Aligned { distance_nm, witnesses } => Measure::Aligned { distance_nm: serde_json::Number::from_f64(distance_nm), witnesses },
+            Self::Perpendicular { signed_nm, witnesses } => Measure::Perpendicular { signed_nm, witnesses },
         }
     }
 
     /// The native resolver's geometry, in pick order, for a live label or future lost display.
     pub(super) fn witnesses(self) -> [Witness; 2] {
         match self {
-            Self::Projection { witnesses, .. } | Self::Aligned { witnesses, .. } => witnesses,
+            Self::Projection { witnesses, .. } | Self::Aligned { witnesses, .. } | Self::Perpendicular { witnesses, .. } => witnesses,
         }
     }
 }

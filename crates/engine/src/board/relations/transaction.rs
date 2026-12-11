@@ -230,7 +230,9 @@ pub(super) fn pick_literal(kind: Kind, measure: Measure) -> Result<(Option<i64>,
         (Kind::AlignH | Kind::AlignV, Measure::Projection { signed_nm: 0, .. }) => Ok((None, None)),
         (Kind::AlignH | Kind::AlignV, _) => Err(CommandError::InvalidParams("Align requires a zero pick projection.".into())),
         (Kind::Aligned, Measure::Aligned { distance_nm, .. }) if distance_nm > 0. => Ok((None, None)),
-        (_, Measure::Projection { signed_nm, .. }) if signed_nm != 0 && signed_nm.abs() <= 2 * MAX_WITNESS_NM => {
+        (_, Measure::Projection { signed_nm, .. } | Measure::Perpendicular { signed_nm, .. })
+            if signed_nm != 0 && signed_nm.abs() <= 2 * MAX_WITNESS_NM =>
+        {
             Ok((Some(signed_nm.abs()), Some(signed_nm.signum() as i8)))
         }
         _ => Err(error()),

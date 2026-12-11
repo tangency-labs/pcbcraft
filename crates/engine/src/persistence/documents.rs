@@ -220,6 +220,12 @@ pub(crate) const MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT: &str = "pcbcraft-board/81
 /// keeps format 69, 73, 75, 80 or 81. Format 82 requires the island area limit and at least one
 /// of the other two.
 pub(crate) const COMBINED_ISLAND_AREA_BOARD_FORMAT: &str = "pcbcraft-board/82";
+/// Format 82 vocabulary with every record optional (zone minimum widths, island area limits,
+/// multi-layer zones, matching groups, solder mask entries and driving relations) plus relation
+/// display witnesses on slanted edges. Written only when a stored relation witness is an edge on
+/// neither board axis, so boards whose dimensions use axis edges keep their earlier format.
+/// Format 83 requires such a witness.
+pub(crate) const SLANTED_RELATION_BOARD_FORMAT: &str = "pcbcraft-board/83";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
@@ -733,7 +739,9 @@ pub fn is_document_path(path: &str) -> bool {
 /// zones, matching groups and solder mask entries each optional), and requires a driving
 /// relation. Board format 82 accepts every format 80 record with driving relations optional,
 /// plus zone unconnected-island area limits, and requires an island area limit together with a
-/// zone minimum width or a driving relation. Other headers refuse driving relations.
+/// zone minimum width or a driving relation. Board format 83 accepts every format 82 record,
+/// each optional, and requires a relation witness on a slanted edge; other headers refuse such
+/// witnesses. Headers other than 80, 82 and 83 refuse driving relations.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
@@ -1494,8 +1502,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // unconnected-island area limit; format 81 accepts the format 79 records and requires both a
     // multi-layer zone and that limit. Format 82 accepts every format 80 record with driving
     // relations optional, and requires an island area limit together with a zone minimum width
-    // or a driving relation. Format 70 and older refuse matching groups.
+    // or a driving relation. Format 83 accepts every format 82 record, each optional, and requires
+    // a slanted relation witness, checked once the relations are decoded below. Format 70 and
+    // older refuse matching groups.
     let driving_format = board.format == DRIVING_RELATION_BOARD_FORMAT;
+    let slanted_format = board.format == SLANTED_RELATION_BOARD_FORMAT;
     let combined_island_area_format = board.format == COMBINED_ISLAND_AREA_BOARD_FORMAT;
     let island_area_format =
         combined_island_area_format || matches!(board.format.as_str(), UNCONNECTED_ISLAND_AREA_BOARD_FORMAT | MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT);
@@ -1511,24 +1522,26 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             && !both_format
             && !driving_format
             && !island_area_format
+            && !slanted_format
             && board.matching_groups.is_some())
     {
         return Err(
-            "board.json: matching_groups require board format 71, 72, 73, 75, 79, 80, 81 or 82, and format 71 requires matching_groups".into()
+            "board.json: matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82 or 83, and format 71 requires matching_groups".into()
         );
     }
-    // Formats 69 and 75 require a zone minimum width; formats 80 and 82 accept one optionally.
+    // Formats 69 and 75 require a zone minimum width; formats 80, 82 and 83 accept one optionally.
     let zone_min_width_format = board.format == ZONE_MIN_WIDTH_BOARD_FORMAT || min_width_format;
-    let supports_zone_min_width = zone_min_width_format || driving_format || combined_island_area_format;
-    // Formats 70, 79 and 81 require a zone on several copper layers; formats 75, 80 and 82 accept
-    // one.
+    let supports_zone_min_width = zone_min_width_format || driving_format || combined_island_area_format || slanted_format;
+    // Formats 70, 79 and 81 require a zone on several copper layers; formats 75, 80, 82 and 83
+    // accept one.
     let multi_layer_zone_format =
         matching_multi_layer_format || matches!(board.format.as_str(), MULTI_LAYER_ZONE_BOARD_FORMAT | MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT);
-    let supports_multi_layer_zones = multi_layer_zone_format || min_width_format || driving_format || combined_island_area_format;
+    let supports_multi_layer_zones = multi_layer_zone_format || min_width_format || driving_format || combined_island_area_format || slanted_format;
     let via_protection_format = board.format == VIA_PROTECTION_BOARD_FORMAT;
     let supports_via_protection = supports_zone_min_width
         || supports_multi_layer_zones
         || island_area_format
+        || slanted_format
         || solder_mask_format
         || matching_group_format
         || via_protection_format;
@@ -1891,7 +1904,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            COMBINED_ISLAND_AREA_BOARD_FORMAT
+            SLANTED_RELATION_BOARD_FORMAT
+            | COMBINED_ISLAND_AREA_BOARD_FORMAT
             | MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT
             | DRIVING_RELATION_BOARD_FORMAT
             | UNCONNECTED_ISLAND_AREA_BOARD_FORMAT
@@ -1917,7 +1931,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            COMBINED_ISLAND_AREA_BOARD_FORMAT
+            SLANTED_RELATION_BOARD_FORMAT
+            | COMBINED_ISLAND_AREA_BOARD_FORMAT
             | MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT
             | DRIVING_RELATION_BOARD_FORMAT
             | UNCONNECTED_ISLAND_AREA_BOARD_FORMAT
@@ -2029,8 +2044,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         })
         .transpose()?;
     let has_driving = relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
-    if (driving_format && !has_driving) || (!driving_format && !combined_island_area_format && has_driving) {
-        return Err("board.json: driving relations require board format 80 or 82, and format 80 requires a driving relation".into());
+    if (driving_format && !has_driving) || (!driving_format && !combined_island_area_format && !slanted_format && has_driving) {
+        return Err("board.json: driving relations require board format 80, 82 or 83, and format 80 requires a driving relation".into());
+    }
+    if slanted_format != relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted) {
+        return Err("board.json: relation witnesses on slanted edges require board format 83, and format 83 requires one".into());
     }
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
     if !current && grouped != has_groups {
@@ -2330,7 +2348,14 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         .unwrap_or_default()
         .iter()
         .map(|zone| {
-            decode_zone(zone, has_island_policy, supports_zone_holes, island_area_format, supports_zone_min_width, supports_multi_layer_zones)
+            decode_zone(
+                zone,
+                has_island_policy,
+                supports_zone_holes,
+                island_area_format || slanted_format,
+                supports_zone_min_width,
+                supports_multi_layer_zones,
+            )
         })
         .collect::<Result<Vec<_>, _>>()?;
     let format_number = &board.format["pcbcraft-board/".len()..];
@@ -2374,10 +2399,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
 /// Check the stored field's presence before decoding the shared command/model record,
 /// whose default intentionally accepts omitted options from older boards and commands.
-/// `min_unconnected_island_area_nm2` is accepted only when `supports_island_area` (format 73, 81
-/// or 82) and a minimum width only when `supports_min_width` (format 69, 75, 80 or 82); each is
-/// omitted, never stored as 0, when disabled. A `layers` list needs board format 70, 75, 79, 80,
-/// 81 or 82 (`supports_multi_layer`); the shared record refuses it with fewer than two layers, so
+/// `min_unconnected_island_area_nm2` is accepted only when `supports_island_area` (format 73, 81,
+/// 82 or 83) and a minimum width only when `supports_min_width` (format 69, 75, 80, 82 or 83); each
+/// is omitted, never stored as 0, when disabled. A `layers` list needs board format 70, 75, 79, 80,
+/// 81, 82 or 83 (`supports_multi_layer`); the shared record refuses it with fewer than two layers, so
 /// a one-layer zone has the single `layer` encoding only.
 fn decode_zone(
     raw: &serde_json::value::RawValue,
@@ -2409,7 +2434,7 @@ fn decode_zone(
         return Err("board.json: zone holes require board format 63 and must be omitted when empty".into());
     }
     if policy.layers.is_some() && !supports_multi_layer {
-        return Err("board.json: a zone layers list requires board format 70, 75, 79, 80, 81 or 82".into());
+        return Err("board.json: a zone layers list requires board format 70, 75, 79, 80, 81, 82 or 83".into());
     }
     if has_island_policy != policy.options.remove_unconnected_islands.is_some() {
         return Err(format!(
@@ -2419,10 +2444,10 @@ fn decode_zone(
     if let Some(limit) = policy.options.min_unconnected_island_area_nm2
         && (!supports_island_area || limit == 0)
     {
-        return Err("board.json: min_unconnected_island_area_nm2 requires board format 73, 81 or 82 and must be omitted when 0".into());
+        return Err("board.json: min_unconnected_island_area_nm2 requires board format 73, 81, 82 or 83 and must be omitted when 0".into());
     }
     if policy.options.min_width_nm.is_some_and(|width| !supports_min_width || width == 0) {
-        return Err("board.json: a zone minimum width requires board format 69, 75, 80 or 82 and must be omitted when 0".into());
+        return Err("board.json: a zone minimum width requires board format 69, 75, 80, 82 or 83 and must be omitted when 0".into());
     }
     serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))
 }
@@ -2533,7 +2558,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = COMBINED_ISLAND_AREA_BOARD_FORMAT;
+    const NEWEST: &'static str = SLANTED_RELATION_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -4365,7 +4390,8 @@ impl BoardPlacementFormat {
 }
 
 /// Select the native writer's generation, newest first, so a board without the records a
-/// header needs keeps its earlier format and bytes:
+/// header needs keeps its earlier format and bytes. A relation witness on a slanted edge needs
+/// format 83, which carries every format 82 record; without one:
 ///
 /// | Zone minimum width | Island area limit | Driving relation | Multi-layer zone | Matching groups | Solder mask entry | Format |
 /// |--------------------|-------------------|------------------|------------------|-----------------|-------------------|--------|
@@ -4395,7 +4421,9 @@ fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPla
     let has_solder_mask = board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
     let has_groups = !board.matching_groups.is_empty();
     let has_driving = board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
-    if island_area && (min_width || has_driving) {
+    if board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted) {
+        SLANTED_RELATION_BOARD_FORMAT
+    } else if island_area && (min_width || has_driving) {
         COMBINED_ISLAND_AREA_BOARD_FORMAT
     } else if island_area && multi_layer_zone {
         MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT

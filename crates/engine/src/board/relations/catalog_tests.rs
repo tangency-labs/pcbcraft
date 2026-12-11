@@ -677,9 +677,6 @@ fn a_cat_ref_pad_override_loss_refuses_direct_and_previews_atomically() {
     oval.height_nm = oval.width_nm + 200_000;
     oval.corner_radius_nm = 0;
 
-    let mut rotated = default.clone();
-    rotated.rotation = 45;
-
     let mut rounded = default.clone();
     rounded.shape = PadShape::RoundedRectangle;
     rounded.corner_radius_nm = 50_000;
@@ -699,7 +696,7 @@ fn a_cat_ref_pad_override_loss_refuses_direct_and_previews_atomically() {
     };
     polygon.update_polygon_envelope();
     assert!(polygon.valid());
-    for candidate in [&circle, &oval, &rotated, &rounded, &omitted, &polygon] {
+    for candidate in [&circle, &oval, &rounded, &omitted, &polygon] {
         let err = unchanged(&mut s, |s| run(s, SET_PAD_PROPERTIES, json!({"footprint":fp,"pad":"1","properties":candidate})));
         assert!(matches!(err, crate::CommandError::RelationRefused { reason, .. } if reason == "would_lose"), "{err:?}");
     }
