@@ -418,8 +418,8 @@ fn stitch_groups_coexist_with_zone_min_widths() {
     assert!(stores_min_width(&board) && stores_stitch_group(&board) && stores_zone_layers(&board));
     let reopened = decode_documents(&all_three).unwrap();
     assert_eq!(encode_documents(reopened.clone()).unwrap(), all_three);
-    // The grouped board under the minimum-width headers is refused: only formats 77 and 80 carry
-    // groups.
+    // The grouped board under the minimum-width headers is refused: only formats 77, 80 and 82
+    // carry groups.
     for format in [ZONE_MIN_WIDTH_BOARD_FORMAT, MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT] {
         let mut relabeled = all_three.clone();
         let mut header = board.clone();
@@ -493,6 +493,89 @@ fn stitch_groups_coexist_with_driving_relations() {
     header["format"] = json!("pcbcraft-board/80");
     relabeled.insert(path, serde_json::to_vec(&header).unwrap());
     assert!(matches!(decode_documents(&relabeled), Err(error) if error.contains("format 80 requires a driving relation")));
+}
+
+/// A zone's unconnected-island area limit needs format 73 (81 with a multi-layer zone); with a via
+/// stitch group as well the board saves as format 82, which carries both records and reopens
+/// byte for byte. Clearing the group restores the exact format 73 or 81 bytes, clearing the limit
+/// leaves the grouped board at 77, and removing the group returns it to 81. Format 77 refuses the
+/// limit, and formats 73 and 81 refuse the group.
+#[test]
+fn stitch_groups_with_island_area_limits_save_as_format_82() {
+    let mut s = routed_fixture();
+    let vias = place_vias(&mut s, 2, 0);
+    let group = Uuid::from_u128(0x7382);
+    let zone = add_multi_layer_zone(&mut s);
+    let layers = s.project().unwrap().board.zones.iter().find(|z| z.id == zone).unwrap().layers.clone();
+    let plain_options = s.project().unwrap().board.zones.iter().find(|z| z.id == zone).unwrap().options.clone();
+    let limited = crate::board::zones::Options {
+        remove_unconnected_islands: false,
+        min_unconnected_island_area_nm2: 2_000_000_000_000,
+        ..plain_options.clone()
+    };
+    let stores_limit = |board: &Value| {
+        board["zones"].as_array().is_some_and(|zones| zones.iter().any(|zone| zone["options"].get("min_unconnected_island_area_nm2").is_some()))
+    };
+    let relabel = |saved: &crate::persistence::Documents, format: &str| {
+        let (path, mut board) = board_document(saved);
+        board["format"] = json!(format);
+        let mut relabeled = saved.clone();
+        relabeled.insert(path, serde_json::to_vec(&board).unwrap());
+        decode_documents(&relabeled)
+    };
+
+    // The limit on a one-layer zone alone: format 73, then 82 with a group, then back to 73.
+    run(&mut s, crate::board::zones::SET_ZONE, json!({"zone": zone, "layers": [layers[0]], "options": limited})).unwrap();
+    let limit_only = encode_documents(s.snapshot().unwrap()).unwrap();
+    let (_, board) = board_document(&limit_only);
+    assert_eq!(board["format"], "pcbcraft-board/73");
+    assert!(stores_limit(&board) && !stores_stitch_group(&board));
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group})).unwrap();
+    let combined = encode_documents(s.snapshot().unwrap()).unwrap();
+    let (_, board) = board_document(&combined);
+    assert_eq!(board["format"], "pcbcraft-board/82");
+    assert!(stores_limit(&board) && stores_stitch_group(&board) && !stores_zone_layers(&board));
+    assert!(has_current_write_formats(&combined, &s.snapshot().unwrap()));
+    let reopened = decode_documents(&combined).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), combined);
+    assert!(vias.iter().all(|id| reopened.board.vias.iter().find(|via| via.id == *id).unwrap().stitch_group == Some(group)));
+    assert!(matches!(relabel(&combined, STITCH_GROUP_BOARD_FORMAT), Err(error) if error.contains("min_unconnected_island_area_nm2 requires board format 73, 81 or 82")));
+    assert!(matches!(relabel(&combined, "pcbcraft-board/73"), Err(error) if error.contains("via stitch groups require board format")));
+    s.open_snapshot(reopened);
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": true})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), limit_only);
+
+    // The limit on a multi-layer zone: format 81, then 82 with a group, then back to 81.
+    run(&mut s, crate::board::zones::SET_ZONE, json!({"zone": zone, "layers": layers, "options": limited})).unwrap();
+    let layered_limit = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&layered_limit).1["format"], "pcbcraft-board/81");
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group})).unwrap();
+    let all_three = encode_documents(s.snapshot().unwrap()).unwrap();
+    let (_, board) = board_document(&all_three);
+    assert_eq!(board["format"], "pcbcraft-board/82");
+    assert!(stores_limit(&board) && stores_stitch_group(&board) && stores_zone_layers(&board));
+    let reopened = decode_documents(&all_three).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), all_three);
+    assert!(matches!(relabel(&all_three, "pcbcraft-board/81"), Err(error) if error.contains("via stitch groups require board format")));
+    s.open_snapshot(reopened.clone());
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": true})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), layered_limit);
+
+    // Clearing the limit with the group kept: format 77 with the zone layers and no limit.
+    s.open_snapshot(reopened.clone());
+    run(&mut s, crate::board::zones::SET_ZONE, json!({"zone": zone, "options": plain_options})).unwrap();
+    let grouped = encode_documents(s.snapshot().unwrap()).unwrap();
+    let (_, board) = board_document(&grouped);
+    assert_eq!(board["format"], STITCH_GROUP_BOARD_FORMAT);
+    assert!(!stores_limit(&board) && stores_stitch_group(&board) && stores_zone_layers(&board));
+
+    // Removing the group deletes its vias and returns the limited multi-layer board to 81.
+    s.open_snapshot(reopened);
+    run(&mut s, REMOVE_STITCH_GROUP, json!({"group": group})).unwrap();
+    let after_remove = encode_documents(s.snapshot().unwrap()).unwrap();
+    let (_, board) = board_document(&after_remove);
+    assert_eq!(board["format"], "pcbcraft-board/81");
+    assert!(stores_limit(&board) && !stores_stitch_group(&board));
 }
 
 /// Format 77 carries stitch groups together with format 64 copper-pour keepouts, and steps back
@@ -641,6 +724,8 @@ fn decode_refuses_groups_outside_their_format() {
         VIA_PROTECTION_BOARD_FORMAT,
         MULTI_LAYER_ZONE_BOARD_FORMAT,
         MATCHING_MULTI_LAYER_BOARD_FORMAT,
+        "pcbcraft-board/73",
+        "pcbcraft-board/81",
     ] {
         let mut smuggled = value.clone();
         smuggled["format"] = json!(format);
