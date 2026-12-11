@@ -129,6 +129,7 @@ availability by themselves.
 | --- | --- |
 | Schematic-to-board regression | [Single-board forward-update acceptance](testing/single-board-forward-acceptance.md); automated coverage, separate from owner-manual acceptance |
 | Measurement method and limits | [Performance testing](testing/performance-testing.md) · [Coverage record](testing/performance-coverage.md) |
+| Experimental desktop embedding | [Isolated compatibility probe](testing/embedding-probe.md): build the pinned upstream mock apps and GPU tests with PCBcraft's renderer patches; no editor integration |
 | Recorded baseline | [Initial performance baseline](testing/performance-baseline.md), with its original environment and revision |
 | Via displacement and connected drag measurements | [Saved #248 fixtures, matched native replay and results](../tools/performance/baselines/issue248/README.md) |
 | Releases and attribution | [Changelog](../CHANGELOG.md) · [Third-party notices](../ATTRIBUTION.md) |

@@ -2191,3 +2191,17 @@ The Linux AppImage packager and runtime use [Backhand 0.25.5](https://github.com
 (MIT OR Apache-2.0) for the SquashFS payload, with its LZ4 feature enabled.
 The AppImage includes the runtime and app dependency notices in
 `usr/share/doc/pcbcraft/THIRD-PARTY-LICENSES.txt`.
+
+## Desktop embedding compatibility probe
+
+The isolated probe prepared by `scripts/embedding-probe.py` uses
+`tangency-labs/solidcraft` at revision
+`e58290896d382104135a7dac1c67c860f14a9cd3`, specifically
+`crates/craft-embed` (source, examples and tests). Copyright (c) 2026
+SolidCraft contributors, MIT OR Apache-2.0. The preparation retains the upstream
+`LICENSE-MIT` and `LICENSE-APACHE` texts beside the extracted crate and records
+source hashes. Its runtime source is unchanged; the generated manifest supplies
+PCBcraft's renderer pins, and a test-only RenderState initializer gains the three
+fields those pins require. No upstream crate is added to PCBcraft's application
+dependency graph, and the mock apps contain no external PCB library data/assets.
+The Python orchestration and documentation are original PCBcraft work.

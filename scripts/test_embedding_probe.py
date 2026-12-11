@@ -1,0 +1,76 @@
+"""Failure-path checks for the isolated embedding runner; no GPU required."""
+
+import importlib.util
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+
+SPEC = importlib.util.spec_from_file_location("embedding_probe", Path(__file__).with_name("embedding-probe.py"))
+probe = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(probe)
+
+
+class ProbeTests(unittest.TestCase):
+    def test_no_adapter_and_partially_skipped_suites_are_not_qualified(self):
+        for output in ["test result: ok. 10 passed", "host GPU: hardware\nskipped: no Vulkan adapter"]:
+            with self.assertRaisesRegex(RuntimeError, "not a qualified run"):
+                probe.require_gpu_run(output)
+        probe.require_gpu_run("host GPU: hardware\ntest result: ok. 10 passed")
+
+    def test_existing_output_is_never_modified(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            sentinel = output / "unique.txt"
+            sentinel.write_text("preserve me")
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                probe.prepare(output, output)
+            self.assertEqual(sentinel.read_text(), "preserve me")
+            self.assertEqual(list(output.iterdir()), [sentinel])
+
+    def test_command_failure_retains_exit_status_and_output(self):
+        with self.assertRaises(subprocess.CalledProcessError) as failure:
+            probe.run([sys.executable, "-c", "print('diagnostic'); raise SystemExit(7)"], Path.cwd(), capture_output=True, text=True)
+        self.assertEqual(failure.exception.returncode, 7)
+        self.assertIn("diagnostic", failure.exception.output)
+
+    @unittest.skipUnless(sys.platform == "linux", "this process-group assertion uses Linux /proc")
+    def test_timeout_stops_term_ignoring_descendant_and_preserves_peer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "guest.pid"
+            descendant = "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"
+            parent = (
+                "import pathlib,subprocess,sys,time; "
+                f"p=subprocess.Popen([sys.executable,'-c',{descendant!r}]); "
+                f"pathlib.Path({str(marker)!r}).write_text(str(p.pid)); time.sleep(30)"
+            )
+            peer = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    probe.run([sys.executable, "-c", parent], Path(directory), timeout=1)
+                self.assertIsNone(peer.poll())
+                pid = int(marker.read_text())
+                status = Path(f"/proc/{pid}/status")
+                # A just-killed orphan may await init's reaping; it must no
+                # longer be a running process or retain the guest's resources.
+                deadline = time.monotonic() + 1
+                while True:
+                    try:
+                        state = status.read_text()
+                    except FileNotFoundError:
+                        break
+                    if "\nState:\tZ" in state:
+                        break
+                    if time.monotonic() >= deadline:
+                        self.fail("timed-out descendant is still running")
+                    time.sleep(0.01)
+            finally:
+                peer.terminate()
+                peer.wait(timeout=3)
+
+
+if __name__ == "__main__":
+    unittest.main()

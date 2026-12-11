@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Status | Draft, open for comment; no runtime implementation or dependency adoption |
+| Status | Draft, open for comment; isolated upstream probe available, no editor integration or application dependency adoption |
 | Started | 2026-12-11 |
 | Owner | @travle1 |
 | Tracking | [#1264](https://github.com/tangency-labs/pcbcraft/issues/1264) |
@@ -38,6 +38,15 @@ released crate, complete editor integration or Linux/Windows qualification.
 tracks the common work, and [FieldCraft #1476](https://github.com/tangency-labs/fieldcraft/issues/1476)
 tracks its app-specific adapter. Later upstream changes require explicit review
 before these assumptions are adopted.
+
+A later inspection at upstream `e58290896d382104135a7dac1c67c860f14a9cd3`
+found the prototype crate and tests on the same draft PR. The
+[isolated compatibility probe](../testing/embedding-probe.md) builds that source
+with PCBcraft's existing renderer pins; it leaves application dependencies
+unchanged. The crate's README still identifies premature texture return and
+missing Vulkan ownership transfer, so short passing tests do not qualify
+embedding in the PCBcraft editor. The earlier document-only status above records
+the original RFC inspection, not the later branch's implementation inventory.
 
 The draft separates shared textures and presentation/input messages from design
 updates. Its host starts the guest with a private inherited channel; GPU resource
