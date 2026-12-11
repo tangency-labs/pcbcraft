@@ -68,7 +68,8 @@ describes the shared axis alignment and vertex controls.
 
 While one closed outline is selected, the canvas shows its overall width and
 height outside the shape and the length of each edge, numbered from 0, in the
-board's display units. Edit them in **Properties**: **Width** keeps the left
+board's display units with the same exact text as the **Properties** fields.
+Width and height sit beyond the edge labels so neither hides the other. Edit them in **Properties**: **Width** keeps the left
 side (the right side in a flipped view) and moves everything past the middle on
 the other side, and **Height** keeps the top and moves everything past the
 middle below it, so corner chamfers near the moving side keep their size. **Edge _n_ length** moves only that edge's second

@@ -125,6 +125,67 @@ fn canvas_shows_dimensions_only_while_the_outline_is_selected() {
     assert!(!painted_text(&h).iter().any(|text| text == "0: 40 mm"));
 }
 
+/// The chamfered outline from the #763 screenshot, in millimetres.
+const CHAMFERED: [(i64, i64); 5] = [(-23, -17), (23, -17), (23, 13), (19, 17), (-23, 17)];
+
+/// Overall width and height sit beyond every edge label on their side at any zoom and either
+/// horizontal direction, so their chips never cover an edge label and their dimension lines never
+/// cross one. The left edge label used to sit at the height dimension's offset and hide it.
+#[test]
+fn overall_dimensions_stay_clear_of_edge_labels() {
+    use crate::board_outline_dimensions::layout;
+    let points = mm(&CHAMFERED);
+    // Roughly the small UI font: 7 px a character plus chip padding.
+    let measure = |text: &str| egui::vec2(7.0 * text.chars().count() as f32 + 8.0, 18.0);
+    // The screenshot showed 10 to 12.5 px per millimetre; also try closer in and mirrored x.
+    for (px_per_mm, mirror) in [(10.0_f32, 1.0_f32), (12.5, 1.0), (40.0, 1.0), (12.5, -1.0), (120.0, -1.0)] {
+        let to_screen = |p: Point| egui::pos2(400.0 + mirror * p.x_nm as f32 / MM as f32 * px_per_mm, 300.0 + p.y_nm as f32 / MM as f32 * px_per_mm);
+        let placed = layout(&points, Unit::Mm, to_screen, measure);
+        let case = format!("{px_per_mm} px/mm, mirror {mirror}");
+        assert_eq!(placed.edges.iter().map(|edge| edge.edge).collect::<Vec<_>>(), vec![0, 1, 2, 3, 4], "{case}");
+        for dimension in [placed.width.as_ref().expect("width"), placed.height.as_ref().expect("height")] {
+            let (from, to) = (dimension.a + dimension.offset, dimension.b + dimension.offset);
+            let line = egui::Rect::from_two_pos(from, to);
+            for edge in &placed.edges {
+                assert!(!dimension.chip.intersects(edge.chip), "{case}: {} covers {}", dimension.text, edge.text);
+                assert!(!line.intersects(edge.chip), "{case}: the {} line crosses {}", dimension.text, edge.text);
+            }
+        }
+    }
+}
+
+/// End to end on the real canvas: the height dimension and the left edge label do not overlap,
+/// and the canvas shows each value with the same text as its Properties field.
+#[test]
+fn canvas_dimensions_do_not_overlap_and_match_properties_text() {
+    let (mut h, _) = selected_outline(&CHAMFERED);
+    // 12 px per millimetre, so the 5.66 mm chamfer edge is long enough to be labelled.
+    h.state_mut().views.active.camera.set_zoom(1.5);
+    h.state_mut().views.active.camera.center_on(Point { x_nm: 0, y_nm: 0 });
+    h.run();
+    let painted: Vec<(String, egui::Rect)> = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.visual_bounding_rect())),
+            _ => None,
+        })
+        .collect();
+    // Properties fields paint the same plain values, far from the canvas labels, so check them all.
+    let at = |label: &str| -> Vec<egui::Rect> {
+        let found: Vec<egui::Rect> = painted.iter().filter(|(text, _)| text == label).map(|(_, rect)| *rect).collect();
+        assert!(!found.is_empty(), "{label} not painted in {painted:?}");
+        found
+    };
+    for (overall, edge) in [("34 mm", "4: 34 mm"), ("46 mm", "0: 46 mm")] {
+        let edge = at(edge)[0];
+        assert!(at(overall).iter().all(|rect| !rect.intersects(edge)), "{overall} covers its edge label");
+    }
+    assert_eq!(h.get_by_label("Outline edge 2 length").value().as_deref(), Some("5.656854 mm"));
+    at("2: 5.656854 mm");
+}
+
 /// A live client discovers the width field by name and sets it through ordinary named input.
 #[test]
 fn live_clients_set_the_width_through_named_input() {

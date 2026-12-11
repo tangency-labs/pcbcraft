@@ -258,8 +258,15 @@ pub fn dimension(p: &Painter, a: Pos2, b: Pos2, offset: Vec2, label: &str) {
     dimension_label(p, from + (to - from) / 2., label);
 }
 
+/// The screen size of the chip [`dimension_label`] draws for `label`, so callers can place
+/// labels clear of each other before painting.
+pub fn dimension_label_size(p: &Painter, label: &str) -> Vec2 {
+    let t = Tokens::plain();
+    p.layout_no_wrap(label.to_owned(), FontId::proportional(t.font_small), t.text).size() + vec2(t.space_8, t.space_4)
+}
+
 /// Draw a dimension value in a small chip centred on `at`, as [`dimension`] and edge-length
-/// labels do.
+/// labels do. The chip is [`dimension_label_size`] big.
 pub fn dimension_label(p: &Painter, at: Pos2, label: &str) {
     let t = Tokens::plain();
     let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(t.font_small), t.text);
