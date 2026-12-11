@@ -108,9 +108,11 @@ command's schema or whether the session admits it.
 **Proposal.** An additive interface in the shared WIT, for example `catalog` with
 `list(filter, cursor, limit)` and `describe(ids)`, bounded in count and bytes, filtered to the
 commands the manifest lists and the session admits, and carrying a catalog revision so a guest
-can cache. PCBCraft would serve it from what MCP already has: batched `describe_commands`
-(#1094; `crates/mcp/src/tools.rs:279`, at most 64 ids, L23), the paged compact catalog (#1114)
-and `catalog_revision` (#1140; `crates/engine/src/command_api.rs:104`). Being additive, it would
+can cache. PCBCraft would serve it from what MCP already has, batched `describe_commands`
+(#1094; `crates/mcp/src/tools.rs:279`, at most 64 ids, L23) and `catalog_revision` (#1140;
+`crates/engine/src/command_api.rs:104`), and, once it lands, from the paged compact catalog that
+the still-open #1114 proposes; until then `list` pages over the filtered catalog in the adapter.
+Being additive, it would
 be a new minor WIT version. Where should that change be reviewed: in SolidCraft, or in the crates'
 own repository once they move there (RFC 0002 6b.5)? (question 5)
 
@@ -166,9 +168,12 @@ interpreter, evaluated separately; none is chosen here) and phase 5 (saved proce
   move, set fields, add tracks), never from third-party designs.
 - **Columns:** sequential MCP calls; one ordered batch (PR 4); one Rust/WASM plugin run (PR 3);
   direct engine calls from Rust. The Python/WASM column stays empty until phase 4.
-- **Measures:** those #100 lists, recorded through the #1103 timing records: wall time per
-  workflow and per operation, cold and warm start (compile, instantiate), adoption time,
-  round trips and peak memory.
+- **Measures:** all those #100 lists, recorded through the #1103 timing records where they fit:
+  cold and warm start (compile, instantiate); component and interpreter reuse (interpreter
+  reuse only once phase 4 adds the Python/WASM column); WIT/JSON overhead; scratch-session
+  costs; geometry and connectivity recalculation; publication (adoption of the scratch result);
+  memory (peak); response sizes; LLM round trips; and UI responsiveness (live editor, frame
+  times during a run). Wall time per workflow and per operation is reported beside them.
 - **Hypotheses, not promises:** a simple edit in 1-10 ms, a warm script start under 100 ms,
   100 edits under 1 s.
 
