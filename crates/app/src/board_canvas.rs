@@ -17,7 +17,7 @@ use pcbcraft_engine::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) const ARC_CANVAS_NOTICE: &str = "PCB Layout is view-only on boards with circular tracks.";
+pub(super) const ARC_CANVAS_NOTICE: &str = "Circular tracks are fixed while routing. Canvas selection and other edits are unavailable.";
 
 /// A local transform draft retains its originating input authority until completion or cancellation.
 #[derive(Clone, Debug)]
@@ -232,6 +232,8 @@ fn paint_reference_location(
 /// layer changes display priority for spanning lands without rebinding any geometry.
 /// Selection filters suppress picking and transform shortcuts, without hiding rendered geometry.
 /// Net highlighting shares derived connectivity keyed to the view's board/revision authority.
+/// Circular copper admits the Track tool through its validated route job, while other
+/// canvas gestures keep their ordinary circular-copper refusal.
 /// Pad presses cannot start footprint/track drags; captured reference moves retain their
 /// ordinary source, enabled-input and focus checks while crossing pad copper.
 /// Eligible pad presses take priority over owner/track picks, and idle Shift+Space cycles
@@ -263,23 +265,25 @@ pub(super) fn show(
 ) -> Interaction {
     let circular = !project.arc_tracks().is_empty();
     if let Err(error) = project.require_linear_copper() {
-        state.tracks.take_key_requests();
         // A Delete pressed while the ruler owns input must not act once linear copper returns.
         state.zones.delete_requested = false;
         state.drawing.delete_requested = false;
         if !project.teardrops().is_empty() {
+            state.tracks.take_key_requests();
             ui.label(error);
             ui.label("Remove the saved teardrop intents with pcb.edit_teardrops to resume board editing.");
             return Interaction::default();
         }
         ui.label(ARC_CANVAS_NOTICE);
     }
-    let owner_enabled = owner_enabled && !circular;
     let idle = !crate::board_clipboard::busy(state);
     let rect = ui.available_rect_before_wrap();
     let response = ui.allocate_rect(rect, Sense::CLICK | Sense::DRAG);
-    let enabled = owner_enabled && !egui::Popup::is_any_open(ui.ctx());
+    let popup_open = egui::Popup::is_any_open(ui.ctx());
+    let enabled = owner_enabled && !circular && !popup_open;
     let route_menu_open = state.tracks.tool && response.context_menu_opened();
+    let arc_route_enabled =
+        circular && state.tracks.tool && owner_enabled && !state.clipboard.active() && state.placement.is_none() && (!popup_open || route_menu_open);
     let routed = enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
     if routed.is_some() || secondary_pressed_here(&response) {
         state.context_menu_allowed = idle;
@@ -495,7 +499,7 @@ pub(super) fn show(
         state.active_layer.as_deref(),
         &state.hidden_layers,
         source,
-        (enabled || owner_enabled && route_menu_open)
+        (enabled || !circular && owner_enabled && route_menu_open || arc_route_enabled)
             && state.draft.is_none()
             && state.box_drag.is_none()
             && !footprint_drag
@@ -1134,7 +1138,7 @@ pub(super) fn show(
     if state.draft.is_some() || state.placement.is_some() || state.reference_drag.is_some() {
         response.on_hover_cursor(egui::CursorIcon::Grabbing);
     }
-    if circular { Interaction::default() } else { out }
+    if circular { Interaction { track_edit: out.track_edit, error: out.error, ..Interaction::default() } } else { out }
 }
 
 /// At overview scales, draw ordinary references as atlas text at their ink's
