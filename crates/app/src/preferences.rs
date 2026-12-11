@@ -1074,13 +1074,13 @@ fn schematic(ui: &mut Ui, data: &mut PageData<'_>) {
             ui,
             "Simplifies overlapping routes, detours and loops while drawing or moving. Turn off to preserve their shape; use Heal for manual cleanup.",
         );
-        settings::row_with_keywords(ui, "Keep wires when deleting symbols", &["delete", "replace", "remove", "dangling", "pins"], |ui| {
-            let response = settings::checkbox(ui, "Enabled", "Keep wires when deleting symbols", &mut data.preferences.keep_wires_on_delete);
+        settings::row_with_keywords(ui, "Keep wires on delete", &["symbols", "delete", "replace", "remove", "dangling", "pins"], |ui| {
+            let response = settings::checkbox(ui, "Enabled", "Keep wires on delete", &mut data.preferences.keep_wires_on_delete);
             pcbcraft_chrome::automation::publish(ui, &response, "prefs:keep_wires_on_delete");
         });
         settings::hint(
             ui,
-            "Wires attached to a deleted symbol stay and end where its pins were, ready for a replacement. Selected wires are still deleted.",
+            "When you delete a symbol, wires attached to it stay and end where its pins were, ready for a replacement. Selected wires are still deleted.",
         );
     });
 }

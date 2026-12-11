@@ -560,7 +560,7 @@ operation. Selecting a group and the live rectangle remain window state.
 deleted symbol stay and end at the former pin as a free endpoint; wires that met on
 that pin share it, so they stay connected. Selected wires, and wires attached to a
 deleted net label, are still removed. The editor passes the person's **Keep wires
-when deleting symbols** preference; other clients choose per request, and the
+on delete** preference; other clients choose per request, and the
 preference itself is `keep_wires_on_delete` in `app.set_preferences`.
 
 `schematic.align_symbols` and `schematic.distribute_symbols` move `symbols` along one

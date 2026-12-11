@@ -1297,7 +1297,7 @@ fn schematic_cleanup_preferences_share_the_menu_setting() {
     let heal = |h: &Harness<'_, PcbApp>| h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Auto-heal wires").accesskit_node().toggled();
     assert_eq!(heal(&h), Some(egui::accesskit::Toggled::True));
     assert_eq!(
-        h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Keep wires when deleting symbols").accesskit_node().toggled(),
+        h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Keep wires on delete").accesskit_node().toggled(),
         Some(egui::accesskit::Toggled::False),
         "the schematic page also offers the keep-wires choice, off by default"
     );
@@ -1335,7 +1335,7 @@ fn schematic_cleanup_preferences_share_the_menu_setting() {
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
 
-/// Keep wires when deleting symbols is a Schematic preference with a live target, off by
+/// Keep wires on delete is a Schematic preference with a live target, off by
 /// default. With it on, Delete leaves the deleted resistor's wire in place, ending where its pin
 /// was, and one Undo restores the resistor and its connection.
 #[test]

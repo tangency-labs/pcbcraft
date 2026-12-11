@@ -727,7 +727,7 @@ following wire through a net label or power symbol of another net is refused
 with a message instead of joining the two nets; reroute that wire first. With a
 symbol selected, **E** opens its expanded properties and **Delete** removes it
 with its wires. To replace a symbol without redrawing its wiring, turn on
-**Preferences → Schematic → Keep wires when deleting symbols**: Delete then
+**Preferences → Schematic → Keep wires on delete**: Delete then
 leaves each attached wire ending where its pin was, still connected at its other
 end, and wires that met on that pin stay joined. Wires you selected along with
 the symbol are still deleted, and one Undo restores the symbol and its
