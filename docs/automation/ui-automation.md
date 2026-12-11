@@ -307,7 +307,9 @@ key with `ui.handles` and keep it opaque. Fields include `width`,
 choices use `lock:locked` and `lock:unlocked`. Open `via_protection` before
 clicking a choice: `via_protection:board_default` or
 `via_protection:VALUE` with a [via protection](../pcb/via-protection.md)
-value such as `via_protection:filled_capped`. After changing the selection,
+value such as `via_protection:filled_capped`. Selected circular arcs add
+`arc_width` and `arc_layer`; open `arc_layer` before clicking
+`arc_layer:LAYER_ID` for a copper layer. After changing the selection,
 discover its handles again.
 
 In PCB Layout, **Analyze → Checks → Voltage Drop** is available through

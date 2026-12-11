@@ -112,7 +112,8 @@ arc contacts in the derived connectivity. It uses curved geometry and round
 end caps.
 
 The PCB Layout Track tool can route around arcs with Walkaround or Shove.
-Canvas picking and other canvas edits remain unavailable while any arc exists. Shared
+The canvas selects and edits existing arcs as described in
+[Editing circular tracks in PCB Layout](#editing-circular-tracks-in-pcb-layout). Shared
 [clearance queries](copper-clearance-query.md) and both DRC paths check arc
 spacing on common copper layers, track width, electrical shorts and spacing
 to straight Board Outline edges. When a current zone fill cannot be computed,
@@ -133,10 +134,62 @@ alongside locks, profiles, setup and via intent. Clearing the last arc
 omits the array and keeps the board header. The diagnostic single-document
 writer refuses arcs.
 
-Hit testing and snapping remain follow-up work. The screen approximation is
-used for drawing and never changes the saved geometry or drives connectivity;
-electrical checks use the saved geometry, and there is no flattening or
-polyline conversion in this contract.
+The screen approximation is used for drawing and box selection and never
+changes the saved geometry or drives connectivity; electrical checks use the
+saved geometry, and there is no flattening or polyline conversion in this
+contract.
+
+## Editing circular tracks in PCB Layout
+
+Part of [#779](https://github.com/tangency-labs/pcbcraft/issues/779). Existing
+arcs are selected and edited on the canvas through the same commands as MCP:
+
+- **Selection.** A click on an arc's copper selects it; the pick follows the
+  swept centerline at the arc's width, with the same minimum pick width as a
+  straight track, so a click inside the curve selects nothing. Shift adds and
+  Ctrl/Command toggles. A left-to-right window box selects arcs it fully
+  contains; a right-to-left crossing box selects arcs whose copper it touches.
+  Arcs follow the **Tracks** selection filter, take the selection tint and are
+  included by Select all, **U** (connected copper) and Shift+Space cycling.
+- **Move.** **M**, a held drag on an arc, and the arrow-key nudge move the
+  copper selection (arcs, straight tracks and vias, with any graphics or zones
+  selected alongside them) rigidly in one
+  `pcb.move_items` edit. On a board with arcs, an unselected track end on a
+  moved via does not follow, because contact-preserving moves cover straight
+  copper only.
+- **Rotate.** **R** and **Shift+R** (or Layout › Modify › Rotate) turn a
+  selection of arcs alone a quarter turn about the centre of their bounds in
+  one `pcb.transform_arc_tracks` edit.
+- **Delete and clipboard.** Delete, Copy, Cut, Paste and Duplicate use
+  `pcb.delete_items`, `pcb.copy`, `pcb.cut` and `pcb.paste`; each edit is one
+  undo step, and pasted arcs are selected.
+- **Snapping.** The Track tool, Place › Via and the ruler snap to an arc's two
+  ends and its centerline midpoint on the same terms as straight track ends.
+- **Properties.** One or more selected arcs show their count, layer and width.
+  Layer (any copper layer) and width are editable; each change replaces the
+  board's arc list through `pcb.set_arc_tracks` as one undo step. That storage
+  command does not run conductive validation, so run DRC after moving an arc to
+  another layer or widening it. A single arc also shows its radius, centre,
+  start, end, direction and length read-only: no command derives a new arc
+  from a changed radius or end point. The net is shown in the **Nets** row,
+  derived from connectivity. Named targets are `{scope}:arc_width`,
+  `{scope}:arc_layer` and `{scope}:arc_layer:{layer id}` under
+  `copper_properties:{view}:`.
+
+On a board with arcs, these canvas edits are refused because the engine
+cannot yet carry or reshape straight copper next to arcs:
+
+- moving, rotating or flipping footprints, alone or in a group, and the
+  footprint transform fields in Properties;
+- Drag Track (**D**) and pushing a held straight track with its neighbours
+  (a held straight track moves rigidly instead);
+- Flip of arcs, and Rotate of a selection that mixes arcs with straight
+  tracks or vias;
+- straight track width, via size, via net and copper lock edits in
+  Properties, which are shown read-only;
+- Place › Via, merging tracks, moving footprint reference text, and drawing
+  or editing graphics and zones, which the engine refuses with its
+  circular-copper message.
 
 ## Gerber export
 

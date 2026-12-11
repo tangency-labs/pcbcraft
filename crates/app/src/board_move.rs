@@ -108,6 +108,7 @@ fn subset(a: &BoardSelection, b: &BoardSelection) -> bool {
         && a.zones.is_subset(&b.zones)
         && a.tracks.is_subset(&b.tracks)
         && a.vias.is_subset(&b.vias)
+        && a.arcs.is_subset(&b.arcs)
 }
 /// A secondary press on this canvas cancels the group move. A press over another pane or on a
 /// floating card or window above the canvas is not handled here; each press is judged where it landed.
@@ -221,7 +222,9 @@ impl PcbApp {
 
     /// Start Move or a held drag for an explicit group before category-specific handlers can consume it.
     /// Cancel if input expires or the selection changes before pickup or while moving. A group whose
-    /// via holds an unselected track end is captured for the contact-preserving move.
+    /// via holds an unselected track end is captured for the contact-preserving move on a board
+    /// without circular arcs; on an arc board the group moves rigidly, and a group with footprints
+    /// is refused with a notice. Saved teardrops refuse every group move.
     pub(super) fn board_move_ready(&mut self, ctx: &Context, id: ViewId, enabled: bool) -> bool {
         let Some(project) = self.session.snapshot() else { return false };
         let Some(view) = self.views.view_mut(id) else { return false };
@@ -229,7 +232,7 @@ impl PcbApp {
             return false;
         }
         if let Some(board) = view.board.target.and_then(|target| project.board_view(target))
-            && let Err(error) = board.require_linear_copper()
+            && let Err(error) = crate::board_clipboard::require_no_teardrops(board)
         {
             view.board.movement = State::default();
             view.board.move_requested = false;
@@ -283,6 +286,11 @@ impl PcbApp {
         }
         let (Some(source), Some(target)) = (input, view.board.target) else { return false };
         let Some(board) = project.board_view(target) else { return false };
+        let linear = board.arc_tracks().is_empty();
+        if !linear && !items.footprints.is_empty() {
+            self.message = Some(crate::board_canvas::ARC_FOOTPRINT_NOTICE.into());
+            return false;
+        }
         let visible = crate::board_canvas::all_visible(board, &view.board, view.filters, &self.board_appearance);
         if !subset(&items, &visible) {
             return false;
@@ -295,11 +303,12 @@ impl PcbApp {
             .or_else(|| board.drawings().iter().find(|d| items.drawings.contains(&d.id)).and_then(|d| d.points.first().copied()))
             .or_else(|| board.tracks().iter().find(|t| items.tracks.contains(&t.id)).map(|t| t.start))
             .or_else(|| board.vias().iter().find(|v| items.vias.contains(&v.id)).map(|v| v.at))
+            .or_else(|| board.arc_tracks().iter().find(|a| items.arcs.contains(&a.id)).map(|a| a.start))
             .unwrap_or(Point { x_nm: 0, y_nm: 0 });
         // Decided once per pickup: a selected via holding an unselected track end moves through
         // the contact-preserving path, as the arrow nudge and a copper-only drag do.
         let anchors = crate::board_tracks::via_anchors(&items.vias, board.vias());
-        let preserve = crate::board_tracks::holds_track_end(&anchors, board.tracks(), &items.tracks);
+        let preserve = linear && crate::board_tracks::holds_track_end(&anchors, board.tracks(), &items.tracks);
         match MovePlan::new(project.clone(), target, items.clone()) {
             Ok(plan) => {
                 view.board.movement.draft = Some(Draft {
@@ -389,7 +398,7 @@ impl PcbApp {
         state.drawing.select_many(items.drawings);
         state.zones.zone = true;
         state.zones.select_many(items.zones);
-        state.tracks.selected = items.tracks.union(&items.vias).copied().collect();
+        state.tracks.selected = items.tracks.iter().chain(&items.vias).chain(&items.arcs).copied().collect();
         let _ = crate::board_canvas::show(
             ui,
             board,

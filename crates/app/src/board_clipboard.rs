@@ -73,21 +73,37 @@ pub(super) struct Options {
 /// Collect editing selections, never correspondence highlights. Unknown copper identities remain
 /// in the request so validation fails rather than silently omitting a stale selected object.
 pub(super) fn selection(state: &BoardState, project: &Project) -> BoardSelection {
-    selection_with_vias(state, state.target.and_then(|t| project.board_view(t)).into_iter().flat_map(|b| b.vias().iter().map(|v| v.id)))
+    match state.target.and_then(|t| project.board_view(t)) {
+        Some(board) => selection_in(state, board),
+        None => classify(state, |_| false, |_| false),
+    }
 }
-/// Classify copper IDs from the addressed view without granting highlights editing authority.
-pub(super) fn selection_with_vias(state: &BoardState, vias: impl IntoIterator<Item = Uuid>) -> BoardSelection {
-    let vias: BTreeSet<_> = vias.into_iter().collect();
-    BoardSelection {
+/// Classify the view's copper IDs as tracks, vias or circular arcs against the addressed board,
+/// without granting highlights editing authority. IDs that match no via or arc stay tracks.
+pub(super) fn selection_in(state: &BoardState, board: BoardView<'_>) -> BoardSelection {
+    let (vias, arcs) = (board.vias(), board.arc_tracks());
+    classify(state, |id| vias.binary_search_by_key(id, |v| v.id).is_ok(), |id| arcs.binary_search_by_key(id, |a| a.id).is_ok())
+}
+/// Split the view's copper selection with the given via and arc membership tests.
+fn classify(state: &BoardState, via: impl Fn(&Uuid) -> bool, arc: impl Fn(&Uuid) -> bool) -> BoardSelection {
+    let mut items = BoardSelection {
         footprints: state.selection.clone(),
         drawings: state.drawing.selection(),
         zones: state.zones.selection(),
-        tracks: state.tracks.selected.difference(&vias).copied().collect(),
-        vias: state.tracks.selected.intersection(&vias).copied().collect(),
-        arcs: BTreeSet::new(),
+        ..Default::default()
+    };
+    for id in &state.tracks.selected {
+        if via(id) {
+            items.vias.insert(*id);
+        } else if arc(id) {
+            items.arcs.insert(*id);
+        } else {
+            items.tracks.insert(*id);
+        }
     }
+    items
 }
-/// Whether any footprint, graphic, zone, track or via is selected for editing. Reads the view
+/// Whether any footprint, graphic, zone, track, arc or via is selected for editing. Reads the view
 /// state in place, so it is cheap enough to ask on every frame.
 pub(super) fn any_selected(state: &BoardState) -> bool {
     !state.selection.is_empty() || !state.tracks.selected.is_empty() || state.drawing.any_selected() || state.zones.any_selected()
@@ -137,6 +153,12 @@ pub(super) fn editable_straight_track<'a>(
     Ok(track)
 }
 
+/// Refuse canvas edits while saved teardrop intents exist; the engine cannot regenerate them
+/// after an edit. Circular arcs alone do not refuse clipboard, delete or selection commands.
+pub(super) fn require_no_teardrops(board: BoardView<'_>) -> Result<(), String> {
+    if board.teardrops().is_empty() { Ok(()) } else { Err(crate::board_canvas::TEARDROP_NOTICE.into()) }
+}
+
 /// A canvas tool or preview retains exclusive ownership of input and its source selection.
 pub(super) fn busy(state: &BoardState) -> bool {
     state.clipboard.active() || authored_tool(state)
@@ -173,19 +195,17 @@ impl PcbApp {
         }
     }
 
-    /// Canvas edits cannot operate on geometry that the canvas cannot pick or edit.
+    /// Canvas clipboard edits support straight and circular copper; only saved teardrop intents,
+    /// which the engine cannot yet regenerate, refuse them.
     fn require_canvas_clipboard_board(&self) -> Result<(), String> {
         let board = self.views.active.board.target.and_then(|target| self.session.project()?.board_view(target)).ok_or("No board is open.")?;
-        board.require_linear_copper()
+        require_no_teardrops(board)
     }
 
-    /// Reject canvas paste if the board or clipboard fragment contains unsupported copper geometry.
-    fn require_canvas_paste(&self, fragment: &BoardFragment) -> Result<(), String> {
-        self.require_canvas_clipboard_board()?;
-        if fragment.arc_count() != 0 {
-            return Err(pcbcraft_engine::board::arc::UNSUPPORTED.into());
-        }
-        Ok(())
+    /// Reject canvas paste only when the destination board itself refuses clipboard edits.
+    /// Fragments with circular arcs paste through the same engine command as straight copper.
+    fn require_canvas_paste(&self, _fragment: &BoardFragment) -> Result<(), String> {
+        self.require_canvas_clipboard_board()
     }
 
     /// Export only a valid physical selection, publishing OS text after successful atomic Cut.
@@ -478,7 +498,7 @@ impl PcbApp {
             selection: selected.footprints.clone(),
             ..Default::default()
         };
-        state.tracks.selected = selected.tracks.union(&selected.vias).copied().collect();
+        state.tracks.selected = selected.tracks.iter().chain(&selected.vias).chain(&selected.arcs).copied().collect();
         state.drawing.select_many(selected.drawings.clone());
         for layer in placement.options.layers.values() {
             state.hidden_layers.remove(&layer.to_string());
@@ -532,6 +552,7 @@ impl PcbApp {
         let drawings: BTreeSet<_> = before.drawings().iter().map(|d| d.id).collect();
         let tracks: BTreeSet<_> = before.tracks().iter().map(|t| t.id).collect();
         let vias: BTreeSet<_> = before.vias().iter().map(|v| v.id).collect();
+        let arcs: BTreeSet<_> = before.arc_tracks().iter().map(|a| a.id).collect();
         let o = &placement.options;
         self.session.apply(engine::PASTE, &json!({"board":target.board,"expected_revision":placement.source.revision,"text":placement.text,"x_nm":at.x_nm,"y_nm":at.y_nm,
             "reuse_components":o.reuse_components,"schematic_targets":o.schematic_targets,"layers":o.layers,"rotation":u16::from(o.items.quarter_turns)*90,
@@ -544,6 +565,7 @@ impl PcbApp {
             drawings: board.drawings().iter().map(|d| d.id).filter(|id| !drawings.contains(id)).collect(),
             tracks: board.tracks().iter().map(|t| t.id).filter(|id| !tracks.contains(id)).collect(),
             vias: board.vias().iter().map(|v| v.id).filter(|id| !vias.contains(id)).collect(),
+            arcs: board.arc_tracks().iter().map(|a| a.id).filter(|id| !arcs.contains(id)).collect(),
             ..Default::default()
         };
         if let Ok(mapping) = placement.fragment.layer_mapping(self.session.project().ok_or("Project unavailable.")?, &o.layers) {
@@ -564,7 +586,7 @@ impl PcbApp {
         self.views.active.board.zones.select_many(selected.zones);
         self.views.active.board.drawing.select_many(selected.drawings);
         let view = &mut self.views.active;
-        view.board.tracks.selected = selected.tracks.union(&selected.vias).copied().collect();
+        view.board.tracks.selected = selected.tracks.iter().chain(&selected.vias).chain(&selected.arcs).copied().collect();
         if !view.filters.include_locked
             && let Some(board) = view.board.target.and_then(|target| self.session.project()?.board_view(target))
         {
@@ -620,7 +642,7 @@ impl PcbApp {
     pub(super) fn select_all_board(&mut self) {
         let Some(project) = self.session.project() else { return };
         let Some(board) = self.views.active.board.target.and_then(|t| project.board_view(t)) else { return };
-        if let Err(error) = board.require_linear_copper() {
+        if let Err(error) = require_no_teardrops(board) {
             self.message = Some(error);
             return;
         }

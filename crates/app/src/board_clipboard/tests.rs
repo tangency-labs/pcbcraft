@@ -237,13 +237,12 @@ fn board_previews_cancel_without_partial_mutation() {
     }
 }
 
-/// Canvas handlers must not use the engine's arc support to edit geometry that the canvas cannot pick or edit.
+/// Canvas handlers carry circular arcs through the engine's mixed commands: Select all includes
+/// them, a mixed group move starts, Delete and an original-position paste are one undoable step
+/// each, and Copy publishes no edit.
 #[test]
-fn unsupported_arc_canvas_edits_preserve_revision_and_history() {
-    use pcbcraft_engine::board::{
-        arc::{SET_ARCS, UNSUPPORTED},
-        setup::LayerPurpose,
-    };
+fn arc_canvas_clipboard_edits_are_single_undoable_steps() {
+    use pcbcraft_engine::board::{arc::SET_ARCS, setup::LayerPurpose};
 
     let mut h = board();
     let app = h.state_mut();
@@ -261,8 +260,7 @@ fn unsupported_arc_canvas_edits_preserve_revision_and_history() {
             .unwrap();
     }
     let linear = app.session.snapshot().unwrap();
-    let drawings = BoardSelection { drawings: linear.board_view(target).unwrap().drawings().iter().map(|d| d.id).collect(), ..Default::default() };
-    let plain = BoardFragment::capture(&linear, &drawings, false).unwrap().to_text().unwrap();
+    let drawings: BTreeSet<_> = linear.board_view(target).unwrap().drawings().iter().map(|d| d.id).collect();
     let arc = Uuid::from_u128(1);
     app.session
         .apply(
@@ -275,76 +273,66 @@ fn unsupported_arc_canvas_edits_preserve_revision_and_history() {
         .unwrap();
     let curved = app.session.snapshot().unwrap();
     let external = BoardFragment::capture(&curved, &BoardSelection { arcs: [arc].into(), ..Default::default() }, false).unwrap().to_text().unwrap();
-    assert_eq!(serde_json::from_str::<serde_json::Value>(&external).unwrap()["format"], "pcbcraft-clipboard/14");
+    let ctx = Context::default();
 
-    let assert_refused = |app: &PcbApp, snapshot: &Arc<Project>, revision| {
-        assert_eq!(app.message.as_deref(), Some(UNSUPPORTED));
-        assert!(matches!(app.dialog, Dialog::None));
-        assert!(!app.views.active.board.clipboard.active());
-        assert!(!app.views.active.board.movement.active());
-        assert_eq!(app.session.revision(), revision);
-        assert!(Arc::ptr_eq(snapshot, &app.session.snapshot().unwrap()));
-        assert!(app.session.next_undo_is_authored());
-        assert!(app.session.available("edit.redo"));
-    };
-
-    app.session.apply("edit.undo", &serde_json::Value::Null).unwrap();
-    let before = app.session.snapshot().unwrap();
-    let revision = app.session.revision();
-    for special in [false, true] {
-        app.message = None;
-        app.receive_board_clipboard(external.clone(), special);
-        assert_refused(app, &before, revision);
-    }
-    app.message = None;
-    app.receive_prepared_board_clipboard(external, true);
-    assert_refused(app, &before, revision);
-
-    app.session.apply("edit.redo", &serde_json::Value::Null).unwrap();
-    assert_same_content(&curved, &app.session.snapshot().unwrap());
-    app.session.apply("project.rename", &json!({"name":"Redo sentinel"})).unwrap();
-    let renamed = app.session.snapshot().unwrap();
-    app.session.apply("edit.undo", &serde_json::Value::Null).unwrap();
-    let before = app.session.snapshot().unwrap();
-    let revision = app.session.revision();
-    app.select_board_items(BoardSelection::default());
     app.message = None;
     app.select_all_board();
-    assert!(selection(&app.views.active.board, &before).is_empty());
-    assert_refused(app, &before, revision);
+    assert_eq!(app.message, None);
+    let all = selection(&app.views.active.board, &curved);
+    assert_eq!(all.arcs, BTreeSet::from([arc]));
+    assert_eq!(all.drawings, drawings);
+    assert!(!all.footprints.is_empty());
 
-    // Seed the same valid mixed-move geometry a selection could retain across an edit.
-    app.select_board_items(drawings.clone());
-    assert_eq!(selection(&app.views.active.board, &before), drawings);
-    let ctx = Context::default();
-    for action in [Action::Copy, Action::Cut, Action::Duplicate, Action::Delete] {
-        app.message = None;
-        app.board_clipboard_action(&ctx, action);
-        assert_refused(app, &before, revision);
-    }
-    for special in [false, true] {
-        app.message = None;
-        app.receive_board_clipboard(plain.clone(), special);
-        assert_refused(app, &before, revision);
-    }
-    app.message = None;
-    app.receive_prepared_board_clipboard(plain, true);
-    assert_refused(app, &before, revision);
-    app.message = None;
+    // A group with a footprint is refused on an arc board, because its pads carry straight copper.
     app.views.active.board.move_requested = true;
     let id = app.views.active.id();
     assert!(!app.board_move_ready(&ctx, id, true));
-    assert!(!app.views.active.board.move_requested);
-    assert_refused(app, &before, revision);
+    assert_eq!(app.message.as_deref(), Some(crate::board_canvas::ARC_FOOTPRINT_NOTICE));
+    assert!(!app.views.active.board.movement.active());
 
-    // Exercise both authored history entries, not just the availability flags.
+    // Graphics and an arc form an ordinary rigid group move on an arc board.
+    let all = BoardSelection { drawings: drawings.clone(), arcs: BTreeSet::from([arc]), ..Default::default() };
+    app.select_board_items(all.clone());
+    app.message = None;
+    app.views.active.board.move_requested = true;
+    assert!(app.board_move_ready(&ctx, id, true));
+    assert_eq!(app.message, None);
+    assert!(app.views.active.board.movement.active());
+    app.views.active.board.movement = Default::default();
+
+    let revision = app.session.revision();
+    app.board_clipboard_action(&ctx, Action::Delete);
+    assert_eq!(app.message, None);
+    assert_eq!(app.session.revision(), revision + 1, "one edit removes graphics and the arc");
+    let after = app.session.project().unwrap().board_view(target).unwrap();
+    assert!(after.arc_tracks().is_empty() && after.drawings().is_empty());
+    app.session.apply("edit.undo", &serde_json::Value::Null).unwrap();
+    assert_same_content(&curved, &app.session.snapshot().unwrap());
+
+    app.select_board_items(all);
+    let revision = app.session.revision();
+    app.board_clipboard_action(&ctx, Action::Copy);
+    assert_eq!(app.message, None);
+    assert_eq!(app.session.revision(), revision, "Copy is not an edit");
+
+    // An arc fragment pastes at its original position onto a linear board as one step.
     app.session.apply("edit.undo", &serde_json::Value::Null).unwrap();
     assert_same_content(&linear, &app.session.snapshot().unwrap());
-    app.session.apply("edit.redo", &serde_json::Value::Null).unwrap();
-    assert_same_content(&curved, &app.session.snapshot().unwrap());
-    app.session.apply("edit.redo", &serde_json::Value::Null).unwrap();
-    assert_same_content(&renamed, &app.session.snapshot().unwrap());
-    assert!(!app.session.available("edit.redo"));
+    let revision = app.session.revision();
+    app.message = None;
+    app.receive_prepared_board_clipboard(external, true);
+    assert_eq!(app.message, None);
+    assert!(matches!(app.dialog, Dialog::None));
+    assert_eq!(app.session.revision(), revision + 1);
+    let pasted = app.session.project().unwrap().board_view(target).unwrap().arc_tracks().to_vec();
+    let [copy] = pasted.as_slice() else { panic!("expected one pasted arc, got {pasted:?}") };
+    assert_eq!(
+        (copy.start, copy.end, copy.center),
+        (Point { x_nm: 5_000_000, y_nm: 0 }, Point { x_nm: 0, y_nm: 5_000_000 }, Point { x_nm: 0, y_nm: 0 })
+    );
+    assert_eq!(selection(&app.views.active.board, &app.session.snapshot().unwrap()).arcs, BTreeSet::from([copy.id]), "the pasted arc is selected");
+    app.session.apply("edit.undo", &serde_json::Value::Null).unwrap();
+    assert_same_content(&linear, &app.session.snapshot().unwrap());
 }
 
 /// A live view action exposes the exact selected track without altering the project. A hidden

@@ -213,9 +213,9 @@ fn routable_connected<'a>(definition: &str, pitch_nm: i64, terminals: &[&str]) -
     h
 }
 
-/// Curved copper and straight tracks remain visible with the circular-copper notice.
+/// Curved copper and straight tracks are painted natively, without a canvas-wide refusal notice.
 #[test]
-fn circular_copper_paints_native_tracks_and_keeps_editing_guarded() {
+fn circular_copper_paints_native_tracks() {
     let mut h = routable();
     let top = layer_named(&h, "Top");
     let revision = h.state().session.revision();
@@ -234,7 +234,7 @@ fn circular_copper_paints_native_tracks_and_keeps_editing_guarded() {
     assert_eq!(h.state().message, None);
     let bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     h.run();
-    assert!(h.query_all_by_label(crate::board_canvas::ARC_CANVAS_NOTICE).next().is_some());
+    h.get_by_label("PCB canvas");
     let arc_start = at(&h, Point { x_nm: 5_000_000, y_nm: 0 });
     let arc_end = at(&h, Point { x_nm: 0, y_nm: 5_000_000 });
     let arc_visible = |h: &Harness<'_, PcbApp>| {
@@ -416,7 +416,7 @@ fn teardrop_copper_explains_how_to_resume_board_editing() {
     h.get_by_label("PCB canvas");
 }
 
-/// Browser selection remains view-local on arc-bearing boards while canvas picking is disabled.
+/// Browser selection remains view-local on arc-bearing boards and edits nothing.
 #[test]
 fn circular_copper_keeps_browser_footprint_picks_available() {
     for theme in [ThemeChoice::Dark, ThemeChoice::Light] {
@@ -438,7 +438,6 @@ fn circular_copper_keeps_browser_footprint_picks_available() {
         for (label, footprint) in ["Footprint R1  R", "Footprint R2  R"].into_iter().zip(footprints) {
             click(&mut h, label);
             assert_eq!(h.state().views.active.board.selection, BTreeSet::from([footprint]));
-            assert!(h.query_all_by_label(crate::board_canvas::ARC_CANVAS_NOTICE).next().is_some());
             assert_eq!(h.state().session.revision(), revision);
             assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
         }
@@ -491,7 +490,6 @@ fn arc_board_measure_does_not_replay_delete(zone: bool) {
         "center":{"x_nm":0,"y_nm":0},"start":{"x_nm":5000000,"y_nm":0},"end":{"x_nm":0,"y_nm":5000000},"direction":"clockwise"}],"expected_revision":revision}));
     assert_eq!(h.state().message, None);
     h.run();
-    assert!(h.query_all_by_label(crate::board_canvas::ARC_CANVAS_NOTICE).next().is_some());
     h.key_press(Key::Delete);
     h.run();
     assert!(h.state().views.active.board.measure.tool);
@@ -1301,9 +1299,10 @@ fn overlap_cycle_selects_via_inside_footprint_envelope() {
     assert_eq!(h.state().session.revision(), revision + 1);
 }
 
-/// An unsupported-copper frame discards a queued Delete instead of replaying it once arcs are removed.
+/// A Delete queued while another gesture owned input removes the selected straight track and
+/// circular arc together through `pcb.delete_items` on an arc board; one undo restores both.
 #[test]
-fn unsupported_copper_discards_pending_track_delete() {
+fn queued_delete_on_an_arc_board_removes_tracks_and_arcs_in_one_step() {
     let mut h = routable();
     let top = layer_named(&h, "Top");
     let board = h.state().session.project().unwrap().board_target().unwrap().board;
@@ -1313,25 +1312,26 @@ fn unsupported_copper_discards_pending_track_delete() {
         &json!({"layer":top,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":2_540_000},{"x_nm":7_620_000,"y_nm":2_540_000}],"expected_revision":revision}),
     );
     let id = tracks(&h)[0].id;
+    let arc = Uuid::from_u128(1);
     let revision = h.state().session.revision();
     h.state_mut().run(pcbcraft_engine::board::arc::SET_ARCS, &json!({"board":board,"arcs":[{
-        "id":"00000000-0000-0000-0000-000000000001","layer":top,"width_nm":250000,
+        "id":arc,"layer":top,"width_nm":250000,
         "center":{"x_nm":0,"y_nm":0},"start":{"x_nm":5000000,"y_nm":0},"end":{"x_nm":0,"y_nm":5000000},"direction":"clockwise"}],"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
     h.run();
-    assert!(h.query_all_by_label(crate::board_canvas::ARC_CANVAS_NOTICE).next().is_some());
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
     let state = &mut h.state_mut().views.active.board.tracks;
-    state.selected.insert(id);
+    state.selected = BTreeSet::from([id, arc]);
     state.delete_requested = true; // Already queued by input dispatch, before canvas interaction.
     h.run();
+    assert_eq!(h.state().message, None);
     assert!(!h.state().views.active.board.tracks.delete_requested);
-    assert_eq!(tracks(&h)[0].id, id);
-
-    let revision = h.state().session.revision();
-    h.state_mut().run(pcbcraft_engine::board::arc::SET_ARCS, &json!({"board":board,"arcs":[],"expected_revision":revision}));
-    h.state_mut().views.active.board.tracks.selected.insert(id);
-    h.run();
+    assert_eq!(h.state().session.revision(), revision + 1, "one edit removes both");
+    assert!(tracks(&h).is_empty());
     assert!(h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().is_empty());
-    assert_eq!(tracks(&h)[0].id, id);
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
 /// The route tool is only available on visible copper: X does nothing on Board Outline, and hiding
@@ -1361,7 +1361,7 @@ pub(super) fn vias(h: &Harness<'_, PcbApp>) -> Vec<pcbcraft_engine::board::track
 }
 
 /// The copper layer ID with this name.
-fn layer_named(h: &Harness<'_, PcbApp>, name: &str) -> String {
+pub(super) fn layer_named(h: &Harness<'_, PcbApp>, name: &str) -> String {
     let project = h.state().session.project().unwrap();
     let board = project.boards().next().unwrap();
     board.layers().into_iter().find(|layer| layer.name == name).unwrap().id.to_string()

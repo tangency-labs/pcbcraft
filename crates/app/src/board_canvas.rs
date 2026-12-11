@@ -17,7 +17,14 @@ use pcbcraft_engine::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) const ARC_CANVAS_NOTICE: &str = "Circular tracks are fixed while routing. Canvas selection and other edits are unavailable.";
+/// Footprint transforms carry attached straight track ends, which the engine cannot yet do on a
+/// board with circular tracks; the canvas refuses the gesture before it starts a preview.
+pub(super) const ARC_FOOTPRINT_NOTICE: &str =
+    "Footprints can't be moved, rotated or flipped on a board with circular tracks yet. Arcs, tracks and vias can still be moved.";
+/// Pushing a straight track while its neighbours stretch reshapes linear copper only.
+pub(super) const ARC_DRAG_NOTICE: &str = "Drag Track isn't available on a board with circular tracks yet. Press M to move the selection instead.";
+/// Saved teardrop intents block canvas edits until they are removed.
+pub(super) const TEARDROP_NOTICE: &str = "Remove the saved teardrop intents with pcb.edit_teardrops to resume board editing.";
 
 /// A local transform draft retains its originating input authority until completion or cancellation.
 #[derive(Clone, Debug)]
@@ -232,8 +239,9 @@ fn paint_reference_location(
 /// layer changes display priority for spanning lands without rebinding any geometry.
 /// Selection filters suppress picking and transform shortcuts, without hiding rendered geometry.
 /// Net highlighting shares derived connectivity keyed to the view's board/revision authority.
-/// Circular copper admits the Track tool through its validated route job, while other
-/// canvas gestures keep their ordinary circular-copper refusal.
+/// Circular arcs are picked, box-selected, moved, rotated and deleted like other copper. On a
+/// board with arcs, footprint transforms and Drag Track are refused with a notice, because the
+/// engine cannot yet carry or reshape straight copper there; saved teardrops refuse all editing.
 /// Pad presses cannot start footprint/track drags; captured reference moves retain their
 /// ordinary source, enabled-input and focus checks while crossing pad copper.
 /// Eligible pad presses take priority over owner/track picks, and idle Shift+Space cycles
@@ -264,26 +272,23 @@ pub(super) fn show(
     outline_preview: Option<&crate::board_outline_corners::CanvasPreview<'_>>,
 ) -> Interaction {
     let circular = !project.arc_tracks().is_empty();
-    if let Err(error) = project.require_linear_copper() {
+    if !project.teardrops().is_empty() {
         // A Delete pressed while the ruler owns input must not act once linear copper returns.
         state.zones.delete_requested = false;
         state.drawing.delete_requested = false;
-        if !project.teardrops().is_empty() {
-            state.tracks.take_key_requests();
+        state.tracks.take_key_requests();
+        if let Err(error) = project.require_linear_copper() {
             ui.label(error);
-            ui.label("Remove the saved teardrop intents with pcb.edit_teardrops to resume board editing.");
-            return Interaction::default();
         }
-        ui.label(ARC_CANVAS_NOTICE);
+        ui.label(TEARDROP_NOTICE);
+        return Interaction::default();
     }
     let idle = !crate::board_clipboard::busy(state);
     let rect = ui.available_rect_before_wrap();
     let response = ui.allocate_rect(rect, Sense::CLICK | Sense::DRAG);
     let popup_open = egui::Popup::is_any_open(ui.ctx());
-    let enabled = owner_enabled && !circular && !popup_open;
+    let enabled = owner_enabled && !popup_open;
     let route_menu_open = state.tracks.tool && response.context_menu_opened();
-    let arc_route_enabled =
-        circular && state.tracks.tool && owner_enabled && !state.clipboard.active() && state.placement.is_none() && (!popup_open || route_menu_open);
     let routed = enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
     if routed.is_some() || secondary_pressed_here(&response) {
         state.context_menu_allowed = idle;
@@ -499,7 +504,7 @@ pub(super) fn show(
         state.active_layer.as_deref(),
         &state.hidden_layers,
         source,
-        (enabled || !circular && owner_enabled && route_menu_open || arc_route_enabled)
+        (enabled || owner_enabled && route_menu_open)
             && state.draft.is_none()
             && state.box_drag.is_none()
             && !footprint_drag
@@ -599,6 +604,20 @@ pub(super) fn show(
     if cancelled {
         state.draft = None;
     }
+    // Selected circular arcs turn in place through the engine's exact quarter-turn transform when
+    // no footprint is selected; a mixed copper selection or Flip is refused with a notice.
+    let arc_turn = (enabled && !cancelled && !lost_focus && state.draft.is_none() && state.selection.is_empty() && (rotating || flipping))
+        .then(|| source.and_then(|source| crate::board_tracks::arc_turn(project, &state.tracks.selected, rotation, flipping, source)))
+        .flatten();
+    let (rotating, flipping) = if let Some(turn) = arc_turn {
+        match turn {
+            Ok(command) => out.track_edit = Some(command),
+            Err(error) => out.error = source.map(|source| (source, error.to_owned())),
+        }
+        (false, false)
+    } else {
+        (rotating, flipping)
+    };
     let box_with_secondary = !navigation.right_drag_pan && response.drag_started_by(PointerButton::Secondary);
     if enabled
         && !lost_focus
@@ -616,7 +635,7 @@ pub(super) fn show(
         state.box_drag = Some(BoxDrag {
             source,
             start,
-            base: crate::board_clipboard::selection_with_vias(state, project.vias().iter().map(|v| v.id)),
+            base: crate::board_clipboard::selection_in(state, project),
             add: modifiers.shift,
             toggle: modifiers.ctrl || modifiers.command,
             button: if box_with_secondary { PointerButton::Secondary } else { PointerButton::Primary },
@@ -641,7 +660,7 @@ pub(super) fn show(
             let group = if let Some(press) = drag_origin
                 && picked.is_some_and(|footprint| state.selection.contains(&footprint.id))
             {
-                let items = crate::board_clipboard::selection_with_vias(state, project.vias().iter().map(|v| v.id));
+                let items = crate::board_clipboard::selection_in(state, project);
                 (items.len() > 1).then_some((press, items))
             } else {
                 None
@@ -649,6 +668,10 @@ pub(super) fn show(
             if let Some((press, items)) = group {
                 state.movement.request_drag(source, camera.snap(press, rect), items);
                 ui.ctx().request_repaint();
+            } else if let Some(footprint) = picked.filter(|_| circular) {
+                // Footprint transforms carry straight track ends, which the engine refuses on arc boards.
+                out.selection = Some(BTreeSet::from([footprint.id.clone()]));
+                out.error = Some((source, ARC_FOOTPRINT_NOTICE.to_owned()));
             } else if let Some(footprint) = picked {
                 state.drawing.select(None);
                 out.selection = Some(BTreeSet::from([footprint.id.clone()]));
@@ -707,7 +730,7 @@ pub(super) fn show(
                 }
             }
             if extend_selection {
-                let mut items = crate::board_clipboard::selection_with_vias(state, project.vias().iter().map(|v| v.id));
+                let mut items = crate::board_clipboard::selection_in(state, project);
                 items.footprints = selection;
                 out.items = Some(items);
             } else {
@@ -1037,7 +1060,7 @@ pub(super) fn show(
         board::empty(&p, rect);
     }
     out.placement = place_group(ui, &response, project, camera, state, source, appearance, placement_enabled, visible, color, rotation);
-    if let Some(source) = source.filter(|_| !circular && idle && state.context_menu_allowed && !crate::board_clipboard::busy(state)) {
+    if let Some(source) = source.filter(|_| idle && state.context_menu_allowed && !crate::board_clipboard::busy(state)) {
         if let Some(pointer) = routed.or_else(|| response.secondary_clicked().then(|| response.interact_pointer_pos()).flatten()) {
             state.vertex_menu = {
                 [(&state.zones, filters.zones), (&state.drawing, filters.graphics)]
@@ -1138,7 +1161,7 @@ pub(super) fn show(
     if state.draft.is_some() || state.placement.is_some() || state.reference_drag.is_some() {
         response.on_hover_cursor(egui::CursorIcon::Grabbing);
     }
-    if circular { Interaction { track_edit: out.track_edit, error: out.error, ..Interaction::default() } } else { out }
+    out
 }
 
 /// At overview scales, draw ordinary references as atlas text at their ink's
@@ -1397,7 +1420,7 @@ fn excluded_in_box(
     let row = |selectable, key| if selectable { "include_locked" } else { key };
     [
         (!hits.footprints.is_empty(), row(filters.footprints, "footprints")),
-        (!hits.tracks.is_empty(), row(filters.tracks, "tracks")),
+        (!hits.tracks.is_empty() || !hits.arcs.is_empty(), row(filters.tracks, "tracks")),
         (!hits.vias.is_empty(), row(filters.vias, "vias")),
         (!hits.zones.is_empty(), "zones"),
         (!hits.drawings.is_empty(), "graphics"),
@@ -1595,6 +1618,8 @@ fn cycle_selection(
         let mut items = BoardSelection::default();
         if project.vias().binary_search_by_key(&id, |via| via.id).is_ok() {
             items.vias.insert(id);
+        } else if project.arc_tracks().binary_search_by_key(&id, |arc| arc.id).is_ok() {
+            items.arcs.insert(id);
         } else {
             items.tracks.insert(id);
         }
@@ -1619,7 +1644,7 @@ fn cycle_selection(
     if choices.len() < 2 {
         return None;
     }
-    let current = crate::board_clipboard::selection_with_vias(state, project.vias().iter().map(|via| via.id));
+    let current = crate::board_clipboard::selection_in(state, project);
     let selected = choices.iter().position(|choice| match choice {
         Pick::Pad(pad) => matches!(inspection, [Source::Pad(target)] if target.board==project.target && target.pad==*pad),
         Pick::Item(items) => *items == current,
@@ -2289,7 +2314,7 @@ fn segment_in_box(a: egui::Pos2, b: egui::Pos2, window: egui::Rect) -> bool {
     true
 }
 
-/// Copper, zone and graphic marquee hits follow physical strokes and via circles, respecting hidden layers
+/// Copper, zone and graphic marquee hits follow physical strokes (sampled along circular arcs) and via circles, respecting hidden layers
 /// and category filters. A containment box requires the complete object; crossing needs one contact.
 #[allow(clippy::too_many_arguments)]
 fn geometry_for_box(
@@ -2335,6 +2360,13 @@ fn geometry_for_box(
         .filter(|t| stroke(vec![camera.screen(t.start, rect), camera.screen(t.end, rect)], false, radius(t.width_nm)))
         .map(|t| t.id)
         .collect();
+    let arcs = project
+        .arc_tracks()
+        .iter()
+        .filter(|a| filters.tracks && !state.hidden_layers.contains(&a.layer.to_string()))
+        .filter(|a| crate::board_tracks::arc_screen_points(a, camera, rect).is_some_and(|points| stroke(points, false, radius(a.width_nm))))
+        .map(|a| a.id)
+        .collect();
     let zones = project
         .zones()
         .iter()
@@ -2362,7 +2394,7 @@ fn geometry_for_box(
         })
         .map(|v| v.id)
         .collect();
-    BoardSelection { drawings, zones, tracks, vias, ..Default::default() }
+    BoardSelection { drawings, zones, tracks, vias, arcs, ..Default::default() }
 }
 
 /// Select every visible supported physical object through the same geometry/category policy as

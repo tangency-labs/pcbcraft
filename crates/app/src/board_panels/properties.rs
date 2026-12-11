@@ -88,6 +88,8 @@ pub(super) enum CopperAction {
 /// Committed numeric fields take priority over a simultaneous net-chooser request.
 /// Mixed track widths show the first width and set all of them; vias
 /// of different sizes show "Mixed" and stay read-only, since each via field sends both sizes.
+/// Selected circular arcs come first through [`arc_properties`]. On a board with circular arcs
+/// the straight track and via controls are read-only, because the engine refuses their edits there.
 pub(super) fn copper_properties(
     ui: &mut Ui,
     target: pcbcraft_engine::board::view::BoardView<'_>,
@@ -100,6 +102,7 @@ pub(super) fn copper_properties(
     use pcbcraft_engine::board::track::{MAX_VIA_DIAMETER_NM, MAX_WIDTH_NM, MIN_VIA_DRILL_NM, MIN_WIDTH_NM};
     let tracks: Vec<_> = target.tracks().iter().filter(|track| selected.contains(&track.id)).collect();
     let vias: Vec<_> = target.vias().iter().filter(|via| selected.contains(&via.id)).collect();
+    let arcs: Vec<_> = target.arc_tracks().iter().filter(|arc| selected.contains(&arc.id)).collect();
     // The whole selection: a draft typed for some tracks never applies to a grown selection.
     let salt = (view, selected);
     let selection = egui::Id::unique((target.target, selected)).value();
@@ -107,6 +110,19 @@ pub(super) fn copper_properties(
     let mut edit = None;
     property(ui, "Selected tracks", &tracks.len().to_string());
     property(ui, "Selected vias", &vias.len().to_string());
+    if !arcs.is_empty() {
+        property(ui, "Selected arcs", &arcs.len().to_string());
+        if let Some(params) = arc_properties(ui, target, &arcs, unit, salt, &handle, revision) {
+            return Some(CopperAction::Command(pcbcraft_engine::board::arc::SET_ARCS, params));
+        }
+    }
+    if tracks.is_empty() && vias.is_empty() {
+        return None;
+    }
+    if !target.arc_tracks().is_empty() {
+        property(ui, "Tracks and vias", "Read-only on a board with circular tracks");
+        ui.disable();
+    }
     let any_locked = tracks.iter().any(|track| track.locked) || vias.iter().any(|via| via.locked);
     let all_locked = tracks.iter().all(|track| track.locked) && vias.iter().all(|via| via.locked);
     let mut lock = if all_locked {
@@ -249,6 +265,92 @@ pub(super) fn copper_properties(
         ui.end_row();
     }
     edit.map(|(command, params)| CopperAction::Command(command, params))
+}
+
+/// Show the selected circular arcs. Layer (a copper layer choice) and width are editable and
+/// return the board's complete arc list with the change applied to every selected arc, for one
+/// revision-checked `pcb.set_arc_tracks` edit. A mixed layer or width shows "Mixed" or the first
+/// width; choosing or entering a value sets it on all of them. One arc also shows its radius,
+/// center, ends, direction and length read-only: no command derives a new arc from a changed
+/// radius or end. Publishes `{handle}:arc_layer`, `{handle}:arc_layer:{layer id}` per copper
+/// layer and `{handle}:arc_width`. The caller adds the board and revision.
+fn arc_properties(
+    ui: &mut Ui,
+    target: pcbcraft_engine::board::view::BoardView<'_>,
+    arcs: &[&pcbcraft_engine::board::arc::ArcTrack],
+    unit: units::Unit,
+    salt: impl std::hash::Hash + std::fmt::Debug + Copy,
+    handle: &str,
+    revision: u64,
+) -> Option<serde_json::Value> {
+    use pcbcraft_engine::board::{
+        arc::{Direction, geometry::ArcGeometry},
+        setup::LayerPurpose,
+        track::{MAX_WIDTH_NM, MIN_WIDTH_NM},
+    };
+    let first = arcs.first()?;
+    let layers = target.layers();
+    let mixed_layer = arcs.iter().any(|arc| arc.layer != first.layer);
+    let current = if mixed_layer {
+        "Mixed".to_owned()
+    } else {
+        layers.iter().find(|layer| layer.id == first.layer).map_or_else(|| first.layer.to_string(), |layer| layer_name(layer, &layers).to_owned())
+    };
+    let mut layer = None;
+    ui.label("Arc layer");
+    let response = pcbcraft_chrome::controls::Choice::from_id_salt(("arc_layer", salt)).selected_text(current).show_ui(ui, |ui| {
+        for record in layers.iter().filter(|record| record.purpose == LayerPurpose::Copper) {
+            let option = ui.selectable_label(!mixed_layer && record.id == first.layer, layer_name(record, &layers));
+            automation::publish(ui, &option, format!("{handle}:arc_layer:{}", record.id));
+            if option.clicked() && (mixed_layer || record.id != first.layer) {
+                layer = Some(record.id);
+            }
+        }
+    });
+    response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), "Arc layer"));
+    automation::publish(ui, &response.response, format!("{handle}:arc_layer"));
+    ui.end_row();
+    ui.label("Arc width");
+    let mixed_width = arcs.iter().any(|arc| arc.width_nm != first.width_nm);
+    let width = committed_length(
+        ui,
+        ("Selected arc width", salt, Some(&format!("{handle}:arc_width"))),
+        first.width_nm,
+        MIN_WIDTH_NM..=MAX_WIDTH_NM,
+        unit,
+        revision,
+        mixed_width,
+    );
+    ui.end_row();
+    if let [arc] = arcs
+        && let Ok(geometry) = ArcGeometry::from_track(arc)
+    {
+        let point = |at: pcbcraft_engine::schematic::Point| format!("{}, {}", units::label(at.x_nm, unit), units::label(at.y_nm, unit));
+        property(ui, "Radius", &units::label(geometry.radius().round() as i64, unit));
+        property(ui, "Center", &point(arc.center));
+        property(ui, "Start", &point(arc.start));
+        property(ui, "End", &point(arc.end));
+        property(ui, "Direction", if arc.direction == Direction::Clockwise { "Clockwise" } else { "Counterclockwise" });
+        if let Some(length) = arc.length_nm() {
+            property(ui, "Length", &units::label(length, unit));
+        }
+    }
+    if layer.is_none() && width.is_none() {
+        return None;
+    }
+    let next: Vec<_> = target
+        .arc_tracks()
+        .iter()
+        .map(|arc| {
+            let mut arc = arc.clone();
+            if arcs.iter().any(|selected| selected.id == arc.id) {
+                arc.layer = layer.unwrap_or(arc.layer);
+                arc.width_nm = width.unwrap_or(arc.width_nm);
+            }
+            arc
+        })
+        .collect();
+    Some(serde_json::json!({ "arcs": next }))
 }
 
 /// Choose the protection of the selected vias: the board default or one IPC-4761 based value.

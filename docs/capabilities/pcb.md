@@ -304,8 +304,11 @@ connectivity, ratsnest, via inspection, clearance, DRC, zone refill and
 [native Gerber fabrication export](../pcb/circular-copper-records.md#gerber-export).
 PCB Layout lets the Track tool route on boards with circular copper.
 Walkaround and Shove treat arcs as fixed obstacles through the same route
-planner and validated track edit available to MCP. Canvas picking and
-other straight-only edits still refuse boards containing arcs.
+planner and validated track edit available to MCP. The canvas
+[selects and edits existing arcs](../pcb/circular-copper-records.md#editing-circular-tracks-in-pcb-layout):
+click and box selection, move, rotate, delete, clipboard, snapping and
+width/layer in Properties. Footprint transforms, Drag Track and other
+straight-only edits still refuse boards containing arcs.
 [Straight via teardrop intents](../pcb/teardrop-records.md) use a shared
 revision-checked add/remove command with dry-run, per-site rule reports, one
 undo step and native save/reopen. Shared native track and via edits regenerate or
