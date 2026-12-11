@@ -31826,37 +31826,6 @@
                 "if": {
                   "properties": {
                     "operation": {
-                      "const": "set_simulation_parameters"
-                    }
-                  },
-                  "required": [
-                    "operation"
-                  ]
-                },
-                "then": {
-                  "properties": {
-                    "parameters": {
-                      "additionalProperties": {
-                        "maxLength": 64,
-                        "minLength": 1,
-                        "type": "string"
-                      },
-                      "maxProperties": 128,
-                      "propertyNames": {
-                        "pattern": "^[A-Za-z][A-Za-z0-9_]{0,31}$"
-                      },
-                      "type": "object"
-                    }
-                  },
-                  "required": [
-                    "parameters"
-                  ]
-                }
-              },
-              {
-                "if": {
-                  "properties": {
-                    "operation": {
                       "const": "set_footprint_pad_groups"
                     }
                   },
