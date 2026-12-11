@@ -565,6 +565,10 @@ pub enum Action {
         stroke_nm: i64,
         #[serde(default = "courtyard::default_replace_existing")]
         replace_existing: bool,
+        /// When replaced outlines carry different height bands, give the new outline none
+        /// instead of refusing; a single shared band is always kept.
+        #[serde(default)]
+        discard_height_bands: bool,
     },
     Undo,
     Redo,
@@ -1691,12 +1695,13 @@ impl Session {
                         }
                         next.mechanical_slots = mechanical_slots;
                     }
-                    Action::GenerateCourtyard { clearance_nm, source, stroke_nm, replace_existing } => {
+                    Action::GenerateCourtyard { clearance_nm, source, stroke_nm, replace_existing, discard_height_bands } => {
                         if next.kind != Kind::Footprint {
                             return Err("Courtyard generation is only available for footprint definitions.".into());
                         }
-                        let primitive = courtyard::generate(&next, clearance_nm, source, stroke_nm)?;
+                        let mut primitive = courtyard::generate(&next, clearance_nm, source, stroke_nm)?;
                         if replace_existing {
+                            courtyard::apply_replaced_height_bounds(&next, &mut primitive, discard_height_bands)?;
                             next.objects.retain(|_, existing| !courtyard::is_courtyard_primitive(existing));
                         }
                         next.objects.insert(cursor, primitive);

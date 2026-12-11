@@ -44,6 +44,10 @@ pub(crate) struct CourtyardDraft {
     stroke: String,
     replace_existing: bool,
     has_existing: bool,
+    /// Distinct height bounds of the existing courtyard outlines, in object order.
+    existing_bands: Vec<courtyard::HeightBounds>,
+    /// The user chose to replace outlines with different height bands by one with no band.
+    discard_height_bands: bool,
     error: Option<String>,
     preview_cache: Option<(PreviewCacheKey, Result<String, String>)>,
 }
@@ -60,6 +64,7 @@ impl CourtyardDraft {
     pub(super) fn new(document: u64, view: crate::ViewId, doc: &Document) -> Self {
         let item = doc.session.snapshot();
         let has_existing = item.objects.values().any(courtyard::is_courtyard_primitive);
+        let existing_bands = courtyard::existing_height_bounds(&item);
         Self {
             document,
             view,
@@ -68,7 +73,9 @@ impl CourtyardDraft {
             clearance: format_mm(courtyard::DEFAULT_CLEARANCE_NM),
             stroke: format_mm(courtyard::DEFAULT_STROKE_NM),
             replace_existing: true,
+            discard_height_bands: false,
             has_existing,
+            existing_bands,
             error: None,
             preview_cache: None,
         }
@@ -87,7 +94,29 @@ impl CourtyardDraft {
         }
         let stroke_nm = units::parse_length(&self.stroke, units::Unit::Mm).map_err(|e| format!("Stroke (mm): {e}"))?;
         courtyard::validate_stroke(stroke_nm)?;
-        Ok(Action::GenerateCourtyard { clearance_nm, source, stroke_nm, replace_existing: self.replace_existing })
+        Ok(Action::GenerateCourtyard {
+            clearance_nm,
+            source,
+            stroke_nm,
+            replace_existing: self.replace_existing,
+            discard_height_bands: self.discard_height_bands,
+        })
+    }
+
+    /// Whether replacing would lose authored height bands that differ between outlines, so
+    /// Generate waits until the user chooses to replace them without a band.
+    pub(super) fn bands_need_choice(&self) -> bool {
+        self.has_existing && self.replace_existing && self.existing_bands.len() > 1
+    }
+
+    /// Re-read the existing courtyard outlines after the footprint changed under the dialog.
+    fn refresh_existing(&mut self, item: &Item) {
+        self.has_existing = item.objects.values().any(courtyard::is_courtyard_primitive);
+        let bands = courtyard::existing_height_bounds(item);
+        if bands != self.existing_bands {
+            self.discard_height_bands = false;
+        }
+        self.existing_bands = bands;
     }
 
     /// Compute a live human-readable size summary from the current form values without mutating
@@ -538,6 +567,31 @@ impl PcbApp {
                 if draft.replace_existing != prev_replace {
                     draft.error = None;
                 }
+                if draft.replace_existing {
+                    match draft.existing_bands.as_slice() {
+                        [] | [(None, None)] => {}
+                        [bounds] => {
+                            ui.label(shell::dim(format!("The new outline keeps the height band {}.", courtyard::describe_height_bounds(*bounds))));
+                        }
+                        several => {
+                            let listed: Vec<_> = several.iter().map(|bounds| courtyard::describe_height_bounds(*bounds)).collect();
+                            ui.label(shell::error(format!(
+                                "The existing outlines have different height bands ({}). One new outline cannot keep them all.",
+                                listed.join("; ")
+                            )));
+                            let prev_discard = draft.discard_height_bands;
+                            controls::named_checkbox(
+                                ui,
+                                &mut draft.discard_height_bands,
+                                "Replace without a height band",
+                                format!("{scope}:discard_bands"),
+                            );
+                            if draft.discard_height_bands != prev_discard {
+                                draft.error = None;
+                            }
+                        }
+                    }
+                }
             }
             let preview = self.library_editors.documents.get(&draft.document).map(|doc| draft.cached_preview(doc));
             match (&draft.error, &preview) {
@@ -561,18 +615,23 @@ impl PcbApp {
                 (None, None) => {}
             }
             ui.horizontal(|ui| {
-                apply |= controls::named_button(ui, true, "Generate", format!("{scope}:generate")).clicked();
+                let ready = !draft.bands_need_choice() || draft.discard_height_bands;
+                apply |= controls::named_button(ui, ready, "Generate", format!("{scope}:generate")).clicked();
                 cancel = controls::named_button(ui, true, "Cancel", draft.dismiss_target()).clicked();
             });
         });
-        if apply {
+        if apply && draft.bands_need_choice() && !draft.discard_height_bands {
+            // Enter in a text field also applies; it must not bypass the height band choice.
+            draft.error = Some("Choose Replace without a height band, or give the outlines the same band first.".into());
+            self.dialog = Dialog::LibraryCourtyard(draft);
+        } else if apply {
             let result = draft.parse_action().and_then(|action| self.apply_library_pane_edit(draft.view, draft.document, draft.revision, action));
             if let Err(error) = result {
                 if let Some(doc) = self.library_editors.documents.get(&draft.document)
                     && doc.session.revision() != draft.revision
                 {
                     draft.revision = doc.session.revision();
-                    draft.has_existing = doc.session.snapshot().objects.values().any(courtyard::is_courtyard_primitive);
+                    draft.refresh_existing(&doc.session.snapshot());
                     draft.error = Some("The footprint changed; check the preview and press Generate again.".into());
                 } else {
                     draft.error = Some(error);
@@ -670,6 +729,7 @@ mod tests {
                     source: CourtyardSource::PadsAndBody,
                     stroke_nm: courtyard::DEFAULT_STROKE_NM,
                     replace_existing: true,
+                    discard_height_bands: false,
                 },
             )
             .unwrap();
@@ -887,6 +947,7 @@ mod tests {
                     source: CourtyardSource::PadsAndBody,
                     stroke_nm: courtyard::DEFAULT_STROKE_NM,
                     replace_existing: true,
+                    discard_height_bands: false,
                 },
             )
             .unwrap();
@@ -966,6 +1027,7 @@ mod tests {
                     source: CourtyardSource::PadsAndBody,
                     stroke_nm: courtyard::DEFAULT_STROKE_NM,
                     replace_existing: true,
+                    discard_height_bands: false,
                 },
             )
             .unwrap();
@@ -1130,6 +1192,7 @@ mod tests {
                     source: CourtyardSource::PadsAndBody,
                     stroke_nm: courtyard::DEFAULT_STROKE_NM,
                     replace_existing: true,
+                    discard_height_bands: false,
                 },
             )
             .unwrap();
@@ -1251,6 +1314,7 @@ mod tests {
                     source: CourtyardSource::PadsOnly,
                     stroke_nm: courtyard::DEFAULT_STROKE_NM,
                     replace_existing: true,
+                    discard_height_bands: false,
                 },
             )
             .unwrap();
@@ -1401,6 +1465,7 @@ mod tests {
                     source: CourtyardSource::PadsAndBody,
                     stroke_nm: courtyard::DEFAULT_STROKE_NM,
                     replace_existing: true,
+                    discard_height_bands: false,
                 },
             )
             .unwrap();
@@ -1587,6 +1652,7 @@ mod tests {
                     source: CourtyardSource::PadsAndBody,
                     stroke_nm: courtyard::DEFAULT_STROKE_NM,
                     replace_existing: true,
+                    discard_height_bands: false,
                 },
             )
             .unwrap();
@@ -1740,6 +1806,7 @@ mod tests {
                     source: CourtyardSource::PadsAndBody,
                     stroke_nm: courtyard::DEFAULT_STROKE_NM,
                     replace_existing: true,
+                    discard_height_bands: false,
                 },
             )
             .unwrap();
@@ -1783,6 +1850,7 @@ mod tests {
                     source: CourtyardSource::PadsAndBody,
                     stroke_nm: courtyard::DEFAULT_STROKE_NM,
                     replace_existing: true,
+                    discard_height_bands: false,
                 },
             )
             .unwrap();
@@ -1813,6 +1881,7 @@ mod tests {
                     source: CourtyardSource::PadsOnly,
                     stroke_nm: courtyard::DEFAULT_STROKE_NM,
                     replace_existing: true,
+                    discard_height_bands: false,
                 },
             )
             .unwrap();
@@ -1835,6 +1904,7 @@ mod tests {
                     source: CourtyardSource::PadsAndBody,
                     stroke_nm: courtyard::DEFAULT_STROKE_NM,
                     replace_existing: true,
+                    discard_height_bands: false,
                 },
             )
             .unwrap();
@@ -1877,6 +1947,7 @@ mod tests {
                     source: CourtyardSource::PadsAndBody,
                     stroke_nm: courtyard::DEFAULT_STROKE_NM,
                     replace_existing: true,
+                    discard_height_bands: false,
                 },
             )
             .unwrap();
@@ -1916,6 +1987,7 @@ mod tests {
                     source: CourtyardSource::PadsAndBody,
                     stroke_nm: courtyard::DEFAULT_STROKE_NM,
                     replace_existing: true,
+                    discard_height_bands: false,
                 },
             )
             .unwrap();
@@ -1945,6 +2017,7 @@ mod tests {
                         source: CourtyardSource::PadsAndBody,
                         stroke_nm: courtyard::DEFAULT_STROKE_NM,
                         replace_existing: false,
+                        discard_height_bands: false,
                     },
                 )
                 .unwrap();
@@ -1975,6 +2048,7 @@ mod tests {
                     source: CourtyardSource::PadsAndBody,
                     stroke_nm: courtyard::DEFAULT_STROKE_NM,
                     replace_existing: true,
+                    discard_height_bands: false,
                 },
             )
             .unwrap();
@@ -2080,6 +2154,7 @@ mod tests {
                     source: CourtyardSource::PadsAndBody,
                     stroke_nm: courtyard::DEFAULT_STROKE_NM,
                     replace_existing: true,
+                    discard_height_bands: false,
                 },
             )
             .unwrap();
@@ -2227,6 +2302,7 @@ mod tests {
                     source: CourtyardSource::PadsAndBody,
                     stroke_nm: courtyard::DEFAULT_STROKE_NM,
                     replace_existing: true,
+                    discard_height_bands: false,
                 },
             )
             .unwrap();
@@ -2272,6 +2348,7 @@ mod tests {
                     source: CourtyardSource::PadsAndBody,
                     stroke_nm: courtyard::DEFAULT_STROKE_NM,
                     replace_existing: true,
+                    discard_height_bands: false,
                 },
             )
             .unwrap();
@@ -2669,6 +2746,7 @@ mod tests {
                     source: CourtyardSource::PadsAndBody,
                     stroke_nm: courtyard::DEFAULT_STROKE_NM,
                     replace_existing: true,
+                    discard_height_bands: false,
                 },
             )
             .unwrap();
@@ -2867,5 +2945,77 @@ mod tests {
         let saved = &envelope["objects"][cy_id.to_string()]["artwork"];
         assert!(saved.get("height_min_nm").is_none() && saved.get("height_max_nm").is_none(), "{saved}");
         assert_eq!(envelope["format"], "pcbcraft-library-item/1");
+    }
+
+    /// Regenerating a courtyard set to 0.2-0.8 mm with the default Replace existing courtyard
+    /// keeps the band, and the dialog says so first. When the replaced outlines have different
+    /// bands, the dialog lists them and Generate (button or Enter) waits until the user chooses
+    /// to replace them without a band.
+    #[test]
+    fn regenerating_a_banded_courtyard_keeps_or_explicitly_discards_its_band() {
+        let (mut h, id, cy_id) = harness_with_generated_courtyard();
+        let outlines = |h: &Harness<'_, PcbApp>| -> Vec<(u64, courtyard::HeightBounds)> {
+            let snap = h.state().library_editors.documents[&id].session.snapshot();
+            snap.objects.iter().filter_map(|(object, primitive)| courtyard::courtyard_height_bounds(primitive).map(|band| (*object, band))).collect()
+        };
+        let band = (Some(200_000), Some(800_000));
+        type_into(&mut h, "Minimum height (mm)", "0.2");
+        type_into(&mut h, "Maximum height (mm)", "0.8");
+        crate::tests::click(&mut h, "Apply");
+        assert_eq!(h.state().library_editors.documents[&id].error, None);
+        assert_eq!(outlines(&h), [(cy_id, band)]);
+
+        crate::tests::click(&mut h, "Regenerate…");
+        assert!(matches!(&h.state().dialog, Dialog::LibraryCourtyard(draft) if draft.replace_existing && !draft.bands_need_choice()));
+        assert!(h.query_by_label("The new outline keeps the height band 0.2 to 0.8 mm.").is_some());
+        assert!(h.query_by_label("Replace without a height band").is_none());
+        crate::tests::click(&mut h, "Generate");
+        assert!(matches!(h.state().dialog, Dialog::None));
+        let [(kept_id, kept)] = outlines(&h).try_into().unwrap();
+        assert_ne!(kept_id, cy_id, "a new outline replaced the old one");
+        assert_eq!(kept, band);
+
+        // Add a second, unbanded outline next to the banded one, then regenerate both.
+        let revision = h.state().library_editors.documents[&id].session.revision();
+        h.state_mut()
+            .library_editors
+            .edit(
+                id,
+                revision,
+                Action::GenerateCourtyard {
+                    clearance_nm: courtyard::DEFAULT_CLEARANCE_NM,
+                    source: CourtyardSource::PadsAndBody,
+                    stroke_nm: courtyard::DEFAULT_STROKE_NM,
+                    replace_existing: false,
+                    discard_height_bands: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(outlines(&h).iter().map(|(_, band)| *band).collect::<Vec<_>>(), [band, (None, None)]);
+        h.state_mut().library_editors.documents.get_mut(&id).unwrap().select(Some(kept_id)).unwrap();
+        h.run();
+        let before = doc_state(h.state(), id);
+        crate::tests::click(&mut h, "Regenerate…");
+        assert!(
+            h.query_by_label(
+                "The existing outlines have different height bands (0.2 to 0.8 mm; no height band). One new outline cannot keep them all."
+            )
+            .is_some()
+        );
+        assert!(button_disabled(&h, "Generate"));
+        h.get_by_label("Clearance (mm)").click();
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert!(matches!(&h.state().dialog, Dialog::LibraryCourtyard(draft) if draft.error.is_some()));
+        assert_eq!(doc_state(h.state(), id), before, "Enter does not bypass the choice");
+
+        crate::tests::click(&mut h, "Replace without a height band");
+        assert!(!button_disabled(&h, "Generate"));
+        crate::tests::click(&mut h, "Generate");
+        assert!(matches!(h.state().dialog, Dialog::None));
+        let [(_, replaced)] = outlines(&h).try_into().unwrap();
+        assert_eq!(replaced, (None, None));
+        assert_eq!(h.state().library_editors.documents[&id].session.revision(), before.revision + 1, "one undoable step");
     }
 }

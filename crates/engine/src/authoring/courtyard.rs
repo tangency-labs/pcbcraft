@@ -70,6 +70,67 @@ pub fn is_courtyard_primitive(primitive: &Primitive) -> bool {
     }
 }
 
+/// The authored height bounds `(height_min_nm, height_max_nm)` of a courtyard primitive, or
+/// `None` for any other primitive.
+pub fn courtyard_height_bounds(primitive: &Primitive) -> Option<HeightBounds> {
+    match primitive {
+        Primitive::Outline { graphic } if graphic.purpose == GraphicPurpose::Courtyard => Some((graphic.height_min_nm, graphic.height_max_nm)),
+        Primitive::Artwork { artwork } if artwork.purpose == GraphicPurpose::Courtyard => Some((artwork.height_min_nm, artwork.height_max_nm)),
+        _ => None,
+    }
+}
+
+/// Authored courtyard height bounds: `(height_min_nm, height_max_nm)`, each absent when unset.
+pub type HeightBounds = (Option<i64>, Option<i64>);
+
+/// The distinct height bounds of the courtyard outlines in `item`, in object order. A
+/// regeneration that replaces these outlines keeps the bounds when there is exactly one entry.
+pub fn existing_height_bounds(item: &Item) -> Vec<HeightBounds> {
+    let mut bounds = Vec::new();
+    for found in item.objects.values().filter_map(courtyard_height_bounds) {
+        if !bounds.contains(&found) {
+            bounds.push(found);
+        }
+    }
+    bounds
+}
+
+/// Describe authored height bounds in millimeters, for example `0.2 to 0.8 mm`, or
+/// `no height band` when neither bound is set.
+pub fn describe_height_bounds((min_nm, max_nm): HeightBounds) -> String {
+    if min_nm.is_none() && max_nm.is_none() {
+        return "no height band".into();
+    }
+    footprint::HeightBand { min_nm: min_nm.unwrap_or(0), max_nm }.describe()
+}
+
+/// Give a generated courtyard primitive the authored height bounds of the outline it replaces.
+fn set_height_bounds(primitive: &mut Primitive, (min_nm, max_nm): HeightBounds) {
+    if let Primitive::Artwork { artwork } = primitive {
+        artwork.height_min_nm = min_nm;
+        artwork.height_max_nm = max_nm;
+    }
+}
+
+/// The height bounds a regenerated courtyard takes over from the outlines it replaces: the one
+/// band they all share (none when there are no outlines or none is banded). Outlines with
+/// different bands cannot all be kept, so the regeneration is refused unless
+/// `discard_height_bands` asks for an outline with no band.
+pub(crate) fn apply_replaced_height_bounds(item: &Item, primitive: &mut Primitive, discard_height_bands: bool) -> Result<(), String> {
+    match existing_height_bounds(item).as_slice() {
+        [] => Ok(()),
+        [bounds] => {
+            set_height_bounds(primitive, *bounds);
+            Ok(())
+        }
+        _ if discard_height_bands => Ok(()),
+        several => Err(format!(
+            "The courtyard outlines being replaced have different height bands ({}), and one generated outline can keep only one. Give them the same band first, or set discard_height_bands to replace them with an outline that has no height band.",
+            several.iter().map(|bounds| describe_height_bounds(*bounds)).collect::<Vec<_>>().join("; ")
+        )),
+    }
+}
+
 /// Extract the vertices and stroke width of an editable closed courtyard polygon primitive.
 /// Returns `None` for non-courtyard primitives, open polylines, rectangles, or other shapes.
 pub fn courtyard_polygon(primitive: &Primitive) -> Option<(&[Point], i64)> {
@@ -978,6 +1039,7 @@ mod tests {
                         source: CourtyardSource::PadsAndBody,
                         stroke_nm: DEFAULT_STROKE_NM,
                         replace_existing: true,
+                        discard_height_bands: false,
                     },
                 )
                 .is_err()
@@ -992,6 +1054,7 @@ mod tests {
                     source: CourtyardSource::PadsAndBody,
                     stroke_nm: DEFAULT_STROKE_NM,
                     replace_existing: true,
+                    discard_height_bands: false,
                 },
             )
             .unwrap();
@@ -1007,6 +1070,7 @@ mod tests {
                     source: CourtyardSource::PadsAndBody,
                     stroke_nm: DEFAULT_STROKE_NM,
                     replace_existing: true,
+                    discard_height_bands: false,
                 },
             )
             .unwrap();
@@ -1031,23 +1095,120 @@ mod tests {
         assert_eq!(metrics(pts).unwrap().width_nm, 2_100_000);
     }
 
+    /// Regenerating keeps the height band the replaced outlines share. Different bands are
+    /// refused unchanged unless the caller discards them, and an added outline never inherits one.
+    #[test]
+    fn regenerating_a_courtyard_keeps_its_authored_height_band() {
+        let regenerate = |replace_existing, discard_height_bands| Action::GenerateCourtyard {
+            clearance_nm: 500_000,
+            source: CourtyardSource::PadsAndBody,
+            stroke_nm: DEFAULT_STROKE_NM,
+            replace_existing,
+            discard_height_bands,
+        };
+        let courtyards = |session: &Session| -> Vec<(u64, Primitive)> {
+            session.snapshot().objects.iter().filter(|(_, p)| is_courtyard_primitive(p)).map(|(id, p)| (*id, p.clone())).collect()
+        };
+        let banded = |primitive: &Primitive, bounds: HeightBounds| {
+            let mut primitive = primitive.clone();
+            set_height_bounds(&mut primitive, bounds);
+            primitive
+        };
+        let band = (Some(200_000), Some(800_000));
+
+        // One outline set to 0.2-0.8 mm keeps that band through Regenerate with Replace.
+        let mut session = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+        let rev = session.execute(0, regenerate(true, false)).unwrap();
+        let [(id, outline)] = courtyards(&session).try_into().unwrap();
+        let rev = session.execute(rev, Action::Replace { object: id, primitive: banded(&outline, band) }).unwrap();
+        let before = session.snapshot();
+        let rev = session.execute(rev, regenerate(true, false)).unwrap();
+        let [(new_id, replacement)] = courtyards(&session).try_into().unwrap();
+        assert_ne!(new_id, id);
+        assert_eq!(courtyard_height_bounds(&replacement), Some(band));
+        let decoded = Item::decode(&session.snapshot().encode().unwrap()).unwrap();
+        let artwork = &decoded.footprint().unwrap().artwork;
+        assert_eq!((artwork.len(), artwork[0].height_min_nm, artwork[0].height_max_nm), (1, Some(200_000), Some(800_000)));
+        session.execute(rev, Action::Undo).unwrap();
+        assert_eq!(session.snapshot(), before);
+
+        // A legacy courtyard rectangle's band carries over to the generated polygon as well.
+        let rect = footprint::GraphicRect {
+            purpose: GraphicPurpose::Courtyard,
+            center: pt(0, 0),
+            width_nm: 3_000_000,
+            height_nm: 2_000_000,
+            rotation: 0,
+            height_min_nm: None,
+            height_max_nm: Some(1_500_000),
+        };
+        let mut session = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+        let rev = session.execute(0, Action::Insert { primitive: Primitive::Outline { graphic: rect } }).unwrap();
+        session.execute(rev, regenerate(true, false)).unwrap();
+        let [(_, replacement)] = courtyards(&session).try_into().unwrap();
+        assert!(matches!(replacement, Primitive::Artwork { .. }));
+        assert_eq!(courtyard_height_bounds(&replacement), Some((None, Some(1_500_000))));
+
+        // Two outlines with the same band are replaced by one outline with that band.
+        let mut session = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+        let rev = session.execute(0, regenerate(true, false)).unwrap();
+        let rev = session.execute(rev, regenerate(false, false)).unwrap();
+        let [(first, a), (second, b)] = courtyards(&session).try_into().unwrap();
+        let rev = session.execute(rev, Action::Replace { object: first, primitive: banded(&a, band) }).unwrap();
+        let rev = session.execute(rev, Action::Replace { object: second, primitive: banded(&b, band) }).unwrap();
+        let rev = session.execute(rev, regenerate(true, false)).unwrap();
+        let [(_, replacement)] = courtyards(&session).try_into().unwrap();
+        assert_eq!(courtyard_height_bounds(&replacement), Some(band));
+
+        // Without Replace, the added outline has no band and the banded one is untouched.
+        let rev = session.execute(rev, regenerate(false, false)).unwrap();
+        let added: Vec<_> = courtyards(&session).into_iter().map(|(_, p)| courtyard_height_bounds(&p).unwrap()).collect();
+        assert_eq!(added, [band, (None, None)]);
+
+        // Different bands (here one band and one unset outline) are refused and change nothing,
+        // naming both, until the caller asks for an outline without a band.
+        let before = session.snapshot();
+        let error = session.execute(rev, regenerate(true, false)).unwrap_err();
+        assert!(error.contains("different height bands (0.2 to 0.8 mm; no height band)"), "{error}");
+        assert!(error.contains("discard_height_bands"), "{error}");
+        assert_eq!((session.snapshot(), session.revision()), (before.clone(), rev));
+        let rev = session.execute(rev, regenerate(true, true)).unwrap();
+        let [(_, replacement)] = courtyards(&session).try_into().unwrap();
+        assert_eq!(courtyard_height_bounds(&replacement), Some((None, None)));
+        session.execute(rev, Action::Undo).unwrap();
+        assert_eq!(session.snapshot(), before);
+
+        // The flag is optional on the live operation and parses when given.
+        let live: Action =
+            serde_json::from_value(serde_json::json!({"operation": "generate_courtyard", "clearance_nm": 250_000, "discard_height_bands": true}))
+                .unwrap();
+        assert!(matches!(live, Action::GenerateCourtyard { replace_existing: true, discard_height_bands: true, .. }));
+    }
+
     /// The live `generate_courtyard` operation needs only a clearance: source, stroke and
     /// replacement take their documented defaults, and unknown fields are refused.
     #[test]
     fn generate_courtyard_action_parses_from_live_json_with_defaults() {
         let action: Action = serde_json::from_value(serde_json::json!({"operation": "generate_courtyard", "clearance_nm": 250_000})).unwrap();
-        let Action::GenerateCourtyard { clearance_nm, source, stroke_nm, replace_existing } = action else {
+        let Action::GenerateCourtyard { clearance_nm, source, stroke_nm, replace_existing, discard_height_bands } = action else {
             panic!("expected a courtyard generation action, found {action:?}");
         };
         assert_eq!(clearance_nm, DEFAULT_CLEARANCE_NM);
         assert_eq!(source, CourtyardSource::PadsAndBody);
         assert_eq!(stroke_nm, DEFAULT_STROKE_NM);
         assert!(replace_existing);
+        assert!(!discard_height_bands);
         let explicit: Action =
             serde_json::from_value(serde_json::json!({"operation": "generate_courtyard", "clearance_nm": 100_000, "source": "pads_only", "stroke_nm": 120_000, "replace_existing": false})).unwrap();
         assert!(matches!(
             explicit,
-            Action::GenerateCourtyard { clearance_nm: 100_000, source: CourtyardSource::PadsOnly, stroke_nm: 120_000, replace_existing: false }
+            Action::GenerateCourtyard {
+                clearance_nm: 100_000,
+                source: CourtyardSource::PadsOnly,
+                stroke_nm: 120_000,
+                replace_existing: false,
+                discard_height_bands: false
+            }
         ));
         assert!(
             serde_json::from_value::<Action>(serde_json::json!({"operation": "generate_courtyard", "clearance_nm": 250_000, "margin_nm": 1}))

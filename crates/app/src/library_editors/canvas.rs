@@ -2693,6 +2693,7 @@ mod tests {
                 source: pcbcraft_engine::authoring::courtyard::CourtyardSource::PadsAndBody,
                 stroke_nm: pcbcraft_engine::authoring::courtyard::DEFAULT_STROKE_NM,
                 replace_existing: true,
+                discard_height_bands: false,
             },
         )
         .unwrap();
@@ -2724,6 +2725,7 @@ mod tests {
                 source: pcbcraft_engine::authoring::courtyard::CourtyardSource::PadsAndBody,
                 stroke_nm: pcbcraft_engine::authoring::courtyard::DEFAULT_STROKE_NM,
                 replace_existing: true,
+                discard_height_bands: false,
             },
         )
         .unwrap();
@@ -2939,6 +2941,7 @@ mod tests {
                     source: pcbcraft_engine::authoring::courtyard::CourtyardSource::PadsAndBody,
                     stroke_nm: pcbcraft_engine::authoring::courtyard::DEFAULT_STROKE_NM,
                     replace_existing: true,
+                    discard_height_bands: false,
                 },
             )
             .unwrap();

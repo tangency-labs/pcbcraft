@@ -162,6 +162,13 @@ board surface or no upper limit. Two supported courtyard polygons can share
 plan area if their height bands are disjoint or only touch. For unsupported
 shapes such as circles, the checker compares combined plan bounds and enclosing
 height bands instead, so it can warn even when no individual bands overlap.
+Regenerating a courtyard with **Replace existing courtyard** keeps the height
+band the replaced outlines share, and the dialog names it before you press
+**Generate**. If the replaced outlines have different bands, the dialog lists
+them and **Generate** stays disabled until you choose **Replace without a height
+band**; the new outline then has no band, and Undo restores the old outlines.
+Over MCP, `generate_courtyard` refuses that case unless `discard_height_bands`
+is `true`.
 
 The same properties show the assembly label. By default it sits at the body
 centre with no rotation and the default text size. **Custom label position**,
