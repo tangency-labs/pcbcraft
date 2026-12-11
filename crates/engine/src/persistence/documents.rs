@@ -43,11 +43,15 @@ pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_DOCUMENTS_BYTES: usize = 48 * 1024 * 1024;
 /// Bound directory metadata as well as payload allocation.
 pub const MAX_DOCUMENTS: usize = 4096;
-/// The sole project entry-point version emitted by the native writer.
+/// The base project entry-point version emitted by the native writer.
 pub const CURRENT_PROJECT_FORMAT: &str = "pcbcraft-project/68";
 /// The current vocabulary plus registered project assembly variants. Written only when a variant
-/// exists, so projects without variants keep project/68 and their bytes.
+/// exists without pinned 3D model records, so projects without variants keep project/68 and their bytes.
 pub const VARIANT_PROJECT_FORMAT: &str = "pcbcraft-project/69";
+/// The current vocabulary (with assembly variants optional) plus pinned 3D model records under
+/// `library/models/<library>/<model>.r<revision>.json`. Written only when at least one placed
+/// part pins a model record, so projects without pinned models keep project/68 or project/69.
+pub const MODEL_PROJECT_FORMAT: &str = "pcbcraft-project/70";
 const PRE_INTENT_PROJECT_FORMAT: &str = "pcbcraft-project/63";
 const PRE_RECIPE_PROJECT_FORMAT: &str = "pcbcraft-project/61";
 const PRE_APPEARANCE_PROJECT_FORMAT: &str = "pcbcraft-project/62";
@@ -94,18 +98,36 @@ const PAGE_SHEET_FORMAT: &str = "pcbcraft-sheet/9";
 /// Current sheet write format. Raw snapshots may omit paper until opened for editing.
 pub const CURRENT_SHEET_FORMAT: &str = "pcbcraft-sheet/10";
 pub(super) const SHEET_PIN_FORMAT: &str = "pcbcraft-sheet/11";
+/// Sheet format 12: format 11's vocabulary (optional parent-pin positions) plus wire locks.
+/// Written when a sheet has a locked wire and no multi-line note or bus record, so sheets
+/// without locks keep format 10, 11, 14 or 15 and stay readable by builds that know only those;
+/// format 12 requires at least one locked wire and refuses a multi-line note and bus records.
+/// A locked sheet with a multi-line note is written as format 16, and one with a bus record as
+/// format 17.
+pub(super) const LOCKED_WIRE_SHEET_FORMAT: &str = "pcbcraft-sheet/12";
 /// Sheet format 15: sheet format 14's vocabulary (format 11 plus multi-line notes, both
 /// optional) plus buses and bus entries. Written whenever a sheet has a bus or an entry, so
 /// sheets without them keep format 10, 11 or 14 and stay readable by builds that know only
-/// those; older builds refuse bus records by version. Format 15 requires a bus or an entry.
-/// (Formats 12 and 13 are reserved for wire locks, #1055, and drawings, #1104.)
+/// those; older builds refuse bus records by version. Format 15 requires a bus or an entry and
+/// refuses a locked wire; a sheet with both is written as format 17.
 pub(super) const BUS_SHEET_FORMAT: &str = "pcbcraft-sheet/15";
 /// Sheet format 14: format 11 plus text notes with line breaks. Written only when a sheet has
-/// a multi-line note and no bus records, so sheets with single-line notes keep their format 10
-/// or 11 bytes and stay readable by builds that know only those; older builds refuse a
-/// multi-line note by version. A sheet that also has a bus or an entry is written as format 15.
-/// (Formats 12 and 13 are reserved for wire locks, #1055, and drawings, #1104.)
+/// a multi-line note and no locked wire or bus record, so sheets with single-line notes keep
+/// their format 10 or 11 bytes and stay readable by builds that know only those; older builds
+/// refuse a multi-line note by version. A sheet that also has a bus or an entry is written as
+/// format 15, and one that also has a locked wire as format 16.
+/// (Format 13 is reserved for drawings, #1104.)
 pub(super) const MULTILINE_SHEET_FORMAT: &str = "pcbcraft-sheet/14";
+/// Sheet format 16: format 14's vocabulary plus wire locks. Written only when a sheet has both a
+/// locked wire and a multi-line note, and it requires both, so each sheet has one canonical
+/// header and builds that know only format 12 or 14 refuse the combination by version.
+/// Format 16 refuses bus records; a sheet with them and a locked wire is written as format 17.
+pub(super) const LOCKED_MULTILINE_SHEET_FORMAT: &str = "pcbcraft-sheet/16";
+/// Sheet format 17: format 15's vocabulary (format 14 plus buses and bus entries) plus wire
+/// locks. Written only when a sheet has both a bus record and a locked wire, and it requires
+/// both, so each sheet has one canonical header and builds that know only format 12, 15 or 16
+/// refuse the combination by version. Multi-line notes and parent-pin positions stay optional.
+pub(super) const LOCKED_BUS_SHEET_FORMAT: &str = "pcbcraft-sheet/17";
 const MIRROR_SHEET_FORMAT: &str = "pcbcraft-sheet/6";
 const TEXT_LAYOUT_FORMAT: &str = "pcbcraft-sheet/5";
 const FIELDS_SHEET_FORMAT: &str = "pcbcraft-sheet/4";
@@ -174,6 +196,10 @@ pub(crate) const SOLDER_MASK_BOARD_FORMAT: &str = "pcbcraft-board/72";
 /// groups or a solder mask entry, so each feature alone keeps format 70, 71 or 72. Zone minimum
 /// widths are refused; a board that adds one moves to format 75.
 pub(crate) const MATCHING_MULTI_LAYER_BOARD_FORMAT: &str = "pcbcraft-board/79";
+/// Format 75 and 79 vocabulary (zone minimum widths, multi-layer zones, matching groups and
+/// solder mask entries each optional) plus driving board relations. Written only when a relation
+/// is driving, so boards with reference relations only keep their earlier format.
+pub(crate) const DRIVING_RELATION_BOARD_FORMAT: &str = "pcbcraft-board/80";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
@@ -233,14 +259,48 @@ pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> b
                 sheet.labels.iter().any(|label| label.parent_pin.is_some()),
                 has_multiline_note(&sheet.texts),
                 has_bus_records(sheet),
+                sheet.wires.iter().any(|wire| wire.locked),
             );
             has_format(&format!("sheets/{}.json", sheet.sheet_id), format)
         })
 }
 
-/// Select the entry-point writer generation: project/69 only while a variant exists.
+/// Whether a native project entry point owns the top-level `variants` folder:
+/// `pcbcraft-project/69` always does, and `pcbcraft-project/70` does when it carries a non-null
+/// `assembly_variants` field.
+pub fn project_owns_variants(entry: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Header {
+        format: String,
+        #[serde(default)]
+        assembly_variants: Option<serde::de::IgnoredAny>,
+    }
+    serde_json::from_slice::<Header>(entry).ok().is_some_and(|header| {
+        header.format == VARIANT_PROJECT_FORMAT || (header.format == MODEL_PROJECT_FORMAT && header.assembly_variants.is_some())
+    })
+}
+
+/// Whether any placed part in the project pins a 3D model record.
+fn has_pinned_models(project: &Project) -> bool {
+    project.components.values().any(|component| component.part.as_ref().is_some_and(|part| !part.resolved.models.is_empty()))
+}
+
+/// Select the entry-point writer generation from pre-scanned facts: project/70 when any placed
+/// part pins a 3D model record, project/69 when assembly variants exist without pinned models,
+/// and project/68 otherwise.
+fn project_write_format_for(has_variants: bool, has_pinned_models: bool) -> &'static str {
+    if has_pinned_models {
+        MODEL_PROJECT_FORMAT
+    } else if has_variants {
+        VARIANT_PROJECT_FORMAT
+    } else {
+        CURRENT_PROJECT_FORMAT
+    }
+}
+
+/// Select the entry-point writer generation for a snapshot.
 fn project_write_format(project: &Project) -> &'static str {
-    if project.assembly_variants().is_empty() { CURRENT_PROJECT_FORMAT } else { VARIANT_PROJECT_FORMAT }
+    project_write_format_for(!project.assembly_variants().is_empty(), has_pinned_models(project))
 }
 
 /// The registered document of one variant, in the project's `variants` folder.
@@ -248,13 +308,21 @@ fn variant_path(id: Uuid) -> String {
     format!("variants/{id}.json")
 }
 
-/// Select the sheet writer generation: format 15 when the sheet has a bus or bus entry (it also
-/// carries multi-line notes and parent-pin positions), else format 14 when the sheet has a
-/// multi-line note (it also carries parent-pin positions), else format 11 when a parent-pin
-/// position is authored, else 10.
-fn sheet_write_format(has_parent_pin: bool, has_multiline_note: bool, has_bus_records: bool) -> &'static str {
-    if has_bus_records {
+/// Select the oldest sheet writer generation that expresses the sheet: format 17 when the sheet
+/// has a bus or bus entry and a locked wire, else format 15 when it has a bus or bus entry (both
+/// also carry multi-line notes), else format 16 when a wire is locked and a note holds a line
+/// break, else format 12 when a wire is locked, else format 14 when the sheet has a multi-line
+/// note, else format 11 when a parent-pin position is authored, else 10. Every format from 11
+/// on carries parent-pin positions.
+fn sheet_write_format(has_parent_pin: bool, has_multiline_note: bool, has_bus_records: bool, has_locked_wire: bool) -> &'static str {
+    if has_bus_records && has_locked_wire {
+        LOCKED_BUS_SHEET_FORMAT
+    } else if has_bus_records {
         BUS_SHEET_FORMAT
+    } else if has_locked_wire && has_multiline_note {
+        LOCKED_MULTILINE_SHEET_FORMAT
+    } else if has_locked_wire {
+        LOCKED_WIRE_SHEET_FORMAT
     } else if has_multiline_note {
         MULTILINE_SHEET_FORMAT
     } else if has_parent_pin {
@@ -264,12 +332,12 @@ fn sheet_write_format(has_parent_pin: bool, has_multiline_note: bool, has_bus_re
     }
 }
 
-/// Whether a sheet holds a bus or a bus entry, which only sheet format 15 may carry.
+/// Whether a sheet holds a bus or a bus entry, which only sheet formats 15 and 17 may carry.
 fn has_bus_records(sheet: &crate::sheets::SchematicSheet) -> bool {
     !sheet.buses.is_empty() || !sheet.bus_entries.is_empty()
 }
 
-/// Whether any note holds a line break, which only sheet formats 14 and 15 may carry.
+/// Whether any note holds a line break, which only sheet formats 14 to 17 may carry.
 fn has_multiline_note(texts: &[crate::sheet_text::Text]) -> bool {
     texts.iter().any(|text| text.text.contains('\n'))
 }
@@ -356,7 +424,8 @@ impl ProjectDocument {
             | LEGACY_APPEARANCE_PROJECT_FORMAT
             | PRE_INTENT_PROJECT_FORMAT
             | CURRENT_PROJECT_FORMAT
-            | VARIANT_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | VARIANT_PROJECT_FORMAT
+            | MODEL_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -586,7 +655,7 @@ pub fn is_document_path(path: &str) -> bool {
     let pieces: Vec<_> = path.split('/').collect();
     match pieces.as_slice() {
         ["sheets", name] => name.strip_suffix(".json").and_then(|name| Uuid::parse_str(name).ok()).is_some(),
-        ["library", "symbols" | "footprints" | "parts" | "categories" | "manufacturer-parts", library, name] => {
+        ["library", "symbols" | "footprints" | "parts" | "categories" | "manufacturer-parts" | "models", library, name] => {
             let id = |text: &str| {
                 (1..=64).contains(&text.len())
                     && text.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
@@ -640,12 +709,18 @@ pub fn is_document_path(path: &str) -> bool {
 /// Board format 72 accepts every format 71 record, with matching groups optional, and requires
 /// a front or back solder mask entry; formats 59 through 68 and 71 also accept the entries, as
 /// saved before format 72 existed.
+/// Board format 80 accepts every format 75 and 79 record (zone minimum widths, multi-layer
+/// zones, matching groups and solder mask entries each optional), and requires a driving
+/// relation; earlier headers refuse driving relations.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
-    // Project/69 is the current vocabulary plus a required, nonempty variant registry.
-    let variant_ids = match (project.format == VARIANT_PROJECT_FORMAT, project.assembly_variants.take()) {
-        (true, Some(ids)) if !ids.is_empty() => {
+    // Project/70 is the current vocabulary with pinned 3D model records and optional assembly
+    // variants; project/69 requires a nonempty variant registry and forbids pinned model records.
+    let model_format = project.format == MODEL_PROJECT_FORMAT;
+    let variant_format = project.format == VARIANT_PROJECT_FORMAT;
+    let variant_ids = match (variant_format, model_format, project.assembly_variants.take()) {
+        (true, _, Some(ids)) | (_, true, Some(ids)) if !ids.is_empty() => {
             // Bound the registry before any variant document is decoded for it.
             if ids.len() > crate::board::assembly::variants::MAX_VARIANTS || ids.windows(2).any(|pair| pair[0] >= pair[1]) {
                 return Err(format!(
@@ -656,13 +731,20 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             project.format = CURRENT_PROJECT_FORMAT.into();
             ids
         }
-        (false, None) => Vec::new(),
+        (false, true, None) => {
+            project.format = CURRENT_PROJECT_FORMAT.into();
+            Vec::new()
+        }
+        (false, false, None) => Vec::new(),
         _ => {
             return Err(format!(
-                "{ENTRY_POINT}: assembly_variants requires {VARIANT_PROJECT_FORMAT} and a nonempty list; {VARIANT_PROJECT_FORMAT} requires it."
+                "{ENTRY_POINT}: assembly_variants requires {VARIANT_PROJECT_FORMAT} or {MODEL_PROJECT_FORMAT} and a nonempty list; {VARIANT_PROJECT_FORMAT} requires it."
             ));
         }
     };
+    if !model_format && let Some(path) = documents.keys().find(|path| path.starts_with("library/models/")) {
+        return Err(format!("{path}: pinned model records require {MODEL_PROJECT_FORMAT}."));
+    }
     let mut compact_part_groups = project.format == COMPACT_PART_GROUP_PROJECT_FORMAT;
     let current_format = project.format == CURRENT_PROJECT_FORMAT;
     let lifecycle = match documents.get(LIFECYCLE_PATH) {
@@ -1061,12 +1143,15 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     for reference in &project.sheets {
         let mut sheet: SheetDocument = parse_versioned(documents, &reference.file)?;
         let explicit_pins = sheet.format == SHEET_PIN_FORMAT;
-        let bus_format = sheet.format == BUS_SHEET_FORMAT;
-        let multiline = sheet.format == MULTILINE_SHEET_FORMAT;
-        let current = explicit_pins || bus_format || multiline || sheet.format == CURRENT_SHEET_FORMAT;
+        let combined = sheet.format == LOCKED_MULTILINE_SHEET_FORMAT;
+        let locked_buses = sheet.format == LOCKED_BUS_SHEET_FORMAT;
+        let locks = combined || locked_buses || sheet.format == LOCKED_WIRE_SHEET_FORMAT;
+        let bus_format = locked_buses || sheet.format == BUS_SHEET_FORMAT;
+        let multiline = combined || sheet.format == MULTILINE_SHEET_FORMAT;
+        let current = explicit_pins || locks || bus_format || multiline || sheet.format == CURRENT_SHEET_FORMAT;
         let has_pin_positions = sheet.labels.as_ref().is_some_and(|labels| labels.iter().any(|label| label.parent_pin.is_some()));
         // Buses and bus entries have their own format so older builds refuse them by version, not
-        // by an unknown field. Format 15 requires at least one of them, format 14 refuses them,
+        // by an unknown field. Formats 15 and 17 require at least one of them, other formats refuse them,
         // and neither list is written empty. Checked before the pin rule so a bus sheet labelled
         // with an older format reports the bus requirement.
         let has_buses = sheet.buses.as_ref().is_some_and(|buses| !buses.is_empty());
@@ -1075,24 +1160,37 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             || sheet.buses.as_ref().is_some_and(Vec::is_empty)
             || sheet.bus_entries.as_ref().is_some_and(Vec::is_empty)
         {
-            return Err(format!("{}: buses and bus entries require sheet format 15, and format 15 requires a bus or bus entry", reference.file));
-        }
-        // Notes are an optional record of the current formats; the writer omits an empty one.
-        if sheet.texts.as_ref().is_some_and(|texts| !current || texts.is_empty()) {
-            return Err(format!("{}: text notes require sheet format 10, 11, 14 or 15 and at least one note", reference.file));
-        }
-        // Line breaks have their own format so older builds refuse them by version. Format 15
-        // carries format 14's vocabulary, so it may hold them too, but format 14 requires one.
-        let has_line_break = sheet.texts.as_deref().is_some_and(has_multiline_note);
-        if (has_line_break && !(multiline || bus_format)) || (multiline && !has_line_break) {
             return Err(format!(
-                "{}: multi-line text notes require sheet format 14 (or 15 with a bus or bus entry), and format 14 requires one",
+                "{}: buses and bus entries require sheet format 15 (or 17 with a locked wire), and format 15 requires a bus or bus entry, as does 17",
                 reference.file
             ));
         }
-        if !bus_format && !multiline && explicit_pins != has_pin_positions {
+        // Notes are an optional record of the current formats; the writer omits an empty one.
+        if sheet.texts.as_ref().is_some_and(|texts| !current || texts.is_empty()) {
+            return Err(format!("{}: text notes require sheet format 10, 11, 12 or 14 to 17 and at least one note", reference.file));
+        }
+        // Line breaks have their own formats so older builds refuse them by version: format 14,
+        // format 16 beside a locked wire, or format 15 or 17 beside bus records. Formats 14 and
+        // 16 require one; formats 15 and 17 allow one; format 12 refuses one.
+        let has_line_break = sheet.texts.as_deref().is_some_and(has_multiline_note);
+        if (has_line_break && !(multiline || bus_format)) || (multiline && !has_line_break) {
             return Err(format!(
-                "{}: explicit parent pin positions require sheet format 11, 14 or 15, and format 11 requires a position",
+                "{}: multi-line text notes require sheet format 14 (or 16 with a locked wire, or 15 or 17 with a bus or bus entry), and formats 14 and 16 require one",
+                reference.file
+            ));
+        }
+        if !locks && !bus_format && !multiline && explicit_pins != has_pin_positions {
+            return Err(format!(
+                "{}: explicit parent pin positions require sheet format 11, 12 or 14 to 17, and format 11 requires a position",
+                reference.file
+            ));
+        }
+        // Wire locks have their own formats so older builds refuse them by version, not by an
+        // unknown field: format 12, format 16 beside a multi-line note or format 17 beside bus
+        // records. Each requires at least one lock, and formats 14 and 15 refuse one.
+        if locks != sheet.wires.iter().any(|wire| wire.locked) {
+            return Err(format!(
+                "{}: wire locks require sheet format 12 (or 16 with a multi-line note, or 17 with a bus or bus entry), and formats 12, 16 and 17 require a locked wire",
                 reference.file
             ));
         }
@@ -1105,7 +1203,19 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             | (MIRROR_SHEET_FORMAT, true, true, true)
             | (GENERATED_SHEET_FORMAT, true, true, true)
             | (WIRE_END_SHEET_FORMAT, true, true, true)
-            | (PAGE_SHEET_FORMAT | CURRENT_SHEET_FORMAT | SHEET_PIN_FORMAT | MULTILINE_SHEET_FORMAT | BUS_SHEET_FORMAT, true, true, true) => {}
+            | (
+                PAGE_SHEET_FORMAT
+                | CURRENT_SHEET_FORMAT
+                | SHEET_PIN_FORMAT
+                | LOCKED_WIRE_SHEET_FORMAT
+                | MULTILINE_SHEET_FORMAT
+                | BUS_SHEET_FORMAT
+                | LOCKED_MULTILINE_SHEET_FORMAT
+                | LOCKED_BUS_SHEET_FORMAT,
+                true,
+                true,
+                true,
+            ) => {}
             _ => return Err(format!("{}: incompatible sheet format and hierarchy fields", reference.file)),
         }
         if !current
@@ -1355,8 +1465,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // accepts every format 71 record, including matching groups, without requiring one. Format
     // 75 is the format 79 vocabulary plus zone minimum widths and needs groups, a solder mask
     // entry or a multi-layer zone. Format 79 accepts the format 72 records plus multi-layer zones;
-    // it requires matching groups or a mask entry, checked with the masks below. Format 70 and
-    // older refuse matching groups.
+    // it requires matching groups or a mask entry, checked with the masks below. Format 80 accepts
+    // every format 75 and 79 record (zone minimum widths, multi-layer zones, matching groups and
+    // solder mask entries each optional) and requires a driving relation, checked once the
+    // relations are decoded below. Format 70 and older refuse matching groups.
+    let driving_format = board.format == DRIVING_RELATION_BOARD_FORMAT;
     let min_width_format = board.format == MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT;
     let matching_multi_layer_format = board.format == MATCHING_MULTI_LAYER_BOARD_FORMAT;
     let both_format = min_width_format || matching_multi_layer_format;
@@ -1364,16 +1477,16 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let solder_mask_format = board.format == SOLDER_MASK_BOARD_FORMAT;
     let matching_group_format = board.format == MATCHING_GROUP_BOARD_FORMAT;
     if (matching_group_format && board.matching_groups.is_none())
-        || (!matching_group_format && !solder_mask_format && !both_format && board.matching_groups.is_some())
+        || (!matching_group_format && !solder_mask_format && !both_format && !driving_format && board.matching_groups.is_some())
     {
-        return Err("board.json: matching_groups require board format 71, 72, 75 or 79, and format 71 requires matching_groups".into());
+        return Err("board.json: matching_groups require board format 71, 72, 75, 79 or 80, and format 71 requires matching_groups".into());
     }
-    // Formats 69 and 75 require a zone minimum width; every other format refuses one.
+    // Formats 69 and 75 require a zone minimum width; format 80 accepts one optionally.
     let zone_min_width_format = board.format == ZONE_MIN_WIDTH_BOARD_FORMAT || min_width_format;
-    let supports_zone_min_width = zone_min_width_format;
-    // Formats 70 and 79 require a zone on several copper layers; format 75 also accepts one.
+    let supports_zone_min_width = zone_min_width_format || driving_format;
+    // Formats 70 and 79 require a zone on several copper layers; formats 75 and 80 accept one.
     let multi_layer_zone_format = matching_multi_layer_format || board.format == MULTI_LAYER_ZONE_BOARD_FORMAT;
-    let supports_multi_layer_zones = multi_layer_zone_format || min_width_format;
+    let supports_multi_layer_zones = multi_layer_zone_format || min_width_format || driving_format;
     let via_protection_format = board.format == VIA_PROTECTION_BOARD_FORMAT;
     let supports_via_protection =
         supports_zone_min_width || supports_multi_layer_zones || solder_mask_format || matching_group_format || via_protection_format;
@@ -1736,7 +1849,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
+            DRIVING_RELATION_BOARD_FORMAT
+            | MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
             | MATCHING_MULTI_LAYER_BOARD_FORMAT
             | SOLDER_MASK_BOARD_FORMAT
             | MATCHING_GROUP_BOARD_FORMAT
@@ -1758,7 +1872,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
+            DRIVING_RELATION_BOARD_FORMAT
+            | MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
             | MATCHING_MULTI_LAYER_BOARD_FORMAT
             | SOLDER_MASK_BOARD_FORMAT
             | MATCHING_GROUP_BOARD_FORMAT
@@ -1864,6 +1979,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Ok::<_, String>(Arc::new(record))
         })
         .transpose()?;
+    if driving_format != relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving) {
+        return Err("board.json: driving relations require board format 80, and format 80 requires a driving relation".into());
+    }
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
     if !current && grouped != has_groups {
         return Err("board.json: named layer groups require board format 41, which requires at least one group.".into());
@@ -2196,8 +2314,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
 /// Check the stored field's presence before decoding the shared command/model record,
 /// whose default intentionally accepts omitted options from older boards and commands.
-/// A minimum width needs format 69 or 75 (`supports_min_width`) and is omitted, never stored
-/// as 0, when disabled. A `layers` list needs board format 70, 75 or 79 (`supports_multi_layer`);
+/// A minimum width needs format 69, 75 or 80 (`supports_min_width`) and is omitted, never stored
+/// as 0, when disabled. A `layers` list needs board format 70, 75, 79 or 80 (`supports_multi_layer`);
 /// the shared record refuses it with fewer than two layers, so a one-layer zone has the single
 /// `layer` encoding only.
 fn decode_zone(
@@ -2227,7 +2345,7 @@ fn decode_zone(
         return Err("board.json: zone holes require board format 63 and must be omitted when empty".into());
     }
     if policy.layers.is_some() && !supports_multi_layer {
-        return Err("board.json: a zone layers list requires board format 70, 75 or 79".into());
+        return Err("board.json: a zone layers list requires board format 70, 75, 79 or 80".into());
     }
     if has_island_policy != policy.options.remove_unconnected_islands.is_some() {
         return Err(format!(
@@ -2235,7 +2353,7 @@ fn decode_zone(
         ));
     }
     if policy.options.min_width_nm.is_some_and(|width| !supports_min_width || width == 0) {
-        return Err("board.json: a zone minimum width requires board format 69 or 75 and must be omitted when 0".into());
+        return Err("board.json: a zone minimum width requires board format 69, 75 or 80 and must be omitted when 0".into());
     }
     serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))
 }
@@ -2325,7 +2443,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = VARIANT_PROJECT_FORMAT;
+    const NEWEST: &'static str = MODEL_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2339,14 +2457,14 @@ impl Versioned for InstancesDocument {
 }
 
 impl Versioned for SheetDocument {
-    const NEWEST: &'static str = BUS_SHEET_FORMAT;
+    const NEWEST: &'static str = LOCKED_BUS_SHEET_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = MATCHING_MULTI_LAYER_BOARD_FORMAT;
+    const NEWEST: &'static str = DRIVING_RELATION_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2525,6 +2643,7 @@ struct ProjectHeaderFacts {
     has_bindings: bool,
     has_numbers: bool,
     missing_numbers: bool,
+    has_pinned_models: bool,
     marker_count: usize,
 }
 
@@ -2701,6 +2820,7 @@ impl DocumentsEncoder {
                     let p = &self.project;
                     if let Some((&id, part)) = p.components.range((std::ops::Bound::Excluded(self.cursor), std::ops::Bound::Unbounded)).next() {
                         self.header.part_validation.row(p, part)?;
+                        self.header.has_pinned_models |= part.part.as_ref().is_some_and(|selection| !selection.resolved.models.is_empty());
                         if !crate::no_connect::valid_terminal_markers(part) {
                             return Err("No-connect intent exceeds its terminal or project limits.".into());
                         }
@@ -2824,7 +2944,7 @@ impl DocumentsEncoder {
                     for variant in p.assembly_variants() {
                         self.documents.insert(variant_path(variant.id), variant.encode()?);
                     }
-                    let format = project_write_format(p);
+                    let format = project_write_format_for(!p.assembly_variants().is_empty(), self.header.has_pinned_models);
                     write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
                     let high_water = p.numeric_id_high_water.ok_or("missing numeric ID watermark")?;
@@ -3166,7 +3286,7 @@ impl DocumentsEncoder {
                         record(
                             &mut self.bytes,
                             &mut self.first,
-                            &Connection { id: w.ordinal, from: from.into(), to: to.into(), bends: w.bends.clone() },
+                            &Connection { id: w.ordinal, from: from.into(), to: to.into(), bends: w.bends.clone(), locked: w.locked },
                         )?;
                         self.cursor += 1;
                     } else {
@@ -3530,7 +3650,12 @@ impl DocumentsEncoder {
     fn write_sheet_header(&mut self) -> Result<(), String> {
         self.cursor = 0;
         let sheet = &self.project.sheets[self.sheet_cursor];
-        let format = sheet_write_format(self.sheet_has_parent_pin, has_multiline_note(&sheet.texts), has_bus_records(sheet));
+        let format = sheet_write_format(
+            self.sheet_has_parent_pin,
+            has_multiline_note(&sheet.texts),
+            has_bus_records(sheet),
+            sheet.wires.iter().any(|wire| wire.locked),
+        );
         sheet_header(&mut self.bytes, sheet, format)?;
         self.phase = 12;
         Ok(())
@@ -4171,7 +4296,8 @@ impl BoardPlacementFormat {
 }
 
 /// Select the native writer's generation, newest first, so a board without the records a
-/// header needs keeps its earlier format and bytes:
+/// header needs keeps its earlier format and bytes. Any driving relation needs format 80, which
+/// carries every format 75 and 79 record; without a driving relation:
 ///
 /// | Zone minimum width | Multi-layer zone | Matching groups | Solder mask entry | Format |
 /// |--------------------|------------------|-----------------|-------------------|--------|
@@ -4194,7 +4320,9 @@ fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPla
     let multi_layer_zone = board.zones.iter().any(|zone| zone.layers.len() > 1);
     let has_solder_mask = board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
     let has_groups = !board.matching_groups.is_empty();
-    if min_width && (multi_layer_zone || has_solder_mask || has_groups) {
+    if board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving) {
+        DRIVING_RELATION_BOARD_FORMAT
+    } else if min_width && (multi_layer_zone || has_solder_mask || has_groups) {
         MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
     } else if multi_layer_zone && (has_solder_mask || has_groups) {
         MATCHING_MULTI_LAYER_BOARD_FORMAT

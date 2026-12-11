@@ -264,6 +264,29 @@ impl ArcGeometry {
         (std::array::from_fn(|a| min[a] - pad[a]), std::array::from_fn(|a| max[a] + pad[a]))
     }
 
+    /// Whole-nanometre core points for the router's 45° obstacle hulls. The points are the
+    /// authored start and end, the end projected onto the start circle, and the circle's
+    /// extreme point in each of the eight 45° routing directions that lies inside the sweep.
+    /// Floating points are rounded away from the centre, so in each routing direction the
+    /// largest projection of these points is at least that of the swept centerline. Hulls
+    /// grown from this core by the copper half-width therefore contain the arc's copper.
+    /// The core only guides a search; exact clearance probes still certify every route leg.
+    pub(in crate::board) fn routing_core(&self) -> Vec<Point> {
+        let outward = |(x, y): (f64, f64)| {
+            let x = if x >= self.center.0 { x.ceil() } else { x.floor() };
+            let y = if y >= self.center.1 { y.ceil() } else { y.floor() };
+            Point { x_nm: x as i64, y_nm: y as i64 }
+        };
+        let mut core = vec![self.start_point, self.end_point, outward(self.circular_end)];
+        for step in 0..8 {
+            let angle = step as f64 * FRAC_PI_4;
+            if self.contains_angle(angle) {
+                core.push(outward(self.point_at_angle(angle)));
+            }
+        }
+        core
+    }
+
     /// Shortest Euclidean distance to the closed sweep or the authored end.
     pub fn distance_to_point(&self, point: (f64, f64)) -> f64 {
         let mut best = hypot_diff(point, self.start).min(hypot_diff(point, self.end)).min(hypot_diff(point, self.circular_end));
