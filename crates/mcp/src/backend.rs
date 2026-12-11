@@ -745,6 +745,9 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::EDIT_OUTLINE_CORNERS
                 | pcbcraft_engine::REPLACE_TRACK_PATH
                 | pcbcraft_engine::TUNE_TRACK_LENGTH
+                | pcbcraft_engine::board::radius_route::ROUTE_RADIUS
+                | pcbcraft_engine::board::circular_guide::ROUTE_GUIDE
+                | pcbcraft_engine::board::circular_guide::INSPECT_GUIDES
                 | pcbcraft_engine::board::teardrop::EDIT_TEARDROPS
                 | pcbcraft_engine::netlist::EXPORT_NETLIST
                 | pcbcraft_engine::netlist::EXPORT_BOARD_NETLIST

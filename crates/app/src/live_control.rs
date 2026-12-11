@@ -3345,6 +3345,34 @@ mod copper_tests {
         assert!(!authority.grant_commit(Instant::now() + Duration::from_secs(10)));
     }
 
+    /// Numeric-radius authoring uses deferred live copper publication and retains its report
+    /// with inspection disabled. A preview cannot publish authored copper.
+    #[test]
+    fn deferred_radius_route_previews_and_publishes() {
+        let (mut app, ctx, body) = fixture();
+        let board = body["params"]["params"]["board"].clone();
+        let layer = body["params"]["params"]["layer"].clone();
+        let revision = app.session.revision();
+        for dry_run in [true, false] {
+            let body = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::board::radius_route::ROUTE_RADIUS,"inspect":false,
+                "params":{"board":board,"layer":layer,"expected_revision":revision,"start":{"x_nm":10_000_000,"y_nm":10_000_000},
+                    "tangent":{"x_nm":11_000_000,"y_nm":10_000_000},"toward":{"x_nm":15_000_000,"y_nm":15_000_000},
+                    "radius_nm":5_000_000,"width_nm":250_000,"dry_run":dry_run}}});
+            assert!(app.defer_copper(&body));
+            let (req, reply, _) = request(&app, body);
+            app.start_remote_copper(&ctx, req, false);
+            let done = (0..100)
+                .find_map(|_| {
+                    app.poll_remote_copper(&ctx);
+                    reply.try_recv().ok()
+                })
+                .expect("radius route reply");
+            assert_eq!(done["result"]["radius_route"]["arc"]["end"], json!({"x_nm":15_000_000,"y_nm":15_000_000}), "{done}");
+            assert_eq!(app.session.revision(), revision + u64::from(!dry_run));
+            assert_eq!(app.session.project().unwrap().boards().next().unwrap().arc_tracks().len(), usize::from(!dry_run));
+        }
+    }
+
     /// Live `pcb.tune_track_length` plans and replaces on the copper worker rather than in the
     /// frame that receives it: the preview answers as the direct command does and changes
     /// nothing, a request that expires or whose client disconnects before publication leaves

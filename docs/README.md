@@ -94,7 +94,7 @@ supported versions and deferred work before extending a format or consumer.
 | Typed quantities | [Quantities and units](formats/quantity-units.md) |
 | Fabrication process profiles | [Portable fabrication profile document](formats/fabrication-profiles.md) |
 | Cross-sheet clipboard | [Hierarchical clipboard contract](formats/hierarchical-clipboard-contract.md) |
-| Shared geometry | [Snapshot copper queries](pcb/copper-clearance-query.md) · [Exact circular copper records](pcb/circular-copper-records.md) · [Straight via teardrop records](pcb/teardrop-records.md) · [Walkaround route planning](pcb/route-planning.md) |
+| Shared geometry | [Snapshot copper queries](pcb/copper-clearance-query.md) · [Exact circular copper records](pcb/circular-copper-records.md) · [Straight via teardrop records](pcb/teardrop-records.md) · [Walkaround route planning](pcb/route-planning.md) · [Circular guide and radius routing](pcb/radius-routing.md) |
 | Planar regions, solid bodies and STEP | [Geometry kernel and STEP library](design/geometry-kernel.md) · [3D model records, bindings and frames](design/3d-model-records.md) (proposed) · [Model record schema](schemas/model-v1.schema.json) |
 | 3D board snapshots | [Named views, orthographic camera and headless PNG snapshots](pcb/board-3d-view.md) |
 | Shared interface toolkit | [Craft UI migration and current pin](design/shared-ui-migration.md) |

@@ -104,7 +104,8 @@
   hole-to-copper spacing (see [Board rules](../pcb/board-rules.md#drill-spacing)), unrouted
   connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
 - `pcb.placement_report` reports total airwire length, crossings between airwires and
-  per-net and per-footprint airwire lengths from the accepted ratsnest, read-only, so
+  per-net and per-footprint airwire lengths, and capacitor-to-IC distances on supply
+  nets, from the accepted ratsnest, read-only, so
   agents can compare placements before routing; see
   [Placement report](../pcb/board-ratsnest.md#placement-report).
 - `pcb.analyze_track_capacity` checks every routed track of one addressed net, straight or arc,
@@ -333,10 +334,19 @@ integer transforms (`pcb.transform_arc_tracks`, `pcb.move_items`) and board
 clipboard (`pcbcraft-clipboard/14`). Their geometry contributes to
 connectivity, ratsnest, via inspection, clearance, DRC, zone refill and
 [native Gerber fabrication export](../pcb/circular-copper-records.md#gerber-export).
-PCB Layout lets the Track tool route on boards with circular copper.
+PCB Layout offers [circular guide routing](../pcb/radius-routing.md) through
+Layout → Route → Follow circle and `pcb.route_circular_guide`. Select a native round
+footprint hole, circular graphic or complete circular Board Outline, then connect
+endpoints with tangent leads and a concentric arc at a copper-edge clearance.
+Alt following is enabled by default and preserves the current route offset.
+The optional Radius track tool and `pcb.route_radius`
+construct an arc at an explicit centerline radius. Both use validated previews
+and one-step Undo.
+The Track tool can also route on boards with circular copper.
 Walkaround and Shove treat arcs as fixed obstacles through the same route
-planner and validated track edit available to MCP. Canvas picking and
-other straight-only edits still refuse boards containing arcs.
+planner and validated track edit available to MCP. Ordinary straight-track and via
+selection/editing remain enabled beside arcs; direct arc picking and reshaping
+remain separate work in #779.
 [Straight via teardrop intents](../pcb/teardrop-records.md) use a shared
 revision-checked add/remove command with dry-run, per-site rule reports, one
 undo step and native save/reopen. Shared native track and via edits regenerate or

@@ -6,6 +6,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use pcbcraft_engine as engine;
+#[path = "../../engine/examples/demo_support/circular_guide.rs"]
+mod guide_fixture;
+
 use pcbcraft_engine::{Session, board::clipboard::BoardFragment, catalog, clipboard::Fragment, error_codes::ErrorCode, selection::Selection};
 use pcbcraft_mcp::{
     Backend, Failure, Headless, is_window_command,
@@ -305,6 +309,25 @@ impl Coverage {
             let inspect = matches!(mode, Read | Edit | EditWith(_) | ParameterEdit | VariantEdit | CaptureEdit | PreparedClipboard { .. });
             let request = json!({"command":id,"params":params,"inspect":inspect});
             let (mut reply, captured_after) = match mode {
+                Payload(payload @ ("radius_route" | "guide_route")) => {
+                    let (mut headless, mut live) = pair.replies("engine.execute", &request);
+                    // A dry run allocates a disposable arc UUID. Compare every geometric and
+                    // validation field, removing only that fresh identity from each reply.
+                    for reply in [&mut headless, &mut live] {
+                        let id = reply[payload]["arc"]["id"].as_str().expect("proposed arc UUID");
+                        assert_uuid(id, "radius_route.arc.id");
+                        assert!(!before.to_string().contains(id));
+                        reply[payload]["arc"]["id"] = json!("<proposed-arc>");
+                        if let Some(tracks) = reply[payload]["tracks"].as_array_mut() {
+                            for (index, track) in tracks.iter_mut().enumerate() {
+                                assert_uuid(track["id"].as_str().unwrap(), "guide tangent track");
+                                track["id"] = json!(format!("<proposed-lead-{index}>"));
+                            }
+                        }
+                    }
+                    assert_eq!(headless, live);
+                    (headless, None)
+                }
                 PreparedClipboard { board } => {
                     let (mut headless, mut live) = pair.replies("engine.execute", &request);
                     prepared_clipboard(&mut headless, fixture, board);
@@ -734,6 +757,12 @@ fn board_cases(coverage: &mut Coverage) {
             ),
             ("pcb.set_board_setup", Edit, json!({"setup":setup,"expected_revision":null})),
             ("pcb.route_rules", Payload("route_rules"), json!({"layer":copper,"at":a})),
+            (
+                "pcb.route_radius", Payload("radius_route"),
+                json!({"board":board,"layer":copper,"start":{"x_nm":12_000_000,"y_nm":12_000_000},
+                    "tangent":{"x_nm":13_000_000,"y_nm":12_000_000},"toward":{"x_nm":14_000_000,"y_nm":14_000_000},
+                    "radius_nm":2_000_000,"width_nm":250_000,"dry_run":true,"expected_revision":null}),
+            ),
             ("pcb.set_copper_locked", Edit, json!({"board":board,"tracks":[track],"locked":true,"expected_revision":null})),
             ("pcb.set_drawing", Edit, json!({"drawing":drawing,"points":[a,b,c],"closed":true,"expected_revision":null})),
             ("pcb.set_footprint_reference_offset", Edit, json!({"footprint":footprint,"offset":{"x_nm":500_000,"y_nm":0},"expected_revision":null})),
@@ -1173,6 +1202,7 @@ fn command_parity_catalog_and_successful_cases() {
     classification_cases(&mut coverage);
     hierarchy_cases(&mut coverage);
     board_cases(&mut coverage);
+    circular_guide_cases(&mut coverage);
     arc_cases(&mut coverage);
     placement_cases(&mut coverage);
     assembly_cases(&mut coverage);
@@ -1204,4 +1234,25 @@ fn command_parity_stale_edit_preserves_state() {
     assert_eq!(headless.code(), ErrorCode::StaleRevision.as_str());
     assert_eq!(headless.details()["current_revision"], revision);
     assert_eq!(before, pair.inspect());
+}
+
+/// Guide discovery and validated compound previews agree with inspect:false on both hosts.
+fn circular_guide_cases(coverage: &mut Coverage) {
+    let s = guide_fixture::session().unwrap();
+    let view = s.project().unwrap().boards().next().unwrap();
+    let circle = engine::board::circular_guide::circles(view).into_iter().find(|c| c.physical_hole).unwrap();
+    let layer = view.layers().into_iter().find(|l| l.purpose == engine::board::setup::LayerPurpose::Copper).unwrap().id;
+    coverage.run(
+        &s,
+        &[
+            (engine::board::circular_guide::INSPECT_GUIDES, Mode::Payload("circular_guides"), json!({"board":view.target.board})),
+            (
+                engine::board::circular_guide::ROUTE_GUIDE,
+                Mode::Payload("guide_route"),
+                json!({"board":view.target.board,"expected_revision":null,
+            "guide":circle.address,"layer":layer,"from":{"x_nm":10_000_000,"y_nm":20_000_000},"to":{"x_nm":30_000_000,"y_nm":20_000_000},
+            "clearance_nm":500_000,"width_nm":250_000,"dry_run":true}),
+            ),
+        ],
+    );
 }

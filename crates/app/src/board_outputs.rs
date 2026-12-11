@@ -1,5 +1,6 @@
 //! Output export: one ZIP of fabrication files, or of the BOM and placement files, with their
-//! manifest, or one BOM file (CSV, TSV, XLSX or HTML), which needs no board.
+//! manifest, one BOM file (CSV, TSV, XLSX or HTML), which needs no board, or one assembly
+//! drawing PDF.
 //!
 //! The UI thread captures the complete file bytes. A native worker selects and writes the
 //! destination; browser builds request one download instead. The editor allows one active
@@ -40,6 +41,8 @@ pub(super) enum Kind {
     Assembly,
     /// One BOM file from the BOM table.
     Bom,
+    /// One assembly drawing PDF from Output Setup.
+    Drawing,
 }
 
 impl Kind {
@@ -49,14 +52,17 @@ impl Kind {
             Self::Fabrication => "fabrication ZIP",
             Self::Assembly => "BOM and placement ZIP",
             Self::Bom => "BOM file",
+            Self::Drawing => "assembly drawing",
         }
     }
 
+    /// The export's name in busy and worker-failure messages, such as "fabrication export".
     fn export(self) -> &'static str {
         match self {
             Self::Fabrication => "fabrication export",
             Self::Assembly => "BOM and placement export",
             Self::Bom => "BOM export",
+            Self::Drawing => "assembly drawing export",
         }
     }
 }
@@ -69,6 +75,7 @@ pub(super) fn media_type(name: &str) -> &'static str {
         Some("tsv") => "text/tab-separated-values",
         Some("html") => "text/html",
         Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("pdf") => "application/pdf",
         _ => "application/zip",
     }
 }
@@ -150,15 +157,22 @@ impl Exports {
         self.spawn(ctx, source.kind, Some(source), name, archive.bytes().to_vec(), directory)
     }
 
-    /// Save one BOM file under its suggested `name`, or request its browser download. Refuses
-    /// while the export slot is busy; no board is involved.
-    pub(super) fn start_file(&mut self, ctx: &egui::Context, name: String, bytes: Vec<u8>, directory: Option<PathBuf>) -> Result<(), String> {
+    /// Save one BOM file or assembly drawing (`kind`) under its suggested `name`, or request its
+    /// browser download. Refuses while the export slot is busy; it never feeds the review.
+    pub(super) fn start_file(
+        &mut self,
+        ctx: &egui::Context,
+        kind: Kind,
+        name: String,
+        bytes: Vec<u8>,
+        directory: Option<PathBuf>,
+    ) -> Result<(), String> {
         self.idle()?;
         #[cfg(test)]
         {
             self.captured_file = Some((name.clone(), bytes.clone()));
         }
-        self.spawn(ctx, Kind::Bom, None, name, bytes, directory)
+        self.spawn(ctx, kind, None, name, bytes, directory)
     }
 
     /// Refuse a second export while one is running.
@@ -215,8 +229,8 @@ impl Exports {
     }
 }
 
-/// Ask where to save, then publish the captured bytes at the selected path. A BOM file is
-/// filtered by its own extension. Cancellation writes nothing; publication errors are reported
+/// Ask where to save, then publish the captured bytes at the selected path. A BOM file or
+/// drawing is filtered by its own extension. Cancellation writes nothing; publication errors are reported
 /// rather than success.
 #[cfg(all(not(target_arch = "wasm32"), not(test)))]
 fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>) -> Result<Outcome, String> {
@@ -225,6 +239,7 @@ fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>) -> Res
         Kind::Fabrication => ("Save fabrication outputs", "Zip archive"),
         Kind::Assembly => ("Save BOM and placement files", "Zip archive"),
         Kind::Bom => ("Save BOM", "BOM file"),
+        Kind::Drawing => ("Save assembly drawing", "PDF document"),
     };
     let mut dialog = rfd::FileDialog::new().set_title(title).set_file_name(name).add_filter(filter, &[extension]);
     if let Some(directory) = directory {
