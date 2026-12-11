@@ -1,4 +1,8 @@
-use super::{board_views::board_harness, *};
+use super::{
+    assembly_export::{command, live_click},
+    board_views::board_harness,
+    *,
+};
 
 /// Open a real export beside its project, verify painted overlays and keep the project editable
 /// from its own pane. A rejected replacement must leave the first package visible.
@@ -60,7 +64,9 @@ fn manufacturing_reviews_export_beside_pcb_and_preserves_project() {
     assert_ne!(view, board);
     assert!(h.state().views.active.input(&h.state().session).is_none());
     click(&mut h, "Open the last saved fabrication ZIP");
-    let inspect = |app: &PcbApp| app.views.view(view).unwrap().manufacturing.as_ref().unwrap().inspect(&app.manufacturing_files, view);
+    let inspect = |app: &PcbApp| {
+        app.views.view(view).unwrap().manufacturing.as_ref().unwrap().inspect(&app.manufacturing_files, &app.manufacturing_checks, view)
+    };
     for _ in 0..120 {
         h.run();
         if !inspect(h.state())["package"].is_null() {
@@ -208,4 +214,164 @@ fn output_setup_is_shared_and_generates_only_the_saved_selection() {
     assert!(package.findings.is_empty());
     assert_eq!(h.state().session.revision(), saved_revision);
     assert!(matches!(h.state().dialog, Dialog::None));
+}
+
+/// Two resistors joined by one net on terminal 1, with an accepted netlist, a two-layer setup and
+/// a closed outline, under live control. Returns the board's front copper layer and the pad
+/// centres of the net's unrouted connection.
+fn connectivity_harness<'a>() -> (Harness<'a, PcbApp>, Value, [pcbcraft_engine::schematic::Point; 2]) {
+    use pcbcraft_engine::board::setup::{LayerPurpose, Side};
+    let mut h = harness();
+    h.set_size(egui::vec2(1550., 1000.));
+    h.state_mut().browser.open = false;
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let edit = |h: &mut Harness<'_, PcbApp>, id: &str, mut params: Value| {
+        params["expected_revision"] = json!(h.state().session.revision());
+        h.state_mut().run(id, &params);
+        assert!(h.state().message.is_none(), "{id}: {:?}", h.state().message);
+    };
+    let mut symbols = Vec::new();
+    for x in [0, 10_000_000] {
+        edit(&mut h, pcbcraft_engine::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x,"y_nm":0}));
+        let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        edit(
+            &mut h,
+            pcbcraft_engine::PLACE_FOOTPRINT,
+            json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":x,"y_nm":0}),
+        );
+        symbols.push(symbol);
+    }
+    edit(&mut h, pcbcraft_engine::CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"}}));
+    edit(&mut h, pcbcraft_engine::board::update::INITIALIZE_BASELINE, json!({}));
+    edit(&mut h, pcbcraft_engine::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    let (outline, front, ends) = {
+        let project = h.state().session.project().unwrap();
+        let board = project.board_view(project.board_target().unwrap()).unwrap();
+        let outline = board.layers().iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let front = board.layers().iter().find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(Side::Front)).unwrap().id;
+        let wire = board.ratsnest().unwrap().lines[0].clone();
+        (json!(outline), json!(front), [wire.from.position, wire.to.position])
+    };
+    let at = |x_nm: i64, y_nm: i64| json!({"x_nm": x_nm, "y_nm": y_nm});
+    edit(
+        &mut h,
+        pcbcraft_engine::ADD_DRAWING,
+        json!({"layer": outline, "points": [at(-4_000_000, -3_000_000), at(14_000_000, -3_000_000), at(14_000_000, 3_000_000), at(-4_000_000, 3_000_000)], "closed": true}),
+    );
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    (h, front, ends)
+}
+
+/// Write the board's fabrication files, as the export command returns them, to a ZIP at `path`
+/// and return its bytes.
+fn export_package(h: &mut Harness<'_, PcbApp>, path: &std::path::Path) -> Vec<u8> {
+    let result = h.state_mut().session.execute(pcbcraft_engine::EXPORT_FABRICATION, &json!({})).unwrap();
+    let files: Vec<pcbcraft_engine::board::fabrication::Output> = serde_json::from_value(result["fabrication"]["files"].clone()).unwrap();
+    let bytes = pcbcraft_engine::board::fabrication::Archive::new(&files).unwrap().bytes().to_vec();
+    std::fs::write(path, &bytes).unwrap();
+    bytes
+}
+
+/// The Manufacturing pane `view`'s state as `inspect_editor` reports it.
+fn inspect_pane(app: &PcbApp, view: ViewId) -> Value {
+    app.views.view(view).unwrap().manufacturing.as_ref().unwrap().inspect(&app.manufacturing_files, &app.manufacturing_checks, view)
+}
+
+/// Run frames until `done` holds for pane `view`, or about five seconds pass, and return its
+/// last state.
+fn wait_for_pane(h: &mut Harness<'_, PcbApp>, view: ViewId, done: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..500 {
+        h.run();
+        let state = inspect_pane(h.state(), view);
+        if done(&state) {
+            return state;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    inspect_pane(h.state(), view)
+}
+
+/// Open `path` in Manufacturing pane `view` and wait until it shows.
+fn open_package(h: &mut Harness<'_, PcbApp>, view: ViewId, path: &std::path::Path) {
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "app.open_fabrication_package", &json!({"view":view.0,"path":path})).unwrap();
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let state = wait_for_pane(h, view, |state| state["reading"] == false && state["package"]["filename"] == name);
+    assert_eq!(state["package"]["filename"], name, "{state:#}");
+}
+
+/// Open `path` in Manufacturing pane `view`, press Check connectivity by its live handle, wait
+/// for the worker and return the pane's connectivity state. The report must equal the one
+/// `pcb.check_fabrication_connectivity` gives for the same bytes.
+fn check_package(h: &mut Harness<'_, PcbApp>, view: ViewId, path: &std::path::Path, bytes: &[u8]) -> Value {
+    use base64::Engine as _;
+    open_package(h, view, path);
+    assert!(inspect_pane(h.state(), view)["connectivity"].is_null(), "a new package clears the last check");
+    live_click(h, "toolbar:Package:Check connectivity");
+    let state = wait_for_pane(h, view, |state| state["checking"] == false && !state["connectivity"].is_null());
+    assert_eq!(state["checking"], false, "{state:#}");
+    let checked = state["connectivity"].clone();
+    let package = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let command =
+        h.state_mut().session.execute(pcbcraft_engine::board::fabrication::review::connectivity::CHECK_CONNECTIVITY, &json!({"package":package}));
+    assert_eq!(checked["report"], command.unwrap()["connectivity"], "the pane and the command share one checker");
+    checked
+}
+
+/// Check connectivity, pressed through its live handle, checks the open package against the
+/// schematic nets: an export made before routing is an open on the two-pad net, whose row is a
+/// named target that focuses the pad; after routing, the old result is marked out of date and
+/// the new export matches. Checking edits nothing.
+#[test]
+fn manufacturing_checks_package_connectivity_through_named_input() {
+    let (mut h, front, [from, to]) = connectivity_harness();
+    let dir = tempfile::tempdir().unwrap();
+    let unrouted = dir.path().join("unrouted.zip");
+    let bytes = export_package(&mut h, &unrouted);
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open Manufacturing beside current view");
+    let view = h.state().views.active.id();
+    let revision = h.state().session.revision();
+
+    let checked = check_package(&mut h, view, &unrouted, &bytes);
+    assert_eq!(checked["revision"], revision);
+    assert_eq!(checked["report"]["verdict"], "mismatch", "{checked:#}");
+    assert_eq!(checked["report"]["opens"].as_array().unwrap().len(), 1, "{checked:#}");
+    assert!(checked["report"]["shorts"].as_array().unwrap().is_empty(), "{checked:#}");
+    assert_eq!(h.state().session.revision(), revision, "checking edits nothing");
+    let scope = format!("manufacturing:{}:connectivity", view.0);
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":scope})).unwrap();
+    let names: Vec<_> = handles["handles"].as_array().unwrap().iter().map(|item| (item["name"].clone(), item["enabled"].clone())).collect();
+    assert!(names.contains(&(json!(scope), json!(true))), "{handles}");
+    assert!(names.contains(&(json!(format!("{scope}:open:0")), json!(true))), "{handles}");
+    assert!(h.query_by_label_contains("Mismatch · 1 open").is_some());
+    live_click(&mut h, &format!("{scope}:open:0"));
+    assert_eq!(h.state().session.revision(), revision);
+
+    let target = h.state().session.project().unwrap().board_target().unwrap();
+    // Detour above the parts: a straight track between the pads would cross a terminal 2 pad.
+    let above = |point: pcbcraft_engine::schematic::Point| json!({"x_nm": point.x_nm, "y_nm": point.y_nm + 2_000_000});
+    let points = json!([from, above(from), above(to), to]);
+    let params = json!({"board":target.board,"layer":front,"width_nm":250_000,"points":points,"expected_revision":revision});
+    h.state_mut().session.apply(pcbcraft_engine::ADD_TRACKS, &params).unwrap();
+    h.run();
+    assert!(h.query_by_label("The design changed after this check.").is_some());
+
+    let routed = dir.path().join("routed.zip");
+    let bytes = export_package(&mut h, &routed);
+    let checked = check_package(&mut h, view, &routed, &bytes);
+    assert_eq!(checked["report"]["verdict"], "match", "{checked:#}");
+    assert!(h.query_by_label_contains("Match · 1 nets").is_some());
+
+    // Opening another package while a check runs leaves no report from the old package,
+    // whichever finishes first.
+    live_click(&mut h, "toolbar:Package:Check connectivity");
+    open_package(&mut h, view, &unrouted);
+    let state = wait_for_pane(&mut h, view, |state| state["checking"] == false);
+    assert_eq!(state["checking"], false, "{state:#}");
+    assert!(state["connectivity"].is_null(), "{state:#}");
+    assert!(state["error"].is_null(), "{state:#}");
 }

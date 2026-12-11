@@ -8,7 +8,7 @@ use pcbcraft_engine::{
 };
 
 /// Run an engine or UI command through the live editor dispatcher, as the MCP endpoint does.
-fn command(h: &mut Harness<'_, PcbApp>, id: &str, params: Value) -> Result<Value, String> {
+pub(super) fn command(h: &mut Harness<'_, PcbApp>, id: &str, params: Value) -> Result<Value, String> {
     let ctx = h.ctx.clone();
     let answer = pcbcraft_mcp::live::call_editor(
         &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
@@ -21,7 +21,7 @@ fn command(h: &mut Harness<'_, PcbApp>, id: &str, params: Value) -> Result<Value
 }
 
 /// Click a named control through live UI automation and wait until the input retires.
-fn live_click(h: &mut Harness<'_, PcbApp>, handle: &str) {
+pub(super) fn live_click(h: &mut Harness<'_, PcbApp>, handle: &str) {
     command(h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap();
     let ctx = h.ctx.clone();
     for _ in 0..32 {

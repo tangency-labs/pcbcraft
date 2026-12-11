@@ -4618,7 +4618,9 @@ fn manufacturing_pane_opens_a_saved_recipe_archive() {
     click(&mut h, "Open Manufacturing beside current view");
     let view = h.state().views.active.id();
     click(&mut h, "Open the last saved fabrication ZIP");
-    let inspect = |app: &PcbApp| app.views.view(view).unwrap().manufacturing.as_ref().unwrap().inspect(&app.manufacturing_files, view);
+    let inspect = |app: &PcbApp| {
+        app.views.view(view).unwrap().manufacturing.as_ref().unwrap().inspect(&app.manufacturing_files, &app.manufacturing_checks, view)
+    };
     for _ in 0..120 {
         h.run();
         let state = inspect(h.state());

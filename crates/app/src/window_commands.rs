@@ -2180,7 +2180,7 @@ mod live {
                     "workspace": if view.render.is_some() {"render"} else if view.manufacturing.is_some() {"manufacturing"} else if view.library.is_some() {"library"} else {view.definition.and_then(|id|app.library_kind(id)).map(|kind|if kind==pcbcraft_engine::authoring::Kind::Symbol {"symbol_editor"} else {"footprint_editor"}).unwrap_or(match view.workspace {Workspace::Schematic=>"schematic",Workspace::Board=>"board"})},
                     "definition":view.definition,
                     "library_view":app.inspect_library_view(id),
-                    "manufacturing":view.manufacturing.as_ref().map(|state| state.inspect(&app.manufacturing_files, id)),
+                    "manufacturing":view.manufacturing.as_ref().map(|state| state.inspect(&app.manufacturing_files, &app.manufacturing_checks, id)),
                     "render":view.render.as_ref().map(|state| app.inspect_render_state(state)),
                     "library_workspace":view.library.as_ref().map(|state|app.inspect_library_workspace(state)),
                     "sheet": view.sheet_path(&app.session),

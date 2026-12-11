@@ -1,17 +1,27 @@
 //! Read-only package review, with independent presentation in each editor pane.
+mod check;
 mod files;
 mod pane;
 
 use crate::{Dialog, PcbApp, ViewId, canvas_camera::Camera, editor_windows};
+pub(super) use check::Checks;
 pub(super) use files::Files;
 use pcbcraft_chrome::workspace::{self, Placement, RibbonTool, ToolIcon};
-use pcbcraft_engine::board::fabrication::review::{LayerRole, Package};
+use pcbcraft_engine::board::fabrication::review::{LayerRole, Package, connectivity::Report};
 use std::sync::Arc;
 
 #[derive(Debug)]
 struct Opened {
     name: String,
     package: Package,
+}
+
+/// The last connectivity check of the package shown in a review, and the session revision it
+/// checked against, so a later board or schematic edit marks it out of date.
+#[derive(Debug)]
+struct Checked {
+    revision: u64,
+    report: Report,
 }
 
 #[derive(Debug, Default)]
@@ -23,6 +33,7 @@ pub(super) struct State {
     camera: Camera,
     highlighted: Option<pcbcraft_engine::schematic::Point>,
     tab: usize,
+    connectivity: Option<Checked>,
 }
 
 impl State {
@@ -64,6 +75,7 @@ impl State {
         self.opened = Some(opened);
         self.highlighted = None;
         self.failure = None;
+        self.connectivity = None;
         self.fit();
     }
 
@@ -79,9 +91,11 @@ impl State {
         Ok(())
     }
 
-    /// Expose the same verified drill tool counts, findings and layer visibility as the pane.
+    /// Expose the same verified drill tool counts, findings, layer visibility and last
+    /// connectivity report, with the session revision it checked, as the pane, and whether a
+    /// package read or a connectivity check for this pane is running.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn inspect(&self, files: &Files, id: ViewId) -> serde_json::Value {
+    pub(super) fn inspect(&self, files: &Files, checks: &Checks, id: ViewId) -> serde_json::Value {
         let package = self.opened.as_ref().map(|opened| {
             serde_json::json!({
                 "filename": opened.name,
@@ -93,7 +107,8 @@ impl State {
                 "findings": opened.package.findings,
             })
         });
-        serde_json::json!({"package": package, "error": self.failure, "reading": files.reading(id, &self.binding)})
+        let connectivity = self.connectivity.as_ref().map(|checked| serde_json::json!({"revision": checked.revision, "report": checked.report}));
+        serde_json::json!({"package": package, "error": self.failure, "reading": files.reading(id, &self.binding), "checking": checks.checking(id, &self.binding), "connectivity": connectivity})
     }
 }
 
@@ -138,8 +153,47 @@ impl PcbApp {
         Ok(())
     }
 
-    /// Install a result only in the review that started it, including when that pane is inactive.
+    /// Start checking the package shown in review `id` against the project's board with the
+    /// checker behind `pcb.check_fabrication_connectivity`. The pane already holds the verified
+    /// package, so the check reuses it instead of rereading the ZIP. The expected nets are read
+    /// here, at the current revision; the copper comparison, which can take seconds on a large
+    /// board, runs on a worker and [`Self::poll_manufacturing`] installs its report. Edits
+    /// nothing. Fails, leaving any earlier report, without a project, board, Manufacturing pane
+    /// or open package, or while another check runs.
+    pub(super) fn check_package_connectivity(&mut self, ctx: &egui::Context, id: ViewId) -> Result<(), String> {
+        if self.manufacturing_checks.busy() {
+            return Err("Finish the current connectivity check first.".into());
+        }
+        let project = self.session.project().ok_or("Open a project with a board first.")?;
+        let board = project.board_target().and_then(|target| project.board_view(target)).ok_or("Create a board before checking connectivity.")?;
+        let revision = self.session.revision();
+        let state = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()).ok_or("Choose a Manufacturing pane.")?;
+        let opened = state.opened.clone().ok_or("Open a fabrication ZIP first.")?;
+        let prepared = board.prepare_fabrication_check(&opened.package);
+        self.manufacturing_checks.start(ctx, id, &state.binding, opened, revision, prepared)?;
+        state.failure = None;
+        Ok(())
+    }
+
+    /// Install finished work only in the review that started it, including when that pane is
+    /// inactive. A connectivity report is dropped when its pane closed or now shows a different
+    /// package; one checked before a later edit is installed and shown as out of date.
     pub(super) fn poll_manufacturing(&mut self, ctx: &egui::Context) {
+        if let Some(finished) = self.manufacturing_checks.poll() {
+            if let Some(state) = self
+                .views
+                .view_mut(finished.owner)
+                .and_then(|view| view.manufacturing.as_mut())
+                .filter(|state| Arc::ptr_eq(&state.binding, &finished.binding))
+                .filter(|state| state.opened.as_ref().is_some_and(|opened| Arc::ptr_eq(opened, &finished.package)))
+            {
+                match finished.report {
+                    Ok(report) => state.connectivity = Some(Checked { revision: finished.revision, report }),
+                    Err(error) => state.failure = Some(error),
+                }
+            }
+            self.repaint_editors(ctx);
+        }
         let Some((id, binding, completion)) = self.manufacturing_files.poll() else { return };
         let Some(state) = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()).filter(|state| Arc::ptr_eq(&state.binding, &binding))
         else {
@@ -202,11 +256,15 @@ impl PcbApp {
         let mut tab = state.tab;
         let docked = self.views.host == self.views.main;
         let ready = !self.manufacturing_files.busy();
+        let checking = self.manufacturing_checks.busy();
         let latest = self.fabrication_exports.latest(&self.session).map(std::path::Path::to_owned);
+        let board = self.session.project().and_then(|project| project.board_target()).is_some();
         let mut open = vec![setup, tool(ToolIcon::Shared("folder"), "Open ZIP", "Open a PCBcraft fabrication ZIP", ready)];
         if latest.is_some() {
             open.push(tool(ToolIcon::Outputs, "Last export", "Open the last saved fabrication ZIP", ready));
         }
+        let check = open.len();
+        open.push(tool(ToolIcon::Erc, "Check connectivity", "Check the package copper against the schematic nets", loaded && board && !checking));
         let view = [
             tool(ToolIcon::Fit, "Fit", "Fit fabrication artwork", loaded),
             RibbonTool {
@@ -254,6 +312,13 @@ impl PcbApp {
         }
         match package_action {
             Some(0) => self.begin_output_setup(),
+            Some(action) if action == check => {
+                if let Err(error) = self.check_package_connectivity(ui.ctx(), id)
+                    && let Some(state) = self.views.active.manufacturing.as_mut()
+                {
+                    state.failure = Some(error);
+                }
+            }
             Some(action) => {
                 if let Err(error) = self.open_fabrication_package(ui.ctx(), id, if action == 1 { None } else { latest })
                     && let Some(state) = self.views.active.manufacturing.as_mut()

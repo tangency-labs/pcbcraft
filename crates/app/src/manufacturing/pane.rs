@@ -1,9 +1,12 @@
 use super::{PcbApp, ViewId};
 use crate::preferences::Navigation;
 use egui::{Color32, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2};
-use pcbcraft_chrome::{Tokens, board, canvas_navigation, controls};
+use pcbcraft_chrome::{Tokens, automation, board, canvas_navigation, controls};
 use pcbcraft_engine::{
-    board::fabrication::review::{Finding, Layer, LayerRole, Mark},
+    board::fabrication::review::{
+        Finding, Layer, LayerRole, Mark, Package,
+        connectivity::{NetRef, PadRef, Report, Verdict},
+    },
     schematic::Point,
 };
 
@@ -13,10 +16,12 @@ impl PcbApp {
     pub(crate) fn manufacturing_pane(&mut self, ui: &mut Ui, id: ViewId, covered: &[Rect]) {
         let navigation = self.preferences.navigation;
         let (name, blocked) = (self.canvas_name(id, "Fabrication canvas"), self.navigation_blocked());
+        let revision = self.session.revision();
         let Some(state) = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()) else { return };
         let tokens = Tokens::get();
         let scheme = review_scheme();
         let reading = self.manufacturing_files.reading(id, &state.binding);
+        let checking = self.manufacturing_checks.checking(id, &state.binding);
         let Some(opened) = state.opened.as_ref() else {
             ui.painter().rect_filled(ui.max_rect(), 0, scheme.background);
             let label = if reading { "Opening fabrication ZIP…" } else { state.failure.as_deref().unwrap_or("Open a PCBcraft fabrication ZIP") };
@@ -39,7 +44,9 @@ impl PcbApp {
             .scope_builder(egui::UiBuilder::new().id_salt("manufacturing_details").max_rect(details), |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(details));
                 ui.painter().rect_filled(details, 0, tokens.panel);
-                let mut focus = None;
+                // The point to centre on, and the copper layer to show for a pad; the profile
+                // otherwise.
+                let mut focus: Option<(Point, Option<usize>)> = None;
                 egui::Frame::new().inner_margin(tokens.space_8).show(ui, |ui| {
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                         ui.add(egui::Label::new(RichText::new(&opened.name).strong()).truncate()).on_hover_text(&opened.name);
@@ -66,10 +73,23 @@ impl PcbApp {
                         for finding in &opened.package.findings {
                             if let Finding::OpenOutline { endpoints, first } = finding {
                                 if controls::button(ui, format!("Open outline ({endpoints} ends)")).clicked() {
-                                    focus = Some(*first);
+                                    focus = Some((*first, None));
                                 }
                             } else {
                                 ui.label(finding_label(finding));
+                            }
+                        }
+
+                        if checking || state.connectivity.is_some() {
+                            ui.separator();
+                            ui.label(RichText::new("Connectivity").strong());
+                        }
+                        if checking {
+                            ui.label("Checking connectivity…");
+                        }
+                        if let Some(checked) = &state.connectivity {
+                            if let Some(pad) = connectivity(ui, id, &checked.report, &opened.package, checked.revision != revision, tokens.error) {
+                                focus = Some(pad);
                             }
                         }
 
@@ -97,9 +117,9 @@ impl PcbApp {
                 focus
             })
             .inner;
-        if let Some(point) = focused {
-            for (layer, visible) in opened.package.layers.iter().zip(&mut state.visible) {
-                if layer.role == LayerRole::Profile {
+        if let Some((point, shown)) = focused {
+            for (index, (layer, visible)) in opened.package.layers.iter().zip(&mut state.visible).enumerate() {
+                if shown.map_or(layer.role == LayerRole::Profile, |shown| shown == index) {
                     *visible = true;
                 }
             }
@@ -122,6 +142,77 @@ impl PcbApp {
         });
         self.note_navigation_bar(bar.rect);
     }
+}
+
+/// List the connectivity report: a status line, then one row per open, short and missing pad.
+/// A row whose pad the copper plots name centres the canvas on that pad's first mark; the
+/// return value is that point and the index of its copper layer. Handles are
+/// `manufacturing:VIEW_ID:connectivity` for the status and `…:open:N`, `…:short:N` and
+/// `…:missing:N` for the rows, in report order.
+fn connectivity(ui: &mut Ui, id: ViewId, report: &Report, package: &Package, outdated: bool, error: Color32) -> Option<(Point, Option<usize>)> {
+    let scope = format!("manufacturing:{}:connectivity", id.0);
+    let status = match report.verdict {
+        Verdict::Match => RichText::new(format!("Match · {} nets, {} pads", report.checked.nets, report.checked.pads)),
+        Verdict::Mismatch => {
+            RichText::new(format!("Mismatch · {} open, {} short, {} missing", report.opens.len(), report.shorts.len(), report.missing_pads.len()))
+                .color(error)
+        }
+        Verdict::Incomplete => RichText::new("Incomplete").color(error),
+    };
+    let response = ui.add(egui::Label::new(status).wrap());
+    automation::publish(ui, &response, scope.clone());
+    if outdated {
+        ui.label("The design changed after this check.");
+    }
+    for gap in &report.incomplete {
+        ui.add(egui::Label::new(gap.message.as_str()).wrap());
+    }
+    let mut focus = None;
+    let mut row = |ui: &mut Ui, label: String, handle: String, pad: Option<&PadRef>| {
+        let target = pad.and_then(|pad| pad_location(package, pad));
+        if controls::named_button(ui, target.is_some(), label, handle).clicked() {
+            focus = target.map(|(point, layer)| (point, Some(layer)));
+        }
+    };
+    for (index, open) in report.opens.iter().enumerate() {
+        let pieces = open.fragments.iter().map(|pads| pad_list(pads)).collect::<Vec<_>>().join(" / ");
+        let first = open.fragments.first().and_then(|pads| pads.first());
+        row(ui, format!("Open · {} · {pieces}", net_name(&open.net)), format!("{scope}:open:{index}"), first);
+    }
+    for (index, short) in report.shorts.iter().enumerate() {
+        let nets = short.nets.iter().map(|net| format!("{} ({})", net_name(&net.net), pad_list(&net.pads))).collect::<Vec<_>>().join(" + ");
+        let first = short.nets.first().and_then(|net| net.pads.first());
+        row(ui, format!("Short · {nets}"), format!("{scope}:short:{index}"), first);
+    }
+    for (index, missing) in report.missing_pads.iter().enumerate() {
+        row(ui, format!("Missing · {} · {}", net_name(&missing.net), pad_name(&missing.pad)), format!("{scope}:missing:{index}"), Some(&missing.pad));
+    }
+    focus
+}
+
+/// A net's name, or a placeholder for an unconnected terminal.
+fn net_name(net: &NetRef) -> &str {
+    net.net.as_deref().unwrap_or("unconnected")
+}
+
+/// A pad as `R1.2`.
+fn pad_name(pad: &PadRef) -> String {
+    format!("{}.{}", pad.reference, pad.pad)
+}
+
+/// Pads joined with commas.
+fn pad_list(pads: &[PadRef]) -> String {
+    pads.iter().map(pad_name).collect::<Vec<_>>().join(", ")
+}
+
+/// The centre of the first mark a copper plot names for `pad`, with that plot's layer index, or
+/// `None` when no copper plot names it.
+fn pad_location(package: &Package, pad: &PadRef) -> Option<(Point, usize)> {
+    package.layers.iter().enumerate().filter(|(_, layer)| layer.copper.is_some()).find_map(|(index, layer)| {
+        let marks = layer.pads.iter().find(|marks| marks.reference == pad.reference && marks.pin == pad.pad)?;
+        let [a, b] = layer.marks.get(marks.marks.start)?.bounds();
+        Some((Point { x_nm: a.x_nm.midpoint(b.x_nm), y_nm: a.y_nm.midpoint(b.y_nm) }, index))
+    })
 }
 
 /// Use the same pan, zoom and Fit semantics as the definition editors, with Y-up output.

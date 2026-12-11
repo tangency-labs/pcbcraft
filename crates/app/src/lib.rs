@@ -470,6 +470,7 @@ pub struct PcbApp {
     library_checks: library_workspace::checks::Checks,
     library_inventory: std::cell::RefCell<library_workspace::project::Cache>,
     manufacturing_files: manufacturing::Files,
+    manufacturing_checks: manufacturing::Checks,
     #[cfg(not(target_arch = "wasm32"))]
     render_worker: render_workspace::Worker,
     #[cfg(not(target_arch = "wasm32"))]

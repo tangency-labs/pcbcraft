@@ -1261,7 +1261,9 @@ paste, silkscreen, outline and drill hits. Drill layers list tool diameters
 and hit counts. Preflight checks the included files and reports empty outlines
 and open ends. Packages generated with the default export command are also
 checked for required copper, outline and plated drill files. Select an open
-outline finding to center on an endpoint.
+outline finding to center on an endpoint. **Check connectivity** compares the package's copper with
+the schematic nets and lists opens, shorts and missing pads; select one to center on its
+first pad. See [connectivity checking](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic).
 
 The review uses the exported coordinates and checks that frame identifiers agree
 when present. The workspace is read-only. The manifest records

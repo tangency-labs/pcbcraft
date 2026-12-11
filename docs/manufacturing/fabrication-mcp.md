@@ -215,5 +215,20 @@ The check covers the file set PCBcraft writes. It does not verify the board mode
 pad-to-via connectivity there), package provenance or check freshness
 ([#88](https://github.com/tangency-labs/pcbcraft/issues/88)). Pads with copper only on
 inner layers carry no `.P` attribute and are reported as missing. Blind and buried
-vias and back-drilling are not modelled: every plated hole is a through hole. The Manufacturing workspace does not yet offer the check; use the
-command.
+vias and back-drilling are not modelled: every plated hole is a through hole.
+
+In the Manufacturing workspace, **Review → Package → Check connectivity**
+(`toolbar:Package:Check connectivity`) runs the same checker on the package open in
+that pane, against the project's board, without rereading the ZIP or applying the
+8 MiB transport limit. The expected nets are read when the check starts; the copper
+comparison then runs on a background thread on the desktop (inline in the browser), and
+one check runs at a time. The pane lists the verdict, any reasons it is incomplete, and
+one row per open, short and missing pad with the net names and pads; selecting a row
+centers on the first named pad and shows its copper layer. The result is marked out
+of date after any design edit, including one made while the check ran, and cleared when
+another package opens; a check still running when another package opens is discarded. Handles are
+`manufacturing:VIEW_ID:connectivity` for the verdict and
+`manufacturing:VIEW_ID:connectivity:open:N`, `…:short:N` and `…:missing:N` for the
+rows, in report order. `views[].manufacturing.connectivity` in `inspect_editor`
+holds the report and the session `revision` it checked, and `views[].manufacturing.checking`
+is true while that pane's check runs.
