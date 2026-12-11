@@ -338,3 +338,62 @@ fn driving_rows_on_a_board_with_a_curved_outline_save_as_format_76() {
     let docs = bytes(&s);
     assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
 }
+
+/// A driving relation together with a zone's unconnected-island area limit saves as format 82,
+/// which carries both, and round-trips. Format 80 refuses the limit, formats 73 and 81 refuse the
+/// driving row, and clearing either feature moves the board to the other's own format (80 or
+/// 73); Undo restores the format 82 bytes.
+#[test]
+fn driving_rows_with_an_island_area_limit_select_format_82() {
+    let mut s = fixture(false);
+    let symbols = s.project().unwrap().symbols().iter().map(|sym| sym.id()).collect::<Vec<_>>();
+    run(&mut s, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"2"},"to":{"symbol":symbols[1],"terminal":"1"}})).unwrap();
+    run(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true})).unwrap();
+    let layer = crate::board::track::tests::copper_layers(&s)[0];
+    let net = s.project().unwrap().net_registry.records[0].id;
+    let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":5_000_000,"y_nm":0},{"x_nm":5_000_000,"y_nm":5_000_000},{"x_nm":0,"y_nm":5_000_000}]);
+    run(&mut s, crate::board::zones::ADD_ZONE, json!({"layer":layer,"net":net,"points":points})).unwrap();
+    let zone = s.project().unwrap().board.zones[0].id;
+    let plain = s.project().unwrap().board.zones[0].options.clone();
+    let limited = crate::board::zones::Options { min_unconnected_island_area_nm2: 2_000_000_000_000, remove_unconnected_islands: false, ..plain };
+    run(&mut s, crate::board::zones::SET_ZONE, json!({"zone":zone,"options":limited})).unwrap();
+    assert_eq!(board_format(&s), "pcbcraft-board/73");
+
+    let a0 = pick(&mut s, 0, "fp.origin", None);
+    let relation = add(&mut s, "horizontal", origin(), a0);
+    assert_eq!(board_format(&s), "pcbcraft-board/73", "a reference relation keeps the island area format");
+    edit(&mut s, &relation, json!({"driving":true})).unwrap();
+    assert_eq!(board_format(&s), "pcbcraft-board/82");
+    let both = bytes(&s);
+    let reopened = decode_documents(&both).unwrap();
+    assert_eq!(reopened.board.zones[0].options.min_unconnected_island_area_nm2, 2_000_000_000_000);
+    assert!(reopened.board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving));
+    assert_eq!(encode_documents(reopened).unwrap(), both);
+
+    let path = test_board_path(&both);
+    let as_header = |to: &str| {
+        let mut board: Value = serde_json::from_slice(&both[&path]).unwrap();
+        board["format"] = json!(to);
+        let mut doc = both.clone();
+        doc.insert(path.clone(), serde_json::to_vec(&board).unwrap());
+        decode_documents(&doc).map(drop).unwrap_err()
+    };
+    let error = as_header("pcbcraft-board/80");
+    assert!(error.contains("min_unconnected_island_area_nm2 requires board format 73, 76, 81 or 82"), "{error}");
+    for header in ["pcbcraft-board/73", "pcbcraft-board/81"] {
+        let error = as_header(header);
+        assert!(error.contains("driving relations require board format 76, 80 or 82"), "{header}: {error}");
+    }
+
+    // Clearing the limit leaves only the driving row: format 80. Making the row a reference
+    // instead leaves only the limit: format 73.
+    let cleared = crate::board::zones::Options { min_unconnected_island_area_nm2: 0, ..s.project().unwrap().board.zones[0].options.clone() };
+    run(&mut s, crate::board::zones::SET_ZONE, json!({"zone":zone,"options":cleared})).unwrap();
+    assert_eq!(board_format(&s), "pcbcraft-board/80");
+    s.execute("edit.undo", &Value::Null).unwrap();
+    assert_eq!(bytes(&s), both);
+    edit(&mut s, &relation, json!({"driving":false})).unwrap();
+    assert_eq!(board_format(&s), "pcbcraft-board/73");
+    s.execute("edit.undo", &Value::Null).unwrap();
+    assert_eq!(bytes(&s), both);
+}

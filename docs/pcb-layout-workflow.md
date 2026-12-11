@@ -243,15 +243,15 @@ out-of-range or coincident centers, a new short, or exceeding the board limit of
 | Slice | Stored formats | Stored |
 | --- | --- | --- |
 | 1. Footprint moves carry copper | none | — |
-| 2. Board rules (implemented) | board/59–/72, /75, /76, /79, /80 | Board-scoped rule records |
+| 2. Board rules (implemented) | board/59–/73, /75, /76, /79–/82 | Board-scoped rule records |
 | 2. Net classes (implemented) | project/20 for definitions; project/21 with bindings; instances/3 for board-owned bindings | Project class definitions and assignments to persistent net IDs; consumers add no saved vocabulary |
 | 3. Clearance while routing | none | — |
-| 4. Zones | board/59–/72, /75, /76, /79, /80 | Zone outlines and connection-removal settings; fills are not stored |
+| 4. Zones | board/59–/73, /75, /76, /79–/82 | Zone outlines and island-removal settings; fills are not stored |
 | 5. Push-and-shove | none | — |
-| Placed-footprint lock metadata | [board/59–/72, /75, /76, /79, /80](formats/native-project-storage.md#placed-footprint-lock-metadata) | Optional placement lock flags |
-| Named layer groups | [board/59–/72, /75, /76, /79, /80](formats/native-project-storage.md#named-layer-groups) | Authored named groups |
+| Placed-footprint lock metadata | [board/59–/73, /75, /76, /79–/82](formats/native-project-storage.md#placed-footprint-lock-metadata) | Optional placement lock flags |
+| Named layer groups | [board/59–/73, /75, /76, /79–/82](formats/native-project-storage.md#named-layer-groups) | Authored named groups |
 
-Current saves use board/59–/72, /75, /76, /79 or /80 according to board features (59 by default, 60 with pad overrides, 61 with board-only footprints, 62 with filled silkscreen polygons, 63 with zone holes, 64 with copper-pour keepouts, 65 with standalone silkscreen text, 66 with local nets, 67 with windowed paste openings, 68 with via protection, 69 with a zone minimum width, 70 with a zone on several copper layers, 71 with length-matching groups, 72 with solder mask entries, 75 with a zone minimum width together with a zone on several copper layers, length-matching groups or a solder mask entry, 76 with drawing arcs, 79 with a multi-layer zone and length-matching groups or solder mask entries, or 80 with a driving placement dimension), even when no zone uses connection-based island removal. Board/43 and earlier supported boards load with the option off and
+Current saves use board/59–/73, /75, /76 or /79–/82 according to board features (59 by default, 60 with pad overrides, 61 with board-only footprints, 62 with filled silkscreen polygons, 63 with zone holes, 64 with copper-pour keepouts, 65 with standalone silkscreen text, 66 with local nets, 67 with windowed paste openings, 68 with via protection, 69 with a zone minimum width, 70 with a zone on several copper layers, 71 with length-matching groups, 72 with solder mask entries, 73 with a zone's nonzero `min_unconnected_island_area_nm2`, 75 with a zone minimum width together with a zone on several copper layers, length-matching groups or a solder mask entry, 76 with drawing arcs, 79 with a multi-layer zone and length-matching groups or solder mask entries, 80 with a driving placement dimension, 81 with a multi-layer zone and an island area limit, or 82 with an island area limit and a minimum width or driving dimension), even when no zone uses connection-based island removal. Board/43 and earlier supported boards load with the option off and
 adopt the current format for their contents on Save. Subsequent no-op saves preserve current bytes. See the
 [native board format](formats/native-project-storage.md#current-board-records).
 

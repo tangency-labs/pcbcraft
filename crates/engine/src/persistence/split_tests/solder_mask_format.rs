@@ -2,8 +2,8 @@
 //! the entries under an earlier header keep opening and move to format 72 on their next save.
 use super::*;
 use crate::persistence::documents::{
-    CURVED_DRAWING_BOARD_FORMAT, DRIVING_RELATION_BOARD_FORMAT, MATCHING_MULTI_LAYER_BOARD_FORMAT, MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT,
-    SOLDER_MASK_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT,
+    COMBINED_ISLAND_AREA_BOARD_FORMAT, CURVED_DRAWING_BOARD_FORMAT, DRIVING_RELATION_BOARD_FORMAT, MATCHING_MULTI_LAYER_BOARD_FORMAT,
+    MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT, SOLDER_MASK_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT,
 };
 use crate::{INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP, SET_VIA_PROTECTION};
 
@@ -101,8 +101,8 @@ fn earlier_headers_with_solder_mask_entries_open_and_save_as_format_72() {
     let unmasked = with_board_header(&documents(&board_session()), CURRENT_BOARD_FORMAT, SOLDER_MASK_BOARD_FORMAT);
     assert!(decode_documents(&unmasked).unwrap_err().contains("format 72 requires a front or back solder mask entry"));
     assert!(decode_documents(&with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/43")).unwrap_err().contains("solder mask"));
-    let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/81");
-    assert_eq!(decode_documents(&newer_header).unwrap_err(), newer(&path, "pcbcraft-board/81", DRIVING_RELATION_BOARD_FORMAT));
+    let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/83");
+    assert_eq!(decode_documents(&newer_header).unwrap_err(), newer(&path, "pcbcraft-board/83", COMBINED_ISLAND_AREA_BOARD_FORMAT));
 }
 
 /// Mask entries combine with via protection under format 72 and round-trip both. A board saved
@@ -286,5 +286,77 @@ fn curved_outline_with_a_multi_layer_minimum_width_zone_round_trips_in_format_76
     apply(&mut s, DELETE_DRAWING, json!({"drawing":drawing}));
     let restored = documents(&s);
     assert_eq!(board_format(&restored), MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT);
+    assert_round_trip(&s, &restored);
+}
+
+/// A closed curved Board Outline on a board whose zone sets an unconnected-island area limit is
+/// written in format 76, and reopening keeps the outline arcs and the limit byte for byte. Format
+/// 73 refuses the drawing arcs. Without the curved outline the limit alone is format 73, and with a
+/// minimum width as well it is format 82; adding the curved outline back moves both to 76.
+#[test]
+fn curved_outline_with_a_zone_island_area_limit_round_trips_in_format_76() {
+    use crate::board::zones::{ADD_ZONE, SET_ZONE};
+    use crate::persistence::documents::UNCONNECTED_ISLAND_AREA_BOARD_FORMAT;
+    use crate::{ADD_DRAWING, CONNECT_PINS, DELETE_DRAWING, PLACE_RESISTOR, board::setup::LayerPurpose};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    for x in [0, 25_400_000, 50_800_000] {
+        apply(&mut s, PLACE_RESISTOR, json!({"x_nm":x,"y_nm":0}));
+    }
+    apply(&mut s, CONNECT_PINS, json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":{"symbol":"symbol-3","terminal":"1"}}));
+    apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    let (copper, outline) = {
+        let board = s.project().unwrap().boards().next().unwrap();
+        let layers = board.layers();
+        let copper = layers.iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
+        (copper, layers.iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id)
+    };
+    let anchor = s.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    let points = json!([{"x_nm":5_000_000,"y_nm":-2_000_000},{"x_nm":9_000_000,"y_nm":-2_000_000},{"x_nm":9_000_000,"y_nm":2_000_000},{"x_nm":5_000_000,"y_nm":2_000_000}]);
+    apply(&mut s, ADD_ZONE, json!({"layer":copper,"points":points,"target":{"kind":"derived","anchor":anchor}}));
+    let zone = s.project().unwrap().board.zones[0].clone();
+    let limited = crate::board::zones::Options {
+        min_unconnected_island_area_nm2: 2_000_000_000_000,
+        remove_unconnected_islands: false,
+        ..zone.options.clone()
+    };
+    apply(&mut s, SET_ZONE, json!({"zone":zone.id,"options":limited}));
+    let flat = documents(&s);
+    assert_eq!(board_format(&flat), UNCONNECTED_ISLAND_AREA_BOARD_FORMAT);
+    assert_round_trip(&s, &flat);
+
+    let arcs: Vec<Value> = [0, 1].map(|edge| json!({"edge":edge,"center":{"x_nm":10_000_000,"y_nm":0},"direction":"clockwise"})).into();
+    let circle = json!({
+        "layer":outline,
+        "points":[{"x_nm":0,"y_nm":0},{"x_nm":20_000_000,"y_nm":0}],
+        "closed":true,
+        "arcs":arcs,
+    });
+    apply(&mut s, ADD_DRAWING, circle.clone());
+    let combined = documents(&s);
+    assert_eq!(board_format(&combined), CURVED_DRAWING_BOARD_FORMAT);
+    assert_round_trip(&s, &combined);
+    let reopened = decode_documents(&combined).unwrap();
+    assert_eq!(reopened.board.zones[0].options.min_unconnected_island_area_nm2, 2_000_000_000_000);
+    assert!(reopened.board.drawings.as_ref().unwrap().items.iter().any(|item| item.closed && item.arcs.len() == 2 && item.layer == outline));
+    let as_73 = with_board_header(&combined, CURVED_DRAWING_BOARD_FORMAT, UNCONNECTED_ISLAND_AREA_BOARD_FORMAT);
+    assert!(decode_documents(&as_73).unwrap_err().contains("curved drawings require"));
+
+    // A minimum width on the same zone moves the board without the outline to format 82; the
+    // curved outline keeps it at 76.
+    let both = crate::board::zones::Options { min_width_nm: 150_000, ..s.project().unwrap().board.zones[0].options.clone() };
+    apply(&mut s, SET_ZONE, json!({"zone":zone.id,"options":both}));
+    let curved_both = documents(&s);
+    assert_eq!(board_format(&curved_both), CURVED_DRAWING_BOARD_FORMAT);
+    assert_round_trip(&s, &curved_both);
+    let reopened = decode_documents(&curved_both).unwrap();
+    assert_eq!(reopened.board.zones[0].options.min_width_nm, 150_000);
+    assert_eq!(reopened.board.zones[0].options.min_unconnected_island_area_nm2, 2_000_000_000_000);
+
+    let drawing = s.project().unwrap().board.drawings.as_ref().unwrap().items.iter().find(|item| !item.arcs.is_empty()).unwrap().id;
+    apply(&mut s, DELETE_DRAWING, json!({"drawing":drawing}));
+    let restored = documents(&s);
+    assert_eq!(board_format(&restored), COMBINED_ISLAND_AREA_BOARD_FORMAT);
     assert_round_trip(&s, &restored);
 }

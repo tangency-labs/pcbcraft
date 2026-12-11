@@ -2801,14 +2801,24 @@ const CATALOG: &[Command] = &[
     Command {
         id: wire::cleanup::PREVIEW,
         title: "Preview Wire Cleanup",
-        summary: "Preview rerouting selected wires without editing. Includes each changed route, the before-and-after totals for bends, crossings and length, and the selected wires still through a symbol body or over a pin. Endpoints, junctions and unselected wires stay fixed.",
+        summary: "Preview rerouting selected wires without editing. Includes each changed route, the before-and-after totals for bends, crossings and length, the locked wires skipped, and the selected wires still through a symbol body or over a pin. Endpoints, junctions, locked and unselected wires stay fixed.",
         params: &[ITEMS, Param { required: false, ..EXPECTED_REVISION }],
     },
     Command {
         id: wire::cleanup::CLEAN_UP,
         title: "Clean Up Selected Wires",
-        summary: "Reroute selected wires between their existing endpoints. Uses the previewed routes, clear of symbols, labels and other wires' contacts, with the lowest weighted cost of crossings, bends and length, and lists the selected wires still through a symbol body or over a pin. The netlist and unselected wires are unchanged. Undoable.",
+        summary: "Reroute selected wires between their existing endpoints. Uses the previewed routes, clear of symbols, labels and other wires' contacts, with the lowest weighted cost of crossings, bends and length, and lists the locked wires skipped and the selected wires still through a symbol body or over a pin. The netlist, locked and unselected wires are unchanged. Undoable.",
         params: &[ITEMS, EXPECTED_REVISION],
+    },
+    Command {
+        id: wire::lock::SET_WIRES_LOCKED,
+        title: "Set Wire Lock",
+        summary: "Lock or unlock the selected wires in one undo step. Clean Up Wires keeps locked wires exactly as drawn and reports them as skipped; other wire edits ignore the lock. Unknown wire IDs refuse the whole request.",
+        params: &[
+            Param { required: true, name: "items", summary: "Wire IDs from project inspection, and nothing else", kind: ParamKind::Selection },
+            Param { name: "locked", required: true, summary: "True locks the wires; false unlocks them", kind: ParamKind::Locked },
+            EXPECTED_REVISION,
+        ],
     },
     Command {
         id: ATTACH_JUNCTION,
@@ -6137,6 +6147,7 @@ impl Session {
             | sheet_split::SPLIT
             | wire::cleanup::PREVIEW
             | wire::cleanup::CLEAN_UP
+            | wire::lock::SET_WIRES_LOCKED
             | PLACE_FOOTPRINT
             | ASSIGN_FOOTPRINT
             | INITIALIZE_UPDATE_BASELINE
@@ -6407,8 +6418,9 @@ impl Session {
     /// Board copy and cut return clipboard text bounded by the shared clipboard limit.
     /// Board creation adds a `next` field naming `pcb.initialize_board_setup` while the new
     /// board has no setup. Wire cleanup adds `wire_cleanup.obstructed`, the selected wires
-    /// still through or along a symbol body or over a pin after the cleanup. `schematic.place_part` adds
-    /// `placed_part`, naming the new part and each placed unit's symbol ID.
+    /// still through or along a symbol body or over a pin after the cleanup, and
+    /// `wire_cleanup.skipped_locked_wires`, the selected locked wires it left as drawn.
+    /// `schematic.place_part` adds `placed_part`, naming the new part and each placed unit's symbol ID.
     /// Authorized symbol-field dry runs, annotation previews and split previews return proposals without
     /// publishing edits. Failed commands leave the project intact. Scope refusals precede
     /// validation; otherwise a stale `expected_revision` is reported first unless the command
@@ -6791,9 +6803,9 @@ impl Session {
     /// `courtyard_overlaps`, `pcb.place_near_pad` also returns `placement`, and a footprint-move
     /// dry run adds `"dry_run": true`. `schematic.draw_wire` adds `wire_changes`. Creating board
     /// commands include the identities they created (see [`Self::create_with_ids`]). Wire cleanup
-    /// also returns `wire_cleanup.obstructed`. `schematic.place_part` adds `placed_part` (see
-    /// [`Self::placed_part`]). Every other command returns the revision from [`Self::apply`].
-    /// Scope and stale-revision refusals come first, as in `execute`.
+    /// also returns `wire_cleanup.obstructed` and `wire_cleanup.skipped_locked_wires`. `schematic.place_part`
+    /// adds `placed_part` (see [`Self::placed_part`]). Every other command returns the revision from
+    /// [`Self::apply`]. Scope and stale-revision refusals come first, as in `execute`.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
         if id == DRAW_WIRE {
             return self.draw_wire_with_changes(params, false);
@@ -7374,6 +7386,7 @@ impl Session {
                 | sheet_split::SPLIT
                 | wire::cleanup::PREVIEW
                 | wire::cleanup::CLEAN_UP
+                | wire::lock::SET_WIRES_LOCKED
                 | PLACE_FOOTPRINT
                 | ASSIGN_FOOTPRINT
                 | INITIALIZE_UPDATE_BASELINE
@@ -7653,6 +7666,7 @@ impl Session {
                 self.preview_wire_cleanup(params)?;
             }
             wire::cleanup::CLEAN_UP => self.clean_up_wires(params)?,
+            wire::lock::SET_WIRES_LOCKED => self.set_wires_locked(params)?,
             ASSIGN_FOOTPRINT => self.assign_footprint(params)?,
             INITIALIZE_UPDATE_BASELINE => self.initialize_update_baseline(params)?,
             PREVIEW_UPDATE => self.preview_board_update(params)?,
@@ -8262,6 +8276,7 @@ impl Session {
             ordinal: self.next_object_id()?,
             endpoints: terminals.map(WireEndpoint::Terminal),
             bends,
+            locked: false,
         });
         project.sheet_mut().connectivity = Arc::default();
         self.change(project)?;
