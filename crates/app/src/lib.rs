@@ -1369,7 +1369,9 @@ impl PcbApp {
     fn help_action(&mut self, pick: Help) {
         match pick {
             Help::About => self.dialog = Dialog::About,
-            Help::Shortcuts => self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences.clone(), &self.keymap)),
+            Help::Shortcuts => {
+                self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences.clone(), &self.keymap))
+            }
             Help::Report => self.open_report(),
             #[cfg(not(target_arch = "wasm32"))]
             Help::CheckUpdates => {
@@ -1563,7 +1565,9 @@ impl PcbApp {
     fn open_assistant_settings(&mut self, request: assistant::SettingsRequest) {
         self.dismiss_library_pin_remap();
         self.dialog = match request {
-            assistant::SettingsRequest::Settings => Dialog::Preferences(preferences::PreferencesWindow::at_ai(self.preferences.clone(), &self.keymap)),
+            assistant::SettingsRequest::Settings => {
+                Dialog::Preferences(preferences::PreferencesWindow::at_ai(self.preferences.clone(), &self.keymap))
+            }
             assistant::SettingsRequest::Add(form) => Dialog::Agent { form, return_to: None },
         };
     }
