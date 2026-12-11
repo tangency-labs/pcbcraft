@@ -35,6 +35,22 @@ pub(super) struct Inspection {
     pub(super) row_builds: usize,
 }
 
+/// Bus findings shown in the ERC dialog before the no-connect rows.
+const BUS_ROWS: usize = 20;
+
+/// List the bus rule's findings as plain lines: severity, rule and the bus or entry. Their
+/// positions and names stay in the shared report and in `schematic.inspect_buses`.
+fn bus_findings(ui: &mut Ui, report: &pcbcraft_engine::buses::Report) {
+    ui.label(shell::dim(format!("{} · Findings: {}", erc::BUS.title, report.total_findings)));
+    for finding in report.findings.iter().take(BUS_ROWS) {
+        let names = if finding.names.is_empty() { String::new() } else { format!(" ({})", finding.names.join(", ")) };
+        ui.label(format!("{} · {} · {}{names}", finding.severity, finding.rule.replace('_', " "), finding.object));
+    }
+    if report.total_findings > BUS_ROWS {
+        ui.label(shell::dim(format!("{} more bus findings", report.total_findings - BUS_ROWS)));
+    }
+}
+
 impl Inspection {
     pub(super) fn new(source: ViewInput) -> Self {
         Self {
@@ -203,13 +219,13 @@ pub(super) fn paint(ui: &mut Ui, painter: &Painter, project: &Project, camera: &
                 painter,
                 center,
                 camera.unit_step(),
-                if connected || incompatible { Tokens::plain().error } else { Tokens::plain().schematic_no_connect },
+                if connected || incompatible { Tokens::drawing().error } else { Tokens::drawing().schematic_no_connect },
             );
             let target = Attachment::Pin(pcbcraft_engine::no_connect::Target { part: symbol.component_id(), terminal: terminal.number().into() });
             if selected.no_connects.contains(&target) {
-                selection_outline(painter, center, camera.unit_step(), Tokens::plain().accent);
+                selection_outline(painter, center, camera.unit_step(), Tokens::drawing().accent);
             } else if highlighted.no_connects.contains(&target) {
-                selection_outline(painter, center, camera.unit_step(), Tokens::plain().schematic_highlight);
+                selection_outline(painter, center, camera.unit_step(), Tokens::drawing().schematic_highlight);
             }
             ui.interact(
                 Rect::from_center_size(center, vec2(12., 12.)),
@@ -226,11 +242,11 @@ pub(super) fn paint(ui: &mut Ui, painter: &Painter, project: &Project, camera: &
         if !rect.contains(center) {
             continue;
         }
-        cross(painter, center, camera.unit_step(), if conflict { Tokens::plain().error } else { Tokens::plain().schematic_no_connect });
+        cross(painter, center, camera.unit_step(), if conflict { Tokens::drawing().error } else { Tokens::drawing().schematic_no_connect });
         if selected.no_connects.contains(&Attachment::WireEnd(target.clone())) {
-            selection_outline(painter, center, camera.unit_step(), Tokens::plain().accent);
+            selection_outline(painter, center, camera.unit_step(), Tokens::drawing().accent);
         } else if highlighted.no_connects.contains(&Attachment::WireEnd(target.clone())) {
-            selection_outline(painter, center, camera.unit_step(), Tokens::plain().schematic_highlight);
+            selection_outline(painter, center, camera.unit_step(), Tokens::drawing().schematic_highlight);
         }
         ui.interact(Rect::from_center_size(center, vec2(20., 20.)), ui.scope_id().with(("no_connect_end", &target.junction)), egui::Sense::hover())
             .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, "No connect wire end"));
@@ -388,8 +404,12 @@ impl PcbApp {
                 (Some((ran, _)), Some(report)) => {
                     ui.label(shell::dim(format!("Revision {} · {}", ran.revision, erc::NO_CONNECT.title)));
                     ui.label(format!("No-connect markers: {} · Findings: {}", report.total_markers, report.total_findings));
-                    if report.total_findings == 0 && report.total_markers == 0 {
+                    let buses = ran.bus().filter(|buses| buses.total_findings > 0);
+                    if report.total_findings == 0 && report.total_markers == 0 && buses.is_none() {
                         ui.label("No problems found.");
+                    }
+                    if let Some(buses) = buses {
+                        bus_findings(ui, buses);
                     }
                 }
                 (Some((ran, _)), None) => {

@@ -15,6 +15,7 @@ use pcbcraft_engine::{
 use pcbcraft_mcp::{
     Backend, Failure, Headless, Save, SaveAs, SavedProject, Server,
     live::{Remote, TOKEN_ENV},
+    timing::{TimingSink, format_summary, summarize_file},
 };
 use pcbcraft_storage::in_place::Baseline;
 
@@ -44,6 +45,8 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         DESTINATION, a .pc package or a new folder, and list what was left out.
        pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION
                         Also import footprints, routed copper, and the outline from the matching .kicad_pcb file.
+       pcbcraft-cli timing-summary FILE
+                        Summarize per-phase call timings recorded to FILE when PCBCRAFT_MCP_TIMING=FILE is set.
        pcbcraft-cli --help, -h
                         Print this usage information.
        pcbcraft-cli --version";
@@ -70,6 +73,7 @@ fn main() -> ExitCode {
         [command, flag, board, source, destination] if command == "import-kicad" && flag == "--board" => {
             import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination))
         }
+        [command, file] if command == "timing-summary" => timing_summary(Path::new(file)),
         [command, options @ ..] if command == "recovery" => {
             let Some(action) = recovery_options(options) else {
                 eprintln!("{}", usage());
@@ -420,9 +424,18 @@ fn connect_editor(port: &std::ffi::OsStr, token_file: Option<&Path>) -> Result<R
     }
 }
 
-/// Serve the selected backend on stdio.
+/// Read a JSONL per-phase timing file and print its per-method and per-phase summary.
+fn timing_summary(path: &Path) -> Result<(), String> {
+    let summary = summarize_file(path)?;
+    print!("{}", format_summary(&summary));
+    Ok(())
+}
+
+/// Serve the selected backend on stdio, enabling per-phase call timing when `PCBCRAFT_MCP_TIMING`
+/// names an output file.
 fn serve(backend: Box<dyn Backend>) -> Result<(), String> {
-    Server::new(backend).serve(std::io::stdin().lock(), std::io::stdout().lock()).map_err(|error| error.to_string())
+    let timing = TimingSink::from_env()?;
+    Server::new(backend).with_optional_timing(timing).serve(std::io::stdin().lock(), std::io::stdout().lock()).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -488,7 +501,7 @@ mod tests {
     /// Run `file.save_as` through the MCP `execute` tool.
     fn save_as(session: &mut Headless, path: &Path, format: &str) -> serde_json::Value {
         let params = serde_json::json!({"path": path.to_str().unwrap(), "format": format});
-        pcbcraft_mcp::call_tool(session, "execute", &serde_json::json!({"command": "file.save_as", "params": params}))
+        pcbcraft_mcp::call_tool(session, "execute", &serde_json::json!({"command": "file.save_as", "params": params}), None)
     }
 
     /// The published code of a failed tool result.
@@ -510,11 +523,11 @@ mod tests {
         let before = files(&root.join("source"));
         let mut session = headless(SessionScope::Edit, Some(entry.as_path()), Some(opened));
 
-        let listed = pcbcraft_mcp::call_tool(&mut session, "list_commands", &serde_json::json!({"filter": "file.save"}));
+        let listed = pcbcraft_mcp::call_tool(&mut session, "list_commands", &serde_json::json!({"filter": "file.save"}), None);
         let listed: serde_json::Value = serde_json::from_str(listed["content"][0]["text"].as_str().unwrap()).unwrap();
         assert!(listed.as_array().unwrap().iter().any(|command| command["id"] == pcbcraft_mcp::SAVE_AS), "{listed}");
         assert!(listed.as_array().unwrap().iter().any(|command| command["id"] == pcbcraft_mcp::SAVE), "{listed}");
-        let described = pcbcraft_mcp::call_tool(&mut session, "describe_command", &serde_json::json!({"command": "file.save_as"}));
+        let described = pcbcraft_mcp::call_tool(&mut session, "describe_command", &serde_json::json!({"command": "file.save_as"}), None);
         assert_eq!(described["structuredContent"]["scope"], "edit", "{described}");
         assert_eq!(described["structuredContent"]["command"]["id"], pcbcraft_mcp::SAVE_AS, "{described}");
 
@@ -714,13 +727,13 @@ mod tests {
     /// Run `project.rename` through the MCP `execute` tool and require success.
     fn rename(session: &mut Headless, name: &str) {
         let params = serde_json::json!({"command": "project.rename", "params": {"name": name}, "inspect": false});
-        let renamed = pcbcraft_mcp::call_tool(session, "execute", &params);
+        let renamed = pcbcraft_mcp::call_tool(session, "execute", &params, None);
         assert_ne!(renamed["isError"], true, "{renamed}");
     }
 
     /// Run `file.save` through the MCP `execute` tool.
     fn save(session: &mut Headless) -> serde_json::Value {
-        pcbcraft_mcp::call_tool(session, "execute", &serde_json::json!({"command": "file.save", "params": {}}))
+        pcbcraft_mcp::call_tool(session, "execute", &serde_json::json!({"command": "file.save", "params": {}}), None)
     }
 
     /// A current-format copy of the two-resistor project at `root/project` (a folder) or
@@ -831,7 +844,7 @@ mod tests {
             let mut session = headless(SessionScope::Edit, Some(path.as_path()), Some(load_project(&path, SessionScope::Edit).unwrap()));
             let before = project_bytes(&path);
             let params = serde_json::json!({"command": "project.new", "params": {"name": "Other"}, "inspect": false});
-            let created = pcbcraft_mcp::call_tool(&mut session, "execute", &params);
+            let created = pcbcraft_mcp::call_tool(&mut session, "execute", &params, None);
             assert_ne!(created["isError"], true, "{created}");
 
             let refused = save(&mut session);
@@ -851,6 +864,7 @@ mod tests {
             &mut session,
             "execute",
             &serde_json::json!({"command": "project.new", "params": {"name": "Scratch"}, "inspect": false}),
+            None,
         );
         assert_ne!(created["isError"], true, "{created}");
         let refused = save(&mut session);

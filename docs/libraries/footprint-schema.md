@@ -283,8 +283,8 @@ fabrication geometry it is the centre of the pads, holes and non-plated slots, a
 counts with its copper outline, including the rounded ends of an oval and the
 rounded corners of a rounded rectangle at any rotation. The Footprint Editor
 canvas previews `REF` with the resolved settings on the fabrication layer. This
-change stores and edits the settings only; other library previews, board views
-and outputs do not yet draw the label.
+label is printed on [assembly drawings](../manufacturing/assembly-drawings.md); other
+library previews and board views do not yet draw it.
 
 ## Physical placement fields
 

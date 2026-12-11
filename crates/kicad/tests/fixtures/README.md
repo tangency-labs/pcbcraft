@@ -21,6 +21,12 @@ the schematics and their netlist exports under MIT OR Apache-2.0, at the
 recipient's option. They are committed byte for byte. Keep each schematic and its netlist together, since the
 tests compare the import with KiCad's nets.
 
+Git attributes preserve the schematic and board fixture bytes and the engine's
+`fixture_digests.txt` baseline on every platform. Import identities depend on
+source bytes, so checkout line-ending conversion would change the packed-output
+hashes. Keep those files unchanged rather than regenerating the baseline to
+accommodate a Windows checkout.
+
 | File | What it exercises |
 | --- | --- |
 | `divider.kicad_sch` | KiCad 8 format: two resistors, `+3V3` and `GND` power symbols, a junction, local and global labels, sheet text, and a two-unit symbol with common pins and a no-connect marker |

@@ -588,7 +588,7 @@ fn split(project: &Project, plan: &Preview, anchor: Option<Point>, cursor: &mut 
     }
     for (index, hub, end) in joins {
         next.sheet_index = index;
-        let wire = Wire { ordinal: allocate(cursor)?, endpoints: [hub, end], bends: None };
+        let wire = Wire { ordinal: allocate(cursor)?, endpoints: [hub, end], bends: None, locked: false };
         Arc::make_mut(&mut next.sheet_mut().wires).push(wire);
     }
     next.sheet_index = parent;

@@ -6,7 +6,7 @@ use egui::{Align2, Color32, FontId, Painter, Rect, Stroke, StrokeKind, vec2};
 /// Paint the selection window and hit count. Crossing uses a dashed border; containment is solid.
 /// The caller supplies a painter clipped to its canvas, so the rectangle never covers chrome.
 pub fn marquee(painter: &Painter, rect: Rect, crossing: bool, count: usize) {
-    let t = Tokens::plain();
+    let t = Tokens::drawing();
     paint(painter, rect, crossing, count, t.text, t.accent);
 }
 

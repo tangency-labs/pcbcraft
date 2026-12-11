@@ -243,6 +243,34 @@ error reports the category field ID when preparing a part or manufacturer
 record, applying an instance requirement, or editing an explicitly bound
 primary Value. This uses the category's existing field IDs and units.
 
+### Standard tolerance field
+
+`pcbcraft:tolerance` is the standard tolerance field for passive categories
+such as resistors, capacitors and inductors. Declare it as an optional ratio
+quantity with no default:
+
+```json
+"pcbcraft:tolerance": {
+  "name": "Tolerance",
+  "value_type": {"type": "quantity", "quantity": "ratio", "unit": "1"}
+}
+```
+
+A value is stored as a ratio, so 1% is `{"type": "quantity", "value": "0.01",
+"unit": "1"}`. A part can fix it, an orderable can state it as a specification,
+and a placed part can require it. Older categories without the field load and
+save unchanged, and their parts have no tolerance.
+
+When a placed part's category declares the field, `part.set_fields` takes
+`tolerance` as percent text and stores an at-most requirement (see
+[part commands](../automation/part-commands.md)). The
+component rows from `part.inspect_fields`, project inspection and the [BOM](../manufacturing/bom-and-placement.md#columns)
+show it as a percentage, from the instance requirement or the part's fixed
+value, else from the selected orderable's specification. A new or changed
+tolerance requirement must be above 0% and at most 100%. Percent text in the
+Value, as in `11k 1%`, is still refused; the message names
+`pcbcraft:tolerance`.
+
 ### Device supply range
 
 A reusable device can declare an inclusive `supply_min`, `supply_max`, or both

@@ -25,6 +25,7 @@ struct Key {
     board: BoardTarget,
     request: Request,
     prefix: Vec<Point>,
+    prefix_widths: Option<Vec<i64>>,
     changes: Vec<(usize, String)>,
     sizes: (i64, i64, i64),
 }
@@ -32,6 +33,7 @@ struct Key {
 #[derive(Debug)]
 pub(super) struct Adoption {
     pub points: Vec<Point>,
+    pub narrowed: Option<NarrowedLeg>,
     pub replacements: Vec<Replacement>,
     pub via_moves: Vec<ViaMove>,
     pub action: Action,
@@ -111,17 +113,18 @@ impl Planning {
         let request = Request {
             mode: draft.mode,
             merge_same_net: draft.merge_same_net,
-            fixed: if draft.mode != Mode::Walkaround {
+            fixed: {
                 let mut pieces: Vec<_> = draft
                     .points
                     .windows(2)
                     .zip(segment_layers(&draft.start, &draft.changes, draft.points.len()))
-                    .filter_map(|(p, layer)| {
+                    .enumerate()
+                    .filter_map(|(i, (p, layer))| {
                         Uuid::parse_str(layer).ok().map(|layer| pcbcraft_engine::board::route::FixedCopper::Segment {
                             start: p[0],
                             end: p[1],
                             layer,
-                            width_nm: sizes.0,
+                            width_nm: draft.segment_widths.as_ref().map_or(sizes.0, |widths| widths[i]),
                         })
                     })
                     .collect();
@@ -132,8 +135,6 @@ impl Planning {
                         .map(|(at, _)| pcbcraft_engine::board::route::FixedCopper::Via { at: draft.points[*at], diameter_nm: sizes.1 }),
                 );
                 pieces
-            } else {
-                Vec::new()
             },
             head,
             target: at,
@@ -144,12 +145,21 @@ impl Planning {
             flipped,
             previous: Vec::new(),
         };
-        let mut key = Key { source: draft.source, board, request, prefix: draft.points.clone(), changes: draft.changes.clone(), sizes };
+        let mut key = Key {
+            source: draft.source,
+            board,
+            request,
+            prefix: draft.points.clone(),
+            prefix_widths: draft.segment_widths.clone(),
+            changes: draft.changes.clone(),
+            sizes,
+        };
         // Hints are semantic continuity, not another input generation. Reuse them only from
         // this exact head/layer/size/posture and source, never across a vertex or via.
         if let Some(ready) = &self.visible
             && ready.key.source == key.source
             && ready.key.prefix == key.prefix
+            && ready.key.prefix_widths == key.prefix_widths
             && ready.key.changes == key.changes
             && ready.key.sizes == key.sizes
             && ready.key.request.flipped == flipped
@@ -304,8 +314,12 @@ impl Planning {
     }
     /// Distinguish an invalid pickup from a legal start whose current target is obstructed.
     /// Only a current terminal result can revoke the initial click, never a stale preview.
-    pub(super) fn start_blocked(&self) -> bool {
-        matches!((&self.wanted,&self.ready),(Some(w),Some(r)) if w.key==r.key && r.plan.start_blocked && matches!(r.plan.outcome,Outcome::Blocked {..}))
+    /// Returns the address of the copper that makes the captured head illegal, for the refusal
+    /// message, empty when the head is blocked without a named object such as the board edge.
+    pub(super) fn start_blocker(&self) -> Option<String> {
+        let (wanted, ready) = (self.wanted.as_ref()?, self.ready.as_ref()?);
+        (wanted.key == ready.key && ready.plan.start_blocked && matches!(ready.plan.outcome, Outcome::Blocked { .. }))
+            .then(|| ready.plan.start_blocker.clone().unwrap_or_default())
     }
     /// Exact points a current reached request will adopt, including a one-point plan at
     /// the fixed head. Retained display geometry never supplies validation authority.
@@ -324,8 +338,12 @@ impl Planning {
             return Some(error.clone());
         }
         let wanted = self.wanted.as_ref()?;
+        let ready = self.ready.as_ref().filter(|r| r.key == wanted.key);
+        if let Some(leg) = ready.and_then(|r| r.plan.narrowed) {
+            return Some(format!("Route planned; neck-down {:.6} mm", leg.width_nm as f64 / 1_000_000.));
+        }
         Some(
-            match self.ready.as_ref().filter(|r| r.key == wanted.key).map(|r| r.plan.outcome) {
+            match ready.map(|r| r.plan.outcome) {
                 Some(Outcome::Reached) => "Route planned",
                 Some(Outcome::Blocked { .. }) => "Route blocked",
                 Some(Outcome::Incomplete) => "Route search incomplete",
@@ -336,12 +354,14 @@ impl Planning {
         )
     }
     /// Retain displayed geometry under its captured source and fixed prefix.
-    pub(super) fn preview(&self, draft: &Draft, width: i64) -> Vec<Point> {
+    pub(super) fn preview(&self, draft: &Draft, width: i64) -> (Vec<Point>, Option<Vec<i64>>) {
         let mut path = draft.points.clone();
-        if let Some(plan) = self.displayed(draft, width) {
+        let plan = self.displayed(draft, width);
+        if let Some(plan) = plan {
             path.extend(plan.points.iter().copied().skip(1));
         }
-        path
+        let widths = draft.widths(path.len(), width, plan.and_then(|plan| plan.narrowed));
+        (path, widths)
     }
 
     /// A superseded result may still draw a path while replanning but cannot flag old blockers.
@@ -358,6 +378,7 @@ impl Planning {
             .filter(|ready| {
                 ready.key.source == draft.source
                     && ready.key.prefix == draft.points
+                    && ready.key.prefix_widths == draft.segment_widths
                     && ready.key.changes == draft.changes
                     && ready.key.request.width_nm == width
                     && ready.key.request.layer.to_string() == draft.layer
@@ -533,7 +554,13 @@ impl Planning {
                     action = Action::Vertex { finish: true };
                 }
                 self.wanted = None;
-                return Some(Ok(Adoption { points, replacements: ready.plan.replacements.clone(), via_moves: ready.plan.via_moves.clone(), action }));
+                return Some(Ok(Adoption {
+                    points,
+                    narrowed: ready.plan.narrowed,
+                    replacements: ready.plan.replacements.clone(),
+                    via_moves: ready.plan.via_moves.clone(),
+                    action,
+                }));
             }
         }
         let wanted = self.wanted.as_mut()?;
@@ -612,6 +639,8 @@ mod tests {
             start: layer.clone(),
             layer,
             points: vec![Point { x_nm: 0, y_nm: 0 }],
+            segment_widths: None,
+            narrowed_steps: Vec::new(),
             changes: Vec::new(),
             clearance_nm: 200_000,
             via_rules: None,
@@ -642,6 +671,27 @@ mod tests {
         assert_eq!(command.params["merge_same_net"], true);
     }
 
+    /// Retain the exact widths after adoption and use them for both paint and the editor's
+    /// revision-bound commit. Backspace removes the two generated bends with the clicked end.
+    #[test]
+    fn narrowed_editor_path_preserves_preview_and_commit_widths() {
+        let (_, _, mut draft) = fixture();
+        let points = [0, 100_000, 500_000, 1_000_000].map(|x_nm| Point { x_nm, y_nm: 0 }).to_vec();
+        let narrowed = Some(NarrowedLeg { index: 1, width_nm: 200_000 });
+        draft.adopt_path(points.clone(), 300_000, narrowed);
+        let mut state = State { width_nm: 350_000, ..Default::default() };
+        let widths = [300_000, 200_000, 300_000];
+        assert_eq!(state.planning.preview(&draft, state.width_nm), (points.clone(), Some(widths.to_vec())));
+        let command = add(&mut state, draft.clone()).unwrap();
+        assert_eq!(command.params["points"], json!(points));
+        assert_eq!(command.params["segment_widths_nm"], json!(widths));
+        assert_eq!(command.params["expected_revision"], json!(draft.source.revision));
+        assert!(state.committed.as_ref().unwrap().segments.iter().map(|segment| segment.3).eq(widths));
+        draft.back_vertex();
+        assert_eq!(draft.points, points[..1]);
+        assert!(draft.segment_widths.is_none());
+    }
+
     /// Replacements keep only the latest target; a click freezes it even before preparation.
     #[test]
     fn coalesced_search_freezes_the_clicked_target_and_preserves_old_valid_preview() {
@@ -660,13 +710,13 @@ mod tests {
         assert!(p.current_ready());
         p.mark_preparation_requested();
         assert!(p.validation_current());
-        assert_eq!(p.preview(&draft, sizes.0).last(), Some(&a));
+        assert_eq!(p.preview(&draft, sizes.0).0.last(), Some(&a));
         // Exercise the deferred branch even when this clear target could finish inline.
         p.inline_source = None;
         p.request(&draft, view.board.target.unwrap(), b, false, sizes, Some(Action::Vertex { finish: true }));
         assert!(!p.current_ready());
         assert!(!p.validation_current());
-        assert_eq!(p.preview(&draft, sizes.0).last(), Some(&a));
+        assert_eq!(p.preview(&draft, sizes.0).0.last(), Some(&a));
         p.request(&draft, view.board.target.unwrap(), Point { x_nm: 9_000_000, y_nm: 0 }, false, sizes, None);
         let mut result = None;
         for _ in 0..100 {
@@ -770,7 +820,7 @@ mod tests {
         }
         assert!(p.current_ready());
         let visible = p.preview(&draft, sizes.0);
-        assert_eq!(visible.last(), Some(&good));
+        assert_eq!(visible.0.last(), Some(&good));
         // Retain the old display while the deliberately exhausted replacement is deferred.
         p.inline_source = None;
         p.request(&draft, view.board.target.unwrap(), Point { x_nm: 5_000_000, y_nm: 0 }, false, sizes, None);
@@ -793,7 +843,7 @@ mod tests {
         assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().is_err());
         assert!(s.project().unwrap().board_view(view.board.target.unwrap()).unwrap().tracks().is_empty());
         p.cancel();
-        assert_eq!(p.preview(&draft, sizes.0), draft.points);
+        assert_eq!(p.preview(&draft, sizes.0).0, draft.points);
     }
 
     /// Returning to the fixed head retains the old ghost but validates and adopts only
@@ -1004,13 +1054,13 @@ mod tests {
             }
         }
         assert!(p.current_ready());
-        assert_eq!(p.preview(&draft, sizes.0).last(), Some(&a));
+        assert_eq!(p.preview(&draft, sizes.0).0.last(), Some(&a));
 
         // Start planning target B while preview A remains displayed.
         p.inline_source = None;
         p.request(&draft, view.board.target.unwrap(), b, false, sizes, None);
         assert!(!p.current_ready());
-        assert_eq!(p.preview(&draft, sizes.0).last(), Some(&a));
+        assert_eq!(p.preview(&draft, sizes.0).0.last(), Some(&a));
         assert!(
             !p.request_next_section_on_current(&draft, sizes, false, Some((b, false))),
             "must refuse while target B is still planning behind displayed preview A"
@@ -1028,7 +1078,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(p.preview(&draft, sizes.0).last(), Some(&a));
+        assert_eq!(p.preview(&draft, sizes.0).0.last(), Some(&a));
         assert!(
             !p.request_next_section_on_current(&draft, sizes, false, Some((b, false))),
             "must refuse when displayed preview A is not current for exhausted target B"

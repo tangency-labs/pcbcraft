@@ -217,11 +217,26 @@ use the open board geometry, including edits before Save.
 - <a name="unroute-one-connection"></a>[Unroute one connection](pcb/unroute.md)
 - <a name="set-pitch-distribution"></a>[Set-pitch distribution](pcb/set-pitch-distribution.md)
 - <a name="align-to-a-reference-footprint"></a>[Align to a reference footprint](pcb/align-to-reference-footprint.md)
+- <a name="match-repeated-blocks"></a>[Match repeated blocks](pcb/match-repeated-blocks.md)
 - <a name="tidy-reference-text"></a>[Tidy reference text](pcb/tidy-reference-text.md)
 - <a name="placed-footprint-locks"></a>[Placed-footprint locks](pcb/locks.md#placed-footprint-locks) and
   <a name="fixed-tracks-and-vias"></a>[fixed tracks and vias](pcb/locks.md#fixed-tracks-and-vias)
 - <a name="fabrication-drill-files"></a>[Fabrication drill files](manufacturing/drill-files.md)
 - [Circular copper records, transforms and clipboard](pcb/circular-copper-records.md)
+
+## Place a via array
+
+Through headless or live MCP, `pcb.add_via_array` places a row or ring of new
+standalone plated through vias in one undo step. Give the first center and a signed `step` vector
+for a row, or give the circle center and `radius_nm` for a ring. Both use
+`origin`, `count`, `via_diameter_nm`, `via_drill_nm`, and `expected_revision`.
+For a 20 mm diameter ring use `radius_nm: 10000000`. The first circular position
+is on +X and the array advances toward +Y. Non-cardinal coordinates round to the
+nearest integer nanometer, with half ties away from zero.
+
+The array follows the normal copper contact rules. It is refused as a whole for
+out-of-range or coincident centers, a new short, or exceeding the board limit of
+16,384 vias. This command creates vias, not footprints or schematic part instances.
 
 ## Format changes at a glance
 
@@ -231,13 +246,14 @@ use the open board geometry, including edits before Save.
 | 2. Board rules (implemented) | board/59 | Board-scoped rule records |
 | 2. Net classes (implemented) | project/20 for definitions; project/21 with bindings; instances/3 for board-owned bindings | Project class definitions and assignments to persistent net IDs; consumers add no saved vocabulary |
 | 3. Clearance while routing | none | — |
-| 4. Zones | board/59 | Zone outlines and connection-removal settings; fills are not stored |
+| 4. Zones | board/59; board/69 with a zone minimum width; board/70 with a zone on several copper layers; board/73 with an unconnected-island area limit; board/81 with a multi-layer zone and that limit; board/82 with that limit and a minimum width or driving dimension | Zone outlines and island-removal settings; fills are not stored |
 | 5. Push-and-shove | none | — |
 | Placed-footprint lock metadata | [board/59](formats/native-project-storage.md#placed-footprint-lock-metadata) | Optional placement lock flags |
 | Named layer groups | [board/59](formats/native-project-storage.md#named-layer-groups) | Authored named groups |
 
-Current saves use board/59 even when no zone uses connection-based island
-removal. Board/43 and earlier supported boards load with the option off and
+Board/59 is the baseline for these records: it is used even when no zone uses
+connection-based island removal, and a zone with a nonzero
+`min_unconnected_island_area_nm2` needs board/73 (board/81 when the board also has a multi-layer zone, board/82 when a zone also sets a minimum width or a placement dimension is driving). Board/43 and earlier supported boards load with the option off and
 adopt board/59 on Save. Subsequent no-op saves preserve current bytes. See the
 [native board format](formats/native-project-storage.md#current-board-records).
 

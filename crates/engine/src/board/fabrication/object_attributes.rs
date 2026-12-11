@@ -1,6 +1,6 @@
 //! Copper object metadata. Net identity comes from board intent; names are only presentation.
 
-use super::BoardView;
+use super::{BoardView, field};
 use crate::{
     Project,
     board::{
@@ -9,10 +9,7 @@ use crate::{
         via_nets::{Memberships, node_membership},
     },
 };
-use std::{
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    fmt::Write as _,
-};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use uuid::Uuid;
 
 /// Attributes captured by a single pad, track or via's drawing operations.
@@ -59,18 +56,6 @@ impl Object<'_> {
                 text.push_str("%TD.P*%\n");
             }
             text.push_str("%TD.C*%\n");
-        }
-    }
-}
-
-/// Escape Gerber delimiters, the escape character and line/control characters without
-/// losing the original text (Ucamco Gerber 2026.05 §§3.4.3–4).
-fn field(text: &mut String, value: &str) {
-    for c in value.chars() {
-        if matches!(c, ',' | '%' | '*' | '\\') || c.is_control() {
-            let _ = write!(text, "\\u{:04X}", u32::from(c));
-        } else {
-            text.push(c);
         }
     }
 }

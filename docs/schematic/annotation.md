@@ -11,9 +11,13 @@ The command does not need a PCB. Its query result is returned even with
 ```
 
 Pass `sheet` with the sheet UUID from project inspection to limit the report to
-that sheet. Omitting it covers the whole project, independent of the active
-view. The optional `expected_revision` rejects a preview of a more recent
-project state. The reply contains `revision` and `annotation_preview`, with
+that sheet. Pass `part_instances` instead, a list of part instance IDs such as
+`["component-3","component-7"]`, to limit it to those parts on any sheet. A
+part with several units is chosen as a whole. The list must not be empty and
+must not repeat an ID; an unknown ID is refused, and `sheet` and
+`part_instances` cannot be combined. Omitting both covers the whole project,
+independent of the active view. The optional `expected_revision` rejects a
+preview of a more recent project state. The reply contains `revision` and `annotation_preview`, with
 `rows` and `errors`, plus an opaque `token` for applying that specific proposal
 in the same session. The numeric `revision` describes the previewed state and
 cannot authorize Apply.
@@ -107,14 +111,16 @@ All proposed renames publish as one edit and one undo step; empty proposals do
 not change the revision or history. Part instance IDs, placements and native
 file formats are unchanged. Apply writes only display names, leaving the
 internal numbers used to allocate new parts unchanged. There is no automatic
-save. Selection and sheet-set scope, duplicate repair, repeated block
-occurrences, ranges and board-position annotation are not covered here.
+save. Sheet-set scope, duplicate repair, repeated block occurrences, ranges
+and board-position annotation are not covered here.
 
 ## Review in the editor
 
 **Analyze → Annotate** opens the **Annotate Schematic** review, which runs
 `annotate.preview` at once for the **Entire project**. Choose **Current sheet**
-to preview only the sheet the view showed when the review opened, pick an
+to preview only the sheet the view showed when the review opened. When parts
+were selected on the canvas as the review opened, **Selection** previews only
+those parts; selecting any unit of a part includes the whole part. Pick an
 **Order** and **Reference point**, toggle **Renumber all unlocked part
 instances**, or expand **Sheet numbering** to enter per-sheet **Start** numbers
 and **Suffix** strings. Changing scope, order, reference point or renumbering

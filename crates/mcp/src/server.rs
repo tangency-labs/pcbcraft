@@ -6,13 +6,18 @@ use std::{
     io::{BufRead, Write},
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+use craft_control::read_frame_timed;
 use craft_control::{Frame, read_frame, write_frame};
 
 use crate::backend::Backend;
 use pcbcraft_engine::error_codes::ErrorCode;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::timing::{CallRecord, CallStart, PhaseDetails, SessionKind, duration_ns, elapsed_ns};
 use crate::{
     Failure,
+    timing::TimingSink,
     tools::{call_tool, check_arguments, failure, tool_definitions},
 };
 use serde::{
@@ -20,6 +25,8 @@ use serde::{
     de::{DeserializeSeed, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::{Value, json, value::RawValue};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
 /// The newest protocol revision we speak; offered when the client asks for one we don't know.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -50,6 +57,7 @@ the view, and leave unrelated panes alone.";
 pub struct Server {
     backend: Box<dyn Backend>,
     initialized: bool,
+    timing: Option<TimingSink>,
 }
 
 fn response(id: Value, result: Value) -> Value {
@@ -222,8 +230,24 @@ fn raw_remap_duplicate(mut text: &str) -> Option<&'static str> {
 
 impl Server {
     pub fn new(backend: Box<dyn Backend>) -> Self {
-        Self { backend, initialized: false }
+        Self { backend, initialized: false, timing: None }
     }
+
+    /// Enable opt-in per-phase call timing on this server and its backend.
+    pub fn with_timing(mut self, sink: TimingSink) -> Self {
+        self.backend.set_timing_enabled(true);
+        self.timing = Some(sink);
+        self
+    }
+
+    /// Enable timing when `sink` is `Some`, leaving timing off when `None`.
+    pub fn with_optional_timing(self, sink: Option<TimingSink>) -> Self {
+        match sink {
+            Some(sink) => self.with_timing(sink),
+            None => self,
+        }
+    }
+
     pub fn backend(&mut self) -> &mut dyn Backend {
         self.backend.as_mut()
     }
@@ -234,12 +258,22 @@ impl Server {
     /// Serve newline-delimited JSON-RPC until `input` closes. Only protocol messages go to
     /// `output`; diagnostics belong on stderr. Consume oversized lines in bounded space so an
     /// agent cannot exhaust memory by sending an arbitrarily long request without a newline.
-    pub fn serve(&mut self, mut input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
+    pub fn serve(&mut self, input: impl BufRead, output: impl Write) -> std::io::Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.timing.is_some() {
+            return self.serve_timed(input, output);
+        }
+        self.serve_untimed(input, output)
+    }
+
+    /// The serving loop with timing off: no clock reads and no timing checks per call. It is
+    /// also the baseline the off-cost test compares [`Self::serve`] against.
+    pub(crate) fn serve_untimed(&mut self, mut input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
         while let Some(frame) = read_frame(&mut input, MAX_LINE)? {
             let reply = match frame {
                 Frame::Oversized => Some(error(Value::Null, INVALID_REQUEST, "request too large").to_string()),
                 Frame::Message(line) => match String::from_utf8(line) {
-                    Ok(line) => self.handle_line(&line),
+                    Ok(line) => self.handle_line_untimed(&line),
                     Err(_) => Some(error(Value::Null, PARSE_ERROR, "parse error: input is not UTF-8").to_string()),
                 },
             };
@@ -252,6 +286,15 @@ impl Server {
 
     /// One line in, at most one line out (notifications get no reply).
     pub fn handle_line(&mut self, line: &str) -> Option<String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.timing.is_some() {
+            return self.handle_line_timed(line, CallStart::now(), 0, None).ok().flatten();
+        }
+        self.handle_line_untimed(line)
+    }
+
+    /// [`Self::handle_line`] with timing off.
+    fn handle_line_untimed(&mut self, line: &str) -> Option<String> {
         // Check the raw input before trimming: a huge whitespace prefix is still a huge line.
         if line.len() > MAX_LINE {
             return Some(error(Value::Null, INVALID_REQUEST, "request too large").to_string());
@@ -295,6 +338,20 @@ impl Server {
 
     /// Handle an already-decoded message, which has no raw wire keys to inspect.
     pub fn handle(&mut self, msg: Value) -> Option<Value> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(sink) = self.timing.clone() {
+            let started = CallStart::now();
+            let (method, tool, command) = call_labels(&msg);
+            let mut details = PhaseDetails::default();
+            let outcome = self.handle_message_timed(msg, None, &mut details);
+            if let Some((reply, ok)) = outcome {
+                let total_ns = elapsed_ns(started.instant);
+                let session = self.session_kind();
+                sink.record(&CallRecord::new(method, tool, command, session, ok, started, total_ns, details, 0, 0));
+                return Some(reply);
+            }
+            return None;
+        }
         self.handle_message(msg, None)
     }
 
@@ -349,7 +406,7 @@ impl Server {
                 if let Some(message) = remap_error {
                     return Ok(failure(&Failure::new(ErrorCode::InvalidParams, message)));
                 }
-                Ok(call_tool(self.backend.as_mut(), name, &args))
+                Ok(call_tool(self.backend.as_mut(), name, &args, None))
             }
             "resources/list" => Ok(json!({"resources": [
                 {"uri": "pcbcraft://project", "name": "Open project", "description": "The project's state", "mimeType": "application/json"},
@@ -369,5 +426,483 @@ impl Server {
             }
             _ => Err((METHOD_NOT_FOUND, format!("method `{method}` not found"))),
         }
+    }
+
+    /// Classify this server's timing records as live or headless based on its backend.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn session_kind(&self) -> SessionKind {
+        if self.backend.has_live_editor() { SessionKind::Live } else { SessionKind::Headless }
+    }
+
+    /// Serve stdio frames while recording one structured timing entry per request.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn serve_timed(&mut self, mut input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
+        while let Some(timed) = read_frame_timed(&mut input, MAX_LINE)? {
+            let started = CallStart { instant: timed.started_at, wall: timed.started_wall };
+            let stdio_read_ns = duration_ns(Instant::now().saturating_duration_since(timed.started_at));
+            match timed.frame {
+                Frame::Oversized => {
+                    let serialize_start = Instant::now();
+                    let reply = error(Value::Null, INVALID_REQUEST, "request too large").to_string();
+                    let serialize_ns = elapsed_ns(serialize_start);
+                    let write_start = Instant::now();
+                    write_frame(&mut output, reply.as_bytes())?;
+                    let stdio_write_ns = elapsed_ns(write_start);
+                    let total_ns = elapsed_ns(timed.started_at);
+                    if let Some(sink) = &self.timing {
+                        let details = PhaseDetails { stdio_read_ns, stdio_write_ns, serialize_ns, ..PhaseDetails::default() };
+                        sink.record(&CallRecord::new(
+                            "<oversized>".to_owned(),
+                            None,
+                            None,
+                            self.session_kind(),
+                            false,
+                            started,
+                            total_ns,
+                            details,
+                            timed.payload_bytes,
+                            reply.len(),
+                        ));
+                    }
+                }
+                Frame::Message(line) => match String::from_utf8(line) {
+                    Ok(line) => {
+                        let _ = self.handle_line_timed(&line, started, stdio_read_ns, Some(&mut output))?;
+                    }
+                    Err(_) => {
+                        let serialize_start = Instant::now();
+                        let reply = error(Value::Null, PARSE_ERROR, "parse error: input is not UTF-8").to_string();
+                        let serialize_ns = elapsed_ns(serialize_start);
+                        let write_start = Instant::now();
+                        write_frame(&mut output, reply.as_bytes())?;
+                        let stdio_write_ns = elapsed_ns(write_start);
+                        let total_ns = elapsed_ns(timed.started_at);
+                        if let Some(sink) = &self.timing {
+                            let details = PhaseDetails { stdio_read_ns, stdio_write_ns, serialize_ns, ..PhaseDetails::default() };
+                            sink.record(&CallRecord::new(
+                                "<invalid_utf8>".to_owned(),
+                                None,
+                                None,
+                                self.session_kind(),
+                                false,
+                                started,
+                                total_ns,
+                                details,
+                                timed.payload_bytes,
+                                reply.len(),
+                            ));
+                        }
+                    }
+                },
+            }
+        }
+        Ok(())
+    }
+
+    /// Process one wire line with timing enabled, optionally writing the serialized reply to
+    /// `output` so stdio write/flush time is included in `transport_ns` and `total_ns`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn handle_line_timed(
+        &mut self,
+        line: &str,
+        started_at: CallStart,
+        stdio_read_ns: u64,
+        output: Option<&mut dyn Write>,
+    ) -> std::io::Result<Option<String>> {
+        let request_bytes = line.len();
+        let sink = self.timing.clone();
+        let session = self.session_kind();
+        let finish_single = |reply: Value,
+                             method: String,
+                             tool: Option<String>,
+                             command: Option<String>,
+                             ok: bool,
+                             mut details: PhaseDetails,
+                             output: Option<&mut dyn Write>|
+         -> std::io::Result<Option<String>> {
+            let serialize_start = Instant::now();
+            let encoded = reply.to_string();
+            details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(serialize_start));
+            if let Some(out) = output {
+                let write_start = Instant::now();
+                write_frame(&mut WriteRef(out), encoded.as_bytes())?;
+                details.stdio_write_ns = details.stdio_write_ns.saturating_add(elapsed_ns(write_start));
+            }
+            let total_ns = elapsed_ns(started_at.instant);
+            if let Some(sink) = &sink {
+                sink.record(&CallRecord::new(method, tool, command, session, ok, started_at, total_ns, details, request_bytes, encoded.len()));
+            }
+            Ok(Some(encoded))
+        };
+
+        if line.len() > MAX_LINE {
+            let details = PhaseDetails { stdio_read_ns, ..PhaseDetails::default() };
+            return finish_single(
+                error(Value::Null, INVALID_REQUEST, "request too large"),
+                "<oversized>".to_owned(),
+                None,
+                None,
+                false,
+                details,
+                output,
+            );
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+
+        let parse_start = Instant::now();
+        let parsed = serde_json::from_str::<Value>(trimmed);
+        let parse_ns = elapsed_ns(parse_start);
+        match parsed {
+            Ok(Value::Array(batch)) if batch.is_empty() => {
+                let details = PhaseDetails { stdio_read_ns, parse_ns, ..PhaseDetails::default() };
+                finish_single(error(Value::Null, INVALID_REQUEST, "empty batch"), "<batch>".to_owned(), None, None, false, details, output)
+            }
+            Ok(Value::Array(batch)) if batch.len() > MAX_BATCH => {
+                let details = PhaseDetails { stdio_read_ns, parse_ns, ..PhaseDetails::default() };
+                finish_single(error(Value::Null, INVALID_REQUEST, "batch too large"), "<batch>".to_owned(), None, None, false, details, output)
+            }
+            Ok(Value::Array(batch)) => {
+                // The frame's parse time: the decode above, plus the raw reparse when it runs.
+                let mut frame_parse_ns = parse_ns;
+                let raw_entries: Option<Vec<&RawValue>> = if batch.iter().any(needs_raw_check) {
+                    let raw_parse_start = Instant::now();
+                    match serde_json::from_str::<Vec<&RawValue>>(trimmed) {
+                        Ok(raw) => {
+                            frame_parse_ns = frame_parse_ns.saturating_add(elapsed_ns(raw_parse_start));
+                            Some(raw)
+                        }
+                        Err(e) => {
+                            let details = PhaseDetails {
+                                stdio_read_ns,
+                                parse_ns: parse_ns.saturating_add(elapsed_ns(raw_parse_start)),
+                                ..PhaseDetails::default()
+                            };
+                            return finish_single(
+                                error(Value::Null, PARSE_ERROR, format!("parse error: {e}")),
+                                "<parse_error>".to_owned(),
+                                None,
+                                None,
+                                false,
+                                details,
+                                output,
+                            );
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                struct BatchEntry {
+                    method: String,
+                    tool: Option<String>,
+                    command: Option<String>,
+                    ok: bool,
+                    started: CallStart,
+                    total_ns: u64,
+                    details: PhaseDetails,
+                }
+
+                let mut replies = Vec::new();
+                let mut entries: Vec<BatchEntry> = Vec::new();
+                for (index, msg) in batch.into_iter().enumerate() {
+                    let item_start = CallStart::now();
+                    let (method, tool, command) = call_labels(&msg);
+                    let mut details = PhaseDetails::default();
+                    let raw_text = raw_entries.as_ref().and_then(|raw| raw.get(index)).map(|raw| raw.get());
+                    let raw_error = if let Some(raw) = raw_text {
+                        let raw_start = Instant::now();
+                        let err = raw_duplicate_error(&msg, raw);
+                        details.parse_ns = details.parse_ns.saturating_add(elapsed_ns(raw_start));
+                        err
+                    } else {
+                        None
+                    };
+                    if let Some((reply, ok)) = self.handle_message_timed(msg, raw_error, &mut details) {
+                        replies.push(reply);
+                        entries.push(BatchEntry {
+                            method,
+                            tool,
+                            command,
+                            ok,
+                            started: item_start,
+                            total_ns: elapsed_ns(item_start.instant),
+                            details,
+                        });
+                    }
+                }
+
+                if replies.is_empty() {
+                    return Ok(None);
+                }
+                let serialize_start = Instant::now();
+                let encoded = Value::Array(replies).to_string();
+                let serialize_ns = elapsed_ns(serialize_start);
+                let stdio_write_ns = if let Some(out) = output {
+                    let write_start = Instant::now();
+                    write_frame(&mut WriteRef(out), encoded.as_bytes())?;
+                    elapsed_ns(write_start)
+                } else {
+                    0
+                };
+                if let Some(sink) = &sink {
+                    let count = entries.len();
+                    for (idx, mut entry) in entries.into_iter().enumerate() {
+                        if idx == 0 {
+                            // The first entry also carries the frame's read and parse, so it
+                            // starts with the frame.
+                            entry.started = started_at;
+                            entry.details.stdio_read_ns = entry.details.stdio_read_ns.saturating_add(stdio_read_ns);
+                            entry.details.parse_ns = entry.details.parse_ns.saturating_add(frame_parse_ns);
+                            entry.details.serialize_ns = entry.details.serialize_ns.saturating_add(serialize_ns);
+                            entry.details.stdio_write_ns = entry.details.stdio_write_ns.saturating_add(stdio_write_ns);
+                            entry.total_ns = entry
+                                .total_ns
+                                .saturating_add(stdio_read_ns)
+                                .saturating_add(frame_parse_ns)
+                                .saturating_add(serialize_ns)
+                                .saturating_add(stdio_write_ns);
+                        }
+                        // The first entry carries the whole frame (brackets, separators and
+                        // whitespace included) once, whether or not the raw-entry check ran.
+                        let req_b = if idx == 0 { request_bytes } else { 0 };
+                        let rep_b = if count == 1 || idx == 0 { encoded.len() } else { 0 };
+                        sink.record(&CallRecord::new(
+                            entry.method,
+                            entry.tool,
+                            entry.command,
+                            session,
+                            entry.ok,
+                            entry.started,
+                            entry.total_ns,
+                            entry.details,
+                            req_b,
+                            rep_b,
+                        ));
+                    }
+                }
+                Ok(Some(encoded))
+            }
+            Ok(msg) => {
+                let (method, tool, command) = call_labels(&msg);
+                let mut details = PhaseDetails { stdio_read_ns, parse_ns, ..PhaseDetails::default() };
+                let raw_start = Instant::now();
+                let raw_error = raw_duplicate_error(&msg, trimmed);
+                details.parse_ns = details.parse_ns.saturating_add(elapsed_ns(raw_start));
+                match self.handle_message_timed(msg, raw_error, &mut details) {
+                    Some((reply, ok)) => finish_single(reply, method, tool, command, ok, details, output),
+                    None => Ok(None),
+                }
+            }
+            Err(e) => {
+                let details = PhaseDetails { stdio_read_ns, parse_ns, ..PhaseDetails::default() };
+                finish_single(
+                    error(Value::Null, PARSE_ERROR, format!("parse error: {e}")),
+                    "<parse_error>".to_owned(),
+                    None,
+                    None,
+                    false,
+                    details,
+                    output,
+                )
+            }
+        }
+    }
+
+    /// Share timed JSON-RPC handling and return `(reply_value, ok)`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn handle_message_timed(&mut self, msg: Value, remap_error: Option<&'static str>, details: &mut PhaseDetails) -> Option<(Value, bool)> {
+        let dispatch_start = Instant::now();
+        let Value::Object(o) = &msg else {
+            details.check_args_ns = details.check_args_ns.saturating_add(elapsed_ns(dispatch_start));
+            return Some((error(Value::Null, INVALID_REQUEST, "message must be an object"), false));
+        };
+        let id = o.get("id").cloned();
+        let Some(method) = o.get("method").and_then(Value::as_str) else {
+            if o.contains_key("result") || o.contains_key("error") {
+                return None;
+            }
+            details.check_args_ns = details.check_args_ns.saturating_add(elapsed_ns(dispatch_start));
+            return Some((error(id.unwrap_or(Value::Null), INVALID_REQUEST, "missing `method`"), false));
+        };
+        let params = o.get("params").cloned().unwrap_or(Value::Null);
+        let Some(id) = id else {
+            if method == "notifications/initialized" {
+                self.initialized = true;
+            }
+            return None;
+        };
+        details.check_args_ns = details.check_args_ns.saturating_add(elapsed_ns(dispatch_start));
+        Some(match self.request_timed(method, &params, remap_error, details) {
+            Ok((r, ok)) => {
+                let wrap_start = Instant::now();
+                let value = response(id, r);
+                details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(wrap_start));
+                (value, ok)
+            }
+            Err((code, m)) => {
+                let wrap_start = Instant::now();
+                let value = error(id, code, m);
+                details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(wrap_start));
+                (value, false)
+            }
+        })
+    }
+
+    /// Answer one JSON-RPC method while attributing dispatch, backend execution and response
+    /// preparation into `details`. Returns `(result_value, ok)` where `ok` is `false` for tool errors.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn request_timed(
+        &mut self,
+        method: &str,
+        params: &Value,
+        remap_error: Option<&'static str>,
+        details: &mut PhaseDetails,
+    ) -> Result<(Value, bool), (i64, String)> {
+        match method {
+            "initialize" => {
+                let started = Instant::now();
+                let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSION);
+                let version = if SUPPORTED_VERSIONS.contains(&asked) { asked } else { PROTOCOL_VERSION };
+                let value = json!({
+                    "protocolVersion": version,
+                    "capabilities": {"tools": {"listChanged": false}, "resources": {"listChanged": false}},
+                    "serverInfo": {"name": "pcbcraft", "title": "PCBCraft", "version": env!("CARGO_PKG_VERSION")},
+                    "instructions": format!("{INSTRUCTIONS} Backend: {}.", self.backend.describe()),
+                });
+                details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(started));
+                Ok((value, true))
+            }
+            "ping" => {
+                let started = Instant::now();
+                let value = json!({});
+                details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(started));
+                Ok((value, true))
+            }
+            "tools/list" => {
+                let started = Instant::now();
+                let value = json!({"tools": tool_definitions()});
+                details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(started));
+                Ok((value, true))
+            }
+            "tools/call" => {
+                let dispatch_start = Instant::now();
+                let Some(name) = params.get("name").and_then(Value::as_str) else {
+                    details.check_args_ns = details.check_args_ns.saturating_add(elapsed_ns(dispatch_start));
+                    return Err((INVALID_PARAMS, "missing tool `name`".to_string()));
+                };
+                let args = match params.get("arguments") {
+                    None | Some(Value::Null) => json!({}),
+                    Some(a) => a.clone(),
+                };
+                if let Err(e) = check_arguments(name, &args) {
+                    details.check_args_ns = details.check_args_ns.saturating_add(elapsed_ns(dispatch_start));
+                    return Err((INVALID_PARAMS, e));
+                }
+                details.check_args_ns = details.check_args_ns.saturating_add(elapsed_ns(dispatch_start));
+                if let Some(message) = remap_error {
+                    let format_start = Instant::now();
+                    let value = failure(&Failure::new(ErrorCode::InvalidParams, message));
+                    details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(format_start));
+                    return Ok((value, false));
+                }
+                let result = call_tool(self.backend.as_mut(), name, &args, Some(&mut *details));
+                let ok = result.get("isError").and_then(Value::as_bool) != Some(true);
+                Ok((result, ok))
+            }
+            "resources/list" => {
+                let started = Instant::now();
+                let value = json!({"resources": [
+                    {"uri": "pcbcraft://project", "name": "Open project", "description": "The project's state", "mimeType": "application/json"},
+                    {"uri": "pcbcraft://commands", "name": "Command catalog", "description": "Every command with its parameters", "mimeType": "application/json"},
+                ]});
+                details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(started));
+                Ok((value, true))
+            }
+            "resources/templates/list" => {
+                let started = Instant::now();
+                let value = json!({"resourceTemplates": []});
+                details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(started));
+                Ok((value, true))
+            }
+            "prompts/list" => {
+                let started = Instant::now();
+                let value = json!({"prompts": []});
+                details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(started));
+                Ok((value, true))
+            }
+            "resources/read" => {
+                let dispatch_start = Instant::now();
+                let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+                let backend_method = match uri {
+                    "pcbcraft://project" => "project.inspect",
+                    "pcbcraft://commands" => "engine.commands",
+                    _ => {
+                        details.check_args_ns = details.check_args_ns.saturating_add(elapsed_ns(dispatch_start));
+                        return Err((RESOURCE_NOT_FOUND, format!("unknown resource `{uri}`")));
+                    }
+                };
+                details.check_args_ns = details.check_args_ns.saturating_add(elapsed_ns(dispatch_start));
+                let backend_start = Instant::now();
+                let res = self.backend.call(backend_method, json!({}));
+                let fallback_ns = elapsed_ns(backend_start);
+                if let Some(backend_details) = self.backend.take_timing() {
+                    details.add_assign(backend_details);
+                } else {
+                    details.execute_ns = details.execute_ns.saturating_add(fallback_ns);
+                }
+                let v = res.map_err(|e| (INTERNAL_ERROR, e.to_string()))?;
+                let format_start = Instant::now();
+                let value = json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": v.to_string()}]});
+                details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(format_start));
+                Ok((value, true))
+            }
+            _ => Err((METHOD_NOT_FOUND, format!("method `{method}` not found"))),
+        }
+    }
+}
+
+/// Inspect raw wire JSON for duplicate remap or electrical intent keys.
+#[cfg(not(target_arch = "wasm32"))]
+fn raw_duplicate_error(msg: &Value, raw: &str) -> Option<&'static str> {
+    if has_raw_remap_item(msg) {
+        raw_remap_duplicate(raw)
+    } else if has_raw_intent_edit(msg) {
+        raw_intent_duplicate(raw)
+    } else {
+        None
+    }
+}
+
+/// Extract `(method, tool, command)` labels from a decoded JSON-RPC request for timing logs.
+#[cfg(not(target_arch = "wasm32"))]
+fn call_labels(msg: &Value) -> (String, Option<String>, Option<String>) {
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("<invalid>").to_owned();
+    if method == "tools/call" {
+        let params = &msg["params"];
+        let tool = params.get("name").and_then(Value::as_str).map(str::to_owned);
+        let command = params.get("arguments").and_then(|args| args.get("command")).and_then(Value::as_str).map(str::to_owned);
+        return (method, tool, command);
+    }
+    if method == "resources/read" {
+        let uri = msg["params"].get("uri").and_then(Value::as_str).map(str::to_owned);
+        return (method, None, uri);
+    }
+    (method, None, None)
+}
+
+/// Adapter so `write_frame` can write through a `&mut dyn Write`.
+#[cfg(not(target_arch = "wasm32"))]
+struct WriteRef<'a>(&'a mut dyn Write);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Write for WriteRef<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
     }
 }

@@ -3113,6 +3113,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "winit",
+ "zip",
 ]
 
 [[package]]
@@ -3149,6 +3150,7 @@ dependencies = [
  "solidcraft-ui-kit",
  "solidcraft-ui-registry",
  "solidcraft-ui-text",
+ "sys-locale",
  "ttf-parser",
 ]
 
@@ -3180,6 +3182,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "uuid",
+ "web-time",
  "zip",
 ]
 

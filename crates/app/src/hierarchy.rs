@@ -196,7 +196,7 @@ pub(super) fn paint(
     pointer: Option<Pos2>,
     selected: Option<(Kind, u64)>,
 ) {
-    let tokens = Tokens::plain();
+    let tokens = Tokens::drawing();
     let step = camera.unit_step();
     let moving = match tool {
         Some(Tool::Hierarchy { kind, id, offset, .. }) => Some((*kind, *id, pointer.map(|p| camera.snap(p + *offset, rect)))),
@@ -501,7 +501,7 @@ pub(super) fn hit(
 ) -> Option<(Kind, u64, Point)> {
     let step = camera.unit_step();
     let painter = ctx.debug_painter();
-    let tokens = Tokens::plain();
+    let tokens = Tokens::drawing();
     for label in project.hierarchical_labels().iter().rev().filter(|_| filters.labels) {
         let pos = camera.screen(label.at, rect);
         let ink = label_ink(&painter, pos, &label.name, label.direction, label.orientation(), step, tokens.schematic_wire);
@@ -543,6 +543,7 @@ pub(super) fn input(
     enabled: bool,
     selected: Option<(Kind, u64)>,
     filters: crate::selection_filters::Filters,
+    keymap: &crate::keymap::Keymap,
 ) -> Option<Option<Click>> {
     if let Some(Tool::SheetGesture { drag, .. }) = tool {
         let lost = ui.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))));
@@ -618,7 +619,7 @@ pub(super) fn input(
             {
                 return Some(Some(drag));
             }
-            if corner.is_some() || hits_sheet(ui.painter(), bounds, project.child_name(block), camera.unit_step(), origin, Tokens::plain().text) {
+            if corner.is_some() || hits_sheet(ui.painter(), bounds, project.child_name(block), camera.unit_step(), origin, Tokens::drawing().text) {
                 let drag = Drag {
                     block: block.clone(),
                     start: camera.snap(origin, rect),
@@ -671,17 +672,21 @@ pub(super) fn input(
             format!("canvas_menu:{}:schematic:hierarchy:{}", view.0, kind.object_id(id)),
             routed,
             |ui| {
+                let edit_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_EDIT);
+                let move_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_MOVE);
                 let rows = match kind {
                     Kind::Sheet => vec![
                         ("Enter Sheet", "", Action::Enter),
-                        ("Rename Sheet…", "E", Action::Edit),
-                        ("Move", "M", Action::Move),
+                        ("Rename Sheet…", edit_key.as_str(), Action::Edit),
+                        ("Move", move_key.as_str(), Action::Move),
                         ("Remove Sheet Symbol", "Del", Action::Delete),
                     ],
-                    Kind::Label => {
-                        vec![("Properties…", "E", Action::Edit), ("Move", "M", Action::Move), ("Delete Hierarchical Label", "Del", Action::Delete)]
-                    }
-                    Kind::SheetPin => vec![("Move", "M", Action::Move)],
+                    Kind::Label => vec![
+                        ("Properties…", edit_key.as_str(), Action::Edit),
+                        ("Move", move_key.as_str(), Action::Move),
+                        ("Delete Hierarchical Label", "Del", Action::Delete),
+                    ],
+                    Kind::SheetPin => vec![("Move", move_key.as_str(), Action::Move)],
                 };
                 if let Some(action) = rows
                     .into_iter()
@@ -693,10 +698,13 @@ pub(super) fn input(
                     return None;
                 }
                 pcbcraft_chrome::menu::separator(ui);
+                let copy_key = keymap.display_or_empty(crate::keymap::EDIT_COPY);
+                let cut_key = keymap.display_or_empty(crate::keymap::EDIT_CUT);
+                let dup_key = keymap.display_or_empty(crate::keymap::EDIT_DUPLICATE);
                 [
-                    ("Copy", "Ctrl+C", crate::schematic_canvas::ToolAction::Copy),
-                    ("Cut", "Ctrl+X", crate::schematic_canvas::ToolAction::Cut),
-                    ("Duplicate", "Ctrl+D", crate::schematic_canvas::ToolAction::Duplicate),
+                    ("Copy", copy_key.as_str(), crate::schematic_canvas::ToolAction::Copy),
+                    ("Cut", cut_key.as_str(), crate::schematic_canvas::ToolAction::Cut),
+                    ("Duplicate", dup_key.as_str(), crate::schematic_canvas::ToolAction::Duplicate),
                 ]
                 .into_iter()
                 .find_map(|(label, key, action)| {
@@ -721,12 +729,12 @@ pub(super) fn input(
             ui.ctx().set_cursor_icon(if corner.left == corner.top { egui::CursorIcon::ResizeNwSe } else { egui::CursorIcon::ResizeNeSw });
         }
     }
-    // Move (M) or Grab (G) over a sheet pin picks the pin up; a click places it. Wires always
+    // Move or Grab over a sheet pin picks the pin up; a click places it. Wires always
     // follow a sheet pin, so both keys act alike.
     if filters.sheets
         && let Some(pointer) = response.hover_pos()
         && pin_at(ui.painter(), project, camera, rect, pointer).is_some()
-        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::M) || i.consume_key(egui::Modifiers::NONE, Key::G))
+        && (keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_MOVE) || keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_GRAB))
     {
         return Some(pin_drag(ui.painter(), project, camera, rect, pointer, true));
     }
@@ -735,10 +743,10 @@ pub(super) fn input(
         hovered.map(|(kind, id, _)| (kind, id)).or_else(|| selected.filter(|(kind, id)| kind.allowed(filters) && kind.exists(project, *id)))?;
     let action = if hovered.is_some() && kind == Kind::Sheet && response.double_clicked() {
         Some(Action::Enter)
-    } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::E)) {
+    } else if keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_EDIT) {
         Some(Action::Edit)
-    } else if ui
-        .input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::M) || (kind == Kind::SheetPin && i.consume_key(egui::Modifiers::NONE, Key::G)))
+    } else if keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_MOVE)
+        || (kind == Kind::SheetPin && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_GRAB))
     {
         Some(Action::Move)
     } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Delete) || i.consume_key(egui::Modifiers::NONE, Key::Backspace)) {
@@ -1007,18 +1015,17 @@ mod tests {
         output.textures_delta.clear();
     }
 
-    /// A theme's accent colours the interface only: the hierarchy placement preview keeps
-    /// PCBcraft's own accent on the schematic canvas, as symbols and wires do.
+    /// Under a theme the hierarchy placement preview uses the drawing accent, the theme's accent
+    /// made to read on the schematic canvas, as symbols and wires do.
     #[test]
-    fn hierarchy_preview_keeps_the_plain_accent_under_a_theme() {
+    fn hierarchy_preview_uses_the_drawing_accent_under_a_theme() {
         let ctx = egui::Context::default();
         pcbcraft_chrome::theme::install_themes();
         pcbcraft_chrome::install(&ctx);
         let nord = pcbcraft_chrome::theme::theme_files::find("nord", &[]).expect("Nord is built in");
         pcbcraft_chrome::theme::apply_theme(&ctx, nord.base.is_dark(), Some(nord));
-        let plain = Tokens::plain().accent;
-        let themed = Tokens::get().accent;
-        assert_ne!(themed, plain, "the test needs a theme with its own accent");
+        let accent = Tokens::drawing().accent;
+        assert_ne!(accent, Tokens::dark().accent, "the drawing takes the theme's accent");
         let project = crate::example_projects::find("sensor-node").unwrap().decode().unwrap();
         let tool = Tool::Hierarchy { kind: Kind::Label, id: None, offset: Vec2::ZERO, revision: 0, held: false };
         let mut output = ctx.run_ui(Default::default(), |ui| {
@@ -1038,8 +1045,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(colors.contains(&plain), "the preview uses the plain accent: {colors:?}");
-        assert!(!colors.contains(&themed), "the theme's accent stays off the canvas: {colors:?}");
+        assert!(colors.contains(&accent), "the preview uses the drawing accent: {colors:?}");
     }
 
     #[test]

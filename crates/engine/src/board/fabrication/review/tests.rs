@@ -41,7 +41,7 @@ fn polygon_pad_flashes_round_trip_through_fabrication_review() {
                 ApertureFunction::SmdPad,
             )
             .unwrap();
-        let copper = writer.finish("Copper,L1,Top", "Positive", "Original");
+        let copper = writer.finish("Copper,L1,Top", "Positive", "Original", "");
         assert_eq!(copper.matches("D03*").count(), 1);
         assert!(copper.contains("X10000000Y-5000000D03*"));
         assert!(!copper.contains("G36*"));
@@ -79,7 +79,7 @@ fn thin_polygon_pad_uses_stroke_only_or_refuses_export() {
         assert!(error.contains("too narrow for Gerber"), "{error}");
     }
     writer.pad(land(90_000), true, ApertureFunction::SmdPad).unwrap();
-    let copper = writer.finish("Copper,L1,Top", "Positive", "Original");
+    let copper = writer.finish("Copper,L1,Top", "Positive", "Original", "");
     assert_eq!(copper.matches("D03*").count(), 1);
     assert!(!copper.lines().any(|line| line.starts_with("4,1,")));
     let review = Package::read(package(&[("copper.gbr", &copper)]).bytes()).unwrap();

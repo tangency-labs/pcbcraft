@@ -20,6 +20,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bytes = fs::read(path)?;
     let mut session = Session::default();
     session.open_snapshot(decode_packed(&bytes)?.project);
+    // Optional larger-board fill: pour the net of the named copper object (for example
+    // `footprint-138:4`) over the outline bounds on every copper layer, through the shared
+    // command, before timing. Unset, the fixture's zones are used as saved.
+    if let Some(object) = std::env::var_os("ZONE_ADD_PLANES") {
+        let object = object.to_str().ok_or("ZONE_ADD_PLANES is not text")?.to_owned();
+        let target = session.project().and_then(|p| p.board_target()).ok_or("missing board")?;
+        let view = session.project().and_then(|p| p.board_view(target)).ok_or("missing view")?;
+        let (min, max) = view.outline_bounds().ok_or("missing outline")?;
+        let layers: Vec<_> =
+            view.layers().into_iter().filter(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper).map(|l| l.id).collect();
+        let points = [[min.x_nm, min.y_nm], [max.x_nm, min.y_nm], [max.x_nm, max.y_nm], [min.x_nm, max.y_nm]];
+        let points: Vec<_> = points.iter().map(|[x, y]| json!({"x_nm":x,"y_nm":y})).collect();
+        for layer in layers {
+            let view = session.project().and_then(|p| p.board_view(target)).ok_or("missing view")?;
+            let net = view.net_class_target_for_copper(&object)?.ok_or("the object has no net")?;
+            let params = json!({"layer":layer,"target":net,"points":points,"expected_revision":session.revision()});
+            session.apply(pcbcraft_engine::board::zones::ADD_ZONE, &params)?;
+        }
+    }
+    // Optional measurement of the zone minimum width: set it on every zone through the shared
+    // command before timing. Unset, the fixture's zones keep their saved options.
+    if let Some(width) = std::env::var_os("ZONE_MIN_WIDTH_NM") {
+        let width: i64 = width.to_str().ok_or("ZONE_MIN_WIDTH_NM is not text")?.parse()?;
+        let target = session.project().and_then(|p| p.board_target()).ok_or("missing board")?;
+        let zones = session.project().and_then(|p| p.board_view(target)).ok_or("missing view")?.zones().to_vec();
+        for zone in zones {
+            let options = pcbcraft_engine::board::zones::Options { min_width_nm: width, ..zone.options };
+            let params = json!({"zone":zone.id,"options":options,"expected_revision":session.revision()});
+            session.apply(pcbcraft_engine::board::zones::SET_ZONE, &params)?;
+        }
+    }
     let native = encode_documents(session.snapshot().ok_or("missing project")?)?;
     let revision = session.revision();
     let target = session.project().and_then(|p| p.board_target()).ok_or("missing board")?;

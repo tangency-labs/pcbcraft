@@ -1,4 +1,5 @@
-//! Authored single-layer copper-zone intent. Outlines never participate in conductive geometry.
+//! Authored copper-zone intent on one or more copper layers. Outlines never participate in
+//! conductive geometry; each layer is filled independently from the shared outline and settings.
 use crate::{
     CommandError, Project, Session,
     nets::{ClassTarget, State},
@@ -21,6 +22,11 @@ pub const MAX_ZONES: usize = 256;
 pub const MAX_POINTS: usize = 256;
 /// Board-wide vertex budget, independent of the number of outlines.
 pub const MAX_TOTAL_POINTS: usize = 8192;
+/// Maximum copper layers on one zone, matching the board setup's copper-layer limit.
+pub const MAX_LAYERS: usize = super::setup::MAX_COPPER;
+/// Board-wide bound on filled zone layers (the sum of every zone's layer count), so a fill
+/// never evaluates more than this many zone outlines across all layers.
+pub const MAX_FILLED_LAYERS: usize = 4 * MAX_ZONES;
 /// Bound saved island-removal intent to one square metre.
 pub const MAX_ISLAND_AREA_NM2: u64 = 1_000_000_000_000_000_000;
 /// Maximum polygon edges (each checked against all non-adjacent following edges) validated per
@@ -69,6 +75,22 @@ pub struct Options {
     /// Remove filled islands that touch no pad, via or track of the zone's net.
     #[serde(default)]
     pub remove_unconnected_islands: bool,
+    /// Minimum copper width of the fill in nanometres; 0 (the default, omitted when saved)
+    /// keeps every feature. When set, the fill drops necks, slivers and spikes narrower than
+    /// this width, and islands with no part at least this wide.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub min_width_nm: i64,
+    /// Remove only those unconnected islands whose area is below this many nm². Connected
+    /// islands are kept whatever their size. Zero turns the limit off and is omitted when saved.
+    /// [`Options::validate`] refuses a nonzero limit together with `remove_unconnected_islands`,
+    /// which already removes every unconnected island.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub min_unconnected_island_area_nm2: u64,
+}
+/// Serde omits a disabled minimum width or unconnected-island area limit, so boards that do not
+/// use them keep their bytes.
+fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 /// Omission inherits board clearance; explicit stored null is refused.
 fn clearance<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<i64>, D::Error> {
@@ -84,11 +106,15 @@ impl Default for Options {
             connection: Connection::Thermal,
             min_island_area_nm2: 0,
             remove_unconnected_islands: false,
+            min_width_nm: 0,
+            min_unconnected_island_area_nm2: 0,
         }
     }
 }
 impl Options {
-    /// Refuse unbounded/unsupported fill intent before a transaction can publish it.
+    /// Refuse unbounded/unsupported fill intent before a transaction can publish it. Both island
+    /// area limits are bounded by [`MAX_ISLAND_AREA_NM2`], and the unconnected-island area limit
+    /// must be zero while `remove_unconnected_islands` removes every unconnected island.
     pub fn validate(&self) -> Result<(), String> {
         let dimension = |n: i64| (super::track::MIN_WIDTH_NM..=super::track::MAX_WIDTH_NM).contains(&n);
         if self.priority > 1000
@@ -96,27 +122,135 @@ impl Options {
             || !dimension(self.thermal_gap_nm)
             || !dimension(self.spoke_width_nm)
             || self.min_island_area_nm2 > MAX_ISLAND_AREA_NM2
+            || self.min_unconnected_island_area_nm2 > MAX_ISLAND_AREA_NM2
+            || (self.min_width_nm != 0 && !dimension(self.min_width_nm))
         {
-            return Err("Zone settings need priority 0–1000, dimensions 10000–10000000 nm, and island area at most 1 m².".into());
+            return Err(
+                "Zone settings need priority 0–1000, dimensions 10000–10000000 nm, a minimum width of 0 or 10000–10000000 nm, and island area at most 1 m²."
+                    .into(),
+            );
+        }
+        if self.remove_unconnected_islands && self.min_unconnected_island_area_nm2 > 0 {
+            return Err("Zone settings remove every unconnected island, so the unconnected island area limit must be 0.".into());
         }
         Ok(())
     }
+
+    /// Non-blocking advice about valid settings that probably do not do what the user wants.
+    /// A thermal zone whose minimum width exceeds its default spoke width can lose the spokes
+    /// that use that default to the width opening, leaving those thermal pads unconnected. Pad
+    /// and footprint spoke-width overrides are not consulted, and an island the opening retries
+    /// at a smaller radius can keep a spoke up to 6 µm narrower than the width. Valid settings
+    /// are still accepted and filled as authored; an empty list means nothing to report.
+    pub fn warnings(&self) -> Vec<SettingWarning> {
+        let mut found = Vec::new();
+        if self.connection == Connection::Thermal && self.min_width_nm > self.spoke_width_nm {
+            found.push(SettingWarning::MinWidthExceedsSpokeWidth);
+        }
+        found
+    }
 }
 
-/// A closed, implicitly joined simple polygon attached to a persistent net and copper layer.
+/// A stable reason code for a zone setting that is valid but probably unintended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingWarning {
+    /// The minimum width is larger than the zone's default thermal spoke width, so the fill can
+    /// remove the spokes that use it; a wider pad or footprint override keeps its spokes.
+    MinWidthExceedsSpokeWidth,
+}
+
+impl SettingWarning {
+    /// A short, human-readable explanation shown beside the setting and in fill inspection.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::MinWidthExceedsSpokeWidth => {
+                "Minimum width is larger than the zone's spoke width, so the fill can remove thermal spokes that no wider pad or footprint override covers. A spoke up to 6 µm narrower than the minimum width can survive when the fill retries an island."
+            }
+        }
+    }
+}
+
+/// A closed, implicitly joined simple polygon attached to a persistent net and one or more
+/// copper layers. Every layer shares the outline, net and settings and is filled on its own.
+///
+/// The record is stored with a single `layer` when the zone has one layer, exactly as before
+/// multi-layer zones existed, and with a `layers` list only when it has several.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "ZoneRecord", into = "ZoneRecord")]
 pub struct Zone {
     pub id: Uuid,
-    pub layer: Uuid,
+    /// Distinct copper layers in ascending UUID order; never empty once validated.
+    pub layers: Vec<Uuid>,
     pub net: Uuid,
     pub points: Vec<Point>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub holes: Vec<Vec<Point>>,
     pub options: Options,
 }
 
+/// Stored and inspected form of [`Zone`]. Exactly one of `layer` and `layers` is present;
+/// `layers` holds at least two layers, so a one-layer zone has a single encoding.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ZoneRecord {
+    id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "explicit")]
+    layer: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "explicit")]
+    layers: Option<Vec<Uuid>>,
+    net: Uuid,
+    points: Vec<Point>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    holes: Vec<Vec<Point>>,
+    options: Options,
+}
+
+/// Omission means absent; an explicit null is refused rather than read as an alternate encoding.
+fn explicit<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(de).map(Some)
+}
+
+impl TryFrom<ZoneRecord> for Zone {
+    type Error = String;
+    /// Refuse a record with both or neither layer fields, or a `layers` list of fewer than two.
+    /// Layer order, uniqueness and board membership are checked by zone validation.
+    fn try_from(record: ZoneRecord) -> Result<Self, String> {
+        let layers = match (record.layer, record.layers) {
+            (Some(layer), None) => vec![layer],
+            (None, Some(layers)) if layers.len() >= 2 => layers,
+            (None, Some(_)) => return Err("A zone layers list needs at least two copper layers; one layer is stored as layer.".into()),
+            _ => return Err("A zone needs exactly one of layer or layers.".into()),
+        };
+        Ok(Self { id: record.id, layers, net: record.net, points: record.points, holes: record.holes, options: record.options })
+    }
+}
+
+impl From<Zone> for ZoneRecord {
+    /// Write one layer as `layer` and several as `layers`, keeping one-layer zones byte-identical
+    /// to records written before multi-layer zones.
+    fn from(zone: Zone) -> Self {
+        let (layer, layers) = match zone.layers.as_slice() {
+            [layer] => (Some(*layer), None),
+            _ => (None, Some(zone.layers)),
+        };
+        Self { id: zone.id, layer, layers, net: zone.net, points: zone.points, holes: zone.holes, options: zone.options }
+    }
+}
+
 impl Zone {
+    /// Whether the zone is filled on `layer`.
+    pub fn on_layer(&self, layer: Uuid) -> bool {
+        self.layers.contains(&layer)
+    }
+
+    /// Inspection form: the stored record plus a `layers` list that is always present, so
+    /// clients can read every zone the same way. A one-layer zone also keeps its `layer` field.
+    pub fn inspect(&self) -> Value {
+        let mut value = serde_json::to_value(self).unwrap_or(Value::Null);
+        value["layers"] = json!(self.layers);
+        value
+    }
+
     /// Whether `at` lies in the authored zone, including the outer edge and excluding cutouts
     /// and their edges. The test uses exact integer arithmetic.
     pub fn contains(&self, at: Point) -> bool {
@@ -337,6 +471,7 @@ pub(crate) fn validate(project: &Project) -> Result<(), String> {
 #[derive(Default)]
 pub(crate) struct ZoneValidation {
     points: usize,
+    layers: usize,
     ids: BTreeSet<Uuid>,
 }
 
@@ -355,7 +490,8 @@ impl ZoneValidation {
         if z.holes.is_empty() { validate_outline(&z.points) } else { material(&z.points, &z.holes).map(|_| ()) }
     }
 
-    /// Check one zone's cumulative point contribution, identity, net, copper layer and options,
+    /// Check one zone's cumulative point and layer contribution, identity, net, copper layers
+    /// (nonempty, distinct, ascending and all copper on this board) and options,
     /// leaving its outline and holes to [`validate_outline`], [`material`] or [`ZoneValidationSteps`].
     fn owner(&mut self, project: &Project, z: &Zone) -> Result<(), String> {
         self.points = self.points.saturating_add(zone_point_count(z));
@@ -365,12 +501,17 @@ impl ZoneValidation {
         if z.id.is_nil() || !self.ids.insert(z.id) || !project.net_registry.has_canonical_record(z.net) {
             return Err("Zone has a duplicate/nil identity or unregistered net.".into());
         }
-        if !project
-            .board
-            .setup
-            .as_ref()
-            .is_some_and(|s| s.layers().iter().any(|l| l.id == z.layer && l.purpose == super::setup::LayerPurpose::Copper))
-        {
+        self.layers = self.layers.saturating_add(z.layers.len());
+        if z.layers.len() > MAX_LAYERS || self.layers > MAX_FILLED_LAYERS {
+            return Err("Zone resource limit exceeded.".into());
+        }
+        if z.layers.is_empty() || !z.layers.windows(2).all(|pair| pair[0] < pair[1]) {
+            return Err("Zone needs distinct copper layers in ascending UUID order.".into());
+        }
+        let copper = |layer: Uuid| {
+            project.board.setup.as_ref().is_some_and(|s| s.layers().iter().any(|l| l.id == layer && l.purpose == super::setup::LayerPurpose::Copper))
+        };
+        if !z.layers.iter().all(|layer| copper(*layer)) {
             return Err("Zone needs a copper layer on its board.".into());
         }
         z.options.validate()
@@ -521,7 +662,7 @@ impl Project {
                 .zones
                 .iter()
                 .map(|zone| {
-                    let mut value = serde_json::to_value(zone).unwrap_or(Value::Null);
+                    let mut value = zone.inspect();
                     value["net_state"] = json!(self.zone_net_state(zone.net));
                     value
                 })
@@ -588,7 +729,8 @@ impl Session {
                 created = Some(id);
                 let z = Zone {
                     id,
-                    layer: serde_json::from_value(params["layer"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?,
+                    layers: layer_params(params)?
+                        .ok_or_else(|| CommandError::InvalidParams("Choose a copper layer or layers for the zone.".into()))?,
                     net: net.ok_or_else(|| CommandError::InvalidParams("Choose a registered net or a current derived target.".into()))?,
                     points: serde_json::from_value(params["points"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?,
                     holes: params
@@ -611,8 +753,8 @@ impl Session {
                 if let Some(net) = net {
                     zone.net = net;
                 }
-                if let Some(v) = params.get("layer") {
-                    zone.layer = serde_json::from_value(v.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+                if let Some(layers) = layer_params(params)? {
+                    zone.layers = layers;
                 }
                 if let Some(v) = params.get("points") {
                     zone.points = serde_json::from_value(v.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
@@ -635,10 +777,42 @@ impl Session {
     }
 }
 
+/// Read a zone command's `layer` or `layers`: `None` when neither is given. Both together,
+/// an empty or oversized list and a repeated layer are refused; the result is in ascending
+/// UUID order, the stored order. Board membership is checked by zone validation.
+fn layer_params(params: &Value) -> Result<Option<Vec<Uuid>>, CommandError> {
+    let invalid = |e: serde_json::Error| CommandError::InvalidParams(e.to_string());
+    match (params.get("layer"), params.get("layers")) {
+        (Some(_), Some(_)) => Err(CommandError::InvalidParams("Choose layer or layers, not both.".into())),
+        (Some(layer), None) => Ok(Some(vec![serde_json::from_value(layer.clone()).map_err(invalid)?])),
+        (None, Some(layers)) => {
+            let layers: Vec<Uuid> = serde_json::from_value(layers.clone()).map_err(invalid)?;
+            let distinct: BTreeSet<_> = layers.iter().copied().collect();
+            if layers.is_empty() || layers.len() > MAX_LAYERS || distinct.len() != layers.len() {
+                return Err(CommandError::InvalidParams("Choose 1–64 distinct copper layers for the zone.".into()));
+            }
+            Ok(Some(distinct.into_iter().collect()))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+/// The `oneOf` that `pcb.add_zone` publishes: exactly one of `layer` or `layers`. Both match
+/// two alternatives and neither matches none, as [`layer_params`] and creation refuse them.
+pub(crate) fn add_layer_selector() -> Value {
+    json!([{"required":["layer"]}, {"required":["layers"]}])
+}
+
+/// The `not` that `pcb.set_zone` publishes: never `layer` and `layers` together. Neither keeps
+/// the zone's current layers.
+pub(crate) fn set_layer_selector() -> Value {
+    json!({"required":["layer","layers"]})
+}
+
 /// Shared command schema for complete settings; runtime validation enforces the same bounds.
 pub(crate) fn options_schema() -> Value {
     let dimension = json!({"type":"integer","minimum":super::track::MIN_WIDTH_NM,"maximum":super::track::MAX_WIDTH_NM});
-    json!({"type":"object","additionalProperties":false,"required":["priority","thermal_gap_nm","spoke_width_nm","connection","min_island_area_nm2"],"properties":{"priority":{"type":"integer","minimum":0,"maximum":1000},"clearance_nm":dimension,"thermal_gap_nm":dimension,"spoke_width_nm":dimension,"connection":{"enum":["thermal","solid","none"]},"min_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2},"remove_unconnected_islands":{"type":"boolean"}}})
+    json!({"type":"object","additionalProperties":false,"required":["priority","thermal_gap_nm","spoke_width_nm","connection","min_island_area_nm2"],"properties":{"priority":{"type":"integer","minimum":0,"maximum":1000},"clearance_nm":dimension,"thermal_gap_nm":dimension,"spoke_width_nm":dimension,"connection":{"enum":["thermal","solid","none"]},"min_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2},"remove_unconnected_islands":{"type":"boolean"},"min_width_nm":{"anyOf":[{"const":0},dimension]},"min_unconnected_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2}}})
 }
 
 #[cfg(test)]

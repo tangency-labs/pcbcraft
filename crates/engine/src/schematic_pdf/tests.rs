@@ -41,7 +41,7 @@ fn apply(session: &mut Session, command: &str, mut params: Value) {
 
 /// Follow the trailer's xref offsets and validate that every stream's declared byte count ends
 /// at its actual delimiter. Read the PDF rather than using any writer state as the oracle.
-fn objects(bytes: &[u8]) -> Vec<&str> {
+pub(crate) fn objects(bytes: &[u8]) -> Vec<&str> {
     let file = std::str::from_utf8(bytes).unwrap();
     let (xref, _) = file.rsplit_once("startxref\n").unwrap().1.split_once('\n').unwrap();
     let mut entries = file[xref.parse::<usize>().unwrap()..].lines();
@@ -77,7 +77,7 @@ fn runs(objects: &[&str], page: usize) -> Vec<(String, [f64; 2])> {
 
 /// Decode each PDF text object of the one-based page object with its full 6-number text
 /// matrix (`a b c d e f Tm`).
-fn text_runs(objects: &[&str], page: usize) -> Vec<(String, [f64; 6])> {
+pub(crate) fn text_runs(objects: &[&str], page: usize) -> Vec<(String, [f64; 6])> {
     let object = objects[page - 1];
     let contents = reference(object, "/Contents ").unwrap();
     let resources = object.split_once("/Font << ").unwrap().1.split_once(">>").unwrap().0;
@@ -425,7 +425,7 @@ fn hierarchy_fixture() -> (std::sync::Arc<Project>, SheetTarget, SheetTarget, Sh
 }
 
 /// Follow the page tree's actual references and verify their page-tree parent and distinctness.
-fn kids(objects: &[&str]) -> Vec<usize> {
+pub(crate) fn kids(objects: &[&str]) -> Vec<usize> {
     let tree = reference(objects[0], "/Pages ").unwrap();
     let node = objects[tree - 1];
     let refs = node.split_once("/Kids [").unwrap().1.split_once(']').unwrap().0;
@@ -539,7 +539,7 @@ fn reverse_sibling_placement_numbers_pdf_pages_and_bookmarks_together() {
 }
 
 /// The page content outside text objects, independent of that page's font codes.
-fn vector_ink<'a>(objects: &[&'a str], page: usize) -> Vec<&'a str> {
+pub(crate) fn vector_ink<'a>(objects: &[&'a str], page: usize) -> Vec<&'a str> {
     let id = reference(objects[page - 1], "/Contents ").unwrap();
     let (_, stream) = objects[id - 1].split_once("\nstream\n").unwrap();
     let mut sections = stream.split("BT\n");
@@ -844,6 +844,33 @@ fn sheet_text_is_drawn_at_its_anchor_height_and_rotation() {
     let first = session.project().unwrap().sheets().next().unwrap().target;
     let other = objects_text(&export(&project, first).unwrap());
     assert!(!other.contains("Fit before power-up"));
+}
+
+/// Each line of a multi-line note is its own text run where the canvas draws it: one line
+/// pitch apart, below the first line upright and to its right at a quarter turn (#897).
+#[test]
+fn every_line_of_a_multi_line_note_is_drawn() {
+    let (mut session, target) = fixture();
+    let id = target.id();
+    apply(&mut session, "schematic.place_text", json!({"sheet":id,"text":"Upright one\n\nUpright three","x_nm":30*GRID_NM,"y_nm":40*GRID_NM}));
+    apply(
+        &mut session,
+        "schematic.place_text",
+        json!({"sheet":id,"text":"Turned one\nTurned two","x_nm":80*GRID_NM,"y_nm":40*GRID_NM,"rotation":90}),
+    );
+    let project = prepare_opened(decode_documents(&encode_documents(session.snapshot().unwrap()).unwrap()).unwrap()).unwrap();
+    let pdf = export(&project, target).unwrap();
+    let objects = objects(&pdf);
+    let runs = text_runs(&objects, 3);
+    let run = |name: &str| runs.iter().find(|(text, _)| text == name).unwrap_or_else(|| panic!("{name} is drawn: {runs:?}")).1;
+    let mm = |pt: f64| pt * 25.4 / 72.;
+    let pitch = crate::sheet_text::line_pitch_nm(crate::sheet_text::DEFAULT_HEIGHT_NM) as f64 / 1e6;
+    let (one, three) = (run("Upright one"), run("Upright three"));
+    // PDF y grows upward: the third line is two pitches lower, at the same x.
+    assert!((mm(one[5] - three[5]) - 2. * pitch).abs() < 0.01 && (one[4] - three[4]).abs() < 1e-6, "{one:?} {three:?}");
+    let (first, second) = (run("Turned one"), run("Turned two"));
+    assert!((mm(second[4] - first[4]) - pitch).abs() < 0.01 && (first[5] - second[5]).abs() < 1e-6, "{first:?} {second:?}");
+    assert!(!runs.iter().any(|(text, _)| text.contains('\n')), "each line is its own run: {runs:?}");
 }
 
 /// The extracted text of the one page an export of a single sheet writes.

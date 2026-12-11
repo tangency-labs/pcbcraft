@@ -303,13 +303,16 @@ fn nav_row<S>(ui: &mut Ui, page: &Page<S>, selected: bool) -> Response {
     if selected || response.hovered() || response.has_focus() {
         ui.painter().rect_filled(rect, t.control_radius, if selected { t.selected_bg } else { t.hover });
     }
-    let ink = if selected { t.form_primary } else { t.text };
+    // The selected row keeps the form ink where it reads on the selection fill; themes whose
+    // selection is the form colour, such as SolidCraft 95's navy, get the theme's selected ink.
+    let ink = crate::theme::row_ink(selected, if selected { t.form_primary } else { t.text });
     let icon = pos2(rect.left() + t.space_8 + t.space_8 + t.space_2, rect.center().y);
     let mut painter = ui.painter().clone();
     if !selected {
         painter.multiply_opacity(0.8);
     }
-    page.icon.paint_sized(&painter, icon, t.space_16, t, selected);
+    let glyph = if selected { Tokens { text: ink, accent: ink, ..t } } else { t };
+    page.icon.paint_sized(&painter, icon, t.space_16, glyph, selected);
     let font = if selected { fonts::semibold(t.font_label) } else { FontId::proportional(t.font_label) };
     let galley = ui.painter().layout_no_wrap(page.label.to_owned(), font, ink);
     let left = icon.x + t.space_8 + NAV_ROW_GAP;

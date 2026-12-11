@@ -1551,7 +1551,7 @@ fn aperture_identity_and_selection_retain_shape_and_orientation() {
         gerber.body.push_str("X0Y0D03*\n");
     }
     gerber.stroke(&[point, Point { x_nm: 1_000_000, y_nm: 0 }], 400_000, Some(ApertureFunction::Material));
-    let text = gerber.finish("Soldermask,Top", "Negative", &board_zero_frame_id());
+    let text = gerber.finish("Soldermask,Top", "Negative", &board_zero_frame_id(), "");
     let read = try_read_gerber(&text, "Soldermask,Top", "Negative").unwrap();
     assert_eq!(read.apertures.len(), 7);
     assert_eq!(read.flashes.len(), 7);
@@ -2683,7 +2683,7 @@ fn gerber_object_field_escaping_is_reversible_and_keeps_reserved_names_distinct(
         gerber.object(Object { net: Some(name), component: Some((reference, Some(pin))) }, |gerber| {
             gerber.stroke(&[Point { x_nm: 0, y_nm: 0 }], 100_000, Some(ApertureFunction::ThroughHolePad));
         });
-        let text = gerber.finish("Copper,L1,Top", "Positive", &board_zero_frame_id());
+        let text = gerber.finish("Copper,L1,Top", "Positive", &board_zero_frame_id(), "");
         let object = try_read_gerber(&text, "Copper,L1,Top", "Positive").unwrap().objects.remove(0).1;
         assert_eq!(object.net.as_deref(), Some(exported));
         assert_eq!(object.pin, Some((reference.to_owned(), pin.to_owned())));
@@ -3700,7 +3700,14 @@ fn fabrication_apply_and_execute_share_validation() {
             s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
         }
         let before = s.inspect();
-        for params in [json!({}), json!({"board":true}), json!({"board":uuid::Uuid::from_u128(1)})] {
+        for params in [
+            json!({}),
+            json!({"board":true}),
+            json!({"board":uuid::Uuid::from_u128(1)}),
+            json!({"recipe":true}),
+            json!({"recipe":uuid::Uuid::nil()}),
+            json!({"recipe":uuid::Uuid::from_u128(99)}),
+        ] {
             let applied = s.apply(EXPORT_FABRICATION, &params).unwrap_err().to_string();
             assert_eq!(s.execute(EXPORT_FABRICATION, &params).unwrap_err().to_string(), applied);
             assert_eq!(s.inspect(), before);
@@ -3708,12 +3715,24 @@ fn fabrication_apply_and_execute_share_validation() {
     }
     outline(&mut s);
     let before = s.inspect();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let both = json!({
+        "board": board,
+        "recipe": uuid::Uuid::from_u128(99),
+        "configuration": {"board":board,"name":"Prototype","file_stem":"proto","units":"mm","gerber_layers":[],"drill":true}
+    });
+    let applied = s.apply(EXPORT_FABRICATION, &both).unwrap_err().to_string();
+    assert!(applied.contains("not both"), "{applied}");
+    assert_eq!(s.execute(EXPORT_FABRICATION, &both).unwrap_err().to_string(), applied);
+    assert_eq!(s.export_fabrication_archive(&both).unwrap_err().to_string(), applied);
+    assert_eq!(s.inspect(), before);
     assert_eq!(s.apply(EXPORT_FABRICATION, &json!({})).unwrap(), s.revision());
     let exported = s.execute(EXPORT_FABRICATION, &json!({})).unwrap();
     assert!(!exported["fabrication"]["files"].as_array().unwrap().is_empty());
     assert_eq!(s.inspect(), before);
 }
 
+mod connectivity;
 mod zone_pours;
 
 /// The GUI ZIP, MCP reply and review pane agree about which files a recipe generated.
@@ -4053,6 +4072,18 @@ fn configured_assembly_layers_refuse_a_package_beyond_the_review_budget() {
     assert!(s.export_fabrication(&json!({"configuration": on})).is_err());
     assert_eq!(s.revision(), revision);
     assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+
+    // A saved recipe with assembly_layers applies the same review gate on every entry point.
+    const RECIPE: Uuid = Uuid::from_u128(0x5257);
+    s.apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe": RECIPE, "expected_revision": s.revision(), "content": on})).unwrap();
+    let (saved_revision, saved_snapshot) = (s.revision(), s.snapshot().unwrap());
+    let recipe_error = s.export_fabrication_archive(&json!({"recipe": RECIPE})).unwrap_err().to_string();
+    assert!(recipe_error.contains("exceeds the review limit"), "{recipe_error}");
+    assert!(s.export_fabrication(&json!({"recipe": RECIPE})).unwrap_err().to_string().contains("exceeds the review limit"));
+    assert!(s.execute(EXPORT_FABRICATION, &json!({"recipe": RECIPE})).unwrap_err().to_string().contains("exceeds the review limit"));
+    assert!(s.capture_fabrication_run(RECIPE, saved_revision, None).unwrap().generate().unwrap_err().contains("exceeds the review limit"));
+    assert_eq!(s.revision(), saved_revision);
+    assert!(std::sync::Arc::ptr_eq(&saved_snapshot, &s.snapshot().unwrap()));
 }
 
 /// A configured export with assembly layers builds its package once: the ZIP the Manufacturing
@@ -4084,4 +4115,223 @@ fn configured_archive_is_built_once_and_reviewed_as_saved() {
     assert!(!review::Package::read(plain.bytes()).unwrap().layers.iter().any(|layer| layer.name.contains("Assembly")));
     // The default export is the legacy archive, byte for byte.
     assert_eq!(s.export_fabrication_archive(&json!({})).unwrap().bytes(), &zip(&s.export_fabrication(&json!({})).unwrap()).unwrap()[..]);
+}
+
+/// A saved output recipe with assembly layers stamps `.CreationDate` and `.ProjectId` onto its
+/// Gerber X3 assembly layers alongside the bare-board Gerbers, builds and reviews its ZIP once,
+/// and works both with bare-board Gerber layers and with drill-plus-assembly selections.
+#[test]
+fn saved_recipe_with_assembly_layers_stamps_provenance_and_builds_archive_once() {
+    const RECIPE: Uuid = Uuid::from_u128(0x5258);
+    fn same_coordinates(text: &str) -> &str {
+        text.lines().find(|line| line.starts_with("%TF.SameCoordinates,")).unwrap()
+    }
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let mut on = full_recipe(&s, "kit");
+    on["assembly_layers"] = json!(true);
+    s.apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe": RECIPE, "expected_revision": s.revision(), "content": on})).unwrap();
+
+    let before = archive_builds();
+    let capture = s.export_fabrication_archive(&json!({"recipe": RECIPE})).unwrap();
+    assert_eq!(archive_builds() - before, 1, "the reviewed recipe archive is returned without recompressing");
+    let package = review::Package::read(capture.bytes()).unwrap();
+    assert!(package.selected_outputs);
+    assert_eq!(embedded_manifest(&capture)["selected_outputs"], true);
+    assert!(package.layers.iter().any(|layer| layer.role == review::LayerRole::TopAssembly));
+
+    let files = s.export_fabrication(&json!({"recipe": RECIPE})).unwrap();
+    let report = s.execute(EXPORT_FABRICATION, &json!({"recipe": RECIPE})).unwrap()["fabrication"].clone();
+    assert_eq!(archive_builds() - before, 3);
+    let assembly = files.iter().find(|file| file.name == "kit-Assembly_Top.gbr").unwrap();
+    let copper = files.iter().find(|file| file.name.ends_with(".gbr") && !file.name.contains("Assembly")).unwrap();
+    assert_eq!(same_coordinates(&assembly.contents), same_coordinates(&copper.contents));
+    let project_id =
+        format!("%TF.ProjectId,{},{},{}*%", s.project().unwrap().name, view(&s).target.project, report["run"]["source_revision"].as_str().unwrap());
+    assert!(assembly.contents.contains("%TF.CreationDate,"));
+    assert!(assembly.contents.contains(&project_id));
+
+    // Drill + assembly layers (no bare-board Gerbers) still stamps provenance on X3 assembly Gerbers.
+    let mut drill_assembly = on;
+    drill_assembly["gerber_layers"] = json!([]);
+    s.apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe": RECIPE, "expected_revision": s.revision(), "content": drill_assembly}))
+        .unwrap();
+    let before_drill = archive_builds();
+    let drill_archive = s.export_fabrication_archive(&json!({"recipe": RECIPE})).unwrap();
+    assert_eq!(archive_builds() - before_drill, 1);
+    let drill_package = review::Package::read(drill_archive.bytes()).unwrap();
+    assert!(drill_package.selected_outputs);
+    assert!(drill_package.layers.iter().any(|layer| layer.role == review::LayerRole::TopAssembly));
+    let drill_files = s.export_fabrication(&json!({"recipe": RECIPE})).unwrap();
+    let drill_report = s.execute(EXPORT_FABRICATION, &json!({"recipe": RECIPE})).unwrap()["fabrication"].clone();
+    let drill_assembly_file = drill_files.iter().find(|file| file.name == "kit-Assembly_Top.gbr").unwrap();
+    let drill_project_id = format!(
+        "%TF.ProjectId,{},{},{}*%",
+        s.project().unwrap().name,
+        view(&s).target.project,
+        drill_report["run"]["source_revision"].as_str().unwrap()
+    );
+    assert!(drill_assembly_file.contents.contains("%TF.CreationDate,"));
+    assert!(drill_assembly_file.contents.contains(&drill_project_id));
+}
+
+/// A saved output recipe with assembly layers refuses a populated placement without a footprint
+/// definition across every entry point without mutating the session or revision.
+#[test]
+fn saved_recipe_with_assembly_layers_refuses_missing_definition() {
+    const RECIPE: Uuid = Uuid::from_u128(0x5259);
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    outline(&mut s);
+    s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let symbol = s.project().unwrap().symbols.last().unwrap().id();
+    let reference = s.project().unwrap().components().next().unwrap().reference().to_owned();
+    s.apply(
+        crate::PLACE_FOOTPRINT,
+        &json!({"symbol":symbol,"x_nm":5_000_000,"y_nm":5_000_000,"definition":crate::board::FOOTPRINT_DEFINITION,
+            "pin_1_pad":1,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let mut on = full_recipe(&s, "kit");
+    on["assembly_layers"] = json!(true);
+    s.apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe": RECIPE, "expected_revision": s.revision(), "content": on})).unwrap();
+    let (revision, snapshot) = (s.revision(), s.snapshot().unwrap());
+    for error in [
+        s.export_fabrication_archive(&json!({"recipe": RECIPE})).unwrap_err().to_string(),
+        s.export_fabrication(&json!({"recipe": RECIPE})).unwrap_err().to_string(),
+        s.execute(EXPORT_FABRICATION, &json!({"recipe": RECIPE})).unwrap_err().to_string(),
+        s.capture_fabrication_run(RECIPE, revision, None).unwrap().generate().unwrap_err(),
+    ] {
+        assert!(error.contains(&reference) && error.contains("footprint definition"), "{error}");
+    }
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+}
+
+/// Ucamco Gerber 2026.05 §§3.4.3–4 and 5.6.8: delimiters in one ProjectId field
+/// cannot split the field or terminate the attribute.
+#[test]
+fn gerber_snapshot_attributes_escape_fields() {
+    let guid = "698c64ee-a831-4c7d-b68b-02ffa2e94ed0".parse().unwrap();
+    let header = file_attributes::snapshot_header("Capture, 50%*\\ café", guid, "2024-02-29T12:00:00Z", "release, A").unwrap();
+    assert_eq!(
+        header,
+        concat!(
+            "%TF.CreationDate,2024-02-29T12:00:00Z*%\n",
+            "%TF.ProjectId,Capture\\u002C 50\\u0025\\u002A\\u005C café,698c64ee-a831-4c7d-b68b-02ffa2e94ed0,release\\u002C A*%\n"
+        )
+    );
+}
+
+/// A capture uses a valid full date and a nonempty revision, never a fallback.
+#[test]
+fn gerber_snapshot_attributes_refuse_invalid_capture_metadata() {
+    let guid = "698c64ee-a831-4c7d-b68b-02ffa2e94ed0".parse().unwrap();
+    let export = |date, revision| file_attributes::snapshot_header("Capture", guid, date, revision);
+    assert!(export("2024-02-29T23:59:59Z", "r1").is_ok());
+    for invalid in [
+        "2023-02-29T23:59:59Z",
+        "2024-02-30T23:59:59Z",
+        "2024-02-29T24:00:00Z",
+        "2024-02-29T12:60:00Z",
+        "2024-02-29T12:00:60Z",
+        "2024-02-29T12:00:00+",
+        "2024-02-29T12:00:00Z*%",
+    ] {
+        assert!(export(invalid, "r1").unwrap_err().contains("capture time"));
+    }
+    assert!(export("2024-02-29T23:59:59Z", " ").unwrap_err().contains("project revision"));
+
+    // Ucamco 2026.05 §5.6.8: RFC 4122 permits v1 and v4 in this attribute, not nil or v5.
+    let header = |id: &str| file_attributes::snapshot_header("Capture", id.parse().unwrap(), "2024-02-29T23:59:59Z", "r1");
+    for valid in ["698c64ee-a831-1c7d-b68b-02ffa2e94ed0", "698c64ee-a831-4c7d-b68b-02ffa2e94ed0"] {
+        assert!(header(valid).is_ok());
+    }
+    for invalid in ["00000000-0000-0000-0000-000000000000", "698c64ee-a831-5c7d-b68b-02ffa2e94ed0", "698c64ee-a831-4c7d-e68b-02ffa2e94ed0"] {
+        assert!(header(invalid).unwrap_err().contains("Gerber project ID"));
+    }
+}
+
+/// A recipe's drill setting governs both drill files: enabled, a placed non-plated hole adds the
+/// NPTH file after the plated one, byte-identical to the default export; disabled, the
+/// recipe writes neither drill file. The drill chart follows the delivered files, and the
+/// report and ZIP each list hashes of their own bytes.
+#[test]
+fn recipe_drill_setting_covers_the_non_plated_drill_file() {
+    use crate::board::definition::CircularNpth;
+    const RECIPE: Uuid = Uuid::from_u128(0x5256);
+    let holes = [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() }];
+    let mut session = drill_fixture(&holes);
+    let board = view(&session);
+    let copper = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
+    let target = board.target.board;
+    let default = session.export_fabrication(&json!({})).unwrap();
+    let default_report = session.execute(EXPORT_FABRICATION, &json!({})).unwrap();
+    let set = |session: &mut Session, drill: bool| {
+        let content = json!({"board":target,"name":"Holes","units":"mm","file_stem":"holes","gerber_layers":[copper],"drill":drill});
+        session
+            .apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe":RECIPE,"expected_revision":session.revision(),"content":content}))
+            .unwrap();
+    };
+    let drill_names = |files: &Value| -> Vec<String> {
+        files.as_array().unwrap().iter().filter_map(|file| file["name"].as_str()).filter(|name| name.ends_with(".drl")).map(str::to_owned).collect()
+    };
+
+    set(&mut session, true);
+    let report = session.execute(EXPORT_FABRICATION, &json!({"recipe":RECIPE})).unwrap()["fabrication"].clone();
+    assert_eq!(drill_names(&report["files"]), ["holes-PTH.drl", "holes-NPTH.drl"]);
+    assert_eq!(drill_names(&report["manifest"]["files"]), ["holes-PTH.drl", "holes-NPTH.drl"]);
+    assert_eq!(report["drill_chart"], default_report["fabrication"]["drill_chart"]);
+    assert!(!report["drill_chart"]["rows"].as_array().is_none_or(Vec::is_empty));
+    assert!(report["outline"].is_null());
+    let files = report["files"].as_array().unwrap();
+    assert_eq!(files.iter().filter(|file| file["name"].as_str().unwrap().ends_with(".gbr")).count(), 1);
+    let npth = files.iter().find(|file| file["name"] == "holes-NPTH.drl").unwrap()["contents"].as_str().unwrap();
+    assert_eq!(npth, file(&default, "-NPTH.drl"), "the recipe reuses the default non-plated drill writer and origin");
+    let archive = session.export_fabrication_archive(&json!({"recipe":RECIPE})).unwrap();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive.bytes())).unwrap();
+    assert_eq!(zip.len(), files.len() + 1);
+    let member =
+        |name: &str, contents: &str| json!({"name":name,"size_bytes":contents.len(),"sha256":format!("{:x}", Sha256::digest(contents.as_bytes()))});
+    let manifest = |files: Vec<Value>| json!({"generator_version":env!("CARGO_PKG_VERSION"),"selected_outputs":true,"files":files});
+    let (mut reported_members, mut archived_members) = (Vec::new(), Vec::new());
+    for (index, file) in files.iter().enumerate() {
+        let name = file["name"].as_str().unwrap();
+        let contents = file["contents"].as_str().unwrap();
+        let mut entry = zip.by_index(index).unwrap();
+        assert_eq!(entry.name().unwrap(), name);
+        let mut archived = String::new();
+        entry.read_to_string(&mut archived).unwrap();
+        reported_members.push(member(name, contents));
+        archived_members.push(member(name, &archived));
+        if name.ends_with(".gbr") {
+            // These exports capture separately. Allow only the CreationDate value to differ.
+            let date = report["run"]["captured_at_utc"].as_str().unwrap();
+            let header = format!("%TF.CreationDate,{date}*%\n");
+            let (before, after) = contents.split_once(header.as_str()).unwrap();
+            let tail = archived.strip_prefix(before).unwrap().strip_prefix("%TF.CreationDate,").unwrap();
+            let (archived_date, rest) = tail.split_once("*%\n").unwrap();
+            assert_eq!(archived_date.len(), date.len());
+            assert!(
+                archived_date
+                    .bytes()
+                    .zip(date.bytes())
+                    .all(|(actual, expected)| { if expected.is_ascii_digit() { actual.is_ascii_digit() } else { actual == expected } })
+            );
+            assert_eq!(rest, after);
+        } else {
+            assert_eq!(archived, contents);
+        }
+    }
+    assert_eq!(report["manifest"], manifest(reported_members));
+    assert_eq!(embedded_manifest(&archive), manifest(archived_members));
+
+    set(&mut session, false);
+    let report = session.execute(EXPORT_FABRICATION, &json!({"recipe":RECIPE})).unwrap()["fabrication"].clone();
+    assert!(drill_names(&report["files"]).is_empty());
+    assert!(drill_names(&report["manifest"]["files"]).is_empty());
+    assert_eq!(report["drill_chart"], json!({"rows": []}));
+    assert!(report["outline"].is_null());
+    assert!(!report["files"].as_array().unwrap().is_empty(), "the selected copper layer is still written");
 }
