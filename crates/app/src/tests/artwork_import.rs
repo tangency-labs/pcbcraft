@@ -136,3 +136,53 @@ fn file_menu_and_ribbon_open_the_dialog_and_refusals_change_nothing() {
     click(&mut h, "Import SVG or DXF artwork or a board outline");
     assert!(matches!(h.state().dialog, Dialog::ArtworkImport(_)));
 }
+
+/// The handle's published target, if it is drawn and not clipped away.
+fn target(h: &mut Harness<'_, PcbApp>, handle: &str) -> Option<Value> {
+    let ctx = h.ctx.clone();
+    let targets = h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window":0})).unwrap();
+    targets["handles"].as_array().unwrap().iter().find(|target| target["name"] == handle).cloned()
+}
+
+/// In a window shorter than the dialog, Import and Cancel stay in the fixed footer, inside the
+/// window, while the fields scroll; a reopened dialog starts scrolled back to its file row.
+#[test]
+fn footer_stays_visible_in_a_short_window_and_reopening_scrolls_to_the_top() {
+    let mut h = project();
+    let size = egui::vec2(1000.0, 560.0);
+    h.set_size(size);
+    h.state_mut().open_artwork_import();
+    h.run();
+    let scope = load(&mut h, "outline.svg", RECT);
+    for control in ["ok", "cancel"] {
+        let handle = format!("{scope}:{control}");
+        let found = target(&mut h, &handle).unwrap_or_else(|| panic!("{handle} isn't visible"));
+        let ctx = h.ctx.clone();
+        let at = h.state_mut().automation_command(&ctx, "ui.at", &json!({"window":0,"handle":handle})).unwrap();
+        let y = at["y"].as_f64().unwrap() as f32;
+        assert!(y > 0.0 && y < size.y, "{handle} at y {y} is outside the {size:?} window: {found}");
+    }
+    assert_eq!(target(&mut h, &format!("{scope}:ok")).unwrap()["enabled"], true, "the previewed import can run");
+
+    // Scroll the body down until the file row is clipped away.
+    let ctx = h.ctx.clone();
+    let field = h.state_mut().automation_command(&ctx, "ui.at", &json!({"window":0,"handle":format!("{scope}:browse")})).unwrap();
+    h.hover_at(egui::pos2(field["x"].as_f64().unwrap() as f32, field["y"].as_f64().unwrap() as f32));
+    h.run();
+    h.event(egui::Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, -40.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+    });
+    h.run();
+    assert!(target(&mut h, &format!("{scope}:browse")).is_none(), "the body scrolled past the file row");
+    assert!(target(&mut h, &format!("{scope}:ok")).is_some(), "Import stays in the footer while the body scrolls");
+
+    click_handle(&mut h, &format!("{scope}:cancel"));
+    assert!(matches!(h.state().dialog, Dialog::None));
+    h.state_mut().open_artwork_import();
+    h.run();
+    assert!(target(&mut h, &format!("{scope}:browse")).is_some(), "a reopened dialog starts at its file row");
+}

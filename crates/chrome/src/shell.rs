@@ -279,7 +279,9 @@ pub fn form_dialog_width<T>(
 
 /// Draw the shared header and scrolling body. When present, the footer stays outside the scroll
 /// area and its measured height accounts for wrapped action rows on narrow viewports.
-/// Only dialogs without a form footer close when the backdrop is clicked.
+/// Only dialogs without a form footer close when the backdrop is clicked. The body reserves the
+/// width of its scrollbar so the bar never covers fields, and a reopened dialog starts scrolled
+/// to the top.
 fn modal_width<T>(
     ctx: &egui::Context,
     id: &str,
@@ -310,13 +312,22 @@ fn modal_width<T>(
                 let reserved =
                     footer.as_ref().map_or(0.0, |_| ui.data(|data| data.get_temp::<f32>(footer_id)).unwrap_or(t.form_footer_height) + t.space_8);
                 let height = (ctx.content_rect().height() - header.height() - 4.0 * t.space_16 - reserved).max(0.0);
-                egui::ScrollArea::vertical().id_salt("dialog_body").max_height(height).min_scrolled_height(height).auto_shrink([false, true]).show(
-                    ui,
-                    |ui| {
+                let mut body =
+                    egui::ScrollArea::vertical().id_salt("dialog_body").max_height(height).min_scrolled_height(height).auto_shrink([false, true]);
+                if opened(ui) {
+                    body = body.vertical_scroll_offset(0.0);
+                }
+                let scroll_style = ui.spacing().scroll;
+                ui.scope(|ui| {
+                    // Reserve the scrollbar's width beside the fields instead of floating it over
+                    // them; scroll areas inside the body keep the theme's own style.
+                    ui.spacing_mut().scroll.floating = false;
+                    body.show(ui, |ui| {
+                        ui.spacing_mut().scroll = scroll_style;
                         crate::workspace::describe_scroll_viewport(ui);
                         add(ui, state);
-                    },
-                );
+                    });
+                });
                 if let Some(footer) = footer {
                     let height = ui.scope(|ui| footer(ui, state)).response.rect.height();
                     if (height + t.space_8 - reserved).abs() >= 1.0 {
@@ -328,6 +339,17 @@ fn modal_width<T>(
         });
     });
     closed || (modal.should_close() && (backdrop_closes || !modal.backdrop_response.clicked()))
+}
+
+/// Whether the modal hosting `ui` is shown for the first time since it was last closed, that is
+/// it wasn't drawn in the previous pass of this viewport. Records this pass as drawn. A reopened
+/// dialog uses it to start scrolled to the top.
+fn opened(ui: &Ui) -> bool {
+    let id = ui.make_persistent_id("dialog_shown_pass");
+    let pass = ui.ctx().cumulative_pass_nr();
+    let last = ui.data(|data| data.get_temp::<u64>(id));
+    ui.data_mut(|data| data.insert_temp(id, pass));
+    last.is_none_or(|last| pass > last.saturating_add(1))
 }
 
 /// Actions for a form whose secondary save and primary action have independent availability.

@@ -36,7 +36,9 @@ DXF first.
 | Source layers | Shown when the file has Inkscape layers, top-level SVG groups or DXF layers. Clear a layer to leave it out. |
 
 The preview below the fields shows the drawings, their size and the units used,
-without changing the board. **Import** adds them as one undo step.
+without changing the board. Solid fill is previewed as filled areas with their
+holes, as on the board. **Import** adds them as one undo step. Import and
+Cancel stay at the bottom of the dialog while the fields scroll.
 
 ## What is read
 
