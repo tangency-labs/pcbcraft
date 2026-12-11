@@ -542,7 +542,7 @@ impl<'a> BoardView<'a> {
     /// Resolve one canonical placement ID, generating geometry only for that placement.
     /// Unknown IDs, other object kinds and noncanonical numeric aliases return `None`.
     pub fn footprint(self, id: &str) -> Option<FootprintView<'a>> {
-        self.resolve_footprints(self.placement(id).into_iter()).next()
+        self.resolve_footprints(self.placement(id).into_iter(), ProjectionArtwork::All).next()
     }
 
     /// Return the exact definition pinned by a canonical placement, independently of its schematic assignment.
@@ -570,14 +570,19 @@ impl<'a> BoardView<'a> {
     where
         'a: 's,
     {
-        self.resolve_footprints(ids.iter().filter_map(move |id| self.placement(id)))
+        self.resolve_footprints(ids.iter().filter_map(move |id| self.placement(id)), ProjectionArtwork::All)
     }
 
     /// Resolve placements lazily without assuming starter-definition geometry. Each view
     /// includes the placement's stored `locked` flag, not an edit-permission decision.
     /// Accepted terminal membership is indexed once per traversal from this snapshot.
     pub fn footprints(self) -> impl Iterator<Item = FootprintView<'a>> {
-        self.resolve_footprints(self.project.board.footprints().iter())
+        self.resolve_footprints(self.project.board.footprints().iter(), ProjectionArtwork::All)
+    }
+
+    /// Project physical pads, their owned copper artwork, and holes without technical graphics.
+    pub(super) fn footprints_for_copper(self) -> impl Iterator<Item = FootprintView<'a>> {
+        self.resolve_footprints(self.project.board.footprints().iter(), ProjectionArtwork::PadCopper)
     }
 
     /// Resolve a bounded placement range without constructing skipped footprint graphics.
@@ -602,7 +607,7 @@ impl<'a> BoardView<'a> {
         }
         let index: &'s ProjectionIndex = index;
         let accepted = baseline.zip(index.0.as_deref()).map(|(baseline, nets)| (&**baseline, AcceptedTerminals::Kept(nets)));
-        self.resolve_with(placements.iter().skip(start).take(count), accepted)
+        self.resolve_with(placements.iter().skip(start).take(count), accepted, ProjectionArtwork::All)
     }
 
     /// Resolve only the placements `keep` accepts, in board order, without constructing
@@ -611,7 +616,7 @@ impl<'a> BoardView<'a> {
     where
         'a: 's,
     {
-        self.resolve_footprints(self.project.board.footprints().iter().filter(move |footprint| keep(footprint)))
+        self.resolve_footprints(self.project.board.footprints().iter().filter(move |footprint| keep(footprint)), ProjectionArtwork::All)
     }
 
     /// Resolve only placements with a physical pad whose default or layer-specific copper bounds meet `reach`
@@ -649,7 +654,7 @@ impl<'a> BoardView<'a> {
                 })
             })
         };
-        self.resolve_footprints(self.project.board.footprints().iter().filter(meets))
+        self.resolve_footprints(self.project.board.footprints().iter().filter(meets), ProjectionArtwork::All)
     }
 
     /// Find a canonical placement without resolving geometry or accepted-net membership.
@@ -664,7 +669,11 @@ impl<'a> BoardView<'a> {
     /// Resolve only supplied placements against one immutable accepted-net index. Empty or
     /// entirely unknown selections do no index work; missing logical/history records are omitted.
     /// Share one accepted terminal index across all projected placements.
-    fn resolve_footprints<'s>(self, placements: impl Iterator<Item = &'a super::Footprint> + 's) -> impl Iterator<Item = FootprintView<'a>> + 's
+    fn resolve_footprints<'s>(
+        self,
+        placements: impl Iterator<Item = &'a super::Footprint> + 's,
+        artwork: ProjectionArtwork,
+    ) -> impl Iterator<Item = FootprintView<'a>> + 's
     where
         'a: 's,
     {
@@ -673,7 +682,7 @@ impl<'a> BoardView<'a> {
             .peek()
             .and(self.project.board.baseline.as_deref())
             .map(|baseline| (baseline, AcceptedTerminals::Traversal(baseline.terminal_net_index())));
-        self.resolve_with(placements, accepted)
+        self.resolve_with(placements, accepted, artwork)
     }
 
     /// Resolve placements against `accepted`, the baseline and its terminal index, or against
@@ -682,6 +691,7 @@ impl<'a> BoardView<'a> {
         self,
         placements: impl Iterator<Item = &'a super::Footprint> + 's,
         accepted: Option<(&'s super::update::Baseline, AcceptedTerminals<'s>)>,
+        artwork: ProjectionArtwork,
     ) -> impl Iterator<Item = FootprintView<'a>> + 's
     where
         'a: 's,
@@ -701,7 +711,12 @@ impl<'a> BoardView<'a> {
             let live = footprint.schematic_owner().filter(|_| accepted.is_none()).map(|owner| self.project.first_component_terminals(owner));
             #[cfg(test)]
             FOOTPRINT_GEOMETRY_RESOLUTIONS.with(|count| count.set(count.get() + 1));
-            let paths = graphics(self.project, footprint, reference, &value);
+            let paths = match artwork {
+                ProjectionArtwork::All => graphics(self.project, footprint, reference, &value),
+                ProjectionArtwork::PadCopper => {
+                    FootprintPaths { physical: Vec::new(), user: user_graphics(self.project, footprint, definition, reference, &value, artwork) }
+                }
+            };
             let mut placed = FootprintView {
                 board: self.target,
                 id: format!("footprint-{}", footprint.id),
@@ -985,6 +1000,12 @@ fn user_artwork_layers<'a>(
     }
 }
 
+#[derive(Clone, Copy)]
+enum ProjectionArtwork {
+    All,
+    PadCopper,
+}
+
 /// Project owned paths to physical layers and retain their source ownership.
 fn user_graphics(
     project: &Project,
@@ -992,26 +1013,32 @@ fn user_graphics(
     definition: Option<&super::definition::FootprintDefinition>,
     reference: &str,
     value: &str,
+    artwork: ProjectionArtwork,
 ) -> Vec<UserGraphicView> {
     let Some(definition) = definition else { return Vec::new() };
     let resolve = user_artwork_layers(project, footprint, definition);
-    let mut graphics: Vec<_> =
-        super::user_artwork::paths(&definition.layer_artwork, &definition.fields, Some((reference, value)), |layer| resolve(layer).is_some())
-            .filter_map(|(local_layer, path)| {
-                Some(UserGraphicView {
-                    layer: resolve(local_layer)?,
-                    copper_owner: match local_layer {
-                        super::user_artwork::LayerRef::Copper { owner, .. } => Some(owner.clone()),
-                        _ => None,
-                    },
-                    points: path.points.into_iter().map(|point| footprint.point(point)).collect(),
-                    closed: path.closed,
-                    stroke_nm: path.stroke_nm,
-                    triangles: path.triangles,
-                })
+    let include = |layer: &super::user_artwork::LayerRef| {
+        (matches!(artwork, ProjectionArtwork::All)
+            || matches!(layer, super::user_artwork::LayerRef::Copper { owner: super::user_artwork::CopperOwner::Pad { .. }, .. }))
+            && resolve(layer).is_some()
+    };
+    let mut graphics: Vec<_> = super::user_artwork::paths(&definition.layer_artwork, &definition.fields, Some((reference, value)), include)
+        .filter_map(|(local_layer, path)| {
+            Some(UserGraphicView {
+                layer: resolve(local_layer)?,
+                copper_owner: match local_layer {
+                    super::user_artwork::LayerRef::Copper { owner, .. } => Some(owner.clone()),
+                    _ => None,
+                },
+                points: path.points.into_iter().map(|point| footprint.point(point)).collect(),
+                closed: path.closed,
+                stroke_nm: path.stroke_nm,
+                triangles: path.triangles,
             })
-            .collect();
-    if (!definition.outline_cutouts.is_empty() || !definition.outline_segments.is_empty())
+        })
+        .collect();
+    if matches!(artwork, ProjectionArtwork::All)
+        && (!definition.outline_cutouts.is_empty() || !definition.outline_segments.is_empty())
         && let Some(layer) =
             project.boards().next().and_then(|board| board.layers().into_iter().find(|layer| layer.purpose == super::setup::LayerPurpose::Outline))
     {
@@ -1039,7 +1066,7 @@ fn graphics(project: &Project, footprint: &super::Footprint, reference: &str, va
     }
     let paths = FootprintPaths {
         physical: build_graphics(project, footprint, reference),
-        user: user_graphics(project, footprint, project.board.definition_for(footprint), reference, value),
+        user: user_graphics(project, footprint, project.board.definition_for(footprint), reference, value, ProjectionArtwork::All),
     };
     if let Some(slot) = slot {
         let _ = slot.set(paths.clone());

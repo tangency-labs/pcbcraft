@@ -93,7 +93,7 @@ pub(super) fn prepare(view: BoardView<'_>, fill: Option<&Fill>, check: &mut impl
     let mut surface = Vec::new();
     let mut placed_count = 0;
     let expected = view.project().board.footprints().len();
-    for footprint in view.footprints() {
+    for footprint in view.footprints_for_copper() {
         check()?;
         placed_count += 1;
         if let Some(error) = footprint.pad_copper_error {
@@ -522,6 +522,41 @@ mod tests {
     use super::*;
     use crate::{board::fill, board::zones::ADD_ZONE, schematic::Point};
     use serde_json::json;
+
+    /// A bore at the start needs the planar arc path. The remaining material must
+    /// reach the stock sliver that only the off-circle authored end cap intersects.
+    #[test]
+    fn arc_bore_subtraction_keeps_the_authored_end_cap() {
+        use crate::board::arc::{ArcTrack, Direction};
+
+        let at = |x_nm, y_nm| Point { x_nm, y_nm };
+        let layer = Uuid::from_u128(2);
+        let arc = PadContour::circular(&ArcTrack {
+            id: Uuid::from_u128(1),
+            layer,
+            center: at(0, 0),
+            start: at(3_000_000, 0),
+            end: at(0, 3_000_001),
+            width_nm: 200_001,
+            direction: Direction::Clockwise,
+        })
+        .unwrap();
+        let stock = Regions::polygon(&[[-1_000_000, -1_000_000], [4_000_000, -1_000_000], [4_000_000, 4_000_000], [-1_000_000, 4_000_000]]).unwrap();
+        let probe = Regions::polygon(&[[-250_000, 3_100_001], [250_000, 3_100_001], [250_000, 3_200_000], [-250_000, 3_200_000]]).unwrap();
+        let sweep = arc.arc_geometry().unwrap().stroke_regions(0.0).unwrap();
+        assert!(sweep.boolean(&probe, Operation::Intersection).unwrap().is_empty());
+        let mut bores = Vec::new();
+        push_bore(&mut bores, at(3_000_000, 0), 300_000, "via").unwrap();
+        let mut candidate = Candidate::new(stock, bores);
+        candidate.add_surface(layer, "arc", &arc, &mut || Ok(())).unwrap();
+        assert!(
+            candidate
+                .material
+                .contours
+                .iter()
+                .any(|(_, face)| { !face.resolved_regions().unwrap().boolean(&probe, Operation::Intersection).unwrap().is_empty() })
+        );
+    }
 
     /// Match Ready copper per authored layer. An unavailable zone may omit its layers,
     /// while an otherwise missing layer or a mismatched net still refuses.

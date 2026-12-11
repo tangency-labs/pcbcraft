@@ -1,5 +1,5 @@
 //! Resolve pad-to-via contact through copper clipped to the board stock.
-use super::{BoardView, CopperShape, IslandBuilder, PadContour, compares_every_pair, find, join, profile_material};
+use super::{BoardView, CopperShape, IslandBuilder, PadContour, compares_every_pair, find, join, profile_material, profile_pieces::arc_copper};
 use crate::{
     Point,
     board::{clearance::index::Tree, fill::Fill},
@@ -84,11 +84,10 @@ fn contact(a: &PadContour, b: &PadContour, overlays: &mut usize) -> Result<Conta
     if gap < -TOLERANCE_NM {
         return Ok(Contact::Definite);
     }
-    // A native arc endpoint carried strictly inside the other conductor proves its whole
-    // round cap overlaps that conductor with positive area, without an exact arc material
-    // recipe; the arc's modeled copper includes a half-width disc at each authored endpoint.
+    // A small disk around an authored cap center strictly inside the other copper
+    // proves positive-area overlap. Native arcs do not use inline core points as a boundary.
     let cap_inside = |arc: &crate::board::arc::geometry::ArcGeometry, other: &PadContour| {
-        [arc.start_point(), arc.end_point()].into_iter().any(|point| other.boundary_margin_nm(point) > arc.half_width() + TOLERANCE_NM)
+        other.arc_geometry().is_none() && [arc.start_point(), arc.end_point()].into_iter().any(|point| other.boundary_margin_nm(point) > TOLERANCE_NM)
     };
     if a.arc_geometry().is_some_and(|arc| cap_inside(arc, b)) || b.arc_geometry().is_some_and(|arc| cap_inside(arc, a)) {
         return Ok(Contact::Definite);
@@ -104,7 +103,7 @@ fn contact(a: &PadContour, b: &PadContour, overlays: &mut usize) -> Result<Conta
         // Certify the arc's exact projected sweep and authored end cap by area, so a sweep
         // crossing a plated annulus mid-arc proves contact like any other positive overlap.
         *overlays = overlays.checked_sub(1).ok_or("Profile connectivity exceeded its contact overlay budget")?;
-        let recipe = arc_recipe(arc)?;
+        let recipe = arc_copper(arc).map_err(|e| e.to_string())?;
         let other_regions = regions(other)?;
         let overlap = recipe.boolean(&other_regions, Operation::Intersection).map_err(|e| e.to_string())?;
         let area = overlap.area().map_err(|e| e.to_string())?;
@@ -116,15 +115,6 @@ fn contact(a: &PadContour, b: &PadContour, overlays: &mut usize) -> Result<Conta
     let overlap = left.boolean(&right, Operation::Intersection).map_err(|e| e.to_string())?;
     let area = overlap.area().map_err(|e| e.to_string())?;
     Ok(if area.value_nm2 > area.error_bound_nm2 { Contact::Definite } else { Contact::Possible })
-}
-
-/// The arc's exact projected sweep copper. This is a subset of the arc's modeled material —
-/// the authored end cap only adds copper — so any positive overlap it has with another
-/// conductor certifies contact; the end cap keeps its own endpoint witness above.
-fn arc_recipe(arc: &crate::board::arc::geometry::ArcGeometry) -> Result<Regions, String> {
-    let (x, y) = arc.center();
-    let sweep = if arc.direction() == crate::board::arc::Direction::Clockwise { arc.sweep() } else { -arc.sweep() };
-    Regions::circular_stroke([x as i64, y as i64], arc.radius(), arc.start_angle(), sweep, arc.half_width()).map_err(|e| e.to_string())
 }
 
 /// Resolve pad-to-via continuity from physical pieces and pre-proved plated edges, not
@@ -348,11 +338,10 @@ mod tests {
         assert_eq!(contact(&left, &overlapping, &mut budget).unwrap(), Contact::Definite);
     }
 
-    /// An arc endpoint carried inside a rectangular land either proves its whole round cap
-    /// overlaps that land with positive area, or, when the cap straddles the land's boundary,
-    /// stays an unproven contact. The same arc passing through the land is definite by gap.
+    /// A cap center inside a rectangular land proves contact even when its cap
+    /// straddles the boundary, while a distant pad remains separate.
     #[test]
-    fn an_arc_ending_inside_a_pad_core_proves_only_a_contained_cap() {
+    fn an_arc_ending_inside_a_pad_core_proves_contact() {
         use crate::board::arc::{ArcTrack, Direction};
 
         let arc = PadContour::circular(&ArcTrack {
@@ -380,8 +369,8 @@ mod tests {
         let mut budget = 8;
         assert_eq!(contact(&arc, &deep, &mut budget).unwrap(), Contact::Definite);
         assert_eq!(contact(&deep, &arc, &mut budget).unwrap(), Contact::Definite);
-        assert_eq!(contact(&arc, &shallow, &mut budget).unwrap(), Contact::Possible);
-        assert_eq!(contact(&shallow, &arc, &mut budget).unwrap(), Contact::Possible);
+        assert_eq!(contact(&arc, &shallow, &mut budget).unwrap(), Contact::Definite);
+        assert_eq!(contact(&shallow, &arc, &mut budget).unwrap(), Contact::Definite);
         let distant = pad(-4_000_000, -4_000_000, -2_000_000, -2_000_000);
         assert_eq!(contact(&arc, &distant, &mut budget).unwrap(), Contact::Separate);
     }

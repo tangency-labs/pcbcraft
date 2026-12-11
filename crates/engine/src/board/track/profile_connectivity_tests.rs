@@ -242,7 +242,7 @@ fn omitted_zone_copper_suppresses_unproven_disconnects() {
     assert_eq!(report[&via_at(remote_at)], Some(false), "an isolated via on the same stock lies outside the omitted zones");
     assert_eq!(report[&separate], Some(false), "a separate stock region without pads remains disconnected");
     let row = session.inspect_via_contacts(&json!({"board":board,"vias":[via]})).unwrap()["vias"][0].clone();
-    assert_eq!(row["connected_to_pad"], Value::Null, "the public row carries the same unknown");
+    assert_eq!(row.get("connected_to_pad"), Some(&Value::Null), "the public row carries the same unknown");
     assert!(row.get("geometry_error").is_none(), "an omission is not an error");
     session.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
     let ready = session.project().unwrap().board_view(target).unwrap();
@@ -280,7 +280,7 @@ fn remove_pours_and_repour_rekey_the_shared_contact_report() {
         let view = session.project().unwrap().board_view(target).unwrap();
         let via = view.vias().iter().find(|v| v.at == VIA_AT).unwrap().id;
         let row = session.inspect_via_contacts(&json!({"board":board,"vias":[via]})).unwrap()["vias"][0].clone();
-        row["connected_to_pad"].clone()
+        row.get("connected_to_pad").cloned().expect("the public row carries connected_to_pad")
     };
     assert_eq!(answer(&session), false, "the Ready fill answers from the separate pours");
 
@@ -408,7 +408,7 @@ fn stock_connectivity_around_cutter_tips_needs_a_neck() {
             _ => {
                 assert_eq!(observed.unwrap(), None, "a point pinch is boundary ambiguity, not a verdict");
                 let row = session.inspect_via_contacts(&json!({"board":board,"vias":[via]})).unwrap()["vias"][0].clone();
-                assert_eq!(row["connected_to_pad"], Value::Null, "the public row carries the ambiguity");
+                assert_eq!(row.get("connected_to_pad"), Some(&Value::Null), "the public row carries the ambiguity");
                 assert!(row.get("geometry_error").is_none(), "an unknown is not an error");
             }
         }
@@ -456,7 +456,7 @@ fn unavailable_zones_are_omitted_and_failed_slots_report_their_message() {
     assert!(session.fail_zone_fill(job.source(), "Worker could not load".into()));
     let via = session.project().unwrap().board_view(target).unwrap().vias()[0].id;
     let row = session.inspect_via_contacts(&json!({"board":board,"vias":[via]})).unwrap()["vias"][0].clone();
-    assert_eq!(row["connected_to_pad"], Value::Null);
+    assert_eq!(row.get("connected_to_pad"), Some(&Value::Null));
     assert!(row["geometry_error"].as_str().unwrap().contains("Worker could not load"), "{}", row["geometry_error"]);
 }
 
