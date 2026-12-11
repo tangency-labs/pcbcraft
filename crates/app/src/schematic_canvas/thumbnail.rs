@@ -215,7 +215,8 @@ impl Thumbnail {
         let t = Tokens::drawing();
         let (step, screen) = fit(rect, frame);
         let painter = painter.with_clip_rect(painter.clip_rect().intersect(rect));
-        painter.rect_filled(rect, 0, appearance.canvas);
+        // A sheet with paper sits on its surround, as in the editor; one without is all canvas.
+        painter.rect_filled(rect, 0, if self.paper.is_some() { appearance.surround } else { appearance.canvas });
         if let Some((sheet, lines)) = &self.paper {
             let paper = pcbcraft_chrome::paper::Paper {
                 sheet: Rect::from_min_max(screen(sheet.min), screen(sheet.max)),
@@ -262,6 +263,8 @@ impl Thumbnail {
                 Stroke::new(theme::SCHEMATIC_PREVIEW_STROKE, t.text),
                 if self.paper.as_ref().is_some_and(|(sheet, _)| sheet.contains(grid_pos(placement.position))) {
                     appearance.fill()
+                } else if self.paper.is_some() {
+                    appearance.surround
                 } else {
                     appearance.canvas
                 },

@@ -1072,7 +1072,7 @@ fn split_library_keeps_shared_headers_visible_and_usable() {
         for s in &h.output().shapes {
             if let egui::Shape::Rect(r) = &s.shape {
                 assert!(
-                    !(r.fill == pcbcraft_chrome::Tokens::get().canvas
+                    !(r.fill == pcbcraft_chrome::Tokens::get().backdrop
                         && r.rect.width() < 1000.
                         && r.rect.intersect(s.clip_rect).contains(header.center())),
                     "workspace fill covers tab"

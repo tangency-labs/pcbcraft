@@ -750,7 +750,12 @@ pub fn geometry_preview_sized(ui: &mut Ui, label: &str, footprint: bool, height:
     let t = Tokens::get();
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height.max(40.)), egui::Sense::click_and_drag());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Pane, ui.is_enabled(), label));
-    ui.painter_at(rect).rect_filled(rect, t.radius_md, if footprint { crate::canvas_scheme::active().background } else { t.canvas });
+    // A symbol sits on the schematic's opaque sheet; a footprint on the board canvas.
+    if footprint {
+        ui.painter_at(rect).rect_filled(rect, t.radius_md, crate::canvas_scheme::active().background);
+    } else {
+        ui.painter().extend(crate::paper::card(rect, t.radius_md.into(), t.canvas));
+    }
     (rect.shrink(t.space_12), response)
 }
 

@@ -1,10 +1,12 @@
 //! The schematic backdrop: the canvas around the sheet, then the paper with a soft shadow, its
 //! edge, the grid, and the frame drawn on it: a border, zone markers and a title block.
 //!
-//! Paper and its surround share one canvas colour by default. Optional shading or an opaque
-//! custom paper colour changes only the paper fill. The paper outline marks the export area;
-//! it is not an editing boundary. Frame lines are clipped to the painted area, so they serve the canvas and
-//! the ribbon margin that extends it.
+//! By default the paper is the drawing canvas colour and its surround the theme's backdrop. In
+//! PCBcraft's own palettes the two are one colour; a shared theme's canvas is its opaque sheet
+//! paper, which [`stage_and_paper`] keeps apart from the backdrop, and the sheet then casts a
+//! soft shadow. Optional shading or an opaque custom paper colour changes only the paper fill.
+//! The paper outline marks the export area; it is not an editing boundary. Frame lines are
+//! clipped to the painted area, so they serve the canvas and the ribbon margin that extends it.
 
 use std::ops::Range;
 
@@ -38,6 +40,62 @@ impl Appearance {
     pub fn fill(self) -> Color32 {
         self.paper.unwrap_or(self.canvas)
     }
+
+    /// Whether the paper stands apart from its surround and so casts a shadow: always with
+    /// shaded or custom paper, and on a uniform page when the canvas differs from the surround,
+    /// as under a shared theme. A uniform page in one colour, as in PCBcraft's own palettes or
+    /// with a personal canvas colour, has no shadow.
+    pub fn lifted(self) -> bool {
+        self.paper.is_some() || self.canvas != self.surround
+    }
+}
+
+/// How light a colour looks, 0 to 1 (Rec. 709 weights on its sRGB values).
+fn lightness(c: Color32) -> f32 {
+    (0.2126 * f32::from(c.r()) + 0.7152 * f32::from(c.g()) + 0.0722 * f32::from(c.b())) / 255.0
+}
+
+/// How far apart in [`lightness`] the paper and the backdrop must be for the sheet's edge to show.
+pub const STAND_OFF: f32 = 0.06;
+
+/// The first of twenty steps from `from` toward `to`, at most `steps` of them, that stands
+/// [`STAND_OFF`] off `other`; `None` when none of them does.
+fn toward(from: Color32, to: Color32, other: Color32, steps: u8) -> Option<Color32> {
+    (1..=steps.min(20)).map(|k| from.lerp_to_gamma(to, f32::from(k) / 20.0)).find(|c| (lightness(*c) - lightness(other)).abs() >= STAND_OFF)
+}
+
+/// `paper` as shown on `backdrop`: unchanged when the two stand [`STAND_OFF`] apart, else moved
+/// lighter where that is enough, else darker. Unchanged when neither direction helps.
+fn stand_off(paper: Color32, backdrop: Color32) -> Color32 {
+    if (lightness(paper) - lightness(backdrop)).abs() >= STAND_OFF {
+        return paper;
+    }
+    toward(paper, Color32::WHITE, backdrop, 20).or_else(|| toward(paper, Color32::BLACK, backdrop, 20)).unwrap_or(paper)
+}
+
+/// The stage behind a sheet and the paper on it, as `(stage, paper)`. The paper keeps its colour
+/// and the stage moves away from it, darker behind a light sheet and lighter behind a dark one,
+/// by at most two fifths of the way, until the two stand [`STAND_OFF`] apart. Only when that is
+/// not enough does the paper move instead. Colours already that far apart are returned as given.
+pub fn stage_and_paper(paper: Color32, backdrop: Color32) -> (Color32, Color32) {
+    if (lightness(paper) - lightness(backdrop)).abs() >= STAND_OFF {
+        return (backdrop, paper);
+    }
+    let away = if lightness(paper) >= 0.5 { Color32::BLACK } else { Color32::WHITE };
+    match toward(backdrop, away, paper, 8) {
+        Some(stage) => (stage, paper),
+        None => (backdrop, stand_off(paper, backdrop)),
+    }
+}
+
+/// An opaque sheet of `fill` over `rect` with the paper's soft shadow and edge, for bounded
+/// drawing previews such as the Parts Library's symbol preview.
+pub fn card(rect: Rect, corner: f32, fill: Color32) -> [Shape; 3] {
+    let shadow =
+        Shape::rect_filled(rect.translate(theme::SCHEMATIC_PAPER_SHADOW), corner, Color32::from_black_alpha(theme::SCHEMATIC_PAPER_SHADOW_ALPHA));
+    let sheet = Shape::rect_filled(rect, corner, fill);
+    let edge = Shape::rect_stroke(rect, corner, Stroke::new(1.0, Tokens::get().border), egui::StrokeKind::Inside);
+    [shadow, sheet, edge]
 }
 
 /// A sheet's paper in screen coordinates, including its frame.
@@ -116,13 +174,14 @@ pub fn sheet(painter: &Painter, area: Rect, paper: &Paper, appearance: Appearanc
     shapes
 }
 
-/// The optional paper shadow and fill, then the frame and edge over the grid, clipped
-/// to `area`; frame texts must stay within `text_area`. Uniform presentation omits the shadow and fills with the canvas colour.
+/// The paper's shadow when it is [`Appearance::lifted`], and its fill, then the frame and edge
+/// over the grid, clipped to `area`; frame texts must stay within `text_area`. Uniform
+/// presentation fills with the canvas colour.
 fn layers(painter: &Painter, area: Rect, text_area: Rect, paper: &Paper, appearance: Appearance) -> (Vec<Shape>, Vec<Shape>) {
     let t = Tokens::get();
     let mut under = Vec::new();
     let shadow = paper.sheet.translate(theme::SCHEMATIC_PAPER_SHADOW).intersect(area);
-    if appearance.paper.is_some() && shadow.is_positive() {
+    if appearance.lifted() && shadow.is_positive() {
         under.push(Shape::rect_filled(shadow, 0, Color32::from_black_alpha(theme::SCHEMATIC_PAPER_SHADOW_ALPHA)));
     }
     let on_paper = paper.sheet.intersect(area);
@@ -276,6 +335,44 @@ mod tests {
             );
             assert!(points(&off).iter().all(|p| area.expand(0.01).contains(*p)));
         }
+    }
+
+    /// Colours already apart are kept; otherwise the stage moves away from the paper, darker
+    /// behind a light sheet and lighter behind a dark one, and the paper keeps its colour.
+    #[test]
+    fn the_stage_stands_off_the_paper() {
+        let apart = (Color32::from_rgb(0, 128, 128), Color32::WHITE);
+        assert_eq!(stage_and_paper(apart.1, apart.0), apart, "SolidCraft 95's teal already stands off white paper");
+        for (paper, backdrop) in
+            [(Color32::from_rgb(242, 242, 242), Color32::from_rgb(236, 238, 240)), (Color32::from_rgb(43, 47, 54), Color32::from_rgb(40, 44, 52))]
+        {
+            let (stage, kept) = stage_and_paper(paper, backdrop);
+            assert_eq!(kept, paper, "the paper keeps its colour");
+            assert!((lightness(stage) - lightness(paper)).abs() >= STAND_OFF, "{stage:?} stands off {paper:?}");
+            assert_eq!(lightness(stage) < lightness(backdrop), lightness(paper) >= 0.5, "the stage moves away from the paper");
+        }
+        let same = Color32::from_rgb(200, 200, 200);
+        let (stage, paper) = stage_and_paper(same, same);
+        assert_ne!(stage, paper, "one colour still gives a visible sheet");
+    }
+
+    /// A uniform page in one colour has no shadow; one whose canvas differs from its surround, as
+    /// a shared theme's sheet does, and shaded or custom paper, cast one.
+    #[test]
+    fn a_sheet_apart_from_its_surround_casts_a_shadow() {
+        let one = Appearance { canvas: Color32::WHITE, surround: Color32::WHITE, paper: None };
+        assert!(!one.lifted());
+        assert!(Appearance { surround: Color32::from_rgb(0, 128, 128), ..one }.lifted());
+        assert!(Appearance { paper: Some(Color32::WHITE), ..one }.lifted());
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0));
+        let paper = Paper { sheet: Rect::from_min_size(pos2(50.0, 50.0), vec2(200.0, 150.0)), frame: Frame::default() };
+        let painter = Painter::new(egui::Context::default(), egui::LayerId::background(), area);
+        let shadowed =
+            |appearance| sheet(&painter, area, &paper, appearance).iter().any(|shape| matches!(shape, Shape::Rect(rect) if rect.fill.a() < 255));
+        assert!(!shadowed(one));
+        assert!(shadowed(Appearance { surround: Color32::from_rgb(0, 128, 128), ..one }));
+        let card = card(paper.sheet, 4.0, Color32::WHITE);
+        assert!(matches!(&card[1], Shape::Rect(rect) if rect.fill == Color32::WHITE && rect.rect == paper.sheet), "an opaque card");
     }
 
     /// A text crossing into a neighbouring area is left out of this one, while lines are clipped

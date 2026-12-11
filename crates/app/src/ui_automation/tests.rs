@@ -3708,7 +3708,7 @@ fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
     assert_eq!(h.state().preferences.theme, crate::ThemeChoice::Light);
     let themed = pcbcraft_chrome::Tokens::get();
     assert_ne!(themed.panel, plain.panel);
-    assert_eq!(themed.canvas, themed.backdrop, "the schematic canvas takes the theme's backdrop");
+    assert_ne!(themed.canvas, themed.backdrop, "the schematic draws on an opaque sheet apart from the theme's backdrop");
     let followed = pcbcraft_chrome::canvas_scheme::follow_theme(Some(h.state().preferences.theme_id()), false);
     assert!(!followed.dark);
     assert_eq!(*pcbcraft_chrome::canvas_scheme::active(), *followed, "a light theme gets its own light board canvas");

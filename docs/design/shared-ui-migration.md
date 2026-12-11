@@ -124,9 +124,15 @@ theme** it is the scheme made for the theme in use (Nord's for Nord, for
 example, from `canvas_scheme_themes.rs`), else Classic or Light for the theme's
 dark or light base. The schematic and symbol drawing
 colours follow the interface theme (`Tokens::with_themed_drawing`): the canvas
-is the viewport colour, the optional shaded paper the field colour, and wires,
-no-connects, highlights, symbol ink and body take the theme colours with those
-roles, mixed until they read at 3:1 on the canvas and paper. Icons take the
+is the theme's opaque sheet paper for its base (`paper_white` or `paper_dark`),
+symbol and frame ink its sheet ink, and the backdrop around the sheet the
+viewport colour, moved off the paper until the page edge shows
+(`paper::stage_and_paper`, ported from SolidCraft's drawing sheet page). The
+schematic paper and the Parts Library symbol preview draw as that sheet with a
+soft shadow (`paper::card`); the symbol editor fills its canvas with it. The
+optional shaded paper is the field colour, and wires, no-connects, highlights
+and the symbol body take the theme colours with those roles, mixed until they
+read at 3:1 on the canvas and paper. Icons take the
 theme's icon palette. Stackup material colours stay PCBcraft's own for the
 theme's dark or light base. Imported
 files go through `theme_files::parse` and `theme_files::add` and are saved in
