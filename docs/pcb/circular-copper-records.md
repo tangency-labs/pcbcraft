@@ -111,16 +111,19 @@ foreign and unassigned arcs on their own copper layer and includes same-net
 arc contacts in the derived connectivity. It uses curved geometry and round
 end caps.
 
-Canvas picking and editing remain unavailable while any arc exists. Shared
+The PCB Layout Track tool can route around arcs with Walkaround or Shove.
+Canvas picking and other canvas edits remain unavailable while any arc exists. Shared
 [clearance queries](copper-clearance-query.md) and both DRC paths check arc
 spacing on common copper layers, track width, electrical shorts and spacing
 to straight Board Outline edges. When a current zone fill cannot be computed,
-DRC reports the affected zones as unavailable. Route-rule contact queries,
-route planning, copper preparation and `pcb.move_tracks` still refuse arc
-boards instead of omitting arcs or treating their endpoints as a straight
-segment. Board inspection exposes the exact `arcs` list and
-`geometry_supported: false` for these remaining straight-only editing
-operations. Logical schematic inspection remains independent of physical
+DRC reports the affected zones as unavailable. Route-rule contact queries
+(`pcb.route_rules`), [route planning](route-planning.md) (`pcb.plan_route`,
+walkaround and shove) and `pcb.add_tracks` treat each arc as fixed copper and
+check routes against its exact sweep. Other copper preparation commands, such as
+`pcb.move_tracks`, `pcb.add_via` and track reshaping, still refuse arc boards
+instead of omitting arcs or treating their endpoints as a straight segment.
+Board inspection exposes the exact `arcs` list and `geometry_supported: false`
+for these remaining straight-only editing operations. Logical schematic inspection remains independent of physical
 geometry.
 
 Saving, reopening, undo/redo and `pcb.set_arc_tracks` remain available.

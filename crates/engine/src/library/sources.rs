@@ -356,7 +356,7 @@ pub(crate) const COMMANDS: [Command; 19] = [
             },
             Param {
                 name: "mapping",
-                summary: "Optional complete column mapping replacing header auto-detection: zero-based indices for number, name, electrical_type, unit and side; omitted fields and indices past the last column are unmapped, and the reply echoes the mapping used",
+                summary: "Optional complete column mapping replacing header auto-detection: zero-based indices for number (single index or list of 1-8 indices with optional number_separator), name, electrical_type, unit and side; omitted or out-of-range fields stay unmapped, and the reply echoes mapping and guessed_columns",
                 required: false,
                 kind: ParamKind::PinTableMapping,
             },
@@ -895,6 +895,8 @@ pub struct ResolvedPart {
     pub symbol: Option<Arc<SymbolDefinition>>,
     pub category: Option<Arc<Category>>,
     pub footprints: BTreeMap<String, Arc<FootprintDefinition>>,
+    /// The model records the packages bind, when loaded. A binding without one stays as authored.
+    pub models: BTreeMap<Reference, Arc<ModelRecord>>,
 }
 impl ResolvedPart {
     /// Schematic placement and pinned electrical instances require an explicitly declared symbol.
@@ -904,7 +906,12 @@ impl ResolvedPart {
     /// Expose exact native documents for shared GUI/MCP inspection without fetching or changing them.
     fn snapshot(&self) -> Value {
         let footprints: BTreeMap<_, _> = self.footprints.iter().map(|(id, definition)| (id, definition.as_ref())).collect();
-        json!({"part":self.definition.as_ref(),"symbol":self.symbol.as_ref().map(|symbol| saved_copy(symbol)),"category":self.category.as_deref(),"footprints":footprints})
+        let mut value = json!({"part":self.definition.as_ref(),"symbol":self.symbol.as_ref().map(|symbol| saved_copy(symbol)),"category":self.category.as_deref(),"footprints":footprints});
+        // Omitted when empty, so digests of parts without a pinned model stay unchanged.
+        if !self.models.is_empty() {
+            value["models"] = json!(self.models.values().map(Arc::as_ref).collect::<Vec<_>>());
+        }
+        value
     }
     /// Return immutable native documents and a digest covering the complete dependency closure.
     pub fn inspect(&self) -> Value {
@@ -1018,7 +1025,14 @@ impl Catalog {
             }
             footprints.insert(id.clone(), footprint);
         }
-        super::compatibility::migration::resolved_part(ResolvedPart { definition: part, symbol, category, footprints }, self)
+        // A missing or conflicting record is not an error: the binding stays and pins nothing.
+        let models = part
+            .packages
+            .values()
+            .filter_map(|package| package.model.as_ref()?.definition())
+            .filter_map(|reference| Some((reference.clone(), self.exact(reference, Kind::Model).ok()?.model()?)))
+            .collect();
+        super::compatibility::migration::resolved_part(ResolvedPart { definition: part, symbol, category, footprints, models }, self)
     }
     /// Install read-only embedded registrations through the ordinary validator and conflict index.
     /// Broken bundled manifests remain visible as unavailable registrations rather than hiding

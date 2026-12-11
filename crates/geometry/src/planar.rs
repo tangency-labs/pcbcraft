@@ -89,6 +89,7 @@ pub struct Regions {
     regions: Vec<Region2>,
     prepared: Arc<OnceLock<Result<Option<kernel::Prepared>>>>,
     loop_bounds: Arc<OnceLock<Vec<Vec<bounds::Bounds>>>>,
+    gap_edges: Arc<OnceLock<Result<Vec<clearance::BoundaryEdge>>>>,
     assembled: bool,
 }
 

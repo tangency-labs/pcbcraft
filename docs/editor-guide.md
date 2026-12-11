@@ -791,13 +791,17 @@ it explicitly in another workspace. A net row selects one of its wires. With one
 sit directly on the canvas beside the Browser, without a tab strip.
 Split views have one closable header above each canvas showing its document path, such as
 **Power controller › Main**. The chevron at the right of the Browser's header folds it.
-With a Browser row focused, the Left and Right arrow keys fold and unfold it. Browsing never changes the
-project, and the canvas keeps its full size; **Fit** keeps the drawing clear of
+With a Browser row focused, the Left and Right arrow keys fold and unfold it,
+and editor shortcuts still work for the active pane. Browsing never changes the
+project, and the canvas keeps its full size. **Fit** keeps the drawing clear of
 the Browser. The ribbon's **View** tab shows or hides the Browser and Net Inspector,
 opens the Parts Catalog, and fits the view. The Net Inspector is also a
 collapsible card of tree rows; click its title to fold it. It has expandable named nets, their
 individual pins and a separate unconnected-pin section. Search filters nets or
-pins; inspecting them does not change the project. Each ribbon group's caption, such as
+pins; inspecting them does not change the project. In PCB Layout it takes the place
+of Properties and lists the board's nets instead, each with an eye that hides or
+shows that net's airwires in the view; see
+[hiding one net's airwires](pcb/board-ratsnest.md#hiding-one-nets-airwires). Each ribbon group's caption, such as
 **Place ⌄**, opens a menu of the same actions.
 
 A project supports up to 64 sheets, either at the project root or nested under a parent. Right-click **Sheets** or a sheet row
