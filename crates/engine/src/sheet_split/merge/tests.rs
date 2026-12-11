@@ -603,6 +603,39 @@ fn merge_offsets_overlapping_manual_child_and_preserves_unwired_port_label() {
     assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
 }
 
+/// Child wires move into the parent as they are, so a wire locked against Clean Up Wires on
+/// the child stays locked after the merge and after a save and reopen; unlocked ones stay unlocked.
+#[test]
+fn merge_keeps_the_lock_of_moved_child_wires() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    let child = add_child(&mut s, main, "Locked");
+    let r1 = resistor(&mut s, child, 0, 0);
+    let r2 = resistor(&mut s, child, 40 * GRID_NM, 0);
+    let r3 = resistor(&mut s, child, 80 * GRID_NM, 0);
+    connect(&mut s, child, pin(&r1, "2"), pin(&r2, "1"));
+    connect(&mut s, child, pin(&r2, "2"), pin(&r3, "1"));
+    let ids: Vec<String> = s.project().unwrap().for_sheet(child).unwrap().wires().iter().map(Wire::id).collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    apply(
+        &mut s,
+        crate::wire::lock::SET_WIRES_LOCKED,
+        json!({"sheet":child.id(),"items":{"symbols":[],"wires":[&ids[0]]},"locked":true}),
+    );
+
+    apply(&mut s, MERGE, json!({"sheet":child.id()}));
+    let locks = |project: &Project| -> Vec<(String, bool)> {
+        ids.iter().map(|id| (id.clone(), project.wires().iter().find(|wire| &wire.id() == id).unwrap().locked())).collect()
+    };
+    let project = s.project().unwrap();
+    assert_eq!(project.sheets().len(), 1);
+    let expected = vec![(ids[0].clone(), true), (ids[1].clone(), false)];
+    assert_eq!(locks(project), expected);
+    let reopened = decode_documents(&encode_documents(s.snapshot().unwrap()).unwrap()).unwrap();
+    assert_eq!(locks(&reopened), expected);
+}
+
 /// A read-only session runs `schematic.preview_merge_sheet` identically to a full session
 /// and refuses `schematic.merge_sheet` as out of scope.
 #[test]
@@ -1005,7 +1038,7 @@ fn merge_refuses_sheet_cap_overflows_with_cap_exceeded() {
         let wires = Arc::make_mut(&mut sheet.wires);
         'pairs: for a in 0..jids.len() {
             for b in (a + 1)..jids.len() {
-                wires.push(Wire { ordinal: wid, endpoints: [WireEndpoint::Junction(jids[a]), WireEndpoint::Junction(jids[b])], bends: None });
+                wires.push(Wire { ordinal: wid, endpoints: [WireEndpoint::Junction(jids[a]), WireEndpoint::Junction(jids[b])], bends: None, locked: false });
                 wid += 1;
                 if wires.len() == 2050 {
                     break 'pairs;

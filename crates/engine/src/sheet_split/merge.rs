@@ -989,7 +989,7 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
             // Match the decoder's canonical order for wires without bends on the first save.
             let mut endpoints = [hub, end];
             endpoints.sort_unstable();
-            wires.push(Wire { ordinal: allocate(cursor)?, endpoints, bends: None });
+            wires.push(Wire { ordinal: allocate(cursor)?, endpoints, bends: None, locked: false });
         }
         wires.sort_by_key(|wire| wire.ordinal);
     }
