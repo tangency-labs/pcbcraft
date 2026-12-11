@@ -30,7 +30,8 @@ along a board axis the measure stays a `projection` on `x` or `y`.
   out of parallel loses the dimension, and a new one between edges that are not
   parallel is refused (`lost_reference`).
 - Turning a part keeps its point-to-edge dimensions, and its edge-to-edge
-  dimensions whose edges stay parallel: they measure across the slanted edge
+  dimensions whose edges stay parallel, while the edge stays available (a turned
+  side under a micrometre offers none): they measure across the slanted edge
   and move nothing.
 - A dimension on a slanted edge only measures. Making it driving is refused
   (`not_driving`) with the reason.
@@ -100,5 +101,5 @@ Without a slanted edge, reference intent saves as `pcbcraft-board/83` (or
 `pcbcraft-board/84` with exact lineage), ahead of the driving formats. Otherwise a
 board with a driving dimension saves as board format `pcbcraft-board/80`, or
 `pcbcraft-board/82` when a zone also sets an unconnected-island area limit.
-Boards with reference dimensions only keep their earlier format and bytes. See
+Boards with reference dimensions only and no slanted edge keep their earlier format and bytes. See
 [native project storage](../formats/native-project-storage.md#reference-only-board-relations).
