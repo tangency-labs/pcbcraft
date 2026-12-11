@@ -137,7 +137,7 @@ pub struct PadStack {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     pub opposite_paste: Option<LayerFeature>,
     /// Two or more separate paste openings on the mounting face, for a windowed stencil. They
-    /// replace that face's single paste aperture, carry no copper, and need footprint format 15 or 21,
+    /// replace that face's single paste aperture, carry no copper, and need footprint format 15, 21 or 22,
     /// or board format 67 when only a board-local pad override carries them.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "present_openings")]
     pub mounting_paste_openings: Vec<OffsetLand>,
@@ -220,7 +220,7 @@ impl PadStack {
         if mounting { &self.mounting_paste_openings } else { &self.opposite_paste_openings }
     }
 
-    /// Whether either face has a windowed paste pattern, which needs footprint format 15 or 21.
+    /// Whether either face has a windowed paste pattern, which needs footprint format 15, 21 or 22.
     pub fn has_paste_openings(&self) -> bool {
         !self.mounting_paste_openings.is_empty() || !self.opposite_paste_openings.is_empty()
     }
@@ -661,10 +661,8 @@ impl crate::Session {
         if super::track::pad_edit_loses_contact(view, after, id, number) {
             return Err(CommandError::InvalidParams("the pad edit would disconnect existing copper".into()));
         }
-        if let Some((a, b)) = super::track::short_for_copper_edit(&next, &Default::default(), &[id.to_owned()].into_iter().collect())
-            .map_err(CommandError::InvalidParams)?
-        {
-            return Err(CommandError::InvalidParams(format!("the pad edit would connect nets {a} and {b}")));
+        if let Some(join) = super::track::short_for_pad_edit(&next, id, number).map_err(CommandError::InvalidParams)? {
+            return Err(join.refuse(|a, b| format!("the pad edit would connect nets {a} and {b}"), &Default::default()));
         }
         self.change(next)
     }

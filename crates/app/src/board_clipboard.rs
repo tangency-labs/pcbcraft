@@ -92,8 +92,13 @@ pub(super) fn selection_with_vias(state: &BoardState, vias: impl IntoIterator<It
 pub(super) fn any_selected(state: &BoardState) -> bool {
     !state.selection.is_empty() || !state.tracks.selected.is_empty() || state.drawing.any_selected() || state.zones.any_selected()
 }
-/// A single actionable straight track, not a via, mixed editing selection, or pad inspection.
+/// A single actionable straight track for width editing. Its lock is not a read-only constraint.
 pub(super) fn selected_straight_track(view: &EditorView, board: BoardView<'_>) -> Option<Uuid> {
+    selected_visible_track(view, board).filter(|track| !track.locked).map(|track| track.id)
+}
+
+/// One visible, enabled straight track, not a via, mixed editing selection, or pad inspection.
+pub(super) fn selected_visible_track<'a>(view: &EditorView, board: BoardView<'a>) -> Option<&'a Track> {
     let state = &view.board;
     if view.workspace != Workspace::Board
         || state.target != Some(board.target)
@@ -107,7 +112,9 @@ pub(super) fn selected_straight_track(view: &EditorView, board: BoardView<'_>) -
         return None;
     }
     let id = *state.tracks.selected.first()?;
-    editable_straight_track(board, &state.hidden_layers, view.filters.tracks, id).ok().map(|_| id)
+    let index = board.tracks().binary_search_by_key(&id, |track| track.id).ok()?;
+    let track = &board.tracks()[index];
+    (view.filters.tracks && !state.hidden_layers.contains(&track.layer.to_string())).then_some(track)
 }
 
 /// Resolve one editable straight track from the immutable sorted records, without geometry work.
@@ -424,7 +431,7 @@ impl PcbApp {
         let valid = enabled
             && !authored_tool(&view.board)
             && view.accepts(placement.source, &self.session)
-            && !ctx.egui_wants_keyboard_input()
+            && !crate::clipboard::clipboard_keyboard_blocked(ctx)
             && !ctx.input(|i| i.events.iter().any(|event| matches!(event, Event::WindowFocused(false))));
         if !valid || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             view.board.clipboard = State::default();
@@ -455,7 +462,7 @@ impl PcbApp {
             view.board.clipboard.paste = Some(placement.clone());
         }
         let rect = ui.available_rect_before_wrap();
-        let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
+        let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|_| ui.rect_contains_pointer(rect));
         let at = pointer.map(|p| view.camera.snap(p, rect)).unwrap_or_else(|| placement.fragment.anchor());
         let candidate = placement.preview.at(at, placement.options.items.quarter_turns);
         let error = candidate.as_ref().err().map(ToString::to_string);
@@ -466,6 +473,8 @@ impl PcbApp {
             target: view.board.target,
             active_layer: view.board.active_layer.clone(),
             hidden_layers: view.board.hidden_layers.clone(),
+            // Previews draw the same airwires the view does, per-net filter included.
+            ratsnest_nets: view.board.ratsnest_nets.clone(),
             selection: selected.footprints.clone(),
             ..Default::default()
         };
@@ -496,9 +505,10 @@ impl PcbApp {
             self.preferences.board_grid_style,
             label,
             &[],
-            &[],
+            Default::default(),
             self.preferences.units,
             &self.keymap,
+            None,
         );
         if pointer.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
@@ -537,8 +547,10 @@ impl PcbApp {
             ..Default::default()
         };
         if let Ok(mapping) = placement.fragment.layer_mapping(self.session.project().ok_or("Project unavailable.")?, &o.layers) {
+            // Reveal through the ordinary handler, so a pasted layer also leaves any side record
+            // and a pending side offer is withdrawn.
             for layer in mapping.values() {
-                self.views.active.board.hidden_layers.remove(&layer.to_string());
+                self.views.active.board.set_layer(&layer.to_string(), false, Some(true));
             }
         }
         self.select_board_items(selected);

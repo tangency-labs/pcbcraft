@@ -4,8 +4,12 @@ pub(crate) mod fields;
 pub(crate) mod library_fields;
 pub(crate) mod storage;
 pub(crate) mod table;
+pub(crate) mod units;
 use crate::library::{
-    parts::{ManufacturerPart, Reference, Requirement, SupplyRange, Value},
+    parts::{
+        ManufacturerPart, Reference, Requirement, SupplyRange, Value,
+        tolerance::{self, TOLERANCE},
+    },
     sources::ResolvedPart,
 };
 pub use commands::{PLACE_PART, SET_PART};
@@ -145,7 +149,7 @@ impl Selection {
         let crate::library::parts::FieldType::Quantity { quantity, .. } = &field.value_type else {
             return Err("Primary value must be a quantity.".into());
         };
-        let value = quantity.parse(input).map(Value::from).map_err(|error| format!("{id}: {error}"))?;
+        let value = quantity.parse(input).map(Value::from).map_err(|error| format!("{id}: {error}{}", self.tolerance_hint(input)))?;
         if let Some(fixed) = self.resolved.definition.fixed_parameters.get(&id) {
             if fixed != &value {
                 return Err(format!("{id} is fixed by the reusable part."));
@@ -155,6 +159,74 @@ impl Selection {
         self.requirements.insert(id, Requirement::Exact { value });
         self.validate()?;
         Ok(self.primary_value())
+    }
+    /// Explain where tolerance goes when refused Value text holds a percent sign, as in `11k 1%`:
+    /// the Value takes only the primary quantity. Empty for other input.
+    fn tolerance_hint(&self, input: &str) -> String {
+        if !input.contains('%') {
+            return String::new();
+        }
+        if self.tolerance_field().is_some() {
+            format!(" Enter the tolerance separately as {TOLERANCE}: Design requirements in Properties, or `tolerance` in part.set_fields.")
+        } else {
+            format!(" The Value holds the quantity only, and this part's category declares no {TOLERANCE} field.")
+        }
+    }
+    /// The pinned category's `pcbcraft:tolerance` field, when it declares one as a ratio.
+    fn tolerance_field(&self) -> Option<&crate::library::parts::Field> {
+        self.resolved.category.as_ref()?.fields.get(TOLERANCE).filter(|field| tolerance::is_ratio(field))
+    }
+    /// The part's tolerance as percent text: the effective requirement on `pcbcraft:tolerance`
+    /// (an instance requirement or the reusable part's fixed value), else the selected
+    /// manufacturer part's specification. None when neither states one.
+    pub fn tolerance(&self) -> Option<String> {
+        self.required_tolerance().or_else(|| self.specified_tolerance())
+    }
+    /// The effective `pcbcraft:tolerance` requirement as percent text (an instance requirement
+    /// or the reusable part's fixed value), whether or not a selected part meets it.
+    pub fn required_tolerance(&self) -> Option<String> {
+        self.tolerance_field()?;
+        self.effective_requirements().get(TOLERANCE).map(tolerance::requirement_text)
+    }
+    /// The selected manufacturer part's tolerance specification as percent text: the rating of
+    /// the part to order. None without a selected part or when it states no tolerance.
+    pub fn specified_tolerance(&self) -> Option<String> {
+        self.tolerance_field()?;
+        self.manufacturer.as_ref()?.specifications.get(TOLERANCE).map(tolerance::display)
+    }
+    /// Set or clear the instance's tolerance from percent text, as `part.set_fields` does.
+    ///
+    /// Text equal to [`Self::tolerance`] keeps the stored data, so a table row submitted
+    /// unchanged is a no-op, as is any spelling of a tolerance the reusable part fixes (`±1%` for
+    /// a fixed `1%`, `±0%` for a fixed `0%`). Empty text removes the instance requirement (a fixed value or an
+    /// MPN's specification still applies). Other text must parse with [`tolerance::parse`] and is
+    /// stored as an at-most requirement, so an MPN with a tighter tolerance meets it. Refuses a
+    /// category without a ratio `pcbcraft:tolerance` field and a value the reusable part fixes
+    /// differently; `self` is unchanged on refusal.
+    pub(crate) fn set_tolerance(&mut self, input: &str) -> Result<(), String> {
+        let input = input.trim();
+        if self.tolerance().as_deref() == Some(input) || (input.is_empty() && !self.requirements.contains_key(TOLERANCE)) {
+            return Ok(());
+        }
+        if self.tolerance_field().is_none() {
+            return Err(format!("{TOLERANCE}: this part's category declares no tolerance field."));
+        }
+        let mut edited = self.clone();
+        if input.is_empty() {
+            edited.requirements.remove(TOLERANCE);
+        } else {
+            // Compare with a fixed value before the range check, so any spelling of a fixed
+            // tolerance (even one outside the range, such as 0%) stays a no-op.
+            let value = tolerance::normalize(input).map_err(|error| format!("{TOLERANCE}: {error}"))?;
+            if self.resolved.definition.fixed_parameters.get(TOLERANCE) == Some(&value) {
+                return Ok(());
+            }
+            tolerance::check(&value).map_err(|error| format!("{TOLERANCE}: {error}"))?;
+            edited.requirements.insert(TOLERANCE.to_owned(), Requirement::AtMost { value });
+        }
+        edited.validate()?;
+        *self = edited;
+        Ok(())
     }
     /// Inspect MPN compatibility without changing it, fetching specifications or selecting a substitute.
     pub fn compatibility(&self) -> Json {
@@ -177,9 +249,14 @@ impl Selection {
         json!({"status":if findings.is_empty(){"meets_requirements"}else{"does_not_meet_requirements"},"findings":findings})
     }
     /// Public inspection uses pinned identities, effective typed requirements and supplied metadata.
+    /// A stated tolerance is added as percent text under `tolerance`; without one the key is absent.
     pub fn inspect(&self) -> Json {
-        json!({"definition":self.resolved.definition.as_ref(),"category":self.resolved.category.as_deref(),"package":self.package,
-            "requirements":self.effective_requirements(),"manufacturer":self.manufacturer.as_deref(),"compatibility":self.compatibility()})
+        let mut inspected = json!({"definition":self.resolved.definition.as_ref(),"category":self.resolved.category.as_deref(),"package":self.package,
+            "requirements":self.effective_requirements(),"manufacturer":self.manufacturer.as_deref(),"compatibility":self.compatibility()});
+        if let Some(tolerance) = self.tolerance() {
+            inspected["tolerance"] = json!(tolerance);
+        }
+        inspected
     }
 }
 

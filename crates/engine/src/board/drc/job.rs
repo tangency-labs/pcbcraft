@@ -14,6 +14,18 @@ use crate::board::{
 
 pub use super::super::work::{Progress as CheckProgress, Source as CheckSource};
 
+/// Authority of a design-rule check that reached completion. Only [`CheckJob`] constructs one,
+/// so downstream output runs cannot mistake a pending or canceled job for a completed pass.
+#[derive(Clone)]
+pub struct CompletedCheck(CheckSource);
+
+impl CompletedCheck {
+    /// Source authority of the completed check; compare against a session or captured run.
+    pub fn source(&self) -> &CheckSource {
+        &self.0
+    }
+}
+
 /// One captured read-only DRC. Dropping it cancels unfinished work without publishing a
 /// partial report. Pair-heavy phases yield after a caller-supplied work budget.
 pub struct CheckJob {
@@ -31,6 +43,8 @@ pub struct CheckJob {
     clearance_walk: Option<PairWalk>,
     cursor: (usize, usize),
     work: usize,
+    /// The accepted terminal index, built on the first projection batch and kept for the rest.
+    projection: crate::board::view::ProjectionIndex,
     found: Findings,
     courtyards: Vec<super::courtyard::Courtyard>,
     silk: Option<silkscreen::Capture>,
@@ -89,6 +103,7 @@ impl Session {
             clearance_walk: None,
             cursor: (0, 1),
             work: 0,
+            projection: Default::default(),
             found: Findings::new(page),
             courtyards: Vec::new(),
             silk: None,
@@ -123,6 +138,10 @@ impl CheckJob {
     /// Captured source authority; a host must additionally validate its view/request generation.
     pub fn source(&self) -> &CheckSource {
         &self.source
+    }
+    /// Source authority once every checker phase finished; `None` while pending or canceled.
+    pub fn completed_source(&self) -> Option<CompletedCheck> {
+        (self.phase == 12).then(|| CompletedCheck(self.source.clone()))
     }
     /// Stage-local progress, available without waiting on worker completion.
     pub fn progress(&self) -> CheckProgress {
@@ -181,7 +200,7 @@ impl CheckJob {
         let rules = self.source.effective.values;
         match self.phase {
             0 => {
-                let footprints: Vec<_> = view.footprints_range(self.work, budget.min(32)).collect();
+                let footprints: Vec<_> = view.footprints_batch(&mut self.projection, self.work, budget.min(32)).collect();
                 self.courtyards.extend(footprints.iter().filter_map(super::courtyard::Courtyard::capture));
                 let silk = self.silk.get_or_insert_with(|| silkscreen::Capture::new(view));
                 for footprint in &footprints {
@@ -322,10 +341,7 @@ impl CheckJob {
             }
             6 => {
                 let copper = self.zone_fill.as_ref().map_or(&self.copper, |fill| &fill.copper);
-                if let Ok(r) = view.ratsnest_with_copper(copper) {
-                    let baseline = view.project().board.baseline.as_deref();
-                    super::push_unrouted(baseline, &r.lines, &mut self.found);
-                }
+                super::push_unrouted(view, view.ratsnest_with_copper(copper), &mut self.found);
             }
             7 => {
                 if let Some(g) = &self.geometry {

@@ -10,12 +10,13 @@ the project has a board.
 | **Rows** | **Per part** (one row per physical part) or **Grouped** (equal fitted parts share a row with their quantity) |
 | Column headers | Sort the rows, as in the component fields table; sorting never changes the files |
 | **Format** and **Export file** | Save the table as CSV, TSV, Excel (XLSX) or HTML |
+| **Profile** | **None (generic rows)**, or an [assembly profile](#assembly-profiles) the board adopts, for the placement file; shown when the project has a board |
 | **Export assembly ZIP** | Save the BOM and placement ZIP of the chosen build; needs a board |
 
 Every column keeps room for its heading, so the table fits the dialog by shortening
 long cells (hover shows the full text). Closed and opened again in the same session,
-the table keeps its build, rows, format and sort; a build whose variant was deleted
-goes back to Base.
+the table keeps its build, rows, format, profile and sort; a build whose variant was
+deleted goes back to Base, and a profile the board no longer adopts goes back to None.
 
 **Export file** suggests `<project>-BOM.<format>` (`<project>-BOM_Grouped.<format>`
 when grouped, with `-<variant>` after the project name for a variant). In file names
@@ -62,15 +63,24 @@ Board-only placements, which have no schematic part, are not listed.
 ## Columns
 
 The per-part BOM has `Reference`, `Value`, `Footprint`, `Manufacturer`, `MPN`,
-`Datasheet`, `Description`, one column per custom field name, then `DNP`,
-`Component ID` and `Quantity` (always 1). `Manufacturer` and `MPN` are the
+`Datasheet`, `Description`, `Tolerance` when any listed part states one,
+`Required Tolerance` when a part with a selected orderable has a tolerance
+requirement, one column per custom field name, then `DNP`, `Component ID` and
+`Quantity` (always 1). `Tolerance` shows the
+[`pcbcraft:tolerance`](../libraries/part-schema.md#standard-tolerance-field) of
+the part to order as a percentage: the selected orderable's specification (empty
+when it states none), or for a part without a selected orderable its requirement
+(`1%` for an exact or at-most value, `>= 1%`, `0.5% to 1%` or `1% or 5%` for
+the other operators). `Required Tolerance` shows the requirement in the same
+form, so a selected 1% part under a 0.5% requirement lists `1%` and `0.5%`.
+A BOM with no stated tolerance has neither column, so its files are unchanged. `Manufacturer` and `MPN` are the
 component's **Manufacturer** and **Manufacturer part number** fields. `Footprint`
 is the assigned package's name; a placed part with no package assignment, as in an
 older project, shows its placed footprint's name instead, and a part with no package has
 it empty. Custom field columns are matched and sorted
 without regard to case and use the first spelling met in reference order; a
-custom field named like a fixed column, such as `Manufacturer`, is headed
-`Manufacturer (custom field)`. An empty cell means the part has no such value. A BOM that would need more than
+custom field named like a fixed column, such as `Manufacturer` (or `Tolerance`
+or `Required Tolerance` when that column is present), is headed `Manufacturer (custom field)`. An empty cell means the part has no such value. A BOM that would need more than
 4,194,304 custom field cells (BOM parts times distinct custom field names) is refused.
 
 The grouped BOM has `References`, the same columns from `Value` through the custom
@@ -85,7 +95,23 @@ the footprint origin measured from the board's
 [placement origin](../automation/board-commands.md#placement-origin), X right and
 Y up, in millimeters with four decimals. Bottom-side rows are read from the top
 (`viewed_from_top`): X is not mirrored and the rotation is the board rotation,
-counterclockwise. Assembly profiles are not applied.
+counterclockwise. These are the generic rows; an [assembly profile](#assembly-profiles)
+changes them only when the export names it.
+
+## Assembly profiles
+
+An [assembly output profile](../automation/board-commands.md#assembly-output-profiles)
+corrects the rotation and centroid of chosen packages for an assembler, and can read
+bottom-side rows from below. The board must adopt it first. Choose it as the BOM
+table's **Profile**, or name it as `assembly_profile` in `pcb.export_assembly`, and
+the placement file uses the revision the board adopts: each row has the values
+`pcb.preview_assembly_profile` showed as `after` for that footprint, written in
+millimeters with four decimals like the generic rows. Packages the profile does not
+correct keep the generic values, apart from bottom-side rows when the profile reads
+them from below. The BOM files, file names and manifest format are the same with or
+without a profile. Adopting a profile alone changes no export: without a chosen
+profile the placement file has the generic rows. A profile the board has not adopted
+is refused.
 
 ## File format
 
@@ -161,7 +187,11 @@ commands, so read-only sessions may run them and `inspect: false` keeps the resu
 `pcb.export_assembly` takes an optional `board` and an optional `variant`, the
 variant ID; absent or `null` exports Base. An unknown variant is refused as
 `invalid_params`, and a variant with choices for deleted parts as unavailable,
-naming them. `execute` returns
+naming them. The optional `assembly_profile` is the UUID of a profile the board adopts;
+the placement file then applies [that profile](#assembly-profiles), and a profile the
+board has not adopted is refused as `invalid_params`. The BOM table's **Profile**
+publishes `dialog:bom:profile` and one `dialog:bom:profile:<UUID>` choice per adopted
+profile for live UI automation. `execute` returns
 `assembly.files` (each with `name` and `contents`), `assembly.origin` (the
 placement origin used, as in
 [fabrication through MCP](fabrication-mcp.md#generate-fabrication-files)) and

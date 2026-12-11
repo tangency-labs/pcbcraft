@@ -144,6 +144,24 @@ command carried by the `PointerButton` release event for the same reason —
 a modifier released or arriving later in the batch cannot swap the click's
 meaning.
 
+## Pin table keys
+
+The Symbol Editor's **Pin table** dialog handles its own keys while one of its
+cells is being edited; the editor chords above do not run while it is open.
+
+| Keys | Action |
+| --- | --- |
+| **Tab** / **Shift+Tab** | Next or previous editable cell, skipping read-only cells. |
+| **Enter** | First editable cell of the next row; on the last row, adds a pin and edits it. |
+| **Escape** | Restores the edited cell and ends its edit; the dialog stays open. |
+| Letters, **Up**, **Down** | Pick an option in a dropdown cell. |
+| **Ctrl+Shift+=** or **Ctrl+Plus** | Inserts a pin above the edited row. |
+| **Ctrl+=** | Inserts a pin below the edited row. |
+| **Ctrl+-** | Deletes the edited row. |
+
+While a cell is edited, **Ctrl+=** and **Ctrl+-** do not change the interface
+zoom. See [Edit pins in a table](properties-and-library-editors.md#edit-pins-in-a-table).
+
 ## Pending fields gate
 
 Property fields (name, number, orientation, dimensions) apply atomically.

@@ -59,7 +59,7 @@ fn definition_ribbon_backdrop_matches_the_document_canvas() {
         h.run();
         let pane = h.state().views.hosts[&h.state().views.host].rects[0].1;
         let t = pcbcraft_chrome::Tokens::get();
-        let fill = if kind == Kind::Footprint { t.board_canvas } else { t.canvas };
+        let fill = if kind == Kind::Footprint { pcbcraft_chrome::canvas_scheme::active().background } else { t.canvas };
         assert!(
             h.output().shapes.iter().any(|shape| match &shape.shape {
                 egui::Shape::Vec(shapes) => shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(rect)
@@ -183,7 +183,7 @@ fn footprint_definition_properties_set_and_reset_the_assembly_label() {
     let reset = h.state().library_editors.documents[&id].session.snapshot();
     assert_eq!(reset.assembly_label, None);
     let native = reset.export_native().unwrap();
-    assert_eq!(native["format"], "pcbcraft-footprint/21");
+    assert_eq!(native["format"], "pcbcraft-footprint/22");
     assert!(native.get("assembly_label").is_none());
     assert!(h.query_by_label("Reset assembly label").is_none());
 }
@@ -279,7 +279,14 @@ fn definition_browsers_use_shared_tree_rows_and_selection_safe_folding() {
             let row = h.get_by_label(primitive).rect();
             assert_eq!(root.height(), row_height);
             assert_eq!(row.height(), row_height);
-            assert!(row.left() > root.left());
+            // Rows span the card; the child's label is indented past its parent's.
+            let label_x = |rect: egui::Rect| {
+                h.output().shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if rect.contains(text.pos) => Some(text.pos.x),
+                    _ => None,
+                })
+            };
+            assert!(label_x(row).unwrap() > label_x(root).unwrap());
             assert_eq!(h.get_by_label("Collapse Browser").rect().height(), header_height);
             crate::tests::click(&mut h, primitive);
             crate::tests::click(&mut h, "Collapse Definition");
@@ -314,6 +321,8 @@ fn properties_forms_validate_atomically_and_protect_unsaved_fields() {
     crate::tests::click(&mut h, "Apply");
     assert_eq!(h.state().library_editors.documents[&id].session.snapshot().native().unwrap(), before.native().unwrap());
     assert!(h.state().library_editors.documents[&id].pending());
+    h.get_by_label("More properties…").scroll_to_me();
+    h.run();
     crate::tests::click(&mut h, "More properties…");
     assert!(matches!(h.state().dialog, Dialog::LibraryProperties(..)));
     h.state_mut().begin_project_close(&Context::default());
@@ -495,7 +504,7 @@ fn footprint_editor_draws_a_numbered_polygon_pad() {
     };
     assert_eq!(pad.number, "3");
     assert_eq!((pad.width_nm, pad.height_nm), (1_200_000, 1_200_000));
-    assert_eq!(item.native().unwrap()["format"], "pcbcraft-footprint/21");
+    assert_eq!(item.native().unwrap()["format"], "pcbcraft-footprint/22");
 }
 
 /// The rendered canvas selects copper ahead of an enclosing unfilled graphic, commits a move
@@ -567,7 +576,7 @@ fn symbol_and_footprint_polygons_share_the_canvas_path_editor() {
             if kind == Kind::Symbol {
                 Primitive::Graphic { graphic: graphic(points) }
             } else {
-                Primitive::Artwork { artwork: Artwork { purpose: GraphicPurpose::Silkscreen, graphic: graphic(points) } }
+                Primitive::Artwork { artwork: Artwork::new(GraphicPurpose::Silkscreen, graphic(points)) }
             }
         };
         let mut app = PcbApp::default();
@@ -825,7 +834,7 @@ fn library_workspaces_share_the_picker_with_schematic_and_pcb() {
             for (workspace, kind, tool) in [("Symbol Editor", Kind::Symbol, "Pin"), ("Footprint Editor", Kind::Footprint, "Pad")] {
                 choose_workspace(&mut h, workspace);
                 assert_eq!(h.state().library_editors.active_kind(), Some(kind));
-                h.get_by_label(tool);
+                assert!(crate::tests::ribbon_enabled(&mut h, tool, "Draw", tool));
                 h.get_by_label("Library canvas");
                 h.get_by_label("Collapse Browser");
                 h.get_by_label("Collapse Properties");
@@ -1532,6 +1541,22 @@ fn normalized_clipboard_events_drive_library_copy_and_paste() {
             matches!(h.state().library_editors.documents[&id].tool, canvas::Tool::Select),
             "{kind:?} events away from the canvas must not arm paste"
         );
+        let label = if kind == Kind::Symbol { "Pin 1 · 1" } else { "Pad 1 · 1" };
+        crate::tests::click(&mut h, label);
+        let row = h.get_by_label(label).rect().center();
+        h.hover_at(row);
+        h.run();
+        assert!(pcbcraft_chrome::workspace::browser_has_keyboard_focus(&h.ctx));
+        h.event(egui::Event::Copy);
+        h.run();
+        h.event(egui::Event::Paste(String::new()));
+        h.run();
+        assert!(
+            matches!(h.state().library_editors.documents[&id].tool, canvas::Tool::Paste { .. }),
+            "{kind:?} Browser focus must allow clipboard events over its row"
+        );
+        h.key_press(egui::Key::Escape);
+        h.run();
         let area = h.get_by_label("Library canvas").rect();
         h.hover_at(area.center());
         h.run();
@@ -2485,6 +2510,119 @@ fn definition_menus_separate_file_operations_from_library_actions() {
     }
 }
 
+/// `app.library_edit` aligns courtyard height inputs across dry-run and apply: integral JSON
+/// numbers (`1000000` and `1000000.0`) normalize to canonical integers, while fractional,
+/// non-numeric, negative, above-100 mm, inverted, and non-courtyard height inputs are refused
+/// on both paths without changing snapshot, revision, or Undo/Redo history.
+#[test]
+fn courtyard_height_command_aligns_integral_numbers_and_refusals_across_dry_run_and_apply() {
+    let mut app = PcbApp::default();
+    let ctx = Context::default();
+    app.run_window_command(&ctx, "app.library_new", &json!({"kind": "footprint"})).unwrap();
+    let id = app.library_editors.active.unwrap();
+
+    // Object 3 is the seeded outline primitive; replace it with a courtyard outline.
+    let courtyard_id = 3_u64;
+    assert!(matches!(
+        app.library_editors.documents[&id].session.snapshot().objects.get(&courtyard_id),
+        Some(pcbcraft_engine::authoring::Primitive::Outline { .. })
+    ));
+
+    let outline_replace = |purpose: &str, min: Value, max: Value| {
+        json!({
+            "operation": "replace",
+            "object": courtyard_id,
+            "primitive": {
+                "type": "outline",
+                "graphic": {
+                    "purpose": purpose,
+                    "center": {"x_nm": 0, "y_nm": 0},
+                    "width_nm": 2_000_000,
+                    "height_nm": 1_000_000,
+                    "rotation": 0,
+                    "height_min_nm": min,
+                    "height_max_nm": max
+                }
+            }
+        })
+    };
+
+    // Dry-run with an integral float succeeds without mutating revision or snapshot.
+    let valid_float = outline_replace("courtyard", serde_json::from_str("1000000.0").unwrap(), serde_json::from_str("2500000.0").unwrap());
+    let snap0 = app.library_editors.documents[&id].session.snapshot();
+    app.run_window_command(&ctx, "app.library_edit", &json!({"document": id, "expected_revision": 0, "action": valid_float, "dry_run": true}))
+        .unwrap();
+    assert_eq!(app.library_editors.documents[&id].session.revision(), 0);
+    assert_eq!(app.library_editors.documents[&id].session.snapshot(), snap0);
+
+    // Apply with the same integral float canonicalizes to plain integer nanometers.
+    app.run_window_command(&ctx, "app.library_edit", &json!({"document": id, "expected_revision": 0, "action": valid_float})).unwrap();
+    assert_eq!(app.library_editors.documents[&id].session.revision(), 1);
+    let snap1 = app.library_editors.documents[&id].session.snapshot();
+    let exported = snap1.export_native().unwrap();
+    let exported_text = serde_json::to_string(&exported).unwrap();
+    assert!(exported_text.contains("\"height_min_nm\":1000000"), "{exported_text}");
+    assert!(exported_text.contains("\"height_max_nm\":2500000"), "{exported_text}");
+    assert!(!exported_text.contains("1000000.0") && !exported_text.contains("2500000.0"), "{exported_text}");
+
+    // Undo once to build a live Redo stack, then verify every invalid height input is refused
+    // on both dry-run and apply while leaving snapshot, revision, and Undo/Redo intact.
+    app.run_window_command(&ctx, "app.library_edit", &json!({"document": id, "expected_revision": 1, "action": {"operation": "undo"}})).unwrap();
+    assert_eq!(app.library_editors.documents[&id].session.revision(), 2);
+    let snap_before_refusals = app.library_editors.documents[&id].session.snapshot();
+
+    let invalid_actions = [
+        outline_replace("courtyard", serde_json::from_str("1000000.5").unwrap(), Value::Null),
+        outline_replace("courtyard", json!("1000000"), Value::Null),
+        outline_replace("courtyard", json!(-1), Value::Null),
+        outline_replace("courtyard", serde_json::from_str("-1.0").unwrap(), Value::Null),
+        outline_replace("courtyard", Value::Null, json!(100_000_001)),
+        outline_replace("courtyard", Value::Null, serde_json::from_str("100000001.0").unwrap()),
+        outline_replace("courtyard", json!(2_000_000), json!(1_000_000)),
+        outline_replace("silkscreen", json!(0), json!(1_000_000)),
+    ];
+    for action in &invalid_actions {
+        for dry_run in [true, false] {
+            assert!(
+                app.run_window_command(
+                    &ctx,
+                    "app.library_edit",
+                    &json!({"document": id, "expected_revision": 2, "action": action, "dry_run": dry_run})
+                )
+                .is_err(),
+                "expected refusal for dry_run={dry_run}: {action}"
+            );
+            assert_eq!(app.library_editors.documents[&id].session.revision(), 2);
+            assert_eq!(app.library_editors.documents[&id].session.snapshot(), snap_before_refusals);
+        }
+    }
+
+    // Redo still restores revision 1's canonical banded courtyard cleanly after all refusals.
+    app.run_window_command(&ctx, "app.library_edit", &json!({"document": id, "expected_revision": 2, "action": {"operation": "redo"}})).unwrap();
+    assert_eq!(app.library_editors.documents[&id].session.revision(), 3);
+    assert_eq!(app.library_editors.documents[&id].session.snapshot(), snap1);
+
+    // `metadata` supports `courtyard_required` on both dry-run and apply with Undo/Redo.
+    let meta_action = json!({
+        "operation": "metadata",
+        "name": snap1.name,
+        "license": snap1.license,
+        "source": snap1.source,
+        "reference_prefix": snap1.reference_prefix,
+        "default_value": snap1.default_value,
+        "courtyard_required": true
+    });
+    app.run_window_command(&ctx, "app.library_edit", &json!({"document": id, "expected_revision": 3, "action": meta_action, "dry_run": true}))
+        .unwrap();
+    assert_eq!(app.library_editors.documents[&id].session.revision(), 3);
+    assert!(!app.library_editors.documents[&id].session.snapshot().courtyard_required);
+    app.run_window_command(&ctx, "app.library_edit", &json!({"document": id, "expected_revision": 3, "action": meta_action})).unwrap();
+    assert_eq!(app.library_editors.documents[&id].session.revision(), 4);
+    assert!(app.library_editors.documents[&id].session.snapshot().courtyard_required);
+    app.run_window_command(&ctx, "app.library_edit", &json!({"document": id, "expected_revision": 4, "action": {"operation": "undo"}})).unwrap();
+    assert!(!app.library_editors.documents[&id].session.snapshot().courtyard_required);
+}
+
 /// Deleting the selection with Delete on the canvas is a successful edit that bypasses the
 /// editor's intents; it still replaces an older open error and library notice in the status
 /// bar (#729). A key that changes nothing keeps them.
@@ -3100,6 +3238,40 @@ fn library_and_project_history_keys_stay_apart(remap: bool) {
     assert!(h.state().files.stand_in_waiting(), "project Save starts a project save");
     assert!(!matches!(h.state().dialog, Dialog::LibraryPublish(_)), "project Save does not publish the library item");
     assert!(unchanged(&h), "project Save leaves the library document alone");
+}
+
+/// The footprint editor draws from the canvas colour scheme: choosing another scheme repaints
+/// its canvas and pads at once.
+#[test]
+fn footprint_editor_repaints_in_the_chosen_canvas_scheme() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Footprint);
+    let mut h = Harness::builder().with_size(egui::vec2(1200., 800.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let scheme = |id: &str| pcbcraft_chrome::canvas_scheme::find(id, &[]).unwrap().clone();
+    let (classic, realistic) = (scheme("classic"), scheme("realistic"));
+    let shows = |h: &Harness<'_, PcbApp>, s: &pcbcraft_chrome::canvas_scheme::CanvasScheme| {
+        let painted = crate::tests::painted_colors(h.output());
+        (painted.contains(&s.background), [s.copper_front, s.through_hole_pad].iter().any(|c| painted.contains(c)))
+    };
+    assert_eq!(shows(&h, &classic), (true, true), "the editor starts in the classic scheme");
+    assert_eq!(shows(&h, &realistic), (false, false));
+    h.state_mut().preferences.select_canvas_scheme("realistic").unwrap();
+    h.run();
+    assert_eq!(shows(&h, &realistic), (true, true), "canvas and pads repaint in the chosen scheme");
+    assert_eq!(shows(&h, &classic), (false, false));
+}
+
+/// Vertex and resize handles take the PCB scheme's selection colour only in the footprint
+/// editor; the symbol editor keeps the plain accent whatever the PCB scheme.
+#[test]
+fn symbol_handles_keep_the_plain_accent_under_any_pcb_scheme() {
+    let mut scheme = pcbcraft_chrome::canvas_scheme::classic().clone();
+    scheme.selection = egui::Color32::from_rgb(0x2e, 0x34, 0x40);
+    pcbcraft_chrome::canvas_scheme::apply(Some(&scheme));
+    assert_eq!(super::canvas::handle_color(Kind::Footprint), scheme.selection);
+    assert_eq!(super::canvas::handle_color(Kind::Symbol), pcbcraft_chrome::Tokens::plain().accent);
+    pcbcraft_chrome::canvas_scheme::apply(None);
 }
 
 /// The views of the main window, in layout order.

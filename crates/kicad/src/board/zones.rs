@@ -17,6 +17,9 @@ pub struct Zone {
     pub spoke_width_nm: Option<i64>,
     pub connection: ZoneConnection,
     pub remove_unconnected_islands: bool,
+    /// Island removal mode 2: unconnected islands smaller than this many nm² are removed.
+    /// Zero for modes 0 and 1, which carry no area limit.
+    pub min_unconnected_island_area_nm2: u64,
     pub omissions: Vec<&'static str>,
     pub cached_fill: CachedFill,
 }
@@ -107,10 +110,14 @@ pub(super) fn read(node: &Node<'_>, label: String, budget: &mut FillBudget) -> R
         return Err("hatched or unknown fill mode is unsupported");
     }
     let island_mode = fill.map(|f| optional_word(f, "island_removal_mode")).transpose()?.flatten();
-    let remove_unconnected_islands = match island_mode {
-        None | Some("0") => true,
-        Some("1") => false,
-        Some("2") => return Err("isolated-island area threshold has no equivalent native rule"),
+    // Mode 2 removes only isolated islands below `island_area_min`; connected islands stay.
+    let (remove_unconnected_islands, min_unconnected_island_area_nm2) = match island_mode {
+        None | Some("0") => (true, 0),
+        Some("1") => (false, 0),
+        Some("2") => {
+            let area = fill.map(island_area_nm2).transpose()?.flatten();
+            (false, area.ok_or("isolated-island area threshold has no island_area_min value")?)
+        }
         _ => return Err("unknown island removal mode"),
     };
     let mut omissions = Vec::new();
@@ -134,6 +141,7 @@ pub(super) fn read(node: &Node<'_>, label: String, budget: &mut FillBudget) -> R
         spoke_width_nm: dimension(fill, "thermal_bridge_width")?,
         connection,
         remove_unconnected_islands,
+        min_unconnected_island_area_nm2,
         omissions,
         cached_fill,
     })
@@ -252,6 +260,26 @@ fn cached_fill(node: &Node<'_>, fill: Option<&Node<'_>>, budget: &mut FillBudget
         polygons.push(FilledPolygon { layer: layer.to_owned(), points });
     }
     if polygons.is_empty() { CachedFill::Missing } else { CachedFill::Polygons(polygons) }
+}
+
+/// Largest `island_area_min` accepted from a file, in nm². It is exactly representable and
+/// below `u64::MAX`, so the conversion below cannot saturate. The native importer applies its
+/// own smaller limit and reports a larger value as left out.
+const MAX_ISLAND_AREA_NM2: f64 = 1e19;
+
+/// Read a fill's `island_area_min`, given in mm², as nm² rounded to the nearest whole nm².
+/// Absence is `None`. A repeated, multi-argument, negative or oversized value is an error.
+fn island_area_nm2(fill: &Node<'_>) -> Result<Option<u64>, &'static str> {
+    const INVALID: &str = "invalid island_area_min";
+    unique(fill, "island_area_min")?
+        .map(|value| {
+            if value.args().len() != 1 {
+                return Err(INVALID);
+            }
+            let nm2 = value.number(0).filter(|mm2| *mm2 >= 0.).map(|mm2| (mm2 * 1e12).round()).filter(|nm2| *nm2 <= MAX_ISLAND_AREA_NM2);
+            nm2.map(|nm2| nm2 as u64).ok_or(INVALID)
+        })
+        .transpose()
 }
 
 /// Read one non-negative length, retaining omission separately from an explicit zero.

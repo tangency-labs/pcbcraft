@@ -20,6 +20,48 @@ type, colors, spacing and interaction states define the visual treatment.
 | Browser lifecycle | One-time folder or bundle reads under native limits; remember names without disk handles or contents; reload shows Needs reopening and supplies no items until reopened. Remove forgets the entry; Delete is unavailable. |
 | Shared state | Per-pane browsing state and existing view placement/lifecycle. Live MCP can choose and inspect Library. Browsing and source changes preserve project bytes, revision, dirty state and undo history. |
 
+### How to import a 3D model
+
+1. Open **Parts Library** and make sure a writable folder library is listed
+   (**New › Library** creates one). Without one, the tool is disabled.
+2. Click **New › 3D model** ("Import 3D model…") and pick a `.step` or `.stp`
+   file of at most 64 MiB.
+3. In **Import 3D model**, choose the **Library**, check the **Name** (it starts
+   as the file name), enter the **License**, choose **Redistribution**
+   (Allowed, Not allowed or Unknown; there is no default) and say where the file
+   came from in **Source**. Only the file name is recorded, never its folder.
+4. Click **Import**. The file is read and checked off the editor loop; the
+   library notice says "Saved <name> to the library." or why it was refused.
+   A refusal before the read starts stays in the form.
+5. The model is listed in the library with the type **3D model**, under the
+   library's **3D models** branch in the Browser, and with **Type › 3D model**.
+
+If a picked filename contains non-UTF-8 bytes, the form shows escaped bytes
+(such as `\xff`) and asks you to rename the file and pick it again on Import.
+
+Selecting a saved model on desktop displays its geometry in **Preview**, fitted
+to the pane. Drag with the left button to orbit, drag with the middle button to
+pan, and use the wheel or **− / +** to zoom. **Fit** frames the model again.
+Each pane keeps its own camera. The selected revision, license and provenance
+remain available alongside the preview.
+
+![Saved STEP box in the desktop Parts Library Preview.](../book/images/parts-library-step-preview.png)
+
+The preview reads the library's saved asset, verifies its recorded size and hash,
+and applies its source-frame correction. Moving the original import file does
+not break it. Missing, changed or unsupported geometry shows a reason in Preview;
+metadata and library navigation remain available. **Retry** reloads the selected
+asset after it has been restored. Geometry loads off the editor loop, with one
+load running at a time; obsolete selections cannot replace the current picture.
+Browser builds show a desktop-renderer notice instead of a STEP viewport.
+
+Package bindings are authored by the part model control described in the
+[3D model records contract](../design/3d-model-records.md#delivery-order).
+This library preview does not yet render placed component models in the board
+3D view or implement project Link/Embed asset resolution.
+The form runs the same `app.library_import_model` command an agent uses; see
+[importing a 3D model](native-library-sources.md#importing-a-3d-model).
+
 The mockups also illustrate later work. New library, New symbol, New footprint,
 New generic part, Edit, Edit copy and the part form belong to #308/#309. Category/Package/Manufacturer/Value filtering and Compare to
 #311; update availability and adoption to #312. Descriptive part metadata
@@ -77,11 +119,9 @@ never a library record or project document. The pinned kit's workspace card supp
 Free positioning, independent height and full-host expansion are composed in the
 existing shared `Panel` adapter using the kit's accessible sash controls.
 
-An interactive 3D view is a later extension of this Preview host, contingent on
-[#86](https://github.com/tangency-labs/pcbcraft/issues/86)'s model records,
-package bindings and renderer. That future view should retain the same source
-and revision ownership while using its own 3D camera. The current work renders
-native 2D symbol and footprint geometry only.
+Desktop Preview renders saved STEP models with a separate 3D camera, alongside
+the existing 2D symbol and footprint previews. Placed-component rendering in
+the board 3D view remains tracked by [#86](https://github.com/tangency-labs/pcbcraft/issues/86).
 
 
 Live clients use `app.library_browse` with `preview: "symbol"` or `"footprint"`

@@ -405,15 +405,19 @@ impl PcbApp {
     }
 
     /// Capture the complete ZIP before handing it to the existing single export slot.
+    /// An unmodified saved recipe runs through the captured recipe path; unsaved drafts use
+    /// their inline configuration directly.
     fn generate_output_zip(&mut self, ctx: &Context, draft: &Draft, content: &Content) -> Result<(), String> {
         if self.fabrication_exports.busy() {
             return Err("Finish the current fabrication export first.".into());
         }
         self.file_notice = None;
-        let archive = self
-            .session
-            .export_fabrication_archive(&json!({"board": draft.board.board, "configuration": content}))
-            .map_err(|error| error.to_string())?;
+        let saved = draft.recipe.filter(|id| draft.recipes.iter().any(|entry| entry.id == *id && entry.content == *content));
+        let params = match saved {
+            Some(recipe) => json!({"board": draft.board.board, "recipe": recipe}),
+            None => json!({"board": draft.board.board, "configuration": content}),
+        };
+        let archive = self.session.export_fabrication_archive(&params).map_err(|error| error.to_string())?;
         let source = board_outputs::Source { board: draft.board, opening: draft.opening, kind: board_outputs::Kind::Fabrication };
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.fabrication_exports.start(ctx, source, archive_name(&content.file_stem), archive, directory)?;

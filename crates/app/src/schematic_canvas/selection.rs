@@ -13,7 +13,8 @@ pub(crate) struct BoxDrag {
     pub button: PointerButton,
 }
 
-/// Pick enabled named-anchor ink, note lettering, symbol bodies or the closest wire in that order.
+/// Pick enabled named-anchor ink, note lettering, the closest wire, then symbol bodies.
+/// A broad symbol body box must not hide a wire that is visibly under the pointer.
 /// Disabled types are ignored before applying precedence.
 pub(super) fn at(
     ui: &egui::Ui,
@@ -22,6 +23,7 @@ pub(super) fn at(
     canvas: Rect,
     point: Pos2,
     filters: crate::selection_filters::Filters,
+    appearances: &super::wires::Appearances,
 ) -> Selection {
     if let Some(target) = filters.no_connects.then(|| crate::no_connect::marker_at(project, camera, canvas, point)).flatten() {
         Selection::one_no_connect(target)
@@ -36,10 +38,10 @@ pub(super) fn at(
         project.texts().iter().rev().find(|text| filters.text && crate::sheet_text::bounds(ui.ctx(), camera, canvas, text).contains(point))
     {
         Selection::one_text(text.id)
+    } else if let Some(wire) = filters.wires.then(|| super::wires::at(project, camera, canvas, point, appearances)).flatten() {
+        Selection::one_wire(wire)
     } else if let Some((symbol, _)) = filters.symbols.then(|| super::symbol_at(project, camera, canvas, point)).flatten() {
         Selection::one_symbol(symbol.id())
-    } else if let Some(wire) = filters.wires.then(|| super::wires::at(project, camera, canvas, point)).flatten() {
-        Selection::one_wire(wire)
     } else {
         Selection::default()
     }
@@ -54,6 +56,7 @@ pub(super) fn excluded_at(
     canvas: Rect,
     point: Pos2,
     filters: crate::selection_filters::Filters,
+    appearances: &super::wires::Appearances,
 ) -> Vec<&'static str> {
     let mut excluded = Vec::new();
     if !filters.no_connects && crate::no_connect::marker_at(project, camera, canvas, point).is_some() {
@@ -74,7 +77,7 @@ pub(super) fn excluded_at(
     {
         excluded.push("symbols");
     }
-    if !filters.wires && super::wires::at(project, camera, canvas, point).is_some() {
+    if !filters.wires && super::wires::at(project, camera, canvas, point, appearances).is_some() {
         excluded.push("wires");
     }
     let all = crate::selection_filters::Filters::ALL;

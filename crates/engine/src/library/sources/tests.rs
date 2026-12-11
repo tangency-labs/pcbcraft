@@ -390,3 +390,83 @@ fn revision_history_limit_rejects_reload_atomically() {
     assert!(Arc::ptr_eq(&catalog.sources["personal"], &snapshot));
     assert_eq!(catalog.search("sot-23", Some(Kind::Model))[0].1.file, current_path);
 }
+
+/// The session has no source-count cap: forty distinct external libraries load and stay searchable.
+#[test]
+fn forty_native_sources_load_without_a_source_count_cap() {
+    let mut session = Session::default();
+    for index in 0..40 {
+        let library = format!("many-{index}");
+        let mut documents = documents();
+        documents.insert(
+            "library.json".into(),
+            json!({"format":"pcbcraft-library/1","id":library,"name":format!("Many {index}"),"license":"MIT OR Apache-2.0"}).to_string(),
+        );
+        let mut footprint: Value = serde_json::from_str(&documents["footprints/resistor.json"]).unwrap();
+        footprint["library"] = json!(library);
+        documents.insert("footprints/resistor.json".into(), footprint.to_string());
+        session.execute(LOAD, &json!({"source":format!("many-{index}"),"documents":documents})).unwrap();
+    }
+    let listed = session.execute(LIST, &json!({})).unwrap();
+    let many: Vec<_> = listed.as_array().unwrap().iter().filter(|s| s["source"].as_str().is_some_and(|s| s.starts_with("many-"))).collect();
+    assert_eq!(many.len(), 40);
+    assert!(many.iter().all(|s| s["problems"].as_array().unwrap().is_empty()), "{many:?}");
+    let found = session.execute(SEARCH, &json!({"kind":"symbol","query":"resistor"})).unwrap();
+    for index in 0..40 {
+        let source = format!("many-{index}");
+        assert!(found.as_array().unwrap().iter().any(|item| item["source"] == source.as_str()), "{source} has no searchable symbol");
+    }
+}
+
+/// One small distinct library, named `library`, with a resistor symbol and footprint.
+fn small_library(library: &str, name: &str) -> Arc<NativeSource> {
+    let mut documents = documents();
+    documents
+        .insert("library.json".into(), json!({"format":"pcbcraft-library/1","id":library,"name":name,"license":"MIT OR Apache-2.0"}).to_string());
+    let mut footprint: Value = serde_json::from_str(&documents["footprints/resistor.json"]).unwrap();
+    footprint["library"] = json!(library);
+    documents.insert("footprints/resistor.json".into(), footprint.to_string());
+    Arc::new(NativeSource::load(&documents).unwrap())
+}
+
+/// Whether `library`'s resistor symbol is still offered by search.
+fn searchable(catalog: &Catalog, library: &str) -> bool {
+    catalog.search("resistor", Some(Kind::Symbol)).iter().any(|(_, item)| item.key.library == library)
+}
+
+#[test]
+fn the_catalog_budget_is_the_total_the_former_source_count_limit_allowed() {
+    assert_eq!(MAX_CATALOG_BYTES, 32 * MAX_SOURCE_BYTES);
+    assert_eq!(MAX_CATALOG_BYTES, 1 << 30);
+}
+
+#[test]
+fn an_addition_over_the_catalog_budget_is_refused_and_a_retry_succeeds_after_a_removal() {
+    let (a, b, c) = (small_library("lib-a", "A"), small_library("lib-b", "B"), small_library("lib-c", "C"));
+    let mut catalog = Catalog { budget: Some(a.bytes() + b.bytes()), ..Catalog::default() };
+    catalog.install("a", a).unwrap();
+    catalog.install("b", b).unwrap();
+    let generation = catalog.generation();
+    let error = catalog.install("c", c.clone()).unwrap_err();
+    assert!(matches!(&error, CommandError::CapExceeded(message) if message.contains("total library data")), "{error}");
+    assert_eq!(catalog.generation(), generation);
+    assert!(searchable(&catalog, "lib-a") && searchable(&catalog, "lib-b"));
+    assert!(!searchable(&catalog, "lib-c"));
+    catalog.remove("a").unwrap();
+    catalog.install("c", c).unwrap();
+    assert!(searchable(&catalog, "lib-b") && searchable(&catalog, "lib-c"));
+}
+
+#[test]
+fn a_refresh_counts_the_replacement_in_place_of_the_old_source_and_an_over_budget_one_keeps_the_old() {
+    let (a, b) = (small_library("lib-a", "A"), small_library("lib-b", "B"));
+    let mut catalog = Catalog { budget: Some(a.bytes() + b.bytes()), ..Catalog::default() };
+    catalog.install("a", a).unwrap();
+    catalog.install("b", b).unwrap();
+    // An unchanged refresh at a full budget: the old copy does not count twice.
+    catalog.install("a", small_library("lib-a", "A")).unwrap();
+    let error = catalog.install("a", small_library("lib-a", &"Bigger".repeat(5))).unwrap_err();
+    assert!(matches!(&error, CommandError::CapExceeded(message) if message.contains("total library data")), "{error}");
+    assert_eq!(catalog.inspect().as_array().unwrap().iter().find(|s| s["source"] == "a").unwrap()["name"], "A");
+    assert!(searchable(&catalog, "lib-a") && searchable(&catalog, "lib-b"));
+}
