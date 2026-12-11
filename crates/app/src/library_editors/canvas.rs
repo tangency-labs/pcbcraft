@@ -1744,7 +1744,16 @@ fn paint(
                 GraphicPurpose::Fabrication => scheme.fabrication.front,
                 GraphicPurpose::Courtyard => scheme.courtyard.front,
             };
-            crate::definition_graphics::paint(painter, &artwork.graphic, at, scale, ink, scheme.background);
+            if artwork.filled() {
+                // Filled silkscreen may be concave, so paint its triangles as Layout does.
+                for path in artwork.graphic.paths() {
+                    let triangles = artwork.fill_triangles(&path);
+                    let points: Vec<_> = path.into_iter().map(&at).collect();
+                    board::GraphicDrawing::paint_physical(painter, &points, &triangles, true, artwork.graphic.stroke_nm as f32 * scale, ink);
+                }
+            } else {
+                crate::definition_graphics::paint(painter, &artwork.graphic, at, scale, ink, scheme.background);
+            }
         }
         Primitive::Pin { at: point, number, name, appearance: Some(a), .. } => {
             for graphic in a.graphics(*point, number, name.as_deref()) {

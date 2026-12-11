@@ -283,6 +283,47 @@ fn metadata_sets_changes_and_resets_assembly_label_settings() {
     assert!(edit(&mut symbol, Some(json!({"rotation":90}))).is_err());
 }
 
+/// The Footprint Editor fills a closed silkscreen shape: the draft moves to item format 14 and
+/// exports footprint format 23, and clearing the fill returns both to their earlier formats.
+/// Fill on another layer is refused with its reason and leaves the document unchanged.
+#[test]
+fn footprint_editor_fills_closed_silkscreen_artwork() {
+    let mut editor = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+    let triangle = |purpose, fill| Primitive::Artwork {
+        artwork: footprint::Artwork {
+            purpose,
+            graphic: Graphic {
+                geometry: Geometry::Polyline {
+                    points: vec![p(-1_700_000, -1_500_000), p(-1_100_000, -1_500_000), p(-1_700_000, -900_000)],
+                    closed: true,
+                },
+                stroke_nm: 120_000,
+                fill,
+            },
+        },
+    };
+    let before = editor.snapshot().format.clone();
+    apply(&mut editor, Action::Insert { primitive: triangle(footprint::GraphicPurpose::Silkscreen, Fill::Solid) });
+    let id = *editor.snapshot().objects.keys().next_back().unwrap();
+    let filled = editor.snapshot();
+    assert_eq!(filled.format, FILLED_SILK_ITEM_FORMAT);
+    let native = filled.export_native().unwrap();
+    assert_eq!(native["format"], footprint::FILLED_SILK_FORMAT);
+    assert_eq!(native["artwork"][0]["graphic"]["fill"], "solid");
+    assert_eq!(Item::decode(&filled.encode().unwrap()).unwrap(), *filled);
+
+    let revision = editor.revision();
+    let error = editor
+        .execute(revision, Action::Replace { object: id, primitive: triangle(footprint::GraphicPurpose::Fabrication, Fill::Solid) })
+        .unwrap_err();
+    assert_eq!(error, format!("{}; this is a closed fabrication polyline", footprint::FILL_REFUSAL));
+    assert_eq!(editor.revision(), revision, "a refused fill leaves the document unchanged");
+
+    apply(&mut editor, Action::Replace { object: id, primitive: triangle(footprint::GraphicPurpose::Silkscreen, Fill::None) });
+    assert_eq!(editor.snapshot().format, before);
+    assert_eq!(editor.snapshot().export_native().unwrap()["format"], footprint::CURRENT_FORMAT);
+}
+
 /// Assembly label settings belong to footprints only, in every symbol editor format: a wide
 /// symbol stays valid on its own and is refused once it carries label settings.
 #[test]

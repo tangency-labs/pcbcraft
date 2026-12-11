@@ -79,6 +79,7 @@ impl Draft {
             hidden.push("category");
         }
         if self.kind == Kind::Footprint {
+            // Footprint artwork offers only the fills it can hold; see `footprint_fill`.
             hidden.push("fill");
         }
         if self.kind == Kind::Footprint && self.object.is_none() {
@@ -185,6 +186,9 @@ impl Draft {
         }
         let old_shape = self.value["pad"]["shape"].clone();
         fields(ui, &mut self.value, &mut self.numbers, "", expanded, &hidden, scope);
+        if self.kind == Kind::Footprint {
+            self.footprint_fill(ui, scope);
+        }
         if pad && self.value["pad"]["shape"] != old_shape {
             self.value["pad"]["corner_radius_nm"] = json!(if self.value["pad"]["shape"] == "rounded_rectangle" {
                 self.value["pad"]["width_nm"].as_i64().unwrap_or(600_000).min(self.value["pad"]["height_nm"].as_i64().unwrap_or(600_000)) / 4
@@ -215,6 +219,32 @@ impl Draft {
                 }
             }
         }
+    }
+
+    /// Show Fill for footprint artwork that can carry one: a closed silkscreen rectangle, circle
+    /// or polyline. Artwork that is already filled shows it too, so a fill that its layer or shape
+    /// no longer allows can be cleared; Apply refuses such a fill with the reason. The choice is
+    /// published as `{scope}:field:artwork.graphic.fill`, with `:none` and `:solid` options,
+    /// matching the generic field handles. Other selections show nothing.
+    fn footprint_fill(&mut self, ui: &mut Ui, scope: &str) {
+        let Some(artwork) =
+            self.value.get("artwork").and_then(|artwork| serde_json::from_value::<pcbcraft_engine::board::definition::Artwork>(artwork.clone()).ok())
+        else {
+            return;
+        };
+        if !artwork.can_fill() && !artwork.filled() {
+            return;
+        }
+        let Some(Value::String(fill)) = self.value["artwork"]["graphic"].get_mut("fill") else { return };
+        let options = ["none", "solid"].map(|option| (option, display(option)));
+        properties::named_choice(
+            ui,
+            "Fill",
+            egui::Id::unique(".artwork.graphic.fill"),
+            fill,
+            &options,
+            &format!("{scope}:field:artwork.graphic.fill"),
+        );
     }
 
     /// Use parsed dimensions to initialize a land without consuming the user's buffered text.
@@ -943,5 +973,58 @@ mod assembly_label_form_tests {
         draft.value["assembly_label"] = json!({"position": defaults.position});
         session.execute(session.revision(), draft.action().unwrap()).unwrap();
         assert_eq!(session.snapshot().assembly_label.unwrap().position, Some(Point { x_nm: 100_000_000, y_nm: 0 }));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod fill_form_tests {
+    use super::*;
+    use egui_kittest::{Harness, kittest::Queryable};
+    use pcbcraft_engine::{
+        authoring::{Action, Primitive},
+        board::definition::{Artwork, GraphicPurpose},
+        library_graphics::{Fill, Geometry, Graphic},
+        schematic::Point,
+    };
+
+    /// A footprint draft holding one pin-1 triangle, with the Properties form for it.
+    fn triangle_form(purpose: GraphicPurpose, closed: bool) -> (Session, Harness<'static, Draft>) {
+        let mut session = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+        let points = vec![
+            Point { x_nm: -1_700_000, y_nm: -1_500_000 },
+            Point { x_nm: -1_100_000, y_nm: -1_500_000 },
+            Point { x_nm: -1_700_000, y_nm: -900_000 },
+        ];
+        let graphic = Graphic { geometry: Geometry::Polyline { points, closed }, stroke_nm: 120_000, fill: Fill::None };
+        session.execute(session.revision(), Action::Insert { primitive: Primitive::Artwork { artwork: Artwork { purpose, graphic } } }).unwrap();
+        let id = *session.snapshot().objects.keys().next_back().unwrap();
+        let draft = Draft::new(&session.snapshot(), Some(id), session.revision());
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(900., 700.))
+            .build_ui_state(|ui, draft| Draft::show(draft, ui, true, false, "test_definition"), draft);
+        h.run();
+        (session, h)
+    }
+
+    /// Closed silkscreen artwork shows Fill; choosing Solid and applying fills it and exports
+    /// footprint format 23. Closed fabrication artwork and an open silkscreen polyline show no Fill.
+    #[test]
+    fn footprint_artwork_form_offers_fill_for_closed_silkscreen_only() {
+        let (mut session, mut h) = triangle_form(GraphicPurpose::Silkscreen, true);
+        h.get_by_role_and_label(egui::Role::ComboBox, "Fill").click();
+        h.run();
+        h.get_by_label("Solid").click();
+        h.run();
+        assert_eq!(h.state().value["artwork"]["graphic"]["fill"], "solid");
+        session.execute(session.revision(), h.state().action().unwrap()).unwrap();
+        let Primitive::Artwork { artwork } = session.snapshot().objects.values().next_back().unwrap().clone() else { panic!("expected artwork") };
+        assert_eq!(artwork.graphic.fill, Fill::Solid);
+        assert_eq!(session.snapshot().export_native().unwrap()["format"], "pcbcraft-footprint/23");
+
+        for (purpose, closed) in [(GraphicPurpose::Fabrication, true), (GraphicPurpose::Silkscreen, false)] {
+            let (_, h) = triangle_form(purpose, closed);
+            assert!(h.query_by_role_and_label(egui::Role::ComboBox, "Fill").is_none(), "{purpose:?} closed={closed}");
+        }
     }
 }
