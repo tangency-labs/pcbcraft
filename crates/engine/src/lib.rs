@@ -92,10 +92,22 @@ const MAX_OBJECT_ID: u64 = i64::MAX as u64;
 const MAX_NAME: usize = 200;
 const NET_NAME: Param =
     Param { name: "name", kind: ParamKind::Text, required: true, summary: "Case-sensitive electrical net name (1–200 characters)." };
+const REFERENCE_INTENT: Param = Param {
+    name: "reference_intent",
+    required: false,
+    summary: "Board-local plane defaults and signal reference profiles. Omitted preserves intent; empty object clears it.",
+    kind: ParamKind::ReferenceIntent,
+};
+const REVIEW_REFERENCE_BINDINGS: Param = Param {
+    name: "review_reference_bindings",
+    required: false,
+    summary: "Explicitly reaffirm only these existing reference bindings after reviewing their current net branches",
+    kind: ParamKind::ReviewReferenceBindings,
+};
 const REFERENCE_SIDES: Param = Param {
     name: "references",
-    required: true,
-    summary: "Chosen above/below copper layer and net pairs to compare against the track's layer",
+    required: false,
+    summary: "Chosen above/below copper layer and net pairs for this check only; choose exactly one of profile or references",
     kind: ParamKind::ReferenceSides,
 };
 
@@ -147,6 +159,9 @@ pub const UNTITLED: &str = "Untitled";
 #[derive(Clone, Copy, Debug)]
 enum ParamKind {
     ReferenceSides,
+    ReferenceIntent,
+    ReferenceProfileId,
+    ReviewReferenceBindings,
     ReferenceCopperMethod,
     /// Where `pcb.place_near_pad` puts the part relative to its anchor.
     PlacementDirection,
@@ -475,6 +490,9 @@ impl ParamKind {
             Self::Relation(kind) => kind.schema(),
             Self::Flag => json!({"type":"boolean"}),
             Self::ReferenceSides => board::reference_check::references_schema(),
+            Self::ReferenceIntent => board::reference_intent::ReferenceIntent::schema(),
+            Self::ReferenceProfileId => crate::non_nil_uuid_schema(),
+            Self::ReviewReferenceBindings => board::reference_intent::ReferenceBinding::review_schema(),
             Self::ReferenceCopperMethod => json!({"type":"string","enum":["zone_fill"],"default":"zone_fill"}),
             Self::LogicalPartTerminal => {
                 json!({"type":"object","properties":{"part":{"type":"string","pattern":"^component-[1-9][0-9]*$"},"terminal":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}},"required":["part","terminal"],"additionalProperties":false})
@@ -878,6 +896,8 @@ impl ParamKind {
             Self::Relation(kind) => kind.validate(value),
             Self::ReferenceSides if value.is_object() => Ok(()),
             Self::ReferenceSides => Err("must contain an above or below layer/net pair"),
+            Self::ReviewReferenceBindings if value.is_array() => Ok(()),
+            Self::ReviewReferenceBindings => Err("must list distinct valid reference binding selectors"),
             Self::ReferenceCopperMethod if value == "zone_fill" => Ok(()),
             Self::ReferenceCopperMethod => Err("must be zone_fill"),
             Self::Flag => {
@@ -1118,7 +1138,11 @@ impl ParamKind {
                         }
                     })
             }
-            Self::DrawingId | Self::TrackId if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) => Ok(()),
+            Self::DrawingId | Self::TrackId | Self::ReferenceProfileId
+                if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) =>
+            {
+                Ok(())
+            }
             Self::Closed | Self::Locked if value.is_boolean() => Ok(()),
             Self::DragMode => {
                 if matches!(value.as_str(), Some("shove" | "shove_vias" | "walkaround" | "highlight")) {
@@ -1477,6 +1501,7 @@ impl ParamKind {
                 .map(|_| ())
                 .ok_or("must contain 1–2048 unique non-negative corner vertex indices"),
             Self::TrackId => Err("must identify a straight track by non-nil UUID"),
+            Self::ReferenceProfileId => Err("must identify a reference profile by non-nil UUID"),
             Self::Closed | Self::Locked => Err("must be a boolean"),
             Self::RoutePosture => Err("must be diagonal or orthogonal"),
             Self::RouteBudget => Err("must be a probe budget from 1 to 65536"),
@@ -1509,7 +1534,7 @@ impl ParamKind {
             {
                 Ok(())
             }
-            Self::BoardSetup | Self::SilkscreenSettings if value.is_object() => Ok(()),
+            Self::BoardSetup | Self::ReferenceIntent | Self::SilkscreenSettings if value.is_object() => Ok(()),
             Self::CopperLayers if value.as_u64().is_some_and(|n| (2..=64).contains(&n) && n.is_multiple_of(2)) => Ok(()),
             Self::AutoHeal | Self::Disconnect | Self::KeepConnected if value.is_boolean() => Ok(()),
             Self::Junctions
@@ -1617,7 +1642,7 @@ impl ParamKind {
             Self::BoardId => Err("must identify a board by UUID"),
             Self::NetId => Err("must identify a persistent net by UUID"),
             Self::NetTarget => Err("must identify a terminal, net label or hierarchical port"),
-            Self::BoardSetup | Self::SilkscreenSettings => Err("must contain a settings object"),
+            Self::BoardSetup | Self::ReferenceIntent | Self::SilkscreenSettings => Err("must contain a settings object"),
             Self::CopperLayers => Err("must select an even copper-layer count from 2 through 64"),
             Self::AutoHeal | Self::Disconnect | Self::KeepConnected => Err("must be a boolean"),
             Self::Junctions => Err("must contain at most two distinct junction IDs"),
@@ -1717,8 +1742,8 @@ pub struct Command {
 impl Command {
     /// Describe the command and its required inputs for discovery by MCP clients. Sheet-scoped
     /// commands gain an optional `sheet`. Connected reshape flags describe which drag mode accepts them.
-    /// `schematic.set_no_connect` publishes a top-level `oneOf` so exactly one of `target` and
-    /// `targets` is given, the same rule its handler enforces.
+    /// `schematic.set_no_connect` and `pcb.check_reference_copper` publish a top-level `oneOf`
+    /// so exactly one of their exclusive inputs is given, the same rule their handlers enforce.
     pub fn to_json(&self) -> Value {
         json!({"id": self.id, "title": self.title, "summary": self.summary, "params": self.parameter_schema(None)})
     }
@@ -1771,6 +1796,10 @@ impl Command {
         }
         if self.id == no_connect::SET {
             schema["oneOf"] = json!([{"required":["target"]}, {"required":["targets"]}]);
+        }
+        if self.id == board::reference_check::CHECK {
+            // Exactly one selection source: a saved profile or explicit manual references.
+            schema["oneOf"] = json!([{"required":["profile"]}, {"required":["references"]}]);
         }
         if self.id == board::fabrication::review::connectivity::CHECK_CONNECTIVITY {
             schema["oneOf"] = json!([{"required":["package"]}, {"required":["files"]}]);
@@ -3405,6 +3434,8 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::Text,
             },
             EXPECTED_REVISION,
+            REFERENCE_INTENT,
+            REVIEW_REFERENCE_BINDINGS,
         ],
     },
     Command {
@@ -3428,6 +3459,8 @@ const CATALOG: &[Command] = &[
             },
             Param { required: false, name: "silkscreen", summary: "Board print settings reviewed with setup", kind: ParamKind::SilkscreenSettings },
             EXPECTED_REVISION,
+            REFERENCE_INTENT,
+            REVIEW_REFERENCE_BINDINGS,
         ],
     },
     Command {
@@ -4499,6 +4532,12 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::Revision,
             },
             REFERENCE_SIDES,
+            Param {
+                name: "profile",
+                required: false,
+                summary: "Board-local reference profile UUID; choose exactly one of profile or references",
+                kind: ParamKind::ReferenceProfileId,
+            },
             Param {
                 name: "method",
                 required: false,
@@ -6357,7 +6396,7 @@ impl Session {
                 "assembly_profiles":p.assembly_profiles(),
                 "boards": p.boards().map(|board| {
                     let routed = prepared.take_if(|(target, _)| *target == board.target).map_or_else(|| board.inspect_routed(), |(_, routed)| routed);
-                    let mut value = json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()});
+                    let mut value = json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "reference_intent":board.reference_intent(), "reference_bindings_needing_review":board.reference_bindings_needing_review().map(|(binding,state)| json!({"binding":binding,"state":state.as_str()})).collect::<Vec<_>>(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()});
                     let groups = board.inspect_matching_groups();
                     if !groups.is_empty() { value["matching_groups"] = json!(groups); }
                     if projection.in_boards() { value["footprints"] = json!(crate::board::projection::placed_footprints(p)); }
@@ -7164,7 +7203,11 @@ impl Session {
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
+        let reviews_reference_intent = matches!(id, SET_BOARD_SETUP | PREVIEW_BOARD_SETUP)
+            && (params.get("reference_intent").is_some() || params.get("review_reference_bindings").is_some())
+            || id == CANCEL_BOARD_SETUP_PREVIEW;
         let check_copper_geometry = id.starts_with("pcb.")
+            && !reviews_reference_intent
             && !matches!(
                 id,
                 INSPECT_LAYER_GROUPS
@@ -8425,6 +8468,9 @@ impl Session {
         Self::needs_board_size_check_for(source, project, true)
     }
 
+    /// Decide whether a changed board needs the native byte-size check. Beyond routed copper,
+    /// package mapping, test points and relations, nonempty reference intent also triggers the
+    /// check: the persisted `reference_intent` object changes board bytes without any copper.
     fn needs_board_size_check_for(source: Option<&Project>, project: &Project, relations: bool) -> bool {
         source.is_none_or(|previous| !Arc::ptr_eq(&previous.board, &project.board))
             && (!project.board.tracks.is_empty()
@@ -8433,6 +8479,7 @@ impl Session {
                 || !project.board.assignments.is_empty()
                 || project.board.footprints().iter().any(|footprint| footprint.mapping.is_some())
                 || project.board.has_test_points()
+                || !project.board.reference_intent.is_empty()
                 || relations && project.board.relations.is_some())
     }
 
@@ -8488,7 +8535,7 @@ impl Session {
                 && !previous.board.arcs.is_empty()
                 && !Arc::ptr_eq(&previous.board, &project.board)
                 && previous.board.arcs == project.board.arcs
-                && previous.board != project.board
+                && Self::board_changed_beyond_reference_intent(&previous.board, &project.board)
             {
                 return Err(relations::reason("arc_board", board::arc::UNSUPPORTED, Value::Null));
             }
@@ -8496,7 +8543,7 @@ impl Session {
                 && !previous.board.teardrops.is_empty()
                 && !Arc::ptr_eq(&previous.board, &project.board)
                 && previous.board.teardrops == project.board.teardrops
-                && previous.board != project.board
+                && Self::board_changed_beyond_reference_intent(&previous.board, &project.board)
             {
                 return Err(CommandError::Unavailable(board::teardrop::UNSUPPORTED.into()));
             }
@@ -8589,7 +8636,7 @@ impl Session {
                 && !previous.board.arcs.is_empty()
                 && !Arc::ptr_eq(&previous.board, &project.board)
                 && previous.board.arcs == project.board.arcs
-                && previous.board != project.board
+                && Self::board_changed_beyond_reference_intent(&previous.board, &project.board)
             {
                 return Err(if relation_stage == RelationStage::Outer && (previous.board.relations.is_some() || project.board.relations.is_some()) {
                     relations::reason("arc_board", board::arc::UNSUPPORTED, Value::Null)
@@ -8601,7 +8648,7 @@ impl Session {
                 && !previous.board.teardrops.is_empty()
                 && !Arc::ptr_eq(&previous.board, &project.board)
                 && previous.board.teardrops == project.board.teardrops
-                && previous.board != project.board
+                && Self::board_changed_beyond_reference_intent(&previous.board, &project.board)
             {
                 return Err(CommandError::Unavailable(board::teardrop::UNSUPPORTED.into()));
             }
@@ -8725,6 +8772,22 @@ impl Session {
             None
         };
         Ok(relations::Prepared { snapshot: project, highest, digest, disclosure })
+    }
+
+    /// The compatibility guard still rejects all other board changes when it cannot revalidate
+    /// existing arc or teardrop geometry. Reference intent does not affect physical copper, so
+    /// compare the complete candidate with only that field temporarily restored to its old value.
+    /// The comparison runs on a private copy and never disturbs the shared board.
+    fn board_changed_beyond_reference_intent(before: &Arc<board::Board>, after: &Arc<board::Board>) -> bool {
+        if Arc::ptr_eq(before, after) {
+            return false;
+        }
+        if before.reference_intent == after.reference_intent {
+            return before != after;
+        }
+        let mut candidate = (**after).clone();
+        candidate.reference_intent = before.reference_intent.clone();
+        before.as_ref() != &candidate
     }
 
     /// A preview's private session captures one prepared candidate; ordinary callers publish

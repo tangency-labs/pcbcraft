@@ -953,6 +953,9 @@ fn first_board_setup_rejects_invalid_fields_without_creating_ownership() {
     assert_eq!(h.state().session.project().unwrap().board_view(target).unwrap().silkscreen().text_height_nm, 2_000_000);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod reference;
+
 /// At a compact Board Setup width, each solder mask card keeps its short labels, the thickness
 /// unit beside the input and the empty-field examples unelided and inside their clip. The
 /// examples are presentation only: applying the untouched cards stores no mask entry.

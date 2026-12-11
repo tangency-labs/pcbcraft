@@ -379,10 +379,10 @@ fn driving_rows_with_an_island_area_limit_select_format_82() {
         decode_documents(&doc).map(drop).unwrap_err()
     };
     let error = as_header("pcbcraft-board/80");
-    assert!(error.contains("min_unconnected_island_area_nm2 requires board format 73, 76, 81 or 82"), "{error}");
+    assert!(error.contains("min_unconnected_island_area_nm2 requires board format 73, 76, 81, 82, 83 or 84"), "{error}");
     for header in ["pcbcraft-board/73", "pcbcraft-board/81"] {
         let error = as_header(header);
-        assert!(error.contains("driving relations require board format 76, 80 or 82"), "{header}: {error}");
+        assert!(error.contains("driving relations require board format 76, 80, 82, 83 or 84"), "{header}: {error}");
     }
 
     // Clearing the limit leaves only the driving row: format 80. Making the row a reference

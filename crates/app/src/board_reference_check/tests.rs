@@ -49,6 +49,117 @@ fn two_tracks() -> (Harness<'static, crate::PcbApp>, BoardTarget, [Selection; 2]
     (h, target, selections, submitted)
 }
 
+/// A saved profile drives the card end to end: the picker lists only profiles addressing the
+/// selected signal layer, the check submits the profile, and the report carries its identity.
+#[test]
+fn saved_profile_drives_the_check_from_the_card() {
+    use pcbcraft_engine::SET_BOARD_SETUP;
+    let mut h = crate::tests::fill_harness();
+    h.set_size(egui::vec2(1600., 1050.));
+    let target = h.state().views.active.board.target.unwrap();
+    let board = h.state().session.project().unwrap().board_view(target).unwrap();
+    let (layer, net) = (board.zones()[0].layers[0], board.zones()[0].net);
+    let signal = board.setup().unwrap().copper_stack().last().unwrap().layer;
+    let session = &mut h.state_mut().session;
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({"board":target.board,"layer":signal,"width_nm":250_000,"points":[Point { x_nm: 2_000_000, y_nm: 0 }, Point { x_nm: 5_000_000, y_nm: 0 }],"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session.execute(REFILL_ZONES, &json!({"board":target.board})).unwrap();
+    let setup = h.state().session.project().unwrap().board_setup().unwrap().clone();
+    let profile = uuid::Uuid::from_u128(0x1157);
+    let mut params = json!({"board":target.board,"setup":setup,"expected_revision":h.state().session.revision(),
+        "reference_intent":{"profiles":[{"id":profile,"name":"Front return","signals":[{"signal_layer":signal,"above":{"layer":layer,"net":net}}]}]}});
+    params["expected_revision"] = json!(h.state().session.revision());
+    h.state_mut().run(SET_BOARD_SETUP, &params);
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let board = h.state().session.project().unwrap().board_view(target).unwrap();
+    let track = board.tracks().iter().find(|track| track.start.y_nm == 0).unwrap().id;
+    {
+        let view = &mut h.state_mut().views.active.board;
+        view.reference_check.open = true;
+        view.set_layer(&signal.to_string(), true, Some(true));
+        view.tracks.selected = [track].into();
+    }
+    h.run();
+    {
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        app.live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+        app.automation.observing = true;
+    }
+    h.run();
+    let rpc = |h: &mut Harness<'_, crate::PcbApp>, command: &str, params: Value| -> Result<Value, String> {
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        let result = pcbcraft_mcp::live::call_editor(
+            &mut crate::live_control::LiveEditor { app, ctx: &ctx },
+            &json!({"method":"engine.execute","params":{"command":command,"params":params}}),
+        );
+        let live = app.live_control.as_ref().unwrap();
+        app.automation.authorize(live.automation_owner(false, live.current()));
+        result.map_err(|error| error.to_string())
+    };
+    let handles = |h: &mut Harness<'_, crate::PcbApp>, prefix: &str| -> Vec<Value> {
+        rpc(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap()["handles"].as_array().unwrap().clone()
+    };
+    let named = |h: &mut Harness<'_, crate::PcbApp>, name: &str| {
+        let rows = handles(h, name);
+        assert_eq!(rows.iter().filter(|row| row["name"] == name && row["enabled"] == true).count(), 1, "{name}: {rows:?}");
+        let ticket = rpc(h, "ui.click", json!({"window":0,"target":{"handle":name}})).unwrap()["ticket"].clone();
+        let ctx = h.ctx.clone();
+        for _ in 0..32 {
+            let mut raw = std::mem::take(h.input_mut());
+            h.state_mut().automation_input(&ctx, &mut raw);
+            *h.input_mut() = raw;
+            h.step();
+            let operation = rpc(h, "ui.inspect", json!({})).unwrap()["operation"].clone();
+            if operation["ticket"] == ticket && operation["state"] != "pending" {
+                assert_eq!(operation["state"], "completed", "{name}: {operation}");
+                break;
+            }
+        }
+        h.run();
+    };
+    named(&mut h, "reference_copper:profile");
+    let options = handles(&mut h, "reference_copper:profile:");
+    assert!(options.iter().any(|row| row["name"] == format!("reference_copper:profile:{profile}") && row["enabled"] == true), "{options:?}");
+    named(&mut h, &format!("reference_copper:profile:{profile}"));
+    named(&mut h, "reference_copper:check");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while h.state().views.active.board.reference_check.pending() {
+        assert!(std::time::Instant::now() < deadline, "reference check did not finish");
+        let ctx = h.ctx.clone();
+        let mut input = std::mem::take(h.input_mut());
+        h.state_mut().automation_input(&ctx, &mut input);
+        *h.input_mut() = input;
+        h.step();
+        std::thread::yield_now();
+    }
+    h.run();
+    // The card itself must have published a report, not only finished pending: assert the
+    // published report's identity and compare it with the engine oracle end to end.
+    let published = {
+        let view = &h.state().views.active.board;
+        match &view.reference_check.check {
+            Some(Check::Published { report, .. }) => serde_json::to_value(report).unwrap(),
+            other => panic!("the card published no report: {other:?}"),
+        }
+    };
+    assert_eq!(published["profile"], json!(profile), "the card's report carries the profile");
+    assert_eq!(published["references"][0]["reference"], json!({"layer":layer,"net":net}));
+    let reply = {
+        let session = &mut h.state_mut().session;
+        let mut oracle = json!({"board":target.board,"track":track,"profile":profile,"expected_revision":session.revision()});
+        oracle["expected_revision"] = json!(session.revision());
+        session.execute(pcbcraft_engine::board::reference_check::CHECK, &oracle).unwrap()["reference_copper"].clone()
+    };
+    assert_eq!(reply["profile"], published["profile"], "the engine oracle agrees with the card");
+    assert_eq!(reply["references"], published["references"], "the engine oracle agrees with the card");
+}
+
 /// A real canvas pick in the publication pass retires an unfinished check even when the
 /// document and fill stay fixed. A previously published current report can still be revisited.
 #[test]
@@ -164,7 +275,7 @@ fn collapsed_unselected_card_retires_manual_choice_when_redo_restores_a_branch()
 #[test]
 fn same_revision_fill_removal_revokes_pending_result_and_published_locator() {
     let (mut h, target, [a, b], submitted) = two_tracks();
-    let Choice::Manual { layer, net, .. } = submitted.choice;
+    let Choice::Manual { layer, net, .. } = submitted.choice else { panic!("the submitted choice is manual") };
     let app = h.state_mut();
     let card = &mut app.views.active.board.reference_check;
     let revision = app.session.revision();
