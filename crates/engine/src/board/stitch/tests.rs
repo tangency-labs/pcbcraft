@@ -303,7 +303,7 @@ fn stores_stitch_group(board: &Value) -> bool {
 /// Single feature: a board with a via stitch group and only one-layer zones saves as format 85,
 /// round-trips byte for byte, and stores no zone `layers` list.
 #[test]
-fn stitch_group_alone_keeps_format_83_without_zone_layers() {
+fn stitch_group_alone_keeps_format_85_without_zone_layers() {
     let mut s = routed_fixture();
     let vias = place_vias(&mut s, 2, 0);
     run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": Uuid::from_u128(0x7701)})).unwrap();
@@ -513,7 +513,7 @@ fn stitch_groups_coexist_with_driving_relations() {
 /// 73, 81 or 82 bytes, clearing the limit keeps the grouped board at 85, and removing the group
 /// returns it to 81. Formats 73, 81 and 82 refuse the group.
 #[test]
-fn stitch_groups_with_island_area_limits_save_as_format_83() {
+fn stitch_groups_with_island_area_limits_save_as_format_85() {
     let mut s = routed_fixture();
     let vias = place_vias(&mut s, 2, 0);
     let group = Uuid::from_u128(0x7382);
