@@ -130,10 +130,12 @@ own repository once they move there (RFC 0002 6b.5)? (question 5)
   workspace-inherited features would join ours (SolidCraft's `serde_json` has `float_roundtrip`);
   the dependency PR checks that this changes no PCBCraft output.
 - [ATTRIBUTION.md](../../ATTRIBUTION.md) gets an entry naming the revision and what PCBCraft adapted.
-- **Open choice.** The UI, viewport and egui pins are at `de3c68956eeb` (`Cargo.toml:21-34` and
-  88-94) and the SolidCore pins at `f8c2d0d9db0c` (`Cargo.toml:36-41`). Either move the
-  `de3c68956eeb` group to one revision that also carries the plugin crates, or allow one more
-  revision for the two plugin crates alone (question 3).
+- **Open choice.** The UI, viewport, egui and `winit` pins are at `de3c68956eeb`
+  (`Cargo.toml:21-34` and 88-95), and so is the app's own `solidcore-record` for the viewport's
+  `Vec3` (`crates/app/Cargo.toml:60`); the workspace SolidCore pins are at `f8c2d0d9db0c`
+  (`Cargo.toml:36-41`), so `solidcore-record` is locked at both revisions today. Either move the
+  whole `de3c68956eeb` group, the app pin included, to one revision that also carries the plugin
+  crates, or allow one more revision for the two plugin crates alone (question 3).
 
 ## 8. Web build
 
@@ -185,8 +187,8 @@ Each with our proposed default.
    *Default: the engine module.*
 2. **Capabilities.** Is section 4's list right for a first version? *Default: yes; `files` and
    `user-storage` wait for a real use.*
-3. **Revision.** One SolidCraft revision for the `de3c68956eeb` group and the plugin crates, or a
-   second revision? *Default: one revision, bumped in the dependency PR.*
+3. **Revision.** One SolidCraft revision for the `de3c68956eeb` group (the app's
+   `solidcore-record` pin included) and the plugin crates, or a second revision? *Default: one revision, bumped in the dependency PR.*
 4. **Adoption.** One history entry of the existing `HistoryEntry::Project` kind, refused when the
    revision moved? *Default: yes.*
 5. **Discovery.** Is an additive `catalog` interface wanted in the shared WIT, and where is it
