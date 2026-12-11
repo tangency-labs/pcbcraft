@@ -148,17 +148,12 @@ pub(super) fn properties(
 /// publishes no targets; MCP reads the same values as each zone's `effective_thermal`.
 fn class_thermal_note(ui: &mut egui::Ui, view: BoardView<'_>, zone: &Zone, handle: &str, unit: pcbcraft_chrome::units::Unit) {
     use pcbcraft_engine::board::class_thermal::Source;
-    let project = view.project();
-    let Ok(thermal) = project.zone_thermal(zone) else { return };
+    let Ok(thermal) = view.zone_thermal(zone) else { return };
     if !thermal.class_involved() {
         return;
     }
     let names = |classes: &[uuid::Uuid]| {
-        classes
-            .iter()
-            .map(|id| project.net_classes().get(*id).map_or_else(|| id.to_string(), |class| class.name.clone()))
-            .collect::<Vec<_>>()
-            .join(", ")
+        classes.iter().map(|id| view.net_class_name(*id).map_or_else(|| id.to_string(), str::to_owned)).collect::<Vec<_>>().join(", ")
     };
     let connection = match thermal.connection {
         Connection::Thermal => "Thermal",

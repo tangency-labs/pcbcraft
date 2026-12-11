@@ -676,6 +676,15 @@ impl<'a> super::view::BoardView<'a> {
     pub fn zone_net_state(self, net: Uuid) -> &'static str {
         self.project().zone_net_state(net)
     }
+    /// The zone's effective connection, thermal gap and spoke width after its net's class
+    /// thermal settings, with the source of each; errors as [`crate::Project::zone_thermal`].
+    pub fn zone_thermal(self, zone: &Zone) -> Result<super::class_thermal::ZoneThermal, crate::CommandError> {
+        self.project().zone_thermal(zone)
+    }
+    /// The display name of net class `id`, or `None` when the catalog has no such class.
+    pub fn net_class_name(self, id: Uuid) -> Option<&'a str> {
+        self.project().net_classes().get(id).map(|class| class.name.as_str())
+    }
 }
 impl Session {
     /// Add/edit/delete zone intent atomically. Net promotion shares the creation transaction;
