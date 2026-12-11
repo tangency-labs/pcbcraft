@@ -520,7 +520,10 @@ engine mutation disguised by a cursor animation.
 The addressed window must be focused. Physical input, loss of focus/visibility,
 resizing/scaling, a changed project/input destination (including detaching,
 redocking or closing the addressed window), a file operation, endpoint
-revocation or the five-second deadline cancels remaining events. Assistant jobs
+revocation or the five-second deadline cancels remaining events. Input-method
+state changes, such as the IME opening or closing when a text field gains or
+loses focus, are not physical input; text composed or committed through an IME
+is. Assistant jobs
 also belong to their originating reply and stop when that reply is stopped or
 replaced. Named destinations are checked again before button events. `ui.cancel`
 takes empty parameters and cancels explicitly. Cancellation releases owned input
