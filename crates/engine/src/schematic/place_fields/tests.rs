@@ -146,6 +146,25 @@ fn reported_positions_match_the_drawn_text_in_every_pose() {
     }
 }
 
+/// A label name moved away from its anchor is avoided where it is drawn, not at the anchor.
+#[test]
+fn a_moved_label_name_is_avoided_where_it_is_drawn() {
+    let mut s = session();
+    let id = symbol(&mut s, "resistor", 0, 0, "100k");
+    let layout = |x_nm, y_nm| Layout { offset: Some(Point { x_nm, y_nm }), ..Layout::default() };
+    run(&mut s, SET_SYMBOL_FIELDS, json!({"symbol":id,"field_layout":{"value":layout(20 * MM, 0)}}));
+    let add = |s: &mut Session, name: &str, y_nm: i64, text: Layout| {
+        run(s, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":0,"y_nm":y_nm,"text":text}));
+    };
+    add(&mut s, "FAR", 60 * MM, layout(20 * MM, 30 * MM));
+    let clear = report(&mut s, json!({"include_moved":true,"dry_run":true}));
+    assert_eq!(clear["moved_count"], 0, "{clear}");
+    add(&mut s, "SIG", 30 * MM, layout(20 * MM, -30 * MM));
+    let moved = report(&mut s, json!({"include_moved":true}));
+    assert_eq!((&moved["moved_count"], &moved["moved"][0]["covers"][0]["kind"]), (&json!(1), &json!("net_label")), "{moved}");
+    assert_eq!(covering(&s), Vec::<String>::new());
+}
+
 /// Unknown and repeated symbols refuse the whole request.
 #[test]
 fn unknown_and_repeated_symbols_are_refused() {

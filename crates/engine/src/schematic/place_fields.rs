@@ -155,6 +155,9 @@ fn cells(extent: &Extent) -> Option<impl Iterator<Item = (i64, i64)> + use<>> {
 }
 
 impl Scene {
+    /// Register one drawn object as a live obstacle. It is listed in every cell its box covers,
+    /// or once in `large` when the box spans more than [`MAX_CELLS`], so a search of a cell must
+    /// also test `large`. `leg` and `field` are as in [`Obstacle`].
     fn add(&mut self, kind: Kind, id: &Arc<str>, extent: Extent, leg: Option<[Point; 2]>, field: Option<&str>) {
         let index = self.obstacles.len();
         match cells(&extent) {
@@ -239,7 +242,7 @@ impl Scene {
             scene.add_path(Kind::Bus, &bus.object_id(), &bus.points);
         }
         for label in sheet.net_labels() {
-            if let Some([min, max]) = crate::wire::cleanup::label_extent(label) {
+            for [min, max] in crate::wire::cleanup::label_extents(label) {
                 scene.add(Kind::NetLabel, &label.object_id().into(), Extent { min, max }, None, None);
             }
         }
