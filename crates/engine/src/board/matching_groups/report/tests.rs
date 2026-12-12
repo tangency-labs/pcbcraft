@@ -506,3 +506,32 @@ fn path_members_are_validated_when_added() {
     }
     assert_eq!(session.revision(), revision);
 }
+
+/// Removing a footprint a path ends at keeps the group and its member. The report names the path
+/// as unavailable, and the board still saves and reopens.
+#[test]
+fn a_path_member_outlives_its_removed_footprint() {
+    use crate::persistence::{decode_documents, encode_documents};
+    let (mut session, ends, _) = two_paths(0);
+    let params = json!({"expected_revision":session.revision(),"name":"RGMII TX","members":[path(&ends[0]),path(&ends[1])],
+        "tolerance":{"kind":"absolute","length_nm":1_000_000}});
+    let group = session.execute(CREATE, &params).unwrap()["matching_group"]["id"].clone();
+    let items = json!({"footprints":[ends[0].0["footprint"]]});
+    session.execute(crate::board::clipboard::DELETE, &json!({"items":items,"expected_revision":session.revision()})).unwrap();
+
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(encode_documents(reopened.snapshot().unwrap()).unwrap(), saved);
+    for s in [&mut session, &mut reopened] {
+        let reply = s.execute(REPORT, &json!({"group":group})).unwrap();
+        let evaluated = &reply["matching_group_report"]["groups"][0];
+        assert_eq!(evaluated["status"], "incomplete", "{evaluated:#}");
+        let rows = evaluated["members"].as_array().unwrap();
+        let row = |ends: &(Value, Value)| rows.iter().find(|row| row["member"] == path(ends)).expect("every member is reported");
+        let lost = row(&ends[0]);
+        assert_eq!(lost["status"], "unavailable", "{lost:#}");
+        assert!(!lost["reasons"].as_array().unwrap().is_empty());
+        assert_eq!(row(&ends[1])["status"], "measured");
+    }
+}
