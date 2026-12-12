@@ -4526,11 +4526,7 @@ fn rounded_split_tail_new_contact_with_external_copper_cancels_removal() {
         let report = reroute(&mut s, front, w, &rounded_route, false);
         assert_eq!(report["changed"], expect_changed, "same_layer={same_layer}: {report}");
         let copper_after = tests::view(&s).copper().unwrap();
-        let check_id = if expect_changed {
-            serde_json::from_value(report["split_tracks"][0]["kept_tracks"][0].clone()).unwrap()
-        } else {
-            old_id
-        };
+        let check_id = if expect_changed { serde_json::from_value(report["split_tracks"][0]["kept_tracks"][0].clone()).unwrap() } else { old_id };
         assert_ne!(copper_after.tracks[&check_id], copper_after.tracks[&ext_id]);
     }
 
@@ -4553,8 +4549,7 @@ fn rounded_split_tail_new_contact_with_external_copper_cancels_removal() {
         props.height_nm = 700_000;
         props.shape = PadShape::Circle;
         props.corner_radius_nm = 0;
-        s.apply(SET_PAD_PROPERTIES, &json!({"footprint": fp_id, "pad": pad_num, "properties": props, "expected_revision": s.revision()}))
-            .unwrap();
+        s.apply(SET_PAD_PROPERTIES, &json!({"footprint": fp_id, "pad": pad_num, "properties": props, "expected_revision": s.revision()})).unwrap();
 
         let dx = pad_center.x_nm + near_pt.x_nm;
         let dy = pad_center.y_nm - near_pt.y_nm;

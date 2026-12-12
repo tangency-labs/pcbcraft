@@ -4003,8 +4003,7 @@ async fn verify_split_tails_clear_external_copper_async(
         return true;
     }
 
-    let tail_index =
-        if tail_contours.len() >= TAIL_INDEX_THRESHOLD { Some(PairIndex::new_async(&tail_contours, WORK_CHUNK).await) } else { None };
+    let tail_index = if tail_contours.len() >= TAIL_INDEX_THRESHOLD { Some(PairIndex::new_async(&tail_contours, WORK_CHUNK).await) } else { None };
     let mut search = Search::default();
     let mut narrow_checks = 0usize;
 
