@@ -1135,9 +1135,12 @@ fn evaluate(
         CalculationMode::InverseGap => gap_nm.is_some(),
     };
     let (status, reason) = match status {
-        Some(status) if status.has_number() && usable => (status, None),
-        Some(status) if status.has_number() => {
-            (CalculationStatus::Unsupported, Some("the method returned no finite positive result for this mode".to_owned()))
+        Some(status @ (CalculationStatus::Calculated | CalculationStatus::Qualified | CalculationStatus::External)) => {
+            if usable {
+                (status, None)
+            } else {
+                (CalculationStatus::Unsupported, Some("the method returned no finite positive result for this mode".to_owned()))
+            }
         }
         Some(CalculationStatus::Unsupported) => {
             (CalculationStatus::Unsupported, Some(unsupported_reason.unwrap_or_else(|| "the method gave no reason".to_owned())))
