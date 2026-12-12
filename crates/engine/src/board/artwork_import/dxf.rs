@@ -7,7 +7,7 @@
 
 use super::{
     Contour, FillRule, Finding, Parsed, ReadOptions, Shape,
-    curves::{self, Ellipse, P},
+    curves::{self, Ellipse, P, Traced},
 };
 use std::f64::consts::TAU;
 
@@ -231,7 +231,7 @@ impl Reader<'_> {
     }
 
     /// Trace one entity in drawing units, or say why it can't be imported. `None` draws nothing.
-    fn trace(&mut self, entity: &Entity<'_>, vertices: &[Entity<'_>]) -> Result<Option<Vec<(Vec<P>, bool)>>, String> {
+    fn trace(&mut self, entity: &Entity<'_>, vertices: &[Entity<'_>]) -> Result<Option<Traced>, String> {
         let malformed = |error: String| format!("malformed {} ({error})", entity.kind);
         // Object coordinate systems with a -Z extrusion mirror X; other planes aren't flat on the board.
         let (nx, ny, nz) = (

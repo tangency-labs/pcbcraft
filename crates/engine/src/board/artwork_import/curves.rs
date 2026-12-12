@@ -5,6 +5,8 @@
 
 /// A point in the artwork's own frame.
 pub(super) type P = [f64; 2];
+/// The contours traced from one element, each with whether it is closed.
+pub(super) type Traced = Vec<(Vec<P>, bool)>;
 
 /// The most straight pieces one curve becomes, however fine the tolerance. The import's point
 /// limits refuse artwork that needs more before it reaches the board.
@@ -133,8 +135,9 @@ fn de_boor(degree: usize, knots: &[f64], control: &[[f64; 3]], t: f64) -> P {
             let i = j + span - degree;
             let denominator = knots[i + degree + 1 - r] - knots[i];
             let alpha = if denominator == 0. { 0. } else { (t - knots[i]) / denominator };
-            for c in 0..3 {
-                d[j][c] = (1. - alpha) * d[j - 1][c] + alpha * d[j][c];
+            let before = d[j - 1];
+            for (value, before) in d[j].iter_mut().zip(before) {
+                *value = (1. - alpha) * before + alpha * *value;
             }
         }
     }

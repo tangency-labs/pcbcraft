@@ -7,7 +7,7 @@
 
 use super::{
     Contour, FillRule, Finding, Parsed, ReadOptions, Shape,
-    curves::{self, Ellipse, P},
+    curves::{self, Ellipse, P, Traced},
 };
 use std::f64::consts::TAU;
 
@@ -501,9 +501,6 @@ fn rotation(degrees: f64) -> Affine {
     Affine([cos, sin, -sin, cos, 0., 0.])
 }
 
-/// Traced subpaths in the output frame, each with whether it is closed.
-type Traced = Vec<(Vec<P>, bool)>;
-
 /// Trace SVG path data (all commands of the SVG 1.1 path grammar) through `ctm`.
 ///
 /// # Errors
@@ -732,7 +729,7 @@ fn line(node: roxmltree::Node<'_, '_>, ctm: Affine) -> Result<Traced, String> {
 /// A `<polyline>` or `<polygon>`. An odd trailing coordinate is ignored, as SVG specifies.
 fn poly(node: roxmltree::Node<'_, '_>, ctm: Affine, closed: bool) -> Result<Traced, String> {
     let values = numbers(node.attribute("points").unwrap_or_default())?;
-    let points: Vec<P> = values.chunks_exact(2).map(|pair| ctm.apply([pair[0], pair[1]])).collect();
+    let points: Vec<P> = values.as_chunks::<2>().0.iter().map(|&pair| ctm.apply(pair)).collect();
     if points.len() < 2 {
         return Ok(Vec::new());
     }
