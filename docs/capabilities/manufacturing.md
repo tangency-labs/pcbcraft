@@ -101,5 +101,6 @@ inspected and undone through the shared command set. Output Setup can generate a
 Gerber and drill package from unsaved settings or from a saved recipe. Run a saved recipe from
 **Manufacture › Fabrication**, from Output Setup, or by passing its UUID to
 `pcb.export_fabrication` as `recipe`. [Captured recipe runs](../design/multiboard-assembly-and-outputs.md#captured-fabrication-recipe-runs)
-identify the captured project and creation time in their Gerber headers. The
+identify the captured project and creation time in their Gerber headers and record
+provenance and DRC freshness (`clean`, `failed`, or `stale`) metadata. The
 Manufacturing reviewer recognizes packages with selected outputs and checks the files they include.

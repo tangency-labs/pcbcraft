@@ -185,10 +185,7 @@ pub fn show(ui: &Ui, id: Id, scope: &str, bar: &BarLayout, canvas: &str, selecti
                         for slot in &bar.overflow {
                             let (command, label, key) = describe(slot.id, sheet);
                             // The row's own disabled flag only stops clicks; the scope also fades it.
-                            let mut row = MenuItem::new(slot.id, label, slot.icon);
-                            row.command_label = false;
-                            row.publish_handle = false;
-                            let response = ui.add_enabled_ui(enabled(slot), |ui| row.show(ui)).inner;
+                            let response = ui.add_enabled_ui(enabled(slot), |ui| MenuItem::new(slot.id, label, slot.icon).show(ui)).inner;
                             // The row paints hover but not keyboard focus, so arrow keys outline it here.
                             if response.has_focus() {
                                 ui.painter().rect_stroke(

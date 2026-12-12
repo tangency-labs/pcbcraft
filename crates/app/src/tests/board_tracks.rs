@@ -9102,15 +9102,12 @@ fn circular_guide_canvas_routes_around_hole_and_undoes_once() {
     assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
 }
 
-/// Optional review captures are selected by the developer; ordinary regression runs do not render
-/// or write files. Rendering needs egui_kittest's wgpu test renderer, which does not build against
-/// the workspace's patched egui-wgpu, so asking for a capture fails plainly instead.
+/// Ordinary regression builds do not enable egui_kittest's wgpu renderer or write captures.
+/// Reject the optional capture request explicitly; screenshots need a dedicated renderer-enabled
+/// diagnostic harness, which is compatible with the v0.61.0 rendering dependencies.
 #[cfg(feature = "performance-harness")]
 fn capture_circular_guide(_h: &mut Harness<'_, PcbApp>, stage: &str) {
-    assert!(
-        std::env::var_os("PCBCRAFT_GUIDE_CAPTURE_DIR").is_none(),
-        "guide capture {stage} needs egui_kittest's wgpu renderer, which this workspace does not build"
-    );
+    assert!(std::env::var_os("PCBCRAFT_GUIDE_CAPTURE_DIR").is_none(), "guide capture {stage} needs a dedicated renderer-enabled diagnostic harness");
 }
 
 /// One real canvas project exercises both the circular perimeter and the internal hole.

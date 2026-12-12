@@ -211,3 +211,24 @@ fn candidates_without_a_category_are_refused() {
     let error = session.execute(COMPARE, &json!({"candidates":[plain("plain-a"),plain("plain-b")]})).unwrap_err();
     assert!(error.to_string().contains("category"), "{error}");
 }
+
+/// A field required only to be present passes with any value and stays unknown when missing,
+/// so an unrated capacitor is never suitable while a rating is required.
+#[test]
+fn a_presence_requirement_keeps_a_missing_rating_unknown() {
+    let mut session = session();
+    let capacitance = json!({CAPACITANCE: requirements()[CAPACITANCE].clone()});
+    let pair = json!([orderable("cap-50v"), orderable("cap-unrated")]);
+    let reply = session.execute(COMPARE, &json!({"candidates":pair,"requirements":capacitance,"present":[VOLTAGE]})).unwrap();
+    assert_eq!(reply["fields"][0]["results"], json!(["pass", "pass"]));
+    let voltage = &reply["fields"][1];
+    assert_eq!((&voltage["requirement"], &voltage["results"]), (&Value::Null, &json!(["pass", "unknown"])));
+    assert_eq!(reply["candidates"][1]["suitability"], "unknown");
+    let reply = session.execute(COMPARE, &json!({"candidates":pair,"present":[VOLTAGE]})).unwrap();
+    assert_eq!(
+        reply["candidates"].as_array().unwrap().iter().map(|c| c["suitability"].clone()).collect::<Vec<_>>(),
+        [json!("pass"), json!("unknown")]
+    );
+    let error = session.execute(COMPARE, &json!({"candidates":pair,"present":["pcbcraft:resistance"]})).unwrap_err();
+    assert!(error.to_string().contains("pcbcraft:resistance"), "{error}");
+}

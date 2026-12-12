@@ -184,7 +184,6 @@ pub fn documents(ui: &mut Ui, documents: &[(String, bool, String)], selected: Op
         actions.push(DocumentAction::Browse);
     }
     // Part documents are plain tabs: none of the kit's per-design views, layouts or tear-off.
-    let menu = [kit::Item::action("close", "Close", "")];
     let mut strip = TabStrip {
         tabs: documents.iter().map(|(name, dirty, place)| DocTab { name, list_name: name, dirty: *dirty, place, ..Default::default() }).collect(),
         selected: selected.unwrap_or(0),
@@ -193,7 +192,7 @@ pub fn documents(ui: &mut Ui, documents: &[(String, bool, String)], selected: Op
         title_bar: false,
         double_click_renames: false,
         rename: None,
-        menu: &menu,
+        menu: &[kit::Item::action("close", "Close", "")],
         close_name: "Close document",
         close_tip: "Close document",
         more_tip: "Open part documents",

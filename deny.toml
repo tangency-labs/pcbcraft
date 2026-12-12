@@ -37,12 +37,11 @@ allow = ["ECL-2.0"]
 crate = "webpki-root-certs"
 allow = ["CDLA-Permissive-2.0"]
 
-# Local official Tangency Labs migration, explicitly authorized by the task owner.
-# Keep the actual Brand licence distinct from PCBcraft's MIT/Apache code.
-# The external written-permission record is tracked in SolidCraft issue #14690.
+# Official Tangency Labs adoption is recorded in ATTRIBUTION.md. In v0.62.0,
+# UI code is MIT/Apache; only the look crate bundles restricted icon artwork.
 [[licenses.exceptions]]
 name = "solidcraft-look"
-version = "=0.60.2"
+version = "=0.62.0"
 allow = ["LicenseRef-SolidCraft-Brand"]
 
 [licenses.private]
