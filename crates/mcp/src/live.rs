@@ -1,13 +1,15 @@
 //! The live editor's MCP adapter. Document commands run on the editor's own session, sharing
 //! its undo history; window commands run through the editor's own handlers.
 
+use std::io;
+#[cfg(not(target_arch = "wasm32"))]
 use std::{
-    io,
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
 
+#[cfg(not(target_arch = "wasm32"))]
 use craft_control::loopback::{AUTH_LIMIT, Connection, Token};
 use pcbcraft_engine::{
     CommandError, Session,
@@ -18,23 +20,28 @@ use serde_json::{Value, json};
 
 use crate::{
     Failure,
-    backend::{
-        Backend, Catalog, api_metadata, call_session, call_session_timed, command_id, describe_engine_commands, execute_warnings,
-        headless_only_refusal, is_window_command, legacy_api_metadata,
-    },
+    backend::{api_metadata, call_session, command_id, describe_engine_commands, execute_warnings, headless_only_refusal, is_window_command},
+};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{
+    backend::{Backend, Catalog, call_session_timed, legacy_api_metadata},
     timing::{EditorTiming, PhaseDetails, TIMING_ENVELOPE_OVERHEAD, WIRE_TIMING_KEY, elapsed_ns},
 };
 
 /// Environment variable used by the desktop configuration and the MCP CLI.
 pub const TOKEN_ENV: &str = "PCBCRAFT_CONTROL_TOKEN";
 /// The longest reply wait [`Remote::with_wait`] allows.
+#[cfg(not(target_arch = "wasm32"))]
 pub const MAX_WAIT: Duration = Duration::from_secs(900);
 /// Bound credential file reads before parsing.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_CREDENTIAL_FILE: u64 = 4096;
 
+#[cfg(not(target_arch = "wasm32"))]
 const TIMEOUT: Duration = Duration::from_secs(5);
 const VERSIONED_EXECUTE: &str = "engine.execute_versioned";
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod setup_upload;
 
 /// Existing live JSON success-frame bound, including the result wrapper and excluding LF.
@@ -117,6 +124,7 @@ fn check_reply_size_within(result: &Value, max_bytes: usize, extra_overhead: usi
 }
 
 /// MCP backend for an explicitly selected local desktop editor.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct Remote {
     port: u16,
     token: Token,
@@ -128,6 +136,7 @@ pub struct Remote {
 }
 
 /// A discovered live catalog and the session scope it was read under.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 struct CachedCatalog {
     catalog: Arc<Catalog>,
@@ -136,11 +145,13 @@ struct CachedCatalog {
 
 /// The live bridge's catalog cache: at most one catalog, for one session scope, revalidated with
 /// the editor by `catalog_revision` before every use.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Default)]
 pub(crate) struct CatalogCache {
     entry: Option<CachedCatalog>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl CatalogCache {
     /// The catalog for `scope`. `discover` sends `engine.commands` with the given params and
     /// returns the editor's whole reply. A cached catalog read under the same scope is offered as
@@ -199,6 +210,7 @@ pub fn live_catalog(window_commands: Vec<Value>) -> Vec<Value> {
 
 /// Read discovery metadata beside an `engine.commands` result. An old endpoint keeps the
 /// previous metadata, so the bridge never promises version checks or warnings it cannot provide.
+#[cfg(not(target_arch = "wasm32"))]
 fn discovery_metadata(reply: &mut Value) -> Value {
     let metadata = reply["command_api"].take();
     if metadata["command_api_version"].as_u64().is_some_and(|version| version > 0) && metadata["capabilities"].is_array() {
@@ -208,6 +220,7 @@ fn discovery_metadata(reply: &mut Value) -> Value {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Remote {
     /// Validate the copied credential. Connections are opened only when tools make requests.
     pub fn new(port: u16, token: &str) -> Result<Self, String> {
@@ -392,17 +405,23 @@ impl Remote {
 }
 
 /// Bytes the `,"_timing":true` opt-in member adds to a serialized request object.
+#[cfg(not(target_arch = "wasm32"))]
 const TIMING_FLAG_BYTES: usize = b",\"_timing\":true".len();
 
 /// Bytes the editor's `"_timing":{...}` member added to a compact reply frame: its key, its
 /// value as re-encoded here and the separating comma when the reply has other members.
 /// Re-encoding a value decoded from compact serde_json output gives the same length, and never a
 /// longer one, so the stripped size is never underestimated.
+#[cfg(not(target_arch = "wasm32"))]
 fn timing_member_bytes(value: &Value, has_other_members: bool) -> usize {
     let value_bytes = serde_json::to_vec(value).map_or(0, |encoded| encoded.len());
     b"\"_timing\":".len().saturating_add(value_bytes).saturating_add(usize::from(has_other_members))
 }
 
+/// Read a credential file as UTF-8 text for the native credential loaders. At most
+/// [`MAX_CREDENTIAL_FILE`] bytes are read before parsing: a larger file is refused as too large,
+/// and an unreadable or non-UTF-8 file is refused with the I/O error and its path.
+#[cfg(not(target_arch = "wasm32"))]
 fn read_credential_file(path: &Path, kind: &str) -> Result<String, String> {
     use std::io::Read;
 
@@ -415,6 +434,7 @@ fn read_credential_file(path: &Path, kind: &str) -> Result<String, String> {
     Ok(text)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Backend for Remote {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
         self.request(method, params).map(|mut reply| reply["result"].take())
@@ -611,6 +631,7 @@ pub fn call_editor_with_package_commit(
 
 /// Like [`call_editor_with_package_commit`], recording editor-side dispatch checks, command
 /// execution, post-edit inspection and reply-size checks into `timing`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn call_editor_with_package_commit_timed(
     editor: &mut dyn Editor,
     request: &Value,
@@ -726,6 +747,9 @@ fn call_editor_with_commit_limit(
                 if pcbcraft_engine::is_document_preview(id, &params["params"]) && check_reply_size(&result).is_err() {
                     let what = match id {
                         pcbcraft_engine::SET_SYMBOL_FIELDS => "symbol-field",
+                        pcbcraft_engine::sheet_graphics::ADD | pcbcraft_engine::sheet_graphics::SET | pcbcraft_engine::sheet_graphics::DELETE => {
+                            "sheet-drawing"
+                        }
                         _ if id.starts_with("schematic.") && id.contains("bus") => "bus",
                         _ => "net-label",
                     };
@@ -753,6 +777,7 @@ fn call_editor_with_commit_limit(
 }
 
 /// Timed counterpart to [`call_editor_with_commit_limit`] used only when live timing is active.
+#[cfg(not(target_arch = "wasm32"))]
 fn call_editor_with_commit_limit_timed(
     editor: &mut dyn Editor,
     request: &Value,
@@ -1193,6 +1218,21 @@ mod reply_size_tests {
         assert_eq!(reply["definition"]["units"][0]["pins"][0]["orientation"], "down");
         assert!(Arc::ptr_eq(&snapshot, &editor.0.snapshot().unwrap()));
         assert_eq!(editor.0.revision(), revision);
+    }
+
+    /// The live catalog and execute path expose the same authored setup edit as the desktop.
+    #[test]
+    fn live_editor_discovers_and_sets_simulation_setup() {
+        let mut editor = TestEditor(Session::default());
+        editor.0.apply("project.new", &json!({})).unwrap();
+        let command = pcbcraft_engine::simulation_setup::SET_SETUP;
+        let catalog = call_editor(&mut editor, &json!({"method":"engine.commands"})).unwrap();
+        assert!(catalog.as_array().unwrap().iter().any(|entry| entry["id"] == command));
+        let sheet = editor.0.project().unwrap().sheet_target().id();
+        let request = json!({"method":"engine.execute","params":{"command":command,"inspect":false,
+            "params":{"sheet":sheet,"configuration":{"playback_speed":2.0},"expected_revision":editor.0.revision()}}});
+        call_editor(&mut editor, &request).unwrap();
+        assert_eq!(editor.0.project().unwrap().simulation_setup().unwrap().playback_speed, 2.0);
     }
 
     /// Match the actual frame reader's success-wrapper budget, accepting the last JSON byte

@@ -601,4 +601,14 @@ fn simulation_sources_and_embedded_models_save_and_reopen_together() {
     assert_eq!(unpacked.documents, native);
     assert_eq!(simulation_sources(&unpacked.project), vec![settings]);
     assert_eq!(encode_packed(unpacked.project).unwrap(), packed);
+    session
+        .apply(crate::net_labels::ADD, &json!({"name":"${PROJECTNAME}","style":"local","x_nm":0,"y_nm":0,"expected_revision":session.revision()}))
+        .unwrap();
+    let with_expression = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(document_format(&with_expression[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/73"));
+    let reopened = decode_documents(&with_expression).unwrap();
+    assert_eq!(reopened.asset_payload(&asset(BODY)), Some(BODY));
+    assert_eq!(simulation_sources(&reopened), vec![settings]);
+    assert_eq!(reopened.net_labels()[0].name, "${PROJECTNAME}");
+    assert_eq!(encode_documents(reopened).unwrap(), with_expression);
 }

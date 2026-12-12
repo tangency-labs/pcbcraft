@@ -366,7 +366,7 @@ impl Camera {
         let zones = board.zones().iter().filter(|zone| selection.zones.contains(&zone.id)).flat_map(|zone| zone.points.iter().copied());
         let drawings = board.drawings_for_ids(&selection.drawings).into_iter().flat_map(|drawing| {
             let half = (drawing.stroke_nm.unwrap_or(0) + 1) / 2;
-            drawing_extent(drawing).flat_map(move |point| extents(point, half))
+            drawing_extent(board.resolved_drawing(&drawing).into_owned()).flat_map(move |point| extents(point, half))
         });
         footprints
             .chain(tracks)
@@ -434,7 +434,7 @@ impl Camera {
             }
             for drawing in board.drawings_for_ids(&ids) {
                 let half = (drawing.stroke_nm.unwrap_or(0) + 1) / 2;
-                for point in drawing_extent(drawing) {
+                for point in drawing_extent(board.resolved_drawing(&drawing).into_owned()) {
                     for corner in extents(point, half) {
                         include(corner);
                     }
@@ -467,7 +467,7 @@ impl Camera {
     }
 
     /// Canvas-relative bounds of the selected symbols, wire paths, named-net anchors, no-connect
-    /// markers and text notes at the current zoom. Nothing for an empty selection or stale IDs.
+    /// markers, text notes and drawings at the current zoom. Nothing for an empty selection or stale IDs.
     /// Label names need a painter to measure, so callers that frame them add those bounds.
     pub(crate) fn selection_bounds(&self, project: &Project, selection: &Selection) -> Rect {
         let mut bounds = Rect::NOTHING;
@@ -490,7 +490,17 @@ impl Camera {
         for label in project.net_labels().iter().filter(|label| selection.net_labels.contains(&label.object_id())) {
             bounds = bounds.union(Rect::from_pos(self.screen(label.at, rect)));
         }
-        for [min, max] in project.texts().iter().filter(|text| selection.texts.contains(&text.object_id())).map(crate::sheet_text::extent) {
+        for [min, max] in project
+            .texts()
+            .iter()
+            .filter(|text| selection.texts.contains(&text.object_id()))
+            .map(|text| crate::sheet_text::extent(&text.resolved(project)))
+        {
+            bounds = bounds.union(Rect::from_two_pos(self.screen(min, rect), self.screen(max, rect)));
+        }
+        for [min, max] in
+            project.graphics().iter().filter(|graphic| selection.graphics.contains(&graphic.object_id())).map(|graphic| graphic.extent())
+        {
             bounds = bounds.union(Rect::from_two_pos(self.screen(min, rect), self.screen(max, rect)));
         }
         bounds
@@ -774,7 +784,7 @@ impl Camera {
                 .flat_map(board_extent)
                 .chain(project.drawings().into_iter().flat_map(|drawing| {
                     let half = if drawing.text.is_some() { (drawing.stroke_nm.unwrap_or(0) + 1) / 2 } else { 0 };
-                    drawing_extent(drawing).flat_map(move |point| extents(point, half))
+                    drawing_extent(project.resolved_drawing(&drawing).into_owned()).flat_map(move |point| extents(point, half))
                 }))
                 .chain(project.zones().iter().flat_map(|zone| zone.points.iter().copied()))
                 .chain(copper)
@@ -1006,7 +1016,7 @@ impl Camera {
         }
     }
 
-    /// Center the sheet's paper together with symbol, wire and text-note bounds, including free
+    /// Center the sheet's paper together with symbol, wire, text-note and drawing bounds, including free
     /// routes and a margin for labels, in the part of the canvas left uncovered by all visible
     /// floating cards.
     /// Drawing that lies off the paper stays in view too.
@@ -1039,9 +1049,14 @@ impl Camera {
         ) {
             bounds = bounds.union(Rect::from_pos((self.screen(point, rect) - rect.center()).to_pos2()).expand(theme::SCHEMATIC_FIT_MARGIN));
         }
-        for [min, max] in project.texts().iter().map(crate::sheet_text::extent) {
-            let lettering = Rect::from_two_pos(self.screen(min, rect), self.screen(max, rect)).translate(-rect.center().to_vec2());
-            bounds = bounds.union(lettering.expand(theme::SCHEMATIC_FIT_MARGIN));
+        for [min, max] in project
+            .texts()
+            .iter()
+            .map(|text| crate::sheet_text::extent(&text.resolved(project)))
+            .chain(project.graphics().iter().map(|graphic| graphic.extent()))
+        {
+            let drawn = Rect::from_two_pos(self.screen(min, rect), self.screen(max, rect)).translate(-rect.center().to_vec2());
+            bounds = bounds.union(drawn.expand(theme::SCHEMATIC_FIT_MARGIN));
         }
         self.fit_bounds(bounds, rect, 1.0);
     }
