@@ -969,7 +969,7 @@ fn erc_dialog_current_state_lists_the_session_report() {
     assert_eq!(report.revision, revision);
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
-    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins"));
+    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels"));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
     for pin in ["2", "3", "4", "1"] {
@@ -1070,8 +1070,9 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "reading never reruns");
     let check = &read["erc_report"]["rules"][0]["result"]["no_connect_check"];
-    h.get_by_label(&format!("Revision {} · {}", read["revision"], erc::NO_CONNECT.title));
-    h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], check["total_findings"]));
+    let titles = read["erc_report"]["rules"].as_array().unwrap().iter().map(|rule| rule["title"].as_str().unwrap()).collect::<Vec<_>>().join(" · ");
+    h.get_by_label(&format!("Revision {} · {titles}", read["revision"]));
+    h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], read["erc_report"]["total_findings"]));
     let findings = check["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 3);
     for (finding, pin) in findings.iter().zip(["2", "3", "4"]) {
@@ -1306,4 +1307,38 @@ fn erc_dialog_truncated_finding_label_shows_full_text_on_hover() {
     h.hover_at(row_label.center());
     h.run_steps(3);
     assert_eq!(painted_full(&h), 1, "hovering the truncated finding label shows the full summary tooltip");
+}
+
+/// Unmatched hierarchical label findings appear in the ERC dialog with Show navigation and no
+/// Remove marker action, opening the sheet that owns the label, and clear once placed on a parent.
+#[test]
+fn erc_dialog_lists_hierarchy_pairing_findings_and_navigates() {
+    use pcbcraft_engine::{
+        hierarchy::{ADD_LABEL, PLACE_SHEET},
+        sheets::CREATE_SHEET,
+    };
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let main = app.session.project().unwrap().sheet_target();
+    app.run(CREATE_SHEET, &json!({"name": "Sub", "expected_revision": app.session.revision()}));
+    let sub = app.session.project().unwrap().sheets().find(|sheet| sheet.name == "Sub").unwrap().target;
+    app.run(ADD_LABEL, &json!({"sheet": sub.id(), "name": "CLK", "direction": "input", "x_nm": 5_080_000, "y_nm": 2_540_000, "expected_revision": app.session.revision()}));
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 1");
+    h.get_by_label("CLK (Sub) · Hierarchical label has no parent sheet placement");
+    assert!(h.query_by_label("Remove marker").is_none());
+    click(&mut h, "Show CLK (Sub)");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.target(), Some(crate::editor_view::DocumentTarget::Sheet(sub)));
+
+    let revision = h.state().session.revision();
+    h.state_mut().run(PLACE_SHEET, &json!({"sheet": main.id(), "child": sub.id(), "x_nm": 10_160_000, "y_nm": 0, "expected_revision": revision}));
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 0");
+    h.get_by_label("No problems found.");
 }

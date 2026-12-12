@@ -235,7 +235,7 @@ fn unnamed_bus_is_one_warning() {
     assert_eq!(report.findings.iter().map(|f| (f.rule, f.severity)).collect::<Vec<_>>(), [("bus_unnamed", "warning")]);
     let erc = erc::run(s.project().unwrap(), s.revision());
     assert_eq!(erc.bus().unwrap().total_findings, 1);
-    assert_eq!(erc.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ["no_connect", "bus"]);
+    assert_eq!(erc.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ["no_connect", "bus", "hierarchy_pairing"]);
 }
 
 /// Entries off the bus, on two unjoined buses, with nothing at the wire end, on an unnamed

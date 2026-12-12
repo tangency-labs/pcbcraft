@@ -227,14 +227,22 @@ project data, revision or undo history. A successful run returns `revision`,
 The `erc_report` object contains `project`, the `revision` it ran on,
 `total_findings` and a `rules` array. Each entry has a stable `rule` id,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
-The rules are `no_connect`, whose `result.no_connect_check` matches what
-`schematic.check_no_connects` returns under that key, then `bus`, whose
-`result.bus_check` lists bus and bus entry findings with `key`, `rule`,
-`severity`, `sheet`, `object` and `at`. A finding also has `names` when it has
-any: the bus label IDs for `bus_label_conflict`, otherwise the net or member
-names involved (see
-[bus wires and entries](../schematic/net-labels.md#bus-wires-and-entries)). Two runs on one
-revision return identical bytes.
+The rules, in this order, are:
+
+- `no_connect`: `result.no_connect_check` matches what `schematic.check_no_connects`
+  returns under that key.
+- `bus`: `result.bus_check` lists bus and bus entry findings with `key`, `rule`,
+  `severity`, `sheet`, `object` and `at`. A finding also has `names` when it has
+  any: the bus label IDs for `bus_label_conflict`, otherwise the net or member
+  names involved (see
+  [bus wires and entries](../schematic/net-labels.md#bus-wires-and-entries)).
+- `hierarchy_pairing`: `result.hierarchy_pairing` contains
+  `unmatched_hierarchical_label` errors for hierarchical labels on sheets without a
+  parent sheet-symbol placement. Findings name the label and give its sheet path and
+  position. The result includes at most 256 detailed findings, with the exact
+  `total_findings` and a `truncated` flag.
+
+Two runs on one revision return identical bytes.
 
 `schematic.erc_report` reads the cached report without running anything.
 Before the first run it returns `status: "not_run"`. After an edit, Undo or
