@@ -356,8 +356,10 @@ lists every pin of every unit in one table: unit (for multi-unit symbols), numbe
 name, electrical type, style, orientation, length, X and Y, with lengths and
 coordinates in millimetres. The header shows the pin count, the number range and
 numbers that repeat within one unit; a number shown in several units is one shared
-terminal, not a duplicate. A click on a value edits it in place with the field or
-dropdown of the Properties panel. Headers sort the rows, **Unit** narrows them, the
+terminal, not a duplicate. The table uses the shared toolkit's compact rows, so a
+large symbol shows more pins at once than the regular library tables. A click on a
+value edits it in place with the toolkit's table cell editor or the dropdown of the
+Properties panel. Headers sort the rows, **Unit** narrows them, the
 **Add pin** row adds a pin that continues the unit's last pin and edits its first
 cell, and each row's bin deletes it. An added pin whose number another unit already shows joins that terminal
 and takes its name and type. A sorted table stays sorted when a pin is added or an
