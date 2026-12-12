@@ -264,10 +264,17 @@ fn builtin_switches_are_independent_reversible_and_keep_pinned_projects() {
     assert_eq!(session.revision(), revision);
     assert_eq!(crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap(), before);
     session.set_builtin_library_enabled("power", false).unwrap();
+    assert!(session.libraries().latest_symbol("simulation", "voltage-source").is_some());
+    session.set_builtin_library_enabled("simulation", false).unwrap();
     assert!(session.libraries().search("", None).is_empty());
     session.set_builtin_library_enabled("basic-components", true).unwrap();
     assert!(session.libraries().latest_symbol("basic-components", "resistor").is_some());
     assert!(session.libraries().latest_symbol("power", "gnd").is_none());
+    assert!(session.libraries().latest_symbol("simulation", "voltage-source").is_none());
+    session.set_builtin_library_enabled("simulation", true).unwrap();
+    assert!(session.libraries().latest_symbol("simulation", "voltage-source").is_some());
+    assert_eq!(session.revision(), revision);
+    assert_eq!(crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap(), before);
 }
 
 /// A canonical 3D model record for the `local-demo` source used by these tests.

@@ -920,7 +920,6 @@ impl PcbApp {
         }
         self.views.sync(&self.session);
         self.message = None;
-        self.select(Selection::default());
         self.views.active.schematic.wire_draft = schematic_canvas::Draft::default();
         self.views.active.schematic.tool = Some(Tool::Wire { revision: self.session.revision(), start: None });
     }

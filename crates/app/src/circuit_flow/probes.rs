@@ -302,6 +302,7 @@ impl Flow {
         capture
     }
 
+    /// Advance the armed probe gesture for a valid target or stop it if the target is incompatible.
     fn place_probe(&mut self, target: Anchor) {
         let Some(tool) = self.probe_tool.take() else { return };
         let next = match tool {
@@ -338,7 +339,7 @@ impl Flow {
                     Tool::Differential(Some(positive)) => {
                         Some(Tool::Label(Probe { anchor: positive.anchor(), reading: Reading::Differential(positive, point), label_at: None }))
                     }
-                    _ => unreachable!(),
+                    _ => None,
                 }
             }
         };

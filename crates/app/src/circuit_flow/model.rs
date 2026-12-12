@@ -19,6 +19,9 @@ use pcbcraft_simulation::{
 
 use super::Setup;
 
+/// Signed contributions of solved terminal currents to a wire's current.
+type CurrentWeights = Vec<(Arc<TerminalRef>, f64)>;
+
 /// Samples on a shared axis plus the schematic IDs used to display them.
 #[derive(Debug)]
 pub(super) struct Run {
@@ -40,7 +43,7 @@ pub(super) struct Run {
 pub(super) struct WireResult {
     pub net: usize,
     // Signed contribution of each terminal current along this wire.
-    current_weights: Option<Vec<(Arc<TerminalRef>, f64)>>,
+    current_weights: Option<CurrentWeights>,
     estimated: bool,
 }
 
@@ -248,7 +251,7 @@ pub(super) fn solve(project: &Project, setup: &Setup) -> Result<Run, String> {
     if sources.is_empty() {
         return Err("Place a simulation source or include an existing source in simulation.".into());
     }
-    let (directive, sweep_source) = setup.from_schematic(project, &sources)?;
+    let (directive, sweep_source) = setup.resolve_directive(project, &sources)?;
     let drives: Vec<_> = sources
         .iter()
         .map(|source| Drive {
@@ -363,7 +366,7 @@ fn estimate_loop(
     endpoints: &BTreeSet<WireEndpoint>,
     terminal: impl Fn(WireEndpoint) -> Option<(Arc<TerminalRef>, f64)>,
     budget: &mut usize,
-) -> Option<BTreeMap<u64, Vec<(Arc<TerminalRef>, f64)>>> {
+) -> Option<BTreeMap<u64, CurrentWeights>> {
     let nodes: BTreeMap<_, _> = endpoints.iter().copied().enumerate().map(|(index, endpoint)| (endpoint, index)).collect();
     let inputs: Vec<_> = nodes.iter().filter_map(|(&endpoint, &node)| Some((node, terminal(endpoint)?))).collect();
     let (ordinals, edges): (Vec<_>, Vec<_>) = project
