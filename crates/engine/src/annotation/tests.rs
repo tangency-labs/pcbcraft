@@ -88,8 +88,8 @@ fn annotation_preview_fills_gaps_without_editing() {
     assert!(Arc::ptr_eq(&before_rename, &session.snapshot().unwrap()));
 }
 
-/// Native projects refuse duplicate references. Exercise the planner defensively by passing
-/// command-created parts with one duplicated reference, without constructing an invalid file.
+/// Editor commands refuse duplicate references, so this passes the planner command-created
+/// parts with one duplicated reference instead of opening a merged file that carries one.
 #[test]
 fn annotation_preview_reports_duplicates_across_scope_without_repairing_them() {
     let mut session = Session::default();

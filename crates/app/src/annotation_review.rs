@@ -617,7 +617,7 @@ mod tests {
         (output, lookups)
     }
 
-    /// Native files and the editor refuse duplicates, so the report is checked from a reply:
+    /// Editor commands refuse duplicates, so the report is checked from a reply:
     /// every claimant's sheet is named and every error kind counts against Apply.
     #[test]
     fn duplicate_start_collision_and_exhausted_rows_are_reported_as_errors() {
