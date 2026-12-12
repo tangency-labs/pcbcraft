@@ -13,11 +13,11 @@ segments meet becomes an arc of that radius, in one undo step. If any
 selected track or via is locked, the field is read-only. A refused radius
 leaves the board unchanged, and the status names the corner.
 
-Rounding adds arcs to the board. Until arcs can be picked and edited on the
-canvas ([#779](https://github.com/tangency-labs/pcbcraft/issues/779)), a
-board with arcs is view-only there. Straight-copper edits such as
-`pcb.add_tracks`, `pcb.move_tracks` and route planning also refuse it. Undo
-removes the arcs again.
+Rounding adds arcs to the board. Straight tracks and vias beside them can
+still be edited, but footprints can't be moved on a board with arcs yet.
+Selecting and editing the arcs themselves on the canvas is
+[#779](https://github.com/tangency-labs/pcbcraft/issues/779). Undo removes
+the arcs again.
 
 ## Command
 
