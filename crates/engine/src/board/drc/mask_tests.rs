@@ -1,10 +1,11 @@
 //! Optional minimum solder mask sliver (#1217): strips between same-face openings, overlap and
 //! touch exclusions, separate faces, parity with the resumable job and the mask Gerber, and
-//! unchanged reports and bytes while unset.
+//! unchanged reports and bytes while unset. Silkscreen clearance measures the same openings,
+//! open via faces included (#1219).
 use super::*;
 use crate::board::{rules::Values, track::tests::view};
 use crate::persistence::{decode_documents, encode_documents};
-use crate::{ADD_VIA, INITIALIZE_BOARD_SETUP, SET_RULES, SET_VIA_PROTECTION, kicad_import};
+use crate::{ADD_DRAWING, ADD_VIA, INITIALIZE_BOARD_SETUP, SET_RULES, SET_VIA_PROTECTION, kicad_import};
 use serde_json::json;
 
 const MM: i64 = 1_000_000;
@@ -263,6 +264,65 @@ fn saved_mask_rule_round_trips_and_unset_keeps_bytes() {
     }
 }
 
+/// Draw a short 0.1 mm legend stroke on one face, 0.4 mm right of the via at 10 mm, 10 mm,
+/// and return the drawing ID. Its edge is 0.05 mm from a 0.6 mm via opening.
+fn legend_beside_via(s: &mut Session, side: crate::board::setup::Side) -> String {
+    let layer = view(s)
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Silkscreen && layer.side == Some(side))
+        .unwrap()
+        .id;
+    let points = [json!({"x_nm":10 * MM + 400_000,"y_nm":10 * MM - 100_000}), json!({"x_nm":10 * MM + 400_000,"y_nm":10 * MM + 100_000})];
+    s.apply(ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":false,"stroke_nm":100_000,"expected_revision":s.revision()})).unwrap();
+    view(s).drawings().iter().find(|drawing| drawing.layer == layer).unwrap().id.to_string()
+}
+
+/// Legend beside a via is checked against the opening the mask Gerber plots for it (#1219):
+/// none while the via is covered or tented, both faces when open, and only the uncovered
+/// face of a one-sided tent. Each finding names the via and the legend, and the resumable
+/// job reports the same.
+#[test]
+fn silkscreen_clearance_includes_open_via_faces() {
+    use crate::board::setup::Side;
+    let mut s = two_layers();
+    let via = via(&mut s, 10 * MM, 10 * MM);
+    let front = legend_beside_via(&mut s, Side::Front);
+    let back = legend_beside_via(&mut s, Side::Back);
+    let silk = |s: &Session| {
+        let report = s.check_design(&json!({})).unwrap();
+        assert!(findings(&report, "silkscreen_unavailable").is_empty(), "{report:#}");
+        findings(&report, "silkscreen_clearance")
+            .into_iter()
+            .map(|finding| (finding["message"].as_str().unwrap().to_string(), finding["items"].clone()))
+            .collect::<Vec<_>>()
+    };
+    let named = |legend: &str| {
+        let mut items = vec![via.clone(), legend.to_string()];
+        items.sort();
+        json!(items)
+    };
+    let front_finding = ("Front silkscreen to solder-mask opening: 0.050 mm, required 0.250 mm".to_string(), named(&front));
+    let back_finding = ("Back silkscreen to solder-mask opening: 0.050 mm, required 0.250 mm".to_string(), named(&back));
+    assert!(silk(&s).is_empty(), "a via of unspecified protection is covered by mask");
+
+    open_vias(&mut s);
+    let found = silk(&s);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found.contains(&front_finding) && found.contains(&back_finding), "{found:?}");
+    assert_job_matches(&s, &json!({}));
+
+    protect(&mut s, &[&via], "tented_top");
+    assert_eq!(silk(&s), vec![back_finding], "only the uncovered back face is open");
+    protect(&mut s, &[&via], "tented_bottom");
+    assert_eq!(silk(&s), vec![front_finding], "only the uncovered front face is open");
+    assert_job_matches(&s, &json!({}));
+    for covered in ["tented", "plugged"] {
+        protect(&mut s, &[&via], covered);
+        assert!(silk(&s).is_empty(), "a {covered} via plots no opening");
+    }
+}
+
 /// A board whose pad overrides were all reset keeps format 60. The mask rule's format records
 /// that, so clearing the rule after a reopen restores the format-60 bytes.
 #[test]
@@ -297,10 +357,10 @@ fn opening(owner: usize, contour: Contour) -> silkscreen::Shape {
     silkscreen::Shape { item: std::sync::Arc::from(format!("opening-{owner}")), owner, contour }
 }
 
-/// A sliver pass over front openings of a board without vias.
-fn sliver_check(s: &Session, front: Vec<silkscreen::Shape>, limit_nm: i64) -> mask::SliverCheck {
+/// A sliver pass over the given front openings.
+fn sliver_check(front: Vec<silkscreen::Shape>, limit_nm: i64) -> mask::SliverCheck {
     let openings = silkscreen::Openings { faces: [front, Vec::new()], incomplete: Vec::new() };
-    mask::SliverCheck::new(view(s), openings, &crate::board::rules::SolderMask { min_mask_sliver_nm: Some(limit_nm) })
+    mask::SliverCheck::new(openings, &crate::board::rules::SolderMask { min_mask_sliver_nm: Some(limit_nm) })
 }
 
 /// Finish a pass in steps of `budget` and return its listed findings in canonical order.
@@ -315,7 +375,6 @@ fn finish(mut check: mask::SliverCheck, budget: usize) -> Vec<Violation> {
 #[test]
 fn strips_beside_analytic_openings_are_probed_between_the_measured_boundaries() {
     use crate::board::arc::{ArcTrack, Direction};
-    let s = two_layers();
     let at = |x_nm, y_nm| Point { x_nm, y_nm };
     let land = pcbcraft_geometry::planar::Regions::chamfered_rectangle([4 * MM, 2 * MM], 0, 250_000, [true; 4]).unwrap();
     let chamfered = Contour::from_regions(std::sync::Arc::new(land.place_profile([10 * MM, 10 * MM]).unwrap()), at(10 * MM, 10 * MM));
@@ -339,14 +398,14 @@ fn strips_beside_analytic_openings_are_probed_between_the_measured_boundaries() 
             front
         };
         for cover in [None, Some(cover)] {
-            let found = finish(sliver_check(&s, front(cover), 100_000), 1);
+            let found = finish(sliver_check(front(cover), 100_000), 1);
             assert_eq!(found.len(), 1, "{cover:?}: {found:?}");
             assert_eq!(found[0].kind, Kind::MaskSliver);
             assert_eq!(found[0].at, at(strip_x, 10 * MM));
             assert_eq!(found[0].items, ["opening-1", "opening-2"]);
             assert_eq!(found[0].message, "Front solder mask sliver 0.050 mm is below the 0.100 mm rule");
         }
-        assert!(finish(sliver_check(&s, front(Some(at(strip_x, 10 * MM))), 100_000), 1).is_empty(), "the strip itself is open");
+        assert!(finish(sliver_check(front(Some(at(strip_x, 10 * MM))), 100_000), 1).is_empty(), "the strip itself is open");
     }
 }
 
@@ -355,7 +414,6 @@ fn strips_beside_analytic_openings_are_probed_between_the_measured_boundaries() 
 #[test]
 fn an_arc_opening_over_the_strip_covers_it() {
     use crate::board::arc::{ArcTrack, Direction};
-    let s = two_layers();
     let at = |x_nm, y_nm| Point { x_nm, y_nm };
     let sweep = |y_nm: i64| {
         Contour::circular(&ArcTrack {
@@ -372,7 +430,7 @@ fn an_arc_opening_over_the_strip_covers_it() {
     let front = |arc: Option<Contour>| {
         let mut front = vec![disk(1, 10 * MM, 10 * MM, 300_000.), disk(2, 10_650_000, 10 * MM, 300_000.)];
         front.extend(arc.map(|arc| opening(3, arc)));
-        finish(sliver_check(&s, front, 100_000), 1)
+        finish(sliver_check(front, 100_000), 1)
     };
     let between = |found: &[Violation]| found.iter().any(|finding| finding.items == ["opening-1", "opening-2"]);
     assert!(between(&front(None)), "the strip is reported without the arc");
@@ -387,9 +445,8 @@ fn an_arc_opening_over_the_strip_covers_it() {
 /// findings.
 #[test]
 fn sliver_reporting_is_bounded_per_step_and_holds_one_object() {
-    let s = two_layers();
     let grid = || (0..36).map(|index| disk(index + 1, (index as i64 % 6) * MM, (index as i64 / 6) * MM, 300_000.)).collect::<Vec<_>>();
-    let mut check = sliver_check(&s, grid(), 50 * MM);
+    let mut check = sliver_check(grid(), 50 * MM);
     let mut found = Findings::new(Page::default());
     let (mut steps, mut held) = (0, 0);
     loop {
@@ -409,7 +466,7 @@ fn sliver_reporting_is_bounded_per_step_and_holds_one_object() {
     assert_eq!(check.held(), 0);
     let stepped: Vec<_> = found.listed.into_values().collect();
     for budget in [7, 4096] {
-        assert_eq!(json!(finish(sliver_check(&s, grid(), 50 * MM), budget)), json!(stepped), "budget={budget}");
+        assert_eq!(json!(finish(sliver_check(grid(), 50 * MM), budget)), json!(stepped), "budget={budget}");
     }
 }
 
@@ -417,8 +474,7 @@ fn sliver_reporting_is_bounded_per_step_and_holds_one_object() {
 /// a whole nanometre is a strip.
 #[test]
 fn gaps_below_one_nanometre_count_as_touching() {
-    let s = two_layers();
     let pair = |distance| vec![disk(1, 0, 0, 300_000.), disk(2, distance, 0, 300_000.5)];
-    assert!(finish(sliver_check(&s, pair(600_001), 100_000), 1).is_empty());
-    assert_eq!(finish(sliver_check(&s, pair(600_002), 100_000), 1).len(), 1);
+    assert!(finish(sliver_check(pair(600_001), 100_000), 1).is_empty());
+    assert_eq!(finish(sliver_check(pair(600_002), 100_000), 1).len(), 1);
 }

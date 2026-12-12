@@ -2886,7 +2886,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: parameters::SET,
         title: "Set Parameter",
-        summary: "Set, rename or remove a project or sheet parameter that texts show as @project.Name or @sheet.Name. Null removes; a removed standard sheet parameter returns to its default. Undoable.",
+        summary: "Set, rename or remove a project or sheet parameter that texts show as @project.Name, @sheet.Name or ${name}. Null removes; a removed standard sheet parameter returns to its default. Undoable.",
         params: &[parameters::SCOPE, parameters::SHEET, parameters::NAME, parameters::VALUE, parameters::RENAME, EXPECTED_REVISION],
     },
     Command {
@@ -2898,7 +2898,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: parameters::RESOLVE,
         title: "Resolve Parameters",
-        summary: "Resolve @project, @sheet and @instance references in a text as the given sheet shows it; unknown ones stay as typed and are listed.",
+        summary: "Resolve @project, @sheet, @instance and ${variable} references in a text as the given sheet shows it; unknown ones stay as typed and are listed.",
         params: &[parameters::TEXT, parameters::SHEET],
     },
     Command {
@@ -6307,10 +6307,16 @@ impl Project {
             value["effective_fields"] = json!(
                 self.component(symbol)
                     .map(|part| {
-                        schematic::fields::drawn(symbol, &symbol.display_reference(part.reference()), &part.display_value(), &part.metadata)
-                            .iter()
-                            .map(|field| field.inspect(symbol.position))
-                            .collect::<Vec<_>>()
+                        schematic::fields::drawn_resolved(
+                            self,
+                            symbol,
+                            &symbol.display_reference(part.reference()),
+                            &part.display_value(),
+                            &part.metadata,
+                        )
+                        .iter()
+                        .map(|field| field.inspect(symbol.position))
+                        .collect::<Vec<_>>()
                     })
                     .unwrap_or_default()
             );
@@ -6323,10 +6329,26 @@ impl Project {
     }
 
     /// Copy this snapshot under another name, for a save that names the project after its file.
-    /// The name is trimmed and checked like `project.rename`'s; an invalid one is an error and
-    /// the copy shares every other collection with this snapshot.
+    /// Uses the same validation as `project.rename` and reconciles nets if electrical
+    /// name substitution changes.
     pub fn renamed(&self, name: &str) -> Result<Self, CommandError> {
-        Ok(Self { name: name_param(&json!({"name": name}))?, ..self.clone() })
+        self.with_checked_name(name_param(&json!({"name": name}))?, 0)
+    }
+
+    /// Retain connectivity and relation caches when electrical names stay equal. A name
+    /// change that affects a net must pass the same final board checks as other edits.
+    fn with_checked_name(&self, name: String, revision: u64) -> Result<Self, CommandError> {
+        let mut next = Self { name, ..self.clone() };
+        if self.name != next.name && self.electrical_names_change(&next) {
+            next.named_graph = Arc::default();
+            for sheet in Arc::make_mut(&mut next.sheets) {
+                sheet.connectivity = Arc::default();
+            }
+            next.reconcile_nets(Some(self))?;
+            Session::finalize_relations(Some(self), &mut next, revision, &board::relations::RelationInput::default(), false)?
+                .require_no_decisions()?;
+        }
+        Ok(next)
     }
 
     /// Whether two snapshots share terminal groups and readable pin/net presentation.
@@ -6608,8 +6630,9 @@ impl Session {
         self.erc = None;
     }
 
-    /// Adopt the name, storage layout and occurrence IDs of a completed save without an electrical
-    /// edit or changing the revision. New names apply only to snapshots still bearing the
+    /// Adopt the name, storage layout and occurrence IDs of a completed save without changing
+    /// the revision. Discard retained ERC if adoption changes current electrical names.
+    /// New names apply only to snapshots still bearing the
     /// captured name. Storage adoption remains across Undo, preserves each snapshot's board
     /// identity/absence and retains a later root/folder choice made since the save began.
     /// Later created sheets retain their inspected compatibility IDs through occurrence adoption.
@@ -6620,6 +6643,7 @@ impl Session {
         if !saved.same_document(original) {
             return false;
         }
+        let erc_source = self.erc.as_ref().and_then(|_| self.snapshot());
         let mut changed = false;
         for slot in std::iter::once(&mut self.project).chain(self.undo.iter_mut().chain(self.redo.iter_mut()).filter_map(HistoryEntry::project_mut)) {
             let Some(project) = slot.as_mut() else { continue };
@@ -6635,8 +6659,10 @@ impl Session {
             }
             let mut next = Project::clone(project);
             let occurrences_adopted = next.adopt_occurrence_metadata(saved);
-            if project.name == original.name {
-                next.name = saved.name.clone();
+            if project.name == original.name
+                && let Ok(renamed) = next.with_checked_name(saved.name.clone(), self.revision)
+            {
+                next = renamed;
             }
             if let Some(saved_layout) = &saved.layout {
                 if next.layout.is_none() {
@@ -6667,6 +6693,13 @@ impl Session {
             }
         }
         if changed {
+            if erc_source
+                .as_ref()
+                .zip(self.project.as_ref())
+                .is_some_and(|(before, after)| !Arc::ptr_eq(before, after) && before.electrical_names_change(after))
+            {
+                self.erc = None;
+            }
             self.update_plan = None;
             if self.board_setup_preview().is_none() {
                 self.setup_preview = None;
@@ -8295,13 +8328,10 @@ impl Session {
                 self.erc = None;
             }
             "project.rename" => {
-                // The name is metadata: publish it without preparing connectivity, so the
-                // candidate keeps every shared board, sheet and net collection and a completed
-                // copper pour stays current.
                 let name = name_param(params)?;
-                let mut project = self.open_project()?.clone();
-                if project.name != name {
-                    project.name = name;
+                let previous = self.open_project()?;
+                if previous.name != name {
+                    let project = previous.with_checked_name(name, self.revision + 1)?;
                     self.publish_prepared_change(project, 0);
                 }
             }
@@ -9497,6 +9527,8 @@ impl Session {
         let reference_only_board = source.is_some_and(|old| {
             !Self::board_changed_beyond_reference_intent(&old.board, &project.board)
                 && Arc::ptr_eq(&old.components, &project.components)
+                && Arc::ptr_eq(&old.parameters, &project.parameters)
+                && old.name == project.name
                 && Arc::ptr_eq(&old.sheets, &project.sheets)
                 && Arc::ptr_eq(&old.net_registry, &project.net_registry)
                 && Arc::ptr_eq(&old.net_classes, &project.net_classes)

@@ -69,7 +69,7 @@ impl Comparison {
 
     /// The part row context menu: Add to comparison, enabled while `item` can be picked.
     pub(crate) fn menu(&self, item: &Item) -> [RowMenuItem<'static>; 1] {
-        [RowMenuItem { key: "compare", label: "Add to comparison", shortcut: "", separated: false, enabled: self.can_add(item) }]
+        [RowMenuItem { key: "compare", label: "Add to comparison", shortcut: "", separated: false, enabled: self.can_add(item), danger: false }]
     }
 
     /// With two picks, the Results and Comparison tabs (live MCP targets `{scope}:results` and
