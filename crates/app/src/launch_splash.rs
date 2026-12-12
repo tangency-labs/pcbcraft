@@ -11,11 +11,13 @@ const HOLD_SECONDS: f64 = 0.25;
 const FADE_SECONDS: f64 = 0.3;
 
 /// When the splash started and, once it is leaving, when its fade began. Times are egui's
-/// input clock in seconds.
+/// input clock in seconds. `skip` holds a click or key press that [`LaunchSplash::take_input`]
+/// saw this frame until [`LaunchSplash::show`] acts on it.
 #[derive(Debug, Default)]
 pub(crate) struct LaunchSplash {
     started: Option<f64>,
     leaving: Option<f64>,
+    skip: bool,
 }
 
 impl LaunchSplash {
@@ -34,12 +36,37 @@ impl LaunchSplash {
         (opacity > 0.0).then_some((elapsed as f32, opacity as f32))
     }
 
+    /// Take the frame's keyboard input before the window behind sees it, and note whether a
+    /// click or key press asks to skip. Call it at the start of every frame the splash shows,
+    /// before any shortcut dispatch: a shortcut pressed now only skips the splash, instead of
+    /// opening something unseen behind it. Text, clipboard and IME events go too, so nothing
+    /// types into a field under the splash. Once the splash has gone, input reaches the window
+    /// as usual.
+    pub(crate) fn take_input(&mut self, ctx: &egui::Context) {
+        let skip = ctx.input_mut(|input| {
+            let pressed = input.pointer.any_pressed() || input.events.iter().any(|event| matches!(event, egui::Event::Key { pressed: true, .. }));
+            input.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Key { .. }
+                        | egui::Event::Text(_)
+                        | egui::Event::Paste(_)
+                        | egui::Event::Copy
+                        | egui::Event::Cut
+                        | egui::Event::Ime(_)
+                )
+            });
+            pressed
+        });
+        self.skip |= skip;
+    }
+
     /// Draw the splash over the whole root window above its other layers, and return whether it
     /// is still showing. While it shows it takes the window's pointer input, so a click meant to
-    /// skip it never reaches Home behind it. `loading` keeps it up while startup work runs.
+    /// skip it never reaches Home behind it; keyboard input is [`Self::take_input`]'s. `loading`
+    /// keeps it up while startup work runs.
     pub(crate) fn show(&mut self, ctx: &egui::Context, loading: bool) -> bool {
-        let skip = ctx
-            .input(|input| input.pointer.any_pressed() || input.events.iter().any(|event| matches!(event, egui::Event::Key { pressed: true, .. })));
+        let skip = std::mem::take(&mut self.skip);
         let Some((seconds, opacity)) = self.advance(ctx.input(|input| input.time), loading, skip) else { return false };
         let screen = ctx.content_rect();
         let backdrop = ctx.global_style().visuals.panel_fill;

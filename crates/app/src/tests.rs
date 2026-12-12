@@ -410,6 +410,21 @@ fn the_launch_splash_covers_home_until_skipped() {
     new_project_tile(&harness);
 }
 
+/// A shortcut pressed during the splash only skips it, so nothing opens unseen behind it. The
+/// same shortcut works as usual once the splash has gone.
+#[test]
+fn a_shortcut_during_the_launch_splash_only_skips_it() {
+    let mut harness = splash_harness();
+    harness.step();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
+    let left = until_the_splash_leaves(&mut harness);
+    assert!(left < f64::from(pcbcraft_chrome::loading_mark::COMPLETE_SECONDS), "the key did not skip the splash: left after {left} s");
+    assert!(matches!(harness.state().dialog, Dialog::None), "the shortcut reached the window behind the splash");
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
+    harness.run();
+    assert!(matches!(harness.state().dialog, Dialog::Preferences(_)));
+}
+
 /// Without a skip the splash plays the stack once, holds the logo and leaves by itself.
 #[test]
 fn the_launch_splash_leaves_after_one_stack() {

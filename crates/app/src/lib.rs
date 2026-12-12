@@ -3820,6 +3820,10 @@ impl PcbApp {
     /// path uses the same monotonic clock as logic-only passes; embedded hosts use input time.
     fn frame_inner(&mut self, ui: &mut Ui, _native_framework: bool) {
         let ctx = ui.ctx().clone();
+        // The launch splash takes keyboard input before any shortcut dispatch can act on it.
+        if let Some(splash) = &mut self.launch_splash {
+            splash.take_input(&ctx);
+        }
         // Apply source availability before restored readers capture their catalog generation.
         self.sync_library_preferences();
         #[cfg(not(target_arch = "wasm32"))]
