@@ -711,9 +711,18 @@ impl BoardView<'_> {
 
     /// Resolve the sole straight closed exterior contour of the board stock, ignoring enclosed
     /// cutouts (which normal fill clips). Refuses open, curved, self-crossing or multi-exterior
-    /// outlines.
+    /// outlines. Any circular-arc edge, on the exterior or on a cut-out, is refused up front:
+    /// the contour resolver below works on vertices only and would flatten an arc to its chord.
     pub(super) fn closed_stock_exterior(self) -> Result<Vec<Point>, String> {
+        const CURVED: &str = "An outline-tied or pulled-back plane needs a Board Outline of straight edges; curved Board Outline edges, including circular cut-outs, are not supported. Replace the arcs with straight segments, break the outline tie, or draw an ordinary zone.";
+        // Footprint-owned outline paths carry no arcs, so the authored drawings decide this.
+        if self.authored_outline().iter().any(|drawing| !drawing.arcs.is_empty()) {
+            return Err(CURVED.into());
+        }
         let outline = self.validated_closed_outline()?;
+        if outline.polygons.iter().any(|polygon| polygon.curved) {
+            return Err(CURVED.into());
+        }
         let paths: Vec<_> = outline
             .polygons
             .iter()

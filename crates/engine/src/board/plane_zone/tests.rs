@@ -923,3 +923,94 @@ fn pullback_inset_handles_concave_collapsed_edge_and_refusals() {
     assert!(zone.points.len() >= 4);
     assert!(zones::validate_outline(&zone.points).is_ok());
 }
+
+/// Pullback insets are exact only for straight edges, so every outline-tied path refuses a
+/// curved Board Outline (rounded exterior corners or a two-vertex circular cut-out) atomically
+/// instead of flattening its arcs to chords.
+#[test]
+fn tied_plane_refuses_curved_board_outline_atomically() {
+    use crate::{
+        SET_DRAWING,
+        board::zones::{OutlineTie, SET_ZONE},
+    };
+
+    const CURVED: &str = "needs a Board Outline of straight edges";
+    let p = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm };
+    let (mut s, layer, _, _) = fixture();
+    let other = copper_layers(&s)[1];
+    let board = view(&s).target.board;
+    drawing(&mut s, &STOCK, true);
+    let outline_id = view(&s).drawings()[0].id;
+    let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let options = Options { connection: Connection::Solid, ..Options::default() };
+    let mut args = params(&s, layer, options.clone());
+    args["pullback_nm"] = json!(500_000);
+    args["tie_to_outline"] = json!(true);
+    let review = preview(&mut s, &args);
+    let zone_id = accept(&mut s, args, &review).zone;
+    let tied_points = review.plan.points.clone();
+
+    // STOCK with 3 mm rounded corners, in the arc convention of the rounded-board DRC fixture.
+    let rounded = |s: &Session| {
+        json!({
+            "board": board,
+            "expected_revision": s.revision(),
+            "drawing": outline_id,
+            "closed": true,
+            "points": [
+                p(-2_000_000, -5_000_000), p(22_000_000, -5_000_000), p(25_000_000, -2_000_000), p(25_000_000, 32_000_000),
+                p(22_000_000, 35_000_000), p(-2_000_000, 35_000_000), p(-5_000_000, 32_000_000), p(-5_000_000, -2_000_000),
+            ],
+            "arcs": [
+                {"edge": 1, "center": p(22_000_000, -2_000_000), "direction": "clockwise"},
+                {"edge": 3, "center": p(22_000_000, 32_000_000), "direction": "clockwise"},
+                {"edge": 5, "center": p(-2_000_000, 32_000_000), "direction": "clockwise"},
+                {"edge": 7, "center": p(-2_000_000, -2_000_000), "direction": "clockwise"},
+            ],
+        })
+    };
+
+    // 1. Rounding the tied board's exterior refuses the whole edit; the tied plane is untouched.
+    let edit = rounded(&s);
+    let error = refuses(&mut s, SET_DRAWING, &edit).to_string();
+    assert!(error.contains("Cannot update outline-tied plane zone") && error.contains(CURVED), "{error}");
+    assert_eq!(view(&s).zones()[0].points, tied_points);
+
+    // 2. A two-vertex circular cut-out inside the straight exterior refuses explicitly too.
+    let circle = json!({
+        "board": board,
+        "expected_revision": s.revision(),
+        "layer": outline_layer,
+        "closed": true,
+        "points": [p(10_000_000, 11_000_000), p(12_000_000, 11_000_000)],
+        "arcs": [
+            {"edge": 0, "center": p(11_000_000, 11_000_000), "direction": "clockwise"},
+            {"edge": 1, "center": p(11_000_000, 11_000_000), "direction": "clockwise"},
+        ],
+    });
+    let error = refuses(&mut s, ADD_DRAWING, &circle).to_string();
+    assert!(error.contains(CURVED), "{error}");
+    assert_eq!(view(&s).zones()[0].points, tied_points);
+
+    // 3. Once the tie is broken the curved edit is an ordinary outline edit, but re-tying,
+    // previewing or applying a tied or pulled-back plane on the curved outline refuses.
+    s.apply(SET_ZONE, &json!({"board":board,"expected_revision":s.revision(),"zone":zone_id,"outline_tie":null})).unwrap();
+    let edit = rounded(&s);
+    s.apply(SET_DRAWING, &edit).unwrap();
+    assert!(!view(&s).drawings()[0].arcs.is_empty());
+    assert_eq!(view(&s).zones()[0].points, tied_points);
+    let retie = json!({"board":board,"expected_revision":s.revision(),"zone":zone_id,"outline_tie":OutlineTie { pullback_nm: 500_000 }});
+    let error = refuses(&mut s, SET_ZONE, &retie).to_string();
+    assert!(error.contains(CURVED), "{error}");
+    for (pullback_nm, tie_to_outline) in [(500_000, true), (0, true), (500_000, false)] {
+        let mut args = params(&s, other, options.clone());
+        args["pullback_nm"] = json!(pullback_nm);
+        args["tie_to_outline"] = json!(tie_to_outline);
+        let error = refuses(&mut s, PREVIEW_PLANE_ZONE, &args).to_string();
+        assert!(error.contains(CURVED), "{error}");
+        args["acceptance"] = json!("0".repeat(64));
+        let error = refuses(&mut s, APPLY_PLANE_ZONE, &args).to_string();
+        assert!(error.contains(CURVED), "{error}");
+    }
+    assert_eq!(view(&s).zones().len(), 1);
+}
