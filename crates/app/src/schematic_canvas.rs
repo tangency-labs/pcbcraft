@@ -23,7 +23,7 @@ struct SymbolChoices {
 mod tests;
 
 pub(crate) use crate::canvas_camera::Camera;
-pub(crate) use wires::{Draft, JoinTarget, LegTarget, PreviewCache, ReshapeDrag};
+pub(crate) use wires::{Draft, JoinTarget, LegTarget, PreviewCache, ReshapeDrag, surface_underlay};
 
 use crate::{canvas_camera::pointer_release, preferences::Navigation};
 use egui::{Align2, FontId, Key, Painter, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, pos2, vec2};
@@ -565,7 +565,7 @@ pub(crate) fn show(
     let highlighted_wires = if wiring { &no_highlight } else { &highlighted.wires };
     wires::paint(&painter, rect, project, camera, moved_wires, &whole_wires, highlighted_wires, net, &appearances, display.appearance);
     let bus_pointer = response.hover_pos().or_else(|| response.interact_pointer_pos()).filter(|p| rect.contains(*p)).map(|p| camera.snap(p, rect));
-    crate::bus::paint(ui, rect, camera, project, tool.as_ref(), bus_pointer, selected_bus);
+    crate::bus::paint(ui, rect, camera, project, tool.as_ref(), bus_pointer, selected_bus, display.appearance);
     if group_preview.is_some()
         && let Some(target) = reshape_target
         && !matches!(target, Anchor::Free(_))
@@ -1596,14 +1596,13 @@ fn paint_unit_template(
     fields::paint_labels(painter, symbol, fields::Content { reference: "", value, metadata: &defaults.metadata }, center, step, color);
 }
 
-/// The colour of the surface under `point` on the sheet: the paper inside the sheet's page,
-/// the canvas around it or on a sheet without paper.
+/// The colour of the surface under `point` on the sheet: the paper inside the sheet's page, the
+/// surround outside it, and the canvas on a sheet without paper.
 pub(crate) fn surface_at(project: &Project, point: Point, paper: pcbcraft_chrome::paper::Appearance) -> egui::Color32 {
-    let on_paper = project.page().is_some_and(|page| {
-        let [min, max] = page.corners();
-        (min.x_nm..=max.x_nm).contains(&point.x_nm) && (min.y_nm..=max.y_nm).contains(&point.y_nm)
-    });
-    if on_paper { paper.fill() } else { paper.canvas }
+    let Some(page) = project.page() else { return paper.canvas };
+    let [min, max] = page.corners();
+    let on_paper = (min.x_nm..=max.x_nm).contains(&point.x_nm) && (min.y_nm..=max.y_nm).contains(&point.y_nm);
+    if on_paper { paper.fill() } else { paper.surround }
 }
 
 /// Schematic paper and grid presentation, resolved from personal preferences. Snapping

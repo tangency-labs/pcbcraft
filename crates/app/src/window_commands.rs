@@ -1709,7 +1709,7 @@ mod live {
                 setting("theme", "The palette; system follows the desktop", Kind::Choice(THEMES)),
                 setting(
                     "theme_file",
-                    "A built-in or imported theme by ID from preferences.themes, applied after theme and taking its base; null keeps the plain palette. Schematic and material colours keep PCBCraft's own; the PCB canvas follows it through canvas_scheme follow",
+                    "A built-in or imported theme by ID from preferences.themes, applied after theme and taking its base; null keeps the plain palette. Stackup material colours keep PCBCraft's own; the PCB canvas follows it through canvas_scheme follow",
                     Kind::ThemeId,
                 ),
                 setting("theme_import", "Import a solidcraft-theme/1 file's text and use it, as Import theme file… does", Kind::ThemeText),
