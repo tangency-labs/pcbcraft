@@ -375,6 +375,8 @@ impl PcbApp {
                 if delta != d.delta {
                     d.delta = delta;
                     let shown = if d.preserve { d.plan.connected_at(delta) } else { d.plan.at(delta) };
+                    // The followers that keep driving dimensions show before release, as the command places them.
+                    let shown = shown.and_then(|shown| d.plan.followed(shown));
                     match shown {
                         Ok(shown) => {
                             d.shown = shown;

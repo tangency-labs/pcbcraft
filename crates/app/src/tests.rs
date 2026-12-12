@@ -19,12 +19,15 @@ mod autosave;
 mod app_bar_utilities;
 mod board_arcs;
 mod board_colors;
+mod board_dimension;
+mod board_dimensions;
 mod board_drawing;
 mod board_fill;
 pub(crate) use board_fill::board as fill_harness;
 mod board_layers;
 mod board_nudge;
 mod board_outline_corners;
+mod board_outline_dimensions;
 mod board_properties;
 mod board_ratsnest;
 mod board_ratsnest_nets;
@@ -78,6 +81,7 @@ mod ribbon;
 mod save_changes;
 mod selection_filters;
 mod selection_move;
+mod sheet_graphics;
 mod sheet_parameters;
 mod sheet_split;
 mod sheet_text;
@@ -1450,9 +1454,14 @@ fn schematic_cleanup_preferences_share_the_menu_setting() {
     assert!(h.state().preferences.auto_heal_wires);
     click(&mut h, "Preferences");
     click(&mut h, "Schematic");
-    assert_eq!(h.get_by_role(egui::accesskit::Role::CheckBox).accesskit_node().label().as_deref(), Some("Auto-heal wires"));
-    assert_eq!(h.get_by_role(egui::accesskit::Role::CheckBox).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
-    h.get_by_role(egui::accesskit::Role::CheckBox).click();
+    let heal = |h: &Harness<'_, PcbApp>| h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Auto-heal wires").accesskit_node().toggled();
+    assert_eq!(heal(&h), Some(egui::accesskit::Toggled::True));
+    assert_eq!(
+        h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Keep wires on delete").accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True),
+        "the schematic page also offers the keep-wires choice, on by default"
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Auto-heal wires").click();
     h.run();
     assert!(!h.state().preferences.auto_heal_wires);
     click(&mut h, "Cancel");
@@ -1460,13 +1469,16 @@ fn schematic_cleanup_preferences_share_the_menu_setting() {
 
     click(&mut h, "Preferences");
     click(&mut h, "Schematic");
-    h.get_by_role(egui::accesskit::Role::CheckBox).click();
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Auto-heal wires").click();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Keep wires on delete").click();
     h.run();
     click(&mut h, "Apply");
+    assert!(!h.state().preferences.keep_wires_on_delete);
     click(&mut h, "Restore page defaults");
-    assert!(h.state().preferences.auto_heal_wires);
+    assert!(h.state().preferences.auto_heal_wires && h.state().preferences.keep_wires_on_delete);
     click(&mut h, "Cancel");
-    assert!(!h.state().preferences.auto_heal_wires);
+    assert!(!h.state().preferences.auto_heal_wires && !h.state().preferences.keep_wires_on_delete);
     assert!(!crate::preferences::Preferences::parse(&h.state().preferences.to_text()).auto_heal_wires);
     choose(&mut h, "Modify menu", "Auto-heal wires");
     assert!(h.state().preferences.auto_heal_wires);
@@ -1477,13 +1489,84 @@ fn schematic_cleanup_preferences_share_the_menu_setting() {
     h.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().type_text("smart routing");
     h.run();
     h.run();
-    assert_eq!(h.get_by_role(egui::accesskit::Role::CheckBox).accesskit_node().label().as_deref(), Some("Auto-heal wires"));
-    h.get_by_role(egui::accesskit::Role::CheckBox).click();
+    assert!(heal(&h).is_some(), "the search finds Auto-heal wires");
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Auto-heal wires").click();
     h.run();
     click(&mut h, "OK");
     assert!(!h.state().preferences.auto_heal_wires);
     assert_eq!(h.state().session.revision(), revision);
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// Keep wires on delete is a Schematic preference with a live target, on by default: Delete
+/// leaves the deleted resistor's wire in place, ending where its pin was, and one Undo restores
+/// the resistor and its connection. Turned off, Delete removes the wire too.
+#[test]
+fn keep_wires_preference_applies_to_editor_delete() {
+    let mut h = harness();
+    resistor_at_origin(&mut h);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        h.state_mut().automation.observing = true;
+    }
+    let session = &mut h.state_mut().session;
+    session
+        .apply(
+            PLACE_SYMBOL,
+            &json!({"definition":"resistor","x_nm":20 * pcbcraft_engine::schematic::GRID_NM,"y_nm":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let ids: Vec<_> = session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    session
+        .apply(
+            pcbcraft_engine::DRAW_WIRE,
+            &json!({"from":{"symbol":ids[0],"terminal":"2"},"to":{"symbol":ids[1],"terminal":"1"},"bends":[],"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    h.run();
+    assert!(h.state().preferences.keep_wires_on_delete);
+
+    let before = h.state().session.snapshot().unwrap();
+    let pin = before.wire_path(&before.wires()[0])[0];
+    click_canvas(&mut h);
+    assert_eq!(h.state().views.active.schematic.selection.symbols, std::collections::BTreeSet::from([ids[0].clone()]));
+    h.key_press(Key::Delete);
+    h.run();
+    let after = h.state().session.snapshot().unwrap();
+    assert_eq!(after.symbols().iter().map(|symbol| symbol.id()).collect::<Vec<_>>(), [ids[1].clone()]);
+    assert_eq!(after.wires().len(), 1, "the wire stays");
+    assert_eq!(after.wire_path(&after.wires()[0]), before.wire_path(&before.wires()[0]));
+    assert_eq!(after.endpoint_position(after.wires()[0].endpoints()[0]), Some(pin));
+    assert!(matches!(after.wires()[0].endpoints()[0], pcbcraft_engine::schematic::WireEndpoint::Junction(_)), "the former pin end is free");
+    click(&mut h, "Undo");
+    let restored = h.state().session.snapshot().unwrap();
+    assert_eq!((restored.symbols(), restored.wires()), (before.symbols(), before.wires()), "one Undo restores the symbol and its wire");
+
+    click(&mut h, "Preferences");
+    click(&mut h, "Schematic");
+    let at = pcbcraft_chrome::automation::targets(&h.ctx)
+        .into_iter()
+        .find(|target| target.name == "prefs:keep_wires_on_delete")
+        .expect("prefs:keep_wires_on_delete published")
+        .rect
+        .center();
+    h.hover_at(at);
+    h.run_steps(1);
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend([button(true), button(false)]);
+    h.run_steps(3);
+    click(&mut h, "OK");
+    assert!(!h.state().preferences.keep_wires_on_delete);
+    assert!(!crate::preferences::Preferences::parse(&h.state().preferences.to_text()).keep_wires_on_delete);
+
+    if h.state().views.active.schematic.selection.symbols.is_empty() {
+        click_canvas(&mut h);
+    }
+    assert_eq!(h.state().views.active.schematic.selection.symbols, std::collections::BTreeSet::from([ids[0].clone()]));
+    h.key_press(Key::Delete);
+    h.run();
+    let after = h.state().session.snapshot().unwrap();
+    assert_eq!((after.symbols().len(), after.wires().len()), (1, 0), "with the setting off the wire goes with the symbol");
 }
 
 /// Adding an agent from the AI page returns to the same Preferences window, so Cancel there
@@ -2235,6 +2318,7 @@ mod live_mcp {
     mod coordinate_properties;
     mod describe_commands;
     mod file_commands;
+    mod net_names_lost;
     mod sheet_pins;
 
     use std::{
@@ -2376,7 +2460,11 @@ mod live_mcp {
         let denied = tool(&mut harness, connection, "execute", json!({"command": "project.new", "params": {"name": "other"}}));
         assert_eq!(denied["isError"], true);
         assert!(denied["content"][0]["text"].as_str().unwrap().contains("unsaved changes"), "{denied}");
-        assert_eq!(harness.state().session().inspect(), moved);
+        // The move reply is the inspection plus its `net_changes` report; this move joins or splits nothing.
+        let mut inspected = moved.clone();
+        let net_changes = inspected.as_object_mut().unwrap().remove("net_changes").unwrap_or_else(|| panic!("{moved}"));
+        assert_eq!(net_changes["connectivity"]["count"], 0, "{moved}");
+        assert_eq!(harness.state().session().inspect(), inspected);
 
         click(&mut harness, "Undo");
         let undone = payload(tool(&mut harness, connection, "inspect_project", json!({})));
