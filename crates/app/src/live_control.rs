@@ -1230,7 +1230,7 @@ impl PcbApp {
             }
         }
         if let Some(completion) = self.remote_copper.queue.poll()
-            && let Some((request, chat, _)) = self.remote_copper.request.take()
+            && let Some((mut request, chat, _)) = self.remote_copper.request.take()
         {
             let timed = request.timing.is_some();
             request.with_timing(|t| {
@@ -1290,6 +1290,7 @@ impl PcbApp {
                     self.assistant.note(format!("Edited: {title}. Undo reverts it."));
                 }
                 self.repaint_editors(ctx);
+                request.warn(self.session.model_notices());
             }
             request.answer(result);
         }
@@ -2728,6 +2729,76 @@ mod copper_tests {
         assert!(batches > TRACKS / 256);
         assert_eq!(result["result"], json!({"revision":revision+1}));
         assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks().len(), TRACKS);
+    }
+
+    /// A deferred footprint revision that pins a model it cannot embed answers with the same
+    /// `model_not_embedded` warning as a synchronous edit, with inspection off.
+    #[test]
+    fn deferred_footprint_revision_reply_carries_model_warnings() {
+        use pcbcraft_engine::{
+            PLACE_ASSIGNED_FOOTPRINT,
+            library::{
+                parts::{BOUND_PART_FORMAT, ModelRecord, Reference},
+                sources::{LOAD, PREVIEW_FOOTPRINT_REVISION, part_digest},
+            },
+            part_instances::PLACE_PART,
+        };
+        let (mut app, ctx, _) = fixture();
+        let original: Value = serde_json::from_str(include_str!("../../../examples/native-parts/parts/resistor.json")).unwrap();
+        let mut footprint: Value = serde_json::from_str(include_str!("../../../examples/native-parts/footprints/resistor-0603.json")).unwrap();
+        footprint["revision"] = json!(2);
+        let mut newer = original.clone();
+        newer["format"] = json!(BOUND_PART_FORMAT);
+        newer["revision"] = json!(2);
+        newer["packages"]["0603"]["footprint"]["revision"] = json!(2);
+        newer["packages"]["0603"]["model"] = json!({"kind":"library","definition":{"library":"parts-demo","id":"resistor-body","revision":1},
+            "alignment":{"rotation_mdeg":{"x":0,"y":0,"z":90000}}});
+        let record: ModelRecord = serde_json::from_value(json!({"format":"pcbcraft-model/1","library":"parts-demo","id":"resistor-body",
+            "revision":1,"name":"resistor-body","license":"CC0-1.0","source":{"kind":"original","reference":"pcbcraft","locator":"tests"},
+            "redistribution":"not_allowed","geometry":{"kind":"step","sha256":"ab".repeat(32),"size_bytes":10}}))
+        .unwrap();
+        let documents = json!({
+            "library.json":include_str!("../../../examples/native-parts/library.json"),
+            "symbols/resistor.json":include_str!("../../../examples/native-parts/symbols/resistor.json"),
+            "footprints/resistor-0603.json":include_str!("../../../examples/native-parts/footprints/resistor-0603.json"),
+            "footprints/resistor-0603-r2.json":footprint.to_string(),
+            "categories/resistor.json":include_str!("../../../examples/native-parts/categories/resistor.json"),
+            "parts/resistor.json":original.to_string(),
+            "parts/resistor-r2.json":newer.to_string(),
+            "models/resistor-body.json":record.encode().unwrap(),
+        });
+        app.session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+        let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+        let digest = part_digest(app.session.libraries().resolve_part(&reference).unwrap());
+        app.session
+            .apply(
+                PLACE_PART,
+                &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,"definition_digest":digest,
+                "package":"0603","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+        let part = app.session.project().unwrap().components().next().unwrap().id();
+        app.session.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":part,"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()})).unwrap();
+        app.session.apply("project.set_model_storage", &json!({"default":"embed","expected_revision":app.session.revision()})).unwrap();
+        let board = app.session.project().unwrap().board_target().unwrap().board;
+        let report = app.session.execute(PREVIEW_FOOTPRINT_REVISION, &json!({"board":board,"part_instance":part})).unwrap();
+        let body = json!({"method":"engine.execute","params":{"command":APPLY_FOOTPRINT_REVISION,"inspect":false,"params":{
+            "board":board,"part_instance":part,"expected_revision":app.session.revision(),"acceptance":report["acceptance"],
+            "mapping":{"1":"1","2":"2"}}}});
+        assert!(app.defer_copper(&body));
+        let (r, reply, _) = request(&app, body);
+        app.start_remote_copper(&ctx, r, false);
+        let answer = (0..64)
+            .find_map(|_| {
+                app.poll_remote_copper(&ctx);
+                reply.try_recv().ok()
+            })
+            .expect("the footprint revision finishes within 64 worker batches");
+        assert_eq!(answer["result"]["revision"], json!(app.session.revision()), "{answer}");
+        let warnings = answer["warnings"].as_array().unwrap_or_else(|| panic!("no warnings: {answer}"));
+        assert_eq!(warnings.len(), 1, "{answer}");
+        assert_eq!(warnings[0]["code"], "model_not_embedded");
+        assert_eq!(warnings[0]["reason"], "redistribution: not_allowed");
     }
 
     /// Matching-group edits, dry runs included, run their board size check on the edit worker
