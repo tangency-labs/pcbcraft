@@ -348,7 +348,7 @@ fn census_refuses_boards_with_via_teardrops() {
         id: Uuid::from_u128(0x7ea1),
         via: via_id,
         track: track_id,
-        parameters: teardrop::Parameters { length: teardrop::Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+        parameters: teardrop::Parameters { length: teardrop::Length::Percent(20), max_length_nm: None, width_pct: 100, max_width_nm: None },
     };
     let add_teardrop = json!({
         "board": fixture.board,
