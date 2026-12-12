@@ -115,6 +115,45 @@ impl PcbApp {
         Ok(())
     }
 
+    /// Change one board view's per-net ratsnest filter, as the Net Inspector's eye toggles and
+    /// the board context menu do. `action` is `hide`, `show`, `only` or `all`; every action but
+    /// `all` needs `net`. `hide` and `only` need a persistent net with pads on the view's board;
+    /// `show` also accepts a net the filter still lists after it left the board. Fails without
+    /// changing anything for a view without a board or accepted connectivity, an unknown net
+    /// or a full filter. Project data, revisions and Undo are never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_ratsnest_net(&mut self, id: crate::ViewId, action: &str, net: Option<uuid::Uuid>) -> Result<(), String> {
+        use crate::editor_view::RatsnestChange;
+        let change = match (action, net) {
+            ("all", None) => RatsnestChange::All,
+            ("all", Some(_)) => return Err("`all` shows every net; omit `net`".into()),
+            ("hide" | "show" | "only", None) => return Err("Choose a persistent net UUID".into()),
+            ("hide", Some(net)) => RatsnestChange::Hide(net),
+            ("show", Some(net)) => RatsnestChange::Show(net),
+            ("only", Some(net)) => RatsnestChange::Only(net),
+            _ => return Err("`action` must be hide, show, only or all".into()),
+        };
+        let session = &self.session;
+        let view = self.views.view_mut(id).filter(|view| view.workspace == crate::Workspace::Board).ok_or("The addressed view must show a board")?;
+        let board = view
+            .board
+            .target
+            .and_then(|target| session.project().and_then(|project| project.board_view(target)))
+            .ok_or("The view's board is unavailable")?;
+        if !board.has_accepted_connectivity() {
+            return Err("This board has no accepted connectivity".into());
+        }
+        if let RatsnestChange::Hide(net) | RatsnestChange::Show(net) | RatsnestChange::Only(net) = change {
+            let input = view.input(session);
+            let on_board = view.board.copper_connectivity(board, input, true)?.board_nets().contains_key(&net);
+            let listed = matches!(change, RatsnestChange::Show(_)) && view.board.ratsnest_nets.nets().contains(&net);
+            if !on_board && !listed {
+                return Err("Unknown persistent net on this view's board".into());
+            }
+        }
+        view.board.ratsnest_nets.apply(change)
+    }
+
     /// Fit the addressed view to the project on its next paint, clear of every visible card.
     /// Unknown views are ignored; the project and other views are unchanged.
     pub(super) fn fit_view(&mut self, id: crate::ViewId) {
@@ -327,7 +366,7 @@ mod live {
                     json!({"type":"object","properties":{"library":{"type":"string"},"id":{"type":"string"},"revision":{"type":"integer","minimum":1,"maximum":u32::MAX}},"required":["library","id","revision"],"additionalProperties":false})
                 }
                 Self::PlacementFilter => {
-                    json!({"type":"object","properties":{"enabled":{"type":"boolean"},"manufacturer":{"type":"boolean"},"footprint":{"type":"boolean"},"category":{"type":["object","null"]},"parameters":{"type":"array","maxItems":32,"items":{"type":"object"}}},"additionalProperties":false,"description":"Complete placement filter: enabled, manufacturer/MPN required, footprint/map required, optional exact native category record, and parameters [{field, requirement?}]. Requirements use native typed exact/at_least/at_most/range/one_of operators; omitted requirement means presence. Inspect library_preferences.filter for its current shape. This affects placement discovery only."})
+                    json!({"type":"object","properties":{"enabled":{"type":"boolean"},"manufacturer":{"type":"boolean"},"footprint":{"type":"boolean"},"category":{"type":["object","null"]},"parameters":{"type":"array","maxItems":32,"items":{"type":"object"}},"package_name":{"type":"string","minLength":1,"maxLength":64},"manufacturer_name":{"type":"string","minLength":1,"maxLength":128}},"additionalProperties":false,"description":"Complete placement filter: enabled, manufacturer/MPN required, footprint/map required, optional exact native category record, parameters [{field, requirement?}], and optional package_name and manufacturer_name matched as whole names ignoring case; a choice with no package or no manufacturer record never meets a set name. Requirements use native typed exact/at_least/at_most/range/one_of operators; omitted requirement means presence. Inspect library_preferences.filter for its current shape. This affects placement discovery only."})
                 }
                 Self::PartRecord => {
                     json!({"type":"object","description":"A bounded native reusable or manufacturer part record; inspection returns the current draft."})
@@ -364,6 +403,7 @@ mod live {
                                     "paste",
                                     "array",
                                     "metadata",
+                                    "set_simulation_parameters",
                                     "set_user_artwork",
                                     "set_footprint_outline",
                                     "set_footprint_fields",
@@ -415,7 +455,7 @@ mod live {
                                 "required": ["net_ties", "jumper_groups"]
                             }
                         }],
-                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; resize_rectangle object/min/max resizes one rectangle and moves the symbol pins whose lead ends on a side that moves, by that side's change, unless optional shape_only is true; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; metadata name/license/source/reference_prefix/default_value with optional symbol_settings, footprint_reference and assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults; otherwise an object with optional position {x_nm,y_nm} (each within ±100 mm), rotation in whole degrees 0-359 and size {height_nm,stroke_width_nm} with a height up to 10 mm and a stroke up to half of it; this edit form differs from the published footprint record, which omits empty settings); set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas; set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing; undo/redo. Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
+                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; resize_rectangle object/min/max resizes one rectangle and moves the symbol pins whose lead ends on a side that moves, by that side's change, unless optional shape_only is true; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; metadata name/license/source/reference_prefix/default_value with optional symbol_settings, footprint_reference, courtyard_required (footprints only) and assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults; otherwise an object with optional position {x_nm,y_nm} (each within ±100 mm), rotation in whole degrees 0-359 and size {height_nm,stroke_width_nm} with a height up to 10 mm and a stroke up to half of it; this edit form differs from the published footprint record, which omits empty settings); set_simulation_parameters requires parameters, a complete name-to-SPICE-scalar map for an existing semiconductor model; set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas; set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing/discard_height_bands (replacing keeps the one height band the replaced courtyards share; different bands are refused unless discard_height_bands is true); undo/redo. Courtyard outline/artwork primitives accept optional height_min_nm/height_max_nm (integral nm in 0..=100_000_000, min <= max, canonicalized to integer). Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
                     })
                 }
                 Self::View | Self::Window | Self::Arrangement | Self::LibraryDocument | Self::LibraryRevision | Self::LibraryPrimitive => {
@@ -721,7 +761,16 @@ mod live {
                     name: "workspace",
                     summary: "Workspace to enter",
                     required: true,
-                    kind: Kind::Choice(&["schematic", "board", "symbol_editor", "footprint_editor", "library", "manufacturing", "render"]),
+                    kind: Kind::Choice(&[
+                        "schematic",
+                        "board",
+                        "symbol_editor",
+                        "footprint_editor",
+                        "library",
+                        "manufacturing",
+                        "render",
+                        "simulate",
+                    ]),
                 },
                 Param { name: "view", summary: "Source pane; defaults to focused main pane", required: false, kind: Kind::View },
                 Param { name: "placement", summary: "Where to open it", required: false, kind: Kind::Choice(PLACEMENTS) },
@@ -1352,6 +1401,26 @@ mod live {
             params: &[VIEW, Param { name: "visible", summary: "Show accepted connections", required: true, kind: Kind::Bool }],
         },
         WindowCommand {
+            id: "view.set_ratsnest_net",
+            title: "Net Ratsnest",
+            summary: "Hide or show one persistent net's airwires in this PCB view, show only that net's, or show every net's again, as the Net Inspector and board context menu do. DRC, copper and connectivity are unchanged; no project data or undo.",
+            params: &[
+                VIEW,
+                Param {
+                    name: "action",
+                    summary: "hide, show, only (hide every other net) or all (clear the filter)",
+                    required: true,
+                    kind: Kind::Choice(&["hide", "show", "only", "all"]),
+                },
+                Param {
+                    name: "net",
+                    summary: "Persistent net UUID on the view's board; required except for all",
+                    required: false,
+                    kind: Kind::Object,
+                },
+            ],
+        },
+        WindowCommand {
             id: "view.set_net_names_visibility",
             title: "Show Net Names",
             summary: "Show pad, via and track net names in this PCB view without changing document history.",
@@ -1619,6 +1688,7 @@ mod live {
             params: &[
                 setting("builtin_basic_components", "Include built-in Basic components for new library choices", Kind::Bool),
                 setting("builtin_power", "Include built-in Power for new library choices", Kind::Bool),
+                setting("builtin_simulation", "Include Simulation in the built-in library choices", Kind::Bool),
                 setting(
                     "placement_filter",
                     "Replace the Parts Catalog placement filter; omitted properties use inclusive defaults",
@@ -2118,7 +2188,7 @@ mod live {
                     "window": window.0,
                     "focused": focused,
                     "primary": id == app.views.primary(),
-                    "workspace": if view.render.is_some() {"render"} else if view.manufacturing.is_some() {"manufacturing"} else if view.library.is_some() {"library"} else {view.definition.and_then(|id|app.library_kind(id)).map(|kind|if kind==pcbcraft_engine::authoring::Kind::Symbol {"symbol_editor"} else {"footprint_editor"}).unwrap_or(match view.workspace {Workspace::Schematic=>"schematic",Workspace::Board=>"board"})},
+                    "workspace": if view.is_simulation() {"simulate"} else if view.render.is_some() {"render"} else if view.manufacturing.is_some() {"manufacturing"} else if view.library.is_some() {"library"} else {view.definition.and_then(|id|app.library_kind(id)).map(|kind|if kind==pcbcraft_engine::authoring::Kind::Symbol {"symbol_editor"} else {"footprint_editor"}).unwrap_or(match view.workspace {Workspace::Schematic=>"schematic",Workspace::Board=>"board"})},
                     "definition":view.definition,
                     "library_view":app.inspect_library_view(id),
                     "manufacturing":view.manufacturing.as_ref().map(|state| state.inspect(&app.manufacturing_files, id)),
@@ -2169,6 +2239,9 @@ mod live {
                 entry["selected_bus"] = json!(view.schematic.selected_bus.map(crate::bus::Item::object_id));
                 if view.workspace == Workspace::Board && !view.auxiliary() {
                     entry["board"]["target"] = json!(view.board.target);
+                    // `only` lists the nets still drawn; otherwise `nets` lists the hidden ones.
+                    entry["board"]["ratsnest_nets"] =
+                        json!({"only": view.board.ratsnest_nets.only(), "nets": view.board.ratsnest_nets.nets()});
                     entry["board"]["selected_straight_track"] = json!(view.board.target
                         .and_then(|target| app.session.project()?.board_view(target))
                         .and_then(|board| crate::board_clipboard::selected_straight_track(view, board)));
@@ -2524,6 +2597,13 @@ mod live {
                         .ok_or("The addressed view closed")?
                         .board
                         .set_ratsnest_visibility(params["visible"].as_bool() == Some(true));
+                }
+                ("view.set_ratsnest_net", Some((view, _)), _) => {
+                    let net = params
+                        .get("net")
+                        .map(|net| uuid::Uuid::parse_str(net.as_str().unwrap_or_default()).map_err(|_| "Expected a persistent net UUID"))
+                        .transpose()?;
+                    self.set_ratsnest_net(view, params["action"].as_str().unwrap_or_default(), net)?;
                 }
                 ("view.set_net_names_visibility", Some((view, _)), _) => {
                     let state =
@@ -2986,6 +3066,57 @@ mod live {
             assert!(Kind::LibraryAction.validate(&json!({"operation": "generate_courtyard", "clearance_nm": 250_000})).is_ok());
         }
 
+        /// Discovery for `app.library_edit` documents `courtyard_required` on `metadata` and
+        /// optional courtyard `height_min_nm`/`height_max_nm` bounds, while `Kind::LibraryAction`
+        /// aligns integral JSON numbers with Draft 2020-12 integer semantics and rejects
+        /// fractional or string heights.
+        #[test]
+        fn library_edit_discovery_documents_courtyard_height_and_requirement_fields() {
+            let described = window_catalog().into_iter().find(|entry| entry["id"] == "app.library_edit").expect("app.library_edit in catalog");
+            let description = described["params"]["properties"]["action"]["description"].as_str().expect("action description");
+            assert!(description.contains("courtyard_required"), "missing courtyard_required in description: {description}");
+            assert!(
+                description.contains("height_min_nm/height_max_nm") && description.contains("0..=100_000_000"),
+                "missing courtyard height bounds in description: {description}"
+            );
+            assert!(
+                Kind::LibraryAction
+                    .validate(&json!({
+                        "operation": "metadata",
+                        "name": "R",
+                        "license": "MIT",
+                        "source": "Original user-authored definition",
+                        "reference_prefix": "R",
+                        "default_value": "10k",
+                        "courtyard_required": true
+                    }))
+                    .is_ok()
+            );
+            let replace_outline = |min: Value, max: Value| {
+                json!({
+                    "operation": "replace",
+                    "object": 3,
+                    "primitive": {
+                        "type": "outline",
+                        "graphic": {
+                            "purpose": "courtyard",
+                            "center": {"x_nm": 0, "y_nm": 0},
+                            "width_nm": 2_000_000,
+                            "height_nm": 1_000_000,
+                            "rotation": 0,
+                            "height_min_nm": min,
+                            "height_max_nm": max
+                        }
+                    }
+                })
+            };
+            assert!(Kind::LibraryAction.validate(&replace_outline(json!(1_000_000), json!(2_000_000))).is_ok());
+            assert!(Kind::LibraryAction.validate(&replace_outline(json!(1_000_000.0), json!(null))).is_ok());
+            assert!(Kind::LibraryAction.validate(&replace_outline(json!(0.0), json!(100_000_000.0))).is_ok());
+            assert!(Kind::LibraryAction.validate(&replace_outline(json!(1_000_000.5), json!(null))).is_err());
+            assert!(Kind::LibraryAction.validate(&replace_outline(json!("1000000"), json!(null))).is_err());
+        }
+
         /// Discovery documents the metadata `assembly_label` edit, and live validation decodes it as
         /// the engine does: omission keeps the settings, null and `{}` reset them, an object sets
         /// them, and positional records or wrong types are refused before the edit reaches the
@@ -3348,10 +3479,11 @@ mod live {
             app.run_window_command(
                 &ctx,
                 "app.set_preferences",
-                &json!({"builtin_basic_components":false,"placement_filter":{"enabled":true,"manufacturer":true}}),
+                &json!({"builtin_basic_components":false,"builtin_simulation":false,"placement_filter":{"enabled":true,"manufacturer":true}}),
             )
             .unwrap();
             assert!(!app.session.libraries().builtin_enabled("basic-components"));
+            assert!(!app.session.libraries().builtin_enabled("simulation"));
             assert!(app.library_preferences.filter.manufacturer);
             assert!(std::sync::Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
             assert_eq!(app.session.revision(), revision);
@@ -3361,7 +3493,7 @@ mod live {
                 app.run_window_command(
                     &ctx,
                     "app.set_preferences",
-                    &json!({"theme":"light","builtin_power":false,"placement_filter":{"parameters":[{"field":"missing"}]}})
+                    &json!({"theme":"light","builtin_power":false,"builtin_simulation":true,"placement_filter":{"parameters":[{"field":"missing"}]}})
                 )
                 .is_err()
             );

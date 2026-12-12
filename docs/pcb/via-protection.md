@@ -84,7 +84,8 @@ could not tell apart; move one of the vias.
 
 A via's `protection` field and the board's `via_protection` field require
 [board format 68](../formats/native-project-storage.md#current-board-records),
-or format 72 when the stackup also records a solder mask entry. Both are
+or format 72 when the stackup also records a solder mask entry, or format 85
+when a board drawing has circular-arc edges. Both are
 omitted when absent, so boards without protection keep their format and bytes.
 Changing one via's protection changes only that via's row and the format line.
 

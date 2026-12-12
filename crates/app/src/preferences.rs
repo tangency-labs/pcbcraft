@@ -1085,9 +1085,10 @@ fn paper_color(ui: &mut Ui, name: &str, saved: &mut Option<[u8; 3]>, theme_color
 fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
     settings::heading(ui, "Appearance", "How PCBCraft looks.");
     let preferences = &mut *data.preferences;
-    settings::section(ui, "Theme", |ui| {
-        let picked = settings::wide_row(ui, "Theme", &["palette", "color", "colour", "import", "contrast", "system"], |ui| {
-            let choices = theme_picker::choices(&preferences.custom_themes, ui.ctx().system_theme() != Some(egui::Theme::Light));
+    let choices = theme_picker::choices(&preferences.custom_themes, ui.ctx().system_theme() != Some(egui::Theme::Light));
+    let count = format!("{} themes", choices.len());
+    settings::counted_section(ui, "Theme", Some(&count), |ui| {
+        let picked = settings::wide_row(ui, "Theme", &["palette", "color", "colour", "import", "contrast", "system", "filter"], |ui| {
             theme_picker::show(ui, &choices, preferences.theme_id())
         });
         match picked.flatten() {

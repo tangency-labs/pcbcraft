@@ -99,6 +99,9 @@ impl MovePlan {
             let mut data = Drawings::capture(view);
             for d in data.items.iter_mut().filter(|d| self.items.drawings.contains(&d.id)) {
                 d.points = d.points.iter().copied().map(shift).collect::<Result<_, _>>()?;
+                for arc in &mut d.arcs {
+                    arc.center = shift(arc.center)?;
+                }
             }
             Some(data)
         };

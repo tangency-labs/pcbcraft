@@ -11,12 +11,13 @@ use craft_control::read_frame_timed;
 use craft_control::{Frame, read_frame, write_frame};
 
 use crate::backend::Backend;
-use pcbcraft_engine::error_codes::ErrorCode;
+use pcbcraft_engine::{ADD_DRAWING, SET_DRAWING, board::drawing::DrawingArc, error_codes::ErrorCode};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::timing::{CallRecord, CallStart, PhaseDetails, SessionKind, duration_ns, elapsed_ns};
 use crate::{
     Failure,
+    guide::{WORKFLOW_GUIDE_URI, workflow_guide},
     timing::TimingSink,
     tools::{call_tool, check_arguments, failure, tool_definitions},
 };
@@ -46,7 +47,7 @@ const MAX_LINE: usize = 16 << 20;
 
 /// What every MCP client is told at `initialize`.
 const INSTRUCTIONS: &str = "PCBCraft is an electronics design app, and these tools drive it through the same commands its menus run. \
-`list_commands` shows what exists. Set `detail` to false when browsing the whole catalog, use `describe_commands` in small batches to fetch full summaries and parameters for several commands in one call, or `describe_command` for a single command. `execute` runs a command and `inspect_project` shows the result. Changes are undoable with `edit.undo`. \
+`list_commands` shows what exists. Set `detail` to false when browsing the whole catalog, use `describe_commands` in small batches to fetch full summaries and parameters for several commands in one call, or `describe_command` for a single command. For a schematic-to-PCB design, read the `pcbcraft://guides/schematic-to-pcb` resource first: it names the usual commands of each step and gives the `describe_commands` calls that fetch them. `execute` runs a command and `inspect_project` shows the result. Changes are undoable with `edit.undo`. \
 Project files are never edited directly. Inspect the project to read its current revision before making an edit. \
 With a live editor, view., window., arrangement., app. and file. commands change its views, windows, arrangements and settings without editing the project; \
 `inspect_editor` gives the view and window IDs they take. With a live editor, unless the user requests otherwise, keep the area you are editing visible \
@@ -67,7 +68,7 @@ fn error(id: Value, code: i64, message: impl Into<String>) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message.into()}})
 }
 
-/// Only the remap item needs its original JSON; ordinary transport arguments keep their existing codecs.
+/// Select the native item whose duplicate members would be lost in a normalized request.
 fn has_raw_remap_item(message: &Value) -> bool {
     let params = &message["params"];
     message.get("id").is_some()
@@ -90,7 +91,7 @@ fn has_raw_intent_edit(message: &Value) -> bool {
 
 /// Whether a message carries members that must be checked before normalization.
 fn needs_raw_check(message: &Value) -> bool {
-    has_raw_remap_item(message) || has_raw_intent_edit(message)
+    has_raw_remap_item(message) || has_raw_intent_edit(message) || has_raw_drawing_arcs(message)
 }
 
 /// Borrow the selected member's exact bytes, including any repeated keys inside it.
@@ -228,6 +229,66 @@ fn raw_remap_duplicate(mut text: &str) -> Option<&'static str> {
     duplicate_remap_keys(text, RemapMap::Item)
 }
 
+/// The relation preview command, whose `intent` can wrap a drawing command.
+const PREVIEW_RELATION: &str = "pcb.preview_relation";
+/// Raw path to a direct drawing command's parameters.
+const DRAWING_PARAMS: &[&str] = &["params", "arguments", "params"];
+/// Raw path to the parameters of a drawing intent inside `pcb.preview_relation`.
+const PREVIEW_DRAWING_PARAMS: &[&str] = &["params", "arguments", "params", "intent", "params"];
+
+/// Select the raw path to drawing parameters that carry `arcs`: a direct `pcb.add_drawing` or
+/// `pcb.set_drawing`, or the same command as a `pcb.preview_relation` intent, whose normalized
+/// value would otherwise be prepared and published with repeated members silently dropped.
+fn drawing_arc_params(message: &Value) -> Option<&'static [&'static str]> {
+    let params = &message["params"];
+    if message.get("id").is_none() || message["method"] != "tools/call" || params["name"] != "execute" {
+        return None;
+    }
+    let arguments = &params["arguments"];
+    let drawing = |command: &Value, params: &Value| matches!(command.as_str(), Some(ADD_DRAWING | SET_DRAWING)) && params.get("arcs").is_some();
+    if drawing(&arguments["command"], &arguments["params"]) {
+        return Some(DRAWING_PARAMS);
+    }
+    let intent = &arguments["params"]["intent"];
+    (arguments["command"] == PREVIEW_RELATION && drawing(&intent["command"], &intent["params"])).then_some(PREVIEW_DRAWING_PARAMS)
+}
+
+/// Drawing commands use the native arc codec even across the MCP normalization boundary.
+fn has_raw_drawing_arcs(message: &Value) -> bool {
+    drawing_arc_params(message).is_some()
+}
+
+/// Inspect only the drawing `arcs` member at `path`. The wrapper catches a repeated argument,
+/// and the same typed codec used by native storage catches repeated arc and center members.
+fn raw_drawing_arc_error(mut text: &str, path: &[&str]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct DrawingArgs<'a> {
+        #[serde(borrow)]
+        arcs: Option<&'a RawValue>,
+    }
+    for key in path {
+        text = raw_member(text, key).ok()?;
+    }
+    let args = match serde_json::from_str::<DrawingArgs<'_>>(text) {
+        Ok(args) => args,
+        Err(error) => return Some(format!("Invalid drawing arcs: {error}")),
+    };
+    let arcs = args.arcs?;
+    // Decode one item at a time so the raw check does not build a second unbounded list.
+    struct ArcList;
+    impl<'de> Visitor<'de> for ArcList {
+        type Value = ();
+        fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+            out.write_str("an array of drawing arcs")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            while seq.next_element::<DrawingArc>()?.is_some() {}
+            Ok(())
+        }
+    }
+    serde_json::Deserializer::from_str(arcs.get()).deserialize_seq(ArcList).err().map(|error| format!("Invalid drawing arcs: {error}"))
+}
+
 impl Server {
     pub fn new(backend: Box<dyn Backend>) -> Self {
         Self { backend, initialized: false, timing: None }
@@ -323,17 +384,18 @@ impl Server {
         reply.map(|r| r.to_string())
     }
 
-    /// Detect duplicate remap and electrical intent keys on the wire without changing normal
-    /// request validation.
+    /// Check each command's raw wire contract without changing normal request validation.
     fn handle_raw(&mut self, msg: Value, raw: &str) -> Option<Value> {
         let raw_error = if has_raw_remap_item(&msg) {
-            raw_remap_duplicate(raw)
+            raw_remap_duplicate(raw).map(str::to_owned)
         } else if has_raw_intent_edit(&msg) {
-            raw_intent_duplicate(raw)
+            raw_intent_duplicate(raw).map(str::to_owned)
+        } else if let Some(path) = drawing_arc_params(&msg) {
+            raw_drawing_arc_error(raw, path)
         } else {
             None
         };
-        self.handle_message(msg, raw_error)
+        self.handle_message(msg, raw_error.as_deref())
     }
 
     /// Handle an already-decoded message, which has no raw wire keys to inspect.
@@ -356,7 +418,7 @@ impl Server {
     }
 
     /// Share JSON-RPC handling for programmatic messages and requests parsed from the wire.
-    fn handle_message(&mut self, msg: Value, remap_error: Option<&'static str>) -> Option<Value> {
+    fn handle_message(&mut self, msg: Value, raw_error: Option<&str>) -> Option<Value> {
         let Value::Object(o) = &msg else { return Some(error(Value::Null, INVALID_REQUEST, "message must be an object")) };
         let id = o.get("id").cloned();
         let Some(method) = o.get("method").and_then(Value::as_str) else {
@@ -373,16 +435,16 @@ impl Server {
             }
             return None;
         };
-        Some(match self.request(method, &params, remap_error) {
+        Some(match self.request(method, &params, raw_error) {
             Ok(r) => response(id, r),
             Err((code, m)) => error(id, code, m),
         })
     }
 
-    /// Answer one JSON-RPC method. A command failure, including duplicate raw remap or
-    /// electrical intent keys inside a checked tool call, carries `isError` and a stable PCBCraft code. An unknown
-    /// method or resource, invalid tool envelope, or resource read failure is a JSON-RPC error.
-    fn request(&mut self, method: &str, params: &Value, remap_error: Option<&'static str>) -> Result<Value, (i64, String)> {
+    /// Answer one JSON-RPC method. A command failure, including malformed raw command input,
+    /// carries `isError` and a stable PCBCraft code. An unknown method or resource, invalid
+    /// tool envelope, or resource read failure is a JSON-RPC error.
+    fn request(&mut self, method: &str, params: &Value, raw_error: Option<&str>) -> Result<Value, (i64, String)> {
         match method {
             "initialize" => {
                 let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSION);
@@ -403,19 +465,19 @@ impl Server {
                     Some(a) => a.clone(),
                 };
                 check_arguments(name, &args).map_err(|e| (INVALID_PARAMS, e))?;
-                if let Some(message) = remap_error {
+                if let Some(message) = raw_error {
                     return Ok(failure(&Failure::new(ErrorCode::InvalidParams, message)));
                 }
                 Ok(call_tool(self.backend.as_mut(), name, &args, None))
             }
-            "resources/list" => Ok(json!({"resources": [
-                {"uri": "pcbcraft://project", "name": "Open project", "description": "The project's state", "mimeType": "application/json"},
-                {"uri": "pcbcraft://commands", "name": "Command catalog", "description": "Every command with its parameters", "mimeType": "application/json"},
-            ]})),
+            "resources/list" => Ok(resource_list()),
             "resources/templates/list" => Ok(json!({"resourceTemplates": []})),
             "prompts/list" => Ok(json!({"prompts": []})),
             "resources/read" => {
                 let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+                if uri == WORKFLOW_GUIDE_URI {
+                    return Ok(workflow_guide_contents());
+                }
                 let v = match uri {
                     "pcbcraft://project" => self.backend.call("project.inspect", json!({})),
                     "pcbcraft://commands" => self.backend.call("engine.commands", json!({})),
@@ -814,10 +876,7 @@ impl Server {
             }
             "resources/list" => {
                 let started = Instant::now();
-                let value = json!({"resources": [
-                    {"uri": "pcbcraft://project", "name": "Open project", "description": "The project's state", "mimeType": "application/json"},
-                    {"uri": "pcbcraft://commands", "name": "Command catalog", "description": "Every command with its parameters", "mimeType": "application/json"},
-                ]});
+                let value = resource_list();
                 details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(started));
                 Ok((value, true))
             }
@@ -836,6 +895,13 @@ impl Server {
             "resources/read" => {
                 let dispatch_start = Instant::now();
                 let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+                if uri == WORKFLOW_GUIDE_URI {
+                    details.check_args_ns = details.check_args_ns.saturating_add(elapsed_ns(dispatch_start));
+                    let format_start = Instant::now();
+                    let value = workflow_guide_contents();
+                    details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(format_start));
+                    return Ok((value, true));
+                }
                 let backend_method = match uri {
                     "pcbcraft://project" => "project.inspect",
                     "pcbcraft://commands" => "engine.commands",
@@ -862,6 +928,21 @@ impl Server {
             _ => Err((METHOD_NOT_FOUND, format!("method `{method}` not found"))),
         }
     }
+}
+
+/// The resources `resources/list` offers: the project, the command catalog and the
+/// schematic-to-PCB guide.
+fn resource_list() -> Value {
+    json!({"resources": [
+        {"uri": "pcbcraft://project", "name": "Open project", "description": "The project's state", "mimeType": "application/json"},
+        {"uri": "pcbcraft://commands", "name": "Command catalog", "description": "Every command with its parameters", "mimeType": "application/json"},
+        {"uri": WORKFLOW_GUIDE_URI, "name": "Schematic to PCB guide", "description": "The usual commands for each step of a small design, and the describe_commands calls that fetch them", "mimeType": "text/markdown"},
+    ]})
+}
+
+/// The `resources/read` reply for the schematic-to-PCB guide, which needs no backend call.
+fn workflow_guide_contents() -> Value {
+    json!({"contents": [{"uri": WORKFLOW_GUIDE_URI, "mimeType": "text/markdown", "text": workflow_guide()}]})
 }
 
 /// Inspect raw wire JSON for duplicate remap or electrical intent keys.

@@ -229,7 +229,7 @@ impl PcbApp {
             return false;
         }
         if let Some(board) = view.board.target.and_then(|target| project.board_view(target))
-            && let Err(error) = board.require_linear_copper()
+            && let Err(error) = board.require_no_teardrops()
         {
             view.board.movement = State::default();
             view.board.move_requested = false;
@@ -381,6 +381,8 @@ impl PcbApp {
             target: Some(target),
             active_layer: view.board.active_layer.clone(),
             hidden_layers: view.board.hidden_layers.clone(),
+            // Previews draw the same airwires the view does, per-net filter included.
+            ratsnest_nets: view.board.ratsnest_nets.clone(),
             selection: items.footprints,
             ..Default::default()
         };
