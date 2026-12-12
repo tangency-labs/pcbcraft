@@ -526,8 +526,9 @@ mod tests {
         assert!(engine::Bus { id: 1, points: corner }.validate().is_ok());
     }
 
-    /// A bus and an entry in the surround's colour get a contrasting underlay where they leave the
-    /// page; ink apart from every surface is painted alone.
+    /// An unselected bus and entry that start outside the page, in the surround's colour, get a
+    /// contrasting underlay although the bus ends on the page; ink apart from every surface is
+    /// painted alone.
     #[test]
     fn ink_matching_the_surround_gets_an_underlay() {
         let mut session = pcbcraft_engine::Session::default();
@@ -537,6 +538,14 @@ mod tests {
             .unwrap();
         let at = Point { x_nm: 12_700_000, y_nm: 0 };
         session.apply("schematic.place_bus_entry", &json!({"at":at,"direction":"down_right","expected_revision":session.revision()})).unwrap();
+        let sheet = session.project().unwrap().sheet_target().id();
+        let corner = Point { x_nm: 19_050_000, y_nm: -12_700_000 };
+        session
+            .apply(
+                "sheet.set_page",
+                &json!({"sheet":sheet,"paper":"a4","orientation":"landscape","at":corner,"expected_revision":session.revision()}),
+            )
+            .unwrap();
         let project = session.project().unwrap();
         let widths = |matching: bool| {
             let mut h = egui_kittest::Harness::new_ui(|ui| {
@@ -544,6 +553,8 @@ mod tests {
                 let other = egui::Color32::from_rgb(1, 2, 3);
                 let surround = if matching { tokens.schematic_wire } else { other };
                 let paper = pcbcraft_chrome::paper::Appearance { canvas: other, surround, paper: None };
+                let surface = |x_nm| crate::schematic_canvas::surface_at(project, Point { x_nm, y_nm: 0 }, paper);
+                assert_eq!([surface(0), surface(25_400_000)], [surround, other], "the bus crosses the page edge");
                 paint(ui, ui.max_rect(), &Camera::default(), project, None, None, None, paper);
             });
             h.run();
