@@ -4369,3 +4369,266 @@ fn via_inspection_rebuilds_when_loop_removal_changes_candidate_and_reuses_when_u
         assert_eq!(inspection, s.inspect());
     }
 }
+
+/// Regression: `point_on_track` rounds split coordinates independently, so a rounded split tail
+/// can step off the original centerline and overlap nearby copper outside the original island.
+/// Loop removal must check materialized tail geometry against external copper (vias, tracks, pads)
+/// before accepting removals, preserving the island's old copper on any new contact while allowing
+/// non-contacting rounded splits and exact on-center splits to proceed.
+#[test]
+fn rounded_split_tail_new_contact_with_external_copper_cancels_removal() {
+    use crate::board::local_nets::{LocalNets, Row};
+    use crate::board::padstack::SET_PAD_PROPERTIES;
+
+    let w = 250_000i64;
+    let orig_start = at(0, 0);
+    let orig_end = at(12_000_000, 5_000_000);
+    let near_pt = at(2_400_001, 1_514_584);
+    let rounded_route = [at(2_650_001, 914_586), at(3_150_001, -285_414), orig_end];
+    let exact_route = [at(3_600_000, 1_500_000), at(4_100_000, 300_000), orig_end];
+
+    // 1a) Exact external-via scenario (0.231 nm original gap, -0.231 nm rounded-tail overlap,
+    //     different board-local nets): dry_run and apply both cancel removals without shorting.
+    {
+        let (mut s, front, _) = blank_two_layer_board();
+        add(&mut s, front, w, &[orig_start, orig_end]);
+        let old_id = all_tracks(&s)[0];
+        s.apply(
+            ADD_VIA,
+            &json!({
+                "board": board(&s),
+                "at": near_pt,
+                "via_diameter_nm": 700_000,
+                "via_drill_nm": 300_000,
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+        let via_id = all_vias(&s)[0];
+        {
+            let mut project = s.project().unwrap().clone();
+            let board_data = std::sync::Arc::make_mut(&mut project.board);
+            board_data.local_nets = std::sync::Arc::new(
+                LocalNets::from_rows(
+                    vec![
+                        Row::Net { id: 1, name: "NET_TRACK".into() },
+                        Row::Net { id: 2, name: "NET_VIA".into() },
+                        Row::Copper { object: old_id, net: 1 },
+                        Row::Copper { object: via_id, net: 2 },
+                    ],
+                    board_data,
+                )
+                .unwrap(),
+            );
+            s.open_snapshot(std::sync::Arc::new(project));
+        }
+        let copper_before = tests::view(&s).copper().unwrap();
+        assert_ne!(copper_before.tracks[&old_id], copper_before.vias[&via_id]);
+
+        let preview = reroute(&mut s, front, w, &rounded_route, true);
+        assert_eq!(preview["changed"], false, "dry_run must cancel shorting split tail: {preview}");
+        assert_eq!(preview["removed_tracks"], json!([]));
+        assert_eq!(preview["split_tracks"], json!([]));
+
+        let report = reroute(&mut s, front, w, &rounded_route, false);
+        assert_eq!(report["changed"], false, "apply must cancel shorting split tail: {report}");
+        assert_eq!(report["removed_tracks"], json!([]));
+        assert_eq!(report["split_tracks"], json!([]));
+        assert!(all_tracks(&s).contains(&old_id), "original track must be preserved");
+        let copper_after = tests::view(&s).copper().unwrap();
+        assert_ne!(copper_after.tracks[&old_id], copper_after.vias[&via_id], "track and via must remain electrically separate");
+    }
+
+    // 1b) Moving the via +1 nm in Y leaves a 0.692 nm gap after the split: split proceeds.
+    {
+        let (mut s, front, _) = blank_two_layer_board();
+        add(&mut s, front, w, &[orig_start, orig_end]);
+        let old_id = all_tracks(&s)[0];
+        s.apply(
+            ADD_VIA,
+            &json!({
+                "board": board(&s),
+                "at": at(near_pt.x_nm, near_pt.y_nm + 1),
+                "via_diameter_nm": 700_000,
+                "via_drill_nm": 300_000,
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+        let via_id = all_vias(&s)[0];
+        {
+            let mut project = s.project().unwrap().clone();
+            let board_data = std::sync::Arc::make_mut(&mut project.board);
+            board_data.local_nets = std::sync::Arc::new(
+                LocalNets::from_rows(
+                    vec![
+                        Row::Net { id: 1, name: "NET_TRACK".into() },
+                        Row::Net { id: 2, name: "NET_VIA".into() },
+                        Row::Copper { object: old_id, net: 1 },
+                        Row::Copper { object: via_id, net: 2 },
+                    ],
+                    board_data,
+                )
+                .unwrap(),
+            );
+            s.open_snapshot(std::sync::Arc::new(project));
+        }
+        let report = reroute(&mut s, front, w, &rounded_route, false);
+        assert_eq!(report["changed"], true, "+1 nm shifted via clears rounded tail: {report}");
+        assert_eq!(report["removed_tracks"], json!([old_id]));
+        let splits = report["split_tracks"].as_array().unwrap();
+        assert_eq!(splits.len(), 1, "{report}");
+        let tail_id: Uuid = serde_json::from_value(splits[0]["kept_tracks"][0].clone()).unwrap();
+        let copper_after = tests::view(&s).copper().unwrap();
+        assert_ne!(copper_after.tracks[&tail_id], copper_after.vias[&via_id]);
+        assert_eq!(s.project().unwrap().board.local_nets.copper(tail_id), Some(1));
+    }
+
+    // 1c) Exact on-center split at (3_600_000, 1_500_000) with the unshifted 0.231 nm via
+    //     still proceeds without creating a contact.
+    {
+        let (mut s, front, _) = blank_two_layer_board();
+        add(&mut s, front, w, &[orig_start, orig_end]);
+        let old_id = all_tracks(&s)[0];
+        s.apply(
+            ADD_VIA,
+            &json!({
+                "board": board(&s),
+                "at": near_pt,
+                "via_diameter_nm": 700_000,
+                "via_drill_nm": 300_000,
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+        let via_id = all_vias(&s)[0];
+        let report = reroute(&mut s, front, w, &exact_route, false);
+        assert_eq!(report["changed"], true, "exact on-center split must proceed: {report}");
+        assert_eq!(report["removed_tracks"], json!([old_id]));
+        let splits = report["split_tracks"].as_array().unwrap();
+        assert_eq!(splits.len(), 1, "{report}");
+        let tail_id: Uuid = serde_json::from_value(splits[0]["kept_tracks"][0].clone()).unwrap();
+        let copper_after = tests::view(&s).copper().unwrap();
+        assert_ne!(copper_after.tracks[&tail_id], copper_after.vias[&via_id]);
+    }
+
+    // 2) External track on the same copper layer cancels the shorting split, while the same
+    //    external track on the opposite copper layer does not block it.
+    for (same_layer, expect_changed) in [(true, false), (false, true)] {
+        let (mut s, front, back) = blank_two_layer_board();
+        add(&mut s, front, w, &[orig_start, orig_end]);
+        let old_id = all_tracks(&s)[0];
+        let ext_layer = if same_layer { front } else { back };
+        add(&mut s, ext_layer, 700_000, &[near_pt, at(near_pt.x_nm, near_pt.y_nm + 2 * MM)]);
+        let ext_id = all_tracks(&s).into_iter().find(|&id| id != old_id).unwrap();
+        let report = reroute(&mut s, front, w, &rounded_route, false);
+        assert_eq!(report["changed"], expect_changed, "same_layer={same_layer}: {report}");
+        let copper_after = tests::view(&s).copper().unwrap();
+        let check_id = if expect_changed {
+            serde_json::from_value(report["split_tracks"][0]["kept_tracks"][0].clone()).unwrap()
+        } else {
+            old_id
+        };
+        assert_ne!(copper_after.tracks[&check_id], copper_after.tracks[&ext_id]);
+    }
+
+    // 3) External circular pad on the same layer at the same relative offset cancels the split.
+    {
+        let mut s = tests::routed_fixture();
+        let front = tests::copper_layers(&s)[0];
+        let (fp_id, pad_num, pad_center) = tests::view(&s)
+            .footprints()
+            .find_map(|fp| {
+                let fid = fp.id.clone();
+                fp.pads.into_iter().find(|p| p.net.is_some() && p.net.as_deref() != Some("ACCEPTED")).map(move |p| (fid, p.number, p.center))
+            })
+            .unwrap();
+        let mut props = tests::view(&s).pad_properties(&fp_id, &pad_num).unwrap().default.clone();
+        props.width_nm = 700_000;
+        props.height_nm = 700_000;
+        props.shape = PadShape::Circle;
+        props.corner_radius_nm = 0;
+        s.apply(SET_PAD_PROPERTIES, &json!({"footprint": fp_id, "pad": pad_num, "properties": props, "expected_revision": s.revision()}))
+            .unwrap();
+
+        let dx = pad_center.x_nm - near_pt.x_nm;
+        let dy = pad_center.y_nm - near_pt.y_nm;
+        let shift = |p: Point| at(p.x_nm + dx, p.y_nm + dy);
+        add(&mut s, front, w, &[shift(orig_start), shift(orig_end)]);
+        let old_id = all_tracks(&s)[0];
+        let shifted_route: Vec<Point> = rounded_route.iter().copied().map(shift).collect();
+        let copper_before = tests::view(&s).copper().unwrap();
+        assert_ne!(copper_before.tracks[&old_id], copper_before.pads[&(fp_id.clone(), pad_num.clone())]);
+
+        let report = reroute(&mut s, front, w, &shifted_route, false);
+        assert_eq!(report["changed"], false, "external pad contact must cancel split: {report}");
+        assert!(all_tracks(&s).contains(&old_id));
+        let copper_after = tests::view(&s).copper().unwrap();
+        assert_ne!(copper_after.tracks[&old_id], copper_after.pads[&(fp_id, pad_num)]);
+    }
+
+    // 4) Indexed split-tail check (>= 16 materialized tails) catches a new external-via contact
+    //    and yields cooperatively under budget = 1; shifting the via +1 nm in Y lets all splits run.
+    for (shift_y, expect_changed) in [(0i64, false), (1i64, true)] {
+        let (mut s, front, _) = blank_two_layer_board();
+        let rows = 10usize;
+        let pitch = 4_000_000i64;
+        for i in 0..rows {
+            let dy = -(i as i64) * pitch;
+            let start = at(orig_start.x_nm, orig_start.y_nm + dy);
+            let end = at(orig_end.x_nm, orig_end.y_nm + dy);
+            add(&mut s, front, w, &[start, end]);
+            if i > 0 {
+                let prev_end = at(orig_end.x_nm, orig_end.y_nm - ((i - 1) as i64) * pitch);
+                add(&mut s, front, w, &[prev_end, end]);
+            }
+        }
+        s.apply(
+            ADD_VIA,
+            &json!({
+                "board": board(&s),
+                "at": at(near_pt.x_nm, near_pt.y_nm + shift_y),
+                "via_diameter_nm": 700_000,
+                "via_drill_nm": 300_000,
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+        let via_id = all_vias(&s)[0];
+        // One continuous route stepping downward in -Y away from the via at row 0, crossing all
+        // 10 sloped rows at the rounded cut (s ~= 0.215) and again at x = 9_600_000 (s = 0.8),
+        // producing 20 surviving tails (>= 16).
+        let mut pts = Vec::with_capacity(rows * 2);
+        pts.push(rounded_route[0]);
+        for i in 1..rows {
+            let dy = -(i as i64) * pitch;
+            pts.push(at(2_650_001, 914_586 + dy));
+        }
+        for i in (0..rows).rev() {
+            let dy = -(i as i64) * pitch;
+            pts.push(at(9_600_000, 4_000_000 + dy));
+        }
+        let params = json!({
+            "board": board(&s),
+            "layer": front,
+            "width_nm": w,
+            "points": pts,
+            "remove_loops": true,
+            "expected_revision": s.revision(),
+        });
+        let mut job = s.prepare_copper_edit(ADD_TRACKS, &params).unwrap();
+        while !job.step(1) {}
+        let prepared = job.take_result().unwrap().unwrap();
+        let report = prepared.loop_removal().unwrap().report(board(&s), false);
+        assert_eq!(report["changed"], expect_changed, "indexed tails shift_y={shift_y}: {report}");
+        if expect_changed {
+            assert_eq!(report["split_tracks"].as_array().unwrap().len(), rows, "{report}");
+        } else {
+            assert_eq!(report["split_tracks"], json!([]));
+        }
+        s.commit_copper_edit(prepared).unwrap();
+        let copper_after = tests::view(&s).copper().unwrap();
+        let via_island = copper_after.vias[&via_id];
+        assert!(copper_after.tracks.values().all(|&isl| isl != via_island), "via must stay isolated for shift_y={shift_y}");
+    }
+}
