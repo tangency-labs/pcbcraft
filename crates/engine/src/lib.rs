@@ -1974,7 +1974,7 @@ impl Command {
             })
             .collect();
         if sheets::scoped_command(self.id) {
-            let description = if self.id == CONNECT_PINS {
+            let description = if matches!(self.id, CONNECT_PINS | wire::route::ROUTE_WIRE) {
                 "Sheet UUID from inspection. When omitted, the sheet holding both symbols is used; terminals on different sheets are refused."
             } else {
                 "Sheet UUID from inspection. Required when the project has multiple sheets; omission is compatible with one-sheet projects."
@@ -3166,6 +3166,22 @@ const CATALOG: &[Command] = &[
         params: &[
             Param { required: true, name: "from", summary: "First symbol ID and terminal number from project inspection", kind: ParamKind::Terminal },
             Param { required: true, name: "to", summary: "Second symbol ID and terminal number from project inspection", kind: ParamKind::Terminal },
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
+        id: wire::route::ROUTE_WIRE,
+        title: "Route Wire",
+        summary: "Join two existing schematic terminals with a wire routed on the grid around symbol bodies, sheet symbols and label text, never over another pin or label and never touching another wire; it may cross wires, which stay unconnected. Refused when no clear route exists near the pins. Returns the route with its bends, length, every crossing with the crossed wire and its net, and both terminals' nets, including whether it would join two differently named nets; dry_run returns the same report without editing. Undoable.",
+        params: &[
+            Param { required: true, name: "from", summary: "First symbol ID and terminal number from project inspection", kind: ParamKind::Terminal },
+            Param { required: true, name: "to", summary: "Second symbol ID and terminal number from project inspection", kind: ParamKind::Terminal },
+            Param {
+                required: false,
+                name: "dry_run",
+                summary: "Plan and report the route without editing the project or history",
+                kind: ParamKind::Flag,
+            },
             EXPECTED_REVISION,
         ],
     },
@@ -6950,6 +6966,7 @@ impl Session {
             | DELETE_WIRE
             | SLICE_WIRE
             | JOIN_WIRES
+            | wire::route::ROUTE_WIRE
             | BREAK_WIRE
             | DELETE_WIRE_SEGMENT
             | MOVE_WIRE_SEGMENT
@@ -7200,6 +7217,9 @@ impl Session {
         }
         if id == JOIN_WIRES {
             return self.join_wires(params);
+        }
+        if id == wire::route::ROUTE_WIRE {
+            return self.route_wire(params);
         }
         if id == annotation::PREVIEW {
             self.validate_project_command(id, params)?;
@@ -7791,6 +7811,10 @@ impl Session {
             self.join_wires(params)?;
             return Ok(self.revision);
         }
+        if id == wire::route::ROUTE_WIRE {
+            self.route_wire(params)?;
+            return Ok(self.revision);
+        }
         let before = self.revision;
         let revision = self.apply_command(id, params)?;
         // Copper edits, a length tuning included, report from their prepared publication path.
@@ -8245,6 +8269,7 @@ impl Session {
                 | DELETE_WIRE
                 | SLICE_WIRE
                 | JOIN_WIRES
+                | wire::route::ROUTE_WIRE
                 | BREAK_WIRE
                 | DELETE_WIRE_SEGMENT
                 | MOVE_WIRE_SEGMENT
@@ -8454,6 +8479,7 @@ impl Session {
             DELETE_WIRE => self.delete_wire(params)?,
             SLICE_WIRE => self.slice_wire(params)?,
             JOIN_WIRES => self.join_crossing(params)?,
+            wire::route::ROUTE_WIRE => self.route_wire_edit(params)?,
             MOVE_WIRE_SEGMENT => self.move_wire_segment(params)?,
             MOVE_WIRE_CORNER => self.move_wire_corner(params)?,
             MOVE_JUNCTION => self.move_junction(params)?,
@@ -9117,34 +9143,12 @@ impl Session {
 
     /// Add one wire and undo step after validating both terminals against the current project.
     /// The wire takes a route clear of other nets' pins and wires, or the edit is refused.
+    /// The request checks are shared with `schematic.route_wire` ([`Project::new_pin_wire`]).
     fn connect_pins(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
-        let endpoint = |name: &str| {
-            Terminal::parse(&params[name])
-                .filter(|terminal| project.terminal_position(*terminal).is_some())
-                .ok_or_else(|| CommandError::InvalidParams(format!("`{name}` must reference an existing symbol terminal")))
-        };
-        let mut terminals = [endpoint("from")?, endpoint("to")?];
-        let attachments = project.wire_attachment_policy();
-        for terminal in terminals {
-            if let Some(at) = project.terminal_position(terminal) {
-                attachments.check(at)?;
-            }
-        }
+        let mut terminals = project.new_pin_wire(params)?;
         terminals.sort_unstable();
-        if terminals[0] == terminals[1] {
-            return Err(CommandError::InvalidParams("a wire needs two distinct terminals".to_owned()));
-        }
-        if project.wires.iter().any(|wire| {
-            wire.endpoints == terminals.map(WireEndpoint::Terminal)
-                || wire.endpoints == [WireEndpoint::Terminal(terminals[1]), WireEndpoint::Terminal(terminals[0])]
-        }) {
-            return Err(CommandError::InvalidParams("these terminals are already joined by a wire".to_owned()));
-        }
-        if project.wires.len() >= MAX_WIRES {
-            return Err(CommandError::CapExceeded(format!("the schematic already has {MAX_WIRES} wires")));
-        }
         let bends = project.pin_route(terminals)?;
         let mut project = project.clone();
         Arc::make_mut(&mut project.sheet_mut().wires).push(Wire {

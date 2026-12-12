@@ -229,6 +229,11 @@ landings and connectivity changes; a move that joins, splits or renames a net ne
 `allow_connectivity_change: true`. See
 [align and distribute symbols](schematic/align-distribute.md).
 
+`schematic.route_wire` joins two pins with a new wire routed on the grid around symbol
+bodies, labels, other pins and wires, and reports every crossing and whether two named nets
+join; `dry_run` previews it. See
+[headless MCP](automation/headless-mcp.md) for the reply and refusals.
+
 `schematic.preview_wire_cleanup` and `schematic.clean_up_wires` redraw selected wires
 between their endpoints; see [wire cleanup](schematic/wire-cleanup.md). Cleanup never
 leaves the selection's weighted cost of crossings, bends and length higher than drawn,

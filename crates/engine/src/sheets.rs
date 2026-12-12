@@ -296,8 +296,8 @@ impl Session {
     /// and carries a drawn wire's lineage back for its reply. A dry run of a net-reporting
     /// schematic move (see [`crate::schematic::net_changes::is_dry_run`]) prepares the candidate
     /// as the commit would, refusing what it would refuse, and publishes nothing.
-    /// `schematic.connect_pins` without `sheet` in a multi-sheet project targets the sheet
-    /// holding both terminals' symbols; every other command keeps [`Project::resolve_sheet`].
+    /// `schematic.connect_pins` and `schematic.route_wire` without `sheet` in a multi-sheet project
+    /// target the sheet holding both terminals' symbols; every other command keeps [`Project::resolve_sheet`].
     pub(super) fn apply_to_sheet(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
         if crate::schematic::net_changes::is_dry_run(id, params) {
             self.planned_sheet_edit(id, params)?;
@@ -321,7 +321,9 @@ impl Session {
         check_params(command, params)?;
         let project = self.open_project()?;
         let target = match params.get("sheet").and_then(Value::as_str) {
-            None if id == CONNECT_PINS && project.sheets.len() > 1 => project.sheet_for_terminals(params, ["from", "to"])?,
+            None if matches!(id, CONNECT_PINS | crate::wire::route::ROUTE_WIRE) && project.sheets.len() > 1 => {
+                project.sheet_for_terminals(params, ["from", "to"])?
+            }
             sheet => project.resolve_sheet(sheet)?,
         };
         let projected = project.for_sheet(target).ok_or_else(|| CommandError::NotFound("unknown sheet ID".into()))?;

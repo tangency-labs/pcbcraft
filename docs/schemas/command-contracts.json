@@ -31014,6 +31014,66 @@
         "type": "object"
       }
     },
+    "schematic.route_wire": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "from": {
+            "additionalProperties": false,
+            "properties": {
+              "symbol": {
+                "pattern": "^symbol-[1-9][0-9]*$",
+                "type": "string"
+              },
+              "terminal": {
+                "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "symbol",
+              "terminal"
+            ],
+            "type": "object"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "to": {
+            "additionalProperties": false,
+            "properties": {
+              "symbol": {
+                "pattern": "^symbol-[1-9][0-9]*$",
+                "type": "string"
+              },
+              "terminal": {
+                "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "symbol",
+              "terminal"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "schematic.run_erc": {
       "params": {
         "additionalProperties": false,
