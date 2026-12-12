@@ -982,6 +982,8 @@ impl Flow {
         }
     }
 
+    /// Update GUI settings directly and apply a typed directive only after validation.
+    /// Keep rejected directive text editable alongside its error.
     fn setup_controls(&mut self, ui: &mut Ui, project: &Project, sources: &[NamedSource]) {
         pcbcraft_chrome::properties::field(ui, "Type", |ui| {
             pcbcraft_chrome::settings::named_choice(ui, "Analysis", &mut self.setup.mode, ANALYSES, "circuit-flow:analysis");
@@ -1127,6 +1129,7 @@ impl Flow {
         }
     }
 
+    /// Arm the chosen placement tool or clear the existing probes and chart selection.
     fn probe_controls(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
             if controls::named_button(ui, true, "Voltage", "circuit-flow:probe-voltage").clicked() {

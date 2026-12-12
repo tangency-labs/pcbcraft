@@ -127,6 +127,7 @@ fn transient_fft_reports_peak_frequency_and_amplitude() {
     assert!(spectrum::hann(&[0.0, 1e-310], &[0.0, 1.0], 0.0, 1e-310, 16).is_err());
 }
 
+/// Exercise differential and pin readings, escaped targets, numeric range, and parser error handling.
 #[test]
 fn live_expressions_evaluate_differential_and_complex_probes() {
     use pcbcraft_simulation::{
@@ -134,6 +135,7 @@ fn live_expressions_evaluate_differential_and_complex_probes() {
         expression::{Signal, evaluate},
     };
     let lookup = |signal: Signal<'_>, name: &str| match (signal, name) {
+        (Signal::Voltage, "extreme") => Some(Complex64::new(1e300, 1e-30)),
         (Signal::Voltage, "one") => Some(Complex64::new(2.0, 1.0)),
         (Signal::Voltage, "rail (sense)") => Some(Complex64::new(4.0, 2.0)),
         (Signal::Voltage, "two") => Some(Complex64::new(1.0, 1.0)),
@@ -148,6 +150,13 @@ fn live_expressions_evaluate_differential_and_complex_probes() {
     assert_eq!(evaluate(r#"V("A\"B,C")"#, lookup).unwrap(), Complex64::ONE);
     assert_eq!(evaluate("I(R1, 2)", lookup).unwrap(), Complex64::new(-0.001, 0.0));
     assert_eq!(evaluate("1e200 / 1e200", lookup).unwrap(), Complex64::ONE);
+    assert_eq!(evaluate("imag(V(extreme) / 1)", lookup).unwrap(), Complex64::new(1e-30, 0.0));
+    let imaginary_divisor = |_: Signal<'_>, name: &str| match name {
+        "extreme" => Some(Complex64::new(1e300, 1e-30)),
+        "imaginary" => Some(Complex64::I),
+        _ => None,
+    };
+    assert_eq!(evaluate("V(extreme) / V(imaginary)", imaginary_divisor).unwrap(), Complex64::new(1e-30, -1e300));
     let net = "😀".repeat(200);
     let expression = format!("V(\"{net}\")");
     assert_eq!(evaluate(&expression, |_, name| (name == net).then_some(Complex64::ONE)).unwrap(), Complex64::ONE);

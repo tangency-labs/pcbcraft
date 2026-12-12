@@ -61,6 +61,7 @@ impl<'a, F: Fn(Signal<'_>, &str) -> Option<Complex64>> Parser<'a, F> {
         }
     }
 
+    /// Apply multiplication and division left to right, returning errors for invalid divisors.
     fn product(&mut self) -> Result<Complex64, String> {
         let mut value = self.unary()?;
         loop {
@@ -103,6 +104,8 @@ impl<'a, F: Fn(Signal<'_>, &str) -> Option<Complex64>> Parser<'a, F> {
         self.number()
     }
 
+    /// Read scalar functions and signal calls. Two voltage targets form a difference,
+    /// while two current arguments identify a component and its pin.
     fn function(&mut self) -> Result<Complex64, String> {
         let end = self.rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(self.rest.len());
         let name = &self.rest[..end];
@@ -183,11 +186,18 @@ impl<'a, F: Fn(Signal<'_>, &str) -> Option<Complex64>> Parser<'a, F> {
     }
 }
 
-/// Scale the divisor before squaring and summing its components.
+/// Divide component-wise for an axial divisor to preserve small components.
+/// For other divisors, scale the operands before forming the squared norm.
 fn divide(lhs: Complex64, rhs: Complex64) -> Result<Complex64, String> {
     let scale = rhs.re.abs().max(rhs.im.abs());
     if scale == 0.0 || !scale.is_finite() {
         return Err("The expression has no finite value.".into());
+    }
+    if rhs.im == 0.0 {
+        return Ok(Complex64::new(lhs.re / rhs.re, lhs.im / rhs.re));
+    }
+    if rhs.re == 0.0 {
+        return Ok(Complex64::new(lhs.im / rhs.im, -lhs.re / rhs.im));
     }
     let re = rhs.re / scale;
     let im = rhs.im / scale;

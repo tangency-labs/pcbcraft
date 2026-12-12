@@ -345,6 +345,8 @@ impl Flow {
         self.probe_tool = next;
     }
 
+    /// Lay out resolved probe anchors with an overlay already filtered by the caller.
+    /// Use Awaiting analysis if that overlay has no text for a probe.
     fn probe_labels(&self, ui: &Ui, project: &Project, camera: &Camera, rect: Rect, overlay: Option<&Overlay>) -> Vec<Label> {
         let mut rows = BTreeMap::new();
         self.probes
@@ -373,6 +375,8 @@ impl Flow {
             .collect()
     }
 
+    /// Paint probe anchors using the caller's revision-filtered overlay.
+    /// Anchors keep their Awaiting analysis labels while a reading is unavailable.
     pub(super) fn paint_probes(&self, ui: &Ui, project: &Project, camera: &Camera, rect: Rect, overlay: Option<&Overlay>) {
         let tokens = Tokens::drawing();
         let painter = ui.painter_at(rect);

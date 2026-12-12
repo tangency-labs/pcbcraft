@@ -59,6 +59,8 @@ pub(super) fn pick(ctx: &egui::Context, save: Option<Saved>) -> Result<mpsc::Rec
     Ok(receiver)
 }
 
+/// Return cancellation if the picker closes and an error if writing or replacing the file fails.
+/// A warning means the destination was replaced and directory synchronization failed afterward.
 fn export(setup: Saved) -> Result<Outcome, String> {
     let Some(path) = rfd::FileDialog::new()
         .set_title("Save simulation setup")
