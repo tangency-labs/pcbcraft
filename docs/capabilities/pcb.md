@@ -95,8 +95,9 @@
   cannot be used with `replacements` or `via_moves`.
 - Inspect › DRC and `pcb.check_design` check shorts (including direct pad and via-mediated contact),
   clearance to resolved pad contours, width, annular ring, optional hole-to-hole and
-  hole-to-copper spacing (see [Board rules](../pcb/board-rules.md#drill-spacing)), unrouted
-  connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
+  hole-to-copper spacing (see [Board rules](../pcb/board-rules.md#drill-spacing)), an optional
+  minimum [solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) between same-side mask
+  openings, unrouted connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
 - `pcb.placement_report` reports total airwire length, crossings between airwires and
   per-net and per-footprint airwire lengths, and capacitor-to-IC distances on supply
   nets, from the accepted ratsnest, read-only, so
