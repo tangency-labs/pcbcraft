@@ -86,6 +86,31 @@ ordinary design-check path. The report is capped separately
 from other DRC checks; consumers must validate its snapshot authority before
 showing it as current. This engine API does not schedule jobs or add a command.
 
+`board::drc::PlacementCheck` does the same for courtyard overlaps, silkscreen
+clearance (including openings it could not measure) and the optional
+hole-to-hole and hole-to-copper rules. After every update its findings equal
+the findings of those kinds in a full design check of the same snapshot and
+rules. Each update captures the courtyards, legend ink, mask openings and holes
+of the whole board again, which takes time linear in the board. The pair and
+gap decisions are made again only where one of their inputs changed:
+
+- A pair of courtyards is decided again only if one of them changed, appeared
+  or moved.
+- A legend object keeps its findings while its strokes, face and the clearance
+  stay the same and no mask opening that changed, before or after, lies within
+  the clearance of a stroke.
+- A pair of holes is decided again only if one of them changed.
+- A hole keeps its hole-to-copper findings while no copper in its window, of its
+  own object or named by those findings changed. A change to copper counts for
+  its whole old and new contact islands.
+
+If captured order or drill-spacing rules change, that family is checked in
+full. Courtyard rule-area findings stay with the ordinary design check. The same
+refusals apply as for `CopperCheck`: another board, session or opening, an
+earlier revision, or a projection. A refused update keeps the previous report.
+Zones and circular copper are accepted, because none of these checks read
+zone fill.
+
 `probe()` replaces one source object when `intended_from` is given, or starts
 with unknown membership otherwise. It combines the intended memberships of all
 contacted obstacles before evaluating the result, so an initially unnamed probe
