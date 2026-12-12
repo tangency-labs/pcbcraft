@@ -663,15 +663,19 @@ fn custom_shortcuts_global_search_cursor_and_enter_reveal_scroll_into_view() -> 
     assert!(find_target(&h, "keymap:capture:board.remove_pours").is_none());
 
     h.key_press(Key::Enter);
-    h.run();
-    h.run();
+    // Step 3 frames (~0.3 s, inside REVEAL_SECONDS) so scroll_to_rect settles while the reveal
+    // outline is still active; h.run() would advance until the reveal expires.
+    for _ in 0..3 {
+        h.step();
+    }
 
     // Enter must switch to Shortcuts, clear search (neighbor rows reappear), and scroll
     // Pour copper into the visible area (moving the top filter above the scroll viewport).
     assert!(find_target(&h, "keymap:capture:board.pour_copper").is_some(), "Pour copper must be scrolled into view after Enter reveal");
     assert!(find_target(&h, "keymap:capture:board.remove_pours").is_some(), "search should be cleared on the full Shortcuts page");
     assert!(find_target(&h, "keymap:filter").is_none(), "Shortcuts viewport should have scrolled down past the top filter");
-    assert!(repaint_delay(&h) < Duration::MAX, "active reveal outline should keep requesting repaint");
+    assert_eq!(repaint_delay(&h), Duration::ZERO, "active reveal outline should keep requesting repaint");
+    h.run();
 
     // Arrow-key search selection across duplicate-label rows ("Rotate counterclockwise" in Board
     // and Library Editors): pressing ArrowDown once targets Library Editors rather than Board.
@@ -686,17 +690,16 @@ fn custom_shortcuts_global_search_cursor_and_enter_reveal_scroll_into_view() -> 
     h.key_press(Key::ArrowDown);
     h.run();
     h.key_press(Key::Enter);
-    h.run();
-    h.run();
+    for _ in 0..3 {
+        h.step();
+    }
 
     assert!(
         find_target(&h, "keymap:capture:library.rotate_ccw").is_some(),
         "Library Rotate counterclockwise must be scrolled into view after ArrowDown + Enter"
     );
-    assert!(
-        find_target(&h, "keymap:capture:library.properties").is_some(),
-        "Library Editors neighbors should be visible once search clears"
-    );
+    assert!(find_target(&h, "keymap:capture:library.properties").is_some(), "Library Editors neighbors should be visible once search clears");
     assert!(find_target(&h, "keymap:filter").is_none());
+    assert_eq!(repaint_delay(&h), Duration::ZERO);
     Ok(())
 }
