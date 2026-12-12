@@ -925,7 +925,9 @@ offers highlight only (the default), all views, other views following primary,
 or primary following other views. Following reveals out-of-view items once while
 preserving zoom. When you select a PCB footprint, a following schematic pane
 can switch to the sheet containing its linked symbol. The pane does not take
-focus or select that symbol for editing. Primary is the original view even if detached, and its
+focus or select that symbol for editing. An inspected pin or pad highlights its exact
+[counterparts](schematic/pin-pad-selection.md#counterparts-in-other-views) in the other views
+without following them, and the status bar names one that has none. Primary is the original view even if detached, and its
 pane keeps the role whichever sheet it shows; closing it transfers that role to the main window's focused view. Delete acts only on the
 focused view's own selection, and clearing the source selection clears its
 highlights.

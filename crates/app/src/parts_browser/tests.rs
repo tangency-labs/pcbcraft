@@ -691,14 +691,30 @@ fn live_panel_commands_open_and_close_modal_catalog_without_switching_modes() {
 #[test]
 fn equivalent_source_registrations_do_not_duplicate_catalog_libraries() {
     let mut h = editor(1400.);
+    let catalog = h.state().session.libraries();
+    let library_count = collections(&catalog.inspect()).len();
+    let entry_count = entries("", catalog).len();
     let (_, docs) = library::bundled_documents().find(|(id, _)| *id == "basic-components").unwrap();
     h.state_mut().session.execute(library::sources::LOAD, &json!({"source":"folder-copy","documents":docs})).unwrap();
     h.run();
-    assert_eq!(collections(&h.state().session.libraries().inspect()).len(), 3);
-    assert_eq!(entries("", h.state().session.libraries()).len(), 41);
+    assert_eq!(collections(&h.state().session.libraries().inspect()).len(), library_count);
+    assert_eq!(entries("", h.state().session.libraries()).len(), entry_count);
     h.get_by_label("Basic components");
     click(&mut h, "Basic components");
     h.get_by_label("Capacitor");
+}
+
+/// A fresh session can place the voltage source from the default Simulation collection.
+#[test]
+fn simulation_source_is_in_the_default_symbol_catalog() {
+    let mut h = editor(1400.);
+    click(&mut h, "Simulation");
+    click(&mut h, "Voltage source");
+    click(&mut h, "Place");
+    click(&mut h, "Schematic canvas");
+    let source = &h.state().session.project().unwrap().symbols()[0];
+    assert_eq!(source.definition.library, "simulation");
+    assert_eq!(source.definition.id, "voltage-source");
 }
 
 /// Catalog placement and property edits preserve the central native part/MPN relation through the GUI path.
@@ -984,13 +1000,14 @@ fn scale_catalog(libraries: usize, parts: usize) -> library::sources::Catalog {
 #[ignore = "opt-in catalog scale diagnostic"]
 fn catalog_scale_probe() {
     let catalog = scale_catalog(16, 200);
+    let default_sources = library::sources::Catalog::bundled().inspect().as_array().unwrap().len();
     let mut browser = PartsBrowser::default();
     let mut samples = Vec::new();
     for _ in 0..10 {
         let start = std::time::Instant::now();
         let rows = browser.catalog_results(&catalog);
         assert!(rows.all.len() >= 3200);
-        assert_eq!(rows.sources.as_array().unwrap().len(), 18);
+        assert_eq!(rows.sources.as_array().unwrap().len(), default_sources + 16);
         samples.push(start.elapsed().as_nanos());
     }
     println!("CATALOG_SCALE_NS={samples:?}");
@@ -1055,6 +1072,7 @@ fn expanded_catalog_defaults_to_seventy_percent_and_remembers_resizing() {
         click(&mut harness, "Library preferences…");
         harness.get_by_label("Include Basic components");
         harness.get_by_label("Include Power");
+        harness.get_by_label("Include Simulation");
         click(&mut harness, "Cancel");
         assert!(harness.state().parts.open);
     }
@@ -1069,16 +1087,21 @@ fn library_preferences_apply_cancel_and_filter_catalog_only() {
     click(&mut h, "Filters…");
     click(&mut h, "Library preferences…");
     click(&mut h, "Include Basic components");
+    click(&mut h, "Include Simulation");
     click(&mut h, "Cancel");
     assert!(h.state().session.libraries().builtin_enabled("basic-components"));
+    assert!(h.state().session.libraries().builtin_enabled("simulation"));
     click(&mut h, "Filters…");
     click(&mut h, "Library preferences…");
+    click(&mut h, "Include Simulation");
     click(&mut h, "Use placement filters");
     click(&mut h, "Require manufacturer and MPN");
     click(&mut h, "OK");
     h.run();
     assert!(h.query_by_label("Resistor").is_none());
     h.get_by_label("GND");
+    assert!(!h.state().session.libraries().builtin_enabled("simulation"));
+    assert!(h.state().session.libraries().latest_symbol("simulation", "voltage-source").is_none());
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     assert_eq!(h.state().session.revision(), revision);
     // The setting filters choices; ordinary engine editing retains the flexible schema contract.

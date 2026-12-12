@@ -191,6 +191,7 @@ enum ParamKind {
     ReferencePolicy,
     CreateBoard,
     PartMetadata,
+    SimulationSource,
     /// Bulk component edit rows, one per `component-N`.
     PartFieldEdits,
     OptionalNativeId,
@@ -540,6 +541,7 @@ impl ParamKind {
             Self::ReferencePolicy => json!({"type":"string","enum":["renumber","preserve"]}),
             Self::CreateBoard => json!({"type":"boolean"}),
             Self::PartMetadata => schematic::fields::metadata_schema(),
+            Self::SimulationSource => schematic::source::schema(),
             Self::PartFieldEdits => part_instances::fields::edits_schema(),
             Self::UnconnectedPads => {
                 json!({"type":"array","maxItems":board::definition::MAX_PADS,"uniqueItems":true,"items":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}})
@@ -1050,6 +1052,9 @@ impl ParamKind {
                 .filter(|m| m.validate().is_ok())
                 .map(|_| ())
                 .ok_or("must contain valid component fields and attributes"),
+            Self::SimulationSource => serde_json::from_value::<Option<schematic::source::SourceSettings>>(value.clone())
+                .map(|_| ())
+                .map_err(|_| "must contain valid independent source settings or null"),
             Self::PartFieldEdits => part_instances::fields::validate_edits(value),
             Self::ReferenceText => serde_json::from_value::<Option<board::reference::Text>>(value.clone())
                 .ok()
@@ -1966,7 +1971,8 @@ pub const DELETE_SYMBOL: &str = "schematic.delete_symbol";
 pub const SET_SYMBOL_FIELDS: &str = "schematic.set_symbol_fields";
 /// `schematic.set_symbol_fields` parameters that edit the symbol; a request must name at least
 /// one of them, and each omitted one keeps its current state.
-const SYMBOL_FIELD_EDITS: [&str; 8] = ["reference", "value", "designator_locked", "metadata", "field_layout", "rotation", "x_nm", "y_nm"];
+const SYMBOL_FIELD_EDITS: [&str; 9] =
+    ["reference", "value", "designator_locked", "metadata", "field_layout", "rotation", "x_nm", "y_nm", "simulation_source"];
 /// Assign a pinned generic footprint and record its physical pad mapping.
 pub const PLACE_FOOTPRINT: &str = "pcb.place_footprint";
 pub use board::assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINTS};
@@ -3123,6 +3129,12 @@ const CATALOG: &[Command] = &[
                 name: "metadata",
                 summary: "Replace component fields and attributes; omission preserves them",
                 kind: ParamKind::PartMetadata,
+            },
+            Param {
+                required: false,
+                name: "simulation_source",
+                summary: "Set independent simulation source parameters; null restores defaults",
+                kind: ParamKind::SimulationSource,
             },
             Param {
                 required: false,
@@ -8422,6 +8434,7 @@ impl Session {
                 designator_locked: false,
                 value: params["value"].as_str().unwrap_or(definition.default_value()).to_owned(),
                 metadata: defaults.metadata,
+                simulation_source: None,
                 part: None,
                 no_connects: BTreeMap::new(),
             }
@@ -8598,7 +8611,7 @@ impl Session {
     /// Validation/contact failures reject the entire edit; unchanged edits are no-ops.
     fn set_symbol_fields(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
-        if !SYMBOL_FIELD_EDITS.iter().any(|name| params.get(*name).is_some_and(|value| !value.is_null())) {
+        if !SYMBOL_FIELD_EDITS.iter().any(|name| params.get(*name).is_some_and(|value| !value.is_null() || *name == "simulation_source")) {
             return Err(CommandError::InvalidParams(format!(
                 "`{SET_SYMBOL_FIELDS}` needs at least one of {}",
                 SYMBOL_FIELD_EDITS.map(|name| format!("`{name}`")).join(", ")
@@ -8647,6 +8660,15 @@ impl Session {
         {
             return Err(CommandError::InvalidParams("Remove the component's board footprint before excluding it from the board.".into()));
         }
+        let simulation_source = if let Some(value) = params.get("simulation_source") {
+            if !component.definition.simulation.as_ref().is_some_and(|binding| binding.model.is_source()) {
+                return Err(CommandError::InvalidParams("The symbol does not declare an independent simulation source.".into()));
+            }
+            serde_json::from_value::<Option<schematic::source::SourceSettings>>(value.clone())
+                .map_err(|error| CommandError::InvalidParams(error.to_string()))?
+        } else {
+            component.simulation_source
+        };
         let field_layout = params
             .get("field_layout")
             .map(|v| serde_json::from_value::<schematic::fields::Layouts>(v.clone()))
@@ -8659,6 +8681,7 @@ impl Session {
             && component.designator_locked == designator_locked
             && component.part == part_selection
             && component.metadata == metadata
+            && component.simulation_source == simulation_source
             && project.symbols[index].field_layout == field_layout
             && project.symbols[index].rotation == rotation
             && position == original_position
@@ -8671,6 +8694,7 @@ impl Session {
         component.designator_locked = designator_locked;
         component.part = part_selection;
         component.metadata = metadata;
+        component.simulation_source = simulation_source;
         let mut next = if position != original_position {
             project.transformed_symbol(
                 &project.symbols[index].id(),

@@ -1108,10 +1108,10 @@ the dialog size; the side panel is 180 to 640 points wide, and the initial
 preview is narrower so additional results fit beside it.
 
 Live MCP uses `app.set_preferences` for the same discovery settings:
-`builtin_basic_components`, `builtin_power` and an optional complete
-`placement_filter` object, whose optional `package_name` (1 to 64 characters) and
-`manufacturer_name` (1 to 128 characters) are the Filters menu's names, trimmed
-and on one line. Missing top-level settings stay unchanged, while the
+`builtin_basic_components`, `builtin_power`, `builtin_simulation`, and an optional
+complete `placement_filter` object. Its optional `package_name` (1 to 64 characters)
+and `manufacturer_name` (1 to 128 characters) match the Filters menu's names,
+trimmed and on one line. Missing top-level settings stay unchanged, while the
 filter object replaces its prior criteria. Inspection returns
 `library_preferences` including the exact saved category and typed comparisons.
 Invalid criteria reject the complete settings update before changing preferences,

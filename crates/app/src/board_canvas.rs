@@ -174,6 +174,8 @@ impl FootprintCache {
 #[derive(Default)]
 pub(super) struct Overlays<'a> {
     pub(super) drc: &'a [(Point, bool)],
+    /// Exact lands of another view's pin/pad inspection, lit like this view's inspected lands.
+    pub(super) counterparts: &'a [pcbcraft_engine::board::correspondence::Source],
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) reference: Option<crate::board_reference_check::Location>,
 }
@@ -825,7 +827,7 @@ pub(super) fn show(
         (Some(ratsnest), Some(connectivity)) if filter_airwires => Some(state.airwire_nets.get(ratsnest, connectivity)),
         _ => None,
     };
-    let inspected_pads = crate::inspection_selection::pad_numbers(project.target, inspection);
+    let inspected_pads = crate::inspection_selection::pad_numbers(project.target, inspection.iter().chain(overlays.counterparts));
     let mut collision_pads = Vec::new();
     let inks = PadInk {
         copper: color,
