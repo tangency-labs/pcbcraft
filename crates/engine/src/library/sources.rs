@@ -4,6 +4,7 @@ mod deletion;
 mod export;
 pub mod inventory;
 pub mod lifecycle;
+mod model_assets;
 mod read_symbol;
 mod reference_images;
 mod updates;
@@ -66,7 +67,7 @@ pub const REVIEW_PACKAGE_MAP: &str = "library.review_package_map";
 pub const READ_SYMBOL: &str = "library.read_symbol";
 /// Normalize typed quantity input into the canonical base-unit representation.
 pub const PARSE_QUANTITY: &str = "library.parse_quantity";
-/// Compare two loaded candidates of one category: values, packages and typed requirement findings.
+/// Compare two loaded candidates of one category or of different ones: values, packages and typed requirement findings.
 pub const COMPARE_PARTS: &str = "library.compare_parts";
 /// Prepare validated native revision documents; only a host can confirm a durable publication.
 pub const PREPARE_PART_PUBLICATION: &str = "library.prepare_part_publication";
@@ -80,6 +81,8 @@ pub const PREVIEW_PIN_REMAP: &str = "library.preview_pin_remap";
 pub const PREVIEW_PIN_TABLE: &str = "library.preview_pin_table";
 /// Compare a footprint's surface pads against IPC-7351 lands computed from package dimensions.
 pub const CHECK_LAND_PATTERN_DEVIATION: &str = "library.check_land_pattern_deviation";
+/// Generate a new footprint draft from IPC-7351 lands computed from package dimensions.
+pub const GENERATE_LAND_PATTERN_FOOTPRINT: &str = "library.generate_land_pattern_footprint";
 
 /// Accept missing legacy attribution only when every definition field otherwise matches.
 /// Complete source definitions still compare their full content, including provenance.
@@ -112,7 +115,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 21] = [
+pub(crate) const COMMANDS: [Command; 22] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -328,7 +331,7 @@ pub(crate) const COMMANDS: [Command; 21] = [
     Command {
         id: COMPARE_PARTS,
         title: "Compare native candidates",
-        summary: "Show two loaded parts or manufacturer parts of one category side by side: canonical values, packages and typed requirement findings. Missing values stay unknown. No project edit.",
+        summary: "Show two loaded parts or manufacturer parts side by side, of one category or of different ones: canonical values, packages and typed requirement findings. Each category's own fields show on its side. Missing values stay unknown. No project edit.",
         params: &[
             Param {
                 name: "candidates",
@@ -470,6 +473,25 @@ pub(crate) const COMMANDS: [Command; 21] = [
                 summary: "Optional non-negative maximum allowed deviation (nm) to evaluate `within_tolerance`",
                 required: false,
                 kind: ParamKind::LandPatternTolerance,
+            },
+        ],
+    },
+    Command {
+        id: GENERATE_LAND_PATTERN_FOOTPRINT,
+        title: "Generate footprint from land pattern",
+        summary: "Create a footprint draft from IPC-7351 lands. Builds pads, fabrication outline, courtyard and silkscreen from package dimensions. Returns an unsaved authoring item; changes no library, document or project.",
+        params: &[
+            Param {
+                name: "input",
+                summary: "IPC-7351 package family, density level, dimension limits (nm) and fabrication/placement tolerances (nm); gull-wing needs body_width",
+                required: true,
+                kind: ParamKind::LandPatternInput,
+            },
+            Param {
+                name: "footprint",
+                summary: "New footprint id and display name, gull-wing body_length limits (nm), optional reference_prefix (at most 4 UTF-8 bytes) and default_value (at most 256 UTF-8 bytes)",
+                required: true,
+                kind: ParamKind::LandPatternFootprint,
             },
         ],
     },
@@ -658,6 +680,8 @@ pub struct NativeSource {
     /// The original text, kept so the whole library can be exported unchanged.
     documents: Documents,
     reference_images: BTreeMap<String, Arc<[u8]>>,
+    /// Where Embed reads this library's model bytes; none for sources loaded from documents.
+    model_reader: Option<model_assets::ModelReader>,
 }
 impl NativeSource {
     /// Stable manifest identity, including for sources with no valid item documents.
@@ -704,6 +728,7 @@ impl NativeSource {
             rejected: Vec::new(),
             documents: documents.clone(),
             reference_images: BTreeMap::new(),
+            model_reader: None,
         };
         for (path, text) in documents.iter().filter(|(path, _)| path.as_str() != "library.json") {
             if path.starts_with("lifecycle-assertions/") {
@@ -1279,6 +1304,7 @@ impl Catalog {
                 rejected: Vec::new(),
                 documents: Documents::new(),
                 reference_images: BTreeMap::new(),
+                model_reader: None,
             });
             // Embedded registrations are bounded by this repository's delivery adapter.
             let source_id = format!("bundled-{id}");
@@ -1707,6 +1733,9 @@ impl Session {
             PREVIEW_PIN_TABLE => crate::authoring::pin_table::preview_from_params(params).map_err(CommandError::InvalidParams),
             CHECK_LAND_PATTERN_DEVIATION => {
                 crate::board::land_pattern::deviation::check_from_params(params, &self.libraries).map_err(CommandError::InvalidParams)
+            }
+            GENERATE_LAND_PATTERN_FOOTPRINT => {
+                crate::board::land_pattern::generate::generate_from_params(params).map_err(CommandError::InvalidParams)
             }
             PREVIEW_PIN_REMAP => {
                 let fail = CommandError::InvalidParams;
