@@ -201,6 +201,8 @@ enum ParamKind {
     CompareRequirements,
     /// Exactly two part or manufacturer-part item keys to compare.
     CompareCandidates,
+    /// Distinct category field IDs a compared value must be present for.
+    CompareFields,
     UnconnectedPads,
     FieldLayouts,
     ReferenceText,
@@ -552,6 +554,7 @@ impl ParamKind {
             }
             Self::PartRequirements => crate::library::parts::requirements_schema(),
             Self::CompareRequirements => crate::library::parts::unit_requirements_schema(),
+            Self::CompareFields => json!({"type":"array","maxItems":64,"uniqueItems":true,"items":{"type":"string"}}),
             Self::CompareCandidates => {
                 json!({"type":"array","minItems":2,"maxItems":2,"items":{"type":"object","additionalProperties":false,"required":["kind","library","id","revision"],"properties":{"kind":{"enum":["part","manufacturer_part"]},"library":Self::LibrarySource.schema(),"id":Self::LibrarySource.schema(),"revision":Self::DefinitionRevision.schema()}}})
             }
@@ -1047,6 +1050,16 @@ impl ParamKind {
                 Ok(())
             }
             Self::CompareCandidates => Err("must be exactly two part or manufacturer_part keys"),
+            Self::CompareFields
+                if serde_json::from_value::<Vec<String>>(value.clone()).is_ok_and(|ids| {
+                    ids.len() <= 64
+                        && ids.iter().all(|id| library::parts::field_id(id))
+                        && ids.iter().collect::<std::collections::BTreeSet<_>>().len() == ids.len()
+                }) =>
+            {
+                Ok(())
+            }
+            Self::CompareFields => Err("must be at most 64 distinct category field IDs"),
             Self::PartMetadata => serde_json::from_value::<schematic::fields::Metadata>(value.clone())
                 .ok()
                 .filter(|m| m.validate().is_ok())
