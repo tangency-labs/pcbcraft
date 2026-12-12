@@ -456,6 +456,8 @@ fn report_open_paths_enclose_the_body() {
                 definition.artwork.push(Artwork {
                     purpose,
                     graphic: Graphic { geometry: Geometry::Line { from: a, to: b }, stroke_nm: 100_000, fill: Fill::None },
+                    height_min_nm: None,
+                    height_max_nm: None,
                 });
             }
         }
@@ -1147,6 +1149,8 @@ fn via_only_board(positions: impl IntoIterator<Item = Point>) -> (Session, Uuid)
             id: Uuid::from_u128(0x1000_0000 + index as u128),
             net_assignment: None,
             locked: false,
+            stitch_group: None,
+            protection: None,
             at,
             diameter_nm: 500_000,
             drill_nm: 250_000,
@@ -1378,6 +1382,8 @@ fn report_enforces_synchronous_probe_access_work_budget() {
         .map(|_| Artwork {
             purpose: GraphicPurpose::Courtyard,
             graphic: Graphic { geometry: Geometry::Polyline { points: u_points.clone(), closed: true }, stroke_nm: 100_000, fill: Fill::None },
+            height_min_nm: None,
+            height_max_nm: None,
         })
         .collect();
     let mut probe_def = (*basic_components("resistor-0402").unwrap()).clone();
