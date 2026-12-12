@@ -125,11 +125,11 @@ pub(super) fn visual(label: &Label) -> chrome::Style {
 }
 
 /// Measure name/glyph bounds without adding any shapes to the scene.
-pub(super) fn bounds(painter: &egui::Painter, camera: &Camera, rect: Rect, label: &Label) -> Rect {
+pub(super) fn bounds(project: &Project, painter: &egui::Painter, camera: &Camera, rect: Rect, label: &Label) -> Rect {
     chrome::bounds_with_text(
         painter,
         camera.screen(label.at, rect),
-        &label.name,
+        &project.resolved_net_name(&label.name),
         visual(label),
         label.rotation,
         camera.unit_step(),
@@ -192,7 +192,7 @@ pub(super) fn hovered(project: &Project, camera: &Camera, ctx: &egui::Context, a
         chrome::bounds_with_text(
             &ctx.debug_painter(),
             camera.screen(label.at, rect),
-            &label.name,
+            &project.resolved_net_name(&label.name),
             visual(label),
             label.rotation,
             camera.unit_step(),
@@ -235,7 +235,7 @@ pub(super) fn paint(
         chrome::paint_with_text_state(
             &painter,
             camera.screen(label.at, rect),
-            &label.name,
+            &project.resolved_net_name(&label.name),
             visual(label),
             label.rotation,
             camera.unit_step(),
@@ -257,7 +257,7 @@ pub(super) fn paint(
         chrome::paint_with_text_state(
             &painter,
             camera.screen(at, rect),
-            &label.name,
+            &project.resolved_net_name(&label.name),
             visual(label),
             rotation,
             camera.unit_step(),
@@ -323,7 +323,7 @@ pub(super) fn input(
             .net_labels()
             .iter()
             .rev()
-            .find(|label| filters.allows_net_label(label.style) && bounds(ui.painter(), camera, rect, label).contains(origin))
+            .find(|label| filters.allows_net_label(label.style) && bounds(project, ui.painter(), camera, rect, label).contains(origin))
     {
         if selection.len() <= 1 || !selection.net_labels.contains(&label.object_id()) {
             return Some(Some(Click::NetLabelDrag(label.clone(), camera.screen(label.at, rect) - origin)));
@@ -347,7 +347,7 @@ pub(super) fn input(
             .net_labels()
             .iter()
             .rev()
-            .find(|label| filters.allows_net_label(label.style) && bounds(ui.painter(), camera, rect, label).contains(p))
+            .find(|label| filters.allows_net_label(label.style) && bounds(project, ui.painter(), camera, rect, label).contains(p))
             .cloned()
     };
     let hit = response.hover_pos().or_else(|| response.interact_pointer_pos()).and_then(&hit_at);
@@ -377,16 +377,21 @@ pub(super) fn input(
         && let Some(label) = project.net_labels().iter().find(|label| label.id == id && filters.allows_net_label(label.style))
         && let Some(menu) =
             pcbcraft_chrome::menu::named_context_with_click(response, format!("canvas_menu:{}:schematic:net_label:{id}", view.0), routed, |ui| {
-                if MenuItem::new("Edit text…").show(ui) {
+                use pcbcraft_chrome::workspace::ToolIcon;
+                if MenuItem::new("Edit text…").tool_icon(ToolIcon::Text).show(ui) {
                     return Some(Click::NetLabelAction(label.clone(), Action::EditText));
                 }
-                if MenuItem::new("Move to New Sheet…").show(ui) {
+                if MenuItem::new("Move to New Sheet…").tool_icon(ToolIcon::Sheet).show(ui) {
                     return Some(Click::SplitNetLabel(label.id));
                 }
-                for (name, action) in
-                    [("Properties…", Action::Properties), ("Move", Action::Move), ("Rotate", Action::Rotate), ("Delete Net Label", Action::Delete)]
-                {
-                    if MenuItem::new(name).show(ui) {
+                for (name, icon, action) in [
+                    ("Properties…", ToolIcon::Settings, Action::Properties),
+                    ("Move", ToolIcon::Move, Action::Move),
+                    ("Rotate", ToolIcon::Rotate, Action::Rotate),
+                    ("Delete Net Label", ToolIcon::Delete, Action::Delete),
+                ] {
+                    let row = MenuItem::new(name).tool_icon(icon);
+                    if if matches!(action, Action::Delete) { row.danger() } else { row }.show(ui) {
                         return Some(Click::NetLabelAction(label.clone(), action));
                     }
                 }

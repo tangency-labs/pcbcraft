@@ -81,15 +81,15 @@ impl VertexMenu {
         {
             return None;
         }
-        use pcbcraft_chrome::menu::MenuItem;
+        use pcbcraft_chrome::{menu::MenuItem, workspace::ToolIcon};
         if let Some(vertex) = self.action.vertex() {
-            if MenuItem::new("Chamfer corner…").show(ui) {
+            if MenuItem::new("Chamfer corner…").tool_icon(ToolIcon::Chamfer).show(ui) {
                 return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: Some(vec![vertex]) });
             }
-            if MenuItem::new("Chamfer all corners…").show(ui) {
+            if MenuItem::new("Chamfer all corners…").tool_icon(ToolIcon::Chamfer).show(ui) {
                 return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: None });
             }
-        } else if MenuItem::new("Chamfer corners…").show(ui) {
+        } else if MenuItem::new("Chamfer corners…").tool_icon(ToolIcon::Chamfer).show(ui) {
             return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: None });
         }
         None
@@ -248,11 +248,12 @@ fn path(drawing: &Drawing) -> Path<'_> {
     Path { points: &drawing.points, closed: drawing.closed, stroke_nm: drawing.stroke_nm }
 }
 
-fn hit(pointer: Pos2, camera: &Camera, rect: Rect, drawing: &Drawing) -> bool {
+/// Pick resolved physical text ink or the authored non-text edge in this board context.
+fn hit(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, drawing: &Drawing) -> bool {
     let canvas = Canvas { camera, rect };
     if drawing.text.is_some() {
-        return drawing
-            .text_paths()
+        return view
+            .drawing_text_paths(drawing)
             .iter()
             .any(|points| canvas.hit_edge(pointer, Path { points, closed: points.len() == 1, stroke_nm: drawing.stroke_nm }));
     }
@@ -261,17 +262,19 @@ fn hit(pointer: Pos2, camera: &Camera, rect: Rect, drawing: &Drawing) -> bool {
 
 /// Prefer selected handles, then another edge. A selected closed path can be moved by its
 /// interior when no edge is hit. Open-path edge drags continue to translate the whole path.
+/// Prefer selected handles, then visible drawing ink, using the same resolved text as paint.
 fn drag_target<'a>(
     pointer: Pos2,
     camera: &Camera,
     rect: Rect,
+    view: BoardView<'_>,
     selected: Option<&'a Drawing>,
     drawings: &'a [Drawing],
 ) -> Option<(&'a Drawing, Option<Handle>)> {
     let canvas = Canvas { camera, rect };
     let handle = |drawing: &'a Drawing| {
         if drawing.text.is_some() {
-            return hit(pointer, camera, rect, drawing).then_some((drawing, None));
+            return hit(pointer, camera, rect, view, drawing).then_some((drawing, None));
         }
         let handle = canvas.handle(pointer, path(drawing))?;
         Some((drawing, drawing.arcs.is_empty().then_some(handle)))
@@ -326,7 +329,7 @@ pub(super) fn edge_choices(
         .geometry(view, hidden)
         .into_iter()
         .rev()
-        .filter(move |drawing| !hidden.contains(&drawing.layer.to_string()) && hit(pointer, camera, rect, drawing))
+        .filter(move |drawing| !hidden.contains(&drawing.layer.to_string()) && hit(pointer, camera, rect, view, drawing))
         .map(|drawing| drawing.id)
 }
 
@@ -444,7 +447,9 @@ pub(super) fn interact(
         && ui.input(|input| input.pointer.primary_pressed())
         && (state.tool.is_some()
             || selectable
-                && ui.input(|input| input.pointer.press_origin()).is_some_and(|at| drag_target(at, camera, rect, selected, &drawings).is_some()))
+                && ui
+                    .input(|input| input.pointer.press_origin())
+                    .is_some_and(|at| drag_target(at, camera, rect, view, selected, &drawings).is_some()))
     {
         state.press = Some(source);
     }
@@ -541,7 +546,7 @@ pub(super) fn interact(
         };
         if let Some(origin) = origin
             && let Some((drawing, handle)) =
-                if move_requested { selected.map(|drawing| (drawing, None)) } else { drag_target(origin, camera, rect, selected, &drawings) }
+                if move_requested { selected.map(|drawing| (drawing, None)) } else { drag_target(origin, camera, rect, view, selected, &drawings) }
         {
             state.select(Some(drawing.id.to_string()));
             state.edit = Some(Edit {
@@ -587,7 +592,7 @@ pub(super) fn interact(
         }
     } else if response.clicked() {
         let selected =
-            pointer.and_then(|pointer| drawings.iter().rev().find(|drawing| hit(pointer, camera, rect, drawing))).map(|drawing| drawing.id);
+            pointer.and_then(|pointer| drawings.iter().rev().find(|drawing| hit(pointer, camera, rect, view, drawing))).map(|drawing| drawing.id);
         if extend {
             if let Some(id) = selected {
                 let mut selection = state.selection();
@@ -607,6 +612,8 @@ pub(super) fn interact(
 /// Paint only visible layer graphics and disposable previews; selected vertices are handles,
 /// not copper pads or electrical edit selections. Physical widths scale with the camera;
 /// legacy hairlines retain their original presentation.
+/// With `dimensions`, a single selected closed non-zone drawing also shows its width, height and
+/// edge lengths in that unit, following an in-progress drag.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     painter: &egui::Painter,
@@ -618,12 +625,14 @@ pub(super) fn paint(
     hidden: &BTreeSet<String>,
     appearance: &crate::board_appearance::Appearance,
     palette: Option<&std::collections::BTreeMap<uuid::Uuid, egui::Color32>>,
+    dimensions: Option<pcbcraft_chrome::units::Unit>,
     hatch_unconfirmed_previews: bool,
     preview_selection: bool,
 ) {
     use pcbcraft_chrome::board::PreviewState;
     let layers = view.layers();
     let mut visible_fills = BTreeSet::new();
+    let mut dimensioned = None;
     for mut drawing in state.geometry(view, hidden).into_iter().filter(|drawing| !hidden.contains(&drawing.layer.to_string())) {
         let mut is_preview = false;
         if let Some(edit) = state.edit.as_ref().filter(|edit| edit.drawing.id == drawing.id) {
@@ -636,6 +645,10 @@ pub(super) fn paint(
         is_preview |= preview_selection && selected;
         let preview_state = PreviewState::commit(hatch_unconfirmed_previews && is_preview);
         let drawing_preview = preview_state != PreviewState::Solid && is_preview;
+        if dimensions.is_some() && !state.zone && drawing.closed && drawing.text.is_none() && state.selected.as_ref() == Some(&drawing.id.to_string())
+        {
+            dimensioned = Some(drawing.clone());
+        }
         let net_color = palette.and_then(|palette| {
             let zone = view.zones().iter().find(|zone| zone.id == drawing.id)?;
             (view.zone_net_state(zone.net) == "active").then(|| palette.get(&zone.net)).flatten().copied()
@@ -649,7 +662,7 @@ pub(super) fn paint(
         if let Some(width) = drawing.stroke_nm.filter(|_| drawing.text.is_some()) {
             let width = width as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
             let color = if selected && preview_state == PreviewState::Solid { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
-            for path in drawing.text_paths() {
+            for path in view.drawing_text_paths(&drawing) {
                 let mut screen = path.into_iter().map(|point| camera.screen(point, rect));
                 if let Some(mut previous) = screen.next() {
                     let mut segments = screen.peekable();
@@ -730,6 +743,9 @@ pub(super) fn paint(
         }
     }
     state.filled_meshes.retain(|id, _| visible_fills.contains(id));
+    if let (Some(drawing), Some(unit)) = (&dimensioned, dimensions) {
+        crate::board_outline_dimensions::paint(painter, rect, camera, drawing, unit);
+    }
     if let Some(snap) = state.edit.as_ref().and_then(|edit| edit.drag.alignment) {
         (Canvas { camera, rect }).paint_guides(painter, snap);
     }

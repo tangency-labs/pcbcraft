@@ -150,11 +150,29 @@ pub fn drawing_vertices(p: &Painter, points: impl IntoIterator<Item = Pos2>) {
     vertex_handles(p, points, canvas_scheme::active().selection);
 }
 
-/// Draw the shared handles for an editable canvas path in `color`; canvases outside the PCB
-/// scheme, such as the symbol editor, pass their own.
+/// Draw the shared handles for an editable canvas path: white squares bordered in `color`, so
+/// they stand out on light and dark canvases and on ink of the same colour. Canvases outside the
+/// PCB scheme, such as the symbol editor, pass their own colour.
 pub fn vertex_handles(p: &Painter, points: impl IntoIterator<Item = Pos2>, color: Color32) {
     for point in points {
-        p.rect_filled(Rect::from_center_size(point, vec2(7., 7.)), 0, color);
+        p.rect(Rect::from_center_size(point, vec2(9., 9.)), 0, Color32::WHITE, Stroke::new(1.5, color), egui::StrokeKind::Inside);
+    }
+}
+
+/// Paint a translucent halo along a selected path, 4 points past each side of ink `width` points
+/// wide. Paint it before the ink. Paths with fewer than two points are skipped.
+pub fn selection_halo(p: &Painter, points: Vec<Pos2>, closed: bool, width: f32, color: Color32) {
+    if points.len() < 2 {
+        return;
+    }
+    let stroke = Stroke::new(width + 8., color.gamma_multiply(0.35));
+    p.add(if closed { egui::Shape::closed_line(points, stroke) } else { egui::Shape::line(points, stroke) });
+}
+
+/// Tint the inside of a selected shape. `points` must outline a convex polygon.
+pub fn selection_tint(p: &Painter, points: Vec<Pos2>, color: Color32) {
+    if points.len() >= 3 {
+        p.add(egui::Shape::convex_polygon(points, color.gamma_multiply(0.12), Stroke::NONE));
     }
 }
 
@@ -323,6 +341,122 @@ pub fn measurement(p: &Painter, a: Pos2, b: Pos2, label: &str) {
     let rect = Rect::from_center_size(at, galley.size() + vec2(t.space_8, t.space_4));
     p.rect_filled(rect, t.radius_sm, t.panel);
     p.galley(rect.center() - galley.size() / 2., galley, t.text);
+}
+
+/// Draw a driving dimension between `a` and `b`, set off by `offset` screen pixels: thin
+/// extension lines from the measured points, a dimension line with arrowheads, and `label` in a
+/// chip at its middle. Callers choose the offset direction so the dimension sits outside the shape.
+pub fn dimension(p: &Painter, a: Pos2, b: Pos2, offset: Vec2, label: &str) {
+    let ink = canvas_scheme::active().selection;
+    let stroke = Stroke::new(1., ink);
+    let (from, to) = (a + offset, b + offset);
+    let gap = offset.normalized() * 3.;
+    if offset.length() > 4. {
+        let faint = Stroke::new(1., ink.gamma_multiply(0.6));
+        p.line_segment([a + gap, from + gap], faint);
+        p.line_segment([b + gap, to + gap], faint);
+    }
+    p.line_segment([from, to], stroke);
+    let direction = (to - from).normalized();
+    if direction.is_finite() && (to - from).length() > 16. {
+        let normal = vec2(-direction.y, direction.x);
+        for (tip, back) in [(from, direction), (to, -direction)] {
+            let base = tip + back * 7.;
+            p.add(Shape::convex_polygon(vec![tip, base + normal * 3., base - normal * 3.], ink, Stroke::NONE));
+        }
+    }
+    dimension_label(p, from + (to - from) / 2., label);
+}
+
+/// The screen size of the chip [`dimension_label`] draws for `label`, so callers can place
+/// labels clear of each other before painting.
+pub fn dimension_label_size(p: &Painter, label: &str) -> Vec2 {
+    let t = Tokens::plain();
+    p.layout_no_wrap(label.to_owned(), FontId::proportional(t.font_small), t.text).size() + vec2(t.space_8, t.space_4)
+}
+
+/// Draw a dimension value in a small chip centred on `at`, as [`dimension`] and edge-length
+/// labels do. The chip is [`dimension_label_size`] big.
+pub fn dimension_label(p: &Painter, at: Pos2, label: &str) {
+    let t = Tokens::plain();
+    let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(t.font_small), t.text);
+    let rect = Rect::from_center_size(at, galley.size() + vec2(t.space_8, t.space_4));
+    p.rect(rect, t.radius_sm, t.panel, Stroke::new(1., canvas_scheme::active().selection.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+    p.galley(rect.center() - galley.size() / 2., galley, t.text);
+}
+
+/// The stroke of an alignment relation between two placement picks: thin and see-through.
+pub fn relation_stroke() -> Stroke {
+    Stroke::new(1., canvas_scheme::active().text.gamma_multiply(0.45))
+}
+
+/// Dash and gap length of an alignment relation line, in screen points.
+const RELATION_DASH: [f32; 2] = [4., 3.];
+
+/// Join two aligned placement picks with a dashed relation line. Only the part inside the
+/// painter's clip is dashed, so a long relation at deep zoom costs only its visible dashes.
+pub fn placement_relation(p: &Painter, a: Pos2, b: Pos2) {
+    p.extend(relation_dashes(a, b, p.clip_rect()));
+}
+
+/// The dashes of the relation line `a`-`b` that can show in `clip`. The kept part starts on a
+/// whole dash period from `a`, so every dash stays where the unclipped line puts it.
+fn relation_dashes(a: Pos2, b: Pos2, clip: Rect) -> Vec<Shape> {
+    let [dash, gap] = RELATION_DASH;
+    let length = a.distance(b);
+    let Some((start, end)) = clip_span(a, b, clip.expand(dash)).filter(|_| length > 0.) else { return Vec::new() };
+    let period = dash + gap;
+    let start = (start * length / period).floor() * period / length;
+    Shape::dashed_line(&[a + (b - a) * start, a + (b - a) * end], relation_stroke(), dash, gap)
+}
+
+/// The part of the segment `a`-`b` inside `clip`, as start and end fractions of the segment;
+/// `None` when the segment misses `clip`.
+fn clip_span(a: Pos2, b: Pos2, clip: Rect) -> Option<(f32, f32)> {
+    let d = b - a;
+    let (mut start, mut end) = (0_f32, 1_f32);
+    for (step, room) in [(-d.x, a.x - clip.min.x), (d.x, clip.max.x - a.x), (-d.y, a.y - clip.min.y), (d.y, clip.max.y - a.y)] {
+        if step == 0. {
+            if room < 0. {
+                return None;
+            }
+        } else if step < 0. {
+            start = start.max(room / step);
+        } else {
+            end = end.min(room / step);
+        }
+    }
+    (start < end).then_some((start, end))
+}
+
+/// Draw a placement dimension: the value line from `ends`, moved by `offset`, with end ticks; an
+/// extension line from each anchor that is off the moved line; and `label` beside its middle.
+/// A driving dimension is drawn at full strength, a reference one thinner and dimmer. The label
+/// ink and its backing both come from the canvas scheme, which is chosen apart from the interface.
+pub fn placement_dimension(p: &Painter, anchors: [Pos2; 2], ends: [Pos2; 2], offset: Vec2, label: &str, driving: bool) {
+    let t = Tokens::plain();
+    let scheme = canvas_scheme::active();
+    let text = scheme.text;
+    let color = if driving { text } else { text.gamma_multiply(0.6) };
+    let stroke = Stroke::new(if driving { 1.5 } else { 1. }, color);
+    let [a, b] = ends.map(|end| end + offset);
+    let outward = if offset.length_sq() > 0. { offset.normalized() } else { vec2(0., -1.) };
+    for (anchor, end) in anchors.into_iter().zip([a, b]) {
+        if anchor.distance(end) > 0.5 {
+            p.line_segment([anchor, end + outward * 3.], stroke);
+        }
+    }
+    p.line_segment([a, b], stroke);
+    let direction = (b - a).normalized();
+    let across = if direction.is_finite() && direction.length_sq() > 0. { vec2(-direction.y, direction.x) } else { outward };
+    for end in [a, b] {
+        p.line_segment([end - across * 4., end + across * 4.], stroke);
+    }
+    let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(t.font_small), color);
+    let at = a + (b - a) / 2. + outward * (galley.size().y / 2. + t.space_4);
+    let rect = Rect::from_center_size(at, galley.size() + vec2(t.space_8, t.space_4));
+    p.rect_filled(rect, t.radius_sm, scheme.background.gamma_multiply(0.85));
+    p.galley(rect.center() - galley.size() / 2., galley, color);
 }
 
 /// Mark a design rules finding: a small warning triangle in the error color, filled and ringed
@@ -1312,6 +1446,9 @@ mod reference_tests;
 
 #[cfg(test)]
 mod stroke_tests;
+
+#[cfg(test)]
+mod placement_tests;
 
 #[cfg(test)]
 mod slot_tests {

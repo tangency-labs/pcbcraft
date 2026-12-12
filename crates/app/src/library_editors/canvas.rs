@@ -19,6 +19,7 @@ fn mounting_land(pad: &foot::RectPad) -> Option<pcbcraft_engine::board::view::Pa
 mod paths;
 #[cfg(test)]
 mod resize_pin_tests;
+mod selection_halo;
 mod shape_handles;
 use paths::DefinitionPath;
 
@@ -1653,10 +1654,11 @@ fn release_modifiers(input: &egui::InputState) -> egui::Modifiers {
         .unwrap_or(input.modifiers)
 }
 
-/// Paint visible fills in order, then the ordinary geometry and lettering, and finally
-/// courtyard artwork. Move and placement previews participate in the same fill order.
-/// Paint `shown` primitives in layer order: filled graphics, then outlines, then courtyards, then
-/// previews. `footprint` draws selection boxes in the canvas scheme rather than the interface
+/// Paint `shown` primitives in layer order: filled graphics, then outlines and lettering, then
+/// courtyards, then previews. Move and placement previews participate in the same fill order.
+/// Selected drawings get a halo under their ink and a tint inside rectangles and circles. For
+/// unfilled drawings both go straight above the fills, so they never cover pads, pins or
+/// lettering. `footprint` draws the selection in the canvas scheme rather than the interface
 /// palette.
 fn paint_shown_primitives(
     painter: &egui::Painter,
@@ -1671,10 +1673,23 @@ fn paint_shown_primitives(
     }));
     let courtyard = pcbcraft_engine::authoring::courtyard::is_courtyard_primitive;
     let filled = |primitive: &Primitive| matches!(primitive, Primitive::Graphic { graphic } if graphic.fill != Fill::None);
+    let accent = handle_color(if footprint { Kind::Footprint } else { Kind::Symbol });
+    for (_, primitive, selected, state) in shown.iter().filter(|(_, primitive, _, _)| filled(primitive)) {
+        if *selected {
+            selection_halo::paint_halo(painter, primitive, camera, area, accent);
+        }
+        paint(painter, primitive, camera, area, *selected, &fills, footprint, *state);
+        if *selected {
+            selection_halo::paint_tint(painter, primitive, camera, area, accent);
+        }
+    }
+    for (_, primitive, _, _) in shown.iter().filter(|(_, primitive, selected, _)| *selected && !filled(primitive)) {
+        selection_halo::paint_tint(painter, primitive, camera, area, accent);
+        selection_halo::paint_halo(painter, primitive, camera, area, accent);
+    }
     for (_, primitive, selected, state) in shown
         .iter()
-        .filter(|(_, primitive, _, _)| filled(primitive))
-        .chain(shown.iter().filter(|(id, primitive, _, _)| id.is_some() && !filled(primitive) && !courtyard(primitive)))
+        .filter(|(id, primitive, _, _)| id.is_some() && !filled(primitive) && !courtyard(primitive))
         .chain(shown.iter().filter(|(id, primitive, _, _)| id.is_some() && courtyard(primitive)))
         .chain(shown.iter().filter(|(id, primitive, _, _)| id.is_none() && !filled(primitive)))
     {
@@ -1774,7 +1789,27 @@ fn paint(
                 GraphicPurpose::Fabrication => scheme.fabrication.front,
                 GraphicPurpose::Courtyard => scheme.courtyard.front,
             };
-            crate::definition_graphics::paint_with_state(painter, &artwork.graphic, at, scale, ink, scheme.background, preview_state);
+            if artwork.filled() {
+                // Filled silkscreen may be concave, so paint its triangles as Layout does.
+                for path in artwork.graphic.paths() {
+                    let triangles = artwork.fill_triangles(&path);
+                    let points: Vec<_> = path.into_iter().map(&at).collect();
+                    match preview_state {
+                        PreviewState::Solid => {
+                            board::GraphicDrawing::paint_physical(painter, &points, &triangles, true, artwork.graphic.stroke_nm as f32 * scale, ink);
+                        }
+                        PreviewState::CommitHatched => {
+                            preview_style::hatched_polygon(painter, &points, &[], Some(&triangles), ink);
+                        }
+                        PreviewState::DeferredDimmed => {
+                            let dimmed = preview_style::deferred_painter(painter);
+                            board::GraphicDrawing::paint_physical(&dimmed, &points, &triangles, true, artwork.graphic.stroke_nm as f32 * scale, ink);
+                        }
+                    }
+                }
+            } else {
+                crate::definition_graphics::paint_with_state(painter, &artwork.graphic, at, scale, ink, scheme.background, preview_state);
+            }
         }
         Primitive::Pin { at: point, number, name, appearance: Some(a), .. } => {
             for graphic in a.graphics(*point, number, name.as_deref()) {
@@ -2413,7 +2448,7 @@ mod tests {
         let shapes = painted(&h);
         let handle = shapes
             .iter()
-            .position(|shape| matches!(shape, egui::Shape::Rect(r) if r.fill == tokens.accent && r.rect.center().distance(pos) < 0.1))
+            .position(|shape| matches!(shape, egui::Shape::Rect(r) if r.stroke.color == tokens.accent && r.rect.center().distance(pos) < 0.1))
             .expect("selected corner handle");
         let cover = shapes.iter().rposition(|shape| ink_fill(shape, tokens.canvas_ink)).expect("covering fill");
         assert!(handle > cover, "corner handle painted at {handle}, covering fill painted later at {cover}");

@@ -29,6 +29,7 @@ pub mod home;
 pub mod i18n;
 pub mod library_sources;
 pub mod library_workspace;
+pub mod loading_mark;
 pub mod menu;
 mod movable_modal;
 pub mod net_label;
