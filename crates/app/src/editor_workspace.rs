@@ -1813,7 +1813,13 @@ impl PcbApp {
                     .err();
                 self.repaint_editors(ui.ctx());
             }
-            properties_rect = if self.net_inspector.open { self.net_inspector.rect } else { self.selection_properties(ui, area, properties_area) };
+            properties_rect = if self.net_inspector.open {
+                self.net_inspector.rect
+            } else if self.views.active.is_simulation() && !self.views.active.any_selected() {
+                Rect::NOTHING
+            } else {
+                self.selection_properties(ui, area, properties_area)
+            };
             covered.push(properties_rect);
         }
         // Compact columns close up beneath the Properties or Net Inspector card drawn above.
@@ -1884,6 +1890,24 @@ impl PcbApp {
                 let trial_area = workspace::catalog::uncovered(area, &covered);
                 covered.push(self.voltage_drop_card(ui, trial_area, self.views.active.id()));
             }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.views.active.is_simulation() {
+            let mut simulation_area = area;
+            for obstacle in [self.browser.rect(), self.parts.rect(), properties_rect, filters_rect] {
+                if obstacle.is_positive() && obstacle.left() < area.left() + (area.width() * 0.4).min(270.0) {
+                    simulation_area.min.y = simulation_area.top().max(obstacle.bottom());
+                }
+            }
+            if simulation_area.height() < area.height().min(164.0) {
+                let beside = [self.browser.rect(), self.parts.rect()]
+                    .into_iter()
+                    .filter(|card| card.is_positive() && card.intersects(area) && card.left() < area.center().x)
+                    .map(|card| card.right())
+                    .fold(area.left(), f32::max);
+                simulation_area = Rect::from_min_max(egui::pos2(beside.min(area.right()), area.top()), area.max);
+            }
+            covered.push(self.simulation_controls(ui, simulation_area));
         }
         let mut previous_render_cards = None;
         if let Some(host) = self.views.hosts.get_mut(&self.views.host) {
@@ -2074,9 +2098,13 @@ impl PcbApp {
                                 if let Some(point) = super::pointer_on_canvas(ui, &view.camera) {
                                     self.pointer_next = Some(point);
                                 }
+                                let sources = view.source_labels(&project);
+                                #[cfg(not(target_arch = "wasm32"))]
+                                let flow_rect = ui.available_rect_before_wrap();
                                 schematic_canvas::show(
                                     ui,
                                     &project,
+                                    &sources,
                                     self.session.revision(),
                                     view.id(),
                                     &mut view.camera,
@@ -2105,6 +2133,10 @@ impl PcbApp {
                                     None,
                                     &self.keymap,
                                 );
+                                #[cfg(not(target_arch = "wasm32"))]
+                                if let Some(flow) = &view.simulation {
+                                    flow.paint(ui, &project, &view.camera, flow_rect, self.session.revision());
+                                }
                             }
                         });
                     });

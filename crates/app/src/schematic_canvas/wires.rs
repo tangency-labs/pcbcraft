@@ -733,6 +733,10 @@ pub(super) fn pick(
         let point = target.and_then(|anchor| anchor.position(project)).unwrap_or_else(|| {
             if painter.ctx().input(|input| input.modifiers.ctrl) { camera.unsnapped(pointer, rect) } else { camera.snap(pointer, rect) }
         });
+        if target.is_none() && (source_body_at(project, camera, rect, pointer) || source_body_at(project, camera, rect, camera.screen(point, rect))) {
+            painter.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+            return None;
+        }
         let allowed =
             target.is_none_or(|anchor| draft.target_cache.borrow_mut().get(project, revision, camera, rect).connection_allowed(project, anchor));
         if allowed {
@@ -766,7 +770,16 @@ pub(super) fn preview(
     let mut cache = draft.target_cache.borrow_mut();
     let targets = cache.get(project, revision, camera, rect);
     let snap_to_grid = !painter.ctx().input(|input| input.modifiers.ctrl);
-    let target = pointer.filter(|pos| rect.contains(*pos)).and_then(|at| targets.anchor(camera, rect, at, None, snap_to_grid));
+    let target = pointer.filter(|pos| rect.contains(*pos)).and_then(|at| {
+        let anchor = targets.anchor(camera, rect, at, None, snap_to_grid)?;
+        // Real pins and existing wire contacts keep priority, even if drawn over a source.
+        if matches!(anchor, Anchor::Free(point) if source_body_at(project, camera, rect, at)
+            || source_body_at(project, camera, rect, camera.screen(point, rect)))
+        {
+            return None;
+        }
+        Some(anchor)
+    });
     if let Some(from) = start.and_then(|anchor| anchor.position(project))
         && let Some(to) = target.and_then(|anchor| anchor.position(project))
         && let Some(path) = draft.path(from, to, auto_heal)
@@ -789,6 +802,14 @@ pub(super) fn preview(
         paint_pin(painter, pos, if active { tokens.schematic_wire } else { tokens.canvas_ink });
     }
     target
+}
+
+/// Detect a simulation source body so a wire cannot start from its decorative strokes.
+fn source_body_at(project: &Project, camera: &Camera, rect: Rect, pointer: Pos2) -> bool {
+    project.symbols().iter().any(|symbol| {
+        symbol.definition.simulation.as_ref().is_some_and(|binding| binding.model.is_source())
+            && super::symbol_contains(symbol, camera.screen(symbol.position, rect), camera.unit_step(), pointer)
+    })
 }
 
 /// Project visible targets for drawing/dragging. A named marker takes priority at an exact
