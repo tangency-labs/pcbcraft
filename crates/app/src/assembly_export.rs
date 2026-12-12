@@ -1,8 +1,9 @@
 //! The BOM table from Analyze > Reports in both design workspaces. It shows the engine's
 //! `project.bom` rows from the schematic, so no board is needed: per part or grouped, for Base
 //! or one assembly variant, sortable like the component fields table. It saves the same table
-//! as a CSV, TSV, XLSX or HTML file, and, when a board exists, the BOM and placement ZIP. Every
-//! file is captured from one engine snapshot and saved through the board output export slot.
+//! as a CSV, TSV, XLSX or HTML file, and, when a board exists, the BOM and placement ZIP, whose
+//! placement file can apply one of the board's adopted assembly profiles. Every file is captured
+//! from one engine snapshot and saved through the board output export slot.
 use crate::{Dialog, PcbApp, board_outputs, editor_view::Workspace};
 use pcbcraft_chrome::{
     controls,
@@ -11,7 +12,7 @@ use pcbcraft_chrome::{
     workspace::{RibbonTool, ToolIcon},
 };
 use pcbcraft_engine::{
-    BOM,
+    BOM, Project,
     board::{assembly::archive_name, view::BoardTarget},
 };
 use serde_json::{Value, json};
@@ -23,11 +24,13 @@ pub(super) const BOM_DESCRIPTION: &str = "Show the bill of materials and export 
 const FORMATS: [(&str, &str); 4] = [("csv", "CSV"), ("tsv", "TSV"), ("xlsx", "Excel (XLSX)"), ("html", "HTML")];
 
 /// Table state owned by the open dialog and kept for the session when it closes. The build, row
-/// mode, format and sort never touch the project.
+/// mode, format, profile and sort never touch the project.
 #[derive(Clone, Debug)]
 pub(super) struct Table {
     /// Base (empty) or a variant ID.
     build: String,
+    /// Generic placement rows (empty) or the ID of an assembly profile the board adopts.
+    profile: String,
     /// `parts` or `grouped`.
     rows: String,
     format: String,
@@ -36,7 +39,7 @@ pub(super) struct Table {
 
 impl Default for Table {
     fn default() -> Self {
-        Self { build: String::new(), rows: "parts".into(), format: "csv".into(), sort: ColumnSort::default() }
+        Self { build: String::new(), profile: String::new(), rows: "parts".into(), format: "csv".into(), sort: ColumnSort::default() }
     }
 }
 
@@ -95,6 +98,10 @@ impl PcbApp {
         if !builds.iter().any(|(id, _)| *id == table.build) {
             table.build.clear();
         }
+        let profiles = profile_choices(&project, self.bom_board());
+        if !profiles.iter().any(|(id, _)| *id == table.profile) {
+            table.profile.clear();
+        }
         let reply = self.session.execute(BOM, &table.params());
         let (headers, mut rows): (Vec<String>, Vec<Vec<String>>) = match &reply {
             Ok(reply) => (strings(&reply["columns"]), reply["rows"].as_array().map_or_else(Vec::new, |rows| rows.iter().map(strings).collect())),
@@ -109,6 +116,7 @@ impl PcbApp {
         let quantity: usize = rows.iter().filter_map(|cells| cells.last()?.parse::<usize>().ok()).sum();
         let header_refs: Vec<&str> = headers.iter().map(String::as_str).collect();
         let build_options: Vec<(&str, String)> = builds.iter().map(|(id, name)| (id.as_str(), name.clone())).collect();
+        let profile_options: Vec<(&str, String)> = profiles.iter().map(|(id, name)| (id.as_str(), name.clone())).collect();
         let row_options = [("parts", "Per part".to_owned()), ("grouped", "Grouped".to_owned())];
         let format_options: Vec<(&str, String)> = FORMATS.iter().map(|(key, label)| (*key, (*label).to_owned())).collect();
         let (idle, board) = (self.bom_save_idle(), self.bom_board().is_some());
@@ -126,6 +134,9 @@ impl PcbApp {
             }
             tables::sortable_table(ui, "bom_table", &header_refs, &mut table.sort, &entries, "No parts", 360.);
             properties::named_choice(ui, "Format", "bom_format", &mut table.format, &format_options, crate::dialog_target!("bom", "format"));
+            if board {
+                properties::named_choice(ui, "Profile", "bom_profile", &mut table.profile, &profile_options, crate::dialog_target!("bom", "profile"));
+            }
             ui.horizontal(|ui| {
                 export = controls::named_button(ui, idle && reply.is_ok(), "Export file", crate::dialog_target!("bom", "export")).clicked();
                 assembly = controls::named_button(ui, idle && board, "Export assembly ZIP", crate::dialog_target!("bom", "assembly")).clicked();
@@ -136,7 +147,7 @@ impl PcbApp {
             self.message = self.start_bom_file(ctx, &table).err();
         }
         if assembly {
-            self.message = self.start_bom_export(ctx, &table.build).err();
+            self.message = self.start_bom_export(ctx, &table.build, &table.profile).err();
         }
         if close || closing {
             self.bom_table = *table;
@@ -152,16 +163,20 @@ impl PcbApp {
         let file = self.session.export_bom(&params).map_err(|error| error.to_string())?;
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.file_notice = None;
-        self.fabrication_exports.start_file(ctx, file.name, file.bytes, directory)
+        self.fabrication_exports.start_file(ctx, board_outputs::Kind::Bom, file.name, file.bytes, directory)
     }
 
     /// Capture the BOM and placement ZIP of Base (an empty `build`) or a variant and start its
-    /// save, or return why the board cannot be exported.
-    fn start_bom_export(&mut self, ctx: &egui::Context, build: &str) -> Result<(), String> {
+    /// save, or return why the board cannot be exported. A nonempty `profile` names the adopted
+    /// assembly profile whose corrections the placement file applies; empty writes generic rows.
+    fn start_bom_export(&mut self, ctx: &egui::Context, build: &str, profile: &str) -> Result<(), String> {
         let board = self.bom_board().ok_or("Create a board before exporting the placement file.")?;
         let project = self.session.project().ok_or("Open a project first.")?;
         let variant = project.assembly_variants().iter().find(|variant| variant.id.to_string() == build).map(|variant| variant.name.clone());
-        let params = json!({"board": board.board, "variant": variant.as_ref().map(|_| build)});
+        let mut params = json!({"board": board.board, "variant": variant.as_ref().map(|_| build)});
+        if !profile.is_empty() {
+            params["assembly_profile"] = json!(profile);
+        }
         let archive = self.session.export_assembly_archive(&params).map_err(|error| error.to_string())?;
         let project = self.session.project().map(|project| project.name.clone()).unwrap_or_default();
         let name = archive_name(&project, variant.as_deref());
@@ -170,6 +185,19 @@ impl PcbApp {
         self.file_notice = None;
         self.fabrication_exports.start(ctx, source, name, archive, directory)
     }
+}
+
+/// The placement profile choices: generic rows (an empty ID), then each assembly profile the
+/// board adopts, labelled with its name and adopted revision. No board offers only generic rows.
+fn profile_choices(project: &Project, board: Option<BoardTarget>) -> Vec<(String, String)> {
+    let mut choices = vec![(String::new(), "None (generic rows)".to_owned())];
+    let Some(view) = board.and_then(|board| project.board_view(board)) else { return choices };
+    for adoption in view.assembly_profiles() {
+        if let Some(profile) = project.assembly_profiles().get(adoption) {
+            choices.push((adoption.profile.to_string(), format!("{} (revision {})", profile.content.name, adoption.revision)));
+        }
+    }
+    choices
 }
 
 /// The string items of a JSON array; anything else is empty.

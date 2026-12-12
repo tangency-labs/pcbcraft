@@ -51,7 +51,12 @@ fn mcp_archive(h: &mut Harness<'_, PcbApp>) -> Archive {
 
 /// The live MCP export of one variant (null is Base), packed as the BOM tool packs it.
 fn variant_archive(h: &mut Harness<'_, PcbApp>, variant: Value) -> Archive {
-    let result = command(h, EXPORT_ASSEMBLY, json!({"variant": variant})).unwrap();
+    export_archive(h, json!({"variant": variant}))
+}
+
+/// The live MCP export for `params`, packed as the BOM tool packs it.
+fn export_archive(h: &mut Harness<'_, PcbApp>, params: Value) -> Archive {
+    let result = command(h, EXPORT_ASSEMBLY, params).unwrap();
     let files: Vec<Output> = result["assembly"]["files"]
         .as_array()
         .unwrap()
@@ -405,4 +410,39 @@ fn bom_table_remembers_its_choices_when_reopened() {
     live_click(&mut h, "toolbar:Reports:BOM");
     assert_eq!(choice(&h, "Build").as_deref(), Some("Base"), "a deleted variant falls back to Base");
     assert_eq!((choice(&h, "Rows").as_deref(), choice(&h, "Format").as_deref()), (Some("Grouped"), Some("Excel (XLSX)")));
+}
+
+/// The BOM table's Profile choice offers the board's adopted assembly profiles; picking one
+/// exports the ZIP whose placement file live MCP returns for that `assembly_profile`, and the
+/// default None keeps the generic rows.
+#[test]
+fn bom_export_applies_the_chosen_assembly_profile() {
+    let mut h = live_harness();
+    let footprint = h.state().session.project().and_then(|project| project.boards().next()).and_then(|board| board.footprints().next()).unwrap().id;
+    edit(&mut h, pcbcraft_engine::SET_FOOTPRINT_TRANSFORM, json!({"footprint":footprint,"x_nm":5_000_000,"y_nm":0,"rotation":0,"side":"back"}));
+    let id = "00000000-0000-0000-0000-000000001109";
+    let content = json!({"revision":1,"name":"Bottom view","provenance":{"kind":"authored"},"bottom_side":"viewed_from_bottom"});
+    edit(&mut h, pcbcraft_engine::SET_ASSEMBLY_PROFILE, json!({"profile":id,"content":content}));
+    let board = h.state().session.project().unwrap().board_target().unwrap().board;
+    let mut params = json!({"board":board,"expected_revision":h.state().session.revision(),"profile":id,"revision":1});
+    let preview = command(&mut h, pcbcraft_engine::PREVIEW_ASSEMBLY_PROFILE, params.clone()).unwrap();
+    params["acceptance"] = preview["acceptance"].clone();
+    command(&mut h, pcbcraft_engine::ADOPT_ASSEMBLY_PROFILE, params).unwrap();
+    let generic = mcp_archive(&mut h);
+    let corrected = export_archive(&mut h, json!({"assembly_profile":id}));
+    assert_ne!(corrected, generic, "the bottom part is read from below");
+
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    live_click(&mut h, "dialog:bom:assembly");
+    assert_eq!(captured(&h).1, generic, "None is the default");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+    h.run();
+
+    live_click(&mut h, "dialog:bom:profile");
+    live_click(&mut h, &format!("dialog:bom:profile:{id}"));
+    assert_eq!(h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Profile").value().as_deref(), Some("Bottom view (revision 1)"));
+    live_click(&mut h, "dialog:bom:assembly");
+    assert_eq!(h.state().message, None);
+    assert_eq!(captured(&h).1, corrected);
 }

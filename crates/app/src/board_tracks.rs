@@ -10,6 +10,7 @@ use egui::{PointerButton, Pos2, Rect, Response, Ui};
 use pcbcraft_chrome::{
     MenuItem,
     menu::{self, MenuIcon},
+    units,
     workspace::ToolIcon,
 };
 use pcbcraft_engine::{
@@ -17,7 +18,7 @@ use pcbcraft_engine::{
     board::{
         arc::{ArcTrack, Direction, geometry::ArcGeometry},
         class_rules::Applied,
-        route::{Mode, ViaMove},
+        route::{Mode, NarrowedLeg, ViaMove},
         setup::{LayerPurpose, Side},
         track::replacements::Replacement,
         track::{DEFAULT_VIA_DIAMETER_NM, DEFAULT_VIA_DRILL_NM, DEFAULT_WIDTH_NM, MAX_PATH_POINTS, Track, Via},
@@ -30,6 +31,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
 
 mod drag;
+mod route_shape;
 
 /// Dragging existing copper has two additional placement choices beyond route planning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +52,7 @@ impl DragPolicy {
 use drag::{ClearanceStop, DragBoundary, DragDrop};
 mod planning;
 mod preparation;
+mod radius;
 
 /// Screen distance within which the pointer snaps to a pad center, track end or via.
 const SNAP_PX: f32 = 8.;
@@ -169,6 +172,10 @@ struct Draft {
     /// The layer the next segment will run on.
     layer: String,
     points: Vec<Point>,
+    /// Captured widths once the path has a narrowed leg; one width per fixed segment.
+    segment_widths: Option<Vec<i64>>,
+    /// Final vertex of each auto-narrowed step, whose two generated splits are not clicks.
+    narrowed_steps: Vec<usize>,
     /// Vias at vertex indices, in increasing order, each switching to the given layer.
     changes: Vec<(usize, String)>,
     /// Captured class spacing for the preview, invalidated with the originating revision.
@@ -176,6 +183,47 @@ struct Draft {
     /// Source-contact via policy remains attached to this draft's revision. A track can start
     /// with unresolved via defaults, but each actual via must resolve them before changing layer.
     via_rules: Option<Arc<Applied>>,
+}
+
+impl Draft {
+    /// Extend this path's captured widths with the current width and any certified exception.
+    fn widths(&self, points: usize, width: i64, narrowed: Option<NarrowedLeg>) -> Option<Vec<i64>> {
+        if self.segment_widths.is_none() && narrowed.is_none() {
+            return None;
+        }
+        let prefix = self.points.len().saturating_sub(1);
+        let mut widths = self.segment_widths.clone().unwrap_or_else(|| vec![width; prefix]);
+        widths.resize(points.saturating_sub(1), width);
+        if let Some(leg) = narrowed {
+            widths[prefix + leg.index] = leg.width_nm;
+        }
+        Some(widths)
+    }
+
+    /// Adopt only the resolved planner geometry, retaining widths across later gestures.
+    fn adopt_path(&mut self, points: Vec<Point>, width: i64, narrowed: Option<NarrowedLeg>) {
+        self.segment_widths = self.widths(points.len(), width, narrowed);
+        if narrowed.is_some() {
+            self.narrowed_steps.push(points.len() - 1);
+        }
+        self.points = points;
+    }
+
+    /// Remove a clicked vertex and its automatic split vertices as a single routing step.
+    fn back_vertex(&mut self) {
+        if self.narrowed_steps.last().is_some_and(|end| *end + 1 == self.points.len()) {
+            self.narrowed_steps.pop();
+            self.points.truncate(self.points.len() - 3);
+        } else {
+            self.points.pop();
+        }
+        if let Some(widths) = &mut self.segment_widths {
+            widths.truncate(self.points.len().saturating_sub(1));
+        }
+        if self.narrowed_steps.is_empty() {
+            self.segment_widths = None;
+        }
+    }
 }
 
 /// The layer each segment of a `points`-vertex path runs on, starting on `start` and switching at
@@ -196,15 +244,15 @@ fn segment_layers<'a>(start: &'a str, changes: &'a [(usize, String)], points: us
 /// A route submitted this frame, painted until the next pass sees the engine's result.
 #[derive(Clone, Debug)]
 struct Committed {
-    width_nm: i64,
     via_diameter_nm: i64,
     via_drill_nm: i64,
-    segments: Vec<(String, Point, Point)>,
+    segments: Vec<(String, Point, Point, i64)>,
     vias: Vec<Point>,
 }
 
-/// A rigid move of the selected tracks and vias, captured with its input authority. A drag
-/// completes on release; an M move completes on the next click.
+/// A move of the selected tracks and vias, captured with its input authority. A drag
+/// completes on release; an M move completes on the next click. Selected copper translates
+/// rigidly; unselected track ends on a moving via follow it (see [`copper_move`]).
 #[derive(Clone, Debug)]
 struct MoveDraft {
     source: ViewInput,
@@ -314,19 +362,30 @@ pub(super) struct State {
     merge_same_net: bool,
     pub(super) drag_policy: DragPolicy,
     preview_target: Option<(Point, bool)>,
+    /// Last hovered route preview target and whether it snapped to copper, kept across pointer
+    /// exit so clicking the status-bar Place next section button acts on that preview.
+    last_preview: Option<(Point, bool)>,
     snap: Option<LatchedSnap>,
     snap_source: Option<ViewInput>,
     retry_route: Option<Draft>,
+    last_route_head: Option<(ViewInput, String, Point)>,
     rules_source: Option<(BoardTarget, Option<pcbcraft_engine::board::rules::Settings>)>,
     class_defaults: bool,
     width_override: Option<i64>,
     via_diameter_override: Option<i64>,
     via_drill_override: Option<i64>,
+    pub(super) radius: radius::Radius,
+    /// Enabled by default with a view-local opt-out; Ctrl retains free-position behavior.
+    pub(super) auto_follow_circle: bool,
+    auto_follow_suppressed: bool,
+    auto_follow_released: bool,
     pub(super) tool: bool,
     /// Place › Via: each click places one standalone via until Esc or right-click.
     pub(super) via_tool: bool,
     pub(super) via_target: Option<pcbcraft_engine::nets::ClassTarget>,
     pub(super) via_choices: Option<(BoardTarget, u64, Vec<crate::board_net_choice::NetChoice>)>,
+    /// The canvas rect of the last Via tool click, to show a zone net menu at the via's point.
+    pub(super) via_canvas: Option<Rect>,
     pub(super) width_nm: i64,
     pub(super) via_diameter_nm: i64,
     pub(super) via_drill_nm: i64,
@@ -336,6 +395,11 @@ pub(super) struct State {
     pub(super) finish_requested: bool,
     pub(super) backspace_requested: bool,
     pub(super) posture_requested: bool,
+    pub(super) next_section_requested: bool,
+    /// Hovering the status-bar Place next section button keeps the preview visible with tail sections dimmed.
+    pub(super) next_section_hovered: bool,
+    /// Hovering the routing context menu's Place next section item dims tail sections over the anchored preview.
+    next_section_menu_hovered: bool,
     pub(super) via_requested: bool,
     /// PgUp/PgDn mid-route: drop a via and continue on that side's copper.
     pub(super) via_side_requested: Option<Side>,
@@ -344,6 +408,9 @@ pub(super) struct State {
     /// U: select every track and via joined by copper to the hovered or selected copper.
     pub(super) connected_requested: bool,
     moving: Option<MoveDraft>,
+    /// Track context captured when the move began, when it keeps track ends attached to a moved
+    /// via; the preview reads it at each offset instead of scanning the board.
+    contact: Option<pcbcraft_engine::board::movement::ContactPreview>,
     /// D over a segment: drag it with its attached neighbors stretching.
     pub(super) drag_segment_requested: bool,
     segment: Option<SegmentDrag>,
@@ -370,18 +437,25 @@ impl Default for State {
             merge_same_net: false,
             drag_policy: DragPolicy::Route(Mode::Highlight),
             preview_target: None,
+            last_preview: None,
             snap: None,
             snap_source: None,
             retry_route: None,
+            last_route_head: None,
             rules_source: None,
             class_defaults: false,
             width_override: None,
             via_diameter_override: None,
             via_drill_override: None,
+            radius: Default::default(),
+            auto_follow_circle: true,
+            auto_follow_suppressed: false,
+            auto_follow_released: false,
             tool: false,
             via_tool: false,
             via_target: None,
             via_choices: None,
+            via_canvas: None,
             width_nm: DEFAULT_WIDTH_NM,
             via_diameter_nm: DEFAULT_VIA_DIAMETER_NM,
             via_drill_nm: DEFAULT_VIA_DRILL_NM,
@@ -390,11 +464,15 @@ impl Default for State {
             finish_requested: false,
             backspace_requested: false,
             posture_requested: false,
+            next_section_requested: false,
+            next_section_hovered: false,
+            next_section_menu_hovered: false,
             via_requested: false,
             via_side_requested: None,
             move_requested: false,
             connected_requested: false,
             moving: None,
+            contact: None,
             drag_segment_requested: false,
             segment: None,
             committed_paths: Vec::new(),
@@ -427,6 +505,7 @@ pub(super) struct KeyRequests {
     backspace: bool,
     finish: bool,
     finish_remove_loops_modifier: bool,
+    next_section: bool,
     via: bool,
     via_side: Option<Side>,
     move_copper: bool,
@@ -443,6 +522,7 @@ impl State {
             backspace: std::mem::take(&mut self.backspace_requested),
             finish: std::mem::take(&mut self.finish_requested),
             finish_remove_loops_modifier: std::mem::take(&mut self.finish_remove_loops_modifier),
+            next_section: std::mem::take(&mut self.next_section_requested),
             via: std::mem::take(&mut self.via_requested),
             via_side: self.via_side_requested.take(),
             move_copper: std::mem::take(&mut self.move_requested),
@@ -660,6 +740,12 @@ impl State {
         }
         self.rules_source = Some(key);
     }
+    /// Published endpoint retained for regression checks before a new tool clears it.
+    #[cfg(test)]
+    pub(crate) fn remembered_route_head(&self) -> Option<Point> {
+        self.last_route_head.as_ref().map(|(_, _, p)| *p)
+    }
+
     /// Arm the route tool with no authored changes; the first click captures revision and layer.
     pub(super) fn start(&mut self) {
         self.cancel();
@@ -674,7 +760,13 @@ impl State {
     }
     /// Drop the tool, any unfinished route and pending key requests. Selection and sizes remain.
     pub(super) fn cancel(&mut self) {
+        self.radius.reset();
+        self.radius.active = false;
+        self.last_route_head = None;
         self.snap = None;
+        self.last_preview = None;
+        self.next_section_hovered = false;
+        self.next_section_menu_hovered = false;
         self.planning.cancel();
         self.preparation.cancel();
         self.retry_route = None;
@@ -693,7 +785,31 @@ impl State {
     /// Escape drops an unfinished route first, then exits the tool, then clears the selection.
     /// Returns false when there was nothing to escape.
     pub(super) fn escape(&mut self) -> bool {
+        if self.radius.active {
+            self.preparation.cancel();
+            self.planning.cancel();
+            let was_approaching = self.radius.approaching();
+            if was_approaching && self.draft.is_none() {
+                self.draft = self.retry_route.take();
+            }
+            self.retry_route = None;
+            self.committed = None;
+            if self.radius.temporary() {
+                self.auto_follow_suppressed = true;
+                return true;
+            }
+            let escaped = self.radius.escape();
+            if was_approaching && !self.radius.active {
+                self.radius.reset();
+                self.tool = true;
+            }
+            return escaped;
+        }
+        self.last_route_head = None;
         self.snap = None;
+        self.last_preview = None;
+        self.next_section_hovered = false;
+        self.next_section_menu_hovered = false;
         self.planning.cancel();
         if self.preparation.committing() {
             self.preparation.cancel();
@@ -715,22 +831,40 @@ impl State {
     /// Reject a rule-invalid first click without disarming routing. A valid fixed prefix stays
     /// owned by its gesture even when the current head/target becomes obstructed. Revoking the
     /// planning and preparation generations prevents a late completion from adopting the click.
-    fn release_blocked_pickup(&mut self) -> bool {
-        if !self.draft.as_ref().is_some_and(|draft| draft.points.len() == 1) || !self.planning.start_blocked() {
-            return false;
+    /// Returns the blocker address for the host's message, empty when nothing is named.
+    fn release_blocked_pickup(&mut self) -> Option<String> {
+        let blocker = self.planning.start_blocker()?;
+        if !self.draft.as_ref().is_some_and(|draft| draft.points.len() == 1) {
+            return None;
         }
         self.draft = None;
         self.snap = None;
         self.preview_target = None;
+        self.last_preview = None;
         self.planning.cancel();
         self.preparation.cancel();
         self.retry_route = None;
         self.committed = None;
-        true
+        Some(blocker)
+    }
+    /// Explain a refused route start. A blocked head usually means the current width and clearance
+    /// do not fit the copper around the click, so naming the point is misleading: name the width
+    /// and the copper in the way instead, and let the user narrow the track or lower the clearance.
+    fn blocked_start_message(blocker: &str, width_nm: i64, unit: pcbcraft_chrome::units::Unit) -> String {
+        let width = units::label(width_nm, unit);
+        if blocker.is_empty() {
+            format!(
+                "Track start is blocked: a {width} track cannot leave this point. Narrow the track, lower the clearance, or start from another point."
+            )
+        } else {
+            format!(
+                "Track start is blocked: a {width} track would be too close to {blocker}. Narrow the track, lower the clearance, or start from another point."
+            )
+        }
     }
     /// Whether a route is in progress, so layer keys should place a via instead.
     pub(super) fn routing(&self) -> bool {
-        self.draft.is_some()
+        self.draft.is_some() && !self.radius.active
     }
 
     /// Fixed draft vertices, for regressions that distinguish placement from a guide preview.
@@ -745,13 +879,20 @@ impl State {
         self.preview_target
     }
 
+    /// Current displayed route path (fixed prefix plus previewed tail) for interactive tests.
+    #[cfg(test)]
+    pub(crate) fn preview_route_points(&self) -> Option<Vec<Point>> {
+        self.draft.as_ref().map(|draft| self.planning.preview(draft, self.width_nm).0)
+    }
+
     /// The contact at the start of the unfinished route, if it started on copper.
     pub(super) fn route_contact(&self) -> Option<&RouteContact> {
         self.draft.as_ref()?.contact.as_ref()
     }
     /// Whether a tool, unfinished route or accepted pending commit owns canvas input.
     pub(super) fn busy(&self) -> bool {
-        self.tool
+        self.radius.active
+            || self.tool
             || self.via_tool
             || self.draft.is_some()
             || self.moving.is_some()
@@ -773,6 +914,11 @@ impl State {
     pub(super) fn committing(&self) -> bool {
         self.preparation.committing() || self.planning.committing()
     }
+    /// New copper edits this view has handed to its preparation worker.
+    #[cfg(test)]
+    pub(crate) fn copper_requests(&self) -> usize {
+        self.preparation.requests
+    }
     /// Whether either route planning or copper preparation has an active job to advance.
     #[cfg(all(test, feature = "performance-harness"))]
     pub(crate) fn route_queue_busy(&self) -> bool {
@@ -788,6 +934,9 @@ impl State {
 impl State {
     /// A retained contact cannot survive an edit, reopen or input-owner replacement.
     fn sync_snap_source(&mut self, source: Option<ViewInput>) {
+        if self.last_route_head.as_ref().is_some_and(|(captured, _, _)| Some(*captured) != source) {
+            self.last_route_head = None;
+        }
         if self.snap_source != source {
             self.snap = None;
             self.snap_source = source;
@@ -928,9 +1077,10 @@ fn connected(view: BoardView<'_>, seeds: &BTreeSet<Uuid>) -> Result<BTreeSet<Uui
     Ok(copper.tracks.iter().chain(&copper.vias).filter(|(_, island)| islands.contains(island)).map(|(id, _)| *id).collect())
 }
 
-/// Whether the board has the two copper layers a through via needs.
+/// Whether the standalone Via tool can edit the board and has two copper layers.
 pub(super) fn can_place_via(view: BoardView<'_>) -> bool {
-    view.setup().is_some_and(|setup| setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).count() >= 2)
+    view.teardrops().is_empty()
+        && view.setup().is_some_and(|setup| setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).count() >= 2)
 }
 
 /// Snap to the nearest pad center, track end or via on any copper layer within reach of the
@@ -1129,6 +1279,14 @@ fn width_px(camera: &Camera, rect: Rect, width_nm: i64) -> f32 {
     (camera.screen(Point { x_nm: width_nm, y_nm: 0 }, rect) - camera.screen(Point { x_nm: 0, y_nm: 0 }, rect)).length()
 }
 
+/// Shift places the next previewed section unless the same click carries a routing modifier
+/// that already includes Shift (continue past contact, or remove loops when finishing).
+fn places_next_section(modifiers: egui::Modifiers, routing: RoutingPreferences) -> bool {
+    modifiers.shift
+        && !routing.continue_past_contact_modifier.matches(modifiers)
+        && !(routing.modifier_loop_removal && routing.remove_loops_modifier.matches(modifiers))
+}
+
 /// Apply loop-removal flags to a `pcb.add_tracks` parameter payload when loop removal is active.
 fn apply_loop_params(params: &mut serde_json::Value, remove_loops: bool, remove_vias: bool) {
     if remove_loops {
@@ -1147,31 +1305,29 @@ fn add(state: &mut State, draft: Draft, remove_loops: bool, remove_vias: bool) -
     state.retry_route = Some(draft.clone());
     let layers = segment_layers(&draft.start, &draft.changes, draft.points.len());
     state.committed = Some(Committed {
-        width_nm: state.width_nm,
         via_diameter_nm: state.via_diameter_nm,
         via_drill_nm: state.via_drill_nm,
-        segments: draft.points.windows(2).zip(&layers).map(|(pair, layer)| ((*layer).to_owned(), pair[0], pair[1])).collect(),
+        segments: draft
+            .points
+            .windows(2)
+            .zip(&layers)
+            .enumerate()
+            .map(|(i, (pair, layer))| {
+                let width = draft.segment_widths.as_ref().map_or(state.width_nm, |widths| widths[i]);
+                ((*layer).to_owned(), pair[0], pair[1], width)
+            })
+            .collect(),
         vias: draft.changes.iter().map(|(at, _)| draft.points[*at]).collect(),
     });
-    let mut params = json!({"layer":draft.start,"width_nm":state.width_nm,"points":draft.points,"expected_revision":draft.source.revision});
-    if draft.mode != Mode::Walkaround {
-        params["replacements"] = json!(draft.replacements);
-        if !draft.via_moves.is_empty() {
-            params["via_moves"] = json!(draft.via_moves);
-        }
-        params["merge_same_net"] = json!(draft.merge_same_net);
-    }
-    if !draft.changes.is_empty() {
-        params["layer_changes"] = json!(draft.changes.iter().map(|(at, layer)| json!({"at":at,"layer":layer})).collect::<Vec<_>>());
-        params["via_diameter_nm"] = json!(state.via_diameter_nm);
-        params["via_drill_nm"] = json!(state.via_drill_nm);
-    }
+    let mut params = route_params(&draft, (state.width_nm, state.via_diameter_nm, state.via_drill_nm));
     apply_loop_params(&mut params, remove_loops, remove_vias);
     Some(Command::new(draft.source, pcbcraft_engine::ADD_TRACKS, params))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RouteAction {
+    FollowCircle,
+    NextSection,
     Finish,
     Back,
     Via,
@@ -1186,12 +1342,50 @@ enum RouteAction {
     ToggleRemoveLoopsWithVias,
 }
 
+/// One canonical payload for ordinary publication and an atomic prefix followed by an arc.
+fn route_params(draft: &Draft, sizes: (i64, i64, i64)) -> serde_json::Value {
+    let mut params = json!({"layer":draft.start,"width_nm":sizes.0,"points":draft.points,"expected_revision":draft.source.revision});
+    if let Some(widths) = &draft.segment_widths {
+        params["segment_widths_nm"] = json!(widths);
+    }
+    if draft.mode != Mode::Walkaround {
+        params["replacements"] = json!(draft.replacements);
+        if !draft.via_moves.is_empty() {
+            params["via_moves"] = json!(draft.via_moves);
+        }
+        params["merge_same_net"] = json!(draft.merge_same_net);
+    }
+    if !draft.changes.is_empty() {
+        params["layer_changes"] = json!(draft.changes.iter().map(|(at, layer)| json!({"at":at,"layer":layer})).collect::<Vec<_>>());
+        params["via_diameter_nm"] = json!(sizes.1);
+        params["via_drill_nm"] = json!(sizes.2);
+    }
+    params
+}
+
 /// Present the route's existing commands. Escape cancels the same step as the canvas shortcut.
-fn route_menu(ui: &mut Ui, draft: Option<&Draft>, via: bool, mode: Mode, merge_same_net: bool, routing: RoutingPreferences) -> Option<RouteAction> {
+fn route_menu(
+    ui: &mut Ui,
+    draft: Option<&Draft>,
+    via: bool,
+    mode: Mode,
+    merge_same_net: bool,
+    next_section_hovered: &mut bool,
+    routing: RoutingPreferences,
+) -> Option<RouteAction> {
     let keys = egui::Modifiers { ctrl: ui.input(|input| input.modifiers.ctrl), ..egui::Modifiers::NONE };
     if ui.input_mut(|input| input.consume_key(keys, egui::Key::Escape)) {
         ui.close();
         return Some(RouteAction::Cancel);
+    }
+    let next_section =
+        MenuItem::new("Place next section").tool_icon(ToolIcon::Track).shortcut("Shift+Click").enabled(draft.is_some()).show_response(ui);
+    *next_section_hovered = draft.is_some() && next_section.hovered();
+    if next_section.clicked() {
+        return Some(RouteAction::NextSection);
+    }
+    if MenuItem::new("Follow circle").tool_icon(ToolIcon::Track).show(ui) {
+        return Some(RouteAction::FollowCircle);
     }
     if MenuItem::new("Finish track").tool_icon(ToolIcon::Track).enabled(draft.is_some()).show(ui) {
         return Some(RouteAction::Finish);
@@ -1246,6 +1440,8 @@ fn menu_anchor(response: &Response) -> Option<Pos2> {
 /// frame and ignored while input is disabled. `over_pad` gives actual pad copper priority for picks.
 /// Selection and connected copper selection honor `kinds`; routing uses the full board geometry.
 /// The route popup owns input through dismissal and uses its opening point for via placement.
+/// Arc-bearing boards support ordinary straight-track/via selection, routing and edits;
+/// command-specific guards retain restrictions on unsupported circular transformations.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn interact(
     ui: &mut Ui,
@@ -1257,6 +1453,7 @@ pub(super) fn interact(
     hidden: &BTreeSet<String>,
     source: Option<ViewInput>,
     enabled: bool,
+    popup_suspended: bool,
     over_pad: bool,
     kinds: Kinds,
     routing: RoutingPreferences,
@@ -1265,6 +1462,22 @@ pub(super) fn interact(
 ) -> Interaction {
     state.sync_rules(view);
     state.sync_snap_source(source);
+    match state.auto_circle(ui, response, camera, radius::Input { view, active, hidden, source, enabled, popup_suspended }) {
+        Ok(true) => {
+            state.take_key_requests();
+            return Interaction { consumed: true, ..Default::default() };
+        }
+        Err(error) => {
+            state.take_key_requests();
+            return Interaction { consumed: true, error: Some(error), ..Default::default() };
+        }
+        Ok(false) => {}
+    }
+    if state.radius.active {
+        // Unsupported shortcuts belong to this frame, never to a later tool or selection.
+        state.take_key_requests();
+        return radius::interact(ui, response, camera, state, radius::Input { view, active, hidden, source, enabled, popup_suspended });
+    }
     let mut out = Interaction::default();
     if !state.preparation.committing() {
         state.committed = None;
@@ -1293,6 +1506,9 @@ pub(super) fn interact(
         state.planning.cancel();
         state.preparation.cancel();
         state.snap = None;
+        state.last_preview = None;
+        state.next_section_hovered = false;
+        state.next_section_menu_hovered = false;
         state.draft = None;
         state.retry_route = None;
     }
@@ -1301,10 +1517,33 @@ pub(super) fn interact(
     }
     // Key requests apply to this frame only. Taking them before the disabled-input return keeps
     // a Delete pressed while another gesture owned input from deleting on a later frame.
-    let KeyRequests { delete, posture, backspace, finish, finish_remove_loops_modifier, via, via_side, move_copper, select_connected, drag_segment } =
-        state.take_key_requests();
+    let KeyRequests {
+        delete,
+        posture,
+        backspace,
+        finish,
+        finish_remove_loops_modifier,
+        next_section,
+        via,
+        via_side,
+        move_copper,
+        select_connected,
+        drag_segment,
+    } = state.take_key_requests();
     if state.preparation.committing() || state.planning.committing() {
-        if finish || response.double_clicked() {
+        let shift_held = ui.input(|input| {
+            let modifiers = input
+                .events
+                .iter()
+                .rev()
+                .find_map(|event| match event {
+                    egui::Event::PointerButton { button: PointerButton::Primary, pressed: false, modifiers, .. } => Some(*modifiers),
+                    _ => None,
+                })
+                .unwrap_or(input.modifiers);
+            places_next_section(modifiers, routing)
+        });
+        if finish || (response.double_clicked() && !shift_held) {
             let held = finish_remove_loops_modifier || ui.input(|input| routing.remove_loops_modifier.matches(input.modifiers));
             state.planning.finish_pending_vertex(routing.modifier_loop_removal && held);
         }
@@ -1363,13 +1602,9 @@ pub(super) fn interact(
                 out.error = Some(error.to_string());
                 return out;
             }
-            state.committed = Some(Committed {
-                width_nm: state.width_nm,
-                via_diameter_nm: state.via_diameter_nm,
-                via_drill_nm: state.via_drill_nm,
-                segments: Vec::new(),
-                vias: vec![at],
-            });
+            state.committed =
+                Some(Committed { via_diameter_nm: state.via_diameter_nm, via_drill_nm: state.via_drill_nm, segments: Vec::new(), vias: vec![at] });
+            state.via_canvas = Some(rect);
             // Leave defaults to the engine, which can discover a zone net during placement.
             let mut params = json!({"at":at,"expected_revision":source.revision});
             if let Some(diameter) = state.via_diameter_override {
@@ -1390,8 +1625,17 @@ pub(super) fn interact(
         let Some(layer) = active else { return out };
         let menu_open = response.context_menu_opened();
         let anchor = menu_anchor(response);
+        state.next_section_menu_hovered = false;
         let action = menu::named_context(response, format!("canvas_menu:{}:route", source.view().0), |ui| {
-            route_menu(ui, state.draft.as_ref(), paired_layer(view, layer, hidden).is_some(), state.mode, state.merge_same_net, routing)
+            route_menu(
+                ui,
+                state.draft.as_ref(),
+                paired_layer(view, layer, hidden).is_some(),
+                state.mode,
+                state.merge_same_net,
+                &mut state.next_section_menu_hovered,
+                routing,
+            )
         })
         .and_then(|menu| menu.inner);
         if let Some(mode) = match action {
@@ -1402,6 +1646,10 @@ pub(super) fn interact(
             _ => None,
         } {
             state.select_mode(mode);
+            return out;
+        }
+        if action == Some(RouteAction::FollowCircle) {
+            state.follow_circle();
             return out;
         }
         if action == Some(RouteAction::ToggleMerge) {
@@ -1438,7 +1686,7 @@ pub(super) fn interact(
                 })
             })
             .flatten();
-        let pointer = if matches!(action, Some(RouteAction::Via | RouteAction::Finish)) {
+        let pointer = if matches!(action, Some(RouteAction::Via | RouteAction::Finish | RouteAction::NextSection)) {
             anchor
         } else if place {
             released.map(|(pos, _)| pos).or_else(|| response.interact_pointer_pos())
@@ -1448,6 +1696,7 @@ pub(super) fn interact(
         let pointer = pointer.filter(|point| rect.contains(*point));
         let click_modifiers = released.map_or_else(|| ui.input(|input| input.modifiers), |(_, modifiers)| modifiers);
         let snap_to_grid = !click_modifiers.ctrl;
+        let shift_place = places_next_section(click_modifiers, routing);
         if posture || action == Some(RouteAction::Posture) {
             state.diagonal_first = !state.diagonal_first;
         }
@@ -1456,6 +1705,7 @@ pub(super) fn interact(
         {
             state.planning.cancel();
             state.preparation.cancel();
+            state.last_preview = None;
             draft.replacements.clear();
             draft.via_moves.clear();
             // Undo the most recent step: a via at the last vertex first, then the vertex itself.
@@ -1464,7 +1714,7 @@ pub(super) fn interact(
                 draft.layer = draft.changes.last().map_or_else(|| draft.start.clone(), |(_, layer)| layer.clone());
                 out.switch_layer = Some(draft.layer.clone());
             } else {
-                draft.points.pop();
+                draft.back_vertex();
                 if draft.points.is_empty() {
                     state.draft = None;
                 }
@@ -1472,6 +1722,41 @@ pub(super) fn interact(
             if let Some(draft) = &mut state.draft {
                 draft.shove_prefix_dirty = draft.mode.shoves() && draft.points.len() >= 2;
             }
+        }
+        if (next_section || action == Some(RouteAction::NextSection)) && state.draft.is_some() {
+            let sizes = (state.width_nm, state.via_diameter_nm, state.via_drill_nm);
+            let finish_loops = routing.modifier_loop_removal && finish_remove_loops_modifier;
+            if let Some(pointer) = pointer {
+                let active_net = state.draft.as_ref().map(|draft| draft.route_net.clone());
+                let candidate = route_target(pointer, camera, rect, view, layer, snap_to_grid, false, active_net.as_ref(), connectivity);
+                let snapped = state.snap_route_target(candidate, pointer, camera, rect, layer);
+                let (at, contacted) = (snapped.point, snapped.contact.is_some());
+                state.preview_target = Some((at, contacted));
+                state.last_preview = Some((at, contacted));
+                if let Some(draft) = &state.draft {
+                    state.planning.request(
+                        draft,
+                        view.target,
+                        at,
+                        state.diagonal_first,
+                        sizes,
+                        Some(planning::Action::NextSection { finish_if_single: contacted && routing.auto_finish_on_contact }),
+                    );
+                    if finish {
+                        state.planning.finish_pending_vertex(finish_loops);
+                    }
+                }
+            } else if let Some(draft) = &state.draft {
+                let last_preview = state.last_preview.map(|(at, contacted)| (at, contacted && routing.auto_finish_on_contact));
+                if state.planning.request_next_section_on_current(draft, sizes, state.diagonal_first, last_preview) {
+                    if finish {
+                        state.planning.finish_pending_vertex(finish_loops);
+                    }
+                } else {
+                    out.error = Some("No previewed section to place.".into());
+                }
+            }
+            return out;
         }
         if (via || via_side.is_some() || action == Some(RouteAction::Via))
             && let Some(pointer) = pointer
@@ -1575,33 +1860,13 @@ pub(super) fn interact(
         let snapped = state.snap_route_target(candidate, pointer, camera, rect, layer);
         let (at, contact, pad) = (snapped.point, snapped.contact, snapped.pad);
         match state.draft.take() {
-            None => {
-                match Uuid::parse_str(layer)
-                    .map_err(|_| "Unknown routing layer.".to_owned())
-                    .and_then(|layer| state.contact_defaults(view, at, Some(layer), false).map_err(|error| error.to_string()))
-                {
-                    Ok((clearance_nm, via_rules)) => {
-                        let route_net = RouteNet::from_contact(contact.as_ref(), pad.as_ref(), connectivity);
-                        state.draft = Some(Draft {
-                            source,
-                            mode: state.mode,
-                            shove_prefix_dirty: false,
-                            merge_same_net: state.merge_same_net,
-                            via_moves: Vec::new(),
-                            replacements: Vec::new(),
-                            contact,
-                            route_net,
-                            start: layer.to_owned(),
-                            layer: layer.to_owned(),
-                            points: vec![at],
-                            changes: Vec::new(),
-                            clearance_nm,
-                            via_rules,
-                        })
-                    }
-                    Err(error) => out.error = Some(error),
+            None => match state.new_draft(view, source, layer, at, contact) {
+                Ok(mut draft) => {
+                    draft.route_net = RouteNet::from_contact(draft.contact.as_ref(), pad.as_ref(), connectivity);
+                    state.draft = Some(draft);
                 }
-            }
+                Err(error) => out.error = Some(error),
+            },
             Some(mut draft) => {
                 if draft.route_net.net_id.is_none() && contact.is_some() {
                     let end_net = RouteNet::from_contact(contact.as_ref(), pad.as_ref(), connectivity);
@@ -1609,20 +1874,33 @@ pub(super) fn interact(
                         draft.route_net = end_net;
                     }
                 }
-                let continue_past_contact = routing.continue_past_contact_modifier.matches(click_modifiers);
-                let remove_loops_modifier = routing.modifier_loop_removal && routing.remove_loops_modifier.matches(click_modifiers);
-                let auto_finish = contact.is_some() && routing.auto_finish_on_contact && !continue_past_contact;
-                let finish_route = auto_finish || response.double_clicked();
-                state.planning.request(
-                    &draft,
-                    view.target,
-                    at,
-                    state.diagonal_first,
-                    (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
-                    Some(planning::Action::Vertex { finish: finish_route, remove_loops_modifier }),
-                );
-                if response.double_clicked() {
-                    state.planning.finish_pending_vertex(remove_loops_modifier);
+                if shift_place {
+                    state.preview_target = Some((at, contact.is_some()));
+                    state.last_preview = Some((at, contact.is_some()));
+                    state.planning.request(
+                        &draft,
+                        view.target,
+                        at,
+                        state.diagonal_first,
+                        (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
+                        Some(planning::Action::NextSection { finish_if_single: contact.is_some() && routing.auto_finish_on_contact }),
+                    );
+                } else {
+                    let continue_past_contact = routing.continue_past_contact_modifier.matches(click_modifiers);
+                    let remove_loops_modifier = routing.modifier_loop_removal && routing.remove_loops_modifier.matches(click_modifiers);
+                    let auto_finish = contact.is_some() && routing.auto_finish_on_contact && !continue_past_contact;
+                    let finish_route = auto_finish || response.double_clicked();
+                    state.planning.request(
+                        &draft,
+                        view.target,
+                        at,
+                        state.diagonal_first,
+                        (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
+                        Some(planning::Action::Vertex { finish: finish_route, remove_loops_modifier }),
+                    );
+                    if response.double_clicked() {
+                        state.planning.finish_pending_vertex(remove_loops_modifier);
+                    }
                 }
                 state.draft = Some(draft);
             }
@@ -1901,12 +2179,14 @@ pub(super) fn interact(
                 .unwrap_or(Point { x_nm: 0, y_nm: 0 })
         });
         state.moving = Some(MoveDraft { source, anchor, offset: (0, 0), drag: false });
+        state.contact = contact_preview(tracks, vias, &state.selected);
     }
     if let Some((origin, id)) = held_pick.filter(|_| state.moving.is_none()) {
         if !state.selected.contains(&id) {
             state.selected = BTreeSet::from([id]);
         }
         state.moving = Some(MoveDraft { source, anchor: camera.snap(origin, rect), offset: (0, 0), drag: true });
+        state.contact = contact_preview(tracks, vias, &state.selected);
     }
     if let Some(moving) = &mut state.moving {
         out.consumed = true;
@@ -1920,16 +2200,8 @@ pub(super) fn interact(
         if let Some(moving) = (completed || abandoned).then(|| moving.clone()) {
             state.moving = None;
             if completed && response.contains_pointer() && moving.offset != (0, 0) {
-                let (gone_vias, gone_tracks): (Vec<Uuid>, Vec<Uuid>) = state.selected.iter().partition(|id| vias.iter().any(|via| via.id == **id));
-                let mut params = json!({"dx_nm":moving.offset.0,"dy_nm":moving.offset.1,"expected_revision":moving.source.revision});
-                if !gone_tracks.is_empty() {
-                    params["tracks"] = json!(gone_tracks);
-                }
-                if !gone_vias.is_empty() {
-                    params["vias"] = json!(gone_vias);
-                }
                 state.committed_move = Some(moving.offset);
-                out.command = Some(Command::new(moving.source, pcbcraft_engine::MOVE_TRACKS, params));
+                out.command = Some(copper_move(&state.selected, tracks, vias, moving.source, moving.offset));
             }
         }
         return out;
@@ -1955,12 +2227,59 @@ pub(super) fn interact(
     out
 }
 
+/// Build the engine command for a finished mouse drag or `M` move of selected copper.
+///
+/// When an unselected track ends exactly on a selected via, the move goes through the
+/// contact-preserving `pcb.move_items` (the arrow-nudge path): the attached track ends follow
+/// the via, and a step that would detach copper or join nets is refused without an edit. Any
+/// other selection keeps the rigid `pcb.move_tracks` translation through copper preparation.
+/// The command is checked against the captured source revision either way.
+fn copper_move(selected: &BTreeSet<Uuid>, tracks: &[Track], vias: &[Via], source: ViewInput, offset: (i64, i64)) -> Command {
+    let (moved_vias, moved_tracks): (Vec<Uuid>, Vec<Uuid>) = selected.iter().partition(|id| vias.iter().any(|via| via.id == **id));
+    if holds_track_end(&via_anchors(selected, vias), tracks, selected) {
+        let items = json!({"tracks": moved_tracks, "vias": moved_vias});
+        let params = json!({"items":items,"dx_nm":offset.0,"dy_nm":offset.1,"preserve_contacts":true,"expected_revision":source.revision});
+        return Command::new(source, pcbcraft_engine::board::movement::MOVE_ITEMS, params);
+    }
+    let mut params = json!({"dx_nm":offset.0,"dy_nm":offset.1,"expected_revision":source.revision});
+    if !moved_tracks.is_empty() {
+        params["tracks"] = json!(moved_tracks);
+    }
+    if !moved_vias.is_empty() {
+        params["vias"] = json!(moved_vias);
+    }
+    Command::new(source, pcbcraft_engine::MOVE_TRACKS, params)
+}
+
+/// Original centres of the selected vias. Unselected track ends at these points follow a copper
+/// move, matching the contact-preserving commit chosen by [`copper_move`].
+pub(super) fn via_anchors(selected: &BTreeSet<Uuid>, vias: &[Via]) -> BTreeSet<(i64, i64)> {
+    vias.iter().filter(|via| selected.contains(&via.id)).map(|via| (via.at.x_nm, via.at.y_nm)).collect()
+}
+
+/// The contact-preserving preview context for moving `selected` copper, captured once when the
+/// move begins; `None` for a rigid move or a selection too large to index, which the committed
+/// command still checks.
+fn contact_preview(tracks: &[Track], vias: &[Via], selected: &BTreeSet<Uuid>) -> Option<pcbcraft_engine::board::movement::ContactPreview> {
+    pcbcraft_engine::board::movement::ContactPreview::capture(tracks, vias, selected).ok().flatten()
+}
+
+/// Whether a track outside `moving` has an end exactly on one of the `anchors` (the centres of
+/// moving vias). Only then does a move need the contact-preserving path to keep that end attached.
+pub(super) fn holds_track_end(anchors: &BTreeSet<(i64, i64)>, tracks: &[Track], moving: &BTreeSet<Uuid>) -> bool {
+    !anchors.is_empty()
+        && tracks
+            .iter()
+            .filter(|track| !moving.contains(&track.id))
+            .any(|track| anchors.contains(&(track.start.x_nm, track.start.y_nm)) || anchors.contains(&(track.end.x_nm, track.end.y_nm)))
+}
+
 /// Resolve the layer's personal or default color, falling back to board ink for unknown IDs.
 fn layer_color(view: BoardView<'_>, appearance: &Appearance, layer: &str) -> egui::Color32 {
     Uuid::try_parse(layer)
         .ok()
         .and_then(|id| view.setup()?.layers().iter().find(|record| record.id == id))
-        .map_or_else(|| pcbcraft_chrome::Tokens::get().board_ink, |record| appearance.color(view, record))
+        .map_or_else(|| pcbcraft_chrome::canvas_scheme::active().text, |record| appearance.color(view, record))
 }
 
 /// Find the parts of a screen-space circle sweep inside the stroke-expanded viewport.
@@ -2029,7 +2348,7 @@ fn paint_arc(
     let (screen_angle, screen_sweep) = if camera.mirrored() { (std::f64::consts::PI - start_angle, -sweep) } else { (start_angle, sweep) };
     let ranges = visible_arc_ranges(camera.screen(arc.center, rect), radius, screen_angle, screen_sweep, visible);
     let arc_length: f64 = ranges.iter().map(|[a, b]| b - a).sum();
-    let sagitta_step = (2. * (1. - 0.5 / radius.max(1.)).acos()).min(std::f64::consts::FRAC_PI_4);
+    let sagitta_step = (2. * (1. - 0.125 / radius.max(1.)).acos()).min(std::f64::consts::FRAC_PI_4);
     let step = sagitta_step.max(arc_length / (MAX_PIECES + 1 - ranges.len()) as f64);
     let mut budget = MAX_PIECES;
     let start = camera.screen(arc.start, rect);
@@ -2061,6 +2380,16 @@ fn paint_arc(
     }
 }
 
+/// One half of the track paint order relative to the view's active layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Pass {
+    /// Tracks and arcs off the active layer that are neither selected nor being dragged; with
+    /// no active layer, every such track.
+    Inactive,
+    /// Active-layer, selected and dragged tracks, then routes committed this frame and vias.
+    Active,
+}
+
 /// Paint visible tracks with round ends at their physical width and draw the active layer above
 /// other layers. Selected segments rise above ordinary tracks so overlapping hits can be seen.
 /// Via rings remain above track copper. A route committed this frame is
@@ -2068,7 +2397,12 @@ fn paint_arc(
 /// are painted at their carried ends. Net focus takes precedence over selection tinting,
 /// matching pads and avoiding a second brightening of selected copper. Optional names come
 /// from the view's immutable connectivity cache; paint never traverses schematic connectivity.
-/// Returned annotations let later footprint copper suppress obscured names as whole words.
+/// Names go to the caller's `labels`, so later copper can suppress obscured names as whole words.
+/// With `dim_inactive`, tracks and arcs off the active layer are dimmed; vias reach every
+/// copper layer and keep full strength.
+///
+/// The canvas calls this once per [`Pass`], with inactive-layer pads and the active layer's fill
+/// painted between the two calls. Each call collects only its own strokes.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     ui: &Ui,
@@ -2084,18 +2418,13 @@ pub(super) fn paint(
     carried: &[Track],
     names: Option<&std::collections::BTreeMap<Uuid, String>>,
     net_colors: Option<crate::board_appearance::NetColors<'_>>,
-) -> pcbcraft_chrome::board::TrackLabels {
+    dim_inactive: bool,
+    pass: Pass,
+    labels: &mut pcbcraft_chrome::board::TrackLabels,
+) {
     let painter = ui.painter().with_clip_rect(rect);
-    let mut labels = pcbcraft_chrome::board::TrackLabels::new(painter.clone());
     let drag_active = drag_ends.is_some();
     let active_layer = active.and_then(|id| Uuid::try_parse(id).ok());
-    let mut strokes: Vec<_> = view
-        .tracks()
-        .iter()
-        .map(|track| (track.layer, state.selected.contains(&track.id), Ok(track)))
-        .chain(view.arc_tracks().iter().map(|arc| (arc.layer, false, Err(arc))))
-        .filter(|(layer, _, _)| !hidden.contains(&layer.to_string()))
-        .collect();
     let segment = |color, a: Point, b: Point, width_nm: i64, selected: bool, emphasized| {
         pcbcraft_chrome::board::track(
             &painter,
@@ -2107,6 +2436,7 @@ pub(super) fn paint(
         );
     };
     let shift = state.shift();
+    let preserved = shift.zip(state.contact.as_ref()).map(|(offset, contact)| contact.ends(offset)).unwrap_or_default();
     let moved = |point: Point, selected: bool| match shift.filter(|_| selected) {
         Some((dx, dy)) => Point { x_nm: point.x_nm.saturating_add(dx), y_nm: point.y_nm.saturating_add(dy) },
         None => point,
@@ -2116,6 +2446,17 @@ pub(super) fn paint(
     let (replacements, visible_moves) = state.displacements();
     let replacements: std::collections::BTreeMap<_, _> = replacements.iter().map(|r| (r.track, r)).collect();
     let working = |id: &Uuid, selected| dragged.contains_key(id) || dragged.is_empty() && selected || replacements.contains_key(id);
+    // Selected and dragged tracks keep rising above ordinary copper, so they join the active pass.
+    let upper = |layer: Uuid, selected: bool, stroke: &Result<&Track, &ArcTrack>| {
+        Some(layer) == active_layer || selected || drag_active && stroke.is_ok_and(|track| working(&track.id, selected))
+    };
+    let mut strokes: Vec<_> = view
+        .tracks()
+        .iter()
+        .map(|track| (track.layer, state.selected.contains(&track.id), Ok(track)))
+        .chain(view.arc_tracks().iter().map(|arc| (arc.layer, false, Err(arc))))
+        .filter(|(layer, selected, stroke)| !hidden.contains(&layer.to_string()) && upper(*layer, *selected, stroke) == (pass == Pass::Active))
+        .collect();
     if drag_active {
         // Draw the working tracks after stationary copper so overlapping context cannot dull them.
         strokes.sort_by_cached_key(|(layer, selected, stroke)| {
@@ -2125,20 +2466,23 @@ pub(super) fn paint(
     } else {
         strokes.sort_by_key(|(layer, selected, _)| (*selected, Some(*layer) == active_layer));
     }
-    let drag_via_contacts: BTreeSet<_> = drag_ends.into_iter().flat_map(|ends| ends.values().flatten()).map(|at| (at.x_nm, at.y_nm)).collect();
     for (layer, selected, stroke) in strokes {
         let id = match stroke {
             Ok(track) => &track.id,
             Err(arc) => &arc.id,
         };
-        let color = net_colors.and_then(|palette| palette.track(id)).unwrap_or_else(|| layer_color(view, appearance, &layer.to_string()));
+        let ink = net_colors.and_then(|palette| palette.track(id)).unwrap_or_else(|| layer_color(view, appearance, &layer.to_string()));
+        // Dim inactive layers fades copper off the active layer before any net emphasis, so a
+        // highlight dim multiplies with it; names keep the base ink and use the faded painter.
+        let faded = dim_inactive && active_layer.is_some_and(|active| active != layer);
+        let color = if faded { pcbcraft_chrome::board::copper_emphasis(ink, Some(false)) } else { ink };
         let attached = dragged.get(id);
         let dimmed = drag_active && !working(id, selected);
         let emphasized = if drag_active { dimmed.then_some(false) } else { focus.map(|focus| focus.contains_copper(id)) };
         let track = match stroke {
             Ok(track) => track,
             Err(arc) => {
-                paint_arc(&painter, camera, rect, arc, pcbcraft_chrome::board::copper_emphasis(color, emphasized), &mut labels);
+                paint_arc(&painter, camera, rect, arc, pcbcraft_chrome::board::copper_emphasis(color, emphasized), labels);
                 continue;
             }
         };
@@ -2152,7 +2496,7 @@ pub(super) fn paint(
             continue;
         }
         let original = carried.iter().find(|t| t.id == track.id).unwrap_or(track);
-        let fallback = [moved(original.start, selected), moved(original.end, selected)];
+        let fallback = preserved.get(&track.id).copied().unwrap_or([moved(original.start, selected), moved(original.end, selected)]);
         let points = attached.map_or(fallback.as_slice(), |path| &path.points);
         let width = width_px(camera, rect, track.width_nm);
         for leg in points.windows(2) {
@@ -2160,19 +2504,24 @@ pub(super) fn paint(
             labels.cover_track(ends, width);
             segment(color, leg[0], leg[1], track.width_nm, selected, emphasized);
             if let Some(name) = names.and_then(|names| names.get(&track.id)) {
-                labels.track(ends, width, name, color, dimmed);
+                labels.track(ends, width, name, ink, dimmed || faded);
             }
         }
     }
+    // Routes sent this frame and vias belong above all track copper.
+    if pass == Pass::Inactive {
+        return;
+    }
     if let Some(committed) = &state.committed {
-        for (layer, a, b) in &committed.segments {
+        for (layer, a, b, width) in &committed.segments {
             if !hidden.contains(layer) {
-                labels.cover_track([camera.screen(*a, rect), camera.screen(*b, rect)], width_px(camera, rect, committed.width_nm));
+                labels.cover_track([camera.screen(*a, rect), camera.screen(*b, rect)], width_px(camera, rect, *width));
                 pcbcraft_chrome::board::track(
                     &painter,
                     [camera.screen(*a, rect), camera.screen(*b, rect)],
-                    width_px(camera, rect, committed.width_nm),
-                    pcbcraft_chrome::Tokens::get().text_dim,
+                    width_px(camera, rect, *width),
+                    // Sent but not yet drawn by the engine: a muted label colour, as before schemes.
+                    pcbcraft_chrome::canvas_scheme::active().text.gamma_multiply(0.6),
                     false,
                     true,
                 );
@@ -2191,6 +2540,7 @@ pub(super) fn paint(
             );
         }
     }
+    let drag_via_contacts: BTreeSet<_> = drag_ends.into_iter().flat_map(|ends| ends.values().flatten()).map(|at| (at.x_nm, at.y_nm)).collect();
     let centers: std::collections::BTreeMap<_, _> = visible_moves.iter().map(|m| (m.via, m.at)).collect();
     for item in view.vias() {
         let selected = state.selected.contains(&item.id);
@@ -2208,7 +2558,6 @@ pub(super) fn paint(
             labels.via(screen, width_px(camera, rect, item.diameter_nm), name, dimmed);
         }
     }
-    labels
 }
 
 /// Paint fixed blockers over the proposal so even a coincident route cannot cover the highlight.
@@ -2217,7 +2566,7 @@ pub(super) fn paint_collisions(painter: &egui::Painter, rect: Rect, camera: &Cam
     let dragged = state.displayed_drag_paths();
     let (paths, moved_vias) = state.displacements();
     let (tracks, vias) = (view.tracks(), view.vias());
-    let color = pcbcraft_chrome::Tokens::get().route_collision;
+    let color = pcbcraft_chrome::canvas_scheme::active().collision;
     for id in collisions.iter().filter_map(|address| Uuid::try_parse(address).ok()) {
         if let Ok(index) = tracks.binary_search_by_key(&id, |track| track.id) {
             let track = &tracks[index];
@@ -2265,24 +2614,39 @@ pub(super) fn prepare_preview(
     appearance: &Appearance,
     connectivity: Option<&Connectivity>,
 ) {
-    state.preview_target = None;
+    if state.radius.active && !state.radius.approaching() {
+        return;
+    }
+    if !state.radius.active {
+        state.preview_target = None;
+    }
     let rect = response.rect;
     let Some(draft) = &state.draft else {
         return;
     };
-    if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|p| rect.contains(*p)) {
-        let layer = draft.layer.clone();
-        let active_net = draft.route_net.clone();
-        let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
-        let candidate = route_target(pointer, camera, rect, view, &layer, snap_to_grid, false, Some(&active_net), connectivity);
-        let snapped = state.snap_route_target(candidate, pointer, camera, rect, &layer);
-        let at = snapped.point;
-        state.preview_target = Some((at, snapped.contact.is_some()));
-        if let Some(draft) = &state.draft {
-            state.planning.request(draft, view.target, at, state.diagonal_first, (state.width_nm, state.via_diameter_nm, state.via_drill_nm), None);
+    if !state.radius.active {
+        if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|p| rect.contains(*p)) {
+            let layer = draft.layer.clone();
+            let active_net = draft.route_net.clone();
+            let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
+            let candidate = route_target(pointer, camera, rect, view, &layer, snap_to_grid, false, Some(&active_net), connectivity);
+            let snapped = state.snap_route_target(candidate, pointer, camera, rect, &layer);
+            let at = snapped.point;
+            state.preview_target = Some((at, snapped.contact.is_some()));
+            state.last_preview = Some((at, snapped.contact.is_some()));
+            if let Some(draft) = &state.draft {
+                state.planning.request(
+                    draft,
+                    view.target,
+                    at,
+                    state.diagonal_first,
+                    (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
+                    None,
+                );
+            }
+        } else if !state.planning.committing() {
+            return;
         }
-    } else if !state.planning.committing() {
-        return;
     }
     if let Some(draft) = &state.draft {
         let Some(path) = state.planning.current_path() else {
@@ -2307,6 +2671,9 @@ pub(super) fn prepare_preview(
             && Some(draft.layer.as_str()) == active
         {
             let mut params = json!({"board":view.target.board,"layer":draft.start,"width_nm":state.width_nm,"points":path,"expected_revision":draft.source.revision});
+            if let Some(widths) = draft.widths(path.len(), state.width_nm, plan.narrowed) {
+                params["segment_widths_nm"] = json!(widths);
+            }
             if draft.mode != Mode::Walkaround {
                 params["replacements"] = json!(plan.replacements);
                 if !plan.via_moves.is_empty() {
@@ -2340,9 +2707,102 @@ pub(super) fn prepare_preview(
     }
 }
 
+/// Partition of an active route draft into three paint groups so follow-up preview styles
+/// (such as hatched unconfirmed previews) can style each group independently:
+/// - `fixed`: already-placed segments and vias (`draft.points`)
+/// - `active_preview`: unconfirmed preview section(s) (and any via at their end) that click will place
+/// - `deferred_tail`: unconfirmed preview sections (and any trailing previewed via) that will not be placed on click
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DraftPaintGroups {
+    fixed_segments: std::ops::Range<usize>,
+    active_preview_segments: std::ops::Range<usize>,
+    deferred_tail_segments: std::ops::Range<usize>,
+    fixed_vias: Vec<usize>,
+    active_preview_vias: Vec<usize>,
+    deferred_tail_vias: Vec<usize>,
+}
+
+impl DraftPaintGroups {
+    fn new(fixed_points: usize, total_points: usize, changes: &[(usize, String)], dim_tail: bool) -> Self {
+        let total_segments = total_points.saturating_sub(1);
+        let fixed_segments = fixed_points.saturating_sub(1).min(total_segments);
+        let active_end = if dim_tail { (fixed_segments + 1).min(total_segments) } else { total_segments };
+        let mut fixed_vias = Vec::new();
+        let mut active_preview_vias = Vec::new();
+        let mut deferred_tail_vias = Vec::new();
+        for &(index, _) in changes {
+            if index >= total_points {
+                continue;
+            }
+            if index <= fixed_segments {
+                fixed_vias.push(index);
+            } else if index <= active_end {
+                active_preview_vias.push(index);
+            } else {
+                deferred_tail_vias.push(index);
+            }
+        }
+        Self {
+            fixed_segments: 0..fixed_segments,
+            active_preview_segments: fixed_segments..active_end,
+            deferred_tail_segments: active_end..total_segments,
+            fixed_vias,
+            active_preview_vias,
+            deferred_tail_vias,
+        }
+    }
+}
+
+/// Paint one draft's clearance envelopes, copper segments and vias split cleanly across:
+/// (a) already-fixed segments (`draft.points`), (b) active-commit preview section(s), and
+/// (c) deferred/unplaced tail sections (rendered at reduced opacity when `dim_tail` is true).
+#[allow(clippy::too_many_arguments)]
+fn paint_draft_groups(
+    painter: &egui::Painter,
+    path: &[Pos2],
+    layers: &[&str],
+    changes: &[(usize, String)],
+    fixed_points: usize,
+    width_at: impl Fn(usize) -> f32,
+    clearance: f32,
+    via_width: f32,
+    via_drill: f32,
+    dim_tail: bool,
+    color_of: impl Fn(&str) -> egui::Color32,
+) {
+    let groups = DraftPaintGroups::new(fixed_points, path.len(), changes, dim_tail);
+    let deferred = pcbcraft_chrome::board::deferred_preview_painter(painter);
+
+    let paint_clearance_group = |p: &egui::Painter, segments: std::ops::Range<usize>, vias: &[usize]| {
+        for index in segments {
+            pcbcraft_chrome::board::routing_clearance(p, [path[index], path[index + 1]], width_at(index), clearance);
+        }
+        for &index in vias {
+            pcbcraft_chrome::board::routing_clearance(p, [path[index]; 2], via_width.max(4.0), clearance);
+        }
+    };
+    paint_clearance_group(&deferred, groups.deferred_tail_segments.clone(), &groups.deferred_tail_vias);
+    paint_clearance_group(painter, groups.active_preview_segments.clone(), &groups.active_preview_vias);
+    paint_clearance_group(painter, groups.fixed_segments.clone(), &groups.fixed_vias);
+
+    let paint_copper_group = |p: &egui::Painter, segments: std::ops::Range<usize>, vias: &[usize]| {
+        for index in segments {
+            pcbcraft_chrome::board::track(p, [path[index], path[index + 1]], width_at(index), color_of(layers[index]), false, true);
+        }
+        for &index in vias {
+            pcbcraft_chrome::board::via(p, path[index], via_width / 2., via_drill / 2., false, true, None);
+        }
+    };
+    paint_copper_group(&deferred, groups.deferred_tail_segments, &groups.deferred_tail_vias);
+    paint_copper_group(painter, groups.active_preview_segments, &groups.active_preview_vias);
+    paint_copper_group(painter, groups.fixed_segments, &groups.fixed_vias);
+}
+
 /// Preview routing or standalone via placement while the tool owns the hovered canvas. Routing
 /// replaces the system pointer with a live crosshair and marks the target used by the route leg.
 /// While the menu is open the preview stays at its opening point and the system pointer returns.
+/// Hovering the status-bar Place next section button keeps the draft preview visible with tail
+/// sections dimmed while leaving the pointer outside the canvas unhidden.
 /// Paint the clearance envelope behind the draft copper at the same width used by DRC.
 /// The draft retains its layer color while preparation is pending; readiness is status, not
 /// a different copper material that flashes on every pointer change. Validation uses the
@@ -2358,10 +2818,17 @@ pub(super) fn paint_draft(
     appearance: &Appearance,
     connectivity: Option<&Connectivity>,
 ) {
+    if state.radius.active {
+        radius::paint(painter, response, camera, view, state, appearance);
+        if !state.radius.approaching() && state.draft.is_none() {
+            return;
+        }
+    }
     let rect = response.rect;
     let menu_anchor = menu_anchor(response);
-    let Some(pointer) = menu_anchor.or_else(|| response.hover_pos()).filter(|point| rect.contains(*point)) else { return };
+    let pointer = menu_anchor.or_else(|| response.hover_pos()).filter(|point| rect.contains(*point));
     if state.via_tool {
+        let Some(pointer) = pointer else { return };
         let at = camera.screen(copper_target(pointer, camera, rect, view), rect);
         pcbcraft_chrome::board::via(
             painter,
@@ -2375,17 +2842,24 @@ pub(super) fn paint_draft(
         pcbcraft_chrome::board::drawing_target(painter, at);
         return;
     }
+    if pointer.is_none() && !(state.draft.is_some() && state.next_section_hovered) {
+        return;
+    }
     let Some(layer) = state.draft.as_ref().map(|draft| draft.layer.as_str()).or(active.filter(|_| state.tool)) else { return };
     let layer = layer.to_owned();
-    let (at, contacted) = state.preview_target.filter(|_| state.draft.is_some()).unwrap_or_else(|| {
-        let snap_to_grid = !painter.ctx().input(|input| input.modifiers.ctrl);
-        let active_net = state.draft.as_ref().map(|d| d.route_net.clone());
-        let candidate = route_target(pointer, camera, rect, view, &layer, snap_to_grid, state.draft.is_none(), active_net.as_ref(), connectivity);
-        let snapped = state.snap_route_target(candidate, pointer, camera, rect, &layer);
-        (snapped.point, snapped.contact.is_some())
+    let cursor_target = pointer.map(|pointer| {
+        let (at, contacted) = state.preview_target.filter(|_| state.draft.is_some()).unwrap_or_else(|| {
+            let snap_to_grid = !painter.ctx().input(|input| input.modifiers.ctrl);
+            let active_net = state.draft.as_ref().map(|d| d.route_net.clone());
+            let candidate =
+                route_target(pointer, camera, rect, view, &layer, snap_to_grid, state.draft.is_none(), active_net.as_ref(), connectivity);
+            let snapped = state.snap_route_target(candidate, pointer, camera, rect, &layer);
+            (snapped.point, snapped.contact.is_some())
+        });
+        (pointer, at, contacted)
     });
     if let Some(draft) = &state.draft {
-        let path = state.planning.preview(draft, state.width_nm);
+        let (path, widths) = state.planning.preview(draft, state.width_nm);
         let mut changes = draft.changes.clone();
         if let Some(next) = state.planning.via_layer()
             && path.len() > 1
@@ -2397,23 +2871,18 @@ pub(super) fn paint_draft(
         }
         let layers = segment_layers(&draft.start, &changes, path.len());
         let path: Vec<_> = path.into_iter().map(|point| camera.screen(point, rect)).collect();
-        let width = width_px(camera, rect, state.width_nm);
+        let width_at = |i: usize| width_px(camera, rect, widths.as_ref().map_or(state.width_nm, |widths| widths[i]));
         let clearance = width_px(camera, rect, draft.clearance_nm);
         let via_width = width_px(camera, rect, state.via_diameter_nm);
-        for pair in path.windows(2) {
-            pcbcraft_chrome::board::routing_clearance(painter, [pair[0], pair[1]], width, clearance);
-        }
-        for (index, _) in &changes {
-            pcbcraft_chrome::board::routing_clearance(painter, [path[*index]; 2], via_width.max(4.0), clearance);
-        }
-        for (pair, layer) in path.windows(2).zip(layers) {
-            pcbcraft_chrome::board::track(painter, [pair[0], pair[1]], width, layer_color(view, appearance, layer), false, true);
-        }
-        for (index, _) in &changes {
-            pcbcraft_chrome::board::via(painter, path[*index], via_width / 2., width_px(camera, rect, state.via_drill_nm) / 2., false, true, None);
-        }
+        let via_drill = width_px(camera, rect, state.via_drill_nm);
+        let dim_tail = painter.ctx().input(|input| input.modifiers.shift) || state.next_section_hovered || state.next_section_menu_hovered;
+        paint_draft_groups(painter, &path, &layers, &changes, draft.points.len(), width_at, clearance, via_width, via_drill, dim_tail, |layer| {
+            layer_color(view, appearance, layer)
+        });
     }
-    if menu_anchor.is_none() {
+    if menu_anchor.is_none()
+        && let Some((pointer, at, contacted)) = cursor_target
+    {
         painter.ctx().set_cursor_icon(egui::CursorIcon::None);
         pcbcraft_chrome::cursor::track(painter, pointer, camera.screen(at, rect), contacted);
     }
@@ -2574,11 +3043,95 @@ mod tests {
         assert_eq!(extended(&[p(0, 0)], p(0, 0), false), vec![p(0, 0)], "a repeated click adds nothing");
     }
 
+    /// A refused route start names the width and the copper in the way, so the user does not
+    /// chase another start point that cannot work either.
+    #[test]
+    fn blocked_start_message_names_the_width_and_blocker() {
+        assert_eq!(
+            State::blocked_start_message("footprint-601:1", 250_000, pcbcraft_chrome::units::Unit::Mm),
+            "Track start is blocked: a 0.25 mm track would be too close to footprint-601:1. Narrow the track, lower the clearance, or start from another point."
+        );
+        assert_eq!(
+            State::blocked_start_message("", 150_000, pcbcraft_chrome::units::Unit::Mil),
+            "Track start is blocked: a 5.9055 mil track cannot leave this point. Narrow the track, lower the clearance, or start from another point."
+        );
+    }
+
     /// Each segment takes the layer of the most recent via at or before its start vertex.
     #[test]
     fn segments_follow_their_layer_changes() {
         let changes = vec![(1, "bottom".to_owned()), (3, "top".to_owned())];
         assert_eq!(segment_layers("top", &changes, 5), vec!["top", "bottom", "bottom", "top"]);
         assert_eq!(segment_layers("top", &changes, 1), Vec::<&str>::new());
+    }
+
+    /// Draft painting separates fixed segments, active-commit preview sections, and dimmed tail
+    /// sections (including clearance bands and trailing previewed vias after section 1).
+    #[test]
+    fn draft_paint_groups_separate_fixed_active_preview_and_dimmed_tail_vias() {
+        let changes = vec![(1, "bottom".to_owned()), (2, "top".to_owned()), (4, "bottom".to_owned())];
+        let full = DraftPaintGroups::new(2, 5, &changes, false);
+        assert_eq!(full.fixed_segments, 0..1);
+        assert_eq!(full.active_preview_segments, 1..4);
+        assert_eq!(full.deferred_tail_segments, 4..4);
+        assert_eq!(full.fixed_vias, vec![1]);
+        assert_eq!(full.active_preview_vias, vec![2, 4]);
+        assert!(full.deferred_tail_vias.is_empty());
+
+        let dimmed = DraftPaintGroups::new(2, 5, &changes, true);
+        assert_eq!(dimmed.fixed_segments, 0..1);
+        assert_eq!(dimmed.active_preview_segments, 1..2);
+        assert_eq!(dimmed.deferred_tail_segments, 2..4);
+        assert_eq!(dimmed.fixed_vias, vec![1]);
+        assert_eq!(dimmed.active_preview_vias, vec![2]);
+        assert_eq!(dimmed.deferred_tail_vias, vec![4]);
+
+        let ctx = egui::Context::default();
+        pcbcraft_chrome::install(&ctx);
+        let path = [egui::pos2(10.0, 10.0), egui::pos2(40.0, 10.0), egui::pos2(70.0, 10.0), egui::pos2(100.0, 40.0), egui::pos2(140.0, 40.0)];
+        let layers = segment_layers("top", &changes, path.len());
+        let color = pcbcraft_chrome::canvas_scheme::active().copper_front;
+        let full_track = pcbcraft_chrome::board::copper_emphasis(color, Some(true));
+        let dim_track = full_track.gamma_multiply(pcbcraft_chrome::board::DEFERRED_PREVIEW_OPACITY);
+        let full_via = pcbcraft_chrome::canvas_scheme::active().route_preview.gamma_multiply(0.6);
+        let dim_via = full_via.gamma_multiply(pcbcraft_chrome::board::DEFERRED_PREVIEW_OPACITY);
+        let full_clearance = pcbcraft_chrome::canvas_scheme::active().text.gamma_multiply(0.19);
+        let dim_clearance = full_clearance.gamma_multiply(pcbcraft_chrome::board::DEFERRED_PREVIEW_OPACITY);
+
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter();
+            paint_draft_groups(painter, &path, &layers, &changes, 2, |_| 4.0, 4.0, 10.0, 5.0, true, |_| color);
+        });
+        output.textures_delta.clear();
+        let segment_color = |a: Pos2, b: Pos2| {
+            output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::LineSegment { points, stroke } if points[0].distance(a) < 0.01 && points[1].distance(b) < 0.01 => Some(stroke.color),
+                _ => None,
+            })
+        };
+        assert_eq!(segment_color(path[0], path[1]), Some(full_track), "fixed segment stays full visibility");
+        assert_eq!(segment_color(path[1], path[2]), Some(full_track), "section 1 stays full visibility");
+        assert_eq!(segment_color(path[2], path[3]), Some(dim_track), "section 2 drops to deferred opacity");
+        assert_eq!(segment_color(path[3], path[4]), Some(dim_track), "section 3 drops to deferred opacity");
+
+        let via_color = |center: Pos2| {
+            output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Circle(circle) if circle.center.distance(center) < 0.01 && (circle.radius - 5.0).abs() < 0.01 => Some(circle.fill),
+                _ => None,
+            })
+        };
+        assert_eq!(via_color(path[1]), Some(full_via), "fixed via stays full visibility");
+        assert_eq!(via_color(path[2]), Some(full_via), "via at end of section 1 stays full visibility");
+        assert_eq!(via_color(path[4]), Some(dim_via), "trailing previewed via after section 1 drops to deferred opacity");
+
+        let has_via_clearance = |center: Pos2, expected: egui::Color32| {
+            output.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Circle(circle) if circle.center.distance(center) < 0.01 && (circle.radius - 9.0).abs() < 0.01 => circle.fill == expected,
+                _ => false,
+            })
+        };
+        assert!(has_via_clearance(path[1], full_clearance), "fixed via clearance stays full visibility");
+        assert!(has_via_clearance(path[2], full_clearance), "section-1 via clearance stays full visibility");
+        assert!(has_via_clearance(path[4], dim_clearance), "trailing previewed via clearance drops to deferred opacity");
     }
 }

@@ -177,6 +177,10 @@ pub(super) struct HostPanels {
     pub(super) nets: bool,
     pub(super) properties: bool,
     pub(super) ribbon: usize,
+    /// Whether the schematic Browser card is folded to its header.
+    pub(super) browser_collapsed: bool,
+    /// Whether the Net Inspector card is folded to its header.
+    pub(super) nets_collapsed: bool,
 }
 
 /// A viewport's identity belongs to its host, independently of the views displayed inside it.
@@ -449,6 +453,8 @@ impl PcbApp {
                 nets: self.net_inspector.open,
                 properties: self.properties_open,
                 ribbon: self.ribbon_tab,
+                browser_collapsed: self.browser.collapsed,
+                nets_collapsed: self.net_inspector.collapsed,
             };
         }
         let fresh = Panels::default();
@@ -461,6 +467,8 @@ impl PcbApp {
             nets: panels.nets.open,
             properties: panels.properties,
             ribbon: panels.ribbon,
+            browser_collapsed: panels.browser.collapsed,
+            nets_collapsed: panels.nets.collapsed,
         }
     }
 
@@ -561,6 +569,9 @@ impl PcbApp {
             Dialog::SplitSheet(edit) => {
                 self.views.bind(edit.source.view());
             }
+            Dialog::MergeSheet(edit) => {
+                self.views.bind(edit.source.view());
+            }
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::CommandSearch(search) => {
                 if let Some(view) = search.view {
@@ -569,6 +580,12 @@ impl PcbApp {
             }
             Dialog::WireCleanup(edit) => {
                 self.views.bind(edit.source.view());
+            }
+            Dialog::OutlineCorners(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::ViaZoneNet(choice) => {
+                self.views.bind(choice.source().view());
             }
             _ => {}
         }

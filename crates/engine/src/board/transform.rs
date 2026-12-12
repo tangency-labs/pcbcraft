@@ -97,7 +97,7 @@ pub(crate) fn require_unlocked_placements<'a>(
 }
 
 /// Preserve the historical envelope for ordinary pads and use physical copper for polygon lands.
-fn bounds(footprint: &super::view::FootprintView<'_>) -> [i64; 4] {
+pub(super) fn bounds(footprint: &super::view::FootprintView<'_>) -> [i64; 4] {
     copper_bounds(footprint, false)
 }
 

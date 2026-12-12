@@ -203,12 +203,12 @@ fn arc_report_superset_retains_header_and_material_validation() {
     let saved = encode_documents(snapshot.clone()).unwrap();
     let board: Value = serde_json::from_slice(&saved[&path]).unwrap();
     assert_eq!(board["format"], crate::persistence::CURRENT_BOARD_FORMAT);
-    let reports_refusal = format!("reports require board format 25, 26, 34, 35, 41, 42, 43 or {}", crate::persistence::CURRENT_BOARD_FORMAT);
+    let reports_refusal = "reports require board format 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–86";
     let mut invalid = Vec::new();
     plain_board["format"] = json!("pcbcraft-board/25");
     invalid.push((plain_board, "format 25 requires at least one of them"));
     reported_board["format"] = json!("pcbcraft-board/24");
-    invalid.push((reported_board, reports_refusal.as_str()));
+    invalid.push((reported_board, reports_refusal));
     let mut candidate = board.clone();
     candidate["format"] = json!("pcbcraft-board/25");
     invalid.push((candidate, "arcs require format 26"));
@@ -260,25 +260,29 @@ fn arc_via_inspection_retains_authored_state_and_resolves_membership() {
     assert_eq!(view(&s).inspect_vias()[0], previous);
 }
 
-/// Released route planning and via assignment refuse before publishing straight-only changes.
+/// Via assignment works with circular copper and keeps existing arcs. Undo restores the
+/// assignment, while route planning uses the arc as a fixed obstacle without editing the board.
 #[test]
-fn released_physical_commands_refuse_arcs_at_current_revision() {
+fn via_assignment_and_route_planning_preserve_arcs() {
     let (mut s, arc) = fixture();
     assigned_via(&mut s);
     let via = view(&s).vias()[0].id;
     s.apply(SET_ARCS, &params(&s, std::slice::from_ref(&arc))).unwrap();
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     let revision = s.revision();
-    for (command, mut request) in [
-        (crate::board::route::PLAN_ROUTE, json!({"layer":arc.layer,"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":10_000_000,"y_nm":0}})),
-        (crate::SET_VIA_NET, json!({"vias":[via],"automatic":true})),
-    ] {
-        request["board"] = json!(view(&s).target.board);
-        request["expected_revision"] = json!(revision);
-        assert_unavailable(s.execute(command, &request).unwrap_err(), UNSUPPORTED);
-        assert_eq!(s.revision(), revision);
-        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
-    }
+    let board = view(&s).target.board;
+    let request = json!({"board":board,"expected_revision":revision,"vias":[via],"automatic":true});
+    s.execute(crate::SET_VIA_NET, &request).unwrap();
+    assert_eq!(s.revision(), revision + 1);
+    assert_eq!(view(&s).vias()[0].net_assignment, None);
+    assert_eq!(view(&s).arc_tracks(), std::slice::from_ref(&arc));
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+    let revision = s.revision();
+    let plan = json!({"board":board,"expected_revision":revision,"layer":arc.layer,"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":10_000_000,"y_nm":0}});
+    assert!(s.execute(crate::board::route::PLAN_ROUTE, &plan).is_ok());
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
 }
 
 /// Format 26 retains the released validation of optional profile, stack and via fields.

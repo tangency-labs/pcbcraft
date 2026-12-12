@@ -83,10 +83,11 @@ could not tell apart; move one of the vias.
 ## Storage
 
 A via's `protection` field and the board's `via_protection` field require
-[board format 68](../formats/native-project-storage.md#current-board-records).
-Both are omitted when absent, so boards without protection keep their format
-and bytes. Changing one via's protection changes only that via's row and the
-format line.
+[board format 68](../formats/native-project-storage.md#current-board-records),
+or format 72 when the stackup also records a solder mask entry, or format 85
+when a board drawing has circular-arc edges. Both are
+omitted when absent, so boards without protection keep their format and bytes.
+Changing one via's protection changes only that via's row and the format line.
 
 The board clipboard formats do not carry protection yet: copied, duplicated and
 pasted vias follow the destination's board default. **Cut** refuses a selection

@@ -57,6 +57,38 @@ fn source(icon: ToolIcon) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// The pinned shared master for a generic command, drawn by the toolkit's icon renderer in the
+/// active theme's full icon palette (line, passive faces and accent ramp), as SolidCraft draws
+/// the same command. Zoom masters are PCBcraft's own registered extension, so the ribbon and the
+/// canvas navigation bar draw one glyph. `None` leaves an EDA-specific glyph to its SVG master
+/// or native painter.
+pub(crate) fn shared_master(icon: ToolIcon) -> Option<&'static str> {
+    Some(match icon {
+        ToolIcon::Shared(name) => name,
+        ToolIcon::Select => "select",
+        ToolIcon::Line => "line",
+        ToolIcon::Rectangle => "rect",
+        ToolIcon::Circle => "circle",
+        ToolIcon::Chamfer => "sketch_chamfer",
+        ToolIcon::Delete => "delete",
+        ToolIcon::Fit => "fit",
+        ToolIcon::ZoomIn => "zoom_in",
+        ToolIcon::ZoomOut => "zoom_out",
+        ToolIcon::ZoomSelection => "zoom_selection",
+        ToolIcon::Grid => "grid",
+        ToolIcon::Settings => "settings",
+        ToolIcon::Browser => "document_browser",
+        ToolIcon::EditorWindow => "window_other",
+        ToolIcon::Measure => "measure",
+        ToolIcon::Align => "align",
+        ToolIcon::Outputs => "export_tray",
+        _ => return None,
+    })
+}
+
+/// Opacity of an unavailable command's glyph, the same for SVG, shared and native artwork.
+pub(crate) const DISABLED_OPACITY: f32 = 0.35;
+
 /// Two-stage role substitution preserves source artwork and prevents palette colors cascading
 /// into other source roles. Mask paints remain untouched.
 fn resolved(svg: &str, t: Tokens) -> String {
@@ -98,7 +130,7 @@ pub(crate) fn paint(p: &Painter, icon: ToolIcon, center: Pos2, size: f32, t: Tok
             texture.id,
             Rect::from_center_size(center, Vec2::splat(size)),
             Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)),
-            if enabled { Color32::WHITE } else { Color32::from_white_alpha(85) },
+            if enabled { Color32::WHITE } else { Color32::WHITE.gamma_multiply(DISABLED_OPACITY) },
         );
     }
     true
@@ -157,6 +189,41 @@ mod tests {
                 assert_eq!(image.size, [48, 48]);
                 assert!(image.pixels.iter().any(|pixel| pixel.a() > 0), "empty {theme}/{name}");
             }
+        }
+    }
+
+    /// Generic commands draw a shared master that parses in the installed set, so the theme's
+    /// icon palette colours them; EDA commands keep their own artwork.
+    #[test]
+    fn generic_commands_draw_shared_masters() {
+        install();
+        let generic = [
+            ToolIcon::Select,
+            ToolIcon::Line,
+            ToolIcon::Rectangle,
+            ToolIcon::Circle,
+            ToolIcon::Chamfer,
+            ToolIcon::Delete,
+            ToolIcon::Fit,
+            ToolIcon::ZoomIn,
+            ToolIcon::ZoomOut,
+            ToolIcon::ZoomSelection,
+            ToolIcon::Grid,
+            ToolIcon::Settings,
+            ToolIcon::Browser,
+            ToolIcon::EditorWindow,
+            ToolIcon::Measure,
+            ToolIcon::Align,
+            ToolIcon::Outputs,
+            ToolIcon::Shared("library"),
+        ];
+        for icon in generic {
+            let Some(name) = shared_master(icon) else { panic!("{icon:?} has no shared master") };
+            assert!(solidcraft_ui_kit::icons::installed().has_master(name), "{icon:?}: {name} is not in the pinned set");
+            assert!(source(icon).is_none(), "{icon:?} also has a host SVG master");
+        }
+        for icon in [ToolIcon::Wire, ToolIcon::Symbol, ToolIcon::Track, ToolIcon::Via, ToolIcon::NoConnect, ToolIcon::Pad] {
+            assert_eq!(shared_master(icon), None, "{icon:?} is an EDA glyph");
         }
     }
 
