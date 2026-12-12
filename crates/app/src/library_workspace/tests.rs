@@ -7,6 +7,7 @@ use egui_kittest::{
 use pcbcraft_engine::library::{parts::PartLink, sources};
 use std::sync::Arc;
 mod browser;
+mod comparison;
 mod project;
 
 /// Real native records exercise browsing independently of starter identities.
