@@ -7,7 +7,7 @@ pub mod subcircuit;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use dune_core::Session;
+use dune_core::{Data, Session, Solution};
 pub use num_complex::Complex64;
 use pcbcraft_engine::library::{SimulationModel, validate_simulation_parameters};
 use pcbcraft_engine::netlist::{Basis, ComponentKind, Netlist, TerminalRef};
@@ -18,6 +18,7 @@ pub struct Model {
     pub element: Element,
 }
 
+/// Device values and parameters. The containing Model supplies its terminals in SPICE order.
 pub enum Element {
     Resistor { ohms: f64 },
     Capacitor { farads: f64 },
@@ -42,6 +43,7 @@ pub struct Step {
 }
 
 #[derive(Debug)]
+/// Real-valued transient data on one shared time axis.
 pub struct Transient {
     pub seconds: Vec<f64>,
     /// Original logical netlist order, including nets without persistent IDs.
@@ -52,7 +54,7 @@ pub struct Transient {
     pub component_amps: BTreeMap<String, Vec<f64>>,
 }
 
-/// Analyses on the same source and set of mapped two-terminal models.
+/// Analyses on a single independent voltage source and mapped schematic devices.
 #[derive(Clone, Copy, Debug)]
 pub enum Analysis<'a> {
     Configured { source: spice::VoltageSource, directive: spice::Directive },
@@ -63,14 +65,36 @@ pub enum Analysis<'a> {
 }
 
 #[derive(Debug)]
+/// Analysis readings aligned by sample index with the shared axis.
 pub struct Samples<T> {
-    /// Seconds, source volts, hertz, or a single zero for an operating point.
+    /// Seconds, source volts or amperes, hertz, or one zero for an operating point.
     pub axis: Vec<f64>,
     pub net_volts: Vec<Option<Vec<T>>>,
     pub bare_pin_volts: BTreeMap<TerminalRef, Vec<T>>,
     pub component_amps: BTreeMap<String, Vec<T>>,
     /// Signed current into each modeled terminal, including base current on a BJT.
     pub terminal_amps: BTreeMap<TerminalRef, Vec<T>>,
+}
+
+impl Samples<Complex64> {
+    /// Remove the compatibility sample from every saved series so indices still align.
+    fn drop_ac_midpoint(&mut self) -> Result<(), String> {
+        if self.axis.len() != 3 {
+            return Err("Dune did not return both endpoints for the linear AC sweep.".into());
+        }
+        self.axis.remove(1);
+        for samples in self
+            .net_volts
+            .iter_mut()
+            .flatten()
+            .chain(self.bare_pin_volts.values_mut())
+            .chain(self.component_amps.values_mut())
+            .chain(self.terminal_amps.values_mut())
+        {
+            samples.remove(1);
+        }
+        Ok(())
+    }
 }
 
 /// Retain the real-valued transient interface for existing consumers.
@@ -143,7 +167,7 @@ pub fn analyze_sources(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    run_deck(netlist, models, &drives, reference, &directive.line(&source_name), directive.axis())
+    run_directive(netlist, models, &drives, reference, directive, &source_name)
 }
 
 /// Analyze a single source, using its negative terminal as the reference node.
@@ -156,16 +180,43 @@ pub fn analyze(
     analysis: Analysis<'_>,
 ) -> Result<Samples<Complex64>, String> {
     let (clause, command, axis) = deck_analysis(analysis)?;
-    run_deck(
-        netlist,
-        models,
-        &[DeckDrive { kind: SourceKind::Voltage, component: source_component, positive, negative, clause }],
-        negative,
-        &command,
-        axis,
-    )
+    let drive = [DeckDrive { kind: SourceKind::Voltage, component: source_component, positive, negative, clause }];
+    match analysis {
+        Analysis::Configured { directive, .. } => run_directive(netlist, models, &drive, negative, directive, "Vdrive"),
+        Analysis::DcSweep { start, stop, step } => {
+            run_directive(netlist, models, &drive, negative, spice::Directive::Dc { start, stop, step }, "Vdrive")
+        }
+        _ => run_deck(netlist, models, &drive, negative, &command, axis, None),
+    }
 }
 
+/// Run a validated directive and normalize backend-specific two-point AC results.
+fn run_directive(
+    netlist: &Netlist,
+    models: &BTreeMap<String, Model>,
+    drives: &[DeckDrive<'_>],
+    reference: &TerminalRef,
+    directive: spice::Directive,
+    source: &str,
+) -> Result<Samples<Complex64>, String> {
+    if let spice::Directive::Ac { scale: spice::Scale::Linear, points: 2, start, stop } = directive
+        && start != stop
+    {
+        let expanded = spice::Directive::Ac { scale: spice::Scale::Linear, points: 3, start, stop };
+        let mut samples = run_deck(netlist, models, drives, reference, &expanded.line(source), expanded.axis(), None)?;
+        samples.drop_ac_midpoint()?;
+        return Ok(samples);
+    }
+    if let spice::Directive::Dc { start, stop, step } = directive {
+        let ratio = (stop - start) / step;
+        let intervals = ratio.next_up().floor() as usize;
+        let hits_stop = intervals as f64 >= ratio.next_down();
+        let grid =
+            (0..=intervals).map(|index| if index == intervals && hits_stop { stop } else { step.mul_add(index as f64, start).min(stop) }).collect();
+        return run_deck(netlist, models, drives, reference, ".op", None, Some((source, grid)));
+    }
+    run_deck(netlist, models, drives, reference, &directive.line(source), directive.axis(), None)
+}
 /// Keep the single-voltage analysis name and give every other drive a generated identifier.
 fn drive_name(kind: SourceKind, index: usize) -> String {
     match (kind, index) {
@@ -183,6 +234,7 @@ fn run_deck(
     reference: &TerminalRef,
     command: &str,
     axis: Option<&str>,
+    sweep: Option<(&str, Vec<f64>)>,
 ) -> Result<Samples<Complex64>, String> {
     if netlist.basis != Basis::Schematic {
         return Err("Simulation requires the live schematic netlist.".into());
@@ -327,18 +379,22 @@ fn run_deck(
             return Err(message.replace(model, reference));
         }
     }
-    let (plots, _) = session.run().map_err(|error| error.to_string())?;
-    let plot = plots.first().filter(|plot| plot.num_points() > 0).ok_or("Dune returned no analysis samples.")?;
+    let (plot, dc_axis) = if let Some((source, grid)) = sweep {
+        (dc_grid(&mut session, source, &grid)?, Some(grid))
+    } else {
+        let (plots, _) = session.run().map_err(|error| error.to_string())?;
+        (plots.into_iter().next().filter(|plot| plot.num_points() > 0).ok_or("Dune returned no analysis samples.")?, None)
+    };
     let read_column = |name: &str| {
         plot.column_complex(name)
             .map(<[Complex64]>::to_vec)
             .or_else(|| plot.column(name).map(|values| values.iter().map(|&value| Complex64::new(value, 0.0)).collect()))
             .ok_or_else(|| format!("Dune returned no samples for {name}."))
     };
-    let axis = match axis {
-        Some("v(v-sweep)") => read_column("v(v-sweep)").or_else(|_| read_column("i(i-sweep)"))?.into_iter().map(|value| value.re).collect(),
-        Some(name) => read_column(name)?.into_iter().map(|value| value.re).collect(),
-        None => vec![0.0; plot.num_points()],
+    let axis = match (dc_axis, axis) {
+        (Some(grid), _) => grid,
+        (_, Some(name)) => read_column(name)?.into_iter().map(|value| value.re).collect(),
+        _ => vec![0.0; plot.num_points()],
     };
     let voltage = |index| {
         if index == ground { Ok(vec![Complex64::ZERO; axis.len()]) } else { read_column(&format!("v({})", node(index))) }
@@ -363,6 +419,33 @@ fn run_deck(
     Ok(Samples { axis, net_volts, bare_pin_volts, component_amps, terminal_amps })
 }
 
+/// Solve each explicit grid point on the same Dune circuit, keeping warm starts.
+fn dc_grid(session: &mut Session, source: &str, grid: &[f64]) -> Result<Solution, String> {
+    session.set_warm_start(true);
+    let mut result: Option<Solution> = None;
+    for &value in grid {
+        session.alter(source, "dc", value).map_err(|error| error.to_string())?;
+        let (plots, _) = session.run().map_err(|error| error.to_string())?;
+        let mut plot = plots.into_iter().next().filter(|plot| plot.num_points() == 1).ok_or("Dune returned no DC sample.")?;
+        if let Some(result) = &mut result {
+            let (Data::Real(columns), Data::Real(point)) = (&mut result.data, &mut plot.data) else {
+                return Err("Dune returned complex samples for a DC sweep.".into());
+            };
+            for (column, point) in columns.iter_mut().zip(point) {
+                column.append(point);
+            }
+        } else {
+            // Protect the accumulated results with the same total-value limit as the Dune sweep.
+            if plot.variables.len().saturating_mul(grid.len()) > 50_000_000 {
+                return Err("The DC sweep produces too many samples.".into());
+            }
+            result = Some(plot);
+        }
+    }
+    result.ok_or_else(|| "The DC sweep has no sample positions.".into())
+}
+
+/// Translate a single-source analysis and reject invalid ranges or settings.
 fn deck_analysis(analysis: Analysis<'_>) -> Result<(String, String, Option<&'static str>), String> {
     match analysis {
         Analysis::Configured { source, directive } => {
@@ -373,10 +456,10 @@ fn deck_analysis(analysis: Analysis<'_>) -> Result<(String, String, Option<&'sta
             Ok((source.clause()?, directive.line("Vdrive"), directive.axis()))
         }
         Analysis::Dc { volts } if volts.is_finite() => Ok((format!("DC {volts:.16e}"), ".op".into(), None)),
-        Analysis::DcSweep { start, stop, step }
-            if start.is_finite() && stop.is_finite() && step.is_finite() && step > 0.0 && (step..=4096.0 * step).contains(&(stop - start)) =>
-        {
-            Ok(("DC 0".into(), format!(".dc Vdrive {start:.16e} {stop:.16e} {step:.16e}"), Some("v(v-sweep)")))
+        Analysis::DcSweep { start, stop, step } => {
+            let directive = spice::Directive::Dc { start, stop, step };
+            directive.validate()?;
+            Ok(("DC 0".into(), directive.line("Vdrive"), directive.axis()))
         }
         Analysis::Ac { volts, bias, start_hz, stop_hz, points_per_decade }
             if bias.is_finite()

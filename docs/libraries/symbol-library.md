@@ -25,7 +25,7 @@ The default set contains 30 basic symbols, 11 power symbols, and two simulation 
 | Connectors | 1×2, 1×3, 1×4, 1×6, 1×8 and 2×3 headers |
 | Amplifiers | Generic operational amplifier with explicit positive/negative supply pins |
 | Power | GND, GNDA, earth (PE), chassis, +3V3, +5V, +12V, VCC, VCC bar, VDD and VSS |
-| Simulation | Independent voltage source and current source |
+| Simulation | Independent voltage source, independent current source, diode, NPN transistor, and PNP transistor |
 
 Single-row connectors have left-side attachment points, top-to-bottom pin
 numbering and 2.54 mm row spacing, except the six-pin header, which uses

@@ -22,18 +22,25 @@ struct Curve {
     x_label: &'static str,
 }
 
+/// Plot the selected schematic reading and cache its curves until the mode or probe changes.
 pub(super) fn show(ui: &mut Ui, replay: &mut Replay, mode: Mode, project: &Project, probes: &[Probe], selected: &mut usize, fft: &mut bool) {
     if probes.is_empty() {
         ui.label("Select a wire or component on the schematic and add a probe.");
         return;
     }
     *selected = (*selected).min(probes.len() - 1);
+    let caption = |probe: &Probe| match &probe.reading {
+        Reading::Voltage(id) | Reading::WireCurrent(id) => format!("{} · {id}", probe.reading.name(&replay.run, Some(project))),
+        Reading::VoltageAt(point) => format!("Voltage · {}", point.caption(project)),
+        Reading::Differential(positive, negative) => format!("Voltage · {} − {}", positive.caption(project), negative.caption(project)),
+        _ => probe.reading.name(&replay.run, Some(project)),
+    };
     ui.horizontal(|ui| {
         let response = egui::ComboBox::from_id_salt("probe")
-            .selected_text(probes[*selected].reading.name(&replay.run, Some(project)))
+            .selected_text(caption(&probes[*selected]))
             .show_ui(ui, |ui| {
                 for (index, probe) in probes.iter().enumerate() {
-                    let name = probe.reading.name(&replay.run, Some(project));
+                    let name = caption(probe);
                     let response = ui.selectable_value(selected, index, name);
                     automation::publish(ui, &response, format!("circuit-flow:plot-probe:{index}"));
                 }

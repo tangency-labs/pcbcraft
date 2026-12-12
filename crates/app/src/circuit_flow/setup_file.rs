@@ -4,10 +4,12 @@ use std::{
     sync::mpsc,
 };
 
+use pcbcraft_engine::{Project, SheetTarget};
 use serde::{Deserialize, Serialize};
 
-use super::{Probe, Reading, Setup};
+use super::{Probe, Setup};
 
+const SHEET_FORMAT: &str = "pcbcraft-simulation-setup/4";
 const PIN_CURRENT_FORMAT: &str = "pcbcraft-simulation-setup/3";
 const FORMAT: &str = "pcbcraft-simulation-setup/2";
 const SINGLE_SOURCE_FORMAT: &str = "pcbcraft-simulation-setup/1";
@@ -18,14 +20,16 @@ const MAX_BYTES: u64 = 64 * 1024;
 pub(super) struct Saved {
     format: String,
     pub project: String,
+    #[serde(default)]
+    pub sheet: Option<SheetTarget>,
     pub setup: Setup,
     pub probes: Vec<Probe>,
 }
 
 impl Saved {
-    pub fn capture(project: String, setup: Setup, probes: &[Probe]) -> Self {
-        let format = if probes.iter().any(|probe| matches!(probe.reading, Reading::PinCurrent(_))) { PIN_CURRENT_FORMAT } else { FORMAT };
-        Self { format: format.into(), project, setup, probes: probes.to_vec() }
+    /// Capture analysis settings and sheet-local probe anchors without storing results.
+    pub fn capture(project: &Project, setup: Setup, probes: &[Probe]) -> Self {
+        Self { format: SHEET_FORMAT.into(), project: project.id().to_string(), sheet: Some(project.sheet_target()), setup, probes: probes.to_vec() }
     }
 }
 
@@ -36,6 +40,8 @@ pub(super) enum Outcome {
     Imported(Saved),
 }
 
+/// Run the dialog and versioned, 64 KiB file operation independently of the editor.
+/// Cancellation returns its own outcome. Dropping the receiver does not interrupt native I/O.
 pub(super) fn pick(ctx: &egui::Context, save: Option<Saved>) -> Result<mpsc::Receiver<Result<Outcome, String>>, String> {
     let (sender, receiver) = mpsc::channel();
     let repaint = ctx.clone();
@@ -67,7 +73,9 @@ fn export(setup: Saved) -> Result<Outcome, String> {
     let directory = path.parent().ok_or("Choose a destination directory.")?;
     let mut file = tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
     file.write_all(&data).and_then(|_| file.as_file().sync_all()).map_err(|error| error.to_string())?;
-    file.persist(path).map_err(|error| error.to_string())?;
+    file.persist(&path).map_err(|error| error.to_string())?;
+    #[cfg(target_os = "linux")]
+    std::fs::File::open(directory).and_then(|directory| directory.sync_all()).map_err(|error| error.to_string())?;
     Ok(Outcome::Exported)
 }
 
@@ -88,8 +96,11 @@ fn import() -> Result<Outcome, String> {
         return Err("The simulation setup exceeds 64 KiB.".into());
     }
     let setup: Saved = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    if !matches!(setup.format.as_str(), PIN_CURRENT_FORMAT | FORMAT | SINGLE_SOURCE_FORMAT) {
+    if !matches!(setup.format.as_str(), SHEET_FORMAT | PIN_CURRENT_FORMAT | FORMAT | SINGLE_SOURCE_FORMAT) {
         return Err(format!("Unsupported simulation setup format {}.", setup.format));
+    }
+    if setup.format == SHEET_FORMAT && setup.sheet.is_none() {
+        return Err("The simulation setup is missing its schematic sheet.".into());
     }
     Ok(Outcome::Imported(setup))
 }

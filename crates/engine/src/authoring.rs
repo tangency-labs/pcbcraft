@@ -282,6 +282,7 @@ pub struct Item {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<library::parts::CategoryBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    /// Optional model binding. Its terminal IDs and parameters are validated when publishing a symbol.
     pub simulation: Option<library::SimulationBinding>,
     pub unit: String,
     /// Native drawing order, whose first entry remains the default independently of the active editor unit.
@@ -1930,6 +1931,7 @@ impl Item {
 }
 
 /// Supply the stable operation identifier recorded in a change result.
+/// Return the stable command name used in authoring results and operation logs.
 fn action_name(action: &Action) -> &'static str {
     match action {
         Action::SelectUnit { .. } => "select_unit",
@@ -2445,6 +2447,7 @@ mod tests {
     }
 }
 #[test]
+/// Cover the two prototype migrations and the unchanged courtyard draft assignment.
 fn simulation_draft_formats_upgrade_without_reusing_the_footprint_envelope() {
     for (text, old, current) in [
         (include_str!("../../../libraries/simulation/symbols/voltage-source.json"), COURTYARD_HEIGHT_ITEM_FORMAT, SIMULATION_SYMBOL_FORMAT),

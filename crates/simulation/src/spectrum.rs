@@ -2,6 +2,8 @@
 use crate::Complex64;
 use std::f64::consts::TAU;
 
+/// Return one-sided (frequency in hertz, peak amplitude) bins over the requested time range.
+/// Timestamps must increase and align with values. The sample count must be a power of two from 16 to 8192.
 pub fn hann(seconds: &[f64], values: &[f64], start: f64, stop: f64, count: usize) -> Result<Vec<(f64, f64)>, String> {
     if !(16..=8192).contains(&count)
         || !count.is_power_of_two()
@@ -17,7 +19,12 @@ pub fn hann(seconds: &[f64], values: &[f64], start: f64, stop: f64, count: usize
     {
         return Err("FFT requires a valid transient range and 16–8192 evenly resampled points in a power of two.".into());
     }
-    let interval = (stop - start) / count as f64;
+    let duration = stop - start;
+    let interval = duration / count as f64;
+    let base_frequency = duration.recip();
+    if !duration.is_finite() || interval <= 0.0 || !(base_frequency * (count / 2) as f64).is_finite() {
+        return Err("The transient range cannot be represented as finite FFT bins.".into());
+    }
     let mut signals = Vec::with_capacity(count);
     let mut upper = 1;
     for sample in 0..count {
@@ -53,7 +60,6 @@ pub fn hann(seconds: &[f64], values: &[f64], start: f64, stop: f64, count: usize
         }
         width *= 2;
     }
-    let base_frequency = 1.0 / (count as f64 * interval);
     Ok(signals[..=count / 2]
         .iter()
         .enumerate()

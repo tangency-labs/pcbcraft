@@ -708,6 +708,7 @@ impl EditorView {
         self.definition.is_some() || self.library.is_some() || self.manufacturing.is_some() || self.render.is_some()
     }
 
+    /// Native schematic views can host Simulation. Auxiliary panes and browser views cannot.
     pub(super) fn is_simulation(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1135,6 +1136,7 @@ impl EditorView {
         self.project_control_input(session)
     }
 
+    /// Validate the project binding for view controls. Callers decide whether to accept auxiliary panes.
     fn project_control_input(&self, session: &Session) -> Option<ViewInput> {
         let binding = self.binding.filter(|binding| Some(*binding) == Binding::current(session, self.workspace, self.board.target, self.sheet))?;
         Some(ViewInput { view: self.id, target: Some(binding.target), definition: None, input_epoch: self.input_epoch, revision: session.revision() })

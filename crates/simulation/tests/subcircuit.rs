@@ -22,13 +22,21 @@ fn symbol_edits_preserve_spice_port_order() {
     symbol["terminals"][0]["name"] = "Positive input".into();
     let symbol = parse_symbol(&symbol.to_string()).unwrap();
     assert_eq!(symbol.pins()[0].name.as_deref(), Some("Positive input"));
-    let by_terminal = BTreeMap::from([
-        ("5".into(), "output".into()),
-        ("4".into(), "0".into()),
-        ("3".into(), "supply".into()),
-        ("2".into(), "minus".into()),
-        ("1".into(), "plus".into()),
-    ]);
+    let by_terminal: BTreeMap<String, String> = symbol
+        .pins()
+        .iter()
+        .map(|pin| {
+            let node = match pin.name.as_deref().unwrap() {
+                "Positive input" => "plus",
+                "InN" => "minus",
+                "VCC" => "supply",
+                "VEE" => "0",
+                "OUT" => "output",
+                name => panic!("Unexpected port {name}"),
+            };
+            (pin.number.clone(), node.into())
+        })
+        .collect();
     let nodes = gain.ordered_nodes(&by_terminal).unwrap();
     assert_eq!(nodes, ["plus", "minus", "supply", "0", "output"]);
     let deck = format!("Gain fixture\n{MODEL}Vp plus 0 2\nVm minus 0 1\nVdd supply 0 5\nXgain {} {}\n.op\n.end", nodes.join(" "), gain.name);

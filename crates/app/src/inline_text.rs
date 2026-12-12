@@ -25,8 +25,8 @@ pub(super) struct Edit {
 }
 
 impl PcbApp {
-    /// Resolve a visible component field or label name from its captured view, without changing selection,
-    /// appearance, geometry or history. Missing/stale targets cannot start an editor.
+    /// Edit a field or label name in its originating view. Simulation source values instead select
+    /// the source and open typed Properties. A missing or stale target cannot start an editor.
     pub(super) fn begin_inline_text(&mut self, source: ViewInput, target: Target) {
         if !self.views.active.accepts(source, &self.session) {
             return;

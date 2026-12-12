@@ -21,6 +21,7 @@ impl Pin {
         Some(Self { symbol: project.terminal_symbol(terminal)?.id(), number: terminal.number().into() })
     }
 
+    /// Resolve the stable pin on the visible schematic sheet.
     pub fn logical(&self, project: &Project) -> Option<TerminalRef> {
         let symbol = project.symbol(&self.symbol)?;
         symbol.terminals().iter().find(|terminal| terminal.number() == self.number)?;
@@ -46,6 +47,17 @@ pub(super) enum VoltagePoint {
 }
 
 impl VoltagePoint {
+    /// Name the pin or wire that a waveform reads.
+    pub(super) fn caption(&self, project: &Project) -> String {
+        match self {
+            Self::Pin(pin) => project
+                .symbol(&pin.symbol)
+                .and_then(|symbol| project.component(symbol))
+                .map_or_else(|| format!("{}·{}", pin.symbol, pin.number), |part| format!("{}.{}", part.reference(), pin.number)),
+            Self::Wire(wire) => wire.id.clone(),
+        }
+    }
+
     fn anchor(&self) -> Anchor {
         match self {
             Self::Pin(pin) => Anchor::Pin(pin.clone()),
@@ -91,6 +103,25 @@ pub(super) struct Probe {
     pub reading: Reading,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_at: Option<Point>,
+}
+
+impl Probe {
+    /// Verify that legacy setup targets still exist in the current sheet projection.
+    pub(super) fn on_sheet(&self, project: &Project) -> bool {
+        let wire = |id: &str| project.wires().iter().any(|wire| wire.id() == id);
+        let point = |target: &VoltagePoint| match target {
+            VoltagePoint::Pin(pin) => pin.logical(project).is_some(),
+            VoltagePoint::Wire(target) => wire(&target.id),
+        };
+        match &self.reading {
+            Reading::Voltage(id) | Reading::WireCurrent(id) => wire(id),
+            Reading::VoltageAt(target) => point(target),
+            Reading::Differential(positive, negative) => point(positive) && point(negative),
+            Reading::Current(id) => project.symbol(id).is_some(),
+            Reading::PinCurrent(pin) => pin.logical(project).is_some(),
+            Reading::Expression(_) => true,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -153,6 +184,21 @@ fn wire_at(project: &Project, camera: &Camera, rect: Rect, pointer: Pos2) -> Opt
 }
 
 impl Flow {
+    /// Release the probe placement gesture before another editor tool takes control.
+    pub(crate) fn cancel_probe_placement(&mut self) {
+        self.probe_tool = None;
+        self.probe_hover = None;
+        self.probe_pressed = false;
+    }
+
+    /// Let the active probe consume Escape ahead of the schematic's shortcuts.
+    pub(crate) fn probe_escape(&mut self, ctx: &egui::Context) -> bool {
+        if !self.active || self.probe_tool.is_none() || !ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            return false;
+        }
+        self.cancel_probe_placement();
+        true
+    }
     fn target_at(&self, ui: &Ui, project: &Project, selected: &Selection, camera: &Camera, rect: Rect, pointer: Pos2) -> Option<Anchor> {
         match self.probe_tool.as_ref()? {
             Tool::Voltage | Tool::Differential(_) => Pin::at(project, camera, rect, pointer, selected)
@@ -186,9 +232,7 @@ impl Flow {
         });
         let over_canvas = pointer.filter(|at| rect.contains(*at) && ui.rect_contains_pointer(rect));
         if self.probe_tool.is_some() {
-            if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                self.probe_tool = None;
-                self.probe_pressed = false;
+            if self.probe_escape(ui.ctx()) {
                 return true;
             }
             // The schematic response owns the canvas even while its editing tools are gated.

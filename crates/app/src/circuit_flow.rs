@@ -16,7 +16,7 @@ use pcbcraft_chrome::{
     Tokens, automation, controls,
     workspace::{self, Placement, RibbonTool, ToolIcon},
 };
-use pcbcraft_engine::Project;
+use pcbcraft_engine::{Project, SheetTarget};
 use pcbcraft_simulation::{
     Complex64, SourceKind, expression,
     spice::{Directive, Scale, VoltageSource, Wave},
@@ -231,6 +231,11 @@ impl SourceEdit {
         let source = sources.iter().find(|source| source.id == component)?;
         let settings = flow.map_or_else(|| Setup::default().source_settings(source), |flow| flow.setup.source_settings(source));
         Some(Self { kind: source.kind, original: settings, settings, spice_text: String::new(), notice: None })
+    }
+
+    /// Refresh settings only when the effective fallback changed and the draft is clean.
+    pub(crate) fn needs_refresh(&self, current: &Self) -> bool {
+        !self.changed() && self.spice_text.is_empty() && self.original != current.original
     }
 
     pub(crate) fn changed(&self) -> bool {
@@ -534,9 +539,17 @@ impl Default for Flow {
 
 #[derive(Debug)]
 struct Job {
+    sheet: SheetTarget,
     revision: u64,
     setup: Setup,
     state: State,
+}
+
+impl Job {
+    /// A result is usable only for the sheet, project revision, and settings it solved.
+    fn matches(&self, project: &Project, revision: u64, setup: &Setup) -> bool {
+        self.sheet == project.sheet_target() && self.revision == revision && self.setup == *setup
+    }
 }
 
 #[derive(Debug)]
@@ -726,7 +739,9 @@ impl Flow {
         if !std::mem::take(&mut self.active) {
             return false;
         }
-        self.job = None;
+        if !self.solving() {
+            self.job = None;
+        }
         self.overlay = None;
         self.file = None;
         self.graph = None;
@@ -736,7 +751,14 @@ impl Flow {
         true
     }
 
+    /// Keep one analysis in flight per view. After it finishes the controls coalesce
+    /// changed settings into a new request using the latest visible sheet and revision.
     fn start(&mut self, ctx: &egui::Context, project: Arc<Project>, revision: u64) {
+        self.poll_job();
+        if self.solving() {
+            return;
+        }
+        let sheet = project.sheet_target();
         let (sender, receiver) = mpsc::channel();
         let repaint = ctx.clone();
         let viewport = ctx.viewport_id();
@@ -749,17 +771,17 @@ impl Flow {
             Ok(_) => State::Solving(receiver),
             Err(error) => State::Failed(error.to_string()),
         };
-        self.job = Some(Job { revision, setup, state });
+        self.job = Some(Job { sheet, revision, setup, state });
         self.overlay = None;
     }
 
-    fn controls(&mut self, ui: &mut Ui, area: Rect, project: Arc<Project>, view: ViewId, revision: u64) -> Rect {
-        self.poll_setup_file(&project);
-        let sources: Vec<_> = model::named_sources(&project).into_iter().filter(|source| source.enabled).collect();
-        for source in &sources {
-            let settings = self.setup.source_fallback(source);
-            self.setup.sources.entry(source.id.clone()).or_insert(settings);
-        }
+    /// A receiver remains owned by the view even when Simulation is hidden.
+    fn solving(&self) -> bool {
+        self.job.as_ref().is_some_and(|job| matches!(job.state, State::Solving(_)))
+    }
+
+    /// Consume the worker's terminal result or report a disconnected worker.
+    fn poll_job(&mut self) {
         if let Some(job) = &mut self.job
             && let State::Solving(receiver) = &job.state
         {
@@ -779,7 +801,13 @@ impl Flow {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        let current = self.job.as_ref().is_some_and(|job| job.revision == revision && job.setup == self.setup);
+    }
+
+    fn controls(&mut self, ui: &mut Ui, area: Rect, project: Arc<Project>, view: ViewId, revision: u64) -> Rect {
+        self.poll_setup_file(&project);
+        let sources: Vec<_> = model::named_sources(&project).into_iter().filter(|source| source.enabled).collect();
+        self.poll_job();
+        let current = self.job.as_ref().is_some_and(|job| job.matches(project.as_ref(), revision, &self.setup));
         if !current {
             self.overlay = None;
         }
@@ -806,7 +834,7 @@ impl Flow {
                             );
                         });
                         ui.add_space(Tokens::get().space_8);
-                        panel_section(ui, "Analysis", |ui| self.setup_controls(ui, &sources));
+                        panel_section(ui, "Analysis", |ui| self.setup_controls(ui, &project, &sources));
                         if sources.is_empty() || sources.iter().any(|source| !source.can_edit_on_schematic) {
                             panel_section(ui, "Sources", |ui| self.sources_panel(ui, &sources));
                         }
@@ -837,13 +865,11 @@ impl Flow {
             Rect::NOTHING
         };
 
-        if !self.job.as_ref().is_some_and(|job| matches!(job.state, State::Solving(_)))
-            && self.job.as_ref().is_none_or(|job| job.revision != revision || job.setup != self.setup)
-        {
+        if !self.solving() && self.job.as_ref().is_none_or(|job| !job.matches(&project, revision, &self.setup)) {
             self.start(ui.ctx(), project.clone(), revision);
         }
 
-        if let Some(job) = self.job.as_mut().filter(|job| job.revision == revision && job.setup == self.setup)
+        if let Some(job) = self.job.as_mut().filter(|job| job.matches(project.as_ref(), revision, &self.setup))
             && let State::Ready(replay) = &mut job.state
         {
             self.overlay = Some(replay.advance(ui, job.setup.mode, self.playback_speed, revision, &project, &self.probes));
@@ -871,12 +897,16 @@ impl Flow {
     }
 
     fn graph_contents(&mut self, ui: &mut Ui, project: &Project, revision: u64) {
-        if let Some(job) = self.job.as_mut().filter(|job| job.revision == revision && job.setup == self.setup)
-            && let State::Ready(replay) = &mut job.state
-        {
-            chart::show(ui, replay, job.setup.mode, project, &self.probes, &mut self.plot_probe, &mut self.spectrum);
-        } else {
-            ui.label("Waiting for analysis.");
+        match self.job.as_mut().filter(|job| job.matches(project, revision, &self.setup)) {
+            Some(Job { state: State::Ready(replay), setup, .. }) => {
+                chart::show(ui, replay, setup.mode, project, &self.probes, &mut self.plot_probe, &mut self.spectrum);
+            }
+            Some(Job { state: State::Failed(error), .. }) => {
+                ui.label(error.as_str());
+            }
+            _ => {
+                ui.label("Waiting for analysis.");
+            }
         }
     }
 
@@ -892,11 +922,21 @@ impl Flow {
             Ok(setup_file::Outcome::Imported(file)) if file.project != project.id().to_string() => {
                 self.file_notice = Some("This setup belongs to another project.".into());
             }
-            Ok(setup_file::Outcome::Imported(file)) => {
+            Ok(setup_file::Outcome::Imported(file)) if file.sheet.is_some_and(|sheet| sheet != project.sheet_target()) => {
+                self.file_notice = Some("This setup belongs to another schematic sheet.".into());
+            }
+            Ok(setup_file::Outcome::Imported(mut file)) => {
+                let count = file.probes.len();
+                file.probes.retain(|probe| probe.on_sheet(project));
                 self.setup = file.setup;
                 self.probes = file.probes;
                 self.plot_probe = 0;
-                self.file_notice = Some("Simulation setup loaded.".into());
+                let skipped = count - self.probes.len();
+                self.file_notice = Some(if skipped == 0 {
+                    "Simulation setup loaded.".into()
+                } else {
+                    format!("Simulation setup loaded. {skipped} probe(s) could not be restored on this sheet.")
+                });
             }
             Ok(setup_file::Outcome::Exported) => self.file_notice = Some("Simulation setup saved.".into()),
             Ok(setup_file::Outcome::Cancelled) => {}
@@ -910,7 +950,7 @@ impl Flow {
             let open = controls::named_button(ui, ready, "Open setup", "circuit-flow:open-setup").clicked();
             let save = controls::named_button(ui, ready, "Save setup", "circuit-flow:save-setup").clicked();
             if open || save {
-                let saved = save.then(|| setup_file::Saved::capture(project.id().to_string(), self.setup.clone(), &self.probes));
+                let saved = save.then(|| setup_file::Saved::capture(project, self.setup.clone(), &self.probes));
                 self.file_notice = None;
                 match setup_file::pick(ui.ctx(), saved) {
                     Ok(receiver) => self.file = Some(receiver),
@@ -923,7 +963,7 @@ impl Flow {
         }
     }
 
-    fn setup_controls(&mut self, ui: &mut Ui, sources: &[NamedSource]) {
+    fn setup_controls(&mut self, ui: &mut Ui, project: &Project, sources: &[NamedSource]) {
         pcbcraft_chrome::properties::field(ui, "Type", |ui| {
             pcbcraft_chrome::settings::named_choice(ui, "Analysis", &mut self.setup.mode, ANALYSES, "circuit-flow:analysis");
         });
@@ -975,12 +1015,22 @@ impl Flow {
                 }
             }
         }
-        let source = self.setup.sweep_source(sources);
-        let directive = self.setup.directive(source).line(source.map_or("", |source| source.reference.as_str()));
+        let directive = self.setup.from_schematic(project, sources).and_then(|(directive, id)| {
+            let source = id.and_then(|id| sources.iter().find(|source| source.id == id));
+            if self.setup.mode == Mode::DcSweep && source.is_none() {
+                return Err("Choose a source for the DC sweep.".into());
+            }
+            directive.validate()?;
+            Ok(directive.line(source.map_or("", |source| source.reference.as_str())))
+        });
         controls::named_collapsing(ui, "spice-directive", "SPICE directive", false, None, "circuit-flow:spice-directive".into(), |ui| {
-            let can_copy = self.setup.mode != Mode::DcSweep || source.is_some();
-            if can_copy {
-                ui.monospace(&directive);
+            match &directive {
+                Ok(line) => {
+                    ui.monospace(line);
+                }
+                Err(error) => {
+                    ui.label(error);
+                }
             }
             let response = ui.add(
                 pcbcraft_chrome::properties::input(&mut self.spice_directive)
@@ -1001,8 +1051,10 @@ impl Flow {
                         Err(error) => self.spice_notice = Some(error),
                     }
                 }
-                if controls::named_button(ui, can_copy, "Copy directive", "circuit-flow:copy-directive").clicked() {
-                    ui.ctx().copy_text(directive.clone());
+                if controls::named_button(ui, directive.is_ok(), "Copy directive", "circuit-flow:copy-directive").clicked()
+                    && let Ok(line) = &directive
+                {
+                    ui.ctx().copy_text(line.clone());
                 }
             });
         });
@@ -1046,9 +1098,13 @@ impl Flow {
 
     /// Retain the source controls for legacy symbols without an authored binding.
     fn source_controls(&mut self, ui: &mut Ui, selected: &NamedSource) {
-        let Some(source) = self.setup.sources.get_mut(&selected.id) else { return };
-        source_fields(ui, source, selected.kind, self.setup.mode == Mode::Transient, "circuit-flow");
-        source_spice_fields(ui, source, selected.kind, &mut self.spice_source, &mut self.spice_notice, "circuit-flow");
+        let fallback = self.setup.source_fallback(selected);
+        let mut source = fallback;
+        source_fields(ui, &mut source, selected.kind, self.setup.mode == Mode::Transient, "circuit-flow");
+        source_spice_fields(ui, &mut source, selected.kind, &mut self.spice_source, &mut self.spice_notice, "circuit-flow");
+        if source != fallback {
+            self.setup.sources.insert(selected.id.clone(), source);
+        }
     }
 
     fn probe_controls(&mut self, ui: &mut Ui) {
@@ -1356,8 +1412,15 @@ impl WireOverlay {
                 continue;
             }
             let axis = delta / length;
-            let mut distance = start.rem_euclid(spacing);
-            while distance < length {
+            let clip = painter.clip_rect().expand(radius + trail);
+            let near = axis.dot(clip.min - pair[0]);
+            let far = axis.dot(clip.max - pair[0]);
+            let across = axis.dot(egui::pos2(clip.min.x, clip.max.y) - pair[0]);
+            let across_other = axis.dot(egui::pos2(clip.max.x, clip.min.y) - pair[0]);
+            let lower = near.min(far).min(across).min(across_other).max(0.0);
+            let upper = near.max(far).max(across).max(across_other).min(length);
+            let mut distance = lower + (start - lower).rem_euclid(spacing);
+            while distance < upper {
                 for (offset, width, opacity) in [(1.0, 0.35, 0.28), (0.67, 0.60, 0.52), (0.33, 1.0, 0.78)] {
                     let from = (distance - trail * offset * polarity).clamp(0.0, length);
                     let to = (distance - trail * (offset - 0.34).max(0.0) * polarity).clamp(0.0, length);
@@ -1369,7 +1432,11 @@ impl WireOverlay {
                 let head = pair[0] + distance * axis;
                 painter.circle_filled(head, radius + 1.0, tokens.canvas);
                 painter.circle_filled(head, radius, color);
-                distance += spacing;
+                let next = distance + spacing;
+                if next <= distance {
+                    break;
+                }
+                distance = next;
             }
             start -= length;
         }
@@ -1378,7 +1445,34 @@ impl WireOverlay {
 
 #[cfg(test)]
 mod marker_tests {
-    use super::advance_marker_phase;
+    use super::*;
+    use pcbcraft_engine::Session;
+    use serde_json::json;
+
+    /// Repeated presses and workspace switches retain the single outstanding worker.
+    #[test]
+    fn circuit_flow_waits_for_an_in_flight_analysis_before_rerunning() {
+        let ctx = egui::Context::default();
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        let project = session.snapshot().unwrap();
+        let (send, receiver) = mpsc::channel();
+        let mut flow = Flow {
+            active: true,
+            job: Some(Job { revision: 1, sheet: project.sheet_target(), setup: Setup::default(), state: State::Solving(receiver) }),
+            ..Flow::default()
+        };
+        flow.setup.mode = Mode::Dc;
+        flow.start(&ctx, project.clone(), 2);
+        assert!(flow.deactivate());
+        flow.start(&ctx, project.clone(), 3);
+        assert_eq!(flow.job.as_ref().unwrap().revision, 1);
+        send.send(Err("Previous solve ended.".into())).unwrap();
+        flow.start(&ctx, project, 3);
+        let job = flow.job.unwrap();
+        assert_eq!(job.revision, 3);
+        assert_eq!(job.setup.mode, Mode::Dc);
+    }
 
     #[test]
     fn doubling_current_doubles_marker_speed_across_runs() {

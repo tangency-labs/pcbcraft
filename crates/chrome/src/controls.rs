@@ -72,6 +72,7 @@ pub fn named_collapsing_unindented<R>(
     collapsing_control(ui, id, title, default_open, open, Some(handle), false, add)
 }
 
+/// Use the persisted open state unless overridden, with an optionally indented body.
 #[allow(clippy::too_many_arguments)]
 fn collapsing_control<R>(
     ui: &mut Ui,

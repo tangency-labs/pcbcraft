@@ -27,18 +27,22 @@ pub enum Wave {
 }
 
 impl Wave {
+    /// A 0–5 V pulse with a 2 ms high interval and a 10 ms period.
     pub fn pulse() -> Self {
         Self::Pulse { low: 0.0, high: 5.0, delay: 0.0, rise: 1e-9, fall: 1e-9, width: 2e-3, period: 10e-3 }
     }
 
+    /// An undamped 1 kHz sine with unit amplitude and zero offset.
     pub fn sine() -> Self {
         Self::Sine { offset: 0.0, amplitude: 1.0, hz: 1_000.0, delay: 0.0, damping: 0.0, phase_deg: 0.0 }
     }
 
+    /// Return the start time of the first falling edge for a pulse.
     pub fn first_fall(self) -> Option<f64> {
         if let Self::Pulse { delay, rise, width, .. } = self { Some(delay + rise + width) } else { None }
     }
 
+    /// Validate waveform values before writing an independent source clause.
     fn clause(self) -> Result<String, String> {
         match self {
             Self::Constant => Ok(String::new()),
@@ -48,7 +52,8 @@ impl Wave {
                     || rise <= 0.0
                     || fall <= 0.0
                     || width <= 0.0
-                    || period < rise + fall + width
+                    || !(rise + fall + width).is_finite()
+                    || period < (rise + fall + width).next_down()
                 {
                     return Err("PULSE needs nonnegative delay, positive edge times and width, and room for the full pulse in each period.".into());
                 }

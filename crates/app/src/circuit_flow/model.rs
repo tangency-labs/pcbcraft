@@ -43,10 +43,12 @@ impl WireResult {
 }
 
 impl Run {
+    /// Return the modeled current for playback, using zero for an unavailable wire.
     pub fn wire_current(&self, wire: &WireResult, sample: usize) -> Complex64 {
         self.probe_wire_current(wire, sample).unwrap_or_default()
     }
 
+    /// Sum the signed nodal currents used by this wire model at the requested sample.
     pub fn probe_wire_current(&self, wire: &WireResult, sample: usize) -> Option<Complex64> {
         Some(
             wire.current_weights
@@ -57,6 +59,7 @@ impl Run {
         )
     }
 
+    /// Look up a connected or bare logical pin relative to the circuit reference.
     pub fn pin_voltage(&self, pin: &TerminalRef, sample: usize) -> Option<Complex64> {
         if let Some(&index) = self.terminals.get(pin) {
             self.net_voltage(index, sample)
@@ -65,14 +68,17 @@ impl Run {
         }
     }
 
+    /// Read a solved voltage in the same net order as the input netlist.
     pub fn net_voltage(&self, net: usize, sample: usize) -> Option<Complex64> {
         self.data.net_volts.get(net)?.as_ref()?.get(sample).copied()
     }
 
+    /// Read component branch current in the model’s pin order.
     pub fn component_current(&self, component: &str, sample: usize) -> Option<Complex64> {
         self.data.component_amps.get(component)?.get(sample).copied()
     }
 
+    /// Resolve a SPICE expression target by schematic reference or unambiguous net name.
     pub fn lookup(&self, signal: Signal, name: &str, sample: usize) -> Option<Complex64> {
         match signal {
             Signal::Current => {
@@ -150,21 +156,18 @@ pub(super) fn named_sources(project: &Project) -> Vec<NamedSource> {
 
 /// Choose the labeled reference net. Existing single-source circuits can use the return terminal.
 fn reference_terminal(netlist: &Netlist, drives: &[Drive]) -> Result<TerminalRef, String> {
+    let connected: BTreeSet<_> = netlist.components.iter().filter(|part| part.kind != ComponentKind::Power).map(|part| &part.id).collect();
     let mut grounds = netlist
         .nets
         .iter()
-        .filter(|net| net.names.iter().chain(std::iter::once(&net.name)).any(|name| name.eq_ignore_ascii_case("GND") || name == "0"));
+        .filter(|net| net.names.iter().chain(std::iter::once(&net.name)).any(|name| name.eq_ignore_ascii_case("GND") || name == "0"))
+        .filter_map(|net| net.terminals.iter().find(|pin| connected.contains(&pin.part)));
     let reference = grounds.next();
     if grounds.next().is_some() {
         return Err("GND and 0 identify different nets. Use one reference net.".into());
     }
-    if let Some(net) = reference {
-        return net
-            .terminals
-            .iter()
-            .find(|pin| netlist.components.iter().any(|part| part.id == pin.part && part.kind != ComponentKind::Power))
-            .cloned()
-            .ok_or_else(|| "Connect the reference net to the circuit.".into());
+    if let Some(pin) = reference {
+        return Ok(pin.clone());
     }
     if let [drive] = drives {
         return Ok(drive.negative.clone());
@@ -212,7 +215,20 @@ pub(super) fn solve(project: &Project, setup: &Setup) -> Result<Run, String> {
     let components: BTreeMap<_, _> = netlist.components.iter().map(|part| (part.reference.to_ascii_uppercase(), part.id.clone())).collect();
     let terminals: BTreeMap<_, _> =
         netlist.nets.iter().enumerate().flat_map(|(net, data)| data.terminals.iter().cloned().map(move |terminal| (terminal, net))).collect();
-    let net_names = netlist.nets.iter().enumerate().map(|(net, data)| (data.name.clone(), net)).collect();
+    let mut names = BTreeMap::new();
+    for (index, net) in netlist.nets.iter().enumerate() {
+        for name in net.names.iter().chain(std::iter::once(&net.name)) {
+            names
+                .entry(name.clone())
+                .and_modify(|known| {
+                    if *known != Some(index) {
+                        *known = None;
+                    }
+                })
+                .or_insert(Some(index));
+        }
+    }
+    let net_names = names.into_iter().filter_map(|(name, index)| Some((name, index?))).collect();
     let sources: Vec<_> = named_sources(project).into_iter().filter(|source| source.enabled).collect();
     if sources.is_empty() {
         return Err("Place a simulation source or include an existing source in simulation.".into());
@@ -430,6 +446,14 @@ mod tests {
         for (a, from, b, to) in [(0, "HI", 2, "1"), (0, "LO", 1, "1"), (1, "1", 2, "2"), (1, "1", 3, "1"), (1, "2", 3, "2")] {
             connect(&mut session, a, from, b, to);
         }
+        let netlist = simulation_netlist(session.project().unwrap(), &BTreeSet::new()).unwrap();
+        let single_drive = Drive {
+            kind: SourceKind::Voltage,
+            positive: TerminalRef { part: "source".into(), terminal: "1".into() },
+            negative: TerminalRef { part: "source".into(), terminal: "2".into() },
+            settings: VoltageSource::default(),
+        };
+        assert_eq!(reference_terminal(&netlist, std::slice::from_ref(&single_drive)), Ok(single_drive.negative.clone()));
         let sources = named_sources(session.project().unwrap());
         let drive = |dc, ac, phase_deg| VoltageSource { dc, ac, phase_deg, wave: Wave::Constant };
         let mut setup = Setup {

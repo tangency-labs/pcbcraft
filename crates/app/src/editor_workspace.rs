@@ -1873,6 +1873,9 @@ impl PcbApp {
                     simulation_area.min.y = simulation_area.top().max(obstacle.bottom());
                 }
             }
+            if simulation_area.height() < area.height().min(164.0) {
+                simulation_area = Rect::from_min_max(egui::pos2(area.center().x - (area.width() * 0.4).min(270.0) / 2.0, area.top()), area.max);
+            }
             covered.push(self.simulation_controls(ui, simulation_area));
         }
         let mut previous_render_cards = None;
@@ -2064,6 +2067,8 @@ impl PcbApp {
                                     self.pointer_next = Some(point);
                                 }
                                 let sources = view.source_labels(&project);
+                                #[cfg(not(target_arch = "wasm32"))]
+                                let flow_rect = ui.available_rect_before_wrap();
                                 schematic_canvas::show(
                                     ui,
                                     &project,
@@ -2095,6 +2100,10 @@ impl PcbApp {
                                     None,
                                     &self.keymap,
                                 );
+                                #[cfg(not(target_arch = "wasm32"))]
+                                if let Some(flow) = &view.simulation {
+                                    flow.paint(ui, &project, &view.camera, flow_rect, self.session.revision());
+                                }
                             }
                         });
                     });

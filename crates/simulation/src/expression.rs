@@ -2,11 +2,13 @@
 use crate::Complex64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The dimension of a named schematic reading.
 pub enum Signal {
     Voltage,
     Current,
 }
 
+/// Evaluate arithmetic and V/I readings at a solved sample. Quote net names that contain delimiters.
 pub fn evaluate(text: &str, lookup: impl Fn(Signal, &str) -> Option<Complex64>) -> Result<Complex64, String> {
     if text.len() > 256 {
         return Err("Enter an expression of at most 256 bytes.".into());
@@ -27,7 +29,8 @@ struct Parser<'a, F> {
     lookup: &'a F,
 }
 
-impl<F: Fn(Signal, &str) -> Option<Complex64>> Parser<'_, F> {
+impl<'a, F: Fn(Signal, &str) -> Option<Complex64>> Parser<'a, F> {
+    /// Skip whitespace and advance past an operator only when it matches.
     fn eat(&mut self, token: char) -> bool {
         self.rest = self.rest.trim_start();
         if let Some(rest) = self.rest.strip_prefix(token) {
@@ -89,15 +92,14 @@ impl<F: Fn(Signal, &str) -> Option<Complex64>> Parser<'_, F> {
         }
         if name.eq_ignore_ascii_case("v") || name.eq_ignore_ascii_case("i") {
             let signal = if name.eq_ignore_ascii_case("v") { Signal::Voltage } else { Signal::Current };
-            let (arguments, rest) = self.rest.split_once(')').ok_or("Expected a closing parenthesis.")?;
-            self.rest = rest;
-            let value = |target: &str| (self.lookup)(signal, target.trim()).ok_or_else(|| format!("No sample for {name}({}).", target.trim()));
-            if signal == Signal::Voltage
-                && let Some((left, right)) = arguments.split_once(',')
-            {
-                return Ok(value(left)? - value(right)?);
+            let left = self.target()?;
+            let right = if signal == Signal::Voltage && self.eat(',') { Some(self.target()?) } else { None };
+            if !self.eat(')') {
+                return Err("Expected a closing parenthesis.".into());
             }
-            return value(arguments);
+            let value = |target: &str| (self.lookup)(signal, target).ok_or_else(|| format!("No sample for {name}({target})."));
+            let left = value(left)?;
+            return if let Some(right) = right { Ok(left - value(right)?) } else { Ok(left) };
         }
         let value = self.sum()?;
         if !self.eat(')') {
@@ -111,6 +113,20 @@ impl<F: Fn(Signal, &str) -> Option<Complex64>> Parser<'_, F> {
             _ => return Err(format!("Unknown function {name}.")),
         };
         Ok(Complex64::new(scalar, 0.0))
+    }
+
+    /// Read one target, allowing delimiters inside quotes while leaving the separator unconsumed.
+    fn target(&mut self) -> Result<&'a str, String> {
+        self.rest = self.rest.trim_start();
+        if let Some(quoted) = self.rest.strip_prefix('"') {
+            let (name, rest) = quoted.split_once('"').ok_or("Expected a closing double quote.")?;
+            self.rest = rest;
+            return Ok(name);
+        }
+        let end = self.rest.find([',', ')']).ok_or("Expected a closing parenthesis.")?;
+        let (name, rest) = self.rest.split_at(end);
+        self.rest = rest;
+        Ok(name.trim_end())
     }
 
     fn number(&mut self) -> Result<Complex64, String> {

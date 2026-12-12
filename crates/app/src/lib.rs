@@ -2420,6 +2420,9 @@ impl PcbApp {
                         let flow_rect = ui.available_rect_before_wrap();
                         #[cfg(not(target_arch = "wasm32"))]
                         let input_enabled = if let Some(flow) = self.views.active.simulation.as_mut().filter(|flow| flow.active) {
+                            if self.views.active.schematic.tool.is_some() {
+                                flow.cancel_probe_placement();
+                            }
                             let captured = flow.probe_input(
                                 ui,
                                 project,
@@ -2901,6 +2904,15 @@ impl PcbApp {
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
             self.views.active.board.reference_check.cancel();
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.home
+            && !assistant_keys
+            && !egui::Popup::is_any_open(ctx)
+            && self.views.active.simulation.as_mut().is_some_and(|flow| flow.probe_escape(ctx))
+        {
+            self.repaint_editors(ctx);
             return;
         }
         // An idle Escape dismisses the shared probe before touching local edit selection.

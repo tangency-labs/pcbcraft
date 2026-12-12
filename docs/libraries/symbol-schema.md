@@ -142,7 +142,7 @@ Formats 1–4 refuse the field. Adding an alternate adopts the
 `pcbcraft-library-item/5` draft envelope, which that editor item retains after
 the last alternate is removed. Editing a version-6 definition uses
 `pcbcraft-library-item/6`. Editing versions 7, 8, 9, and 10 uses draft formats
-7, 8, 12, and 13 respectively. Each retains alternate functions.
+7, 8, 12, and 14 respectively. Each retains alternate functions.
 
 A placed part can select one alternate per terminal. Selection does not renumber,
 swap or move terminals or change connectivity. See [placed-part storage](../formats/native-project-storage.md#alternate-pin-function-records).

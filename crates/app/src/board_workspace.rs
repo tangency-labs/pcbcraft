@@ -99,6 +99,10 @@ impl PcbApp {
                 view.library = None;
                 view.manufacturing = None;
                 view.render = None;
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(flow) = &mut view.simulation {
+                    flow.deactivate();
+                }
                 view.release_input();
             }
             if let Some(project) = self.session.project() {

@@ -23,6 +23,7 @@ impl Draft {
         Self { view, document, revision, name, model, original: rows.clone(), rows, error: None }
     }
 
+    /// Validate the complete parameter map, rejecting duplicate names and invalid scalar values.
     fn parameters(&self) -> Result<BTreeMap<String, String>, String> {
         let mut parameters = BTreeMap::new();
         for (name, value) in &self.rows {
@@ -92,6 +93,7 @@ impl Draft {
 }
 
 impl PcbApp {
+    /// Capture the editor document and revision before opening its model parameter form.
     pub(super) fn begin_library_simulation_model(&mut self, document: u64) -> Result<(), String> {
         if !matches!(self.dialog, Dialog::None) || self.library_editors.busy() {
             return Err("Finish the current library operation before editing the simulation model.".into());
@@ -113,6 +115,7 @@ impl PcbApp {
         Ok(())
     }
 
+    /// Retain the draft on validation errors and release it after Apply or dismissal.
     pub(crate) fn library_simulation_model_dialog(&mut self, ctx: &Context, mut draft: Box<Draft>) {
         if self.views.view(draft.view).and_then(|view| view.definition) != Some(draft.document) {
             return;

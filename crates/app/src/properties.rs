@@ -373,7 +373,20 @@ impl PcbApp {
             .is_some_and(|part| part.part.is_some());
         let state = &mut self.views.active.schematic.properties;
         let mut edit = match state.draft.take() {
-            Some(edit) if edit.source == current.source && edit.symbol == current.symbol => edit,
+            Some(edit) if edit.source == current.source && edit.symbol == current.symbol => {
+                #[cfg(not(target_arch = "wasm32"))]
+                let edit = if edit
+                    .simulation_source
+                    .as_ref()
+                    .zip(current.simulation_source.as_ref())
+                    .is_some_and(|(draft, current)| draft.needs_refresh(current))
+                {
+                    Edit { simulation_source: current.simulation_source.clone(), ..edit }
+                } else {
+                    edit
+                };
+                edit
+            }
             Some(edit) => {
                 if edit.changed() {
                     self.message = Some("Selection or revision changed; unapplied property edits were discarded.".into());

@@ -4,6 +4,7 @@ use pcbcraft_engine::schematic::source::{number, scalar, validate_line};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Linear samples or logarithmic samples grouped by decade or octave.
 pub enum Scale {
     Linear,
     Decade,
@@ -11,6 +12,7 @@ pub enum Scale {
 }
 
 impl Scale {
+    /// Return the corresponding SPICE analysis-card token.
     fn keyword(self) -> &'static str {
         match self {
             Self::Linear => "lin",
@@ -29,6 +31,7 @@ pub enum Directive {
 }
 
 impl Directive {
+    /// Parse a single analysis card and validate its sample budget and ranges.
     pub fn parse(text: &str, source: &str) -> Result<Self, String> {
         validate_line(text)?;
         let values: Vec<_> = text.split_ascii_whitespace().collect();
@@ -63,6 +66,7 @@ impl Directive {
         Ok(directive)
     }
 
+    /// Format a card with the supplied source name. Validate programmatic inputs before solving.
     pub fn line(self, source: &str) -> String {
         match self {
             Self::OperatingPoint => ".op".into(),
@@ -74,11 +78,15 @@ impl Directive {
         }
     }
 
+    /// Reject invalid or oversized analysis ranges before they enter the solver.
     pub fn validate(self) -> Result<(), String> {
         let valid = match self {
             Self::OperatingPoint => true,
             Self::Dc { start, stop, step } => {
-                [start, stop, step].iter().all(|x| x.is_finite()) && step > 0.0 && (step..=4096.0 * step).contains(&(stop - start))
+                [start, stop, step].iter().all(|x| x.is_finite())
+                    && step > 0.0
+                    && (1.0..=4096.0).contains(&((stop - start) / step))
+                    && step >= if start.abs() > stop.abs() { start.next_up() - start } else { stop - stop.next_down() }
             }
             Self::Ac { scale, points, start, stop } => {
                 start.is_finite()
@@ -86,7 +94,11 @@ impl Directive {
                     && start > 0.0
                     && stop >= start
                     && (1..=4096).contains(&points)
-                    && (scale == Scale::Linear || ((stop / start).log2() * f64::from(points)) <= 4096.0)
+                    && match scale {
+                        Scale::Linear => true,
+                        Scale::Decade => ((stop.log10() - start.log10()) * f64::from(points)).floor() < 4096.0,
+                        Scale::Octave => ((stop.log2() - start.log2()) * f64::from(points)).floor() < 4096.0,
+                    }
             }
             Self::Transient { step, stop, start, max_step } => {
                 [step, stop, start, max_step].iter().all(|x| x.is_finite())

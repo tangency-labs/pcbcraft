@@ -2,6 +2,7 @@
 use super::*;
 use pcbcraft_engine::schematic::fields::{Layouts, VerticalAlign, drawn};
 
+/// Display-only source values keyed by stable component ID.
 pub(crate) type SourceLabels = std::collections::BTreeMap<String, String>;
 
 /// A field hit retains its owner, stable field ID and pointer-to-anchor offset.
@@ -37,6 +38,7 @@ pub(super) fn paint_labels(painter: &Painter, symbol: &SymbolPlacement, content:
 }
 
 /// Bind a sheet's component content and camera to the common field painter/picker.
+/// Source overrides affect only rendered values. Other parts use their authored display value.
 fn instance_ink(
     ui: &Ui,
     project: &Project,

@@ -8,12 +8,14 @@ use pcbcraft_engine::library::{SYMBOL_FORMAT_V9, parse_symbol};
 use pcbcraft_engine::schematic::{GRID_NM, PinAppearance, PinOrientation};
 use serde_json::{Value, json};
 
+/// A public SPICE declaration and its ordered mapping into native symbol terminals.
 pub struct Subcircuit {
     pub name: String,
     /// Entries remain in declaration order when the display symbol is edited.
     pub ports: Vec<Port>,
 }
 
+/// A named SPICE port with an ordinal native ID that survives graphic rearrangement.
 pub struct Port {
     pub name: String,
     pub terminal: String,

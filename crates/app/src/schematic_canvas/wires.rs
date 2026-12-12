@@ -804,6 +804,7 @@ pub(super) fn preview(
     target
 }
 
+/// Detect a simulation source body so a wire cannot start from its decorative strokes.
 fn source_body_at(project: &Project, camera: &Camera, rect: Rect, pointer: Pos2) -> bool {
     project.symbols().iter().any(|symbol| {
         symbol.definition.simulation.as_ref().is_some_and(|binding| binding.model.is_source())

@@ -62,6 +62,7 @@ fn dc_sweep_and_ac_response_share_schematic_ports() {
     assert!((dc.component_amps[second][0].re - 0.0025).abs() < 1e-9);
     let sweep = analyze(&netlist, &models, None, &positive, &negative, Analysis::DcSweep { start: 0.0, stop: 5.0, step: 1.0 }).unwrap();
     assert_eq!(sweep.axis, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
+    assert_eq!(sweep.net_volts[0].as_ref().unwrap().len(), sweep.axis.len());
     for (&input, midpoint) in sweep.axis.iter().zip(sweep.net_volts[0].as_ref().unwrap()) {
         assert!((input / 2.0 - midpoint.re).abs() < 1e-9);
     }
@@ -80,6 +81,22 @@ fn dc_sweep_and_ac_response_share_schematic_ports() {
     let midpoint = ac.net_volts[0].as_ref().unwrap()[0];
     assert!((midpoint.re - 0.5).abs() < 1e-9);
     assert!((midpoint.im + 0.5).abs() < 1e-9);
+    use pcbcraft_simulation::spice::{Directive, Scale, VoltageSource};
+    let source = VoltageSource::default();
+    let configured = |directive| analyze(&netlist, &models, None, &positive, &negative, Analysis::Configured { source, directive });
+    let two = configured(Directive::Ac { scale: Scale::Linear, points: 2, start: 1000.0, stop: 3000.0 }).unwrap();
+    assert_eq!(two.axis, [1000.0, 3000.0]);
+    assert_eq!(two.net_volts[0].as_ref().unwrap().len(), 2);
+    assert_eq!(two.component_amps[second].len(), 2);
+    let tiny = configured(Directive::Dc { start: 0.0, stop: 1e-15, step: 1e-15 }).unwrap();
+    assert_eq!(tiny.axis, [0.0, 1e-15]);
+    assert_eq!(tiny.net_volts[0].as_ref().unwrap().len(), tiny.axis.len());
+    let tiny_legacy = analyze(&netlist, &models, None, &positive, &negative, Analysis::DcSweep { start: 0.0, stop: 1e-15, step: 1e-15 }).unwrap();
+    assert_eq!(tiny_legacy.axis, tiny.axis);
+    let rounded = configured(Directive::Dc { start: 0.0, stop: 0.3, step: 0.1 }).unwrap();
+    assert_eq!(rounded.axis, [0.0, 0.1, 0.2, 0.3]);
+    assert!(configured(Directive::Dc { start: 1e16, stop: 1e16 + 2.0, step: 1.0 }).is_err());
+    assert!(Directive::Ac { scale: Scale::Decade, points: 400, start: 1.0, stop: 1e4 }.validate().is_ok());
 }
 
 #[test]
@@ -91,6 +108,7 @@ fn transient_fft_reports_peak_frequency_and_amplitude() {
     let (frequency, amplitude) = bins.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
     assert_eq!(frequency, 50.0);
     assert!((amplitude - 2.0).abs() < 1e-8);
+    assert!(spectrum::hann(&[0.0, 1e-310], &[0.0, 1.0], 0.0, 1e-310, 16).is_err());
 }
 
 #[test]
@@ -101,12 +119,14 @@ fn live_expressions_evaluate_differential_and_complex_probes() {
     };
     let lookup = |signal: Signal, name: &str| match (signal, name) {
         (Signal::Voltage, "one") => Some(Complex64::new(2.0, 1.0)),
+        (Signal::Voltage, "rail (sense)") => Some(Complex64::new(4.0, 2.0)),
         (Signal::Voltage, "two") => Some(Complex64::new(1.0, 1.0)),
         (Signal::Current, "R1") => Some(Complex64::new(0.001, 0.0)),
         _ => None,
     };
     assert_eq!(evaluate("V(one, two) - 1e3 * I(R1)", lookup).unwrap(), Complex64::ZERO);
     assert_eq!(evaluate("phase(V(one) - 2)", lookup).unwrap(), Complex64::new(90.0, 0.0));
+    assert_eq!(evaluate(r#"V("rail (sense)", two)"#, lookup).unwrap(), Complex64::new(3.0, 1.0));
     assert!(evaluate("V(missing)", lookup).is_err());
     assert!(evaluate("1 / 0", lookup).is_err());
 }
@@ -128,6 +148,8 @@ fn spice_directives_and_source_clauses_drive_the_native_fixture() {
         .collect::<BTreeMap<_, _>>();
     let positive = TerminalRef { part: netlist.components[0].id.clone(), terminal: "1".into() };
     let negative = TerminalRef { part: netlist.components[1].id.clone(), terminal: "2".into() };
+    assert!(VoltageSource::parse("DC 5 PULSE(0 4 0 100m 200m 300m 600m)").is_ok());
+    assert!(VoltageSource::parse("DC 5 PULSE(0 4 0 100m 200m 300m 590m)").is_err());
     let source = VoltageSource::parse("DC 5 AC 1 90 PULSE(0 4 1m 10u 10u 2m 8m)").unwrap();
     assert_eq!(source, VoltageSource::parse(&source.clause().unwrap()).unwrap());
     assert_eq!(Directive::parse(".op", "V1").unwrap(), Directive::OperatingPoint);
