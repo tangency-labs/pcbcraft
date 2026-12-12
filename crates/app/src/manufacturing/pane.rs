@@ -1,10 +1,10 @@
-use super::{PcbApp, ViewId};
+use super::{PadLocations, PcbApp, ViewId};
 use crate::preferences::Navigation;
 use egui::{Color32, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2};
 use pcbcraft_chrome::{Tokens, automation, board, canvas_navigation, controls};
 use pcbcraft_engine::{
     board::fabrication::review::{
-        Finding, Layer, LayerRole, Mark, Package,
+        Finding, Layer, LayerRole, Mark,
         connectivity::{NetRef, PadRef, Report, Verdict},
     },
     schematic::Point,
@@ -88,7 +88,7 @@ impl PcbApp {
                             ui.label("Checking connectivity…");
                         }
                         if let Some(checked) = &state.connectivity
-                            && let Some(pad) = connectivity(ui, id, &checked.report, &opened.package, checked.revision != revision, tokens.error)
+                            && let Some(pad) = connectivity(ui, id, &checked.report, &opened.pads, checked.revision != revision, tokens.error)
                         {
                             focus = Some(pad);
                         }
@@ -149,7 +149,7 @@ impl PcbApp {
 /// return value is that point and the index of its copper layer. Handles are
 /// `manufacturing:VIEW_ID:connectivity` for the status and `…:open:N`, `…:short:N` and
 /// `…:missing:N` for the rows, in report order.
-fn connectivity(ui: &mut Ui, id: ViewId, report: &Report, package: &Package, outdated: bool, error: Color32) -> Option<(Point, Option<usize>)> {
+fn connectivity(ui: &mut Ui, id: ViewId, report: &Report, pads: &PadLocations, outdated: bool, error: Color32) -> Option<(Point, Option<usize>)> {
     let scope = format!("manufacturing:{}:connectivity", id.0);
     let status = match report.verdict {
         Verdict::Match => RichText::new(format!("Match · {} nets, {} pads", report.checked.nets, report.checked.pads)),
@@ -169,7 +169,7 @@ fn connectivity(ui: &mut Ui, id: ViewId, report: &Report, package: &Package, out
     }
     let mut focus = None;
     let mut row = |ui: &mut Ui, label: String, handle: String, pad: Option<&PadRef>| {
-        let target = pad.and_then(|pad| pad_location(package, pad));
+        let target = pad.and_then(|pad| pads.get(pad).copied());
         if controls::named_button(ui, target.is_some(), label, handle).clicked() {
             focus = target.map(|(point, layer)| (point, Some(layer)));
         }
@@ -203,16 +203,6 @@ fn pad_name(pad: &PadRef) -> String {
 /// Pads joined with commas.
 fn pad_list(pads: &[PadRef]) -> String {
     pads.iter().map(pad_name).collect::<Vec<_>>().join(", ")
-}
-
-/// The centre of the first mark a copper plot names for `pad`, with that plot's layer index, or
-/// `None` when no copper plot names it.
-fn pad_location(package: &Package, pad: &PadRef) -> Option<(Point, usize)> {
-    package.layers.iter().enumerate().filter(|(_, layer)| layer.copper.is_some()).find_map(|(index, layer)| {
-        let marks = layer.pads.iter().find(|marks| marks.reference == pad.reference && marks.pin == pad.pad)?;
-        let [a, b] = layer.marks.get(marks.marks.start)?.bounds();
-        Some((Point { x_nm: a.x_nm.midpoint(b.x_nm), y_nm: a.y_nm.midpoint(b.y_nm) }, index))
-    })
 }
 
 /// Use the same pan, zoom and Fit semantics as the definition editors, with Y-up output.

@@ -23,7 +23,7 @@ struct SymbolChoices {
 mod tests;
 
 pub(crate) use crate::canvas_camera::Camera;
-pub(crate) use wires::{Draft, JoinTarget, LegTarget, PreviewCache, ReshapeDrag};
+pub(crate) use wires::{Draft, JoinTarget, LegTarget, PreviewCache, ReshapeDrag, surface_underlay};
 
 use crate::{canvas_camera::pointer_release, preferences::Navigation};
 use egui::{Align2, FontId, Key, Painter, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, pos2, vec2};
@@ -57,6 +57,11 @@ pub(crate) enum Tool {
     /// A new free text note follows the pointer until a click places it.
     Text {
         text: pcbcraft_engine::sheet_text::Text,
+        revision: u64,
+    },
+    /// Drawing a new line or rectangle, or dragging a handle of an existing one.
+    Graphic {
+        draft: crate::sheet_graphics::Draft,
         revision: u64,
     },
     SheetGesture {
@@ -139,6 +144,7 @@ impl Tool {
             | Self::Field { revision, .. }
             | Self::NetLabel { revision, .. }
             | Self::Text { revision, .. }
+            | Self::Graphic { revision, .. }
             | Self::SheetGesture { revision, .. }
             | Self::Hierarchy { revision, .. }
             | Self::PlaceSymbol { revision, .. }
@@ -177,6 +183,19 @@ pub(crate) enum Click {
     TextAction(pcbcraft_engine::sheet_text::Text, crate::sheet_text::Action),
     TextCancel,
     TextRotate,
+    /// A clicked point for the active drawing tool; `true` when it was a double click.
+    GraphicPoint(Point, bool),
+    /// Commit the line drawn so far, or drop a lone first point.
+    GraphicFinish,
+    /// Remove the last point of the line being drawn.
+    GraphicBack,
+    /// Leave the drawing tool without drawing.
+    GraphicCancel,
+    /// A drag began on this handle of the selected drawing.
+    GraphicHandle(pcbcraft_engine::sheet_graphics::SheetGraphic, usize),
+    /// The handle drag ended at this snapped point, or `None` to cancel.
+    GraphicReshape(Option<Point>),
+    GraphicAction(pcbcraft_engine::sheet_graphics::SheetGraphic, crate::sheet_graphics::Action),
     GrabSheetGesture(Box<crate::hierarchy::Drag>),
     FinishSheetGesture(Option<crate::hierarchy::Geometry>),
     SelectHierarchy(crate::hierarchy::Kind, u64),
@@ -399,6 +418,7 @@ pub(crate) fn show(
                 | Tool::MoveItems { .. }
                 | Tool::BoxSelect { .. }
                 | Tool::Reshape { .. }
+                | Tool::Graphic { draft: crate::sheet_graphics::Draft::Handle { .. }, .. }
                 | Tool::BusMove { .. }
         )
     );
@@ -497,6 +517,11 @@ pub(crate) fn show(
     } else {
         None
     };
+    let graphic_pointer = if matches!(&tool, Some(Tool::Graphic { .. })) {
+        ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)).map(|p| camera.snap(p, rect))
+    } else {
+        None
+    };
     let text_pointer = if matches!(&tool, Some(Tool::Text { .. })) {
         ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)).map(|p| camera.snap(p, rect))
     } else {
@@ -524,6 +549,8 @@ pub(crate) fn show(
     let screen = |point| camera.screen(point, rect);
     let unit_step = camera.unit_step();
     painter.extend(backdrop(&painter, project, camera, rect, rect, Rect::EVERYTHING, display));
+    // Drawings go beneath the electrical objects, which stay readable over them.
+    crate::sheet_graphics::paint(ui, rect, camera, project, tool.as_ref(), graphic_pointer, selected);
     // Keep wire selection for subsequent commands, but give the active draft the wire accent.
     let selected_leg_ink = selected_leg.filter(|_| !wiring);
     let mut whole_wires = if wiring { Default::default() } else { selected.wires.clone() };
@@ -538,7 +565,7 @@ pub(crate) fn show(
     let highlighted_wires = if wiring { &no_highlight } else { &highlighted.wires };
     wires::paint(&painter, rect, project, camera, moved_wires, &whole_wires, highlighted_wires, net, &appearances, display.appearance);
     let bus_pointer = response.hover_pos().or_else(|| response.interact_pointer_pos()).filter(|p| rect.contains(*p)).map(|p| camera.snap(p, rect));
-    crate::bus::paint(ui, rect, camera, project, tool.as_ref(), bus_pointer, selected_bus);
+    crate::bus::paint(ui, rect, camera, project, tool.as_ref(), bus_pointer, selected_bus, display.appearance);
     if group_preview.is_some()
         && let Some(target) = reshape_target
         && !matches!(target, Anchor::Free(_))
@@ -735,6 +762,40 @@ pub(crate) fn show(
     {
         return click;
     }
+    // Only a right-click needs the drawing under the pointer, resolved with every object's
+    // precedence so a symbol or wire over a drawing keeps its own menu.
+    let picked_graphic = response
+        .secondary_clicked()
+        .then(|| response.interact_pointer_pos())
+        .flatten()
+        .and_then(|p| selection::at(ui, project, camera, rect, p, filters, &appearances).single_graphic())
+        .and_then(|id| project.graphics().iter().find(|graphic| graphic.id == id));
+    // A drawing's handle yields to a symbol body, field, pin or wire at the press origin, so a
+    // handle lying over a symbol never turns that symbol's drag into a reshape.
+    let handle_obstructed = response.drag_started_by(egui::PointerButton::Primary)
+        && ui.input(|i| i.pointer.press_origin()).is_some_and(|origin| {
+            let over = selection::at(ui, project, camera, rect, origin, filters, &appearances);
+            (!over.is_empty() && over.single_graphic().is_none())
+                || (filters.symbols && fields::at(ui, project, camera, rect, origin, sources).is_some())
+                || (filters.pins && crate::no_connect::pin_at(project, camera, rect, origin, selected).is_some())
+        });
+    if let Some(click) = crate::sheet_graphics::input(
+        ui,
+        &response,
+        view_id,
+        rect,
+        camera,
+        project,
+        tool.as_ref(),
+        input_enabled,
+        selected,
+        graphic_pointer,
+        picked_graphic,
+        handle_obstructed,
+        filters,
+    ) {
+        return click;
+    }
     // Wires, pins, labels, notes, symbols and symbol fields under the pointer keep their own
     // clicks and drags.
     let occupied = |p: Pos2| {
@@ -907,6 +968,10 @@ pub(crate) fn show(
             && let Some(drag) = wires::reshape_at(project, camera, rect, wire, origin, camera.snap(origin, rect), &appearances)
         {
             return Some(Click::GrabReshape(drag));
+        }
+        // A drawing carries no connections, so a drag moves it alone.
+        if hit.single_graphic().is_some() {
+            return Some(Click::MoveItems { items: hit, origin: camera.snap(origin, rect), pickup: false, disconnect: false });
         }
         return grab_symbol(project, camera, rect, origin, false, selected);
     }
@@ -1337,6 +1402,7 @@ pub(crate) fn show(
         | Tool::Field { .. }
         | Tool::NetLabel { .. }
         | Tool::Text { .. }
+        | Tool::Graphic { .. }
         | Tool::SheetGesture { .. }
         | Tool::Hierarchy { .. }
         | Tool::Move { .. }
@@ -1530,14 +1596,13 @@ fn paint_unit_template(
     fields::paint_labels(painter, symbol, fields::Content { reference: "", value, metadata: &defaults.metadata }, center, step, color);
 }
 
-/// The colour of the surface under `point` on the sheet: the paper inside the sheet's page,
-/// the canvas around it or on a sheet without paper.
+/// The colour of the surface under `point` on the sheet: the paper inside the sheet's page, the
+/// surround outside it, and the canvas on a sheet without paper.
 pub(crate) fn surface_at(project: &Project, point: Point, paper: pcbcraft_chrome::paper::Appearance) -> egui::Color32 {
-    let on_paper = project.page().is_some_and(|page| {
-        let [min, max] = page.corners();
-        (min.x_nm..=max.x_nm).contains(&point.x_nm) && (min.y_nm..=max.y_nm).contains(&point.y_nm)
-    });
-    if on_paper { paper.fill() } else { paper.canvas }
+    let Some(page) = project.page() else { return paper.canvas };
+    let [min, max] = page.corners();
+    let on_paper = (min.x_nm..=max.x_nm).contains(&point.x_nm) && (min.y_nm..=max.y_nm).contains(&point.y_nm);
+    if on_paper { paper.fill() } else { paper.surround }
 }
 
 /// Schematic paper and grid presentation, resolved from personal preferences. Snapping

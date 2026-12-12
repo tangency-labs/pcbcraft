@@ -67,8 +67,8 @@
   non-plated slot whose footprint enables a mask opening is drawn slot-shaped in Gerber solder
   mask; a plated slot gets its pad's mask aperture on each face where the pad opens mask, and that aperture can be smaller than the slot. The Outline (Profile)
   file carries only the board outline, not slot contours. Third-party archives and release
-  comparison are outside this slice. Manufacturing has no action for the connectivity check
-  yet, and the check treats every plated hole as a through hole.
+  comparison are outside this slice. The connectivity check treats every plated hole as a
+  through hole.
   A profile management UI, and variant choices other than fitted or not fitted (such as a
   substituted value or part) remain open.
 
