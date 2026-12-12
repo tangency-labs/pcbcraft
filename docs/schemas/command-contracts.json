@@ -9361,6 +9361,14 @@
               "min_island_area_nm2"
             ],
             "type": "object"
+          },
+          "pullback_nm": {
+            "maximum": 100000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tie_to_outline": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -16125,6 +16133,14 @@
               "min_island_area_nm2"
             ],
             "type": "object"
+          },
+          "pullback_nm": {
+            "maximum": 100000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tie_to_outline": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -25606,6 +25622,27 @@
               "min_island_area_nm2"
             ],
             "type": "object"
+          },
+          "outline_tie": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "pullback_nm": {
+                    "maximum": 100000000,
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "pullback_nm"
+                ],
+                "type": "object"
+              }
+            ]
           },
           "points": {
             "items": {

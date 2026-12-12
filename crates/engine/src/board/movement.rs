@@ -73,6 +73,15 @@ impl MovePlan {
         {
             return Err(invalid("Unlock the affected copper before moving this selection."));
         }
+        if let Some(tied) = view.zones().iter().find(|z| items.zones.contains(&z.id) && z.outline_tie.is_some()) {
+            let outline = view.authored_outline();
+            if outline.is_empty() || !outline.iter().all(|d| items.drawings.contains(&d.id)) {
+                return Err(invalid(format!(
+                    "Zone {} is tied to the Board Outline. Break the outline tie in Properties before moving it independently.",
+                    tied.id
+                )));
+            }
+        }
         Ok(Self { source, target, items, carried, stationary: std::sync::OnceLock::new() })
     }
     /// Translate from the original coordinates, never from a previous preview. Selected tracks
@@ -137,6 +146,7 @@ impl MovePlan {
             a.start = shift(a.start)?;
             a.end = shift(a.end)?;
         }
+        super::plane_zone::sync_tied_zones(&self.source, &mut next)?;
         Ok(Arc::new(next))
     }
     /// Disposable preview of the contact-preserving move (`preserve_contacts`): [`Self::at`]

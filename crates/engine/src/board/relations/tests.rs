@@ -2032,6 +2032,7 @@ fn a_eco_compat_exact_base_command_contracts() {
                     *required = vec![json!("expected_revision"), json!("layer"), json!("points")];
                 } else {
                     assert_eq!(params.remove("not"), Some(json!({"required":["layer","layers"]})));
+                    assert_eq!(props.remove("outline_tie"), Some(board::zones::outline_tie_schema()), "{name}");
                 }
             }
             _ => {}

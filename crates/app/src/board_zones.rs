@@ -129,13 +129,38 @@ pub(super) fn properties(
     let mut changed = net_changed;
     let (layers, layers_changed) = layer_choice(ui, view, zone, &handle);
     changed |= layers_changed;
+    let mut outline_tie_edit: Option<Value> = None;
+    if let Some(tie) = zone.outline_tie {
+        properties::section(ui, "Board Outline tie");
+        ui.label(format!(
+            "Follows Board Outline ({} pullback)",
+            pcbcraft_chrome::units::edit_label(tie.pullback_nm, unit)
+        ));
+        ui.label("Outline pullback");
+        let (next_pullback, _) = crate::board_panels::properties::pullback_length(
+            ui,
+            ("Outline pullback", &format!("{handle}:outline_pullback")),
+            tie.pullback_nm,
+            unit,
+            (revision, false),
+        );
+        if let Some(pullback_nm) = next_pullback {
+            outline_tie_edit = Some(json!({"pullback_nm": pullback_nm}));
+        }
+        if controls::named_button(ui, true, "Break outline tie", format!("{handle}:break_outline_tie")).clicked() {
+            outline_tie_edit = Some(Value::Null);
+        }
+    }
     let mut options = zone.options.clone();
     edit_options(ui, &mut options, &handle, unit, (revision, false));
-    changed |= options != zone.options;
+    changed |= options != zone.options || outline_tie_edit.is_some();
     changed.then(|| {
         let mut params = json!({"zone":zone.id,"layers":layers,"options":options});
         if let Some(choice) = choices.iter().find(|choice| choice.key() == net) {
             params["target"] = json!(choice.target);
+        }
+        if let Some(tie) = outline_tie_edit {
+            params["outline_tie"] = tie;
         }
         (pcbcraft_engine::board::zones::SET_ZONE, params)
     })

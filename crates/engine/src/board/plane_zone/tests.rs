@@ -624,3 +624,327 @@ fn ambiguous_foreign_zone_refuses_both_preview_and_apply() {
     assert_eq!(recovered.plan.existing_zone, Some(exact));
     assert!(!accept(&mut s, args, &recovered).created);
 }
+
+/// Fixture acceptance (#1273): a plane generated with 0.5 mm pullback tied to the Board Outline
+/// regenerates in the same undo step across every outline edit (set_drawing, edit_outline_corners,
+/// move_items, add_drawing, delete_drawing/delete_items, paste) until the tie is broken.
+#[test]
+fn tied_plane_with_pullback_tracks_outline_edits_in_same_undo_step_until_broken() {
+    use crate::{
+        DELETE_DRAWING, EDIT_OUTLINE_CORNERS, SET_DRAWING,
+        board::{
+            clipboard::{BoardSelection, COPY, DELETE, PASTE},
+            movement::MOVE_ITEMS,
+            zones::{OutlineTie, SET_ZONE},
+        },
+    };
+
+    let (mut s, layer, net, _) = fixture();
+    let board = view(&s).target.board;
+    drawing(&mut s, &STOCK, true);
+    let outline_id = view(&s).drawings()[0].id;
+    let options = Options { connection: Connection::Solid, ..Options::default() };
+
+    // Preview is read-only and binds pullback_nm + tie_to_outline in the acceptance digest.
+    let before_create = s.snapshot().unwrap();
+    let mut args = params(&s, layer, options.clone());
+    args["pullback_nm"] = json!(500_000);
+    args["tie_to_outline"] = json!(true);
+    let review = preview(&mut s, &args);
+    assert!(Arc::ptr_eq(&before_create, &s.snapshot().unwrap()));
+    assert_eq!(review.plan.pullback_nm, 500_000);
+    assert!(review.plan.tied_to_outline);
+    assert_eq!(
+        review.plan.points,
+        [
+            Point { x_nm: -4_500_000, y_nm: -4_500_000 },
+            Point { x_nm: 24_500_000, y_nm: -4_500_000 },
+            Point { x_nm: 24_500_000, y_nm: 34_500_000 },
+            Point { x_nm: -4_500_000, y_nm: 34_500_000 },
+        ]
+    );
+    let mut tampered = args.clone();
+    tampered["acceptance"] = json!(review.acceptance);
+    tampered["pullback_nm"] = json!(600_000);
+    assert!(refuses(&mut s, APPLY_PLANE_ZONE, &tampered).to_string().contains("Preview again"));
+    let mut tampered_tie = args.clone();
+    tampered_tie["acceptance"] = json!(review.acceptance);
+    tampered_tie["tie_to_outline"] = json!(false);
+    assert!(refuses(&mut s, APPLY_PLANE_ZONE, &tampered_tie).to_string().contains("Preview again"));
+
+    let created = accept(&mut s, args, &review);
+    assert!(created.created);
+    let zone_id = created.zone;
+    let zone = &view(&s).zones()[0];
+    assert_eq!(zone.outline_tie, Some(OutlineTie { pullback_nm: 500_000 }));
+    assert_eq!(zone.points, review.plan.points);
+
+    // Exact replay with matching pullback and tie_to_outline confirms without editing.
+    let mut replay_args = params(&s, layer, options.clone());
+    replay_args["pullback_nm"] = json!(500_000);
+    replay_args["tie_to_outline"] = json!(true);
+    let replay = preview(&mut s, &replay_args);
+    assert_eq!(replay.plan.existing_zone, Some(zone_id));
+    assert!(!accept(&mut s, replay_args, &replay).created);
+
+    // Direct outline/hole edits and independent moves are refused while tied.
+    let custom_points = STOCK.map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    assert!(refuses(&mut s, SET_ZONE, &json!({"board":board,"expected_revision":s.revision(),"zone":zone_id,"points":custom_points}))
+        .to_string()
+        .contains("Break the outline tie"));
+    assert!(refuses(
+        &mut s,
+        MOVE_ITEMS,
+        &json!({"board":board,"expected_revision":s.revision(),"items":{"zones":[zone_id]},"dx_nm":1_000_000,"dy_nm":0})
+    )
+    .to_string()
+    .contains("Break the outline tie"));
+
+    // 1. Moving the right outline edge by +2 mm via pcb.set_drawing moves the tied plane edge
+    // by exact +2 mm in the same undo step.
+    let before_expand = encode_documents(s.snapshot().unwrap()).unwrap();
+    let rev = s.revision();
+    let undo_len = s.undo.len();
+    let expanded = STOCK.map(|[x_nm, y_nm]| Point { x_nm: if x_nm == 25_000_000 { 27_000_000 } else { x_nm }, y_nm });
+    s.apply(SET_DRAWING, &json!({"board":board,"expected_revision":rev,"drawing":outline_id,"points":expanded,"closed":true})).unwrap();
+    assert_eq!(s.revision(), rev + 1);
+    assert_eq!(s.undo.len(), undo_len + 1);
+    let moved_plane = [
+        Point { x_nm: -4_500_000, y_nm: -4_500_000 },
+        Point { x_nm: 26_500_000, y_nm: -4_500_000 },
+        Point { x_nm: 26_500_000, y_nm: 34_500_000 },
+        Point { x_nm: -4_500_000, y_nm: 34_500_000 },
+    ];
+    assert_eq!(view(&s).zones()[0].points, moved_plane);
+    let after_expand = encode_documents(s.snapshot().unwrap()).unwrap();
+    // Single undo/redo restores both outline and tied plane together.
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before_expand);
+    assert_eq!(view(&s).zones()[0].points, review.plan.points);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after_expand);
+    assert_eq!(view(&s).zones()[0].points, moved_plane);
+
+    // 2. Moving the Board Outline via pcb.move_items updates the tied plane in the same undo step.
+    let rev = s.revision();
+    s.apply(
+        MOVE_ITEMS,
+        &json!({"board":board,"expected_revision":rev,"items":{"drawings":[outline_id]},"dx_nm":1_000_000,"dy_nm":2_000_000}),
+    )
+    .unwrap();
+    assert_eq!(s.revision(), rev + 1);
+    let shifted_plane: Vec<Point> = moved_plane.iter().map(|p| Point { x_nm: p.x_nm + 1_000_000, y_nm: p.y_nm + 2_000_000 }).collect();
+    assert_eq!(view(&s).zones()[0].points, shifted_plane);
+    // Moving outline + tied zone together also succeeds cleanly.
+    s.apply(
+        MOVE_ITEMS,
+        &json!({"board":board,"expected_revision":s.revision(),"items":{"drawings":[outline_id],"zones":[zone_id]},"dx_nm":-1_000_000,"dy_nm":-2_000_000}),
+    )
+    .unwrap();
+    assert_eq!(view(&s).zones()[0].points, moved_plane);
+
+    // 3. Chamfering Board Outline corners updates the tied plane in the same undo step; dry_run is read-only.
+    let before_chamfer = s.snapshot().unwrap();
+    let chamfer_preview = s
+        .execute(
+            EDIT_OUTLINE_CORNERS,
+            &json!({"board":board,"expected_revision":s.revision(),"drawing":outline_id,"style":"chamfer","size_nm":2_000_000,"corners":[0],"dry_run":true}),
+        )
+        .unwrap();
+    assert_eq!(chamfer_preview["outline_corners"]["changed"], true);
+    assert!(Arc::ptr_eq(&before_chamfer, &s.snapshot().unwrap()));
+    let rev = s.revision();
+    s.execute(
+        EDIT_OUTLINE_CORNERS,
+        &json!({"board":board,"expected_revision":rev,"drawing":outline_id,"style":"chamfer","size_nm":2_000_000,"corners":[0],"dry_run":false}),
+    )
+    .unwrap();
+    assert_eq!(s.revision(), rev + 1);
+    assert_eq!(view(&s).zones()[0].points.len(), 5);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(view(&s).zones()[0].points, moved_plane);
+
+    // 4. Adding a closed cutout inside the board keeps the tied plane valid; adding an open path refuses.
+    drawing(&mut s, &CUTOUT, true);
+    assert_eq!(view(&s).zones()[0].points, moved_plane);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    let outline_layer = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let open_pts: Vec<_> = CUTOUT[..3].iter().map(|&[x_nm, y_nm]| Point { x_nm, y_nm }).collect();
+    assert!(refuses(&mut s, ADD_DRAWING, &json!({"board":board,"expected_revision":s.revision(),"layer":outline_layer,"points":open_pts,"closed":false}))
+        .to_string()
+        .contains("open paths"));
+
+    // 5. Deleting the Board Outline alone refuses while the tied zone exists; deleting both together succeeds.
+    assert!(refuses(&mut s, DELETE_DRAWING, &json!({"board":board,"expected_revision":s.revision(),"drawing":outline_id}))
+        .to_string()
+        .contains("closed Board Outline"));
+    assert!(refuses(
+        &mut s,
+        DELETE,
+        &json!({"board":board,"expected_revision":s.revision(),"items":{"drawings":[outline_id]}})
+    )
+    .to_string()
+    .contains("closed Board Outline"));
+    let before_del = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.apply(
+        DELETE,
+        &json!({"board":board,"expected_revision":s.revision(),"items":BoardSelection{drawings:[outline_id].into(),zones:[zone_id].into(),..Default::default()}}),
+    )
+    .unwrap();
+    assert!(view(&s).zones().is_empty());
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before_del);
+
+    // 6. Pasting a second separate Board Outline exterior refuses atomically.
+    let copied = s
+        .execute(COPY, &json!({"board":board,"expected_revision":s.revision(),"items":{"drawings":[outline_id]}}))
+        .unwrap();
+    assert!(refuses(
+        &mut s,
+        PASTE,
+        &json!({"board":board,"expected_revision":s.revision(),"text":copied["clipboard"]["text"],"x_nm":60_000_000,"y_nm":0})
+    )
+    .to_string()
+    .contains("multiple separate exteriors"));
+
+    // 7. Updating pullback via pcb.set_zone regenerates the tied plane in one undo step.
+    s.apply(SET_ZONE, &json!({"board":board,"expected_revision":s.revision(),"zone":zone_id,"outline_tie":{"pullback_nm":1_000_000}})).unwrap();
+    assert_eq!(view(&s).zones()[0].outline_tie, Some(OutlineTie { pullback_nm: 1_000_000 }));
+    assert_eq!(
+        view(&s).zones()[0].points,
+        [
+            Point { x_nm: -4_000_000, y_nm: -4_000_000 },
+            Point { x_nm: 26_000_000, y_nm: -4_000_000 },
+            Point { x_nm: 26_000_000, y_nm: 34_000_000 },
+            Point { x_nm: -4_000_000, y_nm: 34_000_000 },
+        ]
+    );
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(view(&s).zones()[0].outline_tie, Some(OutlineTie { pullback_nm: 500_000 }));
+    assert_eq!(view(&s).zones()[0].points, moved_plane);
+
+    // 8. Breaking the tie is one undo step; subsequent outline edits leave the plane unchanged.
+    let rev = s.revision();
+    s.apply(SET_ZONE, &json!({"board":board,"expected_revision":rev,"zone":zone_id,"outline_tie":null})).unwrap();
+    assert_eq!(s.revision(), rev + 1);
+    assert_eq!(view(&s).zones()[0].outline_tie, None);
+    assert_eq!(view(&s).zones()[0].points, moved_plane);
+    let wider = STOCK.map(|[x_nm, y_nm]| Point { x_nm: if x_nm == 25_000_000 { 29_000_000 } else { x_nm }, y_nm });
+    s.apply(SET_DRAWING, &json!({"board":board,"expected_revision":s.revision(),"drawing":outline_id,"points":wider,"closed":true})).unwrap();
+    assert_eq!(view(&s).zones()[0].points, moved_plane, "untied plane stays fixed after outline edit");
+    // Direct points edit now succeeds on the untied zone.
+    let custom = [[0, 0], [10_000_000, 0], [10_000_000, 10_000_000], [0, 10_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    s.apply(SET_ZONE, &json!({"board":board,"expected_revision":s.revision(),"zone":zone_id,"points":custom})).unwrap();
+    assert_eq!(view(&s).zones()[0].points, custom);
+    assert_eq!(view(&s).zones()[0].net, net);
+}
+
+/// Outline-tied planes persist under board format 88 (`TIED_PLANE_BOARD_FORMAT`), keeping untied
+/// boards byte-identical on earlier formats, refusing `outline_tie` in formats < 88, refusing
+/// format 88 without any tied zone, refusing format 89 as newer, and reverting format when broken.
+#[test]
+fn tied_plane_persists_in_board_format_88_and_reverts_when_broken() {
+    use crate::board::zones::SET_ZONE;
+    use crate::persistence::{TIED_PLANE_BOARD_FORMAT, test_board_path};
+
+    let (mut s, layer, _, _) = fixture();
+    let board = view(&s).target.board;
+    drawing(&mut s, &STOCK, true);
+    let untied_docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = test_board_path(&untied_docs);
+    let format_of = |docs: &crate::persistence::Documents| -> String {
+        serde_json::from_slice::<Value>(&docs[&path]).unwrap()["format"].as_str().unwrap().to_owned()
+    };
+    let baseline_format = format_of(&untied_docs);
+    assert_ne!(baseline_format, TIED_PLANE_BOARD_FORMAT);
+
+    // Create a tied plane -> saves as pcbcraft-board/88.
+    let mut args = params(&s, layer, Options { connection: Connection::Solid, ..Options::default() });
+    args["pullback_nm"] = json!(500_000);
+    args["tie_to_outline"] = json!(true);
+    let review = preview(&mut s, &args);
+    let zone_id = accept(&mut s, args, &review).zone;
+    let tied_docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(format_of(&tied_docs), TIED_PLANE_BOARD_FORMAT);
+    assert_eq!(s.project().unwrap().board_write_format(), TIED_PLANE_BOARD_FORMAT);
+    let reopened = decode_documents(&tied_docs).unwrap();
+    assert_eq!(encode_documents(reopened).unwrap(), tied_docs);
+
+    // Format 87 refuses outline_tie; format 88 without a tied zone is refused; format 89 is newer.
+    let relabel = |docs: &crate::persistence::Documents, from: &str, to: &str| {
+        let mut copy = docs.clone();
+        let text = String::from_utf8(copy[&path].clone()).unwrap().replacen(from, to, 1);
+        copy.insert(path.clone(), text.into_bytes());
+        decode_documents(&copy).map(drop).unwrap_err()
+    };
+    assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/87").contains("outline_tie requires board format pcbcraft-board/88"));
+    assert!(relabel(&untied_docs, &baseline_format, TIED_PLANE_BOARD_FORMAT).contains("format 88 requires a zone tied to the Board Outline"));
+    assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/89")
+        .contains("saved by a newer PCBCraft in format pcbcraft-board/89; this version reads formats up to pcbcraft-board/88"));
+
+    // Breaking the tie reverts the board format away from 88.
+    s.apply(SET_ZONE, &json!({"board":board,"expected_revision":s.revision(),"zone":zone_id,"outline_tie":null})).unwrap();
+    let broken_docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(format_of(&broken_docs), baseline_format);
+    assert_eq!(encode_documents(decode_documents(&broken_docs).unwrap()).unwrap(), broken_docs);
+}
+
+/// Pullback inset handles L-shaped concave outlines, collapsed short edges via planar fallback,
+/// and refuses collapsing or splitting pullbacks atomically (including during outline edits).
+#[test]
+fn pullback_inset_handles_concave_collapsed_edge_and_refusals() {
+    use crate::SET_DRAWING;
+
+    let (mut s, layer, _, _) = fixture();
+    let board = view(&s).target.board;
+    // L-shaped concave Board Outline (20 x 20 mm with 10 x 10 mm notch).
+    let l_shape = [
+        [0, 0],
+        [20_000_000, 0],
+        [20_000_000, 10_000_000],
+        [10_000_000, 10_000_000],
+        [10_000_000, 20_000_000],
+        [0, 20_000_000],
+    ];
+    drawing(&mut s, &l_shape, true);
+    let outline_id = view(&s).drawings()[0].id;
+
+    // Pullback 1 mm on L-shape preserves exact 6 straight vertices.
+    let mut args = params(&s, layer, Options::default());
+    args["pullback_nm"] = json!(1_000_000);
+    args["tie_to_outline"] = json!(true);
+    let review = preview(&mut s, &args);
+    assert_eq!(
+        review.plan.points,
+        [
+            Point { x_nm: 1_000_000, y_nm: 1_000_000 },
+            Point { x_nm: 19_000_000, y_nm: 1_000_000 },
+            Point { x_nm: 19_000_000, y_nm: 9_000_000 },
+            Point { x_nm: 9_000_000, y_nm: 9_000_000 },
+            Point { x_nm: 9_000_000, y_nm: 19_000_000 },
+            Point { x_nm: 1_000_000, y_nm: 19_000_000 },
+        ]
+    );
+    accept(&mut s, args, &review);
+
+    // Shrinking the outline so the 1 mm pullback collapses a leg refuses atomically.
+    let thin = [[0, 0], [1_500_000, 0], [1_500_000, 10_000_000], [0, 10_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let error = refuses(&mut s, SET_DRAWING, &json!({"board":board,"expected_revision":s.revision(),"drawing":outline_id,"points":thin,"closed":true}));
+    assert!(error.to_string().contains("Pullback"), "{error}");
+
+    // A short 0.5 mm chamfer on a 20x20 mm square collapses under 1 mm pullback -> planar fallback
+    // cleanly produces a valid 4-corner inset rectangle without failing.
+    let tiny_chamfer = [
+        [500_000, 0],
+        [20_000_000, 0],
+        [20_000_000, 20_000_000],
+        [0, 20_000_000],
+        [0, 500_000],
+    ]
+    .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    s.apply(SET_DRAWING, &json!({"board":board,"expected_revision":s.revision(),"drawing":outline_id,"points":tiny_chamfer,"closed":true}))
+        .unwrap();
+    let zone = &view(&s).zones()[0];
+    assert!(zone.points.len() >= 4);
+    assert!(zones::validate_outline(&zone.points).is_ok());
+}
