@@ -444,13 +444,7 @@ impl TableLoadError {
     }
 
     /// Construct a row-level error naming the table, zero-based input row index, and optional `row_ref`.
-    pub(crate) fn row_err(
-        kind: TableLoadErrorKind,
-        table: TableKind,
-        row_index: usize,
-        row_ref: Option<String>,
-        message: impl Into<String>,
-    ) -> Self {
+    pub(crate) fn row_err(kind: TableLoadErrorKind, table: TableKind, row_index: usize, row_ref: Option<String>, message: impl Into<String>) -> Self {
         Self { kind, table: Some(table), row_index: Some(row_index), row_ref, message: message.into() }
     }
 }

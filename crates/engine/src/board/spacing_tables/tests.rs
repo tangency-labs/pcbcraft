@@ -418,11 +418,7 @@ fn bounds_and_provenance_corruption_name_offending_row() {
 #[test]
 fn duplicate_logical_keys_are_refused_with_input_row_index() {
     let mut set = synthetic_table_set();
-    set.altitude_factors.push(AltitudeFactorRow {
-        altitude_m: 2_750,
-        factor_ppm: 1_199_000,
-        provenance: prov("S.A2", "SYN-AF-DUP"),
-    });
+    set.altitude_factors.push(AltitudeFactorRow { altitude_m: 2_750, factor_ppm: 1_199_000, provenance: prov("S.A2", "SYN-AF-DUP") });
     let err = LoadedSpacingTableSet::from_table_set(set).unwrap_err();
     assert_eq!(err.kind, TableLoadErrorKind::CorruptedRow);
     assert_eq!(err.table, Some(TableKind::AltitudeFactors));

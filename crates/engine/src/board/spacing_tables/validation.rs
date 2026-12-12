@@ -69,8 +69,7 @@ pub(super) fn load_bytes(bytes: &[u8]) -> Result<LoadedSpacingTableSet, TableLoa
     }
     let text = std::str::from_utf8(bytes)
         .map_err(|error| TableLoadError::top(TableLoadErrorKind::Syntax, format!("spacing table is not valid UTF-8: {error}")))?;
-    let envelope: RawEnvelope<'_> =
-        serde_json::from_str(text).map_err(|error| TableLoadError::top(TableLoadErrorKind::Syntax, error.to_string()))?;
+    let envelope: RawEnvelope<'_> = serde_json::from_str(text).map_err(|error| TableLoadError::top(TableLoadErrorKind::Syntax, error.to_string()))?;
     validate_format(&envelope.format)?;
     let metadata: TableMetadata = serde_json::from_str(envelope.metadata.get())
         .map_err(|error| TableLoadError::top(TableLoadErrorKind::Syntax, format!("invalid spacing table metadata: {error}")))?;
@@ -101,10 +100,7 @@ pub(super) fn validate_and_finalize(table_set: SpacingTableSet) -> Result<Loaded
         && table_set.steady_state_clearance.is_empty()
         && table_set.altitude_factors.is_empty()
     {
-        return Err(TableLoadError::top(
-            TableLoadErrorKind::EmptyTableSet,
-            "spacing table set contains no rows in any table family",
-        ));
+        return Err(TableLoadError::top(TableLoadErrorKind::EmptyTableSet, "spacing table set contains no rows in any table family"));
     }
 
     let canonical = SpacingTableSet {
@@ -118,8 +114,7 @@ pub(super) fn validate_and_finalize(table_set: SpacingTableSet) -> Result<Loaded
         altitude_factors: validate_altitude_factors(table_set.altitude_factors)?,
     };
 
-    let canonical_json =
-        serde_json::to_vec(&canonical).map_err(|error| TableLoadError::top(TableLoadErrorKind::Syntax, error.to_string()))?;
+    let canonical_json = serde_json::to_vec(&canonical).map_err(|error| TableLoadError::top(TableLoadErrorKind::Syntax, error.to_string()))?;
     if canonical_json.len() > MAX_TABLE_BYTES {
         return Err(TableLoadError::top(
             TableLoadErrorKind::SizeLimitExceeded,
@@ -449,10 +444,7 @@ fn validate_rationalised_voltages(rows: Vec<RationalisedVoltageRow>) -> Result<V
                 table,
                 index,
                 row_ref,
-                format!(
-                    "rationalised_line_to_earth_v must be from 1 to rationalised_line_to_line_v ({} V)",
-                    row.rationalised_line_to_line_v
-                ),
+                format!("rationalised_line_to_earth_v must be from 1 to rationalised_line_to_line_v ({} V)", row.rationalised_line_to_line_v),
             ));
         }
         indexed.push(IndexedRow { index, row });
