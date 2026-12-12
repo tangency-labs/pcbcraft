@@ -260,9 +260,8 @@ fn captured_fabrication_run_identifies_content_across_openings() {
     let captured_date = "%TF.CreationDate,1970-01-01T00:00:01Z*%\n";
     let reopened_date = "%TF.CreationDate,1970-01-01T00:05:01Z*%\n";
     let ordinary_fill = view(&authored).capture_zone_fill();
-    let ordinary_recipe = view(&authored)
-        .fabrication_selection(Selection::recipe(&authored.project().unwrap().output_recipes()[0], "", &ordinary_fill))
-        .unwrap();
+    let ordinary_recipe =
+        view(&authored).fabrication_selection(Selection::recipe(&authored.project().unwrap().output_recipes()[0], "", &ordinary_fill)).unwrap();
     let capture_header = format!("{captured_date}{project_id}");
     assert_eq!(before.files().len(), layers.len() + 1);
     assert_eq!(before.files().len(), reopened_run.files().len());
@@ -319,9 +318,8 @@ fn captured_drill_only_recipe_accepts_a_native_uuid_without_gerber_support() {
     assert_eq!(drill.project_guid(), id);
     let generated = drill.generate().unwrap();
     let expected_fill = view(&reopened).capture_zone_fill();
-    let expected = view(&reopened)
-        .fabrication_selection(Selection::recipe(&reopened.project().unwrap().output_recipes()[0], "", &expected_fill))
-        .unwrap();
+    let expected =
+        view(&reopened).fabrication_selection(Selection::recipe(&reopened.project().unwrap().output_recipes()[0], "", &expected_fill)).unwrap();
     assert_eq!(generated.files(), expected.files.as_slice());
     assert_eq!(generated.files().len(), 1);
     assert!(generated.files()[0].name.ends_with("-PTH.drl"));
