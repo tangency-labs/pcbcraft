@@ -48,7 +48,29 @@ fn painted_segment_color(h: &Harness<'_, PcbApp>, a: egui::Pos2, b: egui::Pos2) 
     })
 }
 
-/// The hatched-preview preference defaults to off, is searchable in Preferences → Appearance
+fn filled_polygons_in(h: &Harness<'_, PcbApp>, region: egui::Rect, fill: egui::Color32) -> usize {
+    h.output()
+        .shapes
+        .iter()
+        .filter(|shape| match &shape.shape {
+            egui::Shape::Path(path) if path.closed && path.points.len() >= 4 && path.fill == fill => {
+                region.contains(egui::Rect::from_points(&path.points).center())
+            }
+            _ => false,
+        })
+        .count()
+}
+
+fn has_solid_path_segment_in(h: &Harness<'_, PcbApp>, region: egui::Rect, color: egui::Color32) -> bool {
+    h.output().shapes.iter().any(|shape| match &shape.shape {
+        egui::Shape::Path(path) if !path.closed && path.stroke.color == egui::epaint::ColorMode::Solid(color) => {
+            path.points.windows(2).any(|pair| region.contains(pair[0].lerp(pair[1], 0.5)))
+        }
+        _ => false,
+    })
+}
+
+/// The hatched-preview preference defaults to off, is searchable from any Preferences page
 /// by all documented keywords, toggles via the checkbox, and persists through `eframe::Storage`.
 #[test]
 fn preference_defaults_off_persists_in_storage_and_is_searchable_in_appearance() {
@@ -56,14 +78,24 @@ fn preference_defaults_off_persists_in_storage_and_is_searchable_in_appearance()
     assert!(!h.state().preferences.hatch_unconfirmed_previews, "must default to off");
 
     click(&mut h, "Preferences");
-    // Search "hatch" last so the checkbox row sits alone at the top of the scroll area when clicked.
-    for keyword in ["appearance", "preview", "placed", "routing", "drawing", "hatch"] {
+    // Leave Appearance first so search genuinely finds the Appearance row across pages.
+    click(&mut h, "Navigation");
+    let search_for = |h: &mut Harness<'_, PcbApp>, query: &str| {
         h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search settings").click();
         h.run();
         h.key_press_modifiers(Modifiers::COMMAND, Key::A);
-        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search settings").type_text(keyword);
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search settings").type_text(query);
         h.run();
         h.run();
+    };
+    search_for(&mut h, "scroll");
+    assert!(
+        h.query_by_role_and_label(egui::accesskit::Role::CheckBox, "Distinguish unconfirmed previews (hatched)").is_none(),
+        "unrelated search must filter out the hatched-preview preference"
+    );
+    // Search "hatch" last so the checkbox row sits alone at the top of the scroll area when clicked.
+    for keyword in ["appearance", "preview", "placed", "routing", "drawing", "hatch"] {
+        search_for(&mut h, keyword);
         assert!(
             h.query_by_role_and_label(egui::accesskit::Role::CheckBox, "Distinguish unconfirmed previews (hatched)").is_some(),
             "keyword {keyword:?} should find the hatched-preview preference"
@@ -80,6 +112,50 @@ fn preference_defaults_off_persists_in_storage_and_is_searchable_in_appearance()
     let raw = eframe::Storage::get_string(&storage, PREFERENCES_KEY).expect("preferences saved to storage");
     let restored = crate::preferences::Preferences::parse(&raw);
     assert!(restored.hatch_unconfirmed_previews, "saved preference must persist across save/load");
+}
+
+/// Clicking "Restore page defaults" in the Preferences → Appearance footer resets the
+/// hatched-preview preference back OFF without affecting or being affected by other pages.
+#[test]
+fn preferences_restore_page_defaults_turns_hatched_previews_off() {
+    let mut h = harness();
+    assert!(!h.state().preferences.hatch_unconfirmed_previews);
+
+    click(&mut h, "Preferences");
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Distinguish unconfirmed previews (hatched)").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Distinguish unconfirmed previews (hatched)").click();
+    h.run();
+    assert!(h.state().preferences.hatch_unconfirmed_previews);
+    click(&mut h, "Apply");
+    assert!(h.state().preferences.hatch_unconfirmed_previews);
+
+    // Restoring another page leaves Appearance's hatched-preview preference enabled.
+    click(&mut h, "Navigation");
+    click(&mut h, "Restore page defaults");
+    assert!(h.state().preferences.hatch_unconfirmed_previews, "restoring Navigation must not reset Appearance");
+
+    // Returning to Appearance and clicking "Restore page defaults" turns it back OFF.
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Appearance").click();
+    h.run();
+    assert!(!h.get_by_label("Restore page defaults").accesskit_node().is_disabled());
+    click(&mut h, "Restore page defaults");
+    assert!(!h.state().preferences.hatch_unconfirmed_previews, "Restore page defaults on Appearance must turn hatched previews back off");
+
+    // Cancel reverts to the Applied state (ON); reopening on Appearance and restoring + OK keeps it OFF.
+    click(&mut h, "Cancel");
+    assert!(h.state().preferences.hatch_unconfirmed_previews);
+
+    click(&mut h, "Preferences");
+    click(&mut h, "Restore page defaults");
+    assert!(!h.state().preferences.hatch_unconfirmed_previews);
+    click(&mut h, "OK");
+    assert!(!h.state().preferences.hatch_unconfirmed_previews);
+
+    let mut storage = MemoryStorage::default();
+    eframe::App::save(h.state_mut(), &mut storage);
+    let raw = eframe::Storage::get_string(&storage, PREFERENCES_KEY).expect("preferences saved to storage");
+    assert!(!crate::preferences::Preferences::parse(&raw).hatch_unconfirmed_previews);
 }
 
 fn routable_board<'a>() -> Harness<'a, PcbApp> {
@@ -418,6 +494,10 @@ fn schematic_wire_and_symbol_placement_preview_hatch_only_unconfirmed_when_enabl
 
     h.state_mut().preferences.hatch_unconfirmed_previews = true;
     h.run();
+    assert!(
+        has_solid_path_segment_in(&h, fixed_interior, pcbcraft_chrome::Tokens::drawing().schematic_wire),
+        "ON: fixed schematic wire segment paints solid in wire color"
+    );
     assert_eq!(hatch_strokes_in(&h, fixed_interior, None), 0, "ON: fixed schematic wire segment stays solid");
     assert!(hatch_strokes_in(&h, tail_interior, None) >= 2, "ON: unconfirmed schematic wire tail renders hatched");
     assert_eq!(hatch_strokes_in(&h, placed_box, None), 0, "ON: already-placed symbol stays solid");
@@ -472,4 +552,152 @@ fn footprint_and_symbol_editor_previews_hatch_when_enabled() {
         assert_eq!(hatch_strokes_in(&h, committed_half, None), 0, "{kind:?} {tool_label} ON: committed primitive must remain solid");
         assert!(hatch_strokes_in(&h, preview_half, None) >= 1, "{kind:?} {tool_label} ON: unconfirmed placement preview must render hatched");
     }
+}
+
+/// Footprint Editor verifies the three preview states: placing a pad keeps placed pads solid
+/// while hatching the pad the next click places; drawing a courtyard outline keeps placed
+/// segments solid, hatches the next-click segment, and dims the trailing closing edge; and
+/// `board::footprint_with_state` renders a pad distinctly across Solid, CommitHatched, and
+/// DeferredDimmed.
+#[test]
+fn footprint_editor_pad_placement_and_trailing_preview_three_states() {
+    use pcbcraft_chrome::board::{self, DEFERRED_PREVIEW_OPACITY, PadContour, PadDrawing, PreviewState};
+    use pcbcraft_chrome::preview_style::HATCH_FILL_OPACITY;
+    use pcbcraft_engine::authoring::Kind;
+
+    let mut h = harness();
+    h.set_size(egui::vec2(1600., 900.));
+    h.run();
+    h.state_mut().new_library_item(Kind::Footprint);
+    h.run();
+    click(&mut h, "Zoom out (Library canvas)");
+    click(&mut h, "Zoom out (Library canvas)");
+
+    let area = h.get_by_label("Library canvas").rect();
+    let copper = board::copper_color(Some(true));
+    let selected_copper = board::copper_emphasis(copper, Some(true));
+    let hatched_fill = copper.gamma_multiply(HATCH_FILL_OPACITY);
+
+    // 1. Place a pad in the Footprint Editor: placed pads stay solid, next-click pad hatches.
+    click(&mut h, "Pad");
+    let first = area.center() + egui::vec2(-180.0, -140.0);
+    let second = area.center() + egui::vec2(180.0, -140.0);
+    same_frame_click(&mut h, first);
+    h.hover_at(second);
+    h.run();
+
+    let initial_pads_box = egui::Rect::from_center_size(area.center(), egui::vec2(260.0, 140.0));
+    let placed_pad_box = egui::Rect::from_center_size(first, egui::vec2(140.0, 140.0));
+    let preview_pad_box = egui::Rect::from_center_size(second, egui::vec2(140.0, 140.0));
+
+    // OFF (default): placed pads and preview pad render solid without hatching.
+    assert!(!h.state().preferences.hatch_unconfirmed_previews);
+    assert!(filled_polygons_in(&h, initial_pads_box, copper) >= 2, "OFF: initial placed pads render solid");
+    assert!(filled_polygons_in(&h, placed_pad_box, selected_copper) >= 1, "OFF: newly placed pad renders solid");
+    assert!(filled_polygons_in(&h, preview_pad_box, selected_copper) >= 1, "OFF: next-click pad preview renders solid");
+    assert_eq!(hatch_strokes_in(&h, preview_pad_box, None), 0, "OFF: pad preview must not hatch");
+
+    // ON: placed pads remain solid while the pad the next click places renders hatched.
+    h.state_mut().preferences.hatch_unconfirmed_previews = true;
+    h.run();
+    assert!(filled_polygons_in(&h, initial_pads_box, copper) >= 2, "ON: initial placed pads remain solid");
+    assert_eq!(hatch_strokes_in(&h, initial_pads_box, None), 0, "ON: initial placed pads must not hatch");
+    assert!(filled_polygons_in(&h, placed_pad_box, selected_copper) >= 1, "ON: newly placed pad remains solid");
+    assert_eq!(hatch_strokes_in(&h, placed_pad_box, None), 0, "ON: newly placed pad must not hatch");
+    assert!(hatch_strokes_in(&h, preview_pad_box, Some(copper)) >= 1, "ON: next-click pad preview must render hatched");
+    assert!(filled_polygons_in(&h, preview_pad_box, hatched_fill) >= 1, "ON: hatched pad preview uses translucent fill");
+    assert_eq!(filled_polygons_in(&h, preview_pad_box, copper), 0, "ON: hatched pad preview must not paint opaque copper");
+    assert_eq!(filled_polygons_in(&h, preview_pad_box, selected_copper), 0, "ON: hatched pad preview must not paint opaque emphasis copper");
+
+    // 2. Trailing preview in the Footprint Editor (Courtyard draw closing edge): fixed segment
+    // solid, next-click segment hatched, trailing closing edge dimmed at DEFERRED_PREVIEW_OPACITY.
+    h.key_press(Key::Escape);
+    h.run();
+    h.hover_at(area.center());
+    h.run();
+    h.key_press(Key::C);
+    h.run();
+    let p0 = area.center() + egui::vec2(-220.0, -200.0);
+    let p1 = area.center() + egui::vec2(220.0, -200.0);
+    let p2 = area.center() + egui::vec2(220.0, -60.0);
+    same_frame_click(&mut h, p0);
+    same_frame_click(&mut h, p1);
+    h.hover_at(p2);
+    h.run();
+
+    let cy = pcbcraft_chrome::canvas_scheme::active().courtyard.front;
+    let dim_cy = cy.gamma_multiply(DEFERRED_PREVIEW_OPACITY);
+    let legacy_closing_cy = cy.gamma_multiply(0.55);
+    let fixed_edge_box = egui::Rect::from_center_size(p0.lerp(p1, 0.5), egui::vec2(300.0, 40.0));
+    let active_edge_box = egui::Rect::from_center_size(p1.lerp(p2, 0.5), egui::vec2(40.0, 90.0));
+    let closing_edge_box = egui::Rect::from_center_size(p2.lerp(p0, 0.5), egui::vec2(300.0, 50.0));
+    let has_line_in = |h: &Harness<'_, PcbApp>, region: egui::Rect, color: egui::Color32| {
+        h.output().shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::LineSegment { points, stroke } => stroke.color == color && region.contains(points[0].lerp(points[1], 0.5)),
+            _ => false,
+        })
+    };
+
+    assert!(has_solid_path_segment_in(&h, fixed_edge_box, cy), "ON: placed courtyard segment stays solid");
+    assert_eq!(hatch_strokes_in(&h, fixed_edge_box, Some(cy)), 0, "ON: placed courtyard segment must not hatch");
+    assert!(hatch_strokes_in(&h, active_edge_box, Some(cy)) >= 2, "ON: next-click courtyard segment renders hatched");
+    assert!(has_line_in(&h, closing_edge_box, dim_cy), "ON: trailing courtyard closing edge renders dimmed");
+    assert_eq!(hatch_strokes_in(&h, closing_edge_box, Some(cy)), 0, "ON: dimmed trailing closing edge must not hatch");
+
+    h.state_mut().preferences.hatch_unconfirmed_previews = false;
+    h.run();
+    assert_eq!(hatch_strokes_in(&h, active_edge_box, Some(cy)), 0, "OFF: courtyard preview must not hatch");
+    assert!(has_line_in(&h, closing_edge_box, legacy_closing_cy), "OFF: closing edge keeps legacy opacity");
+
+    // 3. Shared pad painter supports all three PreviewState variants directly.
+    let ctx = egui::Context::default();
+    pcbcraft_chrome::install(&ctx);
+    let pad = PadDrawing {
+        number: "1".into(),
+        center: egui::pos2(100.0, 100.0),
+        copper: Some([egui::pos2(70.0, 80.0), egui::pos2(130.0, 80.0), egui::pos2(130.0, 120.0), egui::pos2(70.0, 120.0)]),
+        color: Some(copper),
+        contour: PadContour::Rectangle,
+        drill_radius: None,
+        plated_slot: None,
+        through_hole: false,
+        net: None,
+    };
+    let paint_pad = |state: PreviewState| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            board::footprint_with_state(ui.painter(), &[pad.clone()], &[], "", pad.center, copper, false, false, false, egui::Vec2::ZERO, state);
+        });
+        output.textures_delta.clear();
+        let hatches = output
+            .shapes
+            .iter()
+            .filter(|shape| {
+                matches!(&shape.shape, egui::Shape::LineSegment { stroke, .. }
+                    if (stroke.width - HATCH_STROKE_WIDTH).abs() < 0.05 && stroke.color == copper)
+            })
+            .count();
+        let fills: Vec<egui::Color32> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Path(path) if path.closed && path.points.len() >= 4 && path.fill != egui::Color32::TRANSPARENT => Some(path.fill),
+                _ => None,
+            })
+            .collect();
+        (hatches, fills)
+    };
+
+    let (solid_hatches, solid_fills) = paint_pad(PreviewState::Solid);
+    assert_eq!(solid_hatches, 0, "Solid pad must not hatch");
+    assert!(solid_fills.contains(&copper), "Solid pad must paint opaque copper");
+
+    let (commit_hatches, commit_fills) = paint_pad(PreviewState::CommitHatched);
+    assert!(commit_hatches >= 1, "CommitHatched pad must emit hatch strokes");
+    assert!(commit_fills.contains(&hatched_fill), "CommitHatched pad must use translucent hatch fill");
+    assert!(!commit_fills.contains(&copper), "CommitHatched pad must not paint opaque copper");
+
+    let (dimmed_hatches, dimmed_fills) = paint_pad(PreviewState::DeferredDimmed);
+    assert_eq!(dimmed_hatches, 0, "DeferredDimmed pad must not hatch");
+    assert!(dimmed_fills.contains(&copper.gamma_multiply(DEFERRED_PREVIEW_OPACITY)), "DeferredDimmed pad must paint dimmed copper");
+    assert!(!dimmed_fills.contains(&copper), "DeferredDimmed pad must not paint opaque copper");
 }
