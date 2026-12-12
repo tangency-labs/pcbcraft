@@ -1946,9 +1946,16 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             board::fabrication::EXPORT_FABRICATION => {
                 assert!(props.remove("recipe").is_some());
+                let cfg = props["configuration"]["oneOf"][1]["properties"].as_object_mut().unwrap();
+                assert_eq!(cfg.remove("placement_columns"), Some(board::assembly::placement_columns_schema()));
                 let params = now["params"].as_object_mut().unwrap();
                 assert_eq!(params.remove("if"), Some(json!({"required": ["recipe"]})));
                 assert_eq!(params.remove("then"), Some(json!({"properties": {"configuration": {"type": "null"}}})));
+            }
+            // Optional placement column layout on saved output recipes (#1272).
+            board::output_recipe::SET_OUTPUT_RECIPE => {
+                let content = props["content"]["oneOf"][1]["properties"].as_object_mut().unwrap();
+                assert_eq!(content.remove("placement_columns"), Some(board::assembly::placement_columns_schema()));
             }
             // Optional solder mask entries added to the shared stackup schema (#907). Reference
             // intent ships as optional ECO inputs on the two setup commands.

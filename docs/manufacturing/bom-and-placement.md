@@ -10,13 +10,16 @@ the project has a board.
 | **Rows** | **Per part** (one row per physical part) or **Grouped** (equal fitted parts share a row with their quantity) |
 | Column headers | Sort the rows, as in the component fields table; sorting never changes the files |
 | **Format** and **Export file** | Save the table as CSV, TSV, Excel (XLSX) or HTML |
+| **Recipe** | **None (default / custom)**, or a saved output recipe for the board supplying its placement columns, origin, file stem and adopted profile; shown when the project has a board |
 | **Profile** | **None (generic rows)**, or an [assembly profile](#assembly-profiles) the board adopts, for the placement file; shown when the project has a board |
+| **Placement columns** and **Placement preview** | Toggle, reorder and retitle placement CSV columns (with **Reset columns** and **Save to recipe**), with a live monospace preview of the header and first 5 placed parts rendered by the exact placement CSV serializer |
 | **Export assembly ZIP** | Save the BOM and placement ZIP of the chosen build; needs a board |
 
 Every column keeps room for its heading, so the table fits the dialog by shortening
 long cells (hover shows the full text). Closed and opened again in the same session,
-the table keeps its build, rows, format, profile and sort; a build whose variant was
-deleted goes back to Base, and a profile the board no longer adopts goes back to None.
+the table keeps its build, rows, format, recipe, profile, placement columns and sort;
+a build whose variant was deleted goes back to Base, a deleted recipe goes back to
+None, and a profile the board no longer adopts goes back to None.
 
 **Export file** suggests `<project>-BOM.<format>` (`<project>-BOM_Grouped.<format>`
 when grouped, with `-<variant>` after the project name for a variant). In file names
@@ -88,15 +91,21 @@ fields, and `Quantity`. Parts share a row only when all those cells are equal, s
 two parts with the same value but different MPNs are two rows. `References` lists
 the parts of the row separated by commas.
 
-The placement file has `Reference`, `Value`, `Footprint`, `X (mm)`, `Y (mm)`,
-`Rotation (deg)`, `Side` (`top` or `bottom`) and `Component ID`. Coordinates use the
+The placement file defaults to `Reference`, `Value`, `Footprint`, `X (mm)`, `Y (mm)`,
+`Rotation (deg)`, `Side` (`top` or `bottom`) and `Component ID`. A saved output recipe
+(or `placement_columns` in `pcb.export_assembly`) can select any nonempty subset of those
+fields (`reference`, `value`, `footprint`, `x_mm`, `y_mm`, `rotation_deg`, `side`,
+`component_id`) in any order, each with an optional custom header `title` (1–64 trimmed,
+non-control characters; written CSV headers must be distinct). For example, a JLC recipe
+can select `reference` (`Designator`), `x_mm` (`Mid X`), `y_mm` (`Mid Y`), `side`
+(`Layer`) and `rotation_deg` (`Rotation`). Coordinates use the
 [placement output conventions](../libraries/footprint-schema.md#placement-output-conventions):
 the footprint origin measured from the board's
-[placement origin](../automation/board-commands.md#placement-origin), X right and
-Y up, in millimeters with four decimals. Bottom-side rows are read from the top
-(`viewed_from_top`): X is not mirrored and the rotation is the board rotation,
-counterclockwise. These are the generic rows; an [assembly profile](#assembly-profiles)
-changes them only when the export names it.
+[placement origin](../automation/board-commands.md#placement-origin) (or the recipe's
+`origin` when set), X right and Y up, in millimeters with four decimals. Bottom-side rows
+are read from the top (`viewed_from_top`): X is not mirrored and the rotation is the board
+rotation, counterclockwise. These are the generic rows; an
+[assembly profile](#assembly-profiles) changes them only when the export or recipe names it.
 
 ## Assembly profiles
 
@@ -184,19 +193,29 @@ suggested `name`, its `encoding` (`utf-8`, or `base64` for `xlsx`) and its
 `contents`. The caller writes the file. Neither needs a board; both are read
 commands, so read-only sessions may run them and `inspect: false` keeps the result.
 
-`pcb.export_assembly` takes an optional `board` and an optional `variant`, the
-variant ID; absent or `null` exports Base. An unknown variant is refused as
-`invalid_params`, and a variant with choices for deleted parts as unavailable,
-naming them. The optional `assembly_profile` is the UUID of a profile the board adopts;
-the placement file then applies [that profile](#assembly-profiles), and a profile the
-board has not adopted is refused as `invalid_params`. The BOM table's **Profile**
-publishes `dialog:bom:profile` and one `dialog:bom:profile:<UUID>` choice per adopted
-profile for live UI automation. `execute` returns
-`assembly.files` (each with `name` and `contents`), `assembly.origin` (the
-placement origin used, as in
-[fabrication through MCP](fabrication-mcp.md#generate-fabrication-files)) and
-`assembly.manifest`, the records of the ZIP's `manifest.json`. It is a read command:
-read-only sessions may run it, and `inspect: false` keeps the result.
+`pcb.export_assembly` takes an optional `board`, an optional `variant` (the variant ID;
+absent or `null` exports Base), an optional `recipe` (UUID of a saved output recipe for
+the board supplying `file_stem`, `origin`, adopted `assembly_profile` and
+`placement_columns`), an optional `assembly_profile` (UUID of a profile the board adopts,
+overriding any recipe profile), an optional `placement_columns` array of
+`{"field", "title"?}` objects (overriding any recipe layout), and an optional `dry_run`
+boolean. An unknown variant, unknown recipe, unadopted profile or invalid column layout
+is refused as `invalid_params`, and a variant with choices for deleted parts as
+unavailable, naming them. The BOM table publishes `dialog:bom:recipe` (and
+`dialog:bom:recipe:<UUID>`), `dialog:bom:profile` (and `dialog:bom:profile:<UUID>`),
+`dialog:bom:column:<field>:enabled|up|down|title`, `dialog:bom:columns:reset`,
+`dialog:bom:columns:save` and `dialog:bom:placement_preview` for live UI automation.
+`execute` returns `assembly.files` (each with `name` and `contents`), `assembly.origin`
+(the placement origin used, as in
+[fabrication through MCP](fabrication-mcp.md#generate-fabrication-files)),
+`assembly.manifest` (the records of the ZIP's `manifest.json`) and
+`assembly.placement_preview` (`name`, `columns`, `contents` holding the exact CRLF CSV
+header and first 5 placed parts produced by the placement file serializer, `shown_rows`,
+`total_rows` and `truncated`). With `dry_run: true`, `execute` returns `dry_run: true`,
+`files` (file names only, without full file `contents`), `findings`, `origin` and
+`placement_preview` without rendering the full export files; the preview bytes are a
+byte-for-byte prefix of the written placement CSV. It is a read command: read-only
+sessions may run it, and `inspect: false` keeps the result.
 
 | Command | Does |
 | --- | --- |

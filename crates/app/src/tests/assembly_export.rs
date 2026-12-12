@@ -446,3 +446,96 @@ fn bom_export_applies_the_chosen_assembly_profile() {
     assert_eq!(h.state().message, None);
     assert_eq!(captured(&h).1, corrected);
 }
+
+/// Issue #1272 GUI + live MCP parity: picking a saved JLC recipe in the BOM dialog shows a live
+/// placement CSV preview whose first 5 rows equal the exported assembly ZIP's placement file
+/// byte for byte and match live MCP; editing column order, inclusion and titles updates the
+/// preview live and saves back to the recipe.
+#[test]
+fn bom_dialog_placement_columns_and_live_preview_match_written_zip() {
+    let mut h = live_harness();
+    let resistor = h.state().session.project().unwrap().footprint_catalog().into_iter().find(|definition| definition.id == "resistor-0402").unwrap();
+    for i in 0..6 {
+        edit(&mut h, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":((i as i64) + 2) * 10_000_000,"y_nm":20_000_000}));
+        let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        let component = h.state().session.project().unwrap().symbols().iter().find(|s| s.id() == symbol).unwrap().component_id();
+        edit(
+            &mut h,
+            pcbcraft_engine::ASSIGN_FOOTPRINT,
+            json!({"component":component,"library":resistor.library,"definition":resistor.id,"definition_revision":resistor.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+        edit(
+            &mut h,
+            pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT,
+            json!({"component":component,"x_nm":((i as i64) + 1) * 4_000_000,"y_nm":-(((i as i64) + 1) * 2_000_000)}),
+        );
+    }
+
+    let board = h.state().session.project().unwrap().board_target().unwrap().board;
+    let recipe_id = "00000000-0000-0000-0000-000000001272";
+    let recipe_content = json!({
+        "name": "JLC Assembly",
+        "board": board,
+        "units": "mm",
+        "file_stem": "jlc-board",
+        "gerber_layers": [],
+        "drill": true,
+        "placement_columns": [
+            {"field": "reference", "title": "Designator"},
+            {"field": "x_mm", "title": "Mid X"},
+            {"field": "y_mm", "title": "Mid Y"},
+            {"field": "side", "title": "Layer"},
+            {"field": "rotation_deg", "title": "Rotation"},
+        ],
+    });
+    edit(&mut h, pcbcraft_engine::board::output_recipe::SET_OUTPUT_RECIPE, json!({"recipe":recipe_id,"content":recipe_content}));
+    let expected_mcp = export_archive(&mut h, json!({"recipe":recipe_id}));
+
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    live_click(&mut h, "dialog:bom:recipe");
+    live_click(&mut h, &format!("dialog:bom:recipe:{recipe_id}"));
+    let preview_csv = match &h.state().dialog {
+        Dialog::Bom(table) => table.placement_preview_csv.clone(),
+        other => panic!("expected BOM dialog, got {other:?}"),
+    };
+    assert!(preview_csv.starts_with("Designator,Mid X,Mid Y,Layer,Rotation\r\n"), "{preview_csv:?}");
+    assert!(h.query_by_label_contains("Designator,Mid X,Mid Y,Layer,Rotation").is_some());
+
+    live_click(&mut h, "dialog:bom:assembly");
+    assert_eq!(h.state().message, None);
+    let (name, archive) = captured(&h);
+    assert_eq!(name, "jlc-board-assembly.zip");
+    assert_eq!(archive, expected_mcp);
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive.bytes().to_vec())).unwrap();
+    let mut written = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("jlc-board-Placement.csv").unwrap(), &mut written).unwrap();
+    assert!(written.as_bytes().starts_with(preview_csv.as_bytes()));
+    let preview_lines: Vec<&str> = preview_csv.split_inclusive("\r\n").collect();
+    let written_lines: Vec<&str> = written.split_inclusive("\r\n").collect();
+    assert_eq!(preview_lines.len(), 6, "header + first 5 placed parts");
+    assert_eq!(preview_lines[..5], written_lines[..5], "first 5 rows equal written file byte for byte");
+    assert_eq!(preview_lines[..6], written_lines[..6], "header + 5 part rows equal written file byte for byte");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+    h.run();
+
+    // Move Rotation up before Layer and save back to the recipe; preview updates live and matches ZIP.
+    live_click(&mut h, "dialog:bom:column:rotation_deg:up");
+    let reordered_preview = match &h.state().dialog {
+        Dialog::Bom(table) => table.placement_preview_csv.clone(),
+        other => panic!("expected BOM dialog, got {other:?}"),
+    };
+    assert!(reordered_preview.starts_with("Designator,Mid X,Mid Y,Rotation,Layer\r\n"), "{reordered_preview:?}");
+    live_click(&mut h, "dialog:bom:columns:save");
+    assert_eq!(h.state().message, None);
+    let saved_columns = h.state().session.project().unwrap().output_recipes()[0].content.placement_columns.as_ref().unwrap();
+    assert_eq!(saved_columns[3].field, pcbcraft_engine::board::assembly::PlacementField::RotationDeg);
+    assert_eq!(saved_columns[4].field, pcbcraft_engine::board::assembly::PlacementField::Side);
+
+    live_click(&mut h, "dialog:bom:assembly");
+    let (_, reordered_archive) = captured(&h);
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(reordered_archive.bytes().to_vec())).unwrap();
+    let mut reordered_written = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("jlc-board-Placement.csv").unwrap(), &mut reordered_written).unwrap();
+    assert!(reordered_written.as_bytes().starts_with(reordered_preview.as_bytes()));
+}

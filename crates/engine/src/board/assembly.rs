@@ -20,20 +20,189 @@ use super::{
     assembly_profile::AssemblyProfile,
     assignment::Assignment,
     fabrication::{Archive, Manifest, Output, file_part, mm},
-    origin::Resolved,
+    origin::{Resolved, Source},
+    output_recipe::{Keyed, RECIPE_NAME_PATTERN, is_edge_whitespace},
     view::BoardView,
 };
 use crate::{CommandError, Project, Session, schematic::PartInstance};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
 };
+use uuid::Uuid;
 use variants::Variant;
 
 /// Generate the BOM and placement files of a board, for Base or one variant, without editing it.
 pub const EXPORT_ASSEMBLY: &str = "pcb.export_assembly";
+
+/// Maximum characters in one custom placement CSV column title.
+pub const MAX_PLACEMENT_TITLE: usize = 64;
+/// Maximum columns in one placement CSV layout (each distinct field at most once).
+pub const MAX_PLACEMENT_COLUMNS: usize = PlacementField::ALL.len();
+/// Number of placement part rows shown after the header in a preview.
+pub const DEFAULT_PLACEMENT_PREVIEW_ROWS: usize = 5;
+
+/// One data column that can appear in the placement CSV.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", try_from = "String")]
+pub enum PlacementField {
+    Reference,
+    Value,
+    Footprint,
+    XMm,
+    YMm,
+    RotationDeg,
+    Side,
+    ComponentId,
+}
+
+impl PlacementField {
+    /// The standard placement columns in default export order.
+    pub const ALL: [Self; 8] =
+        [Self::Reference, Self::Value, Self::Footprint, Self::XMm, Self::YMm, Self::RotationDeg, Self::Side, Self::ComponentId];
+
+    /// The stable command/storage key for this column field.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Reference => "reference",
+            Self::Value => "value",
+            Self::Footprint => "footprint",
+            Self::XMm => "x_mm",
+            Self::YMm => "y_mm",
+            Self::RotationDeg => "rotation_deg",
+            Self::Side => "side",
+            Self::ComponentId => "component_id",
+        }
+    }
+
+    /// The default CSV header title used when no custom title is given.
+    pub const fn default_title(self) -> &'static str {
+        match self {
+            Self::Reference => "Reference",
+            Self::Value => "Value",
+            Self::Footprint => "Footprint",
+            Self::XMm => "X (mm)",
+            Self::YMm => "Y (mm)",
+            Self::RotationDeg => "Rotation (deg)",
+            Self::Side => "Side",
+            Self::ComponentId => "Component ID",
+        }
+    }
+}
+
+impl TryFrom<String> for PlacementField {
+    type Error = &'static str;
+
+    /// Accept only the published snake_case field keys, never externally tagged objects.
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "reference" => Ok(Self::Reference),
+            "value" => Ok(Self::Value),
+            "footprint" => Ok(Self::Footprint),
+            "x_mm" => Ok(Self::XMm),
+            "y_mm" => Ok(Self::YMm),
+            "rotation_deg" => Ok(Self::RotationDeg),
+            "side" => Ok(Self::Side),
+            "component_id" => Ok(Self::ComponentId),
+            _ => Err("placement column field must be one of reference, value, footprint, x_mm, y_mm, rotation_deg, side or component_id"),
+        }
+    }
+}
+
+/// One column in a placement CSV: which field it writes and an optional custom header title.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlacementColumn {
+    pub field: PlacementField,
+    #[serde(default, deserialize_with = "super::reference::present", skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+impl PlacementColumn {
+    /// A column using the standard title for `field`.
+    pub const fn default_for(field: PlacementField) -> Self {
+        Self { field, title: None }
+    }
+
+    /// The 8 standard placement columns in default order with default titles.
+    pub fn defaults() -> Vec<Self> {
+        PlacementField::ALL.into_iter().map(Self::default_for).collect()
+    }
+
+    /// The effective CSV header title written for this column.
+    pub fn header(&self) -> &str {
+        self.title.as_deref().unwrap_or(self.field.default_title())
+    }
+}
+
+/// Validate a placement CSV column layout: nonempty, distinct fields, valid trimmed custom
+/// titles without control characters, and distinct written CSV headers.
+pub fn validate_placement_columns(columns: &[PlacementColumn]) -> Result<(), String> {
+    if columns.is_empty() || columns.len() > MAX_PLACEMENT_COLUMNS {
+        return Err(format!("Select between 1 and {MAX_PLACEMENT_COLUMNS} placement columns."));
+    }
+    let mut fields = BTreeSet::new();
+    let mut headers = BTreeSet::new();
+    for column in columns {
+        if !fields.insert(column.field) {
+            return Err(format!("Placement column `{}` cannot appear more than once.", column.field.key()));
+        }
+        if let Some(title) = &column.title
+            && (title.is_empty()
+                || title.trim_matches(is_edge_whitespace) != title
+                || title.chars().count() > MAX_PLACEMENT_TITLE
+                || title.chars().any(char::is_control))
+        {
+            return Err(format!(
+                "A placement column title must be trimmed, nonempty, without control characters, and at most {MAX_PLACEMENT_TITLE} characters."
+            ));
+        }
+        if !headers.insert(cell(column.header()).to_lowercase()) {
+            return Err(format!("Placement column headers must be distinct (duplicate `{}`).", column.header()));
+        }
+    }
+    Ok(())
+}
+
+/// JSON Schema for a placement CSV column layout, shared by `pcb.set_output_recipe` and
+/// `pcb.export_assembly`.
+pub(crate) fn placement_columns_schema() -> Value {
+    let fields: Vec<&str> = PlacementField::ALL.into_iter().map(PlacementField::key).collect();
+    json!({
+        "type": "array",
+        "minItems": 1,
+        "maxItems": MAX_PLACEMENT_COLUMNS,
+        "uniqueItems": true,
+        "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["field"],
+            "properties": {
+                "field": {"type": "string", "enum": fields},
+                "title": {"type": "string", "minLength": 1, "maxLength": MAX_PLACEMENT_TITLE, "pattern": RECIPE_NAME_PATTERN}
+            }
+        }
+    })
+}
+
+/// Decode and validate a JSON placement column layout, refusing positional arrays and nulls.
+pub(crate) fn parse_placement_columns(value: &Value) -> Result<Vec<PlacementColumn>, String> {
+    let columns: Vec<PlacementColumn> = serde_json::from_value::<Vec<Keyed<PlacementColumn>>>(value.clone())
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|Keyed(column)| column)
+        .collect();
+    validate_placement_columns(&columns)?;
+    Ok(columns)
+}
+
+/// Whether `value` is a valid placement column layout.
+pub(crate) fn valid_placement_columns(value: &Value) -> bool {
+    parse_placement_columns(value).is_ok()
+}
 
 /// Standard fields with their own columns, after Manufacturer and MPN.
 const NAMED: [(&str, &str); 2] = [("datasheet", "Datasheet"), ("description", "Description")];
@@ -49,11 +218,45 @@ pub fn archive_name(project: &str, variant: Option<&str>) -> String {
     format!("{}-assembly.zip", stem(project, variant))
 }
 
+/// The suggested archive name for a saved output recipe's file stem and optional variant.
+pub fn archive_name_for_recipe(file_stem: &str, variant: Option<&str>) -> String {
+    format!("{}-assembly.zip", stem_from_base(file_stem, variant))
+}
+
 /// The file-name stem of one export: `<project>` for Base, `<project>-<variant>` for a variant.
 pub(crate) fn stem(project: &str, variant: Option<&str>) -> String {
+    stem_from_base(&file_part(project), variant)
+}
+
+fn stem_from_base(base: &str, variant: Option<&str>) -> String {
     match variant {
-        Some(variant) => format!("{}-{}", file_part(project), file_part(variant)),
-        None => file_part(project),
+        Some(variant) => format!("{base}-{}", file_part(variant)),
+        None => base.to_owned(),
+    }
+}
+
+/// Resolved assembly export inputs for one snapshot, shared by full export and dry-run preview.
+struct ResolvedAssembly<'a> {
+    origin: Resolved,
+    profile: Option<&'a AssemblyProfile>,
+    columns: Vec<PlacementColumn>,
+    stem: String,
+    tables: Tables<'a>,
+}
+
+impl<'a> ResolvedAssembly<'a> {
+    fn preview_json(&self) -> Value {
+        let limit = Some(DEFAULT_PLACEMENT_PREVIEW_ROWS);
+        let (contents, shown_rows, total_rows) = self.tables.placement_csv(self.origin, self.profile, &self.columns, limit);
+        let columns: Vec<Value> = self.columns.iter().map(|column| json!({"field": column.field.key(), "title": column.header()})).collect();
+        json!({
+            "name": format!("{}-Placement.csv", self.stem),
+            "columns": columns,
+            "contents": contents,
+            "shown_rows": shown_rows,
+            "total_rows": total_rows,
+            "truncated": total_rows > shown_rows,
+        })
     }
 }
 
@@ -62,9 +265,12 @@ impl Session {
     /// Base when `variant` is absent or null, else for that variant of the board. An unknown
     /// variant or one with stale choices is refused. An `assembly_profile` UUID applies that
     /// profile's revision adopted by the board to the placement rows; a profile the board has
-    /// not adopted is refused. Without it the placement rows are the generic ones.
+    /// not adopted is refused. A `recipe` UUID supplies its file stem, origin, adopted profile
+    /// and placement column layout unless overridden; `placement_columns` overrides the column
+    /// order and titles directly.
     pub fn export_assembly(&self, params: &Value) -> Result<Vec<Output>, CommandError> {
-        self.assembly(params).map(|(_, files)| files)
+        let resolved = self.resolve_assembly(params)?;
+        Ok(resolved.tables.files(&resolved.stem, resolved.origin, resolved.profile, &resolved.columns))
     }
 
     /// Capture the same files and their manifest in one deterministic ZIP without editing.
@@ -72,33 +278,103 @@ impl Session {
         Archive::new(&self.export_assembly(params)?).map_err(CommandError::Unavailable)
     }
 
-    /// Return the file text, the resolved placement origin and the ZIP manifest's member records.
+    /// Return the file text, resolved placement origin, ZIP manifest member records and
+    /// placement preview. With `dry_run: true`, returns only the file names, findings, origin
+    /// and placement preview without generating full file contents.
     pub(crate) fn assembly_report(&self, params: &Value) -> Result<Value, CommandError> {
-        let (origin, files) = self.assembly(params)?;
+        let dry_run = match params.get("dry_run") {
+            None => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return Err(CommandError::InvalidParams("`dry_run` must be a boolean.".into())),
+        };
+        let resolved = self.resolve_assembly(params)?;
+        let placement_preview = resolved.preview_json();
+        if dry_run {
+            let files = [
+                json!({"name": format!("{}-BOM.csv", resolved.stem)}),
+                json!({"name": format!("{}-BOM_Grouped.csv", resolved.stem)}),
+                json!({"name": format!("{}-Placement.csv", resolved.stem)}),
+            ];
+            return Ok(json!({
+                "dry_run": true,
+                "files": files,
+                "findings": [],
+                "origin": resolved.origin,
+                "placement_preview": placement_preview,
+            }));
+        }
+        let files = resolved.tables.files(&resolved.stem, resolved.origin, resolved.profile, &resolved.columns);
         let manifest = Manifest::from_outputs(&files, false);
-        Ok(json!({"files": files, "origin": origin, "manifest": manifest}))
+        Ok(json!({
+            "files": files,
+            "origin": resolved.origin,
+            "manifest": manifest,
+            "placement_preview": placement_preview,
+        }))
     }
 
-    /// Resolve the board, its placement origin, the build and the optional adopted profile, then
-    /// generate the three files from that one snapshot. Edits nothing.
-    fn assembly(&self, params: &Value) -> Result<(Resolved, Vec<Output>), CommandError> {
+    /// Resolve the board, optional recipe, placement origin, build, adopted profile and
+    /// placement column layout from one snapshot. Edits nothing.
+    fn resolve_assembly(&self, params: &Value) -> Result<ResolvedAssembly<'_>, CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let recipe = match params.get("recipe") {
+            Some(value) => {
+                let id: Uuid = serde_json::from_value(value.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+                if id.is_nil() {
+                    return Err(CommandError::InvalidParams("Output recipe ID must be a non-nil UUID.".into()));
+                }
+                let saved = project
+                    .output_recipes()
+                    .iter()
+                    .find(|saved| saved.id == id && saved.content.board == target.board)
+                    .ok_or_else(|| CommandError::InvalidParams(format!("Output recipe {id} was not found for this board.")))?;
+                Some(saved)
+            }
+            None => None,
+        };
         let profile = match params.get("assembly_profile") {
             Some(value) => {
                 let id = serde_json::from_value(value.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
                 Some(view.adopted_profile(id).map_err(CommandError::InvalidParams)?)
             }
-            None => None,
+            None => match recipe.and_then(|saved| saved.content.assembly_profile.as_ref()) {
+                Some(adoption) => {
+                    if !view.assembly_profiles().contains(adoption) {
+                        return Err(CommandError::InvalidParams(format!(
+                            "The output recipe's assembly profile {} (revision {}) is not adopted by this board.",
+                            adoption.profile, adoption.revision
+                        )));
+                    }
+                    let record = project.assembly_profiles().get(adoption).ok_or_else(|| {
+                        CommandError::InvalidParams(format!(
+                            "The output recipe's assembly profile {} (revision {}) is unavailable.",
+                            adoption.profile, adoption.revision
+                        ))
+                    })?;
+                    Some(record)
+                }
+                None => None,
+            },
         };
-        let origin = view.placement_origin().map_err(CommandError::Unavailable)?;
+        let columns = match params.get("placement_columns") {
+            Some(value) => parse_placement_columns(value).map_err(CommandError::InvalidParams)?,
+            None => recipe.and_then(|saved| saved.content.placement_columns.clone()).unwrap_or_else(PlacementColumn::defaults),
+        };
+        let origin = match recipe.and_then(|saved| saved.content.origin.map(|anchor| (saved.id, anchor))) {
+            Some((id, anchor)) => view.resolve_output_origin(anchor, Source::Recipe { recipe: id }).map_err(CommandError::Unavailable)?,
+            None => view.placement_origin().map_err(CommandError::Unavailable)?,
+        };
         let project = view.project();
         let variant = project.selected_variant(params)?;
         unsynchronized(project)?;
-        let stem = stem(&project.name, variant.map(|variant| variant.name.as_str()));
-        let files = Tables::new(project, variant)?.files(&stem, origin, profile);
-        Ok((origin, files))
+        let stem = match recipe {
+            Some(saved) => stem_from_base(&saved.content.file_stem, variant.map(|variant| variant.name.as_str())),
+            None => stem(&project.name, variant.map(|variant| variant.name.as_str())),
+        };
+        let tables = Tables::new(project, variant)?;
+        Ok(ResolvedAssembly { origin, profile, columns, stem, tables })
     }
 }
 
@@ -272,12 +548,14 @@ impl<'a> Tables<'a> {
         self.variant.map_or(!part.metadata.attributes.do_not_populate, |variant| variant.fitted(part))
     }
 
-    /// The per-part BOM, grouped BOM and placement file; `profile` affects only the placement.
-    fn files(&self, stem: &str, origin: Resolved, profile: Option<&AssemblyProfile>) -> Vec<Output> {
+    /// The per-part BOM, grouped BOM and placement file; `profile` and `columns` affect only the
+    /// placement file.
+    fn files(&self, stem: &str, origin: Resolved, profile: Option<&AssemblyProfile>, columns: &[PlacementColumn]) -> Vec<Output> {
+        let (placement, _, _) = self.placement_csv(origin, profile, columns, None);
         vec![
             Output { name: format!("{stem}-BOM.csv"), contents: self.grid(false).csv() },
             Output { name: format!("{stem}-BOM_Grouped.csv"), contents: self.grid(true).csv() },
-            Output { name: format!("{stem}-Placement.csv"), contents: self.placement(origin, profile) },
+            Output { name: format!("{stem}-Placement.csv"), contents: placement },
         ]
     }
 
@@ -360,27 +638,49 @@ impl<'a> Tables<'a> {
 
     /// Placed, populated parts measured from the origin in millimeters, X right and Y up: the
     /// generic `viewed_from_top` rows, or with `profile` its convention and corrections, exactly
-    /// as its adoption preview reports them.
-    fn placement(&self, origin: Resolved, profile: Option<&AssemblyProfile>) -> String {
+    /// as its adoption preview reports them. `columns` controls the column order and titles.
+    /// `max_rows` caps the emitted part rows after the header (`None` emits every placed part).
+    /// Both the written placement file and the preview run this exact serializer.
+    fn placement_csv(
+        &self,
+        origin: Resolved,
+        profile: Option<&AssemblyProfile>,
+        columns: &[PlacementColumn],
+        max_rows: Option<usize>,
+    ) -> (String, usize, usize) {
         let frame = origin.frame();
-        let header = "Reference,Value,Footprint,X (mm),Y (mm),Rotation (deg),Side,Component ID".to_owned();
-        let rows = self.parts.iter().filter(|part| self.fitted(part) && !part.metadata.attributes.exclude_from_position_files).filter_map(|part| {
-            let footprint = self.placed.get(&part.ordinal)?;
+        let header = columns.iter().map(|column| cell(column.header())).collect::<Vec<_>>().join(",");
+        let mut lines = vec![header];
+        let mut total_rows = 0usize;
+        for part in self.parts.iter().filter(|part| self.fitted(part) && !part.metadata.attributes.exclude_from_position_files) {
+            let Some(footprint) = self.placed.get(&part.ordinal) else { continue };
+            total_rows += 1;
+            if max_rows.is_some_and(|limit| lines.len() > limit) {
+                continue;
+            }
             let placed = BoardView::profile_row(footprint, profile, frame);
             let side = if footprint.bottom { "bottom" } else { "top" };
-            let row = [
-                part.reference().to_owned(),
-                part.display_value().into_owned(),
-                self.footprint(part),
-                mm(placed.at.x_nm, 4),
-                mm(placed.at.y_nm, 4),
-                placed.rotation.to_string(),
-                side.to_owned(),
-                part.id(),
-            ];
-            Some(row.iter().map(|text| cell(text)).collect::<Vec<_>>().join(","))
-        });
-        csv(std::iter::once(header).chain(rows))
+            let line = columns
+                .iter()
+                .map(|column| {
+                    let value = match column.field {
+                        PlacementField::Reference => Cow::Borrowed(part.reference()),
+                        PlacementField::Value => part.display_value(),
+                        PlacementField::Footprint => Cow::Owned(self.footprint(part)),
+                        PlacementField::XMm => Cow::Owned(mm(placed.at.x_nm, 4)),
+                        PlacementField::YMm => Cow::Owned(mm(placed.at.y_nm, 4)),
+                        PlacementField::RotationDeg => Cow::Owned(placed.rotation.to_string()),
+                        PlacementField::Side => Cow::Borrowed(side),
+                        PlacementField::ComponentId => Cow::Owned(part.id()),
+                    };
+                    cell(&value).into_owned()
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            lines.push(line);
+        }
+        let shown_rows = lines.len() - 1;
+        (csv(lines.into_iter()), shown_rows, total_rows)
     }
 }
 

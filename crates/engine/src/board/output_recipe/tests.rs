@@ -751,3 +751,51 @@ fn recipe_edits_succeed_on_board_with_teardrops() {
     let merge = json!({"board": target.board, "tracks": [track, next]});
     assert_recipe_edits_and_geometry_refusal(&mut session, &content, (MERGE_TRACKS, merge), crate::board::teardrop::UNSUPPORTED);
 }
+
+/// Optional `placement_columns` round-trip through documents, packed archives and Undo, stay
+/// omitted when absent so existing recipe bytes are unchanged, and refuse invalid layouts.
+#[test]
+fn recipe_placement_columns_round_trip_and_refuse_invalid_layouts() {
+    let (mut session, base_content) = fixture();
+    set(&mut session, ID, &base_content).unwrap();
+    let without_columns = encode_documents(session.snapshot().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&without_columns[ENTRY_POINT]).unwrap();
+    assert!(entry["output_recipes"][0]["content"].get("placement_columns").is_none(), "omitted when default");
+
+    let mut with_columns = base_content.clone();
+    with_columns["placement_columns"] = json!([
+        {"field": "reference", "title": "Designator"},
+        {"field": "x_mm", "title": "Mid X"},
+        {"field": "y_mm", "title": "Mid Y"},
+        {"field": "side", "title": "Layer"},
+        {"field": "rotation_deg", "title": "Rotation"},
+    ]);
+    set(&mut session, ID, &with_columns).unwrap();
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.output_recipes(), session.project().unwrap().output_recipes());
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+    let packed = decode_packed(&encode_packed(session.snapshot().unwrap()).unwrap()).unwrap();
+    assert_eq!(packed.project.output_recipes(), session.project().unwrap().output_recipes());
+
+    // Undo restores exact byte-for-byte recipe without placement_columns.
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), without_columns);
+
+    // Invalid placement_columns are refused by both the command and the native document reader.
+    for invalid in [
+        json!(null),
+        json!([]),
+        json!([["reference", "Designator"]]),
+        json!([{"field": "reference"}, {"field": "reference"}]),
+        json!([{"field": "reference", "title": " "}]),
+        json!([{"field": "reference", "title": "Mid X"}, {"field": "x_mm", "title": "mid x"}]),
+        json!([{"field": "unknown"}]),
+    ] {
+        let mut bad = base_content.clone();
+        bad["placement_columns"] = invalid.clone();
+        assert!(matches!(set(&mut session, ID, &bad), Err(CommandError::InvalidParams(_))), "command should reject {invalid}");
+        let tampered = replace_entry(&saved, |entry| entry["output_recipes"][0]["content"]["placement_columns"] = invalid.clone());
+        assert!(decode_documents(&tampered).is_err(), "decoder should reject {invalid}");
+    }
+}

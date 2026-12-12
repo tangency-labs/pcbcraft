@@ -174,6 +174,15 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> bool {
             }
         });
     }
+    if draft.content.placement_columns.is_some() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("This recipe defines a custom placement column layout.");
+            if controls::named_button(ui, true, "Reset placement columns", format!("{scope}:reset_placement_columns")).clicked() {
+                draft.content.placement_columns = None;
+                draft.feedback = None;
+            }
+        });
+    }
 
     ui.separator();
     changed |= layer_choices(ui, &draft.layers, &mut draft.content.gerber_layers, &scope);
@@ -325,6 +334,7 @@ impl PcbApp {
             assembly_layers: false,
             origin: None,
             assembly_profile: None,
+            placement_columns: None,
         };
         self.dialog = Dialog::OutputSetup(Box::new(Draft {
             view: self.views.active.id(),
