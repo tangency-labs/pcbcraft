@@ -24,7 +24,7 @@ use crate::{
             pad_name,
             voltage_drop::graph::{self, ZoneCopper},
         },
-        view::{BoardView, NetCounterpart, NetCounterparts},
+        view::{BoardView, FootprintView, NetCounterpart, NetCounterparts},
     },
     nets::State,
     schematic::Point,
@@ -79,7 +79,7 @@ enum Qualifies {
 }
 
 /// Classify one placed footprint: exactly two pads, each on a net, the nets different.
-fn classify(footprint: &super::super::view::FootprintView<'_>) -> Qualifies {
+fn classify(footprint: &FootprintView<'_>) -> Qualifies {
     let label = if footprint.reference.is_empty() { footprint.id.clone() } else { format!("{} ({})", footprint.id, footprint.reference) };
     if footprint.pads.len() != 2 {
         return Qualifies::No(format!("{label} has {} pads; only two-terminal series parts are measured", footprint.pads.len()));
@@ -449,6 +449,117 @@ impl Session {
     }
 }
 
+/// A net's name on the board, or its number when it has none.
+fn net_name(view: BoardView<'_>, net: usize) -> String {
+    view.net_membership_name(net).unwrap_or_else(|| format!("#{net}"))
+}
+
+/// The series chain chosen between two pads.
+struct Selection {
+    from_net: usize,
+    /// The parts the chain's steps index.
+    parts: Vec<SeriesPart>,
+    chain: Chain,
+}
+
+/// A board's placed footprints, read once so several paths can choose their series chains. It
+/// reads pads and their nets only, never copper, so a routing error cannot affect the choice.
+pub(crate) struct PlacedFootprints<'a> {
+    view: BoardView<'a>,
+    footprints: Vec<FootprintView<'a>>,
+}
+
+impl<'a> PlacedFootprints<'a> {
+    pub(crate) fn new(view: BoardView<'a>) -> Self {
+        Self { view, footprints: view.footprints().collect() }
+    }
+
+    /// Whether a `footprint:pad` geometry name is on a net, or `None` when it is not placed.
+    pub(crate) fn has_net(&self, name: &str) -> Option<bool> {
+        let (footprint, number) = split_pad(name);
+        let placed = self.footprints.iter().find(|placed| placed.id == footprint)?;
+        placed.pads.iter().find(|pad| pad.number == number).map(|pad| pad.net_membership.is_some())
+    }
+
+    /// Why no series chain can be chosen between two `footprint:pad` geometry names without
+    /// `through`, or no reasons when [`signal_path`] would find one. Fails as that does for equal,
+    /// unplaced and unconnected pads.
+    pub(crate) fn chain_refusal(&self, from: &str, to: &str) -> Result<Vec<String>, CommandError> {
+        Ok(match self.select(from, to, None)?.chain {
+            Chain::Found(_) => Vec::new(),
+            Chain::Refused(_, reasons, _) => reasons,
+        })
+    }
+
+    /// Choose the series chain from `from` to `to`: the parts named in `through`, or else the only
+    /// chain between the pads' nets. See [`signal_path`] for the errors.
+    fn select(&self, from: &str, to: &str, through: Option<&[Value]>) -> Result<Selection, CommandError> {
+        if from == to {
+            return Err(CommandError::InvalidParams("The from and to pads must differ.".into()));
+        }
+        let footprints = &self.footprints;
+        let net_of = |name: &str, role: &str| -> Result<usize, CommandError> {
+            let (footprint, number) = split_pad(name);
+            let pad = footprints
+                .iter()
+                .find(|placed| placed.id == footprint)
+                .and_then(|placed| placed.pads.iter().find(|pad| pad.number == number))
+                .ok_or_else(|| CommandError::NotFound(format!("The {role} pad is not placed on this board.")))?;
+            pad.net_membership.ok_or_else(|| CommandError::InvalidParams(format!("The {role} pad is on no net.")))
+        };
+        let (from_net, to_net) = (net_of(from, "from")?, net_of(to, "to")?);
+        let name = |net: usize| net_name(self.view, net);
+        let ends = [split_pad(from).0, split_pad(to).0];
+
+        let mut parts: Vec<SeriesPart> = Vec::new();
+        let mut refusal: Option<(&str, Vec<String>)> = None;
+        if let Some(through) = through {
+            for id in through.iter().filter_map(Value::as_str) {
+                let placed = footprints
+                    .iter()
+                    .find(|placed| placed.id == id)
+                    .ok_or_else(|| CommandError::NotFound(format!("The through footprint {id} is not placed on this board.")))?;
+                if ends.contains(&id) {
+                    refusal.get_or_insert(("unsupported", Vec::new())).1.push(format!("{id} carries an end pad, so it cannot be a series part"));
+                    continue;
+                }
+                if placed.pending_removal {
+                    refusal
+                        .get_or_insert(("unsupported", Vec::new()))
+                        .1
+                        .push(format!("{id} is pending removal by a board update, so it cannot be a series part"));
+                    continue;
+                }
+                match classify(placed) {
+                    Qualifies::Yes(part) => parts.push(part),
+                    Qualifies::No(reason) => refusal.get_or_insert(("unsupported", Vec::new())).1.push(reason),
+                }
+            }
+        } else {
+            parts.extend(footprints.iter().filter(|placed| !placed.pending_removal && !ends.contains(&placed.id.as_str())).filter_map(|placed| {
+                match classify(placed) {
+                    Qualifies::Yes(part) => Some(part),
+                    Qualifies::No(_) => None,
+                }
+            }));
+        }
+        let chain = match refusal {
+            Some((status, reasons)) => Chain::Refused(status, reasons, Vec::new()),
+            None if through.is_some() => explicit_chain(&parts, from_net, to_net, &name),
+            None => {
+                let mut pad_counts: BTreeMap<usize, usize> = BTreeMap::new();
+                for pad in footprints.iter().flat_map(|placed| &placed.pads) {
+                    if let Some(net) = pad.net_membership {
+                        *pad_counts.entry(net).or_default() += 1;
+                    }
+                }
+                automatic_chain(&parts, from_net, to_net, &pad_counts, &name)
+            }
+        };
+        Ok(Selection { from_net, parts, chain })
+    }
+}
+
 /// Measure one signal path between two `footprint:pad` geometry names on the board, returning
 /// the `signal_path` report body without its `board` field, which the caller adds.
 ///
@@ -468,76 +579,14 @@ pub(crate) fn signal_path(
     to: &str,
     through: Option<&[Value]>,
 ) -> Result<Value, CommandError> {
-    let (from, to) = (from.to_owned(), to.to_owned());
-    if from == to {
-        return Err(CommandError::InvalidParams("The from and to pads must differ.".into()));
-    }
-    let footprints: Vec<_> = view.footprints().collect();
-    let net_of = |name: &str, role: &str| -> Result<usize, CommandError> {
-        let (footprint, number) = split_pad(name);
-        let pad = footprints
-            .iter()
-            .find(|placed| placed.id == footprint)
-            .and_then(|placed| placed.pads.iter().find(|pad| pad.number == number))
-            .ok_or_else(|| CommandError::NotFound(format!("The {role} pad is not placed on this board.")))?;
-        pad.net_membership.ok_or_else(|| CommandError::InvalidParams(format!("The {role} pad is on no net.")))
-    };
-    let (from_net, to_net) = (net_of(&from, "from")?, net_of(&to, "to")?);
-    let name = |net: usize| view.net_membership_name(net).unwrap_or_else(|| format!("#{net}"));
-    let ends = [split_pad(&from).0, split_pad(&to).0];
-
-    let explicit = through;
-    let mut parts: Vec<SeriesPart> = Vec::new();
-    let mut refusal: Option<(&str, Vec<String>)> = None;
-    if let Some(through) = explicit {
-        for id in through.iter().filter_map(Value::as_str) {
-            let placed = footprints
-                .iter()
-                .find(|placed| placed.id == id)
-                .ok_or_else(|| CommandError::NotFound(format!("The through footprint {id} is not placed on this board.")))?;
-            if ends.contains(&id) {
-                refusal.get_or_insert(("unsupported", Vec::new())).1.push(format!("{id} carries an end pad, so it cannot be a series part"));
-                continue;
-            }
-            if placed.pending_removal {
-                refusal
-                    .get_or_insert(("unsupported", Vec::new()))
-                    .1
-                    .push(format!("{id} is pending removal by a board update, so it cannot be a series part"));
-                continue;
-            }
-            match classify(placed) {
-                Qualifies::Yes(part) => parts.push(part),
-                Qualifies::No(reason) => refusal.get_or_insert(("unsupported", Vec::new())).1.push(reason),
-            }
-        }
-    } else {
-        parts.extend(footprints.iter().filter(|placed| !placed.pending_removal && !ends.contains(&placed.id.as_str())).filter_map(|placed| {
-            match classify(placed) {
-                Qualifies::Yes(part) => Some(part),
-                Qualifies::No(_) => None,
-            }
-        }));
-    }
-    let chain = match refusal {
-        Some((status, reasons)) => Chain::Refused(status, reasons, Vec::new()),
-        None if explicit.is_some() => explicit_chain(&parts, from_net, to_net, &name),
-        None => {
-            let mut pad_counts: BTreeMap<usize, usize> = BTreeMap::new();
-            for pad in footprints.iter().flat_map(|placed| &placed.pads) {
-                if let Some(net) = pad.net_membership {
-                    *pad_counts.entry(net).or_default() += 1;
-                }
-            }
-            automatic_chain(&parts, from_net, to_net, &pad_counts, &name)
-        }
-    };
-
+    let footprints = PlacedFootprints::new(view);
+    let Selection { from_net, parts, chain } = footprints.select(from, to, through)?;
+    let name = |net: usize| net_name(view, net);
     let mut report = json!({
         "version": REPORT_VERSION,
-                "from": super::pad_value(&from),
-        "to": super::pad_value(&to),
-        "series_selection": if explicit.is_some() { "explicit" } else { "automatic" },
+        "from": super::pad_value(from),
+        "to": super::pad_value(to),
+        "series_selection": if through.is_some() { "explicit" } else { "automatic" },
         "conventions": signal_conventions()
     });
     let steps = match chain {
@@ -558,14 +607,14 @@ pub(crate) fn signal_path(
     // Segment k runs on the k-th net crossed, between the pad the path
     // enters that net on and the pad it leaves it by.
     let mut segment_ends: Vec<(usize, String, String)> = Vec::new();
-    let (mut net, mut start) = (from_net, from.clone());
+    let (mut net, mut start) = (from_net, from.to_owned());
     for &(part, entry) in &steps {
         let series = &parts[part];
         segment_ends.push((net, start, format!("{}:{}", series.footprint, series.pads[entry].0)));
         net = series.pads[1 - entry].1;
         start = format!("{}:{}", series.footprint, series.pads[1 - entry].0);
     }
-    segment_ends.push((net, start, to.clone()));
+    segment_ends.push((net, start, to.to_owned()));
 
     let mut segments: Vec<Value> = Vec::new();
     let mut layers = None;

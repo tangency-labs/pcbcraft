@@ -554,14 +554,6 @@ pub(crate) fn measure_two_pad_net_in(
     }
 }
 
-/// The `signal_path` report body, without `board`, for two `footprint:pad` geometry names
-/// without `through`, with this request's own board inputs, for callers outside this module;
-/// see [`signal_path::signal_path`].
-pub(crate) fn signal_path_report(project: &Project, view: BoardView<'_>, from: &str, to: &str) -> Result<Value, CommandError> {
-    let copper = graph::BoardCopper::prepare(view);
-    signal_path::signal_path(project, view, copper.as_ref(), &view.net_counterparts(), from, to, None)
-}
-
 /// The string list in one report field.
 fn strings(value: &Value) -> Vec<String> {
     value.as_array().into_iter().flatten().filter_map(|item| item.as_str().map(str::to_owned)).collect()
