@@ -39,7 +39,7 @@ pub(super) enum Outcome {
     Exported,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     ExportedWithWarning(String),
-    Imported(Saved),
+    Imported(Box<Saved>),
 }
 
 /// Run the dialog and versioned, 64 KiB file operation independently of the editor.
@@ -110,5 +110,5 @@ fn import() -> Result<Outcome, String> {
     if setup.format == SHEET_FORMAT && setup.sheet.is_none() {
         return Err("The simulation setup is missing its schematic sheet.".into());
     }
-    Ok(Outcome::Imported(setup))
+    Ok(Outcome::Imported(Box::new(setup)))
 }

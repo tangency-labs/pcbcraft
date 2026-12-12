@@ -130,8 +130,8 @@ fn sweep_scale(mode: Mode, run: &super::Run) -> f64 {
 
 impl Curve {
     fn paint(&self, ui: &mut Ui, height: f32, cursor: Option<f64>) -> Option<f64> {
-        let Some(&(first, _)) = self.points.first() else { return None };
-        let Some(&(last, _)) = self.points.last() else { return None };
+        let &(first, _) = self.points.first()?;
+        let &(last, _) = self.points.last()?;
         let tokens = Tokens::drawing();
         let (frame, response) = ui.allocate_exact_size(vec2(ui.available_width().max(160.0), height), egui::Sense::click_and_drag());
         let plot = Rect::from_min_max(frame.min + vec2(54.0, 20.0), frame.max - vec2(14.0, 37.0));

@@ -196,7 +196,7 @@ impl Setup {
     }
 
     /// Run either the configured analysis or one matching directive authored on the sheet.
-    fn from_schematic<'a>(&self, project: &Project, sources: &'a [NamedSource]) -> Result<(Directive, Option<&'a str>), String> {
+    fn resolve_directive<'a>(&self, project: &Project, sources: &'a [NamedSource]) -> Result<(Directive, Option<&'a str>), String> {
         if !self.sheet_directives {
             let source = self.sweep_source(sources);
             return Ok((self.directive(source), source.map(|source| source.id.as_str())));
@@ -354,9 +354,9 @@ fn source_fields(ui: &mut Ui, source: &mut VoltageSource, kind: SourceKind, show
         };
     }
     let dc = field(ui, "DC", &mut source.dc).on_hover_text("Source value for DC operating point. For AC response, set AC magnitude.");
-    automation::publish(ui, &dc, &format!("{scope}:source-dc"));
+    automation::publish(ui, &dc, format!("{scope}:source-dc"));
     let ac = field(ui, "AC magnitude", &mut source.ac);
-    automation::publish(ui, &ac, &format!("{scope}:source-ac"));
+    automation::publish(ui, &ac, format!("{scope}:source-ac"));
     let phase = numeric(ui, "AC phase (°)", &mut source.phase_deg, 1.0);
     automation::publish(ui, &phase, format!("{scope}:source-ac-phase"));
     let options = match source.wave {
@@ -1036,7 +1036,7 @@ impl Flow {
                 }
             }
         }
-        let directive = self.setup.from_schematic(project, sources).and_then(|(directive, id)| {
+        let directive = self.setup.resolve_directive(project, sources).and_then(|(directive, id)| {
             let source = id.and_then(|id| sources.iter().find(|source| source.id == id));
             if self.setup.mode == Mode::DcSweep && source.is_none() {
                 return Err("Choose a source for the DC sweep.".into());
@@ -1410,14 +1410,13 @@ impl Replay {
             .iter()
             .map(|probe| {
                 let name = probe.reading.name(&self.run, Some(project));
-                let text = match probe.reading.value(&self.run, Some(project), sample) {
+                match probe.reading.value(&self.run, Some(project), sample) {
                     Ok(value) if mode == Mode::Ac => {
                         format!("{name}  {:.3} {}  ∠{:+.1}°", value.norm() * probe.reading.scale(), probe.reading.unit(), value.arg().to_degrees())
                     }
                     Ok(value) => format!("{name}  {:+.3} {}", value.re * probe.reading.scale(), probe.reading.unit()),
                     Err(error) => error,
-                };
-                text
+                }
             })
             .collect();
         Overlay { revision, wires, labels, ac_voltage_scale }
