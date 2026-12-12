@@ -54,6 +54,17 @@ pub const VARIANT_PROJECT_FORMAT: &str = "pcbcraft-project/69";
 pub const MODEL_PROJECT_FORMAT: &str = "pcbcraft-project/70";
 /// The project vocabulary with optional variants/models plus instance-owned simulation source settings.
 pub const SIMULATION_PROJECT_FORMAT: &str = "pcbcraft-project/71";
+/// Project/71 plus a required `model_storage` setting: an Embed default or per-model choices,
+/// keyed by exact model identity, and the embedded model assets `assets/<sha256>.step`. Written
+/// only while the setting is not all-Link, so other projects keep project/68 to /71.
+pub const STORAGE_PROJECT_FORMAT: &str = "pcbcraft-project/72";
+/// All files of a project together: the JSON document set plus its embedded model assets.
+pub const MAX_STORED_BYTES: usize = MAX_DOCUMENTS_BYTES + super::assets::MAX_MODEL_ASSETS_BYTES;
+
+/// The size limit of one project file: an embedded model asset, or any other document or asset.
+pub fn document_limit(path: &str) -> usize {
+    if super::assets::is_model_asset_path(path) { super::assets::MAX_MODEL_ASSET_BYTES } else { MAX_DOCUMENT_BYTES }
+}
 const PRE_INTENT_PROJECT_FORMAT: &str = "pcbcraft-project/63";
 const PRE_RECIPE_PROJECT_FORMAT: &str = "pcbcraft-project/61";
 const PRE_APPEARANCE_PROJECT_FORMAT: &str = "pcbcraft-project/62";
@@ -288,11 +299,14 @@ pub fn document_format(bytes: &[u8]) -> Option<String> {
 
 /// Whether a decoded baseline already has the same managed headers the native writer would emit.
 /// Use during Open or on a file worker, not during rendering: this inspects the stored documents
-/// and the subset of authored records that choose the write format. Layout and package upgrades
-/// are the caller's responsibility.
+/// and the subset of authored records that choose the write format. Documents that hold a model
+/// asset the project left out are not current, so a save rewrites them without it. Layout and
+/// package upgrades are the caller's responsibility.
 pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> bool {
     let has_format = |path: &str, expected: &str| documents.get(path).and_then(|bytes| document_format(bytes)).as_deref() == Some(expected);
-    has_format(ENTRY_POINT, project_write_format(snapshot))
+    // A model asset that no embedded record adopted is left out, so its documents need a rewrite.
+    documents.keys().all(|path| !super::assets::is_model_asset_path(path) || snapshot.asset_payload(path).is_some())
+        && has_format(ENTRY_POINT, project_write_format(snapshot))
         && snapshot.board_document_path().is_none_or(|path| has_format(&path, snapshot.board_write_format()))
         && snapshot.instances_document_path().is_none_or(|path| has_format(&path, CURRENT_INSTANCES_FORMAT))
         && snapshot.sheets.iter().all(|sheet| {
@@ -307,7 +321,7 @@ pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> b
 }
 
 /// Whether a native project entry point owns the top-level `variants` folder:
-/// `pcbcraft-project/69` always does, and versions 70 and 71 do when they carry a non-null
+/// `pcbcraft-project/69` always does, and versions 70, 71 and 72 do when they carry a non-null
 /// `assembly_variants` field.
 pub fn project_owns_variants(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -318,7 +332,8 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
     }
     serde_json::from_slice::<Header>(entry).ok().is_some_and(|header| {
         header.format == VARIANT_PROJECT_FORMAT
-            || (matches!(header.format.as_str(), MODEL_PROJECT_FORMAT | SIMULATION_PROJECT_FORMAT) && header.assembly_variants.is_some())
+            || (matches!(header.format.as_str(), MODEL_PROJECT_FORMAT | SIMULATION_PROJECT_FORMAT | STORAGE_PROJECT_FORMAT)
+                && header.assembly_variants.is_some())
     })
 }
 
@@ -327,9 +342,12 @@ fn has_pinned_models(project: &Project) -> bool {
     project.components.values().any(|component| component.part.as_ref().is_some_and(|part| !part.resolved.models.is_empty()))
 }
 
-/// Select the oldest current envelope that represents all authored data.
-fn project_write_format_for(has_variants: bool, has_pinned_models: bool, has_source_settings: bool) -> &'static str {
-    if has_source_settings {
+/// Select the oldest current envelope that represents all authored data: project/72 while the
+/// model storage setting is not all-Link, else project/71 with simulation source settings.
+fn project_write_format_for(has_variants: bool, has_pinned_models: bool, has_source_settings: bool, has_model_storage: bool) -> &'static str {
+    if has_model_storage {
+        STORAGE_PROJECT_FORMAT
+    } else if has_source_settings {
         SIMULATION_PROJECT_FORMAT
     } else if has_pinned_models {
         MODEL_PROJECT_FORMAT
@@ -346,6 +364,7 @@ fn project_write_format(project: &Project) -> &'static str {
         !project.assembly_variants().is_empty(),
         has_pinned_models(project),
         project.components.values().any(|part| part.simulation_source.is_some()),
+        !project.model_storage.is_default(),
     )
 }
 
@@ -424,6 +443,8 @@ struct ProjectDocument {
     output_recipes: Option<Vec<crate::board::output_recipe::Recipe>>,
     #[serde(default, deserialize_with = "present")]
     assembly_variants: Option<Vec<Uuid>>,
+    #[serde(default, deserialize_with = "present")]
+    model_storage: Option<crate::part_instances::model_storage::Stored>,
     sheets: Vec<SheetReference>,
     components: Vec<ComponentRecord<'static>>,
 }
@@ -472,7 +493,8 @@ impl ProjectDocument {
             | CURRENT_PROJECT_FORMAT
             | VARIANT_PROJECT_FORMAT
             | MODEL_PROJECT_FORMAT
-            | SIMULATION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | SIMULATION_PROJECT_FORMAT
+            | STORAGE_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -784,11 +806,24 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
     // Project/70 is the current vocabulary with pinned 3D model records and optional assembly
     // variants; project/69 requires a nonempty variant registry and forbids pinned model records.
-    let simulation_format = project.format == SIMULATION_PROJECT_FORMAT;
+    // Project/71 adds instance-owned simulation source settings. Project/72 is project/71 with a
+    // required model storage setting and embedded model assets.
+    let storage_format = project.format == STORAGE_PROJECT_FORMAT;
+    let simulation_format = storage_format || project.format == SIMULATION_PROJECT_FORMAT;
     if !simulation_format && project.components.iter().any(|part| part.simulation_source.is_some()) {
         return Err(format!("{ENTRY_POINT}: simulation source settings require {SIMULATION_PROJECT_FORMAT}."));
     }
     let model_format = simulation_format || project.format == MODEL_PROJECT_FORMAT;
+    let model_storage = match (storage_format, project.model_storage.take()) {
+        (true, Some(stored)) => {
+            crate::part_instances::model_storage::ModelStorage::read(stored).map_err(|error| format!("{ENTRY_POINT}: model_storage: {error}."))?
+        }
+        (false, None) => Default::default(),
+        (required, _) => check_project_field(&project.format, "model_storage", required, !required).map(|_| Default::default())?,
+    };
+    if !storage_format && let Some(path) = documents.keys().find(|path| super::assets::is_model_asset_path(path)) {
+        return Err(format!("{path}: embedded model assets require {STORAGE_PROJECT_FORMAT}."));
+    }
     let variant_format = project.format == VARIANT_PROJECT_FORMAT;
     let variant_ids = match (variant_format, model_format, project.assembly_variants.take()) {
         (true, _, Some(ids)) | (_, true, Some(ids)) if !ids.is_empty() => {
@@ -809,7 +844,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (false, false, None) => Vec::new(),
         _ => {
             return Err(format!(
-                "{ENTRY_POINT}: assembly_variants requires {VARIANT_PROJECT_FORMAT} or {MODEL_PROJECT_FORMAT} and a nonempty list; {VARIANT_PROJECT_FORMAT} requires it."
+                "{ENTRY_POINT}: assembly_variants requires {VARIANT_PROJECT_FORMAT}, {MODEL_PROJECT_FORMAT} or {STORAGE_PROJECT_FORMAT} and a nonempty list; {VARIANT_PROJECT_FORMAT} requires it."
             ));
         }
     };
@@ -1414,6 +1449,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         board: Arc::default(),
         named_graph: Arc::default(),
         asset_payloads: Arc::default(),
+        model_storage: Arc::default(),
         board_graphics: Arc::default(),
         board_fill: Arc::default(),
         via_contacts: Arc::default(),
@@ -2301,9 +2337,16 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         Arc::make_mut(&mut project_data.schematic_packages).definitions = std::mem::take(&mut Arc::make_mut(&mut project_data.board).definitions);
     }
     project_data.numeric_id_high_water = numeric_id_high_water;
+    // A model asset is adopted only when an embedded pinned record verifies it; any other model
+    // asset never blocks the open and is left out of the next save.
+    let embedded =
+        crate::part_instances::model_storage::embedded_assets(&model_storage, selections.values().flat_map(|part| part.resolved.models.values()));
     let payloads: super::assets::Payloads = documents
         .iter()
-        .filter(|(path, _)| super::assets::is_asset_path(path))
+        .filter(|(path, bytes)| {
+            super::assets::is_asset_path(path)
+                && (!super::assets::is_model_asset_path(path) || crate::part_instances::model_storage::verified(&embedded, path, bytes))
+        })
         .map(|(path, bytes)| (path.clone(), Arc::from(bytes.as_slice())))
         .collect();
     if !payloads.is_empty() && !current_format {
@@ -2321,6 +2364,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
     }
     project_data.asset_payloads = Arc::new(payloads);
+    project_data.model_storage = Arc::new(model_storage);
     project_data.lifecycle = Arc::new(lifecycle);
     project_data.layout = storage_layout;
     project_data.prefer_compact_part_groups = compact_part_groups;
@@ -2612,9 +2656,14 @@ fn legacy_fields(value: &serde_json::Value, allowed: &[&str]) -> Result<(), Stri
 }
 
 /// Reject unsafe names, excess entries and oversized input before parsing any JSON.
+/// Embedded model assets count against their own total, not the document set's.
 pub(super) fn check_documents(documents: &Documents) -> Result<(), String> {
-    if documents.len() > MAX_DOCUMENTS || documents.values().map(Vec::len).sum::<usize>() > MAX_DOCUMENTS_BYTES {
+    let models = super::assets::model_bytes(documents.iter().map(|(path, bytes)| (path.as_str(), bytes.len())));
+    if documents.len() > MAX_DOCUMENTS || documents.values().map(Vec::len).sum::<usize>() - models > MAX_DOCUMENTS_BYTES {
         return Err("project exceeds the document count or total size limit".to_owned());
+    }
+    if models > super::assets::MAX_MODEL_ASSETS_BYTES {
+        return Err(format!("embedded model assets exceed their {} MiB project total", super::assets::MAX_MODEL_ASSETS_BYTES >> 20));
     }
     for (path, bytes) in documents {
         check_document_entry(path, bytes)?;
@@ -2660,7 +2709,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = SIMULATION_PROJECT_FORMAT;
+    const NEWEST: &'static str = STORAGE_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2870,6 +2919,8 @@ struct ProjectHeaderFacts {
 /// downloads can yield between frames, without constructing a legacy monolithic document.
 pub struct DocumentsEncoder {
     project: Arc<Project>,
+    /// The model assets embedded records verify, found when the asset phase starts.
+    embedded_models: Option<BTreeSet<(String, usize)>>,
     documents: Documents,
     bytes: Vec<u8>,
     work_done: usize,
@@ -2924,6 +2975,7 @@ impl DocumentsEncoder {
         let use_compact_memberships = project.prefer_compact_part_groups && !project.part_group_memberships.is_empty();
         Self {
             project,
+            embedded_models: None,
             documents: Documents::new(),
             bytes: Vec::new(),
             work_done: 0,
@@ -3176,8 +3228,12 @@ impl DocumentsEncoder {
                     for variant in p.assembly_variants() {
                         self.documents.insert(variant_path(variant.id), variant.encode()?);
                     }
-                    let format =
-                        project_write_format_for(!p.assembly_variants().is_empty(), self.header.has_pinned_models, self.header.has_source_settings);
+                    let format = project_write_format_for(
+                        !p.assembly_variants().is_empty(),
+                        self.header.has_pinned_models,
+                        self.header.has_source_settings,
+                        !p.model_storage.is_default(),
+                    );
                     write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
                     let high_water = p.numeric_id_high_water.ok_or("missing numeric ID watermark")?;
@@ -3239,6 +3295,9 @@ impl DocumentsEncoder {
                     if !p.assembly_variants().is_empty() {
                         let ids: Vec<_> = p.assembly_variants().iter().map(|variant| variant.id).collect();
                         writeln!(self.bytes, "  \"assembly_variants\": {},", json(&ids)?).map_err(|e| e.to_string())?;
+                    }
+                    if !p.model_storage.is_default() {
+                        writeln!(self.bytes, "  \"model_storage\": {},", p.model_storage.encode()?).map_err(|e| e.to_string())?;
                     }
                     write_parameters(&mut self.bytes, &p.parameters)?;
                     write!(self.bytes, "  \"sheets\": {},\n  \"components\": [\n", json(&sheets)?).map_err(|e| e.to_string())?;
@@ -3717,13 +3776,21 @@ impl DocumentsEncoder {
                     }
                 }
                 ASSET_PAYLOADS => {
-                    let assets = &self.project.asset_payloads;
+                    let p = &self.project;
+                    let embedded = self.embedded_models.get_or_insert_with(|| {
+                        let models = p.components.values().filter_map(|part| part.part.as_ref()).flat_map(|part| part.resolved.models.values());
+                        crate::part_instances::model_storage::embedded_assets(&p.model_storage, models)
+                    });
+                    let assets = &p.asset_payloads;
                     let next = self.document_cursor.as_ref().map_or_else(
                         || assets.first_key_value(),
                         |path| assets.range((std::ops::Bound::Excluded(path.clone()), std::ops::Bound::Unbounded)).next(),
                     );
                     if let Some((path, bytes)) = next {
-                        self.documents.insert(path.clone(), bytes.to_vec());
+                        // Model bytes are saved only while an embedded record verifies them.
+                        if !super::assets::is_model_asset_path(path) || embedded.contains(&(path.clone(), bytes.len())) {
+                            self.documents.insert(path.clone(), bytes.to_vec());
+                        }
                         self.document_cursor = Some(path.clone());
                     } else {
                         self.document_cursor = None;
@@ -3737,7 +3804,9 @@ impl DocumentsEncoder {
                     );
                     if let Some((path, bytes)) = next {
                         if self.phase == 32 {
-                            self.folder_bytes += bytes.len();
+                            if !super::assets::is_model_asset_path(path) {
+                                self.folder_bytes += bytes.len();
+                            }
                         } else {
                             check_document_entry(path, bytes)?;
                         }

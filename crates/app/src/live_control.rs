@@ -240,9 +240,16 @@ pub(super) struct Request {
     generation: u64,
     authority: Arc<RequestAuthority>,
     timing: Option<Arc<Mutex<LiveRequestTiming>>>,
+    /// Warnings the editor adds to a successful answer.
+    warnings: Vec<Value>,
 }
 
 impl Request {
+    /// Add `warnings` to the successful answer.
+    pub(super) fn warn(&mut self, warnings: &[Value]) {
+        self.warnings.extend_from_slice(warnings);
+    }
+
     /// Update the request's live timing state when opt-in timing is active.
     fn with_timing(&self, update: impl FnOnce(&mut LiveRequestTiming)) {
         if let Some(timing) = &self.timing {
@@ -316,11 +323,12 @@ impl Request {
 
     /// Send the editor's answer. A failure keeps its message in `error` and adds its stable
     /// `code` and `details`. A peer that has already given up is ignored.
-    pub(super) fn answer(self, result: Result<Value, Failure>) {
+    pub(super) fn answer(mut self, result: Result<Value, Failure>) {
+        let warnings = std::mem::take(&mut self.warnings);
         let response = if self.timing.is_some() {
             let started = Instant::now();
             let response = match result {
-                Ok(result) => success_reply(&self.body, result),
+                Ok(result) => with_warnings(success_reply(&self.body, result), warnings),
                 Err(failure) => failed_reply(&failure),
             };
             self.with_timing(|timing| {
@@ -329,7 +337,7 @@ impl Request {
             response
         } else {
             match result {
-                Ok(result) => success_reply(&self.body, result),
+                Ok(result) => with_warnings(success_reply(&self.body, result), warnings),
                 Err(failure) => failed_reply(&failure),
             }
         };
@@ -345,7 +353,10 @@ impl Request {
     /// A request as an authenticated peer sends it, with the receiver its answer goes to.
     pub(super) fn local(body: Value, deadline: Instant, generation: u64) -> (Self, Receiver<Value>) {
         let (reply, response) = mpsc::sync_channel(1);
-        (Request { body, deadline, reply, generation, authority: Arc::new(RequestAuthority::default()), timing: None }, response)
+        (
+            Request { body, deadline, reply, generation, authority: Arc::new(RequestAuthority::default()), timing: None, warnings: Vec::new() },
+            response,
+        )
     }
 }
 
@@ -930,6 +941,17 @@ fn obsolete(valid: bool, message: &str, revision: u64) -> Failure {
     }
 }
 
+/// Add the editor's `warnings` to a successful reply, after any it already has.
+fn with_warnings(mut reply: Value, warnings: Vec<Value>) -> Value {
+    if !warnings.is_empty() {
+        match reply["warnings"].as_array_mut() {
+            Some(list) => list.extend(warnings),
+            None => reply["warnings"] = Value::Array(warnings),
+        }
+    }
+    reply
+}
+
 impl PcbApp {
     /// Answer a dispatched request, except an accepted `ui.screenshot`, which is held until its
     /// picture is ready. `chat`: the request came from the Assistant's chat.
@@ -1208,7 +1230,7 @@ impl PcbApp {
             }
         }
         if let Some(completion) = self.remote_copper.queue.poll()
-            && let Some((request, chat, _)) = self.remote_copper.request.take()
+            && let Some((mut request, chat, _)) = self.remote_copper.request.take()
         {
             let timed = request.timing.is_some();
             request.with_timing(|t| {
@@ -1268,6 +1290,7 @@ impl PcbApp {
                     self.assistant.note(format!("Edited: {title}. Undo reverts it."));
                 }
                 self.repaint_editors(ctx);
+                request.warn(self.session.model_notices());
             }
             request.answer(result);
         }
@@ -1672,7 +1695,7 @@ impl PcbApp {
     /// Run one chat request through the live dispatcher and answer it. An expired request is
     /// dropped unrun: its caller has already given up. An edit that leaves a named net
     /// unlabelled shows its `net_names_lost` status warning, as an editor edit does.
-    fn run_chat_request(&mut self, ctx: &egui::Context, request: Request) {
+    fn run_chat_request(&mut self, ctx: &egui::Context, mut request: Request) {
         if request.expired() {
             return;
         }
@@ -1704,6 +1727,7 @@ impl PcbApp {
             self.file_notice = Some(format!("{title} by the Assistant"));
             self.assistant.note(format!("Edited: {title}. Undo reverts it."));
             self.note_reply_net_names_lost(result.as_ref().unwrap_or(&Value::Null));
+            request.warn(self.session.model_notices());
         }
         self.answer_or_hold(request, result, true);
         self.repaint_editors(ctx);
@@ -2170,6 +2194,7 @@ fn serve_peer(
         generation: authenticated_generation,
         authority: authority.clone(),
         timing: request_timing.clone(),
+        warnings: Vec::new(),
     }) {
         drop(rejected);
         authority.finish_setup_upload();
@@ -2326,6 +2351,7 @@ mod tests {
                 generation: 0,
                 authority,
                 timing: None,
+                warnings: Vec::new(),
             };
             let result = request.dispatch(app, &ctx);
             request.answer(result);
@@ -2497,6 +2523,7 @@ impl PcbApp {
             generation: live.current(),
             authority: authority.clone(),
             timing: None,
+            warnings: Vec::new(),
         };
         self.run_live_request(ctx, request);
         (replies, move || authority.cancel())
@@ -2525,6 +2552,7 @@ mod checker_tests {
                     generation: app.live_control.as_ref().unwrap().current(),
                     authority: Arc::new(RequestAuthority::default()),
                     timing: None,
+                    warnings: Vec::new(),
                 },
                 receive,
             )
@@ -2602,6 +2630,7 @@ mod copper_tests {
                 generation: app.live_control.as_ref().unwrap().current(),
                 authority: authority.clone(),
                 timing: None,
+                warnings: Vec::new(),
             },
             receive,
             authority,
@@ -2703,6 +2732,112 @@ mod copper_tests {
         assert!(batches > TRACKS / 256);
         assert_eq!(result["result"], json!({"revision":revision+1}));
         assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks().len(), TRACKS);
+    }
+
+    /// The copper fixture with a demo library whose resistor revision 2 pins a model record
+    /// that forbids redistribution, so Embed cannot copy its bytes.
+    fn restricted_model_app() -> (PcbApp, egui::Context) {
+        use pcbcraft_engine::library::{
+            parts::{BOUND_PART_FORMAT, ModelRecord},
+            sources::LOAD,
+        };
+        let (mut app, ctx, _) = fixture();
+        let original: Value = serde_json::from_str(include_str!("../../../examples/native-parts/parts/resistor.json")).unwrap();
+        let mut footprint: Value = serde_json::from_str(include_str!("../../../examples/native-parts/footprints/resistor-0603.json")).unwrap();
+        footprint["revision"] = json!(2);
+        let mut newer = original.clone();
+        newer["format"] = json!(BOUND_PART_FORMAT);
+        newer["revision"] = json!(2);
+        newer["packages"]["0603"]["footprint"]["revision"] = json!(2);
+        newer["packages"]["0603"]["model"] = json!({"kind":"library","definition":{"library":"parts-demo","id":"resistor-body","revision":1},
+            "alignment":{"rotation_mdeg":{"x":0,"y":0,"z":90000}}});
+        let record: ModelRecord = serde_json::from_value(json!({"format":"pcbcraft-model/1","library":"parts-demo","id":"resistor-body",
+            "revision":1,"name":"resistor-body","license":"CC0-1.0","source":{"kind":"original","reference":"pcbcraft","locator":"tests"},
+            "redistribution":"not_allowed","geometry":{"kind":"step","sha256":"ab".repeat(32),"size_bytes":10}}))
+        .unwrap();
+        let documents = json!({
+            "library.json":include_str!("../../../examples/native-parts/library.json"),
+            "symbols/resistor.json":include_str!("../../../examples/native-parts/symbols/resistor.json"),
+            "footprints/resistor-0603.json":include_str!("../../../examples/native-parts/footprints/resistor-0603.json"),
+            "footprints/resistor-0603-r2.json":footprint.to_string(),
+            "categories/resistor.json":include_str!("../../../examples/native-parts/categories/resistor.json"),
+            "parts/resistor.json":original.to_string(),
+            "parts/resistor-r2.json":newer.to_string(),
+            "models/resistor-body.json":record.encode().unwrap(),
+        });
+        app.session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+        (app, ctx)
+    }
+
+    /// A deferred footprint revision that pins a model it cannot embed answers with the same
+    /// `model_not_embedded` warning as a synchronous edit, with inspection off.
+    #[test]
+    fn deferred_footprint_revision_reply_carries_model_warnings() {
+        use pcbcraft_engine::{
+            PLACE_ASSIGNED_FOOTPRINT,
+            library::{
+                parts::Reference,
+                sources::{PREVIEW_FOOTPRINT_REVISION, part_digest},
+            },
+            part_instances::PLACE_PART,
+        };
+        let (mut app, ctx) = restricted_model_app();
+        let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+        let digest = part_digest(app.session.libraries().resolve_part(&reference).unwrap());
+        app.session
+            .apply(
+                PLACE_PART,
+                &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,"definition_digest":digest,
+                "package":"0603","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+        let part = app.session.project().unwrap().components().next().unwrap().id();
+        app.session.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":part,"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()})).unwrap();
+        app.session.apply("project.set_model_storage", &json!({"default":"embed","expected_revision":app.session.revision()})).unwrap();
+        let board = app.session.project().unwrap().board_target().unwrap().board;
+        let report = app.session.execute(PREVIEW_FOOTPRINT_REVISION, &json!({"board":board,"part_instance":part})).unwrap();
+        let body = json!({"method":"engine.execute","params":{"command":APPLY_FOOTPRINT_REVISION,"inspect":false,"params":{
+            "board":board,"part_instance":part,"expected_revision":app.session.revision(),"acceptance":report["acceptance"],
+            "mapping":{"1":"1","2":"2"}}}});
+        assert!(app.defer_copper(&body));
+        let (r, reply, _) = request(&app, body);
+        app.start_remote_copper(&ctx, r, false);
+        let answer = (0..64)
+            .find_map(|_| {
+                app.poll_remote_copper(&ctx);
+                reply.try_recv().ok()
+            })
+            .expect("the footprint revision finishes within 64 worker batches");
+        assert_eq!(answer["result"]["revision"], json!(app.session.revision()), "{answer}");
+        let warnings = answer["warnings"].as_array().unwrap_or_else(|| panic!("no warnings: {answer}"));
+        assert_eq!(warnings.len(), 1, "{answer}");
+        assert_eq!(warnings[0]["code"], "model_not_embedded");
+        assert_eq!(warnings[0]["reason"], "redistribution: not_allowed");
+    }
+
+    /// An Assistant edit run on the editor thread that pins a model it cannot embed answers with
+    /// the same `model_not_embedded` warning as live MCP, with inspection off.
+    #[test]
+    fn assistant_edit_reply_carries_model_warnings() {
+        use pcbcraft_engine::{
+            library::{parts::Reference, sources::part_digest},
+            part_instances::PLACE_PART,
+        };
+        let (mut app, ctx) = restricted_model_app();
+        app.session.apply("project.set_model_storage", &json!({"default":"embed","expected_revision":app.session.revision()})).unwrap();
+        let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 2 };
+        let digest = part_digest(app.session.libraries().resolve_part(&reference).unwrap());
+        let body = json!({"method":"engine.execute","params":{"command":PLACE_PART,"inspect":false,"params":{
+            "library":"parts-demo","definition":"resistor","definition_revision":2,"definition_digest":digest,
+            "package":"0603","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}}});
+        let (r, reply, _) = request(&app, body);
+        app.run_chat_request(&ctx, r);
+        let answer = reply.try_recv().unwrap();
+        assert_eq!(answer["result"]["revision"], json!(app.session.revision()), "{answer}");
+        let warnings = answer["warnings"].as_array().unwrap_or_else(|| panic!("no warnings: {answer}"));
+        assert_eq!(warnings.len(), 1, "{answer}");
+        assert_eq!(warnings[0]["code"], "model_not_embedded");
+        assert_eq!(warnings[0]["reason"], "redistribution: not_allowed");
     }
 
     /// Matching-group edits, dry runs included, run their board size check on the edit worker
@@ -4243,6 +4378,7 @@ mod package_completion_tests {
                 generation: app.live_control.as_ref().unwrap().current(),
                 authority: authority.clone(),
                 timing: None,
+                warnings: Vec::new(),
             },
             receive,
             authority,

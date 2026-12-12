@@ -20,7 +20,10 @@ use super::{conventions, path_report, stackup_layers, unmeasured};
 use crate::{
     CommandError, Project, Session,
     board::{
-        power::{pad_name, voltage_drop::graph},
+        power::{
+            pad_name,
+            voltage_drop::graph::{self, ZoneCopper},
+        },
         view::{NetCounterpart, NetCounterparts},
     },
     nets::State,
@@ -544,11 +547,11 @@ impl Session {
         for (index, (net, start, end)) in segment_ends.iter().enumerate() {
             let persistent = registered.get(net).copied();
             let mut segment = if counterparts.board_to_schematic(*net) == NetCounterpart::PendingUpdate {
-                // The net's registry identity, and so its filled zones, cannot be
+                // The net's registry identity, and so its zones, cannot be
                 // matched until the update is reviewed.
                 unmeasured("unsupported", vec!["a board update is pending for this net; review it before measuring".into()])
             } else {
-                let mut topology = graph::topology(view, *net, persistent, false)?;
+                let mut topology = graph::topology(view, *net, persistent, ZoneCopper::TouchedFillOrOutline)?;
                 let layers = layers.get_or_insert_with(|| stackup_layers(view, &topology));
                 match path_report(&mut topology, start, end, layers) {
                     // Both pads are placed on this net, so a missing node is a pad with no copper.
