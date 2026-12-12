@@ -432,7 +432,8 @@ pub const RECORD_SETTLE_SECONDS: f64 = 1.0;
 struct Recorder {
     key: Option<egui::Key>,
     modifiers: egui::Modifiers,
-    changed_at: f64,
+    /// Timestamp when all keys and modifiers first became released after capturing a key.
+    released_at: Option<f64>,
 }
 
 /// Outcome of advancing [`Recorder`] with one frame's input state.
@@ -441,6 +442,7 @@ enum Recording {
     Waiting,
     Cancelled,
     MultipleKeys,
+    UnsupportedMacControl,
     Complete(String),
 }
 
@@ -449,20 +451,20 @@ impl Recorder {
     fn start(&mut self) {
         self.key = None;
         self.modifiers = egui::Modifiers::NONE;
-        self.changed_at = 0.0;
+        self.released_at = None;
     }
 
     /// Track modifier state: before an ordinary key is pressed, preview only currently held
-    /// modifiers without starting the settle timer; once a key is captured, accumulate modifiers
-    /// and restart the settle timer when they change.
-    fn add_modifiers(&mut self, modifiers: egui::Modifiers, now: f64) {
+    /// modifiers; once a key is captured, accumulate modifiers and reset the settle timer when
+    /// they change.
+    fn add_modifiers(&mut self, modifiers: egui::Modifiers) {
         if self.key.is_none() {
             self.modifiers = modifiers;
         } else {
             let combined = self.modifiers | modifiers;
             if combined != self.modifiers {
                 self.modifiers = combined;
-                self.changed_at = now;
+                self.released_at = None;
             }
         }
     }
@@ -490,11 +492,12 @@ impl Recorder {
 
     /// Advance the recorder on the current platform.
     fn update(&mut self, input: &egui::InputState) -> Recording {
-        self.update_on(input, cfg!(target_os = "windows"))
+        self.update_on(input, cfg!(target_os = "windows"), cfg!(target_os = "macos"))
     }
 
-    /// Advance the recorder with explicit Windows AltGr normalization control for testing.
-    fn update_on(&mut self, input: &egui::InputState, windows: bool) -> Recording {
+    /// Advance the recorder with explicit platform control (Windows AltGr normalization and macOS
+    /// physical-Control rejection) for testing.
+    fn update_on(&mut self, input: &egui::InputState, windows: bool, mac: bool) -> Recording {
         if input.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))) {
             return Recording::Cancelled;
         }
@@ -505,7 +508,7 @@ impl Recorder {
             }
             let chord = |modifiers: &egui::Modifiers| with_altgr(*modifiers, altgr, windows);
             match event {
-                egui::Event::ModifiersChanged(modifiers) => self.add_modifiers(chord(modifiers), input.time),
+                egui::Event::ModifiersChanged(modifiers) => self.add_modifiers(chord(modifiers)),
                 // Physical modifier keys carry modifier state and must never occupy the
                 // ordinary-key slot of a chord.
                 egui::Event::Key {
@@ -518,9 +521,15 @@ impl Recorder {
                         | egui::Key::AltRight
                         | egui::Key::SuperLeft
                         | egui::Key::SuperRight,
+                    pressed,
                     modifiers,
                     ..
-                } => self.add_modifiers(chord(modifiers), input.time),
+                } => {
+                    if *pressed && self.key.is_some() {
+                        self.released_at = None;
+                    }
+                    self.add_modifiers(chord(modifiers));
+                }
                 egui::Event::Key { key, pressed, repeat, modifiers, .. } => {
                     let modifiers = chord(modifiers);
                     if *pressed && *key == egui::Key::Escape {
@@ -533,21 +542,27 @@ impl Recorder {
                         if self.key.is_none() {
                             self.key = Some(*key);
                             self.modifiers = modifiers;
-                            self.changed_at = input.time;
                         }
+                        self.released_at = None;
                     }
-                    self.add_modifiers(modifiers, input.time);
+                    self.add_modifiers(modifiers);
                 }
                 _ => {}
             }
         }
-        self.add_modifiers(with_altgr(input.modifiers, altgr, windows), input.time);
-        if let Some(key) = self.key
-            && input.keys_down.is_empty()
-            && input.modifiers.is_none()
-            && input.time - self.changed_at >= RECORD_SETTLE_SECONDS
-        {
-            return Recording::Complete(key_name(key, self.modifiers));
+        self.add_modifiers(with_altgr(input.modifiers, altgr, windows));
+        if let Some(key) = self.key {
+            if input.keys_down.is_empty() && input.modifiers.is_none() {
+                let released_at = *self.released_at.get_or_insert(input.time);
+                if input.time - released_at >= RECORD_SETTLE_SECONDS {
+                    if mac && self.modifiers.ctrl && !self.modifiers.command {
+                        return Recording::UnsupportedMacControl;
+                    }
+                    return Recording::Complete(key_name(key, self.modifiers));
+                }
+            } else {
+                self.released_at = None;
+            }
         }
         Recording::Waiting
     }
@@ -1181,8 +1196,8 @@ impl Keymap {
             if let Some(id) = self.capturing.clone() {
                 match ctx.input(|input| self.recorder.update(input)) {
                     Recording::Waiting => {
-                        if self.recorder.key.is_some() {
-                            let remaining = ctx.input(|input| RECORD_SETTLE_SECONDS - (input.time - self.recorder.changed_at));
+                        if let Some(released_at) = self.recorder.released_at {
+                            let remaining = ctx.input(|input| RECORD_SETTLE_SECONDS - (input.time - released_at));
                             if remaining > 0.0
                                 && let Ok(delay) = std::time::Duration::try_from_secs_f64(remaining)
                             {
@@ -1202,6 +1217,13 @@ impl Keymap {
                         self.recorder.start();
                         self.conflict = None;
                         self.message = Some("Press one key with optional modifiers at a time.".to_owned());
+                        ctx.request_repaint();
+                    }
+                    Recording::UnsupportedMacControl => {
+                        self.capturing = None;
+                        self.recorder.start();
+                        self.conflict = None;
+                        self.message = Some("Use Command instead of Control alone on macOS, or combine Control+Command.".to_owned());
                         ctx.request_repaint();
                     }
                     Recording::Complete(name) => {
@@ -1241,7 +1263,7 @@ impl Keymap {
                 let keys = self.keys(spec.id);
                 if row_matches(spec, &keys, searching, page_matched, global_query, &local_query) {
                     if searching {
-                        settings::record_search_hit(ui, spec.label);
+                        settings::record_search_hit(ui, spec.id);
                     }
                     rows.push((spec, keys));
                 }
@@ -1306,12 +1328,16 @@ impl Keymap {
                 shortcuts::Column::new("Shortcuts", 1.5).flex().min_content_width(bindings_width),
                 shortcuts::Column::new("", 0.0).icon_only().min_content_width(t.control_height * 2.0 + t.space_4),
             ];
+            let mut row_rects = Vec::new();
             shortcuts::table_custom(ui, "shortcuts", &columns, "No matching shortcuts", |ui, table| {
                 table.headers(ui, |_, _| false);
                 for (section, rows) in &groups {
                     let state = egui::Id::unique("pcbcraft_keymap_group").with(*section);
                     let (previous_query, mut open) = ui.data(|data| data.get_temp::<(String, bool)>(state)).unwrap_or((query_key.clone(), true));
-                    if previous_query != query_key || searching || rows.iter().any(|(spec, _)| self.capturing.as_deref() == Some(spec.id)) {
+                    if previous_query != query_key
+                        || searching
+                        || rows.iter().any(|(spec, _)| self.capturing.as_deref() == Some(spec.id) || settings::is_revealing(ui, spec.id))
+                    {
                         open = true;
                     }
                     table.group(ui, section, section, rows.len(), &mut open);
@@ -1319,15 +1345,19 @@ impl Keymap {
                     if open {
                         for (spec, keys) in rows {
                             let row_capturing = self.capturing.as_deref() == Some(spec.id);
-                            table.row(ui, spec.id, row_capturing, |row| {
+                            let response = table.row(ui, spec.id, row_capturing, |row| {
                                 if let Some(chosen) = self.shortcut_row(row, spec, keys) {
                                     action = Some(chosen);
                                 }
                             });
+                            row_rects.push((spec.id, response.rect));
                         }
                     }
                 }
             });
+            for (id, rect) in row_rects {
+                settings::outline_custom_row(ui, id, rect);
+            }
         });
 
         if action.is_some() {
@@ -2238,37 +2268,122 @@ mod tests {
             repeat: false,
             modifiers: input.modifiers,
         });
-        assert_eq!(rec.update_on(&input, false), Recording::Waiting);
+        assert_eq!(rec.update_on(&input, false, false), Recording::Waiting);
         assert!(rec.key.is_none());
         assert_eq!(rec.preview().as_deref(), Some(format!("{}…", shortcuts::chord_label("Ctrl+Shift+")).as_str()));
 
         // Releasing modifiers before an ordinary key clears the preview and never completes.
         let release_mods = input_at(5.0, egui::Modifiers::NONE);
-        assert_eq!(rec.update_on(&release_mods, false), Recording::Waiting);
+        assert_eq!(rec.update_on(&release_mods, false, false), Recording::Waiting);
         assert_eq!(rec.preview(), None);
 
-        // Pressing an ordinary key with Ctrl+Shift starts the settle timer.
+        // Pressing an ordinary key with Ctrl+Shift captures the chord without starting settle.
         let mods = egui::Modifiers { ctrl: true, command: true, shift: true, ..egui::Modifiers::NONE };
         let mut press = input_at(10.0, mods);
         press.keys_down.insert(egui::Key::J);
         press.events.push(egui::Event::Key { key: egui::Key::J, physical_key: Some(egui::Key::J), pressed: true, repeat: false, modifiers: mods });
-        assert_eq!(rec.update_on(&press, false), Recording::Waiting);
+        assert_eq!(rec.update_on(&press, false, false), Recording::Waiting);
+        assert_eq!(rec.released_at, None);
         assert_eq!(rec.preview().as_deref(), Some(format!("{}…", shortcuts::chord_label("Ctrl+Shift+J")).as_str()));
         assert_eq!(rec.hint(&press), "Release keys…");
 
-        // While keys are still held even past 1.0 s, it stays Waiting.
+        // Holding J past RECORD_SETTLE_SECONDS keeps Waiting with no release timestamp.
         let mut still_held = input_at(12.0, mods);
         still_held.keys_down.insert(egui::Key::J);
-        assert_eq!(rec.update_on(&still_held, false), Recording::Waiting);
+        assert_eq!(rec.update_on(&still_held, false, false), Recording::Waiting);
+        assert_eq!(rec.released_at, None);
 
-        // Immediately after release (< 1.0 s from changed_at), stays Waiting.
-        let before_settle = input_at(10.5, egui::Modifiers::NONE);
-        assert_eq!(rec.update_on(&before_settle, false), Recording::Waiting);
-        assert_eq!(rec.hint(&before_settle), "Saving shortcut…");
+        // Releasing J while modifiers remain held still does not start the settle timer.
+        let mods_still_held = input_at(12.5, mods);
+        assert_eq!(rec.update_on(&mods_still_held, false, false), Recording::Waiting);
+        assert_eq!(rec.released_at, None);
+        assert_eq!(rec.hint(&mods_still_held), "Release keys…");
 
-        // Once all keys and modifiers are released and >= RECORD_SETTLE_SECONDS has elapsed -> Complete.
-        let settled = input_at(10.0 + RECORD_SETTLE_SECONDS, egui::Modifiers::NONE);
-        assert_eq!(rec.update_on(&settled, false), Recording::Complete("Ctrl+Shift+J".to_owned()));
+        // Releasing all keys and modifiers at t=13.0 records released_at=13.0 and does NOT commit
+        // immediately even though press was 3.0 s ago.
+        let released = input_at(13.0, egui::Modifiers::NONE);
+        assert_eq!(rec.update_on(&released, false, false), Recording::Waiting);
+        assert_eq!(rec.released_at, Some(13.0));
+        assert_eq!(rec.hint(&released), "Saving shortcut…");
+
+        // Before RECORD_SETTLE_SECONDS has elapsed since release, stays Waiting.
+        let before_settle = input_at(13.5, egui::Modifiers::NONE);
+        assert_eq!(rec.update_on(&before_settle, false, false), Recording::Waiting);
+        assert_eq!(rec.released_at, Some(13.0));
+
+        // Once RECORD_SETTLE_SECONDS has elapsed after release -> Complete.
+        let settled = input_at(13.0 + RECORD_SETTLE_SECONDS, egui::Modifiers::NONE);
+        assert_eq!(rec.update_on(&settled, false, false), Recording::Complete("Ctrl+Shift+J".to_owned()));
+    }
+
+    #[test]
+    fn recorder_rejects_physical_control_only_on_macos_and_keeps_command_chords() {
+        let input_at = |time: f64, modifiers: egui::Modifiers| {
+            let mut input = egui::InputState::default();
+            input.time = time;
+            input.modifiers = modifiers;
+            input
+        };
+        let control = egui::Modifiers { ctrl: true, ..egui::Modifiers::NONE };
+        let control_shift = egui::Modifiers { ctrl: true, shift: true, ..egui::Modifiers::NONE };
+        let command = egui::Modifiers { mac_cmd: true, command: true, ..egui::Modifiers::NONE };
+        let control_command = egui::Modifiers { ctrl: true, mac_cmd: true, command: true, ..egui::Modifiers::NONE };
+
+        // Physical Control+J (without Command) is rejected on macOS.
+        for mods in [control, control_shift] {
+            let mut rec = Recorder::default();
+            let mut press = input_at(1.0, mods);
+            press.keys_down.insert(egui::Key::J);
+            press.events.push(pressed(egui::Key::J, mods));
+            assert_eq!(rec.update_on(&press, false, true), Recording::Waiting);
+            assert_eq!(rec.update_on(&input_at(1.1, egui::Modifiers::NONE), false, true), Recording::Waiting);
+            assert_eq!(rec.update_on(&input_at(1.1 + RECORD_SETTLE_SECONDS, egui::Modifiers::NONE), false, true), Recording::UnsupportedMacControl);
+        }
+
+        // Command+J completes as canonical Ctrl+J on macOS and matches dispatch.
+        let mut rec = Recorder::default();
+        let mut press = input_at(2.0, command);
+        press.keys_down.insert(egui::Key::J);
+        press.events.push(pressed(egui::Key::J, command));
+        assert_eq!(rec.update_on(&press, false, true), Recording::Waiting);
+        assert_eq!(rec.update_on(&input_at(2.1, egui::Modifiers::NONE), false, true), Recording::Waiting);
+        let cmd_j = rec.update_on(&input_at(2.1 + RECORD_SETTLE_SECONDS, egui::Modifiers::NONE), false, true);
+        assert_eq!(cmd_j, Recording::Complete("Ctrl+J".to_owned()));
+        let mut km = Keymap::default();
+        assert_eq!(km.bind(SCHEMATIC_DRAW_WIRE, "Ctrl+J", false), Ok(()));
+        assert!(km.matches_mods(SCHEMATIC_DRAW_WIRE, egui::Key::J, command, true));
+        assert!(!km.matches_mods(SCHEMATIC_DRAW_WIRE, egui::Key::J, control, true));
+
+        // Control+Command+J (even when Control arrives before Command) completes as Ctrl+Cmd+J.
+        let mut rec = Recorder::default();
+        let mut press = input_at(3.0, control);
+        press.keys_down.insert(egui::Key::J);
+        press.events.push(pressed(egui::Key::J, control));
+        assert_eq!(rec.update_on(&press, false, true), Recording::Waiting);
+        let mut add_cmd = input_at(3.1, control_command);
+        add_cmd.keys_down.insert(egui::Key::J);
+        add_cmd.events.push(egui::Event::ModifiersChanged(control_command));
+        assert_eq!(rec.update_on(&add_cmd, false, true), Recording::Waiting);
+        assert_eq!(rec.update_on(&input_at(3.2, egui::Modifiers::NONE), false, true), Recording::Waiting);
+        assert_eq!(
+            rec.update_on(&input_at(3.2 + RECORD_SETTLE_SECONDS, egui::Modifiers::NONE), false, true),
+            Recording::Complete("Ctrl+Cmd+J".to_owned())
+        );
+        assert_eq!(km.bind(SCHEMATIC_DRAW_WIRE, "Ctrl+Cmd+J", false), Ok(()));
+        assert!(km.matches_mods(SCHEMATIC_DRAW_WIRE, egui::Key::J, control_command, true));
+        assert!(!km.matches_mods(SCHEMATIC_DRAW_WIRE, egui::Key::J, control, true));
+
+        // On non-macOS platforms, Control+J still completes normally.
+        let mut rec = Recorder::default();
+        let mut press = input_at(4.0, CTRL);
+        press.keys_down.insert(egui::Key::J);
+        press.events.push(pressed(egui::Key::J, CTRL));
+        assert_eq!(rec.update_on(&press, false, false), Recording::Waiting);
+        assert_eq!(rec.update_on(&input_at(4.1, egui::Modifiers::NONE), false, false), Recording::Waiting);
+        assert_eq!(
+            rec.update_on(&input_at(4.1 + RECORD_SETTLE_SECONDS, egui::Modifiers::NONE), false, false),
+            Recording::Complete("Ctrl+J".to_owned())
+        );
     }
 
     #[test]
@@ -2289,13 +2404,13 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         });
-        assert_eq!(rec.update_on(&esc, false), Recording::Cancelled);
+        assert_eq!(rec.update_on(&esc, false, false), Recording::Cancelled);
 
         // Window focus loss cancels recording.
         let mut rec = Recorder::default();
         let mut blur = input_at(1.0);
         blur.events.push(egui::Event::WindowFocused(false));
-        assert_eq!(rec.update_on(&blur, false), Recording::Cancelled);
+        assert_eq!(rec.update_on(&blur, false, false), Recording::Cancelled);
 
         // Two distinct non-modifier keys return MultipleKeys.
         let mut rec = Recorder::default();
@@ -2314,7 +2429,7 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         });
-        assert_eq!(rec.update_on(&multi, false), Recording::MultipleKeys);
+        assert_eq!(rec.update_on(&multi, false, false), Recording::MultipleKeys);
     }
 
     fn pressed(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {

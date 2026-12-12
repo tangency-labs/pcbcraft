@@ -821,6 +821,15 @@ impl PcbApp {
         }
     }
 
+    /// Restore unapplied shortcut edits when another dialog displaces an open Preferences window
+    /// (or an Add Agent dialog waiting to return to it) before Apply or OK confirms them.
+    pub(crate) fn dismiss_unapplied_preferences(&mut self) {
+        if let Some(window) = self.dialog.preferences_window() {
+            self.keymap.stop_capture();
+            self.keymap.custom = window.kept_keymap().clone();
+        }
+    }
+
     /// Shortcut hint for the ribbon's Search commands control on desktop; `None` in the browser.
     pub(crate) fn command_search_shortcut(&self) -> Option<String> {
         #[cfg(not(target_arch = "wasm32"))]
@@ -1561,14 +1570,32 @@ impl PcbApp {
     }
 
     /// Retire the remap form's capture before either Assistant settings dialog displaces it.
+    /// When Preferences is already open (or waiting behind Add Agent), keep its existing window
+    /// and pre-edit snapshot intact instead of starting a new one over unapplied edits.
     #[cfg(not(target_arch = "wasm32"))]
     fn open_assistant_settings(&mut self, request: assistant::SettingsRequest) {
         self.dismiss_library_pin_remap();
+        let existing_preferences = match std::mem::replace(&mut self.dialog, Dialog::None) {
+            Dialog::Preferences(window) => Some(window),
+            Dialog::Agent { return_to, .. } => return_to,
+            _ => None,
+        };
         self.dialog = match request {
             assistant::SettingsRequest::Settings => {
-                Dialog::Preferences(preferences::PreferencesWindow::at_ai(self.preferences.clone(), &self.keymap))
+                if let Some(mut window) = existing_preferences {
+                    self.keymap.stop_capture();
+                    window.show_ai();
+                    Dialog::Preferences(window)
+                } else {
+                    Dialog::Preferences(preferences::PreferencesWindow::at_ai(self.preferences.clone(), &self.keymap))
+                }
             }
-            assistant::SettingsRequest::Add(form) => Dialog::Agent { form, return_to: None },
+            assistant::SettingsRequest::Add(form) => {
+                if existing_preferences.is_some() {
+                    self.keymap.stop_capture();
+                }
+                Dialog::Agent { form, return_to: existing_preferences }
+            }
         };
     }
 

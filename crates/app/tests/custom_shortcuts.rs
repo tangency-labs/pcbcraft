@@ -602,3 +602,87 @@ fn custom_shortcuts_timer_settle_updates_row_and_footer_without_extra_input() ->
     assert!(require_target(&h, "preferences:apply")?.enabled);
     Ok(())
 }
+
+#[test]
+fn custom_shortcuts_settle_period_measures_from_release_after_long_hold() -> TestResult {
+    let mut h = new_harness(PcbApp::default());
+    open_shortcuts_on_schematic(&mut h);
+    set_filter(&mut h, "schematic.draw_wire")?;
+    click_target(&mut h, "keymap:capture:schematic.draw_wire")?;
+
+    // Hold J down for 1.5 s (15 steps of 0.1 s), longer than RECORD_SETTLE_SECONDS.
+    h.event(egui::Event::Key { key: Key::J, physical_key: Some(Key::J), pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    for _ in 0..15 {
+        h.step();
+        assert_eq!(h.state().keymap().effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("W"));
+    }
+
+    // Releasing J must NOT commit immediately even though press happened 1.5 s earlier.
+    h.event(egui::Event::Key { key: Key::J, physical_key: Some(Key::J), pressed: false, repeat: false, modifiers: Modifiers::NONE });
+    h.step();
+    assert_eq!(h.state().keymap().effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("W"));
+    assert!(repaint_delay(&h) < Duration::MAX, "release frame must schedule a settle timer repaint");
+
+    // 0.5 s after release: still waiting for the full 1.0 s post-release settle period.
+    for _ in 0..5 {
+        h.step();
+        assert_eq!(h.state().keymap().effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("W"));
+        assert!(repaint_delay(&h) < Duration::MAX);
+    }
+
+    // Advancing the remaining ~0.6 s after release commits J.
+    let mut committed = false;
+    for _ in 0..8 {
+        h.step();
+        if h.state().keymap().effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref() == Some("J") {
+            committed = true;
+            break;
+        }
+    }
+    assert!(committed, "shortcut should commit 1.0 s after release");
+    Ok(())
+}
+
+#[test]
+fn custom_shortcuts_global_search_cursor_and_enter_reveal_scroll_into_view() -> TestResult {
+    let mut h = new_harness(PcbApp::default());
+    click(&mut h, "Preferences");
+    click(&mut h, "Shortcuts");
+
+    // Near the bottom of the Shortcuts table, Pour copper starts scrolled below the viewport.
+    assert!(find_target(&h, "keymap:capture:board.pour_copper").is_none(), "Pour copper should start below the scroll viewport");
+
+    // Switch back to Appearance, search for Pour copper, and press Enter.
+    click(&mut h, "Appearance");
+    click_target(&mut h, "preferences:search")?;
+    h.event(egui::Event::Text("Pour copper".to_owned()));
+    h.run();
+    h.run();
+    assert!(find_target(&h, "keymap:capture:board.pour_copper").is_some());
+
+    h.key_press(Key::Enter);
+    h.run();
+    h.run();
+
+    // Enter must switch to Shortcuts, clear search, and scroll Pour copper into the visible area.
+    assert!(find_target(&h, "keymap:filter").is_some(), "Shortcuts page should be active after Enter");
+    assert!(find_target(&h, "keymap:capture:board.pour_copper").is_some(), "Pour copper must be scrolled into view after Enter reveal");
+    assert!(repaint_delay(&h) < Duration::MAX, "active reveal outline should keep requesting repaint");
+
+    // Arrow-key search selection across duplicate-label rows ("Move" in Schematic, PCB, Library):
+    // pressing ArrowDown once targets Board Move rather than Schematic Move.
+    click(&mut h, "Appearance");
+    click_target(&mut h, "preferences:search")?;
+    h.event(egui::Event::Text("Move".to_owned()));
+    h.run();
+    h.run();
+    h.key_press(Key::ArrowDown);
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    h.run();
+
+    assert!(find_target(&h, "keymap:filter").is_some());
+    assert!(find_target(&h, "keymap:capture:board.move").is_some(), "Board Move must be scrolled into view after ArrowDown + Enter");
+    Ok(())
+}

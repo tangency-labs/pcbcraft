@@ -2969,6 +2969,102 @@ fn project_save_choices_fit_a_narrow_window() {
     assert!(!harness.state().files.busy());
 }
 
+/// Displacing an open Preferences window with SaveChanges on a dirty project restores unapplied
+/// shortcut edits instead of confirming or persisting them.
+#[test]
+fn interrupted_preferences_does_not_confirm_or_persist_unapplied_shortcuts() {
+    let mut h = harness();
+    new_project(&mut h);
+    let rev = h.state().session.revision();
+    let placed = h.state_mut().session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":rev}));
+    assert!(placed.is_ok());
+    assert!(h.state().files.dirty(&h.state().session));
+
+    // Open Preferences, record an unapplied shortcut edit, and capture the pre-displacement keymap.
+    h.state_mut().open_preferences();
+    assert_eq!(h.state_mut().keymap.bind(keymap::SCHEMATIC_DRAW_WIRE, "J", false), Ok(()));
+    let before = h.state().persisted_keymap().into_owned();
+    assert!(before.custom.is_empty());
+
+    // Closing the final native window displaces Preferences with SaveChanges.
+    let ctx = h.ctx.clone();
+    h.state_mut().begin_project_close(&ctx);
+    assert!(matches!(h.state().dialog, Dialog::SaveChanges(unsaved::Then::Close)));
+    assert_eq!(h.state().keymap.effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("W"));
+    assert_eq!(*h.state().persisted_keymap(), before);
+
+    // Cancelling the close prompt leaves the original binding intact and persists nothing.
+    h.run();
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().keymap.effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("W"));
+    assert!(h.state().keymap.custom.is_empty());
+
+    // An already-applied shortcut survives displacement while a later unapplied edit is discarded.
+    assert_eq!(h.state_mut().keymap.bind(keymap::SCHEMATIC_DRAW_WIRE, "F6", false), Ok(()));
+    h.state_mut().open_preferences();
+    assert_eq!(h.state_mut().keymap.bind(keymap::SCHEMATIC_DRAW_WIRE, "J", false), Ok(()));
+    h.state_mut().begin_project_close(&ctx);
+    assert!(matches!(h.state().dialog, Dialog::SaveChanges(unsaved::Then::Close)));
+    assert_eq!(h.state().keymap.effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("F6"));
+}
+
+/// Opening AI settings from the Assistant while Preferences is open keeps the existing
+/// Preferences window and its pre-edit shortcut snapshot so Cancel still reverts unapplied edits.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn opening_ai_settings_while_preferences_open_preserves_shortcut_snapshot() {
+    let mut h = harness();
+    h.state_mut().open_preferences();
+    let session = match &h.state().dialog {
+        Dialog::Preferences(window) => window.session(),
+        other => {
+            assert!(matches!(other, Dialog::Preferences(_)));
+            0
+        }
+    };
+    assert_eq!(h.state_mut().keymap.bind(keymap::SCHEMATIC_DRAW_WIRE, "J", false), Ok(()));
+
+    // Clicking "AI settings…" switches the open window to the AI page without re-snapshotting.
+    h.state_mut().open_assistant_settings(assistant::SettingsRequest::Settings);
+    match &h.state().dialog {
+        Dialog::Preferences(window) => {
+            assert_eq!(window.session(), session);
+            assert!(window.kept_keymap().is_empty());
+        }
+        other => assert!(matches!(other, Dialog::Preferences(_)), "expected Preferences, got {other:?}"),
+    }
+    h.run();
+    h.get_by_label("Show AI features");
+
+    // Cancel restores the original shortcut from before Preferences opened.
+    click(&mut h, "Cancel");
+    assert_eq!(h.state().keymap.effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("W"));
+    assert!(h.state().keymap.custom.is_empty());
+
+    // OK keeps the edit after switching to the AI page.
+    h.state_mut().open_preferences();
+    assert_eq!(h.state_mut().keymap.bind(keymap::SCHEMATIC_DRAW_WIRE, "J", false), Ok(()));
+    h.state_mut().open_assistant_settings(assistant::SettingsRequest::Settings);
+    h.run();
+    h.get_by_label("Show AI features");
+    click(&mut h, "OK");
+    assert_eq!(h.state().keymap.effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("J"));
+
+    // Opening Add agent from the Assistant while Preferences is open keeps Preferences behind it.
+    h.state_mut().open_preferences();
+    assert_eq!(h.state_mut().keymap.bind(keymap::SCHEMATIC_DRAW_WIRE, "F6", false), Ok(()));
+    h.state_mut().open_assistant_settings(assistant::SettingsRequest::Add(Box::default()));
+    assert!(matches!(h.state().dialog, Dialog::Agent { return_to: Some(_), .. }));
+    assert_eq!(h.state().persisted_keymap().effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("J"));
+    h.run();
+    h.get_by_label("Add agent");
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::Preferences(_)));
+    click(&mut h, "Cancel");
+    assert_eq!(h.state().keymap.effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("J"));
+}
+
 // Compile the native integration predicate here so app tests exercise the shipped patch.
 #[path = "../../../vendor/eframe/src/native/canvas_shortcut.rs"]
 mod native_canvas_shortcut;

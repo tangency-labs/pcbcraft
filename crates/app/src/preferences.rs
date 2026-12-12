@@ -814,6 +814,13 @@ impl PreferencesWindow {
         Self { state: WindowState { page: AI, query: String::new() }, ..Self::new(preferences, keymap) }
     }
 
+    /// Switch an already-open Preferences window to its AI page while keeping its Cancel snapshot.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn show_ai(&mut self) {
+        self.state.page = AI;
+        self.state.query.clear();
+    }
+
     /// Draw the window. OK keeps the changes; Cancel, Esc and × restore the kept settings and
     /// shortcuts; Apply keeps them and stays open; Restore page defaults resets the open page only.
     /// `keymap` drives the interactive Shortcuts page. The AI page saves its own settings as they

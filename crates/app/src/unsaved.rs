@@ -68,6 +68,7 @@ impl PcbApp {
     pub(crate) fn unless_unsaved(&mut self, then: Then, ctx: &egui::Context) {
         self.dismiss_library_pin_remap();
         if self.files.dirty(&self.session) {
+            self.dismiss_unapplied_preferences();
             self.dialog = Dialog::SaveChanges(then);
         } else {
             self.carry_on(then, ctx);
@@ -97,6 +98,7 @@ impl PcbApp {
     pub(super) fn begin_project_close(&mut self, ctx: &egui::Context) {
         self.dismiss_library_pin_remap();
         if self.library_editors.unsaved() || self.library_editors.busy() {
+            self.dismiss_unapplied_preferences();
             self.dialog = Dialog::LibraryClose(None);
             ctx.send_viewport_cmd_to(crate::editor_windows::viewport(self.views.main), ViewportCommand::Focus);
             return;
@@ -109,6 +111,7 @@ impl PcbApp {
             self.waiting = Some(Waiting::ToDecide(Then::Close));
             self.file_notice = Some("PCBCraft will close when the file operation finishes".to_owned());
         } else if self.files.dirty(&self.session) {
+            self.dismiss_unapplied_preferences();
             ctx.send_viewport_cmd_to(crate::editor_windows::viewport(self.views.main), ViewportCommand::Focus);
             self.dialog = Dialog::SaveChanges(Then::Close);
         } else {
@@ -139,6 +142,7 @@ impl PcbApp {
             self.carry_on(then, ctx);
         } else if ask {
             self.dismiss_library_pin_remap();
+            self.dismiss_unapplied_preferences();
             self.dialog = Dialog::SaveChanges(then);
         }
     }

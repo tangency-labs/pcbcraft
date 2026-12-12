@@ -391,17 +391,45 @@ pub fn page_matched(ui: &Ui) -> bool {
 }
 
 /// Register a custom-drawn row as a Preferences search hit so probe passes include the page
-/// and pressing Enter jumps to it.
-pub fn record_search_hit(ui: &Ui, label: &str) {
+/// and arrow keys / Enter can target it. Pass the same `id` to [`outline_custom_row`] and
+/// [`is_revealing`].
+pub fn record_search_hit(ui: &Ui, id: &str) {
     with_search(ui, |search| {
         if search.query.is_empty() {
             return;
         }
         search.hits += 1;
         if search.probing == 0 {
-            search.found.push(Hit { page: search.page, label: label.to_owned() });
+            search.found.push(Hit { page: search.page, label: id.to_owned() });
         }
     });
+}
+
+/// Whether the Preferences search reveal state currently targets the custom row `id` on this page.
+pub fn is_revealing(ui: &Ui, id: &str) -> bool {
+    with_search(ui, |search| {
+        search.query.is_empty()
+            && search.probing == 0
+            && search.reveal.as_ref().is_some_and(|(revealed, _)| revealed.page == search.page && revealed.label == id)
+    })
+}
+
+/// Connect a custom-drawn row's rectangle to the Preferences search cursor and Enter-reveal
+/// state, matching [`row_with_keywords`]. Call on non-probe passes with the same `id` passed to
+/// [`record_search_hit`]; returns `(cursor, reveal)`.
+pub fn outline_custom_row(ui: &Ui, id: &str, rect: Rect) -> (bool, bool) {
+    let (cursor, reveal) = with_search(ui, |search| {
+        if search.probing > 0 {
+            return (false, false);
+        }
+        let hit = Hit { page: search.page, label: id.to_owned() };
+        let active = !search.query.is_empty();
+        let cursor = active && search.last_found.get(search.cursor) == Some(&hit);
+        let reveal = !active && search.reveal.as_ref().is_some_and(|(revealed, _)| *revealed == hit);
+        (cursor, reveal)
+    });
+    outline_hit(ui, rect, cursor, reveal);
+    (cursor, reveal)
 }
 
 /// Whether `text` matches a Preferences search `query` using the same folded prefix/word-start/
