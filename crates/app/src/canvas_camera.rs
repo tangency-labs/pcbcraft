@@ -1028,7 +1028,16 @@ impl Camera {
     /// Fit does, for a picture without an editor. A small sheet is enlarged up to `zoom_limit`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn frame_sheet(&mut self, project: &Project, region: Option<[Point; 2]>, rect: Rect, zoom_limit: f32) {
-        let Some([min, max]) = region else { return self.fit_within(project, rect, zoom_limit) };
+        match region {
+            Some(region) => self.frame_region(region, rect),
+            None => self.fit_within(project, rect, zoom_limit),
+        }
+    }
+
+    /// Frame `region`, whose sides must not be empty, at the largest scale that shows all of it in
+    /// `rect`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn frame_region(&mut self, [min, max]: [Point; 2], rect: Rect) {
         let points = |nm: i64| nm as f32 / GRID_NM as f32 * theme::SCHEMATIC_GRID_SPACING;
         let size = vec2(points(max.x_nm.saturating_sub(min.x_nm)), points(max.y_nm.saturating_sub(min.y_nm)));
         self.zoom = (rect.width() / size.x).min(rect.height() / size.y).clamp(MIN_ZOOM, MAX_ZOOM);

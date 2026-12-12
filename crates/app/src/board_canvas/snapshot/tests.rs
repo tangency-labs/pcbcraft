@@ -1,0 +1,187 @@
+use super::*;
+use pcbcraft_engine::Session;
+
+const MM: i64 = 1_000_000;
+
+/// A board with a drawn outline, a footprint with silkscreen and courtyard, a track on each outer
+/// copper layer and a zone on the bottom one.
+fn board() -> Session {
+    let schematic = r#"(kicad_sch (version 20231120)
+        (lib_symbols (symbol "Test:One" (property "Reference" "U")
+            (symbol "One_1_1"
+                (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
+        (symbol (lib_id "Test:One") (at 20 20 0) (unit 1) (property "Reference" "U1")))"#;
+    let board = r#"(kicad_pcb (version 20260206)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (25 "Edge.Cuts" user) (31 "F.CrtYd" user))
+        (gr_rect (start 0 0) (end 40 20) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts"))
+        (footprint "Test:One" (layer "F.Cu") (at 10 10) (property "Reference" "U1")
+            (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu" "F.Mask"))
+            (fp_line (start -2 3) (end 2 3) (stroke (width 0.5) (type solid)) (layer "F.SilkS"))
+            (fp_rect (start -3 -3) (end 3 4) (stroke (width 0.05) (type solid)) (fill no) (layer "F.CrtYd")))
+        (segment (start 10 10) (end 20 10) (width 1) (layer "F.Cu"))
+        (segment (start 5 17) (end 35 17) (width 1) (layer "B.Cu")))"#;
+    let imported = pcbcraft_engine::kicad_import::import(schematic, "Layout picture").unwrap();
+    let imported = pcbcraft_engine::kicad_import::board::import(imported, board).unwrap();
+    let mut session = Session::default();
+    session.open_snapshot(imported.project);
+    session
+}
+
+fn view(session: &Session) -> BoardView<'_> {
+    let project = session.project().unwrap();
+    project.board_view(project.board_target().unwrap()).unwrap()
+}
+
+fn layer(board: BoardView<'_>, purpose: LayerPurpose, side: Option<Side>) -> Uuid {
+    board.layers().into_iter().find(|layer| layer.purpose == purpose && layer.side == side).unwrap().id
+}
+
+/// The colour where the picture draws a board point.
+fn at(snapshot: &LayoutSnapshot, mirrored: bool, x_mm: f64, y_mm: f64) -> [u8; 4] {
+    let [min, max] = snapshot.region;
+    let [x, y] = [(x_mm, min.x_nm, max.x_nm), (y_mm, min.y_nm, max.y_nm)].map(|(mm, min, max)| (mm * 1e6 - min as f64) / (max - min) as f64);
+    let x = if mirrored { 1.0 - x } else { x };
+    let side = |fraction: f64, pixels: u32| (fraction * f64::from(pixels)) as u32;
+    snapshot.image.pixel(side(x, snapshot.image.width()), side(y, snapshot.image.height())).unwrap()
+}
+
+/// Without choices the picture is a new board view: fabrication and courtyard layers are hidden,
+/// the top copper is active and the whole board is in the image.
+#[test]
+fn a_default_picture_shows_what_a_new_view_shows() {
+    let session = board();
+    let shown = render_layout(view(&session), &LayoutView::default(), [400, 300]).unwrap();
+    let hidden = layer(view(&session), LayerPurpose::Courtyard, Some(Side::Front));
+    assert!(shown.layers.iter().all(|layer| !matches!(layer.purpose, LayerPurpose::Courtyard | LayerPurpose::Fabrication)));
+    assert!(view(&session).layers().iter().any(|layer| layer.id == hidden));
+    assert_eq!(shown.active, Some(layer(view(&session), LayerPurpose::Copper, Some(Side::Front))));
+    assert_eq!(shown.pours, Pours::None);
+    let [min, max] = shown.region;
+    assert!(min.x_nm < 0 && min.y_nm < 0 && max.x_nm > 40 * MM && max.y_nm > 20 * MM, "{:?}", shown.region);
+    let background = at(&shown, false, 30.0, 5.0);
+    assert_ne!(at(&shown, false, 17.0, 10.0), background, "the top track");
+    assert_ne!(at(&shown, false, 30.0, 17.0), background, "the bottom track");
+    if let Ok(dir) = std::env::var("PCBCRAFT_SHEET_PNG") {
+        let dark = LayoutView { dark: true, bottom: true, ..Default::default() };
+        for (name, view_of) in [("layout-top", LayoutView::default()), ("layout-bottom", dark)] {
+            let shown = render_layout(view(&session), &view_of, [800, 600]).unwrap();
+            std::fs::write(format!("{dir}/{name}.png"), shown.image.to_png().unwrap()).unwrap();
+        }
+    }
+}
+
+/// Only the chosen layers are drawn, and the nearest chosen copper becomes the active layer.
+#[test]
+fn chosen_layers_replace_the_default_ones() {
+    let session = board();
+    let back = layer(view(&session), LayerPurpose::Copper, Some(Side::Back));
+    let choice = LayoutView { layers: Some(vec![back]), ..Default::default() };
+    let shown = render_layout(view(&session), &choice, [400, 300]).unwrap();
+    assert_eq!(shown.layers.iter().map(|layer| layer.id).collect::<Vec<_>>(), [back]);
+    assert_eq!(shown.active, Some(back));
+    let background = at(&shown, false, 30.0, 5.0);
+    assert_eq!(at(&shown, false, 17.0, 10.0), background, "the top track is hidden");
+    assert_ne!(at(&shown, false, 30.0, 17.0), background, "the bottom track");
+
+    let unknown = LayoutView { layers: Some(vec![Uuid::nil()]), ..Default::default() };
+    assert!(render_layout(view(&session), &unknown, [400, 300]).unwrap_err().contains("not on this board"));
+}
+
+/// From below X is reversed, the reported area stays in board coordinates and the bottom copper
+/// is active. A region is fitted exactly when the proportions match.
+#[test]
+fn a_region_can_be_seen_from_below() {
+    let session = board();
+    let region = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 24 * MM, y_nm: 18 * MM }];
+    let shots = [false, true].map(|bottom| {
+        let choice = LayoutView { region: Some(region), bottom, ..Default::default() };
+        render_layout(view(&session), &choice, [400, 300]).unwrap()
+    });
+    for (shown, bottom) in shots.iter().zip([false, true]) {
+        let corners = shown.region.map(|at| [at.x_nm, at.y_nm]).concat();
+        let expected = region.map(|at| [at.x_nm, at.y_nm]).concat();
+        assert!(corners.iter().zip(expected).all(|(a, b)| a.abs_diff(b) < 20_000), "{corners:?}");
+        let background = at(shown, bottom, 22.0, 5.0);
+        assert_ne!(at(shown, bottom, 18.0, 10.0), background, "the top track, bottom: {bottom}");
+        assert_eq!(at(shown, bottom, 2.0, 10.0), background, "left of the pad, bottom: {bottom}");
+    }
+    assert_eq!(shots[1].active, Some(layer(view(&session), LayerPurpose::Copper, Some(Side::Back))));
+
+    for region in [[region[1], region[0]], [region[0], region[0]]] {
+        let choice = LayoutView { region: Some(region), ..Default::default() };
+        assert!(render_layout(view(&session), &choice, [400, 300]).is_err());
+    }
+}
+
+/// For one view, the picture has the same shapes, text and arcs in the same order as a live
+/// editor canvas that nobody points at.
+#[test]
+fn a_picture_paints_what_the_editor_paints() {
+    let session = board();
+    let canvas = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200., 800.));
+    let paint_with = |source: Option<ViewInput>, enabled: bool| {
+        let ctx = egui::Context::default();
+        pcbcraft_chrome::install(&ctx);
+        pcbcraft_chrome::theme::apply_theme(&ctx, false, None);
+        ctx.begin_pass(egui::RawInput { screen_rect: Some(canvas), ..Default::default() });
+        let layer = egui::UiBuilder::new().layer_id(egui::LayerId::background()).max_rect(canvas);
+        let mut ui = Ui::new(ctx.clone(), egui::Id::new("canvas"), layer);
+        let (mut camera, mut state) = (Camera::board(), state(view(&session), &LayoutView::default()).unwrap());
+        camera.request_fit();
+        if source.is_some() {
+            assert_eq!(paint(&mut ui, view(&session), &mut camera, &mut state), None);
+        } else {
+            let _ = show(
+                &mut ui,
+                view(&session),
+                &mut camera,
+                &mut state,
+                None,
+                &BTreeSet::new(),
+                None,
+                Default::default(),
+                &Default::default(),
+                enabled,
+                enabled,
+                Default::default(),
+                0,
+                Default::default(),
+                "PCB layout",
+                &[],
+                Default::default(),
+                Default::default(),
+                &Default::default(),
+                None,
+            );
+        }
+        let mut output = ctx.end_pass();
+        output.textures_delta.clear();
+        output.shapes.retain(|shape| !matches!(shape.shape, egui::Shape::Noop));
+        std::mem::take(&mut output.shapes)
+    };
+    let picture = paint_with(Some(ViewInput::picture(view(&session).target)), false);
+    let editor = paint_with(None, true);
+    assert!(picture.len() > 10, "{} shapes", picture.len());
+    assert!(picture == editor);
+}
+
+/// A zone is filled for its picture, and the saved project stays the same.
+#[test]
+fn zones_are_filled_without_changing_the_project() {
+    let mut session = board();
+    let back = layer(view(&session), LayerPurpose::Copper, Some(Side::Back));
+    let nets = session.project().unwrap().inspect_net_registry().unwrap();
+    let corner = |x: i64, y: i64| serde_json::json!({"x_nm": x * MM, "y_nm": y * MM});
+    let points = [corner(22, 2), corner(38, 2), corner(38, 14), corner(22, 14)];
+    let zone = serde_json::json!({
+        "layer": back, "points": points, "target": {"kind": "derived", "anchor": nets["nets"][0]["anchor"]}, "expected_revision": session.revision()
+    });
+    session.execute("pcb.add_zone", &zone).unwrap_or_else(|error| panic!("{error}"));
+    let before = pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+    let revision = session.revision();
+    let shown = render_layout(view(&session), &LayoutView::default(), [400, 300]).unwrap();
+    assert_eq!(shown.pours, Pours::Filled);
+    assert_ne!(at(&shown, false, 30.0, 8.0), at(&shown, false, 30.0, 1.0), "the fill");
+    assert_eq!(session.revision(), revision);
+    assert_eq!(pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap(), before);
+}

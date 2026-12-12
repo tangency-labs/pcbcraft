@@ -119,6 +119,8 @@ mod ribbon;
 mod rule_diagram;
 mod schematic_canvas;
 #[cfg(not(target_arch = "wasm32"))]
+pub use board_canvas::snapshot as layout_snapshot;
+#[cfg(not(target_arch = "wasm32"))]
 pub use schematic_canvas::snapshot as sheet_snapshot;
 mod selection_filters;
 mod sheet_editing;

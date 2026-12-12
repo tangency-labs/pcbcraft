@@ -1,7 +1,7 @@
 //! Paint egui draw output into pixels on the CPU, for pictures made without a window or a GPU.
 
 use egui::{
-    Color32, Painter, Pos2, Rect, TextureId,
+    Color32, Pos2, Rect, TextureId,
     epaint::{ColorImage, ImageData, Mesh, Primitive, Vertex, textures::TexturesDelta},
     vec2,
 };
@@ -15,19 +15,19 @@ use crate::board_snapshot::{Image, check_size};
 const SUBPIXELS: f64 = 256.0;
 
 /// Run `paint` once in a fresh interface context with PCBcraft's fonts and its own dark or light
-/// theme, and return the pixels. One point is one pixel, and `paint` receives the whole image's
-/// area. The theme is set for the calling thread, so do not call this on an editor's thread.
+/// theme, and return the pixels. One point is one pixel, and the `Ui` given to `paint` covers the
+/// whole image. There is no input and only one pass. The theme is set for the calling thread, so do not call this on an editor's thread.
 ///
 /// # Errors
 /// Refuses a size outside [`check_size`]'s limits.
-pub(crate) fn render(size: [u32; 2], dark: bool, paint: impl FnOnce(&Painter, Rect)) -> Result<Image, String> {
+pub(crate) fn render(size: [u32; 2], dark: bool, paint: impl FnOnce(&mut egui::Ui)) -> Result<Image, String> {
     check_size(size)?;
     let ctx = egui::Context::default();
     pcbcraft_chrome::install(&ctx);
     theme::apply_theme(&ctx, dark, None);
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(size[0] as f32, size[1] as f32));
     ctx.begin_pass(egui::RawInput { screen_rect: Some(rect), ..Default::default() });
-    paint(&ctx.layer_painter(egui::LayerId::background()).with_clip_rect(rect), rect);
+    paint(&mut egui::Ui::new(ctx.clone(), egui::Id::new("offscreen"), egui::UiBuilder::new().layer_id(egui::LayerId::background()).max_rect(rect)));
     let output = ctx.end_pass();
     let textures = textures(output.textures_delta)?;
     let mut pixels = Pixels::new(size, pcbcraft_chrome::Tokens::get().backdrop);

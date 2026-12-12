@@ -14,9 +14,11 @@ use std::{
 use pcbcraft_app::board_snapshot::{
     self, DEFAULT_SIZE as SNAPSHOT_SIZE, MAX_SIDE, Pours, StandardView, Thickness, check_size, parse_view, render_board, view_name,
 };
+use pcbcraft_app::layout_snapshot::{DEFAULT_SIZE as LAYOUT_SIZE, LayoutView, render_layout};
 use pcbcraft_app::sheet_snapshot::{DEFAULT_SIZE as SHEET_SIZE, render_sheet};
 use pcbcraft_engine::{
     Project, SessionScope,
+    board::view::BoardTarget,
     command_api::{self, COMMAND_API_VERSION},
     error_codes::ErrorCode,
     persistence::{ENTRY_POINT, Encoding, OLDEST_READABLE_PROJECT_FORMAT, prepare_opened},
@@ -32,6 +34,7 @@ use serde_json::{Value, json};
 
 const RENDER_SNAPSHOT_COMMAND: &str = "pcb.render_snapshot";
 const RENDER_SHEET_COMMAND: &str = "schematic.render_sheet";
+const RENDER_LAYOUT_COMMAND: &str = "pcb.render_layout";
 
 mod recovery;
 
@@ -146,14 +149,61 @@ fn main() -> ExitCode {
     }
 }
 
-/// A `region` parameter: a sheet area by its `min` and `max` corners.
-fn picture_region(value: &Value) -> Result<[Point; 2], Failure> {
+/// The `region` parameter, a sheet or board area by its `min` and `max` corners, if given.
+fn picture_region(params: &serde_json::Map<String, Value>) -> Result<Option<[Point; 2]>, Failure> {
+    let Some(value) = params.get("region").filter(|value| !value.is_null()) else { return Ok(None) };
     let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
     if !value.as_object().is_some_and(|region| region.len() == 2) {
         return Err(invalid("`region` must hold `min` and `max`".into()));
     }
     let corner = |key: &str| serde_json::from_value(value[key].clone()).map_err(|error| invalid(format!("`region.{key}`: {error}")));
-    Ok([corner("min")?, corner("max")?])
+    Ok(Some([corner("min")?, corner("max")?]))
+}
+
+/// Whether the `theme` parameter asks for the dark theme; light when omitted.
+fn picture_dark(params: &serde_json::Map<String, Value>) -> Result<bool, Failure> {
+    match params.get("theme").filter(|value| !value.is_null()).map(Value::as_str) {
+        None | Some(Some("light")) => Ok(false),
+        Some(Some("dark")) => Ok(true),
+        Some(_) => Err(Failure::new(ErrorCode::InvalidParams, "`theme` must be light or dark")),
+    }
+}
+
+/// The board named by the `board` parameter, or the project's only board.
+fn picture_board(project: &Project, params: &serde_json::Map<String, Value>) -> Result<BoardTarget, Failure> {
+    let id = match params.get("board").filter(|value| !value.is_null()) {
+        None => None,
+        Some(value) => Some(value.as_str().ok_or_else(|| Failure::new(ErrorCode::InvalidParams, "`board` must be a board UUID string"))?),
+    };
+    project.resolve_board(id).map_err(Failure::from)
+}
+
+/// Schema of the `region`, `theme`, `width` and `height` parameters that the 2D picture commands
+/// share. `area` names what a region is cut from.
+fn picture_properties(area: &str, default: [u32; 2]) -> serde_json::Map<String, Value> {
+    let corner = |description: String| {
+        json!({
+            "type": "object", "additionalProperties": false, "required": ["x_nm", "y_nm"], "description": description,
+            "properties": {"x_nm": {"type": "integer"}, "y_nm": {"type": "integer"}}
+        })
+    };
+    let side = |axis: &str, default: u32| json!({"type": "integer", "minimum": 1, "maximum": MAX_SIDE, "default": default, "description": format!("Image {axis} in pixels")});
+    [
+        (
+            "region",
+            json!({
+                "type": "object", "additionalProperties": false, "required": ["min", "max"],
+                "description": format!("Area to fit into the image; defaults to the whole {area}. The image shows more on one axis when the proportions differ; the result's `region` is the area shown"),
+                "properties": {"min": corner(format!("Smallest x and y in {area} coordinates")), "max": corner("Largest x and y; y grows downward".into())}
+            }),
+        ),
+        ("theme", json!({"type": "string", "enum": ["light", "dark"], "default": "light", "description": "Editor theme to draw with"})),
+        ("width", side("width", default[0])),
+        ("height", side("height", default[1])),
+    ]
+    .into_iter()
+    .map(|(key, schema)| (key.to_owned(), schema))
+    .collect()
 }
 
 /// The parameter object of a picture command, after checking the request's API version and that
@@ -198,8 +248,8 @@ fn picture_reply(reply: Value, size: [u32; 2]) -> Result<Value, Failure> {
 }
 
 /// Headless MCP backend that augments `Headless` with the read-only picture commands
-/// (`pcb.render_snapshot` and `schematic.render_sheet`), keeping live `ui.screenshot` semantics
-/// untouched.
+/// (`pcb.render_snapshot`, `pcb.render_layout` and `schematic.render_sheet`), keeping live
+/// `ui.screenshot` semantics untouched.
 struct CliHeadless {
     inner: Headless,
 }
@@ -256,13 +306,7 @@ impl CliHeadless {
         let size = picture_size(&params, SNAPSHOT_SIZE)?;
 
         let project = self.inner.project().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "no project is open"))?;
-        let target = match params.get("board") {
-            None | Some(Value::Null) => project.resolve_board(None).map_err(Failure::from)?,
-            Some(value) => {
-                let id = value.as_str().ok_or_else(|| invalid("`board` must be a board UUID string".into()))?;
-                project.resolve_board(Some(id)).map_err(Failure::from)?
-            }
-        };
+        let target = picture_board(project, &params)?;
         let board = project.board_view(target).ok_or_else(|| Failure::new(ErrorCode::NotFound, "the addressed board is unavailable"))?;
         let snapshot = render_board(board, view, size).map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
         let png_base64 = snapshot.image.to_png_base64().map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
@@ -284,33 +328,76 @@ impl CliHeadless {
     }
 
     fn render_sheet_descriptor() -> Value {
-        let corner = |description: &str| {
-            json!({
-                "type": "object", "additionalProperties": false, "required": ["x_nm", "y_nm"], "description": description,
-                "properties": {"x_nm": {"type": "integer"}, "y_nm": {"type": "integer"}}
-            })
-        };
-        let side = |axis: &str, default: u32| json!({"type": "integer", "minimum": 1, "maximum": MAX_SIDE, "default": default, "description": format!("Image {axis} in pixels")});
+        let mut properties = picture_properties("sheet", SHEET_SIZE);
+        properties.insert("sheet".into(), json!({"type": "string", "description": "Sheet UUID; required when the project has multiple sheets"}));
         json!({
             "id": RENDER_SHEET_COMMAND,
             "title": "Render Schematic Sheet",
             "summary": "Render a schematic sheet to PNG as the editor draws it, without grid or selection: the whole sheet, or a region of it. Component text is left out when the scale is too small for the editor to draw it (`component_text` in the result); use a region or a larger image. Read-only; never changes the project.",
-            "params": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "sheet": {"type": "string", "description": "Sheet UUID; required when the project has multiple sheets"},
-                    "region": {
-                        "type": "object", "additionalProperties": false, "required": ["min", "max"],
-                        "description": "Sheet area to fit into the image; defaults to the whole sheet. The image shows more on one axis when the proportions differ; the result's `region` is the area shown",
-                        "properties": {"min": corner("Top left corner in sheet coordinates"), "max": corner("Bottom right corner; y grows downward")}
-                    },
-                    "theme": {"type": "string", "enum": ["light", "dark"], "default": "light", "description": "Editor theme to draw with"},
-                    "width": side("width", SHEET_SIZE[0]),
-                    "height": side("height", SHEET_SIZE[1]),
-                }
-            }
+            "params": {"type": "object", "additionalProperties": false, "properties": properties}
         })
+    }
+
+    fn render_layout_descriptor() -> Value {
+        let mut properties = picture_properties("board", LAYOUT_SIZE);
+        properties.extend([
+            ("board".to_owned(), json!({"type": "string", "description": "Board UUID; required when the project has multiple boards"})),
+            (
+                "layers".to_owned(),
+                json!({"type": "array", "items": {"type": "string"}, "description": "UUIDs of the layers to show; defaults to every layer except fabrication and courtyard, as in a new board view"}),
+            ),
+            (
+                "side".to_owned(),
+                json!({"type": "string", "enum": ["top", "bottom"], "default": "top", "description": "Side the board is seen from; from the bottom x runs from right to left. The copper layer nearest to the viewer is drawn in front"}),
+            ),
+        ]);
+        json!({
+            "id": RENDER_LAYOUT_COMMAND,
+            "title": "Render PCB Layout",
+            "summary": "Render the 2D PCB layout to PNG as the board editor draws it, without grid or selection: copper, zone fills, silkscreen, drawings, net names and airwires of the whole board or a region of it. Read-only; never changes the project.",
+            "params": {"type": "object", "additionalProperties": false, "properties": properties}
+        })
+    }
+
+    /// Render one board of the open project in 2D. Parameters are checked before anything is drawn.
+    fn execute_render_layout(&self, request: &Value) -> Result<Value, Failure> {
+        let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
+        let params = picture_params(RENDER_LAYOUT_COMMAND, request, &["board", "region", "layers", "side", "theme", "width", "height"])?;
+        let size = picture_size(&params, LAYOUT_SIZE)?;
+        let layers = params
+            .get("layers")
+            .filter(|value| !value.is_null())
+            .map(|value| serde_json::from_value(value.clone()).map_err(|error| invalid(format!("`layers` must be an array of layer UUIDs: {error}"))))
+            .transpose()?;
+        let bottom = match params.get("side").filter(|value| !value.is_null()).map(Value::as_str) {
+            None | Some(Some("top")) => false,
+            Some(Some("bottom")) => true,
+            Some(_) => return Err(invalid("`side` must be top or bottom".into())),
+        };
+        let view = LayoutView { region: picture_region(&params)?, layers, bottom, dark: picture_dark(&params)? };
+        let project = self.inner.project().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "no project is open"))?;
+        let target = picture_board(project, &params)?;
+        let board = project.board_view(target).ok_or_else(|| Failure::new(ErrorCode::NotFound, "the addressed board is unavailable"))?;
+        let snapshot = render_layout(board, &view, size).map_err(invalid)?;
+        let png_base64 = snapshot.image.to_png_base64().map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
+        let [min, max] = snapshot.region;
+        let mut reply = json!({
+            "board": target.board,
+            "width": size[0],
+            "height": size[1],
+            "theme": if view.dark { "dark" } else { "light" },
+            "side": if bottom { "bottom" } else { "top" },
+            "region": {"min": min, "max": max},
+            "layers": snapshot.layers.iter().map(|layer| json!({"id": layer.id, "name": layer.name})).collect::<Vec<_>>(),
+            "active_layer": snapshot.active,
+            "copper_pours": snapshot.pours.name(),
+            "mime_type": "image/png",
+            "png_base64": png_base64,
+        });
+        if let Pours::Unavailable(message) = &snapshot.pours {
+            reply["copper_pours_message"] = json!(message);
+        }
+        picture_reply(reply, size)
     }
 
     /// Render one sheet of the open project. Parameters are checked before anything is drawn.
@@ -318,18 +405,8 @@ impl CliHeadless {
         let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
         let params = picture_params(RENDER_SHEET_COMMAND, request, &["sheet", "region", "theme", "width", "height"])?;
         let size = picture_size(&params, SHEET_SIZE)?;
-        let region = match params.get("region") {
-            None | Some(Value::Null) => None,
-            Some(value) => Some(picture_region(value)?),
-        };
-        let dark = match params.get("theme") {
-            None | Some(Value::Null) => false,
-            Some(theme) => match theme.as_str() {
-                Some("light") => false,
-                Some("dark") => true,
-                _ => return Err(invalid("`theme` must be light or dark".into())),
-            },
-        };
+        let region = picture_region(&params)?;
+        let dark = picture_dark(&params)?;
         let sheet = match params.get("sheet") {
             None | Some(Value::Null) => None,
             Some(value) => Some(value.as_str().ok_or_else(|| invalid("`sheet` must be a sheet UUID string".into()))?),
@@ -360,13 +437,14 @@ impl CliHeadless {
         match command.as_str()? {
             RENDER_SNAPSHOT_COMMAND => Some(self.execute_render_snapshot(request)),
             RENDER_SHEET_COMMAND => Some(self.execute_render_sheet(request)),
+            RENDER_LAYOUT_COMMAND => Some(self.execute_render_layout(request)),
             _ => None,
         }
     }
 
     fn append_descriptors(mut commands: Value) -> Value {
         if let Some(list) = commands.as_array_mut() {
-            list.extend([Self::render_snapshot_descriptor(), Self::render_sheet_descriptor()]);
+            list.extend([Self::render_snapshot_descriptor(), Self::render_sheet_descriptor(), Self::render_layout_descriptor()]);
         }
         commands
     }
@@ -390,7 +468,7 @@ impl Backend for CliHeadless {
     }
 
     fn admits_command(&self, id: &str) -> bool {
-        matches!(id, RENDER_SNAPSHOT_COMMAND | RENDER_SHEET_COMMAND) || self.inner.admits_command(id)
+        matches!(id, RENDER_SNAPSHOT_COMMAND | RENDER_SHEET_COMMAND | RENDER_LAYOUT_COMMAND) || self.inner.admits_command(id)
     }
 
     fn describe(&self) -> String {
