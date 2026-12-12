@@ -1072,19 +1072,22 @@ struct FixedSolver {
     status: Option<CalculationStatus>,
     z0_ohm: Option<f64>,
     in_range: Option<bool>,
+    method_in_range: Option<bool>,
     supported: Vec<Topology>,
     calls: RefCell<usize>,
 }
 
 impl FixedSolver {
     fn new(status: Option<CalculationStatus>) -> Self {
-        Self { status, z0_ohm: Some(50.0), in_range: None, supported: Topology::ALL.to_vec(), calls: RefCell::new(0) }
+        Self { status, z0_ohm: Some(50.0), in_range: None, method_in_range: None, supported: Topology::ALL.to_vec(), calls: RefCell::new(0) }
     }
 }
 
 impl ImpedanceSolver for FixedSolver {
     fn method(&self) -> MethodBlock {
-        MethodBlock { supported_structures: self.supported.clone(), ..stub_method() }
+        let mut method = MethodBlock { supported_structures: self.supported.clone(), ..stub_method() };
+        method.validity.in_range = self.method_in_range;
+        method
     }
 
     fn solve(&self, _section: &CrossSection, trial: &Trial) -> SolverOutput {
@@ -1124,6 +1127,20 @@ fn result_states_are_distinct_and_unsupported_structures_never_reach_the_solver(
         assert_eq!(*outside.calls.borrow(), 1);
         let wire = serde_json::to_value(&result).unwrap();
         assert!(wire.get("z0_ohm").is_none() && wire.get("width_nm").is_none(), "{wire}");
+
+        // Range membership comes only from the solver's answer for this section: a static flag in the
+        // method block is never reported, so a number state never sits beside `in_range: false`.
+        for (method_flag, answer) in [(Some(false), None), (Some(true), None), (Some(true), Some(false)), (Some(false), Some(true))] {
+            let solver = FixedSolver { method_in_range: method_flag, in_range: answer, ..FixedSolver::new(Some(status)) };
+            let result = calculate_cross_section(&section, &trial, &solver).unwrap();
+            assert_eq!(result.method.validity.in_range, answer, "{method_flag:?} {answer:?}");
+            if answer == Some(false) {
+                assert_eq!((result.status, result.z0_ohm, result.width_nm), (CalculationStatus::Unsupported, None, None));
+            } else {
+                assert_eq!((result.status, result.z0_ohm), (status, Some(50.0)));
+            }
+            assert!(!(result.status.has_number() && result.method.validity.in_range == Some(false)), "{result:?}");
+        }
     }
     for (solver, reason) in [
         (FixedSolver::new(Some(CalculationStatus::Unsupported)), "the method gave no reason"),

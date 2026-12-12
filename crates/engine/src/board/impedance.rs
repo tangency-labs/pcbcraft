@@ -302,6 +302,8 @@ impl ImpedanceRequest {
 pub struct ValidityRange {
     pub description: String,
     pub checked: bool,
+    /// Whether this section lay inside the range. It is a per-section fact: the result reports only
+    /// the solver's answer for the evaluated section, and never a value from the method block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_range: Option<bool>,
 }
@@ -503,6 +505,7 @@ pub struct SolverOutput {
 /// It sees only the typed cross-section and the trial: no project, session or stackup.
 pub trait ImpedanceSolver {
     /// The method block: name, sources, assumptions, error limits, supported structures and range.
+    /// Its `validity.in_range` is ignored: only [`SolverOutput::in_range`] reports range membership.
     fn method(&self) -> MethodBlock;
 
     /// Evaluate one trial on a validated cross-section of a supported topology. Out of the method's
@@ -1052,10 +1055,13 @@ fn inspect_dielectric_gap(
     })
 }
 
-/// The method block as reported: the solver's block with the interface's cover rule.
+/// The method block as reported: the solver's block with the interface's cover rule. Range
+/// membership is cleared here, because it belongs to one evaluated section and only the solver's
+/// answer for that section may set it.
 fn reported_method(solver: &dyn ImpedanceSolver) -> MethodBlock {
     let mut method = solver.method();
     LAMINATE_TO_COVER_RULE.clone_into(&mut method.cover_rule);
+    method.validity.in_range = None;
     method
 }
 
@@ -1127,9 +1133,7 @@ fn evaluate(
         }
     };
     let SolverOutput { status, in_range, z0_ohm, zdiff_ohm, width_nm, gap_nm, unsupported_reason } = output;
-    if in_range.is_some() {
-        method.validity.in_range = in_range;
-    }
+    method.validity.in_range = in_range;
     let (z0_ohm, zdiff_ohm, width_nm, gap_nm) = (positive_ohms(z0_ohm), positive_ohms(zdiff_ohm), board_length(width_nm), board_length(gap_nm));
     let usable = match trial.mode {
         CalculationMode::Forward if topology.is_differential() => zdiff_ohm.is_some(),
