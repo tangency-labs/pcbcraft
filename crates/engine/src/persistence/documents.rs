@@ -58,6 +58,9 @@ pub const SIMULATION_PROJECT_FORMAT: &str = "pcbcraft-project/71";
 /// keyed by exact model identity, and the embedded model assets `assets/<sha256>.step`. Written
 /// only while the setting is not all-Link, so other projects keep project/68 to /71.
 pub const STORAGE_PROJECT_FORMAT: &str = "pcbcraft-project/72";
+/// Current optional records plus variable substitution in scalar electrical names. Earlier
+/// readers must refuse this envelope instead of silently treating those names as literals.
+const VARIABLE_NET_PROJECT_FORMAT: &str = "pcbcraft-project/73";
 /// All files of a project together: the JSON document set plus its embedded model assets.
 pub const MAX_STORED_BYTES: usize = MAX_DOCUMENTS_BYTES + super::assets::MAX_MODEL_ASSETS_BYTES;
 
@@ -347,7 +350,7 @@ pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> b
 }
 
 /// Whether a native project entry point owns the top-level `variants` folder:
-/// `pcbcraft-project/69` always does, and versions 70, 71 and 72 do when they carry a non-null
+/// `pcbcraft-project/69` always does, and versions 70–73 do when they carry a non-null
 /// `assembly_variants` field.
 pub fn project_owns_variants(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -358,8 +361,10 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
     }
     serde_json::from_slice::<Header>(entry).ok().is_some_and(|header| {
         header.format == VARIANT_PROJECT_FORMAT
-            || (matches!(header.format.as_str(), MODEL_PROJECT_FORMAT | SIMULATION_PROJECT_FORMAT | STORAGE_PROJECT_FORMAT)
-                && header.assembly_variants.is_some())
+            || (matches!(
+                header.format.as_str(),
+                MODEL_PROJECT_FORMAT | SIMULATION_PROJECT_FORMAT | STORAGE_PROJECT_FORMAT | VARIABLE_NET_PROJECT_FORMAT
+            ) && header.assembly_variants.is_some())
     })
 }
 
@@ -368,10 +373,17 @@ fn has_pinned_models(project: &Project) -> bool {
     project.components.values().any(|component| component.part.as_ref().is_some_and(|part| !part.resolved.models.is_empty()))
 }
 
-/// Select the oldest current envelope that represents all authored data: project/72 while the
-/// model storage setting is not all-Link, else project/71 with simulation source settings.
-fn project_write_format_for(has_variants: bool, has_pinned_models: bool, has_source_settings: bool, has_model_storage: bool) -> &'static str {
-    if has_model_storage {
+/// Select the oldest current envelope that represents all authored data.
+fn project_write_format_for(
+    has_variants: bool,
+    has_pinned_models: bool,
+    has_source_settings: bool,
+    has_model_storage: bool,
+    has_variable_names: bool,
+) -> &'static str {
+    if has_variable_names {
+        VARIABLE_NET_PROJECT_FORMAT
+    } else if has_model_storage {
         STORAGE_PROJECT_FORMAT
     } else if has_source_settings {
         SIMULATION_PROJECT_FORMAT
@@ -384,6 +396,16 @@ fn project_write_format_for(has_variants: bool, has_pinned_models: bool, has_sou
     }
 }
 
+/// Detect reserved variable syntax in scalar names. Ordinary strings keep their previous
+/// envelope; the incremental writer gathers this same fact one component/label row at a time.
+fn has_variable_net_names(project: &Project) -> bool {
+    project.components.values().any(|part| part.definition.power_terminal().is_some() && part.value().contains("${"))
+        || project.sheets.iter().any(|sheet| {
+            sheet.net_labels.iter().any(|label| label.style.contact() && label.name.contains("${"))
+                || sheet.labels.iter().any(|label| label.name.contains("${"))
+        })
+}
+
 /// Select the entry-point writer generation for a snapshot.
 fn project_write_format(project: &Project) -> &'static str {
     project_write_format_for(
@@ -391,6 +413,7 @@ fn project_write_format(project: &Project) -> &'static str {
         has_pinned_models(project),
         project.components.values().any(|part| part.simulation_source.is_some()),
         !project.model_storage.is_default(),
+        has_variable_net_names(project),
     )
 }
 
@@ -534,7 +557,8 @@ impl ProjectDocument {
             | VARIANT_PROJECT_FORMAT
             | MODEL_PROJECT_FORMAT
             | SIMULATION_PROJECT_FORMAT
-            | STORAGE_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | STORAGE_PROJECT_FORMAT
+            | VARIABLE_NET_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -848,10 +872,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
     // Project/70 is the current vocabulary with pinned 3D model records and optional assembly
     // variants; project/69 requires a nonempty variant registry and forbids pinned model records.
-    // Project/71 adds instance-owned simulation source settings. Project/72 is project/71 with a
-    // required model storage setting and embedded model assets.
-    let storage_format = project.format == STORAGE_PROJECT_FORMAT;
-    let simulation_format = storage_format || project.format == SIMULATION_PROJECT_FORMAT;
+    // Project/73 allows scalar name substitution and carries embedded assets if configured.
+    let variable_format = project.format == VARIABLE_NET_PROJECT_FORMAT;
+    let storage_format = project.format == STORAGE_PROJECT_FORMAT || (variable_format && project.model_storage.is_some());
+    let simulation_format = variable_format || storage_format || project.format == SIMULATION_PROJECT_FORMAT;
     if !simulation_format && project.components.iter().any(|part| part.simulation_source.is_some()) {
         return Err(format!("{ENTRY_POINT}: simulation source settings require {SIMULATION_PROJECT_FORMAT}."));
     }
@@ -2783,7 +2807,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = STORAGE_PROJECT_FORMAT;
+    const NEWEST: &'static str = VARIABLE_NET_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2986,6 +3010,7 @@ struct ProjectHeaderFacts {
     missing_numbers: bool,
     has_pinned_models: bool,
     has_source_settings: bool,
+    has_variable_names: bool,
     marker_count: usize,
 }
 
@@ -3179,6 +3204,7 @@ impl DocumentsEncoder {
                         self.header.part_validation.row(p, part)?;
                         self.header.has_pinned_models |= part.part.as_ref().is_some_and(|selection| !selection.resolved.models.is_empty());
                         self.header.has_source_settings |= part.simulation_source.is_some();
+                        self.header.has_variable_names |= part.definition.power_terminal().is_some() && part.value().contains("${");
                         if !crate::no_connect::valid_terminal_markers(part) {
                             return Err("No-connect intent exceeds its terminal or project limits.".into());
                         }
@@ -3217,6 +3243,31 @@ impl DocumentsEncoder {
                         }
                     } else {
                         self.sheet_cursor = 0;
+                        self.cursor = 0;
+                        self.phase = VARIABLE_NET_NAMES;
+                    }
+                }
+                VARIABLE_NET_NAMES => {
+                    // Inspect one scalar label per record budget; never rescan prior rows.
+                    if self.header.has_variable_names {
+                        self.sheet_cursor = 0;
+                        self.cursor = 0;
+                        self.phase = 36;
+                    } else if let Some(sheet) = self.project.sheets.get(self.sheet_cursor) {
+                        let index = self.cursor as usize;
+                        if let Some(label) = sheet.net_labels.get(index) {
+                            self.header.has_variable_names |= label.style.contact() && label.name.contains("${");
+                            self.cursor += 1;
+                        } else if let Some(label) = sheet.labels.get(index - sheet.net_labels.len()) {
+                            self.header.has_variable_names |= label.name.contains("${");
+                            self.cursor += 1;
+                        } else {
+                            self.sheet_cursor += 1;
+                            self.cursor = 0;
+                        }
+                    } else {
+                        self.sheet_cursor = 0;
+                        self.cursor = 0;
                         self.phase = 36;
                     }
                 }
@@ -3307,6 +3358,7 @@ impl DocumentsEncoder {
                         self.header.has_pinned_models,
                         self.header.has_source_settings,
                         !p.model_storage.is_default(),
+                        self.header.has_variable_names,
                     );
                     write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
@@ -4137,6 +4189,7 @@ impl DocumentsEncoder {
     }
 }
 
+const VARIABLE_NET_NAMES: u8 = 48;
 const SHEET_TEXTS: u8 = 41;
 const SHEET_GRAPHICS: u8 = 45;
 const ASSET_PAYLOADS: u8 = 42;

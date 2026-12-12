@@ -156,7 +156,7 @@ impl Capture {
             }
             let mut shapes = Vec::new();
             if drawing.text.is_some() {
-                for path in drawing.text_paths() {
+                for path in view.drawing_text_paths(&drawing) {
                     artwork(&mut shapes, &path, false, false, drawing.stroke_nm);
                 }
             } else {

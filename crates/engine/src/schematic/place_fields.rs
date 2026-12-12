@@ -242,15 +242,24 @@ impl Scene {
             scene.add_path(Kind::Bus, &bus.object_id(), &bus.points);
         }
         for label in sheet.net_labels() {
-            for [min, max] in crate::wire::cleanup::label_extents(label) {
+            let mut shown = label.clone();
+            shown.name = sheet.resolved_net_name(&label.name).into_owned();
+            for [min, max] in crate::wire::cleanup::label_extents(&shown) {
                 scene.add(Kind::NetLabel, &label.object_id().into(), Extent { min, max }, None, None);
             }
         }
         for label in sheet.hierarchical_labels() {
-            scene.add(Kind::HierarchicalLabel, &format!("label-{}", label.id).into(), hierarchical_box(label), None, None);
+            scene.add(
+                Kind::HierarchicalLabel,
+                &format!("label-{}", label.id).into(),
+                hierarchical_box(label, &sheet.resolved_net_name(&label.name)),
+                None,
+                None,
+            );
         }
         for note in sheet.texts() {
             let id: Arc<str> = note.object_id().into();
+            let note = note.resolved(sheet);
             let (rotation, align) = note.drawn();
             for (at, line) in note.lines() {
                 scene.add(Kind::Text, &id, text_box(at, line, note.height_nm, rotation, align, VerticalAlign::Center), None, None);
@@ -285,10 +294,10 @@ impl Scene {
 }
 
 /// The box a hierarchical label's marker and name occupy: one and a half grid steps of marker,
-/// then the name, along its orientation.
-fn hierarchical_box(label: &crate::hierarchy::Label) -> Extent {
+/// then `name`, its name as shown on the sheet, along its orientation.
+fn hierarchical_box(label: &crate::hierarchy::Label, name: &str) -> Extent {
     use super::PinOrientation::{Down, Left, Right, Up};
-    let reach = text_width(&label.name, GRID_NM).saturating_add(GRID_NM * 3 / 2);
+    let reach = text_width(name, GRID_NM).saturating_add(GRID_NM * 3 / 2);
     let half = GRID_NM / 2;
     let [a, b] = match label.orientation() {
         Right => [(0, -half), (reach, half)],
@@ -300,11 +309,11 @@ fn hierarchical_box(label: &crate::hierarchy::Label) -> Extent {
     Extent { min: at(a), max: at(b) }
 }
 
-/// A placed unit's drawn fields, as the canvas and project inspection have them.
+/// A placed unit's drawn fields, as the canvas has them: variables are replaced by their values.
 fn drawn(sheet: &Project, symbol: &SymbolPlacement) -> Vec<Drawn> {
-    sheet
-        .component(symbol)
-        .map_or_else(Vec::new, |part| fields::drawn(symbol, &symbol.display_reference(part.reference()), &part.display_value(), &part.metadata))
+    sheet.component(symbol).map_or_else(Vec::new, |part| {
+        fields::drawn_resolved(sheet, symbol, &symbol.display_reference(part.reference()), &part.display_value(), &part.metadata)
+    })
 }
 
 /// The estimated box of a drawn field on the sheet.

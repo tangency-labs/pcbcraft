@@ -165,6 +165,24 @@ fn a_moved_label_name_is_avoided_where_it_is_drawn() {
     assert_eq!(covering(&s), Vec::<String>::new());
 }
 
+/// A label holding a variable takes the room of the value shown on the sheet.
+#[test]
+fn a_label_variable_is_measured_by_its_value() {
+    let mut s = session();
+    let id = symbol(&mut s, "resistor", 0, 0, "100k");
+    let layout = Layout { offset: Some(Point { x_nm: 20 * MM, y_nm: 0 }), ..Layout::default() };
+    run(&mut s, SET_SYMBOL_FIELDS, json!({"symbol":id,"field_layout":{"value":layout}}));
+    let set = |s: &mut Session, value: &str| run(s, crate::parameters::SET, json!({"scope":"project","name":"SIGNAL_NAME","value":value}));
+    set(&mut s, "A");
+    // The name is drawn one grid above the anchor, so on the value's line and ending before it.
+    run(&mut s, crate::net_labels::ADD, json!({"name":"${SIGNAL_NAME}","style":"local","x_nm":10 * MM,"y_nm":GRID_NM}));
+    let short = report(&mut s, json!({"include_moved":true,"dry_run":true}));
+    assert_eq!(short["moved_count"], 0, "{short}");
+    set(&mut s, "LONG_SIGNAL_NAME");
+    let long = report(&mut s, json!({"include_moved":true,"dry_run":true}));
+    assert_eq!((&long["moved_count"], &long["moved"][0]["covers"][0]["kind"]), (&json!(1), &json!("net_label")), "{long}");
+}
+
 /// Unknown and repeated symbols refuse the whole request.
 #[test]
 fn unknown_and_repeated_symbols_are_refused() {
