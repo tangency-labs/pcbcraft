@@ -1168,7 +1168,11 @@ right-click a selected corner or edge. Each chosen corner is replaced by a strai
 segment at the entered distance in the board's display units (remembered locally
 for the next use), with live preview before commit and one undo step; invalid
 distances, overlapping chamfers on one edge, non-straight corners and open chains
-are refused without editing the board.
+are refused without editing the board. To size an outline numerically, select it: the
+canvas shows its width, height and edge lengths, and **Properties** edits them
+and each corner position, one undo step per entry. Edits that would make the
+outline cross itself or another outline are refused, keeping the last accepted
+outline.
 
 To route copper, select a copper layer such as **Top** and press **X** or use
 **Layout → Route → Track**. Set **Track / line width** in the persistent controls in the display units
@@ -1221,7 +1225,10 @@ cut-out (the finding also names the cut-out drawing, and the same applies to non
 holes), copper within 0.3 mm of any
 edge, and overlapping footprint courtyards. When Board defaults set the optional
 [drill-spacing rules](pcb/board-rules.md#drill-spacing), it also reports holes too close
-to each other or to copper of another net. Courtyards on the same side are
+to each other or to copper of another net. With the optional
+[minimum solder mask sliver](pcb/board-rules.md#solder-mask-sliver) set, it reports
+neighbouring mask openings on one side that leave too narrow a strip of mask between
+them. Courtyards on the same side are
 compared by their actual rectangle and closed-polyline shapes after rotation and flip,
 so empty space between separate courtyard elements or inside a concave outline is free.
 Courtyards that only touch at an edge or corner pass; overlap and containment are

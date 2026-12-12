@@ -786,6 +786,11 @@ fn board_cases(coverage: &mut Coverage) {
                 json!({"footprint":footprint,"x_nm":8_000_000,"y_nm":10_000_000,"rotation":90,"expected_revision":null}),
             ),
             (
+                "pcb.set_outline_dimension",
+                EditReport("outline_dimension"),
+                json!({"drawing":drawing,"dimension":"width","value_nm":25_000_000,"expected_revision":null}),
+            ),
+            (
                 "pcb.set_placement_origin",
                 Edit,
                 json!({"board":board,"origin":{"kind":"point","x_nm":1_000_000,"y_nm":1_000_000},"expected_revision":null}),
@@ -1189,6 +1194,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "schematic.place_text",
             "schematic.preview_split_sheet",
             "schematic.preview_wire_cleanup",
+            "schematic.route_wire",
             "schematic.run_erc",
             "schematic.set_text",
             "schematic.split_sheet",

@@ -661,9 +661,9 @@ fn newer_document_formats_are_refused_as_newer() {
     apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
     let saved = documents(&s);
     let newest = |path: &str| match path {
-        ENTRY_POINT => "pcbcraft-project/73",
+        ENTRY_POINT => super::documents::SIMULATION_SETUP_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => super::documents::SLANTED_RELATION_BOARD_FORMAT,
+        path if path.ends_with("/board.json") => super::documents::MASK_RULE_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V11,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
@@ -698,7 +698,7 @@ fn newer_document_formats_are_refused_as_newer() {
         value["format"] = json!("pcbcraft-board/99");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::SLANTED_RELATION_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::MASK_RULE_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();
@@ -2145,4 +2145,39 @@ fn model_asset_bounds_are_counted_apart_from_documents() {
     documents.insert(path(5), vec![0; 1]);
     let error = super::documents::check_documents(&documents).unwrap_err();
     assert!(error.contains("model asset"), "{error}");
+}
+
+/// Reject aliased sheet UUIDs and unknown fields rather than silently dropping data.
+#[test]
+fn simulation_setup_documents_reject_ambiguous_or_unknown_fields() {
+    let mut s = session();
+    let target = s.project().unwrap().sheet_target();
+    let sheet = target.sheet.to_string();
+    apply(&mut s, crate::simulation_setup::SET_SETUP, json!({"sheet":target.id(), "configuration":{"playback_speed":2.0}}));
+    let original = documents(&s);
+    let mut duplicate = original.clone();
+    duplicate.insert(
+        SIMULATION_SETUP_PATH.into(),
+        format!(
+            r#"{{"format":"pcbcraft-project-simulation/1","sheets":{{"{sheet}":{{"playback_speed":2.0}},"{}":{{"playback_speed":3.0}}}}}}"#,
+            target.sheet.simple(),
+        )
+        .into_bytes(),
+    );
+    let error = decode_documents(&duplicate).unwrap_err();
+    assert!(error.contains("duplicate Simulation sheet UUID"), "{error}");
+
+    let pin = json!({"symbol":"symbol-1","number":"1","extra":true});
+    let wire = json!({"id":"wire-1","at":{"x_nm":0,"y_nm":0},"extra":true});
+    for invalid in [
+        json!({"setup":{"stop_ms":10,"stop_mss":20}}),
+        json!({"probes":[{"anchor":{"Pin":pin},"reading":{"Voltage":"n"}}]}),
+        json!({"probes":[{"anchor":{"WirePoint":wire},"reading":{"Voltage":"n"}}]}),
+        json!({"probes":[{"anchor":{"Wire":"wire-1"},"reading":{"Voltage":"n"},"extra":true}]}),
+    ] {
+        let mut documents = original.clone();
+        edit(&mut documents, SIMULATION_SETUP_PATH, |document| document["sheets"][&sheet] = invalid);
+        let error = decode_documents(&documents).unwrap_err();
+        assert!(error.contains("unknown field"), "{error}");
+    }
 }

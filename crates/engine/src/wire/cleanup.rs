@@ -33,9 +33,9 @@ const CHANNEL_MARGIN: i64 = 8;
 const MAX_CHANNELS: i64 = 256;
 /// What one crossing costs, in grid steps of extra length. A crossing is worth removing
 /// with a two-bend detour only when that detour stays short.
-const CROSSING_COST: i64 = 30;
+pub(super) const CROSSING_COST: i64 = 30;
 /// What one bend costs, in grid steps of extra length.
-const BEND_COST: i64 = 10;
+pub(super) const BEND_COST: i64 = 10;
 /// Most checks of a route leg against a neighboring wire point, obstacle, pin contact or
 /// named anchor in one cleanup, so a dense selection is refused instead of stalling the caller.
 const WORK_BUDGET: usize = 64_000_000;
@@ -106,9 +106,9 @@ pub const ALL_LOCKED: &str = "Nothing to apply: all selected wires are locked. U
 
 /// An axis-aligned box a route must not enter; touching its edge is allowed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Obstacle {
-    low: Point,
-    high: Point,
+pub(super) struct Obstacle {
+    pub(super) low: Point,
+    pub(super) high: Point,
     /// The edges are drawn lines: a route may still meet one, but not run along it.
     outlined: bool,
 }
@@ -138,13 +138,13 @@ impl Obstacle {
     }
 
     /// Whether the point lies strictly inside the box.
-    fn contains(&self, at: Point) -> bool {
+    pub(super) fn contains(&self, at: Point) -> bool {
         self.low.x_nm < at.x_nm && at.x_nm < self.high.x_nm && self.low.y_nm < at.y_nm && at.y_nm < self.high.y_nm
     }
 
     /// Whether an orthogonal leg passes through the inside of the box or, for an outlined
     /// box, runs along one of its edges. A leg that only meets an edge at a point is clear.
-    fn blocks(&self, a: Point, b: Point) -> bool {
+    pub(super) fn blocks(&self, a: Point, b: Point) -> bool {
         let (low, high) =
             (Point { x_nm: a.x_nm.min(b.x_nm), y_nm: a.y_nm.min(b.y_nm) }, Point { x_nm: a.x_nm.max(b.x_nm), y_nm: a.y_nm.max(b.y_nm) });
         let within = |low: i64, at: i64, high: i64| if self.outlined { low <= at && at <= high } else { low < at && at < high };
@@ -306,25 +306,25 @@ impl Score {
 }
 
 /// The fixed surroundings every candidate route of one cleanup is judged against.
-struct Scene {
-    obstacles: Vec<Obstacle>,
+pub(super) struct Scene {
+    pub(super) obstacles: Vec<Obstacle>,
     /// The drawn shapes among `obstacles`: symbol boxes and bodies, sheet symbols and label
     /// glyphs. Label names are estimated text and are left out. Leaving one of these, or a pin
     /// in `contacts`, is worth a costlier route; see [`revert_costlier`].
     firm: Vec<Obstacle>,
     /// Pins and hierarchy anchors without a named-net contact: a route may end on one but
     /// never pass over it.
-    contacts: Vec<Point>,
+    pub(super) contacts: Vec<Point>,
     /// Single-net label and power terminal anchors: each connects every wire leg through it,
     /// so a wire must keep running through exactly the ones it ran through. Bus labels make no
     /// contact and are excluded here.
-    anchors: Vec<Point>,
+    pub(super) anchors: Vec<Point>,
     /// The positions of `anchors`, for lookup.
     joined: BTreeSet<(i64, i64)>,
     /// Bus entry wire ends. An entry reaches the net of any wire through its end, so a wire
     /// must keep running through exactly the ones it ran through. They join no wires, so
     /// crossings there still count.
-    tips: Vec<Point>,
+    pub(super) tips: Vec<Point>,
 }
 
 impl Scene {
@@ -332,7 +332,7 @@ impl Scene {
     /// symbol's box spans its body and pin leads, so its pins sit on the edge of the box and a
     /// route may turn on a pin's end. The body extent and a sheet symbol are drawn outlines,
     /// which a route may not run along.
-    fn new(project: &Project) -> Self {
+    pub(super) fn new(project: &Project) -> Self {
         let symbols = project.symbols.iter().flat_map(|symbol| {
             let body = crate::schematic_pdf::body_extent(symbol, &symbol.unit_definition().drawing);
             let reach = symbol_box(body.into_iter().flatten().chain(symbol.pins()));
@@ -405,14 +405,14 @@ impl Scene {
     }
 
     /// Whether a route passes over a pin or hierarchy anchor other than at its own ends.
-    fn passes_contact(&self, path: &[Point]) -> bool {
+    pub(super) fn passes_contact(&self, path: &[Point]) -> bool {
         let (a, b) = (path[0], path[path.len() - 1]);
         self.contacts.iter().any(|at| *at != a && *at != b && path_contains_point(path, *at))
     }
 }
 
 /// Whether a route enters one of the boxes, skipping a box that holds one of the route's ends.
-fn enters(obstacles: &[Obstacle], path: &[Point]) -> bool {
+pub(super) fn enters(obstacles: &[Obstacle], path: &[Point]) -> bool {
     let (a, b) = (path[0], path[path.len() - 1]);
     obstacles.iter().any(|obstacle| !obstacle.contains(a) && !obstacle.contains(b) && path.windows(2).any(|leg| obstacle.blocks(leg[0], leg[1])))
 }
@@ -420,7 +420,7 @@ fn enters(obstacles: &[Obstacle], path: &[Point]) -> bool {
 /// Whether a route makes a contact with another route that healing would join: one of the
 /// other's points lies on it away from its own ends, one of its corners lies on the other,
 /// or a leg runs along one of the other's legs. Crossings are not contacts.
-fn touches(path: &[Point], other: &[Point]) -> bool {
+pub(super) fn touches(path: &[Point], other: &[Point]) -> bool {
     let (a, b) = (path[0], path[path.len() - 1]);
     other.iter().any(|at| *at != a && *at != b && path_contains_point(path, *at))
         || path[1..path.len() - 1].iter().any(|at| path_contains_point(other, *at))

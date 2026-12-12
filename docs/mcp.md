@@ -233,6 +233,11 @@ landings and connectivity changes; a move that joins, splits or renames a net ne
 clear spot around its symbol, for the given `symbols` or the whole sheet, and lists text it
 cannot clear. `dry_run: true` previews it. See [place symbol fields](schematic/place-fields.md).
 
+`schematic.route_wire` joins two pins with a new wire routed on the grid around symbol
+bodies, labels, other pins and wires, and reports every crossing and whether two named nets
+join; `dry_run` previews it. See
+[headless MCP](automation/headless-mcp.md) for the reply and refusals.
+
 `schematic.preview_wire_cleanup` and `schematic.clean_up_wires` redraw selected wires
 between their endpoints; see [wire cleanup](schematic/wire-cleanup.md). Cleanup never
 leaves the selection's weighted cost of crossings, bends and length higher than drawn,
@@ -284,6 +289,17 @@ it; each inspected sheet reports its `page`.
 `sheet.set_template` gives a sheet a frame template (`template`
 `{library, name, revision}` from `template.list`) or a plain border (`template:
 null`); the paper stays put. `template.list` needs no open project.
+`simulation.set_setup` replaces one sheet’s saved Simulation settings in both
+desktop and headless sessions. Pass the sheet UUID, the current
+`expected_revision` and a `configuration` object containing `setup`, `probes`
+and `playback_speed` as needed. Omitted fields use defaults. For example,
+`"configuration": {"playback_speed": 2.0}` stores double-speed playback with
+the default analysis and no probes. An empty configuration clears the saved setup.
+To change one field while keeping the others, read the sheet's entry from
+`project.inspect` at `project.simulation_setups[<sheet UUID>]`, edit the returned
+configuration, and send it back with the revision from that inspection. Sheets
+with default settings have no entry.
+
 `parameter.set` sets, renames or removes (`value: null`) a project or sheet
 parameter, with `scope` `project` or `sheet`; a `rename` keeps the value unless
 `value` gives a new one, and refuses `value: null`; `parameter.list` returns a list's own

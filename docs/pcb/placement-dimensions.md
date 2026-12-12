@@ -3,7 +3,42 @@
 A placement dimension (a board relation) measures between two picked features:
 the board origin or a feature of one footprint first, a feature of another
 footprint second. `pcb.add_relation` adds it as a reference, which only
-measures. `pcb.relations` lists each one with its live measure.
+measures, or with `"driving": true` as a [driving dimension](#adding-a-driving-dimension).
+`pcb.relations` lists each one with its live measure.
+
+## Dimension tool
+
+On the PCB Layout tab, Dimension in the Place group's menu adds a dimension on the canvas. Click
+the board origin or a feature of a part, then a feature of another part. A
+click on a part picks the feature nearest the pointer, with no snapping, from
+`pcb.feature_catalog`: the part origin, a pad centre, corner or edge, or a
+courtyard edge. A click within a few screen pixels of the board origin picks
+the origin. Two edges give an edge-to-edge (`gap`) dimension and one edge a
+point-to-edge one. Between two points the dimension is vertical when the picks
+are further apart along y than along x, otherwise horizontal (also when the
+offsets are equal), measured from
+where the first pick is at the second click. A first pick that an edit removed
+before the second click must be picked again.
+
+The status bar names the first pick while it is kept, for example
+`First pick: R1 pad 1 center`, and the canvas labels it. When the engine
+refuses the pair, the status bar names the refused feature and the reason, for
+example both picks on the same part, and the first pick stays: click another
+second feature to try again. An added dimension is confirmed in the status bar
+with both features, its kind and its value, for example
+`Added reference dimension: R1 pad 1 center to R2 pad 1 center, horizontal 10.16 mm`,
+until the next edit or undo.
+
+The tool sends `pcb.add_relation`, the command MCP clients use, and each added
+dimension is one undo step. With Driving on in the same menu, it asks
+for a driving dimension and gets the same outcomes as an MCP client. When the
+axis is already set, or the dimension cannot place a part (an edge dimension),
+the status bar shows the refusal with its reason, and Add as reference adds the
+same picks as a reference. A refused pair the engine cannot measure says what
+to pick instead: a feature of a different part, the board origin only as the
+first pick, or an edge parallel to the first one. Esc
+drops the first pick, then leaves the tool; right-click leaves it at once.
+Added dimensions are not drawn on the canvas yet: `pcb.relations` lists them.
 
 ## On the canvas
 
@@ -88,6 +123,17 @@ The second pick moves because a dimension always measures from its first pick,
 and the board origin can only be a first pick. A dimension from the board
 origin therefore always moves the footprint.
 
+### Adding a driving dimension
+
+`pcb.add_relation` with `"driving": true` adds the dimension and makes it
+driving in one command, as `"edit": {"driving": true}` does. Its
+value is the current measure, so nothing moves. One the existing dimensions
+already imply is added as a reference. A second setter on a set axis, and a
+slanted, alignment, point-to-edge or gap dimension, are refused with nothing
+added. The reply has `driving`, the added dimension's state. A dimension that
+would close a loop always measures what the loop implies when it is added, so it
+is added as a reference; a different value is then refused by `pcb.edit_relation`.
+
 ## One driving dimension per axis
 
 Each footprint axis takes at most one driving dimension, the one whose second
@@ -155,7 +201,8 @@ Reference dimensions only measure: they move nothing and refuse nothing.
 
 A board where a dimension stores a slanted edge saves as `pcbcraft-board/87`,
 even when it also has a driving dimension, via stitch groups, drawing arcs,
-reference intent or exact lineage. Without a slanted edge, via stitch groups save
+reference intent or exact lineage. A board whose rules set a minimum solder mask
+sliver saves as `pcbcraft-board/88` instead, which accepts all of these. Without either, via stitch groups save
 as `pcbcraft-board/86`, then drawing arcs as `pcbcraft-board/85`, then
 reference intent as `pcbcraft-board/83` (or `pcbcraft-board/84` with exact
 lineage), ahead of the driving formats. Otherwise a board with a driving dimension

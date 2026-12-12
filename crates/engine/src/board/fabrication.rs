@@ -32,7 +32,7 @@ mod outline_view;
 mod pours;
 mod run;
 mod via_schedule;
-pub(super) use pours::check_island as check_pour_island;
+pub(super) use pours::{check_island as check_pour_island, min_width_advice};
 
 pub use self::drill_chart::{DrillChart, DrillChartRow};
 use self::object_attributes::{Object, RoutedNets};

@@ -87,6 +87,8 @@ enum Kind {
     NetLabel,
     HierarchicalLabel,
     Text,
+    /// A line or rectangle drawn on the sheet.
+    Drawing,
     Field,
 }
 
@@ -96,7 +98,7 @@ struct Obstacle {
     /// The object's stable ID; a field or pin gives its symbol.
     id: Arc<str>,
     extent: Extent,
-    /// A straight wire or bus leg. Its box has no area, or covers more than the leg when slanted.
+    /// A straight leg of a wire, bus or drawing. Its box has no area, or covers more than the leg when slanted.
     leg: Option<[Point; 2]>,
     /// The field ID, for field text.
     field: Option<Arc<str>>,
@@ -263,6 +265,16 @@ impl Scene {
             let (rotation, align) = note.drawn();
             for (at, line) in note.lines() {
                 scene.add(Kind::Text, &id, text_box(at, line, note.height_nm, rotation, align, VerticalAlign::Center), None, None);
+            }
+        }
+        // Only the outline counts, so text inside a drawn frame is clear.
+        for drawing in sheet.graphics() {
+            let graphic = drawing.graphic();
+            for mut path in graphic.paths() {
+                if graphic.closed() && path.first() != path.last() {
+                    path.extend(path.first().copied());
+                }
+                scene.add_path(Kind::Drawing, &drawing.object_id(), &path);
             }
         }
         scene

@@ -206,3 +206,30 @@ fn legs_count_only_through_the_inside() {
     assert!(crosses(&area, p(-2, -2), p(6, 6)));
     assert!(!crosses(&area, p(8, -4), p(16, 4)), "past a corner");
 }
+
+/// Text moves off a drawn line, but a rectangle drawn around the symbol and its text is no
+/// obstacle.
+#[test]
+fn drawn_lines_count_and_the_inside_of_a_drawn_frame_does_not() {
+    let mut s = session();
+    let id = symbol(&mut s, "resistor", 0, 0, "10k");
+    let at = |x: i64, y: i64| json!({"x_nm":x * GRID_NM,"y_nm":y * GRID_NM});
+    run(&mut s, "schematic.place_graphic", json!({"shape":{"kind":"rectangle","start":at(-40, -40),"end":at(40, 40)}}));
+    assert_eq!(covering(&s), Vec::<String>::new());
+
+    let value = {
+        let project = s.project().unwrap();
+        let symbol = &project.symbols()[0];
+        let field = drawn(project, symbol).into_iter().find(|field| field.id == "value").unwrap();
+        field_box(symbol.position, &field)
+    };
+    let x = (value.min.x_nm + value.max.x_nm) / 2;
+    let line = json!([{"x_nm":x,"y_nm":value.min.y_nm - GRID_NM / 2},{"x_nm":x,"y_nm":value.max.y_nm + GRID_NM / 2}]);
+    run(&mut s, "schematic.place_graphic", json!({"shape":{"kind":"line","points":line}}));
+    let drawing = s.project().unwrap().graphics().last().unwrap().object_id();
+    let placed = report(&mut s, json!({}));
+    assert_eq!((placed["moved_count"].clone(), placed["blocked_count"].clone()), (json!(1), json!(0)));
+    assert_eq!(placed["moved"][0]["symbol"], json!(id));
+    assert_eq!(placed["moved"][0]["covers"], json!([{"kind":"drawing","id":drawing}]));
+    assert_eq!(covering(&s), Vec::<String>::new());
+}

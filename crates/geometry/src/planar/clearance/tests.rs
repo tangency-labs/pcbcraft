@@ -84,3 +84,47 @@ fn segment_gap_and_penetration_distinguish_tangency_and_boundary_runs() {
     assert_eq!(stock.segment_gap_nm(across_edge.0, across_edge.1).unwrap(), Some(0.0));
     assert!(!stock.segment_penetrates(across_edge.0, across_edge.1).unwrap());
 }
+
+/// The closest boundary points span exactly the measured gap, lie on their own boundaries and
+/// swap with the arguments, for straight, chamfered and circular edges inside and outside.
+#[test]
+fn nearest_boundary_points_span_the_material_gap() {
+    let chamfered = Regions::chamfered_rectangle([4 * MM, 2 * MM], 0, 250_000, [true; 4]).unwrap();
+    let ring = Regions::circular_ring([0, 0], 5_500_000.0, 500_000.0).unwrap();
+    let stroke = Regions::circular_stroke([0, 0], 3_000_000.0, 0.0, 1.5, 100_000.0).unwrap();
+    let cases = [
+        (chamfered.clone(), Regions::circle([2_350_000, 0], 600_000).unwrap(), Some([[2_000_000.0, 0.0], [2_050_000.0, 0.0]])),
+        (chamfered, Regions::circle([2_100_000, 1_100_000], 600_000).unwrap(), None),
+        (ring.clone(), Regions::circle([4 * MM, 0], MM).unwrap(), Some([[5_000_000.0, 0.0], [4_500_000.0, 0.0]])),
+        (ring, rectangle(-200_000, -100_000, 400_000, 4_100_000), None),
+        (stroke.clone(), Regions::circle([3_450_000, 0], 600_000).unwrap(), Some([[3_100_000.0, 0.0], [3_150_000.0, 0.0]])),
+        (stroke, Regions::circle([MM, MM], 600_000).unwrap(), None),
+        (rectangle(0, 0, 200, 100), rectangle(50, 102, 200, 100), None),
+    ];
+    for (index, (a, b, expected)) in cases.into_iter().enumerate() {
+        let gap = a.material_gap_nm(&b).unwrap().unwrap();
+        assert!(gap > 0.0, "case {index} is separated");
+        for (first, second, flipped) in [(&a, &b, false), (&b, &a, true)] {
+            let [p, q] = first.nearest_boundary_points_nm(second).unwrap().unwrap();
+            assert!(((q[0] - p[0]).hypot(q[1] - p[1]) - gap).abs() < 1e-3, "case {index}");
+            assert!(first.signed_point_margin_nm(p).unwrap().unwrap().abs() < 1e-3, "case {index}");
+            assert!(second.signed_point_margin_nm(q).unwrap().unwrap().abs() < 1e-3, "case {index}");
+            if let Some(expected) = expected {
+                let found = if flipped { [q, p] } else { [p, q] };
+                for (found, expected) in found.into_iter().flatten().zip(expected.into_iter().flatten()) {
+                    assert!((found - expected).abs() < 1e-3, "case {index}: {found} is not {expected}");
+                }
+            }
+        }
+    }
+}
+
+/// Material that meets, and an empty set, have no pair of separated boundary points.
+#[test]
+fn nearest_boundary_points_need_separated_material() {
+    let stock = rectangle(0, 0, 10 * MM, 10 * MM);
+    for other in [Regions::circle([5 * MM, 5 * MM], MM).unwrap(), Regions::circle([-500_000, 5 * MM], MM).unwrap(), Regions::default()] {
+        assert_eq!(stock.nearest_boundary_points_nm(&other).unwrap(), None);
+        assert_eq!(other.nearest_boundary_points_nm(&stock).unwrap(), None);
+    }
+}

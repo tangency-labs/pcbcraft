@@ -20,7 +20,8 @@ below; on an upright part both try the right side first. The size and rotation
 of the text do not change.
 
 A spot is clear when the text covers no symbol body, pin, pin number or name,
-wire, bus, sheet symbol, net or hierarchical label, note or other field.
+wire, bus, sheet symbol, net or hierarchical label, note, drawn line, rectangle
+edge or other field. Text inside a drawn rectangle is clear.
 
 The position is saved as the field's `offset` in `field_layout`, as when the
 text is dragged, so a moved field no longer follows automatic placement.

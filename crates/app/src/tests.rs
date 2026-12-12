@@ -18,6 +18,7 @@ mod autosave;
 #[cfg(not(target_arch = "wasm32"))]
 mod app_bar_utilities;
 mod board_colors;
+mod board_dimension;
 mod board_dimensions;
 mod board_drawing;
 mod board_fill;
@@ -25,6 +26,7 @@ pub(crate) use board_fill::board as fill_harness;
 mod board_layers;
 mod board_nudge;
 mod board_outline_corners;
+mod board_outline_dimensions;
 mod board_properties;
 mod board_ratsnest;
 mod board_ratsnest_nets;
@@ -2377,7 +2379,11 @@ mod live_mcp {
         let denied = tool(&mut harness, connection, "execute", json!({"command": "project.new", "params": {"name": "other"}}));
         assert_eq!(denied["isError"], true);
         assert!(denied["content"][0]["text"].as_str().unwrap().contains("unsaved changes"), "{denied}");
-        assert_eq!(harness.state().session().inspect(), moved);
+        // The move reply is the inspection plus its `net_changes` report; this move joins or splits nothing.
+        let mut inspected = moved.clone();
+        let net_changes = inspected.as_object_mut().unwrap().remove("net_changes").unwrap_or_else(|| panic!("{moved}"));
+        assert_eq!(net_changes["connectivity"]["count"], 0, "{moved}");
+        assert_eq!(harness.state().session().inspect(), inspected);
 
         click(&mut harness, "Undo");
         let undone = payload(tool(&mut harness, connection, "inspect_project", json!({})));
