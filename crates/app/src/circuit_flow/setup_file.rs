@@ -87,6 +87,7 @@ fn export(setup: Saved) -> Result<Outcome, String> {
     Ok(Outcome::Exported)
 }
 
+/// Read and validate a setup selected in the file picker. Cancellation leaves the current setup intact.
 fn import() -> Result<Outcome, String> {
     let Some(path) = rfd::FileDialog::new().set_title("Open simulation setup").add_filter("PCBcraft simulation setup", &["pcsim"]).pick_file() else {
         return Ok(Outcome::Cancelled);
