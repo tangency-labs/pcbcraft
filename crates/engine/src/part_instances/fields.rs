@@ -164,9 +164,10 @@ impl Session {
     }
 
     /// Build the edited project. Reference, value and field rules match the symbol inspector;
-    /// tolerance follows [`super::Selection::set_tolerance`];
-    /// references are unique across the complete result. Footprint rows run `pcb.assign_footprint`
-    /// in a disposable session, so its pinning and mapping rules apply unchanged.
+    /// tolerance follows [`super::Selection::set_tolerance`]; changed references must be unique in
+    /// the final candidate, while unchanged references may preserve existing duplicates. Footprint
+    /// rows run `pcb.assign_footprint` in a disposable session, so its pinning and mapping rules
+    /// apply unchanged.
     fn edited_components(&self, before: &Project, edits: &[Edit]) -> Result<Project, CommandError> {
         let mut candidate = before.clone();
         let mut seen = BTreeSet::new();
@@ -225,6 +226,9 @@ impl Session {
         for edit in edits.iter().filter(|edit| edit.reference.is_some()) {
             let id = ordinal(&edit.component).unwrap_or_default();
             let reference = candidate.components.get(&id).map(|part| part.reference.as_str()).unwrap_or_default();
+            if before.components.get(&id).is_some_and(|part| part.reference == reference) {
+                continue;
+            }
             if candidate.components.values().any(|other| other.ordinal != id && other.reference == reference) {
                 return Err(CommandError::InvalidParams(format!("{}: another component is already {reference}", edit.component)));
             }

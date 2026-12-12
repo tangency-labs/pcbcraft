@@ -21,6 +21,8 @@ pub(crate) mod options;
 use options::Options;
 
 #[cfg(test)]
+mod duplicates_tests;
+#[cfg(test)]
 mod order_tests;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -91,10 +93,18 @@ struct Row<'a> {
     proposed: String,
 }
 
+/// A displayed reference shared by more than one physical part instance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DuplicateReference {
+    pub reference: String,
+    pub part_instances: Vec<String>,
+}
+
 #[derive(Serialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
 enum Finding<'a> {
     DuplicateReference { reference: &'a str, part_instances: Vec<String> },
+    DuplicateLockedReference { reference: &'a str, part_instances: Vec<String> },
     NoAvailableReference { part_instance: String },
     StartCollision { part_instance: String, reference: String, sheet: Uuid },
 }
@@ -175,8 +185,16 @@ fn targets<'a>(project: &'a Project, scope: &Scope, options: &Options) -> Vec<Ta
     targets
 }
 
-/// Reserve all visible names that won't be edited. Duplicate originals involving the scope
-/// produce a diagnostic and cannot be renamed by either mode. Proposals only change display names.
+/// Reserve all visible names that won't be edited. With `reset_duplicates`, each duplicate group
+/// intersecting the scope treats locked claimants and out-of-scope claimants as fixed: groups with
+/// two or more locked claimants report `duplicate_locked_reference` and stay unchanged; groups
+/// with two or more fixed claimants (for example one locked plus one out-of-scope, or two
+/// out-of-scope claimants) report `duplicate_reference` and stay unchanged; when exactly one
+/// claimant is fixed (locked or out-of-scope), that claimant keeps the reference rather than the
+/// first claimant in annotation order; otherwise the first claimant in annotation order keeps it,
+/// and only the remaining claimants in the group are renamed. Without `reset_duplicates`,
+/// duplicate originals involving the scope produce a diagnostic and remain unchanged. Proposals
+/// only change display names.
 fn plan<'a>(targets: &[Target<'a>], parts: impl Iterator<Item = &'a PartInstance>, options: &Options) -> Preview<'a> {
     let mut occupied: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for part in parts {
@@ -184,22 +202,58 @@ fn plan<'a>(targets: &[Target<'a>], parts: impl Iterator<Item = &'a PartInstance
         tests::count_work(|work| work.references += 1);
         occupied.entry(part.reference()).or_default().push(part);
     }
-    let scoped: BTreeSet<_> = targets.iter().map(|target| target.part.ordinal).collect();
-    let mut errors: Vec<_> = occupied
-        .iter()
-        .filter(|(_, parts)| parts.len() > 1 && parts.iter().any(|part| scoped.contains(&part.ordinal)))
-        .map(|(&reference, parts)| Finding::DuplicateReference { reference, part_instances: parts.iter().map(|part| part.id()).collect() })
-        .collect();
+    let target_rank: BTreeMap<_, _> = targets.iter().enumerate().map(|(rank, target)| (target.part.ordinal, rank)).collect();
+    let mut errors = Vec::new();
+    let mut to_rename = BTreeSet::new();
+    if options.reset_duplicates {
+        for (&reference, parts) in &occupied {
+            if parts.len() <= 1 || !parts.iter().any(|part| target_rank.contains_key(&part.ordinal)) {
+                continue;
+            }
+            let locked_count = parts.iter().filter(|part| !part.can_annotate_designator()).count();
+            let fixed_count = parts.iter().filter(|part| !part.can_annotate_designator() || !target_rank.contains_key(&part.ordinal)).count();
+            if locked_count >= 2 {
+                errors.push(Finding::DuplicateLockedReference { reference, part_instances: parts.iter().map(|part| part.id()).collect() });
+            } else if fixed_count >= 2 {
+                errors.push(Finding::DuplicateReference { reference, part_instances: parts.iter().map(|part| part.id()).collect() });
+            } else {
+                let keeper = parts
+                    .iter()
+                    .find(|part| !part.can_annotate_designator() || !target_rank.contains_key(&part.ordinal))
+                    .or_else(|| parts.iter().min_by_key(|part| target_rank.get(&part.ordinal).copied().unwrap_or(usize::MAX)))
+                    .map(|part| part.ordinal);
+                for part in parts {
+                    if Some(part.ordinal) != keeper {
+                        to_rename.insert(part.ordinal);
+                    }
+                }
+            }
+        }
+    } else {
+        for (&reference, parts) in &occupied {
+            if parts.len() > 1 && parts.iter().any(|part| target_rank.contains_key(&part.ordinal)) {
+                errors.push(Finding::DuplicateReference { reference, part_instances: parts.iter().map(|part| part.id()).collect() });
+            }
+        }
+    }
     let eligible = |part: &PartInstance| {
-        part.can_annotate_designator()
-            && occupied.get(part.reference()).is_some_and(|parts| parts.len() == 1)
-            && (options.renumber_unlocked || part.reference().strip_prefix(part.definition.reference_prefix()) == Some("?"))
+        if options.reset_duplicates {
+            to_rename.contains(&part.ordinal)
+        } else {
+            part.can_annotate_designator()
+                && occupied.get(part.reference()).is_some_and(|parts| parts.len() == 1)
+                && (options.renumber_unlocked || part.reference().strip_prefix(part.definition.reference_prefix()) == Some("?"))
+        }
     };
-    let mut reserved: BTreeSet<_> = occupied
-        .iter()
-        .filter(|(_, parts)| !matches!(parts.as_slice(), [only] if scoped.contains(&only.ordinal) && eligible(only)))
-        .map(|(&reference, _)| reference.to_owned())
-        .collect();
+    let mut reserved: BTreeSet<_> = if options.reset_duplicates {
+        occupied.keys().map(|&reference| reference.to_owned()).collect()
+    } else {
+        occupied
+            .iter()
+            .filter(|(_, parts)| !matches!(parts.as_slice(), [only] if target_rank.contains_key(&only.ordinal) && eligible(only)))
+            .map(|(&reference, _)| reference.to_owned())
+            .collect()
+    };
     let mut cursors = BTreeMap::new();
     let mut explicit = BTreeMap::new();
     // Claim each explicit first reference before any automatic allocation. Kept references

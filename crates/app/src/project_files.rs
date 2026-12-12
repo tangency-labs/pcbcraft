@@ -676,7 +676,8 @@ impl ProjectFiles {
     }
 
     /// Accept completed jobs on the editor thread. Keep edits made after the saved revision.
-    /// Record desktop history only for accepted opens and successful saves.
+    /// Record desktop history only for accepted opens and successful saves, and capture any
+    /// duplicate-reference groups onto the completed open result when an open succeeds.
     /// Successful desktop saves adopt saved names and storage metadata across history without
     /// changing the revision; cancelled and failed saves leave the session as it was.
     pub(super) fn poll(&mut self, session: &mut Session, ctx: &egui::Context) -> Option<Update> {
@@ -700,7 +701,7 @@ impl ProjectFiles {
         if operation == "import_kicad" {
             self.import_cancel = None;
         }
-        let mut finished = Finished { operation, status: "succeeded", path: destination, error: None };
+        let mut finished = Finished { operation, status: "succeeded", path: destination, error: None, duplicate_references: Vec::new() };
         let update = match result {
             Ok(Outcome::Cancelled) => {
                 finished.status = "cancelled";
@@ -721,6 +722,7 @@ impl ProjectFiles {
                     finished.path = Some(saved.target.shown_path().display().to_string());
                 }
                 session.open_snapshot(opened);
+                finished.duplicate_references = session.project().map(Project::duplicate_references).unwrap_or_default();
                 saved.opened = session.snapshot().filter(|installed| !Arc::ptr_eq(installed, &saved.snapshot));
                 self.example_baseline = None;
                 self.saved = Some(saved);

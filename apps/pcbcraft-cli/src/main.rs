@@ -393,8 +393,18 @@ fn load_project(path: &Path, scope: SessionScope) -> Result<Opened, String> {
     let opened = match scope {
         SessionScope::ReadOnly => pcbcraft_storage::preview(path).map(|project| Opened { project, saved: None }),
         SessionScope::Edit => open_for_edit(path),
-    };
-    opened.map_err(|error| format!("could not open {}: {error}", path.display()))
+    }
+    .map_err(|error| format!("could not open {}: {error}", path.display()))?;
+    let duplicates = opened.project.duplicate_references();
+    if !duplicates.is_empty() {
+        let listed =
+            duplicates.iter().map(|group| format!("{} ({})", group.reference, group.part_instances.join(", "))).collect::<Vec<_>>().join("; ");
+        eprintln!(
+            "pcbcraft-cli: warning: {} has duplicate references: {listed}. Run `annotate.preview` with `options.reset_duplicates: true` and `annotate.apply` to repair them.",
+            path.display()
+        );
+    }
+    Ok(opened)
 }
 
 /// Open `path` (made absolute against the working folder) through the desktop's reader and
@@ -1165,5 +1175,51 @@ mod tests {
         for flags in [["--token-file", "another.token"], ["--connection-file", "another.json"], ["--connect", "12345"]] {
             assert_eq!(connect_options(&options(&flags), false), None);
         }
+    }
+
+    /// Headless CLI opens a project containing duplicate displayed references (in both read-only
+    /// and edit scopes), reports the duplicates through `inspect_project`, and allows saving even
+    /// while duplicates remain.
+    #[test]
+    fn headless_opens_and_saves_project_with_duplicate_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let path = root.join("merged");
+        let mut base = pcbcraft_engine::Session::default();
+        base.apply("project.new", &json!({})).unwrap();
+        let sheet = base.project().unwrap().sheet_target().id();
+        for (x_nm, reference) in [(0, "R5"), (4_000_000, "R6")] {
+            let rev = base.revision();
+            base.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"sheet":sheet,"x_nm":x_nm,"y_nm":0,"expected_revision":rev})).unwrap();
+            let symbol = base.project().unwrap().symbols().last().unwrap().id();
+            let rev = base.revision();
+            base.apply(
+                pcbcraft_engine::SET_SYMBOL_FIELDS,
+                &json!({"sheet":sheet,"symbol":symbol,"reference":reference,"value":"1k","expected_revision":rev}),
+            )
+            .unwrap();
+        }
+        let mut docs = pcbcraft_engine::persistence::encode_documents(base.snapshot().unwrap()).unwrap();
+        let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+        entry["components"][1]["reference"] = json!("R5");
+        docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+        for (relative, bytes) in docs {
+            let file = path.join(relative);
+            if let Some(parent) = file.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(file, bytes).unwrap();
+        }
+
+        let ro = load_project(&path, SessionScope::ReadOnly).unwrap();
+        assert_eq!(ro.project.duplicate_references().len(), 1);
+        let opened = load_project(&path, SessionScope::Edit).unwrap();
+        assert_eq!(opened.project.duplicate_references().len(), 1);
+        let mut session = headless(SessionScope::Edit, Some(path.as_path()), Some(opened));
+        let inspected = pcbcraft_mcp::call_tool(&mut session, "inspect_project", &json!({}), None);
+        let inspected: Value = serde_json::from_str(inspected["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(inspected["project"]["duplicate_references"][0]["reference"], "R5");
+        let saved = save(&mut session);
+        assert_ne!(saved["isError"], true, "{saved}");
     }
 }

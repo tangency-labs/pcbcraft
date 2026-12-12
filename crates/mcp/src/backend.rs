@@ -595,8 +595,24 @@ impl Backend for Headless {
     fn describe(&self) -> String {
         let save = if self.save.is_some() { "; file.save writes back to the project this session opened, in edit scope" } else { "" };
         let save_as = if self.save_as.is_some() { "; file.save_as writes a new project copy in edit scope" } else { "" };
+        let duplicates = self
+            .session
+            .project()
+            .map(Project::duplicate_references)
+            .filter(|groups| !groups.is_empty())
+            .map(|groups| {
+                let listed = groups
+                    .iter()
+                    .map(|group| format!("{} ({})", group.reference, group.part_instances.join(", ")))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                format!(
+                    ". Warning: opened project has duplicate references: {listed}. Run `annotate.preview` with `options.reset_duplicates: true` and `annotate.apply` to repair them"
+                )
+            })
+            .unwrap_or_default();
         format!(
-            "a headless session in this process with scope `{}`, not an open window. Window commands (view., window., arrangement., app. and file.) need a live editor{save}{save_as}",
+            "a headless session in this process with scope `{}`, not an open window. Window commands (view., window., arrangement., app. and file.) need a live editor{save}{save_as}{duplicates}",
             self.session.scope().as_str()
         )
     }
