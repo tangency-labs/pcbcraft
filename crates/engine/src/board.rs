@@ -47,6 +47,7 @@ pub mod setup;
 mod side_tests;
 pub mod silkscreen;
 pub mod slot;
+pub mod spacing_tables;
 pub mod teardrop;
 pub mod test_points;
 pub mod track;

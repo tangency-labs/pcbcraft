@@ -16,6 +16,7 @@ mod folder;
 pub mod layout;
 pub mod library;
 pub mod recovery;
+pub mod spacing_tables;
 pub use folder::{load, load_with_upgrade, save, trash_archived_folder};
 mod trash;
 
