@@ -4379,7 +4379,7 @@ const BOARD_RELATIONS: u8 = 43;
 const BOARD_MATCHING_GROUPS: u8 = 44;
 const SHEET_BUSES: u8 = 46;
 const SHEET_BUS_ENTRIES: u8 = 47;
-const VARIANT_SUBSTITUTES: u8 = 48;
+const VARIANT_SUBSTITUTES: u8 = 49;
 
 /// The first variant substitute after `after` (a variant index and component ordinal), in
 /// variant order and then component order, or the first of all for None.
