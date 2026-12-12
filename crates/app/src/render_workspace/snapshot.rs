@@ -114,6 +114,15 @@ impl Image {
         Ok(Self { width: size[0], height: size[1], rgba: rgba.repeat(pixels) })
     }
 
+    /// Take row-major RGBA pixels that fill `size` exactly.
+    pub(crate) fn from_rgba(size: [u32; 2], rgba: Vec<u8>) -> Result<Self, String> {
+        check_size(size)?;
+        if rgba.len() != size[0] as usize * size[1] as usize * 4 {
+            return Err("the pixels do not match the image size".to_owned());
+        }
+        Ok(Self { width: size[0], height: size[1], rgba })
+    }
+
     /// Image width in pixels.
     pub fn width(&self) -> u32 {
         self.width

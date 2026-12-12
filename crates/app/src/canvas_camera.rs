@@ -1021,6 +1021,22 @@ impl Camera {
     /// floating cards.
     /// Drawing that lies off the paper stays in view too.
     fn fit(&mut self, project: &Project, rect: Rect) {
+        self.fit_within(project, rect, 1.0);
+    }
+
+    /// Frame `region` at the largest scale that shows all of it in `rect`, or the whole sheet as
+    /// Fit does, for a picture without an editor. A small sheet is enlarged up to `zoom_limit`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn frame_sheet(&mut self, project: &Project, region: Option<[Point; 2]>, rect: Rect, zoom_limit: f32) {
+        let Some([min, max]) = region else { return self.fit_within(project, rect, zoom_limit) };
+        let points = |nm: i64| nm as f32 / GRID_NM as f32 * theme::SCHEMATIC_GRID_SPACING;
+        let size = vec2(points(max.x_nm.saturating_sub(min.x_nm)), points(max.y_nm.saturating_sub(min.y_nm)));
+        self.zoom = (rect.width() / size.x).min(rect.height() / size.y).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.center_on(Point { x_nm: min.x_nm.midpoint(max.x_nm), y_nm: min.y_nm.midpoint(max.y_nm) });
+    }
+
+    /// [`Self::fit`] with the largest zoom it may choose.
+    fn fit_within(&mut self, project: &Project, rect: Rect, zoom_limit: f32) {
         *self =
             Self { uncovered: self.uncovered, snap_nm: self.snap_nm, snap_enabled: self.snap_enabled, mirrored: self.mirrored, ..Self::default() };
         let mut bounds = Rect::NOTHING;
@@ -1058,7 +1074,7 @@ impl Camera {
             let drawn = Rect::from_two_pos(self.screen(min, rect), self.screen(max, rect)).translate(-rect.center().to_vec2());
             bounds = bounds.union(drawn.expand(theme::SCHEMATIC_FIT_MARGIN));
         }
-        self.fit_bounds(bounds, rect, 1.0);
+        self.fit_bounds(bounds, rect, zoom_limit);
     }
 
     /// Fit resolved document bounds in the unobscured viewport, retaining the grid spacing.

@@ -1,0 +1,152 @@
+use super::*;
+use pcbcraft_engine::Session;
+use serde_json::json;
+
+const MM: i64 = 1_000_000;
+
+/// Run one edit at the current revision.
+fn run(s: &mut Session, command: &str, mut params: serde_json::Value) {
+    params["expected_revision"] = json!(s.revision());
+    s.execute(command, &params).unwrap_or_else(|error| panic!("{command}: {error}"));
+}
+
+/// A sheet with every kind of object an agent has to see: parts with text, a wire, a net label, a
+/// no-connect mark, a note and a drawn rectangle.
+fn sheet() -> Session {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name": "Picture"})).unwrap();
+    let g = GRID_NM;
+    run(&mut s, "schematic.place_symbol", json!({"definition": "resistor", "x_nm": 0, "y_nm": 0}));
+    run(&mut s, "schematic.place_symbol", json!({"definition": "capacitor", "x_nm": 20 * g, "y_nm": 0, "rotation": 90}));
+    let pins = {
+        let project = s.project().unwrap();
+        let [a, b] = project.symbols() else { panic!("two symbols") };
+        [a.id(), b.id()]
+    };
+    run(&mut s, "schematic.connect_pins", json!({"from": {"symbol": pins[0], "terminal": "2"}, "to": {"symbol": pins[1], "terminal": "1"}}));
+    run(&mut s, "schematic.set_no_connect", json!({"target": {"symbol": pins[1], "terminal": "2"}, "marked": true}));
+    run(&mut s, "schematic.place_net_label", json!({"name": "OUT", "x_nm": 30 * g, "y_nm": 10 * g, "style": "global"}));
+    run(&mut s, "schematic.place_text", json!({"text": "Check this", "x_nm": -10 * g, "y_nm": 12 * g}));
+    let corner = |x: i64, y: i64| json!({"x_nm": x * g, "y_nm": y * g});
+    run(&mut s, "schematic.place_graphic", json!({"shape": {"kind": "rectangle", "start": corner(-12, -8), "end": corner(28, 16)}}));
+    s
+}
+
+fn begin(ctx: &egui::Context) -> egui::RawInput {
+    pcbcraft_chrome::install(ctx);
+    pcbcraft_chrome::theme::apply_theme(ctx, false, None);
+    egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 800.))), ..Default::default() }
+}
+
+fn shapes(mut output: egui::FullOutput) -> Vec<egui::epaint::ClippedShape> {
+    output.textures_delta.clear();
+    output.shapes.retain(|shape| !matches!(shape.shape, egui::Shape::Noop));
+    output.shapes
+}
+
+/// The picture is the editor's own drawing: for one view, the same shapes, text and arcs in the
+/// same order as an editor canvas with nothing selected.
+#[test]
+fn a_picture_paints_what_the_editor_paints() {
+    let session = sheet();
+    let project = session.snapshot().unwrap();
+    let mut camera = Camera::default();
+    camera.frame_sheet(&project, None, Rect::from_min_size(Pos2::ZERO, vec2(1200., 800.)), 4.0);
+
+    let editor = egui::Context::default();
+    let input = begin(&editor);
+    let display = Display { opacity: 0, outside_paper: false, appearance: Default::default() };
+    let mut view = camera.clone();
+    let mut canvas = Rect::NOTHING;
+    let shown = shapes(editor.run_ui(input, |ui| {
+        canvas = ui.available_rect_before_wrap();
+        let _ = show(
+            ui,
+            &project,
+            &Default::default(),
+            session.revision(),
+            crate::editor_view::ViewId(1),
+            &mut view,
+            &mut OverlapCache::default(),
+            &mut PreviewCache::default(),
+            None,
+            &Selection::default(),
+            None,
+            false,
+            None,
+            None,
+            &Selection::default(),
+            None,
+            &[],
+            &[],
+            Default::default(),
+            true,
+            true,
+            Navigation::default(),
+            display,
+            true,
+            false,
+            pcbcraft_chrome::units::Unit::Mil,
+            &Draft::default(),
+            "Schematic canvas",
+            None,
+            &crate::keymap::Keymap::default(),
+        );
+    }));
+
+    let picture = egui::Context::default();
+    picture.begin_pass(begin(&picture));
+    paint(&picture.layer_painter(egui::LayerId::background()).with_clip_rect(canvas), &project, &camera, canvas);
+    let painted = shapes(picture.end_pass());
+    assert!(painted.len() > 40, "{} shapes", painted.len());
+    assert_eq!(painted.len(), shown.len());
+    for (index, (painted, shown)) in painted.iter().zip(&shown).enumerate() {
+        assert_eq!(painted, shown, "shape {index}");
+    }
+}
+
+/// A region fills the image and is reported with the margin its proportions leave; the whole
+/// sheet is framed without one.
+#[test]
+fn a_region_is_framed_exactly_and_reported() {
+    let project = sheet().snapshot().unwrap();
+    let region = [Point { x_nm: -10 * MM, y_nm: -10 * MM }, Point { x_nm: 30 * MM, y_nm: 10 * MM }];
+    let close = |shown: [Point; 2], expected: [i64; 4]| {
+        let shown = [shown[0].x_nm, shown[0].y_nm, shown[1].x_nm, shown[1].y_nm];
+        assert!(shown.iter().zip(expected).all(|(a, b)| a.abs_diff(b) < 20_000), "{shown:?} {expected:?}");
+    };
+    // Twice as wide as high, so a square image shows more above and below.
+    let wide = render_sheet(&project, Some(region), [400, 200], false).unwrap();
+    close(wide.region, [-10 * MM, -10 * MM, 30 * MM, 10 * MM]);
+    assert!(wide.component_text);
+    let square = render_sheet(&project, Some(region), [200, 200], false).unwrap();
+    close(square.region, [-10 * MM, -20 * MM, 30 * MM, 20 * MM]);
+
+    let whole = render_sheet(&project, None, DEFAULT_SIZE, false).unwrap();
+    let [min, max] = project.page().unwrap().corners();
+    assert!(whole.region[0].x_nm < min.x_nm && whole.region[0].y_nm < min.y_nm);
+    assert!(whole.region[1].x_nm > max.x_nm && whole.region[1].y_nm > max.y_nm);
+    assert!(whole.component_text, "the default size reads on A4");
+    assert!(!render_sheet(&project, None, [400, 283], false).unwrap().component_text);
+
+    for region in [[region[1], region[0]], [region[0], region[0]]] {
+        assert!(render_sheet(&project, Some(region), [200, 200], false).is_err());
+    }
+}
+
+/// Both themes draw ink on their own paper, and the same input gives the same pixels.
+#[test]
+fn pictures_are_repeatable_in_both_themes() {
+    let project = sheet().snapshot().unwrap();
+    let region = Some([Point { x_nm: -15 * MM, y_nm: -10 * MM }, Point { x_nm: 45 * MM, y_nm: 20 * MM }]);
+    let [light, dark] = [false, true].map(|dark| render_sheet(&project, region, [600, 300], dark).unwrap().image);
+    assert_eq!(render_sheet(&project, region, [600, 300], false).unwrap().image, light);
+    let brightness =
+        |image: &Image| image.rgba().as_chunks::<4>().0.iter().map(|[r, g, b, _]| u64::from(*r) + u64::from(*g) + u64::from(*b)).sum::<u64>();
+    assert!(brightness(&light) > brightness(&dark));
+    if let Ok(dir) = std::env::var("PCBCRAFT_SHEET_PNG") {
+        std::fs::write(format!("{dir}/light.png"), light.to_png().unwrap()).unwrap();
+        std::fs::write(format!("{dir}/dark.png"), dark.to_png().unwrap()).unwrap();
+        std::fs::write(format!("{dir}/whole.png"), render_sheet(&project, None, DEFAULT_SIZE, false).unwrap().image.to_png().unwrap()).unwrap();
+    }
+}
