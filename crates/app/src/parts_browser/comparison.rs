@@ -9,7 +9,7 @@ use pcbcraft_engine::{
     part_instances::Selection,
 };
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The candidate a selection stands for: its chosen orderable record, else the generic part,
 /// with the name the comparison shows for it.
@@ -39,6 +39,14 @@ fn value_text(value: &Value, result: &Value) -> String {
     }
 }
 
+/// Enter that presses a focused comparison button is spent on that button, so the catalog's own
+/// Enter confirmation in the same frame does not also place the selected part.
+fn spend_enter(ui: &Ui, button: &egui::Response) {
+    if button.has_focus() {
+        ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+    }
+}
+
 /// A finding or suitability word as the table shows it.
 fn finding_word(finding: &Value) -> String {
     match finding.as_str() {
@@ -50,16 +58,20 @@ fn finding_word(finding: &Value) -> String {
 }
 
 /// Table rows of a comparison reply: one per category field (name, both values, requirement,
-/// match), then the packages and, when requirements apply, each candidate's suitability.
+/// match), then the packages and, when requirements apply, each candidate's suitability. A
+/// presence-only requirement reads "Present", as in the placement filter.
 fn rows(reply: &Value) -> Vec<[String; 5]> {
     let mut rows: Vec<[String; 5]> = reply["fields"]
         .as_array()
         .into_iter()
         .flatten()
         .map(|row| {
-            let requirement = serde_json::from_value::<Requirement>(row["requirement"].clone())
-                .map(|requirement| crate::native_part_properties::requirement_text(&requirement))
-                .unwrap_or_default();
+            // A judged row without a typed requirement only requires the value to be present.
+            let requirement = match serde_json::from_value::<Requirement>(row["requirement"].clone()) {
+                Ok(requirement) => crate::native_part_properties::requirement_text(&requirement),
+                Err(_) if !row["results"].is_null() => "Present".to_owned(),
+                Err(_) => String::new(),
+            };
             let same = match row["same"].as_bool() {
                 Some(true) => "Same",
                 Some(false) => "Different",
@@ -99,6 +111,7 @@ impl PartsBrowser {
         let enabled = self.compare.len() < 2 && !self.compare.iter().any(|(item, _)| *item == candidate.0);
         let response = pcbcraft_chrome::controls::enabled_button(ui, enabled, "Add to comparison");
         pcbcraft_chrome::automation::publish(ui, &response, "catalog:compare:add");
+        spend_enter(ui, &response);
         if response.clicked() && enabled {
             self.compare.push(candidate);
         }
@@ -107,14 +120,19 @@ impl PartsBrowser {
         }
     }
 
-    /// The active placement filter's typed requirements when it is scoped to the compared
-    /// `category`; another or no category contributes none.
-    fn requirements(&self, category: &Value) -> BTreeMap<String, Requirement> {
+    /// The active placement filter's typed requirements and required-present fields when it is
+    /// scoped to the compared `category`; every filter parameter requires its value to be
+    /// present. Another or no category contributes none.
+    fn requirements(&self, category: &Value) -> (BTreeMap<String, Requirement>, BTreeSet<String>) {
         match &self.filter.category {
             Some(scope) if self.filter.enabled && serde_json::json!(scope.reference()) == *category => {
-                self.filter.parameters.iter().filter_map(|parameter| Some((parameter.field.clone(), parameter.requirement.clone()?))).collect()
+                let parameters = &self.filter.parameters;
+                (
+                    parameters.iter().filter_map(|parameter| Some((parameter.field.clone(), parameter.requirement.clone()?))).collect(),
+                    parameters.iter().map(|parameter| parameter.field.clone()).collect(),
+                )
             }
-            _ => BTreeMap::new(),
+            _ => Default::default(),
         }
     }
 
@@ -124,10 +142,11 @@ impl PartsBrowser {
     pub(super) fn comparison(&mut self, ui: &mut Ui, catalog: &Catalog) {
         let close = pcbcraft_chrome::controls::button(ui, "Close comparison");
         pcbcraft_chrome::automation::publish(ui, &close, "catalog:compare:close");
+        spend_enter(ui, &close);
         let items: Vec<Item> = self.compare.iter().map(|(item, _)| item.clone()).collect();
-        let reply = compare_parts(catalog, &items, &BTreeMap::new()).and_then(|plain| {
-            let requirements = self.requirements(&plain["category"]);
-            if requirements.is_empty() { Ok(plain) } else { compare_parts(catalog, &items, &requirements) }
+        let reply = compare_parts(catalog, &items, &BTreeMap::new(), &BTreeSet::new()).and_then(|plain| {
+            let (requirements, present) = self.requirements(&plain["category"]);
+            if present.is_empty() { Ok(plain) } else { compare_parts(catalog, &items, &requirements, &present) }
         });
         match reply {
             Err(error) => {

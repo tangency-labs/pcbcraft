@@ -342,6 +342,12 @@ pub(crate) const COMMANDS: [Command; 21] = [
                 required: false,
                 kind: ParamKind::CompareRequirements,
             },
+            Param {
+                name: "present",
+                summary: "Category field IDs that must have a value; a missing value stays unknown",
+                required: false,
+                kind: ParamKind::CompareFields,
+            },
         ],
     },
     Command {
@@ -1876,7 +1882,11 @@ impl Session {
                     Some(requirements) => serde_json::from_value(requirements.clone()).map_err(invalid)?,
                     None => BTreeMap::new(),
                 };
-                compare::compare(&self.libraries, &keys, &requirements).map_err(CommandError::InvalidParams)
+                let present = match params.get("present") {
+                    Some(present) => serde_json::from_value(present.clone()).map_err(invalid)?,
+                    None => BTreeSet::new(),
+                };
+                compare::compare(&self.libraries, &keys, &requirements, &present).map_err(CommandError::InvalidParams)
             }
             SEARCH => {
                 let query = params["query"].as_str().unwrap_or_default().trim().to_lowercase();

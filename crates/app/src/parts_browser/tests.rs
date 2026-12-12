@@ -2145,3 +2145,70 @@ fn catalog_comparison_of_different_categories_shows_the_reason() {
     click(&mut h, "Close comparison");
     h.get_by_label("Parts");
 }
+
+/// Enter on a focused comparison button acts on that button only: it never also confirms the
+/// catalog, so the catalog stays open and no placement tool is armed.
+#[test]
+fn enter_on_a_comparison_button_does_not_place_the_part() {
+    let mut h = editor(1600.);
+    load_capacitors(&mut h.state_mut().session);
+    h.run();
+    h.get_by_label("Search parts").type_text("Synthetic capacitor");
+    h.run();
+    h.get_by_role_and_label(egui::Role::ComboBox, "Manufacturer part").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(egui::Role::ComboBox, "Manufacturer part").click();
+    h.run();
+    click(&mut h, "Synthetic manufacturer · CAP-50V");
+    h.get_by_label("Add to comparison").scroll_to_me();
+    h.run();
+    h.get_by_label("Add to comparison").focus();
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(h.state().parts.compare.len(), 1, "Enter pressed the focused Add to comparison button");
+    assert!(h.state().parts.open, "Enter on Add to comparison closed the catalog");
+    assert!(h.state().views.active.schematic.tool.is_none(), "Enter on Add to comparison armed placement");
+    add_to_comparison(&mut h, "Synthetic manufacturer · CAP-16V");
+    h.get_by_label("Comparison");
+    h.get_by_label("Close comparison").focus();
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(h.state().parts.compare.is_empty(), "Enter pressed the focused Close comparison button");
+    assert!(h.state().parts.open, "Enter on Close comparison closed the catalog");
+    assert!(h.state().views.active.schematic.tool.is_none(), "Enter on Close comparison armed placement");
+}
+
+/// A placement filter that requires a voltage rating to be present judges the comparison too:
+/// with capacitance exactly 100 nF and voltage rating Present, the unrated capacitor's
+/// suitability stays Unknown instead of Meets.
+#[test]
+fn catalog_comparison_keeps_a_present_filter_on_a_missing_value() {
+    use library::{
+        filter::{Filter, Parameter},
+        parts::Requirement,
+    };
+    let mut h = editor(1600.);
+    let category = load_capacitors(&mut h.state_mut().session);
+    let exact = category.fields["fixture:capacitance"].parse_input("100 nF").unwrap();
+    h.state_mut().library_preferences.filter = Filter {
+        enabled: false,
+        category: Some(category),
+        parameters: vec![
+            Parameter { field: "fixture:capacitance".into(), requirement: Some(Requirement::Exact { value: exact }) },
+            Parameter { field: "fixture:voltage-rating".into(), requirement: None },
+        ],
+        ..Default::default()
+    };
+    h.run();
+    h.get_by_label("Search parts").type_text("Synthetic capacitor");
+    h.run();
+    add_to_comparison(&mut h, "Synthetic manufacturer · CAP-50V");
+    add_to_comparison(&mut h, "Synthetic manufacturer · CAP-UNRATED");
+    h.state_mut().library_preferences.filter.enabled = true;
+    h.run();
+    h.get_by_label("Capacitance · 100 nF (meets) · 100 nF (meets) · 100 nF · Same");
+    h.get_by_label("Voltage rating · 50 V (meets) · Unknown · Present · Unknown");
+    h.get_by_label("Suitability · Meets · Unknown");
+}

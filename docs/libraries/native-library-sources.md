@@ -840,16 +840,18 @@ diagnostics rather than silently choosing another revision.
 | --- | --- |
 | `library.resolve_part` | `library`, `definition`, `definition_revision`. Returns the exact part, symbol, category and package footprints after semantic validation. |
 | `library.parse_quantity` | `quantity`, `value`. Normalizes compatible unit-aware input into exact canonical base-unit JSON. |
-| `library.compare_parts` | `candidates` (exactly two `part` or `manufacturer_part` keys of one category) and optional typed `requirements`. Returns each candidate's part, manufacturer, MPN and packages, then one row per category field with both values, `same`, the requirement and a `pass`, `fail` or `unknown` result per candidate. |
+| `library.compare_parts` | `candidates` (exactly two `part` or `manufacturer_part` keys of one category), optional typed `requirements` and optional `present` (field IDs that must have a value). Returns each candidate's part, manufacturer, MPN and packages, then one row per category field with both values, `same`, the requirement and a `pass`, `fail` or `unknown` result per candidate. |
 
 All three are read-only shared engine operations and need no open project.
 A comparison covers loaded sources only, and both candidates need one shared
 category. Values are canonical, so 0.1 µF and 100 nF compare as the same value.
 A missing value is `null`. When that field has a requirement, its result is
 `unknown` and it never satisfies the requirement; a field without a requirement
-has `results: null` and does not affect `suitability`. A candidate's
+has `results: null` and does not affect `suitability`. A field named in `present`
+without a typed requirement keeps `requirement: null`; its result is `pass` for any
+value and `unknown` for a missing one. A candidate's
 `suitability` is `fail` when any result fails, else `unknown` when any required
-value is missing, else `pass`; it is `null` without requirements. Package names are shown as authored;
+value is missing, else `pass`; it is `null` without requirements or `present` fields. Package names are shown as authored;
 they do not establish mapping compatibility or an approved substitution. Resolving
 a definition neither pins it into a project nor changes assignment/placement.
 Native part Value controls normalize the explicit primary quantity. The part
@@ -1097,11 +1099,12 @@ then each candidate's packages. This is the same comparison as
 `library.compare_parts` (see [Part definitions and categories](#part-definitions-and-categories)),
 so 0.1 µF and 100 nF are the same value and a missing value reads **Unknown**.
 When **Use placement filters** is on and its category is the candidates'
-category, its typed parameter filters are the requirements: each value shows
+category, its parameter filters are the requirements: each value shows
 whether it meets or fails them, and a **Suitability** row sums each candidate up.
-A missing value never meets a requirement. Two candidates of different
+A **Present** filter requires only a value. A missing value never meets a requirement. Two candidates of different
 categories show the reason instead of a table. **Close comparison** returns to the
-parts list. Comparing never changes the project.
+parts list. Enter on a focused comparison button presses only that button; it
+does not also place the selected part. Comparing never changes the project.
 
 A **Categories** list above **Libraries** shows **All categories**, every loaded
 category name that has rows, with its row count, and, when some rows have no

@@ -832,6 +832,14 @@
             "minItems": 2,
             "type": "array"
           },
+          "present": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array",
+            "uniqueItems": true
+          },
           "requirements": {
             "additionalProperties": {
               "oneOf": [
