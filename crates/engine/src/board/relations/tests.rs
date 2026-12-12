@@ -2002,6 +2002,11 @@ fn a_eco_compat_exact_base_command_contracts() {
                 let parts = json!({"type":"array","minItems":1,"maxItems":4096,"uniqueItems":true,"items":{"type":"string","pattern":"^component-[1-9][0-9]*$"}});
                 assert_eq!(props.remove("part_instances"), Some(parts), "{name}");
             }
+            // Independent Simulation source settings are optional (#1265). Compare every
+            // pre-existing field and the original required list below.
+            crate::SET_SYMBOL_FIELDS => {
+                assert_eq!(props.remove("simulation_source"), Some(crate::schematic::source::schema()));
+            }
             // Optional percent text for the standard tolerance requirement (#889).
             crate::part_instances::SET_FIELDS => {
                 let row = props["edits"]["items"]["properties"].as_object_mut().unwrap();

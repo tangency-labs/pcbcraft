@@ -308,6 +308,7 @@ flat-bar treatment; no external source, artwork or dependency was added.
 | `crates/mcp/src/server.rs` | `crates/mcp/src/server.rs` | Kept the JSON-RPC framing and MCP lifecycle. Replaced the instructions and resources. Dropped file path scoping, since no tool touches files yet. |
 | `crates/mcp/src/backend.rs`, `crates/mcp/src/tools.rs` | same paths | Kept the `Backend` seam and tool annotations. Wrote new tools over PCBCraft's commands. |
 | `apps/pcbcraft-web/` | `apps/solidcraft-web/` | Kept the Trunk setup, page layout and web runner start. Dropped offline use, installing, files and URL launch options. |
+| `apps/pcbcraft-web/index.html` loading screen, `dismiss_loading` in `apps/pcbcraft-web/src/main.rs` | `assets/styles/web/loading.css`, `dismiss_loading` in `apps/solidcraft-web/src/main.rs` at `de3c68956eebed3aa0ac0ba26e91492fa6adaea8` | Kept the fade-out class, the minimum time before dismissal and the timed removal. Inlined PCBCraft's own animated logo; SolidCraft's artwork is not used. |
 | `.github/workflows/`, `deny.toml`, `rustfmt.toml`, `clippy.toml` | same paths | Cut down to what PCBCraft needs. `deny.toml` adds the license allow list. |
 | `crates/storage/src/recovery.rs` | `crates/engine/src/recovery.rs` at `73bdb6cdd39efc3899fb54e7217289a630a89efe` | Kept the per-user recovery folder rules, the override variable and the `<id>` entry with its held lock. Added the edit journal; dropped the legacy folder copy and reopen marker. |
 
@@ -631,6 +632,13 @@ for this repository. The workflow retains existing pinned actions and adds the
 same pinned GitHub artifact upload/download actions used by that reference.
 
 `Cargo.lock` lists them, and `deny.toml` is the list of licenses allowed. `epaint_default_fonts`, which egui bundles as its fallback, is `(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0`. The desktop preview packager generates `THIRD-PARTY-LICENSES.txt` from the platform-specific Cargo metadata and dependency license files. `webpki-root-certs`, the Mozilla root-certificate list that the desktop Assistant's HTTPS uses, is CDLA-Permissive-2.0 data. It allows use, changes and redistribution, places no conditions on PCBCraft's own code, and asks only that its license text ship with the data, so the packager includes its license text when the platform dependency graph contains that crate.
+
+The circuit simulation library uses Dune v0.8.1, derived from Berkeley
+SPICE3f5 and portions of ngspice. The Dune package's LICENSE and NOTICE record
+its upstream attributions. This build uses the BSD engine without the optional
+BSIM3 and BSIM4 models. The pinned `dune-core` package declares ECL-2.0 alongside
+BSD-3-Clause, and its scoped allowlist entry reflects the published metadata.
+No manufacturer models are bundled.
 
 The workspace picker on the ribbon's workspace tile (`crates/chrome/src/workspace.rs`,
 `picker` and `workspace_row`) follows SolidCraft's `workspace_menu` in

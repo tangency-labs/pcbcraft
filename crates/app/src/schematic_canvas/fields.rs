@@ -2,6 +2,9 @@
 use super::*;
 use pcbcraft_engine::schematic::fields::{Layouts, VerticalAlign, drawn};
 
+/// Display-only source values keyed by stable component ID.
+pub(crate) type SourceLabels = std::collections::BTreeMap<String, String>;
+
 /// A field hit retains its owner, stable field ID and pointer-to-anchor offset.
 #[derive(Clone, Debug)]
 pub(crate) struct Drag {
@@ -35,12 +38,26 @@ pub(super) fn paint_labels(painter: &Painter, symbol: &SymbolPlacement, content:
 }
 
 /// Bind a sheet's component content and camera to the common field painter/picker.
-fn instance_ink(ui: &Ui, project: &Project, symbol: &SymbolPlacement, camera: &Camera, rect: Rect, color: egui::Color32) -> Vec<Ink> {
+/// Source overrides affect only rendered values. Other parts use their authored display value.
+fn instance_ink(
+    ui: &Ui,
+    project: &Project,
+    symbol: &SymbolPlacement,
+    camera: &Camera,
+    rect: Rect,
+    color: egui::Color32,
+    sources: &SourceLabels,
+) -> Vec<Ink> {
     let Some(component) = project.component(symbol) else { return Vec::new() };
+    let value = if sources.is_empty() {
+        component.display_value()
+    } else {
+        sources.get(&component.id()).map_or_else(|| component.display_value(), |text| std::borrow::Cow::Borrowed(text.as_str()))
+    };
     ink(
         ui.painter(),
         symbol,
-        Content { reference: component.reference(), value: &component.display_value(), metadata: &component.metadata },
+        Content { reference: component.reference(), value: &value, metadata: &component.metadata },
         camera.screen(symbol.position, rect),
         camera.unit_step(),
         color,
@@ -56,7 +73,7 @@ fn ink(painter: &Painter, symbol: &SymbolPlacement, content: Content<'_>, center
         return Vec::new();
     }
     let t = Tokens::drawing();
-    let vertical = symbol.turns() % 2 == 1;
+    let vertical = pcbcraft_engine::schematic::fields::side_fields(symbol);
     let reference = symbol.display_reference(content.reference);
     drawn(symbol, &reference, content.value, content.metadata)
         .into_iter()
@@ -109,6 +126,7 @@ pub(super) fn paint(
     tool: Option<&Tool>,
     enabled: bool,
     editing: Option<&crate::inline_text::Target>,
+    sources: &SourceLabels,
 ) {
     for symbol in project.symbols() {
         let color = if selected.symbols.contains(&symbol.id()) {
@@ -118,7 +136,7 @@ pub(super) fn paint(
         } else {
             Tokens::drawing().text
         };
-        for field in instance_ink(ui, project, symbol, camera, rect, color) {
+        for field in instance_ink(ui, project, symbol, camera, rect, color, sources) {
             if matches!(editing,Some(crate::inline_text::Target::Symbol {symbol:owner,field:id}) if *owner==symbol.id() && *id==field.id) {
                 continue;
             }
@@ -140,9 +158,9 @@ pub(super) fn paint(
 }
 
 /// Text is picked before bodies, but only in the symbol selection category.
-pub(crate) fn at(ui: &Ui, project: &Project, camera: &Camera, rect: Rect, pointer: Pos2) -> Option<Drag> {
+pub(crate) fn at(ui: &Ui, project: &Project, camera: &Camera, rect: Rect, pointer: Pos2, sources: &SourceLabels) -> Option<Drag> {
     project.symbols().iter().rev().find_map(|symbol| {
-        instance_ink(ui, project, symbol, camera, rect, Tokens::drawing().text)
+        instance_ink(ui, project, symbol, camera, rect, Tokens::drawing().text, sources)
             .into_iter()
             .rev()
             .find(|field| field.bounds.contains(pointer))
@@ -185,7 +203,8 @@ pub(crate) fn rotated(project: &Project, drag: &Drag) -> Option<Layouts> {
 /// Locate a saved field independently of hover state, so its inline editor follows its own view.
 pub(crate) fn edit_geometry(ui: &Ui, project: &Project, camera: &Camera, rect: Rect, owner: &str, field: &str) -> Option<(Rect, f32)> {
     let symbol = project.symbols().iter().find(|symbol| symbol.id() == owner)?;
-    let ink = instance_ink(ui, project, symbol, camera, rect, Tokens::drawing().text).into_iter().find(|ink| ink.id == field)?;
+    let ink =
+        instance_ink(ui, project, symbol, camera, rect, Tokens::drawing().text, &SourceLabels::new()).into_iter().find(|ink| ink.id == field)?;
     let size = ink.shape.galley.job.sections.first()?.format.font_id.size;
     Some((ink.bounds, size))
 }

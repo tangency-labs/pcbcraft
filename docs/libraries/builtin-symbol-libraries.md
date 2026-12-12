@@ -1,13 +1,15 @@
 # Bundled symbol libraries
 
-Basic components and Power are native libraries distributed with the app. Embedded
+Basic components, Power and Simulation are native libraries distributed with the app. Embedded
 loading is selected by `libraries/bundled.txt` and supplies the same `library.json` and symbol documents as a folder or
-portable bundle. Both pass through `NativeSource::load` and the normal catalog's
+portable bundle. They pass through `NativeSource::load` and the normal catalog's
 validation, revisions, conflict checks and content digests.
 
 Basic components uses the identity `basic-components`. Its folder is
 `libraries/basic-components`, and the visible bundled registrations are
-`bundled-basic-components` and `bundled-power`. A hidden read-only `bundled-starter`
+`bundled-basic-components`, `bundled-power` and `bundled-simulation`. The
+[Simulation collection](../../libraries/simulation/README.md) supplies the voltage and current
+sources for the desktop Simulation workspace. A hidden read-only `bundled-starter`
 registration preserves historical `starter` references without duplicating browsing
 results. Opening a native project upgrades recognized, unchanged bundled pins and
 their references to `basic-components` in memory. Ordinary Save publishes that

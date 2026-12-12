@@ -793,3 +793,28 @@ fn pin_remap_never_guesses_a_different_revision() {
         assert_eq!(report["instances"][0]["pins"][0]["current_nets"], json!([]));
     }
 }
+
+/// Model roles follow the original logical pins through swaps and fresh numbers.
+#[test]
+fn pin_remap_updates_simulation_terminal_order() {
+    let definition = crate::library::parse_symbol(include_str!("../../../../../libraries/simulation/symbols/npn.json")).unwrap();
+    let mut item = Item::from_symbol(&definition).unwrap();
+    let pins = item
+        .objects
+        .iter()
+        .filter_map(|(object, primitive)| {
+            let Primitive::Pin { number, .. } = primitive else { return None };
+            let next = match number.as_str() {
+                "C" => "E",
+                "B" => "BIAS",
+                "E" => "C",
+                _ => return None,
+            };
+            Some(PinRemap { unit: item.unit.clone(), object: *object, number: next.into() })
+        })
+        .collect();
+    let mut editor = Session::new(item.clone(), true).unwrap();
+    editor.execute(0, Action::RemapPins { pins }).unwrap();
+    item = editor.snapshot().as_ref().clone();
+    assert_eq!(item.simulation.unwrap().terminals, ["E", "BIAS", "C"]);
+}

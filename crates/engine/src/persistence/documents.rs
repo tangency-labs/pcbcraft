@@ -52,6 +52,8 @@ pub const VARIANT_PROJECT_FORMAT: &str = "pcbcraft-project/69";
 /// `library/models/<library>/<model>.r<revision>.json`. Written only when at least one placed
 /// part pins a model record, so projects without pinned models keep project/68 or project/69.
 pub const MODEL_PROJECT_FORMAT: &str = "pcbcraft-project/70";
+/// The project vocabulary with optional variants/models plus instance-owned simulation source settings.
+pub const SIMULATION_PROJECT_FORMAT: &str = "pcbcraft-project/71";
 const PRE_INTENT_PROJECT_FORMAT: &str = "pcbcraft-project/63";
 const PRE_RECIPE_PROJECT_FORMAT: &str = "pcbcraft-project/61";
 const PRE_APPEARANCE_PROJECT_FORMAT: &str = "pcbcraft-project/62";
@@ -305,7 +307,7 @@ pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> b
 }
 
 /// Whether a native project entry point owns the top-level `variants` folder:
-/// `pcbcraft-project/69` always does, and `pcbcraft-project/70` does when it carries a non-null
+/// `pcbcraft-project/69` always does, and versions 70 and 71 do when they carry a non-null
 /// `assembly_variants` field.
 pub fn project_owns_variants(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -315,7 +317,8 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
         assembly_variants: Option<serde::de::IgnoredAny>,
     }
     serde_json::from_slice::<Header>(entry).ok().is_some_and(|header| {
-        header.format == VARIANT_PROJECT_FORMAT || (header.format == MODEL_PROJECT_FORMAT && header.assembly_variants.is_some())
+        header.format == VARIANT_PROJECT_FORMAT
+            || (matches!(header.format.as_str(), MODEL_PROJECT_FORMAT | SIMULATION_PROJECT_FORMAT) && header.assembly_variants.is_some())
     })
 }
 
@@ -324,11 +327,11 @@ fn has_pinned_models(project: &Project) -> bool {
     project.components.values().any(|component| component.part.as_ref().is_some_and(|part| !part.resolved.models.is_empty()))
 }
 
-/// Select the entry-point writer generation from pre-scanned facts: project/70 when any placed
-/// part pins a 3D model record, project/69 when assembly variants exist without pinned models,
-/// and project/68 otherwise.
-fn project_write_format_for(has_variants: bool, has_pinned_models: bool) -> &'static str {
-    if has_pinned_models {
+/// Select the oldest current envelope that represents all authored data.
+fn project_write_format_for(has_variants: bool, has_pinned_models: bool, has_source_settings: bool) -> &'static str {
+    if has_source_settings {
+        SIMULATION_PROJECT_FORMAT
+    } else if has_pinned_models {
         MODEL_PROJECT_FORMAT
     } else if has_variants {
         VARIANT_PROJECT_FORMAT
@@ -339,7 +342,11 @@ fn project_write_format_for(has_variants: bool, has_pinned_models: bool) -> &'st
 
 /// Select the entry-point writer generation for a snapshot.
 fn project_write_format(project: &Project) -> &'static str {
-    project_write_format_for(!project.assembly_variants().is_empty(), has_pinned_models(project))
+    project_write_format_for(
+        !project.assembly_variants().is_empty(),
+        has_pinned_models(project),
+        project.components.values().any(|part| part.simulation_source.is_some()),
+    )
 }
 
 /// The registered document of one variant, in the project's `variants` folder.
@@ -464,7 +471,8 @@ impl ProjectDocument {
             | PRE_INTENT_PROJECT_FORMAT
             | CURRENT_PROJECT_FORMAT
             | VARIANT_PROJECT_FORMAT
-            | MODEL_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | MODEL_PROJECT_FORMAT
+            | SIMULATION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -776,7 +784,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
     // Project/70 is the current vocabulary with pinned 3D model records and optional assembly
     // variants; project/69 requires a nonempty variant registry and forbids pinned model records.
-    let model_format = project.format == MODEL_PROJECT_FORMAT;
+    let simulation_format = project.format == SIMULATION_PROJECT_FORMAT;
+    if !simulation_format && project.components.iter().any(|part| part.simulation_source.is_some()) {
+        return Err(format!("{ENTRY_POINT}: simulation source settings require {SIMULATION_PROJECT_FORMAT}."));
+    }
+    let model_format = simulation_format || project.format == MODEL_PROJECT_FORMAT;
     let variant_format = project.format == VARIANT_PROJECT_FORMAT;
     let variant_ids = match (variant_format, model_format, project.assembly_variants.take()) {
         (true, _, Some(ids)) | (_, true, Some(ids)) if !ids.is_empty() => {
@@ -2186,7 +2198,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
         if used.insert(path.clone()) {
             let value: serde_json::Value = parse(documents, &path)?;
-            refuse_newer_format(&path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V9)?;
+            refuse_newer_format(&path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V11)?;
             let definition = crate::library::read_saved_copy(value.clone()).map_err(|error| format!("{path}: {error}"))?;
             if definition.library != component.library
                 || definition.id != component.definition
@@ -2648,7 +2660,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = MODEL_PROJECT_FORMAT;
+    const NEWEST: &'static str = SIMULATION_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2850,6 +2862,7 @@ struct ProjectHeaderFacts {
     has_numbers: bool,
     missing_numbers: bool,
     has_pinned_models: bool,
+    has_source_settings: bool,
     marker_count: usize,
 }
 
@@ -3039,6 +3052,7 @@ impl DocumentsEncoder {
                     if let Some((&id, part)) = p.components.range((std::ops::Bound::Excluded(self.cursor), std::ops::Bound::Unbounded)).next() {
                         self.header.part_validation.row(p, part)?;
                         self.header.has_pinned_models |= part.part.as_ref().is_some_and(|selection| !selection.resolved.models.is_empty());
+                        self.header.has_source_settings |= part.simulation_source.is_some();
                         if !crate::no_connect::valid_terminal_markers(part) {
                             return Err("No-connect intent exceeds its terminal or project limits.".into());
                         }
@@ -3162,7 +3176,8 @@ impl DocumentsEncoder {
                     for variant in p.assembly_variants() {
                         self.documents.insert(variant_path(variant.id), variant.encode()?);
                     }
-                    let format = project_write_format_for(!p.assembly_variants().is_empty(), self.header.has_pinned_models);
+                    let format =
+                        project_write_format_for(!p.assembly_variants().is_empty(), self.header.has_pinned_models, self.header.has_source_settings);
                     write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
                     let high_water = p.numeric_id_high_water.ok_or("missing numeric ID watermark")?;
@@ -3280,6 +3295,7 @@ impl DocumentsEncoder {
                                 reference: c.reference.as_str().into(),
                                 value: c.value.as_str().into(),
                                 metadata: (!c.metadata.is_empty()).then(|| c.metadata.clone()),
+                                simulation_source: c.simulation_source,
                                 part: c.part.as_ref().map(|part| part.record()),
                                 no_connects: crate::no_connect::write_intents(&c.no_connects),
                                 pin_functions: self.project.pin_functions.owner(c.ordinal).and_then(crate::pin_functions::write_choices),
