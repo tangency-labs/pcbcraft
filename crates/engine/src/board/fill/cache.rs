@@ -285,7 +285,10 @@ impl Session {
                     .zones
                     .iter()
                     .zip(&metrics)
-                    .map(|(z, m)| zone_report(z, m, view.zones().iter().find(|authored| authored.id == z.id)))
+                    .map(|(z, m)| {
+                        let authored = view.zones().iter().find(|authored| authored.id == z.id);
+                        zone_report(z, m, authored.map(|zone| project.effective_zone_options(zone).unwrap_or_else(|_| zone.options.clone())).as_ref())
+                    })
                     .collect::<Vec<_>>();
                 let report = serde_json::json!({"state":"ready","zones":zones,"problems":fill.problems});
                 (report, Some(fill))
@@ -423,9 +426,10 @@ impl FillJob {
 
 /// One zone's row of a ready fill report: retained island count, exact copper coverage percent,
 /// stitching via count, priority and removals, plus a `warnings` list of `{reason, message}` for
-/// valid but probably unintended settings of the authored zone. The list is omitted when empty, so
+/// valid but probably unintended settings. `options` are the authored zone's settings with
+/// net-class thermal intent applied, as the fill used them. The list is omitted when empty, so
 /// zones without advice report as before.
-fn zone_report(fill: &ZoneFill, metrics: &super::inspect::ZoneMetrics, authored: Option<&super::super::zones::Zone>) -> serde_json::Value {
+fn zone_report(fill: &ZoneFill, metrics: &super::inspect::ZoneMetrics, options: Option<&super::super::zones::Options>) -> serde_json::Value {
     let mut row = serde_json::json!({
         "id":fill.id,
         "net":fill.net,
@@ -437,8 +441,8 @@ fn zone_report(fill: &ZoneFill, metrics: &super::inspect::ZoneMetrics, authored:
         "stitching_vias":metrics.stitching_vias,
         "removed":fill.removed,
     });
-    let warnings: Vec<_> = authored
-        .map(|zone| zone.options.warnings())
+    let warnings: Vec<_> = options
+        .map(|options| options.warnings())
         .unwrap_or_default()
         .into_iter()
         .map(|warning| serde_json::json!({"reason":warning,"message":warning.message()}))

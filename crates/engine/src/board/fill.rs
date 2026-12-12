@@ -404,10 +404,13 @@ fn zone_fill(
     check_cancel(canceled)?;
     let mut thermals = Vec::new();
     let mut thermal_pads = Vec::new();
+    // Net-class thermal intent replaces the zone's own connection, gap and spoke width; pad and
+    // footprint overrides still win in `Process::resolve`. Clearances above are unaffected.
+    let thermal_options = view.project().effective_zone_options(zone)?;
     let scope =
         objects.iter().enumerate().filter(|(_, obstacle)| obstacle.net == Some(zone.net) && obstacle.object.layers.contains(&layer) && obstacle.pad);
     for (index, pad) in scope {
-        let (connection, thermal_gap, spoke_width) = pad.process.resolve(&zone.options, pad.through_hole);
+        let (connection, thermal_gap, spoke_width) = pad.process.resolve(&thermal_options, pad.through_hole);
         if connection == Connection::Solid {
             continue;
         }
@@ -774,6 +777,8 @@ fn check_cancel(canceled: Option<&AtomicBool>) -> Result<(), String> {
 }
 
 #[cfg(test)]
+mod class_thermal_tests;
+#[cfg(test)]
 pub(super) mod tests;
 
 /// Check the current analytic fill against diagnostic thresholds and source contours. A
@@ -881,9 +886,10 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                             authored,
                             zone.layer,
                             format!(
-                                "Filled copper cannot be written to Gerber at {}: {} Fabrication export refuses this zone until the copper nearby changes.",
+                                "Filled copper cannot be written to Gerber at {}: {} Fabrication export refuses this zone until the fill here changes.{}",
                                 refusal.location(),
-                                refusal.reason
+                                refusal.reason,
+                                super::fabrication::min_width_advice(authored.options.min_width_nm)
                             ),
                         ),
                         at: refusal.at,
