@@ -11,6 +11,8 @@ pub mod arc;
 pub mod assembly;
 pub mod assembly_profile;
 pub mod assignment;
+pub(crate) mod back_annotation;
+pub mod circular_guide;
 pub mod class_rules;
 pub mod clearance;
 pub mod clipboard;
@@ -22,6 +24,7 @@ pub mod diff;
 pub mod drawing;
 pub mod drc;
 pub mod fabrication;
+pub mod fabrication_profile;
 pub mod fill;
 pub mod footprint_assets;
 pub(crate) mod footprint_delta;
@@ -35,6 +38,7 @@ pub(crate) mod local_nets;
 #[cfg(test)]
 mod lock_storage_tests;
 pub(crate) mod net_successors;
+pub mod radius_route;
 pub mod user_artwork;
 
 #[cfg(test)]
@@ -42,6 +46,7 @@ std::thread_local! {
     static PLACEMENT_LOOKUP_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PLACEMENT_GEOMETRY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+pub mod matching_groups;
 pub mod materials;
 pub mod movement;
 pub mod near;
@@ -54,12 +59,18 @@ pub mod pad_process;
 pub mod padstack;
 mod pair_index;
 pub mod placement_report;
+pub mod plane_zone;
 pub mod post_machining;
 pub mod power;
+pub mod projection;
+pub mod query;
 pub mod ratsnest;
 pub mod reference;
+pub mod reference_check;
+pub mod reference_intent;
 pub mod region;
 pub(crate) mod relations;
+pub mod replication;
 pub mod route;
 pub mod route_length;
 pub mod route_quality;
@@ -69,6 +80,7 @@ pub mod setup;
 mod side_tests;
 pub mod silkscreen;
 pub mod slot;
+pub mod stitch;
 pub mod teardrop;
 pub mod test_points;
 pub mod track;
@@ -510,6 +522,8 @@ fn placed_point(origin: Point, rotation: u16, bottom: bool, local: Point) -> Poi
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Board {
     pub(crate) relations: Option<Arc<relations::Relations>>,
+    /// Board-local defaults, profiles and their reviewed sources are outside the physical stackup.
+    pub(crate) reference_intent: Arc<reference_intent::StoredReferenceIntent>,
     pub(crate) local_nets: Arc<local_nets::LocalNets>,
     pub(crate) zones: Vec<zones::Zone>,
     pub(crate) pour_keepouts: Vec<zones::PourKeepout>,
@@ -536,16 +550,21 @@ pub(crate) struct Board {
     pub(crate) arcs: Vec<arc::ArcTrack>,
     /// Board-owned straight via intent, never generated polygon coordinates.
     pub(crate) teardrops: Vec<teardrop::Record>,
+    /// Authored length-matching groups in UUID order, shared across history snapshots.
+    pub(crate) matching_groups: Arc<Vec<matching_groups::MatchingGroup>>,
     pub(crate) definitions: BTreeMap<definition::Key, Arc<definition::FootprintDefinition>>,
     footprints: Vec<Footprint>,
     by_component: BTreeMap<u64, usize>,
 }
 impl Board {
-    /// Return whether two boards have identical physical state, ignoring reference-only
-    /// `relations`. Exhaustively destructures `Board` so new physical fields are never missed.
+    /// Return whether two boards have identical physical state. Two authored records are not
+    /// physical copper and are ignored: reference-only `relations`, and `reference_intent`
+    /// (plane defaults and profiles), so editing either alone never counts as a physical change.
+    /// Exhaustively destructures `Board` so new physical fields are never missed.
     pub(crate) fn same_physical(&self, other: &Self) -> bool {
         let Self {
             relations: _,
+            reference_intent: _,
             local_nets,
             zones,
             pour_keepouts,
@@ -565,6 +584,7 @@ impl Board {
             via_protection,
             arcs,
             teardrops,
+            matching_groups,
             definitions,
             footprints,
             by_component,
@@ -588,6 +608,7 @@ impl Board {
             && via_protection == &other.via_protection
             && arcs == &other.arcs
             && teardrops == &other.teardrops
+            && matching_groups == &other.matching_groups
             && definitions == &other.definitions
             && footprints == &other.footprints
             && by_component == &other.by_component

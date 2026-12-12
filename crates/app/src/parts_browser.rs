@@ -26,6 +26,46 @@ impl Collection {
     }
 }
 
+/// Category navigation merges same-named category records across libraries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum CategoryFilter {
+    #[default]
+    All,
+    Named(String),
+    Uncategorized,
+}
+impl CategoryFilter {
+    /// Stable selection key for live automation targets.
+    fn key(&self) -> String {
+        match self {
+            Self::All => "all".to_owned(),
+            Self::Named(name) => format!("named:{name}"),
+            Self::Uncategorized => "uncategorized".to_owned(),
+        }
+    }
+    /// Whether a row with this category name, or none, belongs to the filter.
+    fn contains(&self, category: Option<&str>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Named(name) => category == Some(name.as_str()),
+            Self::Uncategorized => category.is_none(),
+        }
+    }
+}
+
+/// The shared list's order: by library, keeping each library's catalog order (the default,
+/// as before), or by part name and then library.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Sort {
+    #[default]
+    Library,
+    Name,
+}
+
+/// Everything a cached query result depends on besides the catalog generation.
+/// Query, library, category, "Has manufacturer parts" and sort.
+type QueryScope = (String, Collection, CategoryFilter, bool, Sort);
+
 /// Exact item keys prevent display-name collisions and stale source revisions from aliasing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Key {
@@ -92,6 +132,12 @@ pub(crate) struct PartsBrowser {
     query: String,
     view: View,
     collection: Collection,
+    category: CategoryFilter,
+    sort: Sort,
+    /// "Has manufacturer parts": list only parts with an eligible orderable option.
+    manufacturer_only: bool,
+    /// A placement-filter change made in the Filters menu, for the host to save.
+    filter_edit: Option<library::filter::Filter>,
     selected: Option<Key>,
     value: String,
     part: Option<pcbcraft_engine::part_instances::Selection>,
@@ -105,7 +151,8 @@ pub(crate) struct PartsBrowser {
     repeat: bool,
     filter: library::filter::Filter,
     results: Option<(Arc<()>, Arc<results::Results>)>,
-    query_results: Option<(String, Collection, Arc<Vec<Entry>>)>,
+    query_results: Option<(QueryScope, Arc<Vec<Entry>>)>,
+    side_width: pcbcraft_chrome::library_workspace::ColumnWidth,
     preview_width: pcbcraft_chrome::library_workspace::ColumnWidth,
     symbol_camera: crate::library_preview::Camera,
     footprint_camera: crate::library_preview::Camera,
@@ -119,6 +166,10 @@ impl Default for PartsBrowser {
             query: String::new(),
             view: View::List,
             collection: Collection::All,
+            category: CategoryFilter::All,
+            sort: Sort::Library,
+            manufacturer_only: false,
+            filter_edit: None,
             selected: None,
             value: String::new(),
             part: None,
@@ -133,6 +184,7 @@ impl Default for PartsBrowser {
             filter: Default::default(),
             results: None,
             query_results: None,
+            side_width: Default::default(),
             preview_width: Default::default(),
             symbol_camera: Default::default(),
             footprint_camera: Default::default(),
@@ -153,6 +205,8 @@ pub(super) struct PartsState {
     repeat: bool,
     #[serde(default)]
     preview_width: Option<f32>,
+    #[serde(default)]
+    side_width: Option<f32>,
 }
 /// New and pre-repeat catalog settings keep placement armed; an explicit false stays one-shot.
 fn repeat_default() -> bool {
@@ -167,11 +221,13 @@ impl Default for PartsState {
 impl PartsState {
     /// Previously saved dock coordinates remain validated compatibility data.
     pub(super) fn valid(&self) -> bool {
-        self.panel.valid() && self.preview_width.is_none_or(|w| w.is_finite() && (240.0..=65535.).contains(&w))
+        self.panel.valid()
+            && self.preview_width.is_none_or(|w| w.is_finite() && (240.0..=65535.).contains(&w))
+            && self.side_width.is_none_or(|w| w.is_finite() && (180.0..=640.).contains(&w))
     }
 }
 impl PartsBrowser {
-    /// Persist dock placement, density and preview width, never an open modal or live input.
+    /// Persist dock placement, density, side and preview widths, never an open modal or live input.
     pub(super) fn saved_state(&self) -> PartsState {
         PartsState {
             open: self.open && self.mode == Mode::Compact,
@@ -180,6 +236,7 @@ impl PartsBrowser {
             mode: self.mode,
             repeat: self.repeat,
             preview_width: self.preview_width.preferred(),
+            side_width: self.side_width.preferred(),
         }
     }
     /// Restore a compact dock and density; older states have no mode and keep the chooser closed.
@@ -188,7 +245,12 @@ impl PartsBrowser {
         if let Some(width) = state.preview_width {
             let _ = preview_width.set_preview_width(width);
         }
+        let mut side_width = pcbcraft_chrome::library_workspace::ColumnWidth::default();
+        if let Some(width) = state.side_width {
+            let _ = side_width.set_width(width);
+        }
         Self {
+            side_width,
             preview_width,
             open: state.open && state.mode == Mode::Compact,
             mode: state.mode,
@@ -220,9 +282,13 @@ impl PartsBrowser {
         self.focus = true;
         self.source = None;
     }
-    /// P opens the same catalog with the power collection selected, without a property form.
+    /// P opens the same catalog with the power collection and all categories selected, without
+    /// a property form. It clears "Has manufacturer parts", which no power symbol meets; the saved
+    /// placement requirements stay in effect.
     pub(crate) fn focus_power(&mut self) {
         self.collection = Collection::Library("power".into());
+        self.category = CategoryFilter::All;
+        self.manufacturer_only = false;
         self.query.clear();
         self.selected = None;
         self.reveal_selection = true;
@@ -348,8 +414,11 @@ impl PartsBrowser {
         let expanded = self.mode == Mode::Expanded;
         let owner = if expanded { *self.source.get_or_insert(source) } else { source };
         let catalog_results = self.catalog_results(libraries);
-        let all = &catalog_results.all;
         let sources = &catalog_results.sources;
+        let categories = self.category_rows(&catalog_results);
+        if !categories.iter().any(|(category, _, _)| *category == self.category) {
+            self.category = CategoryFilter::All;
+        }
         let query = self.query.trim().to_lowercase();
         let filtered = self.query_results(&catalog_results, &query);
         let entries = filtered.as_ref();
@@ -357,8 +426,9 @@ impl PartsBrowser {
             self.selected = None;
             self.part = None;
         }
+        // An exact MPN search selects the part that lists it, with that option.
         if self.selected.is_none()
-            && let Some(entry) = entries.first()
+            && let Some(entry) = entries.iter().find(|e| e.has_exact_option(&self.query)).or(entries.first())
         {
             self.select_entry(entry);
         }
@@ -390,11 +460,7 @@ impl PartsBrowser {
                                 }
                             },
                         );
-                        let filters = pcbcraft_chrome::controls::button(ui, "Filters…");
-                        pcbcraft_chrome::automation::publish(ui, &filters, "catalog:filters");
-                        if filters.clicked() {
-                            filters_requested = true;
-                        }
+                        filters_requested |= self.filters_menu(ui);
                         if !narrow {
                             picked_unit = existing_units(ui, project);
                         }
@@ -403,18 +469,32 @@ impl PartsBrowser {
                         picked_unit = existing_units(ui, project);
                     }
                 });
+                let mut side_width = std::mem::take(&mut self.side_width);
                 let mut preview_width = std::mem::take(&mut self.preview_width);
-                chrome::panes(ui, &mut preview_width, |ui, region| match region {
+                chrome::panes(ui, &mut side_width, &mut preview_width, |ui, region| match region {
                     chrome::Region::Libraries => {
+                        // A chosen category kept with no records still needs a way back to All.
+                        if !catalog_results.categories.is_empty() || self.category != CategoryFilter::All {
+                            // The All categories row is not itself a category.
+                            pcbcraft_chrome::library_sources::heading(ui, "Categories", categories.len() - 1);
+                            let height = ui.available_height() * 0.45;
+                            pcbcraft_chrome::library_sources::bounded_list(ui, "catalog_categories", height, |ui| {
+                                self.category_list(ui, &categories);
+                            });
+                        }
                         pcbcraft_chrome::library_sources::heading(ui, "Libraries", collections(sources).len());
-                        pcbcraft_chrome::library_sources::list(ui, "catalog_libraries", |ui| self.library_rows(ui, all, sources));
+                        pcbcraft_chrome::library_sources::list(ui, "catalog_libraries", |ui| self.library_rows(ui, &catalog_results, sources));
                     }
                     chrome::Region::Results => {
                         pcbcraft_chrome::library_sources::heading(ui, "Parts", entries.len());
-                        choices = self.results(ui, entries, owner, false);
+                        if narrow {
+                            self.category_selector(ui, &catalog_results, &categories);
+                        }
+                        choices = self.results(ui, entries, &catalog_results.duplicates, owner, false);
                     }
                     chrome::Region::Preview => self.preview(ui, entries, sources, libraries),
                 });
+                self.side_width = side_width;
                 self.preview_width = preview_width;
                 choices.confirm |= ui.is_enabled() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !egui::Popup::is_any_open(ui.ctx());
             })
@@ -424,17 +504,14 @@ impl PartsBrowser {
             let (rect, header) = panel.show(ui, canvas, browser, |ui, short| {
                 self.search(ui);
                 self.library_selector(ui, sources);
-                let filters = pcbcraft_chrome::controls::button(ui, "Filters…");
-                pcbcraft_chrome::automation::publish(ui, &filters, "catalog:filters");
-                if filters.clicked() {
-                    filters_requested = true;
-                }
+                self.category_selector(ui, &catalog_results, &categories);
+                filters_requested |= self.filters_menu(ui);
                 self.placement_options(ui);
                 picked_unit = existing_units(ui, project);
                 let field = properties::text(ui, "Value", &mut self.value);
                 self.part_controls(ui, libraries);
                 self.focus_ids.push(field.id);
-                choices = self.results(ui, entries, owner, short);
+                choices = self.results(ui, entries, &catalog_results.duplicates, owner, short);
                 choices.confirm |= ui.input(|i| i.key_pressed(egui::Key::Enter))
                     && (choices.focused || self.focused(ui.ctx()))
                     && !egui::Popup::is_any_open(ui.ctx());
@@ -548,23 +625,27 @@ impl PartsBrowser {
     /// Render identical selected identities and drag payloads in either presentation. Compact
     /// rows keep selection separate from placement; double-click and focused Enter can confirm.
     /// Automation handles retain the row's typed library identity even when labels collide.
-    fn results(&mut self, ui: &mut Ui, entries: &[Entry], owner: ViewInput, short: bool) -> Choices {
+    /// Expanded rows show Part, Default value and Library columns; `duplicates` names the parts
+    /// whose rows also show their library identity.
+    fn results(&mut self, ui: &mut Ui, entries: &[Entry], duplicates: &std::collections::BTreeSet<String>, owner: ViewInput, short: bool) -> Choices {
         let mut choices = Choices::default();
         let reveal = self.reveal_selection.then(|| entries.iter().position(|entry| Some(entry.key()) == self.selected)).flatten();
         if reveal.is_some() {
             self.reveal_selection = false;
         }
+        let identity = |entry: &Entry| {
+            let (Key::Part(library, id, revision) | Key::Symbol(library, id, revision)) = entry.key();
+            duplicates.contains(entry.name()).then(|| format!("{library}/{id} r{revision}"))
+        };
         if self.mode == Mode::Expanded {
             chrome::part_list(ui, entries, reveal, |ui, table, entry| {
-                let (Key::Part(library, id, revision) | Key::Symbol(library, id, revision)) = entry.key();
-                let identity = (self.results.as_ref().is_some_and(|(_, rows)| rows.duplicates.contains(entry.name())))
-                    .then(|| format!("{library}/{id} r{revision}"));
+                let identity = identity(entry);
                 let response = chrome::part_row(
                     ui,
                     table,
                     entry.name(),
                     entry.default_value(),
-                    &library,
+                    entry.library(),
                     identity.as_deref(),
                     self.selected == Some(entry.key()),
                 );
@@ -573,9 +654,7 @@ impl PartsBrowser {
         } else {
             let view = catalog::view_picker(ui, &mut self.view, short);
             catalog::grid(ui, view, entries, reveal, |ui, entry, width| {
-                let (Key::Part(library, id, revision) | Key::Symbol(library, id, revision)) = entry.key();
-                let identity = (self.results.as_ref().is_some_and(|(_, rows)| rows.duplicates.contains(entry.name())))
-                    .then(|| format!("{library}/{id} r{revision}"));
+                let identity = identity(entry);
                 let response = catalog::tile(
                     ui,
                     view,
@@ -616,56 +695,59 @@ impl PartsBrowser {
         let Some(entry) = entries.iter().find(|e| Some(e.key()) == self.selected) else {
             return;
         };
-        chrome::title(ui, entry.name());
-        let canvas_height = ((ui.available_height() - 240.) / 2.).clamp(64., 160.);
-        crate::library_preview::workspace_symbol_sized(ui, &entry.0, &mut self.symbol_camera, Some(canvas_height));
-        if self.part.is_some() {
-            self.package_control(ui);
-        }
-        let footprint = self.part.as_ref().and_then(|p| p.package.as_ref().and_then(|id| p.resolved.footprints.get(id))).cloned();
-        let reference = footprint.as_ref().map(|f| pcbcraft_engine::library::parts::Reference {
-            library: f.library.clone(),
-            id: f.id.clone(),
-            revision: f.revision,
-        });
-        if self.preview_footprint != reference {
-            self.preview_footprint = reference;
-            self.footprint_camera = Default::default();
-        }
-        if let Some(footprint) = footprint {
-            crate::library_preview::workspace_footprint_sized(ui, &footprint, &mut self.footprint_camera, Some(canvas_height));
-        } else {
-            ui.label("Footprint");
-            let (rect, _) = properties::geometry_preview_sized(ui, "Footprint preview", true, canvas_height);
-            ui.put(
-                rect,
-                egui::Label::new(if self.part.as_ref().is_some_and(|p| !p.resolved.definition.packages.is_empty()) {
-                    "Choose a package"
-                } else {
-                    "No footprint assigned"
-                }),
-            );
-        }
-        egui::ScrollArea::vertical().id_salt("catalog_preview_metadata").auto_shrink([false, false]).show(ui, |ui| {
-            let field = properties::text(ui, "Value", &mut self.value);
-            self.focus_ids.push(field.id);
-            self.part_controls(ui, catalog);
-            properties::field(ui, "Pins", |ui| {
-                ui.label(entry.0.pins().len().to_string());
+        // Detail rows share one label column as wide as their widest label, up to half the pane.
+        properties::label_column(ui, ui.available_width() / 2., |ui| {
+            chrome::title(ui, entry.name());
+            let canvas_height = ((ui.available_height() - 240.) / 2.).clamp(64., 160.);
+            crate::library_preview::workspace_symbol_sized(ui, &entry.0, &mut self.symbol_camera, Some(canvas_height));
+            if self.part.is_some() {
+                self.package_control(ui);
+            }
+            let footprint = self.part.as_ref().and_then(|p| p.package.as_ref().and_then(|id| p.resolved.footprints.get(id))).cloned();
+            let reference = footprint.as_ref().map(|f| pcbcraft_engine::library::parts::Reference {
+                library: f.library.clone(),
+                id: f.id.clone(),
+                revision: f.revision,
             });
-            properties::section(ui, "Source");
-            ui.label(format!("{} · r{}", collection_name(&Collection::Library(entry.0.library.clone()), sources), entry.0.revision()));
+            if self.preview_footprint != reference {
+                self.preview_footprint = reference;
+                self.footprint_camera = Default::default();
+            }
+            if let Some(footprint) = footprint {
+                crate::library_preview::workspace_footprint_sized(ui, &footprint, &mut self.footprint_camera, Some(canvas_height));
+            } else {
+                ui.label("Footprint");
+                let (rect, _) = properties::geometry_preview_sized(ui, "Footprint preview", true, canvas_height);
+                ui.put(
+                    rect,
+                    egui::Label::new(if self.part.as_ref().is_some_and(|p| !p.resolved.definition.packages.is_empty()) {
+                        "Choose a package"
+                    } else {
+                        "No footprint assigned"
+                    }),
+                );
+            }
+            egui::ScrollArea::vertical().id_salt("catalog_preview_metadata").auto_shrink([false, false]).show(ui, |ui| {
+                let field = properties::text(ui, "Value", &mut self.value);
+                self.focus_ids.push(field.id);
+                self.part_controls(ui, catalog);
+                properties::field(ui, "Pins", |ui| {
+                    ui.label(entry.0.pins().len().to_string());
+                });
+                properties::section(ui, "Source");
+                ui.label(format!("{} · r{}", collection_name(&Collection::Library(entry.0.library.clone()), sources), entry.0.revision()));
+            });
         });
     }
 
     /// Render actual loaded library identities independently of search terms and display names.
-    fn library_rows(&mut self, ui: &mut Ui, entries: &[Entry], sources: &serde_json::Value) {
+    fn library_rows(&mut self, ui: &mut Ui, rows: &results::Results, sources: &serde_json::Value) {
         for (collection, name) in collections(sources) {
             let count = match &collection {
-                Collection::All => entries.len(),
-                Collection::Library(id) => self.results.as_ref().and_then(|(_, rows)| rows.library_counts.get(id)).copied().unwrap_or(0),
+                Collection::All => rows.all.len(),
+                Collection::Library(id) => rows.library_counts.get(id).copied().unwrap_or(0),
             };
-            let response = ui.selectable_label(self.collection == collection, format!("{name}  {count}"));
+            let response = pcbcraft_chrome::library_sources::row(ui, self.collection == collection, &name, count);
             response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, self.collection == collection, name.as_str()));
             pcbcraft_chrome::automation::publish(ui, &response, format!("catalog:library:{}", collection.key()));
             if response.clicked() {
@@ -675,6 +757,107 @@ impl PartsBrowser {
             }
         }
     }
+
+    /// Category rows with counts; the choice combines with the library choice.
+    fn category_list(&mut self, ui: &mut Ui, categories: &[(CategoryFilter, String, usize)]) {
+        for (category, name, count) in categories {
+            let selected = self.category == *category;
+            let label = if *category == CategoryFilter::All { name.clone() } else { format!("Category {name}") };
+            let response = pcbcraft_chrome::library_sources::row(ui, selected, name, *count);
+            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label.as_str()));
+            pcbcraft_chrome::automation::publish(ui, &response, format!("catalog:category:{}", category.key()));
+            if response.clicked() {
+                self.set_category(category.clone());
+            }
+        }
+    }
+
+    /// Compact and narrow catalogs choose the category from a dropdown instead of the tree,
+    /// shown when a category record is loaded or a category other than All is chosen.
+    fn category_selector(&mut self, ui: &mut Ui, rows: &results::Results, categories: &[(CategoryFilter, String, usize)]) {
+        if rows.categories.is_empty() && self.category == CategoryFilter::All {
+            return;
+        }
+        let keys: Vec<_> = categories.iter().map(|(category, _, _)| category.key()).collect();
+        let mut value = self.category.key();
+        let options: Vec<_> = keys.iter().zip(categories).map(|(key, (_, name, count))| (key.as_str(), format!("{name} ({count})"))).collect();
+        properties::named_choice(ui, "Category", ui.scope_id().with("catalog_category"), &mut value, &options, "catalog:category");
+        if let Some(index) = keys.iter().position(|key| *key == value) {
+            self.set_category(categories[index].0.clone());
+        }
+    }
+
+    /// A new category clears the row selection so the first matching row is selected.
+    fn set_category(&mut self, category: CategoryFilter) {
+        if self.category != category {
+            self.category = category;
+            self.selected = None;
+            self.reveal_selection = true;
+        }
+    }
+
+    /// The Filters menu: the shared list's sort and "Has manufacturer parts" choices beside the
+    /// saved Parts Catalog placement requirements and package/manufacturer names, whose changes
+    /// the host saves. Typed category fields stay in Preferences; returns whether Library
+    /// preferences was chosen.
+    fn filters_menu(&mut self, ui: &mut Ui) -> bool {
+        use pcbcraft_chrome::{automation::publish, controls};
+        let button = controls::button(ui, "Filters…");
+        publish(ui, &button, "catalog:filters");
+        let mut preferences = false;
+        egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            for (sort, label, key) in [(Sort::Library, "Sort by library", "library"), (Sort::Name, "Sort by part name", "name")] {
+                let response = ui.selectable_label(self.sort == sort, label);
+                publish(ui, &response, format!("catalog:filters:sort:{key}"));
+                if response.clicked() {
+                    self.sort = sort;
+                }
+            }
+            controls::named_checkbox(ui, &mut self.manufacturer_only, "Has manufacturer parts", "catalog:filters:has_manufacturer_parts");
+            ui.separator();
+            let mut filter = self.filter.clone();
+            controls::named_checkbox(ui, &mut filter.enabled, "Use placement filters", "catalog:filters:enabled");
+            controls::named_checkbox(ui, &mut filter.manufacturer, "Require manufacturer and MPN", "catalog:filters:manufacturer");
+            controls::named_checkbox(ui, &mut filter.footprint, "Require footprint and pin map", "catalog:filters:footprint");
+            if let Some((_, rows)) = &self.results {
+                let [packages, manufacturers] = &rows.names;
+                name_choice(ui, "Package name", "Any package", &mut filter.package_name, packages);
+                name_choice(ui, "Manufacturer name", "Any manufacturer", &mut filter.manufacturer_name, manufacturers);
+            }
+            if filter != self.filter {
+                self.filter_edit = Some(filter.clone());
+                self.set_filter(filter);
+            }
+            let response = controls::button(ui, "Library preferences…");
+            publish(ui, &response, "catalog:filters:preferences");
+            if response.clicked() {
+                preferences = true;
+                ui.close();
+            }
+        });
+        preferences
+    }
+
+    /// A placement-filter change from the Filters menu, taken once for the host to save.
+    pub(crate) fn take_filter_edit(&mut self) -> Option<library::filter::Filter> {
+        self.filter_edit.take()
+    }
+}
+
+/// One placement-filter name submenu of the Filters menu over the loaded names; its first row
+/// clears the name. A saved name no loaded source declares stays shown until another is chosen.
+fn name_choice(ui: &mut Ui, label: &str, any: &str, value: &mut Option<String>, names: &[String]) {
+    use pcbcraft_chrome::automation::publish;
+    let key = format!("catalog:filters:{}", label.to_lowercase().replace(' ', "_"));
+    let menu = ui.menu_button(format!("{label}: {}", value.as_deref().unwrap_or(any)), |ui| {
+        let response = ui.selectable_value(value, None, any);
+        publish(ui, &response, format!("{key}:any"));
+        for name in names {
+            let response = ui.selectable_value(value, Some(name.clone()), name);
+            publish(ui, &response, format!("{key}:{}", serde_json::json!(name)));
+        }
+    });
+    publish(ui, &menu.response, key);
 }
 
 /// Native drawings use one painter for bundled, folder and portable-bundle sources.

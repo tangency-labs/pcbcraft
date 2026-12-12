@@ -96,6 +96,19 @@ fn structured_content_carries_the_payload_of_the_first_text_part() {
     let about: Value = serde_json::from_str(listed["content"][1]["text"].as_str().unwrap()).unwrap();
     assert!(about.get("commands").is_none(), "{about}");
 
+    let batched = call(&mut fixture, "describe_commands", json!({"commands": ["project.new", "project.nothing"]}));
+    let batch_structured = &batched["structuredContent"];
+    assert_eq!(batch_structured["commands"], body(&batched));
+    assert_eq!(batch_structured["commands"][0], body(&described));
+    assert_eq!(batch_structured["commands"][0]["params"]["properties"]["create_board"]["deprecated"], true);
+    assert_eq!(batch_structured["commands"][1]["error"]["code"], "unknown_command");
+    assert_eq!(
+        (&batch_structured["command_api_version"], &batch_structured["catalog_revision"], &batch_structured["scope"]),
+        (&structured["command_api_version"], &structured["catalog_revision"], &structured["scope"])
+    );
+    let batch_about: Value = serde_json::from_str(batched["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(batch_about, about);
+
     let warned = call(&mut fixture, "execute", json!({"command": "project.new", "params": {"create_board": true}}));
     let structured = &warned["structuredContent"];
     assert_eq!(structured["result"], body(&warned));

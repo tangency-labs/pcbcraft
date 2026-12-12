@@ -18,6 +18,13 @@ on it and an ID read before initializing still addresses the same layer. A
 complete `setup` supplied by the caller is adopted as given: keep those layer IDs
 in it to preserve them. Only the board document changes.
 
+## Board reference rename preview
+
+[`pcb.preview_reference_rename`](../pcb/single-board-update.md#preview-a-reference-rename-from-the-board)
+returns one proposed shared part-reference change (or no rows) by explicit board
+and placed footprint ID. `inspect: false` still returns the report. The command
+never edits the project or issues an Apply token.
+
 ## Placement origin
 
 `pcb.set_placement_origin` requires an explicit `board`, `expected_revision` and
@@ -86,9 +93,10 @@ identity. Limits are 64 identities including retired and watermark-only ones, 12
 and 4096 corrections across retained revisions. Cleanup on edits releases only
 unadopted superseded or retired payloads; adopted revisions survive retirement,
 offline save/reopen and Undo/Redo. Undo shares immutable payloads. Profiles change
-no board geometry or fabrication output. The Base
-[placement file](../manufacturing/bom-and-placement.md) does not apply them yet. No import/export
-wrapper or profile-management UI is provided here.
+no board geometry or fabrication output. `pcb.export_assembly` applies an adopted
+profile to the [placement file](../manufacturing/bom-and-placement.md#assembly-profiles)
+only when its `assembly_profile` names it. No import/export wrapper or
+profile-management UI is provided here.
 
 ## Assembly orientation check
 
@@ -170,7 +178,23 @@ names are not checked yet.
 `schematic.set_no_connect` uses `target: {"part":"component-N","terminal":"1"}`
 for a logical pin, or `target: {"junction":"junction-N"}` for a physical open
 wire end, plus `marked` and `expected_revision`. Both forms use the same edits
-as Q and the Capture tool. `schematic.check_no_connects` returns a read-only,
+as Q and the Capture tool. To mark or clear many at once, send `targets`, a
+list of 1 to 4096 such objects, instead of `target`; every listed target gets
+the same `marked` state. The published parameter schema requires exactly one
+of `target` and `targets` with a top-level `oneOf`, so a schema validator
+refuses a call with both or neither, as the command does. The list is checked
+as a whole before anything changes and is one revision and one Undo step. An unknown or malformed target
+refuses the whole call with an error that starts `targets[N]` and the target's
+value, and the revision stays the same. With `marked: true`, so does a wire end
+that is not dangling or a target past the marker limit. Removing marks
+(`marked: false`) has no dangling-end requirement, so a list can clear retained
+marks whose wire end has since been connected. A target
+already in the requested state, or listed twice, is left unchanged, and a list
+that changes nothing is a no-op. This includes a marked pin whose placed
+appearance was removed or whose electrical type changed after it was marked:
+marking it again keeps the stored mark and its captured type, and
+`schematic.check_no_connects` keeps reporting the conflict. To capture the new
+type, remove the mark and add it again. `schematic.check_no_connects` returns a read-only,
 revision-qualified report even with `inspect:false`; its `markers`/`findings`
 arrays describe pins and `wire_markers`/`wire_findings` describe wire ends.
 Totals and truncation cover both. These markers record intent without changing
@@ -203,8 +227,13 @@ project data, revision or undo history. A successful run returns `revision`,
 The `erc_report` object contains `project`, the `revision` it ran on,
 `total_findings` and a `rules` array. Each entry has a stable `rule` id,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
-The only rule so far is `no_connect`; its `result.no_connect_check` matches
-what `schematic.check_no_connects` returns under that key. Two runs on one
+The rules are `no_connect`, whose `result.no_connect_check` matches what
+`schematic.check_no_connects` returns under that key, then `bus`, whose
+`result.bus_check` lists bus and bus entry findings with `key`, `rule`,
+`severity`, `sheet`, `object` and `at`. A finding also has `names` when it has
+any: the bus label IDs for `bus_label_conflict`, otherwise the net or member
+names involved (see
+[bus wires and entries](../schematic/net-labels.md#bus-wires-and-entries)). Two runs on one
 revision return identical bytes.
 
 `schematic.erc_report` reads the cached report without running anything.
@@ -268,6 +297,14 @@ explicitly addressed `board`. Both queries return their data with `inspect: fals
 See the [property, conflict and storage contract](../formats/net-classes.md) for examples
 and precedence. `nets.inspect_classes` discovers current typed targets without
 promotion; with a target it returns bindings, origins and conflicts.
+`nets.find_class_candidates` previews authored names matching a `*`/`?` pattern
+and returns typed targets and current classes in strictly bounded pages
+(`offset`, `name_offset`, `limit`, `max_bytes`, `expected_revision`) across
+`candidates` then `unregistered`, with a revision-pinned `next` continuation
+when more matches or split aliases remain. It returns data with `inspect: false`
+and does not edit the project. See
+[pattern candidates](../formats/net-class-assignments.md#pattern-candidates)
+for applying reviewed choices with `nets.set_properties`.
 `nets.set_classes` replaces the full class set with revision checking and promotes
 an eligible derived target in the same history step. The assignment query retains
 its payload with `inspect: false`. See the [assignment contract](../formats/net-class-assignments.md)
@@ -283,6 +320,14 @@ Standalone via net intent uses `pcb.add_via` with optional `target`, or
 `pcb.set_via_net` with `vias` and either `target` or `automatic: true`. Both share
 revision-checked GUI transactions. See [via net assignments](../pcb/via-net-assignments.md)
 for target qualification, inspection and unresolved-state behavior.
+
+`pcb.add_via_array` places 2 to 16,384 standalone plated vias in one edit, within
+remaining board capacity, in either a headless session or the open editor. Set
+`origin` to the first linear center and supply a nonzero signed `step` vector,
+or set `origin` to the circle center and supply `radius_nm`.
+Supply `count`, `via_diameter_nm`, `via_drill_nm` and `expected_revision` in both
+cases. The new vias have independent IDs and no explicit net assignment; they
+follow contacted copper. See [via arrays](../pcb-layout-workflow.md#place-a-via-array).
 
 ## Resolved nets of routed copper
 
@@ -467,7 +512,8 @@ Optional parameters:
 - `board`: the board UUID. Omitting it uses the single-board compatibility
   default, and an unknown ID is refused with `not_found`.
 - `layer`: one copper layer UUID of that board. Other layers are refused.
-  Tracks, arcs and zones must be on the layer and pads must have copper on it.
+  Tracks, arcs and zones must be on the layer (a zone on any of its layers) and
+  pads must have copper on it.
   Through vias span every layer and are always included. A footprint is
   included when the box around its pads' copper on that layer meets the
   rectangle, so a region between two of its pads still lists it.
@@ -513,7 +559,8 @@ otherwise `crossing`.
   The record includes authored net assignment, test-point markings and
   protection when present. Full project inspection reports the effective
   protection and pad connectivity.
-- `zone`: the stored zone with `net_state`, as in project inspection.
+- `zone`: the stored zone with `net_state` and its `layers` list, as in project
+  inspection.
 
 Straight tracks and vias are selected only when their round-ended copper
 reaches the rectangle. Footprints, pads, arcs and zones are selected when their
@@ -526,3 +573,78 @@ that layer. A footprint's `copper_bounds` is the union of its pads' boxes.
 Net names are the snapshot-local connectivity labels that project inspection
 reports. Like the other copper reads, the command refuses a board with active
 teardrops with `unavailable` before listing anything.
+
+## Sheet inspection
+
+`schematic.inspect_sheet` lists the items of one schematic sheet, or only those
+meeting one rectangle of it, so an agent working on one sheet or one area does
+not have to read the whole project inspection, which reports every sheet's full
+schematic. Like [region inspection](#region-inspection) it is a read: the
+revision, Undo history and saved files do not change. It works headless and in a
+live editor, is admitted by read-only sessions, and keeps its result with
+`inspect: false`.
+
+Parameters, all optional:
+
+- `sheet`: the sheet UUID. It may be omitted only when the project has exactly
+  one sheet; otherwise omission is refused with `invalid_params`. An unknown ID
+  is refused with `not_found`.
+- `bounds`: `{"min":{"x_nm":…,"y_nm":…},"max":{"x_nm":…,"y_nm":…}}` in sheet
+  coordinates, integer nanometres, edges included; `min` may not exceed `max`
+  on either axis. Omit it for the whole sheet.
+- `kinds`: a nonempty list from `symbols`, `wires`, `junctions`, `net_labels`,
+  `hierarchical_labels`, `sheet_symbols`, `buses`, `bus_entries` and `texts`.
+  Omit it for all of them.
+- `limit`, `max_bytes`, `offset` and `expected_revision`: the same page limits
+  (default 200 records and 32,000 bytes of records, at least one record per
+  page while any remain) and the same continuation rule as region inspection.
+  A nonzero `offset` without `expected_revision` is refused with
+  `invalid_params`, and a continuation after the project changed is refused
+  with `stale_revision` and the current revision; start again from offset 0.
+
+The reply is `{"revision":…, "sheet":{…}}`. `sheet` carries `version` (1), the
+sheet's `id` and `name`, the echoed `bounds` (null without them) and `kinds`,
+the `total` number of matching records, this page's `offset`, `returned`,
+`returned_by_kind` and `bytes`, the `objects`, and `next` (null on the last
+page, otherwise `{"offset":…, "expected_revision":…}`).
+
+Each object is `{"kind":…, "record":…}`, plus `"relation"` when `bounds` is
+given. `record` is the sheet's own record from project inspection
+(`project.sheets[].schematic`), unchanged; it is wrapped because a symbol record
+already has a `kind` of its own (its definition). `kind` is `symbol`, `wire`,
+`junction`, `net_label`, `hierarchical_label`, `sheet_symbol`, `bus`,
+`bus_entry` or `text`. `relation` is `inside` when the item lies wholly in the
+rectangle, otherwise `crossing`. Objects are ordered
+by kind in the list above, then in the sheet's stored order, and all pages read
+at one revision together give the result once each. A symbol meets the
+rectangle by the box of its drawn body and pin ends, a sheet symbol by its box,
+a wire or bus by its drawn path, and a junction, label, bus entry or text by
+its anchor point.
+
+A symbol record keeps the placed symbol `id`. To read the symbol's definition
+(pins, drawings and default fields), pass that ID as `symbol` to
+`library.read_symbol`; see
+[reading a symbol definition](../libraries/native-library-sources.md#reading-a-symbol-definition).
+The project netlist and `effective_fields` stay in project inspection.
+
+## Outline corners
+
+`pcb.edit_outline_corners` modifies corners of a closed board outline drawing
+(outer contour, inner cut-out, or other closed non-text polyline drawing) using
+ordinary straight segments with no file-format change. It takes `drawing` (UUID),
+`style` (`"chamfer"`), `size_nm` (positive integer nanometres), and
+`expected_revision`, plus optional `board` (UUID), `corners` (array of 0-based
+vertex indices; omit to target every straight corner of the closed outline), and
+`dry_run` (`true` previews the edit without changing project data, revision, or
+undo history).
+
+Both `dry_run: true` and applied edits return `revision` and `outline_corners`
+(`drawing`, `style`, `size_nm`, `corners`, `dry_run`, `changed`, `before`,
+`after`), including when `inspect: false` is set. Applied edits commit as one
+undo step and are immediately visible to DRC closure, cut-outs, edge clearance,
+3D board substrate, and Gerber profile export. The command refuses atomically
+and identifies the offending corner when the outline is not a closed chain, a
+selected corner is not between two straight edges, the distance does not fit an
+adjoining edge, two chamfers on the same edge would overlap, the edit would
+self-intersect or collide with another outline contour, or `expected_revision` is
+stale.
