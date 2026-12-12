@@ -684,9 +684,9 @@ fn footprint_editor_pad_placement_and_trailing_preview_three_states() {
         let hatches = output
             .shapes
             .iter()
-            .filter(|shape| {
-                matches!(&shape.shape, egui::Shape::LineSegment { stroke, .. }
-                    if (stroke.width - HATCH_STROKE_WIDTH).abs() < 0.05 && stroke.color == copper)
+            .filter(|shape| match &shape.shape {
+                egui::Shape::LineSegment { stroke, .. } => (stroke.width - HATCH_STROKE_WIDTH).abs() < 0.05 && stroke.color == copper,
+                _ => false,
             })
             .count();
         let fills: Vec<egui::Color32> = output
