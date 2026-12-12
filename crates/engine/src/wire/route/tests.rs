@@ -71,7 +71,6 @@ fn a_routed_wire_goes_around_a_symbol_body_that_connect_pins_crosses() {
     let request = json!({"from":from.inspect(),"to":to.inspect()});
 
     let before = s.snapshot().unwrap();
-    let revision = s.revision();
     run(&mut s, CONNECT_PINS, request.clone()).unwrap();
     let crossing = s.project().unwrap().wires().last().unwrap().id();
     assert!(!obstructions(&s, &crossing).is_empty(), "the derived route crosses the capacitor");
