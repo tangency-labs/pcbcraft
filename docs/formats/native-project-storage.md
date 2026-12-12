@@ -622,8 +622,9 @@ including formats 80, 82, 83, 84 and 85, refuses the member, so a release whose
 newest board format is 85 or lower reports a grouped board as saved by a newer
 release. Boards without a
 stitch group keep their earlier format and bytes, and removing or clearing the
-last group returns the board to the format its other records need: format 85
-when a board drawing still has circular-arc edges, which stay in the file. Clipboard
+last group returns the board to the format its other records need: format 87
+while a dimension stores a slanted edge, otherwise format 85 when a board drawing
+still has circular-arc edges, which stay in the file. Clipboard
 text never carries or accepts the member, and Cut refuses grouped vias rather
 than drop it.
 
@@ -655,9 +656,9 @@ exact review lineage optional. A board that also has
 [via stitch groups](#via-stitch-groups) saves the arcs under format 86 instead,
 and returns to format 85 with the arcs unchanged when its last stitch group is
 removed. A board where a dimension stores a slanted edge saves the arcs under
-format 87. Empty `arcs` arrays and drawing arcs under headers other than 85, 86
+format 87 and keeps format 87 when its arcs or its last stitch group are removed. Empty `arcs` arrays and drawing arcs under headers other than 85, 86
 and 87 are refused.
-Removing
+Without a slanted edge, removing
 all drawing arcs restores format 84 (with exact reference review lineage), 83 (with
 reference intent), 82 (with an unconnected-island area limit and a zone minimum width
 or driving relation), 81 (with an unconnected-island area limit and a multi-layer zone), 73 (with an
