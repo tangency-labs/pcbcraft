@@ -184,45 +184,6 @@ pub struct SheetPin<'a> {
     pub edge: PinEdge,
 }
 
-impl SheetSymbol {
-    /// Minimum extent required to fit `labels`, starting from `MIN_SHEET_SYMBOL_SIZE`.
-    ///
-    /// Explicit `parent_pin` offsets constrain `x_nm` for `PinEdge::Top` and `PinEdge::Bottom`,
-    /// and `y_nm` for `PinEdge::Left` and `PinEdge::Right`. Unplaced automatic slots constrain
-    /// `y_nm` to `(slot * 2 + 6) * GRID_NM`, leaving two grid units of clearance below
-    /// `automatic_offset(slot)`. Shared by `size_for_labels`, `pins_for_labels`, and
-    /// `Project::sheet_symbol_min_size` so editor layout and ERC evaluate the same bounds.
-    fn min_size(labels: &[Label]) -> Point {
-        let mut size = MIN_SHEET_SYMBOL_SIZE;
-        for label in labels {
-            match label.parent_pin {
-                Some(ParentPin { edge: PinEdge::Top | PinEdge::Bottom, offset_nm }) => size.x_nm = size.x_nm.max(offset_nm),
-                Some(ParentPin { offset_nm, .. }) => size.y_nm = size.y_nm.max(offset_nm),
-                None => size.y_nm = size.y_nm.max((i64::from(label.slot) * 2 + 6) * schematic::GRID_NM),
-            }
-        }
-        size
-    }
-
-    fn size_for_labels(&self, labels: &[Label]) -> Point {
-        let minimum = Self::min_size(labels);
-        let authored = self.size.unwrap_or(Point { x_nm: 16 * schematic::GRID_NM, y_nm: 10 * schematic::GRID_NM });
-        Point { x_nm: authored.x_nm.max(minimum.x_nm), y_nm: authored.y_nm.max(minimum.y_nm) }
-    }
-
-    /// Derive border positions from the resolved child's labels, without another sheet lookup.
-    pub(crate) fn pins_for_labels<'a>(&'a self, labels: &'a [Label]) -> impl Iterator<Item = SheetPin<'a>> + 'a {
-        let size = self.size_for_labels(labels);
-        labels.iter().map(move |label| {
-            let pin = label.parent_pin.unwrap_or(ParentPin {
-                edge: if label.direction.right() { PinEdge::Right } else { PinEdge::Left },
-                offset_nm: automatic_offset(label.slot),
-            });
-            SheetPin { at: pin.on_border(self.at, size), edge: pin.edge, label }
-        })
-    }
-}
-
 impl Project {
     /// Preview a complete sheet rectangle without publishing state. Pins keep their IDs and
     /// stable vertical slots; right-side pins follow the new width. Refuse extents smaller
@@ -392,18 +353,33 @@ impl Project {
 
     /// Pins derive names/directions from child records while stable slots preserve other pins.
     pub fn sheet_pins<'a>(&'a self, block: &'a SheetSymbol) -> impl Iterator<Item = SheetPin<'a>> + 'a {
-        block.pins_for_labels(self.child_labels(block))
-    }
-
-    fn child_labels(&self, block: &SheetSymbol) -> &[Label] {
-        self.sheets.iter().find(|s| s.sheet_id == block.child).map_or(&[], |s| s.labels.as_slice())
+        let size = self.sheet_symbol_size(block);
+        self.sheets.iter().find(|s| s.sheet_id == block.child).into_iter().flat_map(move |s| {
+            s.labels.iter().map(move |label| {
+                let pin = label.parent_pin.unwrap_or(ParentPin {
+                    edge: if label.direction.right() { PinEdge::Right } else { PinEdge::Left },
+                    offset_nm: automatic_offset(label.slot),
+                });
+                SheetPin { at: pin.on_border(block.at, size), edge: pin.edge, label }
+            })
+        })
     }
 
     /// Minimum extent with clearance below all occupied automatic pin slots and up to each moved
     /// pin; a box smaller than its authored size grows to it. Resizes also keep moved pins off the
     /// corners: see [`Self::sheet_symbol_resize_min`].
     pub fn sheet_symbol_min_size(&self, block: &SheetSymbol) -> Point {
-        SheetSymbol::min_size(self.child_labels(block))
+        let mut size = MIN_SHEET_SYMBOL_SIZE;
+        if let Some(child) = self.sheets.iter().find(|s| s.sheet_id == block.child) {
+            for label in child.labels.iter() {
+                match label.parent_pin {
+                    Some(ParentPin { edge: PinEdge::Top | PinEdge::Bottom, offset_nm }) => size.x_nm = size.x_nm.max(offset_nm),
+                    Some(ParentPin { offset_nm, .. }) => size.y_nm = size.y_nm.max(offset_nm),
+                    None => size.y_nm = size.y_nm.max((i64::from(label.slot) * 2 + 6) * schematic::GRID_NM),
+                }
+            }
+        }
+        size
     }
 
     /// Smallest extent a resize may give `block`: [`Self::sheet_symbol_min_size`], and a grid
@@ -429,7 +405,9 @@ impl Project {
 
     /// Authored size or legacy defaults, grown as needed when child pins are added.
     pub fn sheet_symbol_size(&self, block: &SheetSymbol) -> Point {
-        block.size_for_labels(self.child_labels(block))
+        let minimum = self.sheet_symbol_min_size(block);
+        let authored = block.size.unwrap_or(Point { x_nm: 16 * schematic::GRID_NM, y_nm: 10 * schematic::GRID_NM });
+        Point { x_nm: authored.x_nm.max(minimum.x_nm), y_nm: authored.y_nm.max(minimum.y_nm) }
     }
 
     /// Fixed hierarchy and named-net anchors participate in wire picking/healing beside pins.

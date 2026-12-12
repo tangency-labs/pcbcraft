@@ -236,10 +236,11 @@ The rules, in this order, are:
   any: the bus label IDs for `bus_label_conflict`, otherwise the net or member
   names involved (see
   [bus wires and entries](../schematic/net-labels.md#bus-wires-and-entries)).
-- `hierarchy_pairing`: `result.hierarchy_pairing` contains `unmatched_sheet_pin`
-  and `unmatched_hierarchical_label` errors. Findings name the interface, give the
-  child sheet path and include the parent sheet when one exists. The result includes
-  at most 256 detailed findings, with the exact `total_findings` and a `truncated` flag.
+- `hierarchy_pairing`: `result.hierarchy_pairing` contains
+  `unmatched_hierarchical_label` errors for hierarchical labels on sheets without a
+  parent sheet-symbol placement. Findings name the label and give its sheet path and
+  position. The result includes at most 256 detailed findings, with the exact
+  `total_findings` and a `truncated` flag.
 
 Two runs on one revision return identical bytes.
 

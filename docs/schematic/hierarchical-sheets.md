@@ -34,12 +34,13 @@ Names are case-sensitive and unique within a child. Label properties (**E** whil
 hovering, or **Properties…** in its context menu) update the parent pin's name
 and direction without changing its identity. Input, bidirectional and passive
 pins occupy the left edge; output and tri-state pins occupy the right. **Analyze → ERC**
-(`schematic.run_erc`) checks that each sheet pin matches a child label by exact name,
-and that each hierarchical label has a matching parent pin. Deleting a child label also
-removes its derived parent pin, so that edit leaves no pairing error. Removing the sheet
-symbol instead leaves the child sheet intact: ERC reports each remaining hierarchical
-label on that now-unparented sheet. The pairing check does not compare directions. Up to 64 labels fit on a sheet, with stable slots so removing one does not
-move neighboring pins.
+(`schematic.run_erc`) reports hierarchical labels on sheets that have no parent sheet-symbol
+placement (`unmatched_hierarchical_label`). Because parent sheet pins are derived directly from
+the placed child sheet's labels, deleting a child label removes its derived parent pin and
+leaves no error; removing a sheet symbol leaves the child sheet intact and ERC flags each
+remaining hierarchical label on that unparented sheet. Direction compatibility is not yet
+checked. Up to 64 labels fit on a sheet, with stable slots so removing one does not move
+neighboring pins.
 
 Click a sheet pin, on its stub or its name, to select it; a click on the pin's end,
 or just outside the outline beside it, starts a wire as it does at a symbol pin.

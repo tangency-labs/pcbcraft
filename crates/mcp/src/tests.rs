@@ -602,12 +602,14 @@ fn erc_commands_report_hierarchy_pairing_findings_through_mcp() {
     assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(call(&mut s, erc::REPORT), ran);
     assert_eq!(ran["erc_report"]["rules"][2]["rule"], "hierarchy_pairing");
+    assert_eq!(ran["erc_report"]["rules"][2]["title"], "Unmatched hierarchical labels");
     assert_eq!(ran["erc_report"]["rules"][2]["total_findings"], 1);
     let finding = &ran["erc_report"]["rules"][2]["result"]["hierarchy_pairing"]["findings"][0];
     assert_eq!(finding["rule"], erc::hierarchy_pairing::UNMATCHED_HIERARCHICAL_LABEL);
     assert_eq!(finding["severity"], "error");
     assert_eq!(finding["name"], "EN");
     assert_eq!(finding["child"]["sheet"]["path"], "Power");
+    assert!(finding.get("parent").is_none());
 }
 
 /// Replacing the open project over MCP via `project.new` or `project.import_kicad_schematic`

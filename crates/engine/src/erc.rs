@@ -7,8 +7,8 @@
 //! stale and only a new run produces current results. The first rule reuses the existing
 //! no-connect evaluator ([`Project::check_no_connects`]) unchanged, so its finding keys and the
 //! `schematic.check_no_connects` response stay as they were. The second rule checks bus
-//! names and bus entry assignments ([`Project::check_buses`]). The third rule checks that parent
-//! sheet pins and child hierarchical labels pair up ([`hierarchy_pairing::check`]).
+//! names and bus entry assignments ([`Project::check_buses`]). The third rule reports
+//! hierarchical labels on sheets without a parent sheet-symbol placement ([`hierarchy_pairing::check`]).
 
 use crate::{CommandError, Project, Session, buses, no_connect};
 use serde::Serialize;
@@ -47,9 +47,8 @@ pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unc
 /// member of their bus.
 pub const BUS: Rule = Rule { id: "bus", title: "Bus names and entries", evaluate: bus_rule };
 
-/// The hierarchy pairing rule: unmatched sheet pins and unmatched child hierarchical labels.
-pub const HIERARCHY_PAIRING: Rule =
-    Rule { id: "hierarchy_pairing", title: "Hierarchy sheet pin and child label pairing", evaluate: hierarchy_pairing_rule };
+/// The hierarchy pairing rule: unmatched hierarchical labels on sheets without a parent placement.
+pub const HIERARCHY_PAIRING: Rule = Rule { id: "hierarchy_pairing", title: "Unmatched hierarchical labels", evaluate: hierarchy_pairing_rule };
 
 /// The registry, in evaluation and report order. Later rules append here.
 static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING];
@@ -69,7 +68,7 @@ fn bus_rule(project: &Project, _revision: u64) -> RuleResult {
     RuleResult::BusCheck(project.check_buses())
 }
 
-/// Evaluate parent sheet pin and child hierarchical label pairing across the project.
+/// Report hierarchical labels on sheets without a parent placement across the project.
 fn hierarchy_pairing_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::HierarchyPairing(hierarchy_pairing::check(project, revision))
 }
@@ -82,7 +81,7 @@ pub enum RuleResult {
     NoConnectCheck(no_connect::Report),
     /// The bus rule's findings.
     BusCheck(buses::Report),
-    /// Hierarchy sheet pin and child label pairing findings.
+    /// Unmatched hierarchical label findings for sheets without a parent placement.
     HierarchyPairing(hierarchy_pairing::Report),
 }
 
