@@ -169,7 +169,6 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Bom(_) => ("bom", Some("Bill of materials"), fixed(dialog_target!("bom", "close"))),
         Dialog::AddLibrary(_) => (ADD_LIBRARY, None, None),
         Dialog::ViaZoneNet(_) => (VIA_ZONE_NET, None, None),
-        #[cfg(not(target_arch = "wasm32"))]
         Dialog::CommandSearch(_) => (COMMAND_SEARCH, Some("Search commands"), None),
         Dialog::DeleteLibrary(_) => ("delete_library", Some("Delete library"), fixed(dialog_target!("delete_library", "cancel"))),
         #[cfg(not(target_arch = "wasm32"))]
@@ -251,6 +250,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Preferences(_) => ("preferences", Some("Preferences"), fixed("preferences:cancel")),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::Agent { .. } => ("agent", None, fixed(dialog_target!("agent", "cancel"))),
+        #[cfg(not(target_arch = "wasm32"))]
         Dialog::Updates => ("updates", Some(crate::desktop_update::TITLE), fixed(crate::desktop_update::CLOSE)),
         Dialog::About => ("about", Some("About PCBCraft"), fixed(dialog_target!("about", "close"))),
     })
@@ -297,6 +297,7 @@ impl PcbApp {
 
     /// Report the pin remap review that will open in the main window after preflight passes,
     /// with the same document-scoped Cancel target the open dialog publishes.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn pin_remap_dialog_report(&self, document: u64) -> DialogReport {
         let (kind, title) = PIN_REMAP;
         let dismiss = owned(crate::library_editors::remap::dismiss_target(document));
@@ -349,7 +350,6 @@ mod tests {
         match dialog {
             Dialog::None => Checked::NotOpen,
             Dialog::AddLibrary(_) | Dialog::ViaZoneNet(_) => Checked::Menu,
-            #[cfg(not(target_arch = "wasm32"))]
             Dialog::CommandSearch(_) => Checked::Menu,
             Dialog::About
             | Dialog::SaveEncoding

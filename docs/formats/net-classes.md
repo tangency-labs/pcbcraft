@@ -191,10 +191,10 @@ empty or invalid catalogs. The historical single-document encoder refuses to
 discard classes.
 
 Thermal settings are versioned by the project header and the catalog's own. While at
-least one class has them, the project is written as `pcbcraft-project/74` and its
+least one class has them, the project is written as `pcbcraft-project/75` and its
 catalog as `pcbcraft-net-classes/2`; otherwise the project keeps its earlier header and
 `pcbcraft-net-classes/1`, so projects without them keep their bytes. Format 2 requires a class with thermal settings and format 1 refuses them,
-so each catalog has one encoding. Project/74 likewise requires the settings and other
+so each catalog has one encoding. Project/75 likewise requires the settings and other
 project formats refuse them. An older build reports that the project was saved by a
 newer version.
 

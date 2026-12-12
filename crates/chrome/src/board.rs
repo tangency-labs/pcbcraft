@@ -251,6 +251,48 @@ pub fn measurement(p: &Painter, a: Pos2, b: Pos2, label: &str) {
     p.galley(rect.center() - galley.size() / 2., galley, t.text);
 }
 
+/// Draw a driving dimension between `a` and `b`, set off by `offset` screen pixels: thin
+/// extension lines from the measured points, a dimension line with arrowheads, and `label` in a
+/// chip at its middle. Callers choose the offset direction so the dimension sits outside the shape.
+pub fn dimension(p: &Painter, a: Pos2, b: Pos2, offset: Vec2, label: &str) {
+    let ink = canvas_scheme::active().selection;
+    let stroke = Stroke::new(1., ink);
+    let (from, to) = (a + offset, b + offset);
+    let gap = offset.normalized() * 3.;
+    if offset.length() > 4. {
+        let faint = Stroke::new(1., ink.gamma_multiply(0.6));
+        p.line_segment([a + gap, from + gap], faint);
+        p.line_segment([b + gap, to + gap], faint);
+    }
+    p.line_segment([from, to], stroke);
+    let direction = (to - from).normalized();
+    if direction.is_finite() && (to - from).length() > 16. {
+        let normal = vec2(-direction.y, direction.x);
+        for (tip, back) in [(from, direction), (to, -direction)] {
+            let base = tip + back * 7.;
+            p.add(Shape::convex_polygon(vec![tip, base + normal * 3., base - normal * 3.], ink, Stroke::NONE));
+        }
+    }
+    dimension_label(p, from + (to - from) / 2., label);
+}
+
+/// The screen size of the chip [`dimension_label`] draws for `label`, so callers can place
+/// labels clear of each other before painting.
+pub fn dimension_label_size(p: &Painter, label: &str) -> Vec2 {
+    let t = Tokens::plain();
+    p.layout_no_wrap(label.to_owned(), FontId::proportional(t.font_small), t.text).size() + vec2(t.space_8, t.space_4)
+}
+
+/// Draw a dimension value in a small chip centred on `at`, as [`dimension`] and edge-length
+/// labels do. The chip is [`dimension_label_size`] big.
+pub fn dimension_label(p: &Painter, at: Pos2, label: &str) {
+    let t = Tokens::plain();
+    let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(t.font_small), t.text);
+    let rect = Rect::from_center_size(at, galley.size() + vec2(t.space_8, t.space_4));
+    p.rect(rect, t.radius_sm, t.panel, Stroke::new(1., canvas_scheme::active().selection.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+    p.galley(rect.center() - galley.size() / 2., galley, t.text);
+}
+
 /// The stroke of an alignment relation between two placement picks: thin and see-through.
 pub fn relation_stroke() -> Stroke {
     Stroke::new(1., canvas_scheme::active().text.gamma_multiply(0.45))

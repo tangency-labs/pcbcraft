@@ -19,6 +19,7 @@ mod autosave;
 mod board_appearance;
 mod board_canvas;
 mod board_clipboard;
+mod board_dimension;
 mod board_dimensions;
 mod board_drawing;
 mod board_drc;
@@ -27,6 +28,7 @@ mod board_measure;
 mod board_move;
 mod board_nudge;
 mod board_outline_corners;
+mod board_outline_dimensions;
 mod board_outputs;
 mod board_panels;
 mod board_presets;
@@ -47,13 +49,11 @@ mod canvas_scheme_files;
 #[cfg(not(target_arch = "wasm32"))]
 mod circuit_flow;
 mod clipboard;
-#[cfg(not(target_arch = "wasm32"))]
 mod command_search;
 mod component_table;
 mod definition_graphics;
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop_update;
-#[cfg(not(target_arch = "wasm32"))]
 mod dialog_report;
 mod editor_layout;
 mod editor_view;
@@ -77,6 +77,7 @@ mod library_preview;
 mod library_workspace;
 #[cfg(not(target_arch = "wasm32"))]
 mod live_control;
+mod live_editor;
 mod manufacturing;
 #[cfg(not(target_arch = "wasm32"))]
 mod model_preview;
@@ -437,7 +438,6 @@ enum Dialog {
     },
     Preferences(preferences::PreferencesWindow),
     /// Finds a command of the live catalog by name and runs it.
-    #[cfg(not(target_arch = "wasm32"))]
     CommandSearch(Box<command_search::Search>),
     /// Add an agent. `return_to` is the Preferences window to go back to, when it opened from there.
     #[cfg(not(target_arch = "wasm32"))]
@@ -830,15 +830,17 @@ impl PcbApp {
         &mut self.keymap
     }
 
-    /// Shortcut hint for the ribbon's Search commands control on desktop; `None` in the browser.
-    pub(crate) fn command_search_shortcut(&self) -> Option<String> {
+    /// The key shown on the ribbon's Search commands control and the File menu row: the keymap's
+    /// key on desktop, none in the browser, which keeps Ctrl+K for itself. The control is shown in
+    /// both, so the browser keeps a pointer and keyboard-reachable way to open command search.
+    pub(crate) fn command_search_shortcut(&self) -> String {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            Some(self.keymap.display_or_empty(keymap::FILE_COMMAND_SEARCH))
+            self.keymap.display_or_empty(keymap::FILE_COMMAND_SEARCH)
         }
         #[cfg(target_arch = "wasm32")]
         {
-            None
+            String::new()
         }
     }
 
@@ -853,7 +855,13 @@ impl PcbApp {
     }
 
     /// Share command errors, recovery and view synchronization with immediate canvas nudges.
-    fn run_project_command(&mut self, id: &str, params: &Value, nudge: Option<&mut Option<pcbcraft_engine::board::movement::NudgeBurst>>) {
+    /// Returns the refusal, if any, for callers that act on its reason.
+    fn run_project_command(
+        &mut self,
+        id: &str,
+        params: &Value,
+        nudge: Option<&mut Option<pcbcraft_engine::board::movement::NudgeBurst>>,
+    ) -> Option<pcbcraft_engine::CommandError> {
         self.file_notice = None;
         let mut params = params.clone();
         self.window_defaults(id, &mut params);
@@ -875,7 +883,8 @@ impl PcbApp {
         } else {
             self.session.apply(id, &params)
         };
-        self.message = result.err().map(|e| e.to_string());
+        let error = result.err();
+        self.message = error.as_ref().map(ToString::to_string);
         #[cfg(not(target_arch = "wasm32"))]
         if self.session.revision() != revision {
             self.autosave.command_took(started.elapsed());
@@ -889,6 +898,7 @@ impl PcbApp {
         {
             let _ = self.select_inspection(view, vec![pad], "replace");
         }
+        error
     }
 
     /// Add the values the window's own controls give a project command in an object of
@@ -1166,12 +1176,10 @@ impl PcbApp {
         if MenuItem::new("Keyboard Shortcuts…").named("file:keyboard_shortcuts").icon(MenuIcon::Keyboard).show(ui) {
             self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences.clone()));
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let search_shortcut = self.keymap.display_or_empty(keymap::FILE_COMMAND_SEARCH);
-            if MenuItem::new("Search Commands…").icon(MenuIcon::Search).shortcut(&search_shortcut).show(ui) {
-                self.open_command_search(ui.ctx());
-            }
+        // The browser keeps its own Ctrl+K, so this row and the ribbon control open command search there.
+        let search_shortcut = self.command_search_shortcut();
+        if MenuItem::new("Search Commands…").icon(MenuIcon::Search).shortcut(&search_shortcut).show(ui) {
+            self.open_command_search(ui.ctx());
         }
         if !IN_BROWSER {
             let quit_shortcut = self.keymap.display_or_empty(keymap::FILE_QUIT);
@@ -1406,7 +1414,6 @@ impl PcbApp {
         match &self.dialog {
             Dialog::Report(draft) => Some(draft.host),
             Dialog::LibrarySimulationModel(draft) => self.views.owner(draft.view),
-            #[cfg(not(target_arch = "wasm32"))]
             Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
             _ => None,
         }
@@ -1637,7 +1644,7 @@ impl PcbApp {
             tabs,
             &mut tab,
             workspace::RibbonLayout {
-                workspaces: workspace::Workspaces { entries: &entries, search: search.as_deref(), ..WORKSPACES },
+                workspaces: workspace::Workspaces { entries: &entries, search: Some(&search), ..WORKSPACES },
                 quick: &quick,
                 pinned_fields: if board { if self.views.active.board.tracks.via_tool { 4 } else { 3 } } else { 0 },
                 controls_label: "Layer & sizes",
@@ -1665,7 +1672,6 @@ impl PcbApp {
         if response.quick.is_some() {
             self.fit_view(self.views.active.id());
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if response.search {
             self.open_command_search(ui.ctx());
         }
@@ -2037,6 +2043,7 @@ impl PcbApp {
             None
         };
         let mut cancel_pour = false;
+        let mut add_reference = false;
         let mut reset_filters = false;
         let mut place_next_section = false;
         let mut next_section_hovered = false;
@@ -2141,7 +2148,12 @@ impl PcbApp {
                     ui.label(dim("Bottom view"));
                 }
                 if let Some(message) = message {
-                    ui.label(shell::error(message));
+                    // A refused driving dimension can still be added as a reference. The button goes
+                    // first so a long refusal truncates instead of pushing it out of the row.
+                    if self.views.active.board.dimension.offered(&message) {
+                        add_reference = pcbcraft_chrome::controls::small_button(ui, "Add as reference").clicked();
+                    }
+                    ui.label(shell::error(message.as_str()));
                 } else if self.views.active.board.clipboard.active() {
                     ui.label(dim("Paste · Click to place · R rotate · Esc cancel"));
                 } else if self.views.active.workspace == Workspace::Board && self.views.active.board.placement.is_some() {
@@ -2154,6 +2166,12 @@ impl PcbApp {
                     }
                     if self.views.active.board.measure.tool {
                         ui.label(dim("Measure · Click a start point, then an end point · Esc clears"));
+                    }
+                    if self.views.active.board.dimension.tool {
+                        if let Some(added) = self.views.active.board.dimension.confirmation(self.session.revision()) {
+                            ui.label(added);
+                        }
+                        ui.label(dim(self.views.active.board.dimension.status()));
                     }
                     if self.views.active.board.tracks.tool {
                         ui.label(dim(if self.views.active.board.tracks.routing() {
@@ -2326,6 +2344,13 @@ impl PcbApp {
         }
         if let Some(target) = cancelable.filter(|_| cancel_pour) {
             self.cancel_copper_pour(ui.ctx(), target);
+        }
+        if add_reference && let Some((params, _)) = self.views.active.board.dimension.refused.take() {
+            self.run("pcb.add_relation", &params);
+            if self.message.is_none() {
+                self.dimension_added(&params);
+            }
+            self.repaint_editors(ui.ctx());
         }
         if self.views.active.board.tracks.next_section_hovered != next_section_hovered {
             self.views.active.board.tracks.next_section_hovered = next_section_hovered;
@@ -2557,6 +2582,8 @@ impl PcbApp {
                             flow.paint(ui, project, &self.views.active.camera, flow_rect, self.session.revision());
                         }
                         self.show_inline_text(ui, project);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        self.commit_simulation_setup(project);
                         return click;
                     }
                     let t = Tokens::get();
@@ -3076,6 +3103,7 @@ impl PcbApp {
                 && (!board_clipboard::busy(&self.views.active.board)
                     || (!self.views.active.board.movement.escape()
                         && !self.views.active.board.measure.escape()
+                        && !self.dimension_escape()
                         && !self.views.active.board.tracks.escape()
                         && !self.views.active.board.zones.escape()
                         && !self.views.active.board.drawing.escape()
@@ -3506,7 +3534,6 @@ impl PcbApp {
             Dialog::LocalMcp { error, copied } => self.local_mcp_dialog(ctx, error, copied),
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::Recovery => self.recovery_dialog(ctx),
-            #[cfg(not(target_arch = "wasm32"))]
             Dialog::CommandSearch(search) => self.command_search_dialog(ctx, search),
             Dialog::Preferences(mut window) => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -3934,7 +3961,6 @@ impl PcbApp {
         let before = self.frame_state();
         self.sync_style(&ctx);
         // The window showing open command search draws it in place of its ribbon control.
-        #[cfg(not(target_arch = "wasm32"))]
         pcbcraft_chrome::controls::set_command_search_window(
             &ctx,
             matches!(self.dialog, Dialog::CommandSearch(_)).then(|| editor_windows::viewport(self.window_dialog_host().unwrap_or(self.views.main))),

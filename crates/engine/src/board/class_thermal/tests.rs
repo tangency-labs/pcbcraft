@@ -113,7 +113,7 @@ fn update_keeps_omitted_thermal_clears_an_empty_object_and_refuses_bad_values() 
     assert!(thermal(&s).is_empty());
 }
 
-/// Thermal settings select project/74 and catalog format 2 only while a class has them. Saves
+/// Thermal settings select project/75 and catalog format 2 only while a class has them. Saves
 /// without them keep their project header and format 1, reopening and saving again is a zero diff,
 /// and an earlier reader reports a newer file rather than the unknown class field.
 #[test]
@@ -128,7 +128,7 @@ fn thermal_settings_select_catalog_format_two_and_round_trip() {
         .unwrap();
     let thermal = encode_documents(s.snapshot().unwrap()).unwrap();
     let entry = document(&thermal, ENTRY_POINT);
-    assert_eq!(entry["format"], "pcbcraft-project/74");
+    assert_eq!(entry["format"], "pcbcraft-project/75");
     assert_eq!(entry["net_classes"]["format"], THERMAL_FORMAT);
     assert_eq!(entry["net_classes"]["definitions"][0]["thermal"], json!({"connection":"thermal","spoke_width_nm":250_000}));
     assert_eq!(encode_documents(decode_documents(&thermal).unwrap()).unwrap(), thermal);
@@ -141,15 +141,15 @@ fn thermal_settings_select_catalog_format_two_and_round_trip() {
     refused(&thermal, |v| v["net_classes"]["definitions"][0]["thermal"]["spoke_width_nm"] = json!(1), "spoke_width_nm must be");
     refused(&thermal, |v| v["net_classes"]["definitions"][0]["thermal"]["spoke_angle_mdeg"] = json!(0), "unknown field");
     for earlier in ["pcbcraft-project/68", "pcbcraft-project/73"] {
-        refused(&thermal, |v| v["format"] = json!(earlier), "Class thermal settings require pcbcraft-project/74");
+        refused(&thermal, |v| v["format"] = json!(earlier), "Class thermal settings require pcbcraft-project/75");
     }
-    refused(&plain, |v| v["format"] = json!("pcbcraft-project/74"), "that format requires them");
+    refused(&plain, |v| v["format"] = json!("pcbcraft-project/75"), "that format requires them");
     // How a reader that knows neither the project format nor the class field reports the file.
     let unknown = |v: &mut Value| {
-        v["format"] = json!("pcbcraft-project/75");
+        v["format"] = json!("pcbcraft-project/76");
         v["net_classes"]["definitions"][0]["thermal_of_the_future"] = json!({});
     };
-    refused(&thermal, unknown, "saved by a newer PCBCraft in format pcbcraft-project/75; this version reads formats up to pcbcraft-project/74");
+    refused(&thermal, unknown, "saved by a newer PCBCraft in format pcbcraft-project/76; this version reads formats up to pcbcraft-project/75");
 
     // Clearing returns to format 1; the definition differs from `plain` only in its revision.
     apply(&mut s, net_classes::UPDATE, json!({"class":id,"name":"Power","rules":{},"thermal":{}})).unwrap();
@@ -192,4 +192,45 @@ fn repeated_class_bindings_of_a_merged_net_count_once() {
     let thermal = project.zone_thermal(&zone).unwrap();
     assert_eq!(thermal.connection, Connection::Thermal);
     assert_eq!(thermal.sources.connection, Source::Class { classes: vec![id] });
+}
+
+/// A project with class thermal settings and a Simulation setup says in its header that
+/// `simulation.json` is its own. Without a setup it claims no such file, and the flag, the file
+/// and the format must agree.
+#[test]
+fn thermal_settings_keep_a_simulation_setup() {
+    use crate::persistence::{SIMULATION_SETUP_PATH, project_owns_simulation_setup};
+    let mut s = schematic_project();
+    class(&mut s, "Power", json!({"connection":"solid"}));
+    let alone = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(document(&alone, ENTRY_POINT).get("simulation_setup").is_none());
+    assert!(!alone.contains_key(SIMULATION_SETUP_PATH) && !project_owns_simulation_setup(&alone[ENTRY_POINT]));
+
+    let target = s.project().unwrap().sheet_target();
+    apply(&mut s, crate::simulation_setup::SET_SETUP, json!({"sheet":target.id(),"configuration":{"playback_speed":2.0}})).unwrap();
+    let both = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(document(&both, ENTRY_POINT)["format"], "pcbcraft-project/75");
+    assert_eq!(document(&both, ENTRY_POINT)["simulation_setup"], json!(true));
+    assert!(project_owns_simulation_setup(&both[ENTRY_POINT]));
+    let reopened = decode_documents(&both).unwrap();
+    assert!(reopened.simulation_setup().is_some() && reopened.net_classes.has_thermal());
+    assert_eq!(encode_documents(reopened).unwrap(), both);
+
+    let refused = |documents: &crate::persistence::Documents, expected: &str| {
+        let error = decode_documents(documents).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+    };
+    let mut missing = both.clone();
+    missing.remove(SIMULATION_SETUP_PATH);
+    refused(&missing, "require each other");
+    let mut unclaimed = alone.clone();
+    unclaimed.insert(SIMULATION_SETUP_PATH.into(), both[SIMULATION_SETUP_PATH].clone());
+    refused(&unclaimed, "require each other");
+    for (flag, expected) in [(json!(false), "simulation_setup is true or omitted"), (json!(null), "null")] {
+        let mut edited = both.clone();
+        let mut entry = document(&edited, ENTRY_POINT);
+        entry["simulation_setup"] = flag;
+        edited.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+        refused(&edited, expected);
+    }
 }

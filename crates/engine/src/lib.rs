@@ -50,12 +50,13 @@ pub mod sheet_graphics;
 pub mod sheet_split;
 pub mod sheet_text;
 pub mod sheets;
+pub mod simulation_setup;
 pub mod wire;
 pub use board::assembly::EXPORT_ASSEMBLY;
 pub use board::assembly::bom::{BOM, EXPORT_BOM};
 pub use board::assembly::variants::{CREATE_VARIANT, DELETE_VARIANT, INSPECT_VARIANTS, RENAME_VARIANT, SET_VARIANT_POPULATION};
 pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFILE, SET_ASSEMBLY_PROFILE};
-pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, EDIT_OUTLINE_CORNERS, SET_DRAWING};
+pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, EDIT_OUTLINE_CORNERS, SET_DRAWING, SET_OUTLINE_DIMENSION};
 pub use board::drc::CHECK_DESIGN;
 pub use board::fabrication::EXPORT_FABRICATION;
 pub use board::fill::{REFILL_ZONES, UNFILL_ZONES};
@@ -227,6 +228,7 @@ enum ParamKind {
     CreateBoard,
     PartMetadata,
     SimulationSource,
+    SimulationSetup,
     /// Bulk component edit rows, one per `component-N`.
     PartFieldEdits,
     OptionalNativeId,
@@ -368,6 +370,14 @@ enum ParamKind {
     OutlineCornerSize,
     /// Optional non-empty list of unique 0-based corner vertex indices on a closed outline.
     OutlineCorners,
+    /// Which dimension `pcb.set_outline_dimension` sets.
+    OutlineDimension,
+    /// Which end of a length dimension stays fixed.
+    OutlineDimensionAnchor,
+    /// A positive dimension length in integer nanometres, up to the board coordinate span.
+    OutlineDimensionLength,
+    /// One 0-based edge or vertex index on a closed outline.
+    OutlineVertexIndex,
     CircularGuide,
     CircularRoutePrefix,
     TrackPath,
@@ -606,6 +616,7 @@ impl ParamKind {
             Self::CreateBoard => json!({"type":"boolean"}),
             Self::PartMetadata => schematic::fields::metadata_schema(),
             Self::SimulationSource => schematic::source::schema(),
+            Self::SimulationSetup => simulation_setup::configuration_schema(),
             Self::PartFieldEdits => part_instances::fields::edits_schema(),
             Self::UnconnectedPads => {
                 json!({"type":"array","maxItems":board::definition::MAX_PADS,"uniqueItems":true,"items":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}})
@@ -741,6 +752,10 @@ impl ParamKind {
                 schema
             }
             Self::OutlineCornerSize => json!({"type":"integer","minimum":1,"maximum":crate::schematic::MAX_CENTER_NM}),
+            Self::OutlineDimension => json!({"type":"string","enum":["edge_length","width","height","corner"]}),
+            Self::OutlineDimensionAnchor => json!({"type":"string","enum":["start","end"]}),
+            Self::OutlineDimensionLength => json!({"type":"integer","minimum":1,"maximum":board::drawing::dimensions::MAX_DIMENSION_NM}),
+            Self::OutlineVertexIndex => json!({"type":"integer","minimum":0,"maximum":board::drawing::MAX_FILLED_POINTS - 1}),
             Self::OutlineCorners => json!({
                 "type":"array",
                 "minItems":1,
@@ -1157,6 +1172,8 @@ impl ParamKind {
                 .filter(|m| m.validate().is_ok())
                 .map(|_| ())
                 .ok_or("must contain valid component fields and attributes"),
+            Self::SimulationSetup if value.is_object() => Ok(()),
+            Self::SimulationSetup => Err("must be a Simulation configuration object"),
             Self::SimulationSource => serde_json::from_value::<Option<schematic::source::SourceSettings>>(value.clone())
                 .map(|_| ())
                 .map_err(|_| "must contain valid independent source settings or null"),
@@ -1691,6 +1708,14 @@ impl ParamKind {
                 .map_err(|_| "must address a circular guide as {kind: drawing, drawing: non-nil UUID} or {kind: hole/artwork, footprint: ID, index: revision-local index}"),
             Self::OutlineCornerSize if value.as_i64().is_some_and(|n| (1..=crate::schematic::MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::OutlineCornerSize => Err("must be a positive integer in nanometers within board coordinate bounds"),
+            Self::OutlineDimension if value.as_str().and_then(board::drawing::dimensions::DimensionKind::parse).is_some() => Ok(()),
+            Self::OutlineDimension => Err("must be edge_length, width, height or corner"),
+            Self::OutlineDimensionAnchor if value.as_str().and_then(board::drawing::dimensions::Anchor::parse).is_some() => Ok(()),
+            Self::OutlineDimensionAnchor => Err("must be start or end"),
+            Self::OutlineDimensionLength if value.as_i64().is_some_and(|n| (1..=board::drawing::dimensions::MAX_DIMENSION_NM).contains(&n)) => Ok(()),
+            Self::OutlineDimensionLength => Err("must be a positive integer in nanometers within the board coordinate span"),
+            Self::OutlineVertexIndex if value.as_u64().is_some_and(|n| n < board::drawing::MAX_FILLED_POINTS as u64) => Ok(()),
+            Self::OutlineVertexIndex => Err("must be a 0-based edge or corner index"),
             Self::OutlineCorners => value
                 .as_array()
                 .filter(|indices| {
@@ -1980,7 +2005,7 @@ impl Command {
             })
             .collect();
         if sheets::scoped_command(self.id) {
-            let description = if self.id == CONNECT_PINS {
+            let description = if matches!(self.id, CONNECT_PINS | wire::route::ROUTE_WIRE) {
                 "Sheet UUID from inspection. When omitted, the sheet holding both symbols is used; terminals on different sheets are refused."
             } else {
                 "Sheet UUID from inspection. Required when the project has multiple sheets; omission is compatible with one-sheet projects."
@@ -2880,6 +2905,21 @@ const CATALOG: &[Command] = &[
         params: &[],
     },
     Command {
+        id: simulation_setup::SET_SETUP,
+        title: "Set Simulation Setup",
+        summary: "Replace a sheet’s authored analysis settings, probes and playback speed. An empty configuration restores defaults. Undoable.",
+        params: &[
+            sheets::SHEET,
+            Param {
+                name: "configuration",
+                required: true,
+                kind: ParamKind::SimulationSetup,
+                summary: "Complete Simulation configuration. Omitted fields use defaults.",
+            },
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
         id: parameters::SET,
         title: "Set Parameter",
         summary: "Set, rename or remove a project or sheet parameter that texts show as @project.Name, @sheet.Name or ${name}. Null removes; a removed standard sheet parameter returns to its default. Undoable.",
@@ -3172,6 +3212,22 @@ const CATALOG: &[Command] = &[
         params: &[
             Param { required: true, name: "from", summary: "First symbol ID and terminal number from project inspection", kind: ParamKind::Terminal },
             Param { required: true, name: "to", summary: "Second symbol ID and terminal number from project inspection", kind: ParamKind::Terminal },
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
+        id: wire::route::ROUTE_WIRE,
+        title: "Route Wire",
+        summary: "Join two existing schematic terminals with a wire routed on the grid around symbol bodies, sheet symbols and label text, never over another pin or label and never touching another wire; it may cross wires, which stay unconnected. Refused when no clear route exists near the pins. Returns the route with its bends, length, every crossing with the crossed wire and its net, and both terminals' nets, including whether it would join two differently named nets; dry_run returns the same report without editing. Undoable.",
+        params: &[
+            Param { required: true, name: "from", summary: "First symbol ID and terminal number from project inspection", kind: ParamKind::Terminal },
+            Param { required: true, name: "to", summary: "Second symbol ID and terminal number from project inspection", kind: ParamKind::Terminal },
+            Param {
+                required: false,
+                name: "dry_run",
+                summary: "Plan and report the route without editing the project or history",
+                kind: ParamKind::Flag,
+            },
             EXPECTED_REVISION,
         ],
     },
@@ -3978,6 +4034,49 @@ const CATALOG: &[Command] = &[
                 summary: "0-based corner vertex indices to edit; omit for every corner between two straight edges",
                 kind: ParamKind::OutlineCorners,
             },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Validate and return the preview without changing the project or undo history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
+        id: SET_OUTLINE_DIMENSION,
+        title: "Set Outline Dimension",
+        summary: "Set one dimension of a closed outline drawing by moving its vertices: an edge length (the free vertex moves along the edge), the width or height (vertices past the midline on the free side move together), or one corner position. Keeps the vertex count and order. Refuses a result that collapses an edge, crosses itself or conflicts with another board outline or cut-out. One undo step; dry_run previews without changing history.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "drawing", required: true, summary: "Drawing UUID of a closed outline chain from inspection", kind: ParamKind::DrawingId },
+            Param {
+                name: "dimension",
+                required: true,
+                summary: "edge_length (needs edge, value_nm), width or height (need value_nm), or corner (needs vertex, x_nm, y_nm)",
+                kind: ParamKind::OutlineDimension,
+            },
+            Param {
+                name: "value_nm",
+                required: false,
+                summary: "Target length in integer nanometers for edge_length, width or height",
+                kind: ParamKind::OutlineDimensionLength,
+            },
+            Param {
+                name: "anchor",
+                required: false,
+                summary: "Which end stays fixed: start (default; the edge's first vertex, or the smaller-coordinate side) or end",
+                kind: ParamKind::OutlineDimensionAnchor,
+            },
+            Param {
+                name: "edge",
+                required: false,
+                summary: "0-based edge index for edge_length; edge i runs from vertex i to the next vertex",
+                kind: ParamKind::OutlineVertexIndex,
+            },
+            Param { name: "vertex", required: false, summary: "0-based corner index for corner", kind: ParamKind::OutlineVertexIndex },
+            Param { name: "x_nm", required: false, summary: "New corner X in nanometers for corner", kind: ParamKind::Coordinate },
+            Param { name: "y_nm", required: false, summary: "New corner Y in nanometers for corner", kind: ParamKind::Coordinate },
             Param {
                 name: "dry_run",
                 required: false,
@@ -6040,6 +6139,8 @@ pub struct Project {
     lifecycle: Arc<library::sources::lifecycle::Assessments>,
     /// Authored fabrication selections, sorted by stable recipe ID and shared by Undo.
     output_recipes: Arc<Vec<board::output_recipe::Recipe>>,
+    /// Sheet-owned analysis settings and probes. Solver output is transient.
+    simulation_setups: Arc<simulation_setup::Configurations>,
     /// Authored assembly variants of the board, sorted by stable variant ID and shared by Undo.
     assembly_variants: Arc<Vec<board::assembly::variants::Variant>>,
     /// Authored part groups, independent of membership.
@@ -6806,6 +6907,7 @@ impl Session {
             | sheets::RENAME_SHEET
             | sheets::page::SET_PAGE
             | sheets::page::SET_TEMPLATE
+            | simulation_setup::SET_SETUP
             | parameters::SET
             | parameters::LIST
             | parameters::RESOLVE
@@ -6916,6 +7018,7 @@ impl Session {
             | SET_DRAWING
             | DELETE_DRAWING
             | EDIT_OUTLINE_CORNERS
+            | SET_OUTLINE_DIMENSION
             | ALIGN_FOOTPRINTS
             | CHECK_DESIGN
             | CHECK_ASSEMBLY
@@ -6968,6 +7071,7 @@ impl Session {
             | DELETE_WIRE
             | SLICE_WIRE
             | JOIN_WIRES
+            | wire::route::ROUTE_WIRE
             | BREAK_WIRE
             | DELETE_WIRE_SEGMENT
             | MOVE_WIRE_SEGMENT
@@ -7100,6 +7204,7 @@ impl Session {
             if !p.model_storage.is_default() { inspected["model_storage"] = p.model_storage.inspect(); }
             if !p.part_groups.groups.is_empty() { inspected["part_groups"] = json!(p.part_groups()); }
             if !p.output_recipes().is_empty() { inspected["output_recipes"] = json!(p.output_recipes()); }
+            if !p.simulation_setups.is_empty() { inspected["simulation_setups"] = json!(p.simulation_setups.as_ref()); }
             if !p.net_registry.records.is_empty() {
                 inspected["net_registry"]=match p.inspect_net_registry() {
                     Ok(registry)=>registry,
@@ -7218,6 +7323,9 @@ impl Session {
         }
         if id == JOIN_WIRES {
             return self.join_wires(params);
+        }
+        if id == wire::route::ROUTE_WIRE {
+            return self.route_wire(params);
         }
         if id == annotation::PREVIEW {
             self.validate_project_command(id, params)?;
@@ -7474,6 +7582,15 @@ impl Session {
                 self.report_committed(id, params);
             }
             return Ok(json!({"revision":self.revision,"pin_function_change":report}));
+        }
+        if id == SET_OUTLINE_DIMENSION {
+            self.validate_project_command(id, params)?;
+            let before = self.revision;
+            let report = self.set_outline_dimension(params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(report);
         }
         if id == EDIT_OUTLINE_CORNERS {
             self.validate_project_command(id, params)?;
@@ -7809,6 +7926,10 @@ impl Session {
             self.join_wires(params)?;
             return Ok(self.revision);
         }
+        if id == wire::route::ROUTE_WIRE {
+            self.route_wire(params)?;
+            return Ok(self.revision);
+        }
         let before = self.revision;
         let revision = self.apply_command(id, params)?;
         // Copper edits, a length tuning included, report from their prepared publication path.
@@ -8080,6 +8201,7 @@ impl Session {
                 | SET_DRAWING
                 | DELETE_DRAWING
                 | EDIT_OUTLINE_CORNERS
+                | SET_OUTLINE_DIMENSION
                 | ALIGN_FOOTPRINTS
                 | CHECK_DESIGN
                 | CHECK_ASSEMBLY
@@ -8162,6 +8284,7 @@ impl Session {
                 | sheets::RENAME_SHEET
                 | sheets::page::SET_PAGE
                 | sheets::page::SET_TEMPLATE
+                | simulation_setup::SET_SETUP
                 | parameters::SET
                 | parameters::LIST
                 | parameters::RESOLVE
@@ -8263,6 +8386,7 @@ impl Session {
                 | DELETE_WIRE
                 | SLICE_WIRE
                 | JOIN_WIRES
+                | wire::route::ROUTE_WIRE
                 | BREAK_WIRE
                 | DELETE_WIRE_SEGMENT
                 | MOVE_WIRE_SEGMENT
@@ -8325,6 +8449,7 @@ impl Session {
                     assembly_profiles: Arc::default(),
                     lifecycle: Arc::default(),
                     output_recipes: Arc::default(),
+                    simulation_setups: Arc::default(),
                     assembly_variants: Arc::default(),
                     part_groups: Arc::default(),
                     part_group_memberships: Arc::default(),
@@ -8396,6 +8521,7 @@ impl Session {
             sheets::CREATE_SHEET | sheets::RENAME_SHEET | sheets::DELETE_SHEET => self.edit_sheet(id, params)?,
             sheets::page::SET_PAGE => self.set_page(params)?,
             sheets::page::SET_TEMPLATE => self.set_template(params)?,
+            simulation_setup::SET_SETUP => self.set_simulation_setup(params)?,
             parameters::SET => self.set_parameter(params)?,
             parameters::LIST | parameters::RESOLVE => {
                 self.parameter_query(id, params)?;
@@ -8472,6 +8598,7 @@ impl Session {
             DELETE_WIRE => self.delete_wire(params)?,
             SLICE_WIRE => self.slice_wire(params)?,
             JOIN_WIRES => self.join_crossing(params)?,
+            wire::route::ROUTE_WIRE => self.route_wire_edit(params)?,
             MOVE_WIRE_SEGMENT => self.move_wire_segment(params)?,
             MOVE_WIRE_CORNER => self.move_wire_corner(params)?,
             MOVE_JUNCTION => self.move_junction(params)?,
@@ -8581,6 +8708,9 @@ impl Session {
             }
             EDIT_OUTLINE_CORNERS => {
                 self.edit_outline_corners(params)?;
+            }
+            SET_OUTLINE_DIMENSION => {
+                self.set_outline_dimension(params)?;
             }
             ALIGN_FOOTPRINTS if board::track::preparation::can_prepare_copper_edit(id, params) => {
                 self.edit_tracks(id, params)?;
@@ -9135,34 +9265,12 @@ impl Session {
 
     /// Add one wire and undo step after validating both terminals against the current project.
     /// The wire takes a route clear of other nets' pins and wires, or the edit is refused.
+    /// The request checks are shared with `schematic.route_wire` ([`Project::new_pin_wire`]).
     fn connect_pins(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
-        let endpoint = |name: &str| {
-            Terminal::parse(&params[name])
-                .filter(|terminal| project.terminal_position(*terminal).is_some())
-                .ok_or_else(|| CommandError::InvalidParams(format!("`{name}` must reference an existing symbol terminal")))
-        };
-        let mut terminals = [endpoint("from")?, endpoint("to")?];
-        let attachments = project.wire_attachment_policy();
-        for terminal in terminals {
-            if let Some(at) = project.terminal_position(terminal) {
-                attachments.check(at)?;
-            }
-        }
+        let mut terminals = project.new_pin_wire(params)?;
         terminals.sort_unstable();
-        if terminals[0] == terminals[1] {
-            return Err(CommandError::InvalidParams("a wire needs two distinct terminals".to_owned()));
-        }
-        if project.wires.iter().any(|wire| {
-            wire.endpoints == terminals.map(WireEndpoint::Terminal)
-                || wire.endpoints == [WireEndpoint::Terminal(terminals[1]), WireEndpoint::Terminal(terminals[0])]
-        }) {
-            return Err(CommandError::InvalidParams("these terminals are already joined by a wire".to_owned()));
-        }
-        if project.wires.len() >= MAX_WIRES {
-            return Err(CommandError::CapExceeded(format!("the schematic already has {MAX_WIRES} wires")));
-        }
         let bends = project.pin_route(terminals)?;
         let mut project = project.clone();
         Arc::make_mut(&mut project.sheet_mut().wires).push(Wire {

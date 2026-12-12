@@ -144,6 +144,7 @@ pub(super) struct Interaction {
     pub(super) reference_pick: Option<String>,
     pub(super) placement: Option<Placement>,
     pub(super) net_probe: Option<Option<usize>>,
+    pub(super) dimension: Option<crate::board_dimension::Click>,
 }
 
 /// Keep world-space footprint geometry across camera-only frames. The view input
@@ -330,6 +331,12 @@ pub(super) fn show(
             .rev()
             .find_map(|(footprint, bounds)| (selectable(footprint) && interactive(footprint) && bounds.contains(pointer)).then_some(footprint))
     };
+    // The Dimension tool owns its clicks like the ruler; the workspace resolves them to features.
+    let (dimensioning, dimension) =
+        crate::board_dimension::interact(&response, camera, &mut state.dimension, enabled && state.draft.is_none(), source, |pointer| {
+            hit(pointer).map(|footprint| footprint.id.clone())
+        });
+    let enabled = enabled && !dimensioning;
     let copper_kinds = crate::board_tracks::Kinds::from(filters);
     let lost_focus = ui.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))));
     if !enabled || lost_focus || state.box_drag.as_ref().is_some_and(|drag| Some(drag.source) != source) {
@@ -563,6 +570,7 @@ pub(super) fn show(
         track_edit: route.command,
         reference_edit,
         reference_pick,
+        dimension,
         ..Interaction::default()
     };
     if !extend_selection && (edge.consumed || route.consumed || zone.consumed) && (!state.selection.is_empty() || state.reference.selected.is_some())
@@ -861,8 +869,30 @@ pub(super) fn show(
         );
         crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette, fill_pass(true));
     }
-    crate::board_drawing::paint(&context, rect, camera, project, &mut state.zones, state.tracks.width_nm, &state.hidden_layers, appearance, palette);
-    crate::board_drawing::paint(&context, rect, camera, project, &mut state.drawing, state.tracks.width_nm, &state.hidden_layers, appearance, None);
+    crate::board_drawing::paint(
+        &context,
+        rect,
+        camera,
+        project,
+        &mut state.zones,
+        state.tracks.width_nm,
+        &state.hidden_layers,
+        appearance,
+        palette,
+        None,
+    );
+    crate::board_drawing::paint(
+        &context,
+        rect,
+        camera,
+        project,
+        &mut state.drawing,
+        state.tracks.width_nm,
+        &state.hidden_layers,
+        appearance,
+        None,
+        Some(unit),
+    );
     if let Some(preview) = outline_preview {
         crate::board_outline_corners::paint_canvas_preview(&p, rect, camera, preview);
     }
@@ -1037,6 +1067,7 @@ pub(super) fn show(
         moved.map(|(draft, _)| (draft.footprint.as_str(), &pose as &dyn Fn(Point) -> Point)),
     );
     crate::board_measure::paint(ui, rect, camera, project, &state.measure, unit);
+    crate::board_dimension::paint(ui, rect, camera, &state.dimension);
     if footprints.is_empty()
         && project.zones().is_empty()
         && project.drawings().is_empty()

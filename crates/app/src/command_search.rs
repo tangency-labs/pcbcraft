@@ -10,7 +10,7 @@ use pcbcraft_engine::command_search::{SearchableCommand, search_commands};
 use pcbcraft_mcp::live::call_editor;
 use serde_json::{Value, json};
 
-use crate::{Dialog, PcbApp, editor_view::ViewId, live_control::LiveEditor};
+use crate::{Dialog, PcbApp, editor_view::ViewId, live_editor::LiveEditor};
 
 /// The most the result list takes before it scrolls: eight rows, as the toolkit draws them.
 const ROWS_HEIGHT: f32 = 8.0 * 38.0;
