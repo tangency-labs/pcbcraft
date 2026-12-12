@@ -4425,6 +4425,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "driving": {
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
