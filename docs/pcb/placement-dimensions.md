@@ -155,7 +155,8 @@ Reference dimensions only measure: they move nothing and refuse nothing.
 
 A board where a dimension stores a slanted edge saves as `pcbcraft-board/87`,
 even when it also has a driving dimension, via stitch groups, drawing arcs,
-reference intent or exact lineage. Without a slanted edge, via stitch groups save
+reference intent or exact lineage. A board whose rules set a minimum solder mask
+sliver saves as `pcbcraft-board/88` instead, which accepts all of these. Without either, via stitch groups save
 as `pcbcraft-board/86`, then drawing arcs as `pcbcraft-board/85`, then
 reference intent as `pcbcraft-board/83` (or `pcbcraft-board/84` with exact
 lineage), ahead of the driving formats. Otherwise a board with a driving dimension
