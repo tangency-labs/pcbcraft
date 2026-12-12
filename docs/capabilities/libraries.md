@@ -134,7 +134,11 @@ in memory with the open symbol, without creating pins, altering symbol history o
 with its stated electrical type. Pins stay on the 1.27 mm grid within 12.7 mm of the
 unit center, so a unit side holds at most 17 pins (21 when the neighboring sides
 are empty); a larger side is refused with the unit and side named, and the preview
-reply reports it as `generation_error` with `can_generate` false.
+reply reports it as `generation_error` with `can_generate` false. Headless
+`library.generate_symbol_from_pin_table` takes the same input as
+`library.preview_pin_table` and returns the same units (each with its body and its
+pins, sides and positions), without editing a symbol or writing a file. A table with
+findings returns them and no draft; a side that is too full is refused in the same words.
 Footprint **Library → Check land pattern…** (the Library ribbon **Land pattern** action
 and the Footprint Properties **Land pattern** section) and read-only
 `library.check_land_pattern_deviation` compute IPC-7351 (February 2005) lands from

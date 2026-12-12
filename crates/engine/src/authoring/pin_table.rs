@@ -4,7 +4,8 @@
 //! dialog and the read-only `library.preview_pin_table` command. Parsing and preview never create
 //! pins, mutate a symbol document or allocate undo history. Staging a valid preview produces an
 //! [`ImportPlan`]; [`layout_units`] turns its pins into symbol units, which the authoring
-//! `generate_from_pin_table` action applies as one undo step.
+//! `generate_from_pin_table` action applies as one undo step and the read-only
+//! `library.generate_symbol_from_pin_table` command returns as a draft.
 
 use crate::{
     library::{MAX_DRAWING_NM, MAX_TERMINALS},
@@ -15,7 +16,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod generate;
-pub use generate::{GeneratedPin, GeneratedUnit, MAX_PINS_PER_LONE_SIDE, MAX_PINS_PER_SIDE, layout_units};
+pub use generate::{GeneratedPin, GeneratedUnit, MAX_PINS_PER_LONE_SIDE, MAX_PINS_PER_SIDE, generate_from_params, layout_units};
 
 /// Maximum UTF-8 byte length accepted for a pasted or loaded pin table.
 pub const MAX_BYTES: usize = 256 * 1024;
@@ -1257,6 +1258,13 @@ pub fn validate_mapping_value(value: &Value) -> Result<ColumnMapping, &'static s
 
 /// Execute `library.preview_pin_table` from validated command parameters without mutating state.
 pub fn preview_from_params(params: &Value) -> Result<Value, String> {
+    Ok(preview_params(params)?.to_json())
+}
+
+/// Read the `text`, `delimiter`, `has_header` and `mapping` parameters that
+/// `library.preview_pin_table` and `library.generate_symbol_from_pin_table` share, and preview
+/// the table they describe.
+fn preview_params(params: &Value) -> Result<Preview, String> {
     let text = params.get("text").and_then(Value::as_str).ok_or("Pin table `text` is required.")?;
     let delimiter = match params.get("delimiter").and_then(Value::as_str) {
         Some(raw) => Delimiter::parse(raw).ok_or("Delimiter must be auto, comma, tab or semicolon.")?,
@@ -1267,7 +1275,7 @@ pub fn preview_from_params(params: &Value) -> Result<Value, String> {
         Some(value) if !value.is_null() => Some(validate_mapping_value(value).map_err(str::to_owned)?),
         _ => None,
     };
-    Ok(preview(text, delimiter, has_header, mapping).to_json())
+    Ok(preview(text, delimiter, has_header, mapping))
 }
 
 /// Normalize a unit cell to a portable lowercase identifier matching native symbol rules, or

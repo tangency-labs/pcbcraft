@@ -3649,6 +3649,7 @@ const CATALOG: &[Command] = &[
     library::sources::COMMANDS[18],
     library::sources::COMMANDS[19],
     library::sources::COMMANDS[20],
+    library::sources::COMMANDS[21],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -6459,6 +6460,7 @@ impl Session {
             | library::sources::PREPARE_MODEL_IMPORT
             | library::sources::PREVIEW_PIN_REMAP
             | library::sources::PREVIEW_PIN_TABLE
+            | library::sources::GENERATE_SYMBOL_FROM_PIN_TABLE
             | library::sources::CHECK_LAND_PATTERN_DEVIATION
             | library::check::CHECK
             | library::sources::lifecycle::LOOKUP => true,

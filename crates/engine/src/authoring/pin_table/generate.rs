@@ -9,12 +9,17 @@
 //!
 //! The layout uses a 2.54 mm pin pitch with 2.54 mm leads when the pins fit, then a 1.27 mm
 //! pitch with 2.54 mm leads, then a 1.27 mm pitch with 1.27 mm leads for the densest units.
+//!
+//! The Symbol Editor's Generate symbol and the headless `library.generate_symbol_from_pin_table`
+//! command share this layout: the command returns the units as a draft and writes nothing.
 
-use super::{MAX_PIN_NAME_CHARS, MAX_UNITS, PinSide, PlannedPin, Preview};
+use super::{MAX_PIN_NAME_CHARS, MAX_UNITS, PinSide, PlannedPin, Preview, preview_params};
 use crate::{
     library::MAX_TERMINALS,
     schematic::{ElectricalType, GRID_NM, MAX_PIN_OFFSET_NM, PinAppearance, PinNumber, Point},
 };
+use serde::Serialize;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(test)]
@@ -36,7 +41,7 @@ const DENSE_NAME_HEIGHT_NM: i64 = 800_000;
 const DENSE_NUMBER_HEIGHT_NM: i64 = 600_000;
 
 /// One pin placed by symbol generation, with its connection point and lead.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct GeneratedPin {
     pub number: String,
     pub name: Option<String>,
@@ -47,12 +52,16 @@ pub struct GeneratedPin {
     pub appearance: PinAppearance,
 }
 
-/// One generated symbol unit: its body rectangle and its pins in table order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One generated symbol unit: its body rectangle, the layout used and its pins in table order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct GeneratedUnit {
     pub unit: String,
     pub body_min: Point,
     pub body_max: Point,
+    /// Distance between neighbouring pins along a side: 2.54 mm, or 1.27 mm for dense units.
+    pub pin_pitch_nm: i64,
+    /// Lead length of every pin in the unit: 2.54 mm, or 1.27 mm for the densest units.
+    pub lead_length_nm: i64,
     pub pins: Vec<GeneratedPin>,
 }
 
@@ -111,6 +120,41 @@ pub fn layout_units(pins: &[PlannedPin]) -> Result<Vec<GeneratedUnit>, String> {
         return Err(format!("A symbol has at most {MAX_UNITS} units, not {}.", grouped.len()));
     }
     grouped.into_iter().map(|(unit, unit_pins)| layout_unit(unit, unit_pins.into_iter())).collect()
+}
+
+/// Execute `library.generate_symbol_from_pin_table`: preview the table exactly as
+/// `library.preview_pin_table` does, stage its pins as the Symbol Editor does, and lay them out
+/// with [`layout_units`], the layout of the editor's Generate symbol. Nothing is written.
+///
+/// A table with findings answers with those findings and a null `draft`. A table without rows,
+/// or one with a side over its capacity, is refused with the same message the editor shows.
+pub fn generate_from_params(params: &Value) -> Result<Value, String> {
+    let preview = preview_params(params)?;
+    let header = |draft: Value, pin_count: usize, unit_count: usize| {
+        json!({
+            "delimiter": preview.delimiter.as_str(),
+            "has_header": preview.has_header,
+            "mapping": preview.mapping,
+            "findings": preview.findings,
+            "pin_count": pin_count,
+            "unit_count": unit_count,
+            "draft": draft,
+            "created": false,
+            "saved": false,
+        })
+    };
+    if !preview.findings.is_empty() {
+        return Ok(header(Value::Null, 0, 0));
+    }
+    let plan = preview.into_import_plan(0)?;
+    let units = layout_units(&plan.pins)?;
+    let unit_order: Vec<&str> = units.iter().map(|unit| unit.unit.as_str()).collect();
+    let draft = json!({
+        "default_unit": unit_order.first(),
+        "unit_order": unit_order,
+        "units": units,
+    });
+    Ok(header(draft, plan.pins.len(), units.len()))
 }
 
 /// Pins of one unit grouped by side, each group in table order with its table index.
@@ -177,6 +221,8 @@ fn layout_unit<'a>(unit: &str, pins: impl Iterator<Item = (usize, &'a PlannedPin
         unit: unit.to_owned(),
         body_min: Point { x_nm: grid(-half_width)?, y_nm: grid(-half_height)? },
         body_max: Point { x_nm: grid(half_width)?, y_nm: grid(half_height)? },
+        pin_pitch_nm: grid(pitch)?,
+        lead_length_nm: grid(lead)?,
         pins: placed.into_iter().map(|(_, pin)| pin).collect(),
     })
 }
