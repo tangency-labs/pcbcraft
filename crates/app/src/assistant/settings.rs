@@ -338,7 +338,8 @@ impl Assistant {
     }
 
     /// Draw the add/edit dialog and save only a valid agent: an ACP agent by its command line,
-    /// or a model endpoint by protocol, base URL, model and an optional key.
+    /// or a model endpoint by protocol, base URL, model and an optional key. Synthetic input
+    /// finds the fields and Save disabled; it can only cancel, through `dialog:agent:cancel`.
     pub(crate) fn agent_dialog(&mut self, ctx: &Context, form: &mut Form) -> bool {
         if form.timeout_s == 0 {
             form.timeout_s = agents::DEFAULT_REQUEST_TIMEOUT_S;
@@ -346,98 +347,98 @@ impl Assistant {
         let mut done = false;
         let title = if form.editing.is_some() { "Edit agent" } else { "Add agent" };
         let closing = shell::dialog(ctx, "assistant_agent_dialog", title, |ui| {
-            if !pcbcraft_chrome::automation::human_input(ui.ctx()) {
-                ui.disable();
-            }
-            let t = Tokens::get();
-            if form.editing.is_none() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut form.kind, Kind::Acp, "Agent command");
-                    ui.selectable_value(&mut form.kind, Kind::Api, "OpenAI-compatible endpoint");
-                    ui.selectable_value(&mut form.kind, Kind::Anthropic, "Anthropic-compatible endpoint");
-                });
-                if let Some(protocol) = form.kind.protocol() {
+            // Synthetic input cannot fill in or save an agent; it can only cancel the form.
+            let human = pcbcraft_chrome::automation::human_input(ui.ctx());
+            ui.add_enabled_ui(human, |ui| {
+                let t = Tokens::get();
+                if form.editing.is_none() {
                     ui.horizontal_wrapped(|ui| {
-                        for preset in agents::presets(protocol) {
-                            if pcbcraft_chrome::controls::small_button(ui, preset.name).on_hover_text(preset.base_url).clicked() {
-                                form.name = preset.name.to_owned();
-                                form.base_url = preset.base_url.to_owned();
-                            }
-                        }
+                        ui.selectable_value(&mut form.kind, Kind::Acp, "Agent command");
+                        ui.selectable_value(&mut form.kind, Kind::Api, "OpenAI-compatible endpoint");
+                        ui.selectable_value(&mut form.kind, Kind::Anthropic, "Anthropic-compatible endpoint");
                     });
+                    if let Some(protocol) = form.kind.protocol() {
+                        ui.horizontal_wrapped(|ui| {
+                            for preset in agents::presets(protocol) {
+                                if pcbcraft_chrome::controls::small_button(ui, preset.name).on_hover_text(preset.base_url).clicked() {
+                                    form.name = preset.name.to_owned();
+                                    form.base_url = preset.base_url.to_owned();
+                                }
+                            }
+                        });
+                    }
+                    ui.separator();
                 }
-                ui.separator();
-            }
-            let field_width = (ui.available_width() - t.space_24 * 4.0).clamp(160.0, 320.0);
-            egui::Grid::new("assistant_agent_form").num_columns(2).spacing([t.space_12, t.space_8]).show(ui, |ui| {
-                let name_label = ui.label("Name");
-                ui.add(egui::TextEdit::singleline(&mut form.name).char_limit(64).desired_width(field_width).hint_text("My agent"))
-                    .labelled_by(name_label.id);
-                ui.end_row();
+                let field_width = (ui.available_width() - t.space_24 * 4.0).clamp(160.0, 320.0);
+                egui::Grid::new("assistant_agent_form").num_columns(2).spacing([t.space_12, t.space_8]).show(ui, |ui| {
+                    let name_label = ui.label("Name");
+                    ui.add(egui::TextEdit::singleline(&mut form.name).char_limit(64).desired_width(field_width).hint_text("My agent"))
+                        .labelled_by(name_label.id);
+                    ui.end_row();
+                    if form.kind == Kind::Acp {
+                        let command_label = ui.label("Command");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.command).char_limit(MAX_COMMAND).desired_width(field_width).hint_text("opencode acp"),
+                        )
+                        .labelled_by(command_label.id);
+                        ui.end_row();
+                    } else {
+                        let url_label = ui.label("Base URL");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.base_url)
+                                .char_limit(2048)
+                                .desired_width(field_width)
+                                .hint_text("http://localhost:11434/v1"),
+                        )
+                        .labelled_by(url_label.id);
+                        ui.end_row();
+                        let model_label = ui.label("Model");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.model)
+                                .char_limit(craft_agents::MODEL_ID_CAP)
+                                .desired_width(field_width)
+                                .hint_text("qwen3"),
+                        )
+                        .labelled_by(model_label.id);
+                        ui.end_row();
+                        let key_label = ui.label("Key");
+                        let hint = if form.key_stored && !form.forget_key { "Stored in the keychain" } else { "Optional" };
+                        ui.add(egui::TextEdit::singleline(&mut form.key).password(true).char_limit(4096).desired_width(field_width).hint_text(hint))
+                            .labelled_by(key_label.id);
+                        ui.end_row();
+                        let timeout_label = ui.label("Request timeout (s)");
+                        ui.add(egui::DragValue::new(&mut form.timeout_s).range(agents::MIN_REQUEST_TIMEOUT_S..=agents::MAX_REQUEST_TIMEOUT_S))
+                            .labelled_by(timeout_label.id);
+                        ui.end_row();
+                        let effort_label = ui.label("Reasoning effort");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.effort)
+                                .char_limit(agents::MAX_REASONING_EFFORT_LEN)
+                                .desired_width(field_width)
+                                .hint_text("Provider default"),
+                        )
+                        .labelled_by(effort_label.id);
+                        ui.end_row();
+                    }
+                });
                 if form.kind == Kind::Acp {
-                    let command_label = ui.label("Command");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut form.command).char_limit(MAX_COMMAND).desired_width(field_width).hint_text("opencode acp"),
-                    )
-                    .labelled_by(command_label.id);
-                    ui.end_row();
+                    ui.label(dim("A program that speaks the Agent Client Protocol, with its arguments. It runs without a shell."));
                 } else {
-                    let url_label = ui.label("Base URL");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut form.base_url)
-                            .char_limit(2048)
-                            .desired_width(field_width)
-                            .hint_text("http://localhost:11434/v1"),
-                    )
-                    .labelled_by(url_label.id);
-                    ui.end_row();
-                    let model_label = ui.label("Model");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut form.model)
-                            .char_limit(craft_agents::MODEL_ID_CAP)
-                            .desired_width(field_width)
-                            .hint_text("qwen3"),
-                    )
-                    .labelled_by(model_label.id);
-                    ui.end_row();
-                    let key_label = ui.label("Key");
-                    let hint = if form.key_stored && !form.forget_key { "Stored in the keychain" } else { "Optional" };
-                    ui.add(egui::TextEdit::singleline(&mut form.key).password(true).char_limit(4096).desired_width(field_width).hint_text(hint))
-                        .labelled_by(key_label.id);
-                    ui.end_row();
-                    let timeout_label = ui.label("Request timeout (s)");
-                    ui.add(egui::DragValue::new(&mut form.timeout_s).range(agents::MIN_REQUEST_TIMEOUT_S..=agents::MAX_REQUEST_TIMEOUT_S))
-                        .labelled_by(timeout_label.id);
-                    ui.end_row();
-                    let effort_label = ui.label("Reasoning effort");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut form.effort)
-                            .char_limit(agents::MAX_REASONING_EFFORT_LEN)
-                            .desired_width(field_width)
-                            .hint_text("Provider default"),
-                    )
-                    .labelled_by(effort_label.id);
-                    ui.end_row();
+                    ui.label(dim(
+                        "PCBCraft runs the conversation itself and gives the model the project tools. A key is kept in the system keychain and only sent over HTTPS or to this computer.",
+                    ));
+                    if form.key_stored {
+                        pcbcraft_chrome::controls::checkbox(ui, &mut form.forget_key, "Remove the stored key");
+                    }
+                }
+                if let Some(error) = &form.error {
+                    ui.label(shell::error(error));
                 }
             });
-            if form.kind == Kind::Acp {
-                ui.label(dim("A program that speaks the Agent Client Protocol, with its arguments. It runs without a shell."));
-            } else {
-                ui.label(dim(
-                    "PCBCraft runs the conversation itself and gives the model the project tools. A key is kept in the system keychain and only sent over HTTPS or to this computer.",
-                ));
-                if form.key_stored {
-                    pcbcraft_chrome::controls::checkbox(ui, &mut form.forget_key, "Remove the stored key");
-                }
-            }
-            if let Some(error) = &form.error {
-                ui.label(shell::error(error));
-            }
             ui.horizontal(|ui| {
-                if pcbcraft_chrome::controls::button(ui, "Cancel").clicked() {
+                if pcbcraft_chrome::controls::named_button(ui, true, "Cancel", crate::dialog_target!("agent", "cancel")).clicked() {
                     done = true;
-                } else if pcbcraft_chrome::controls::button(ui, if form.editing.is_some() { "Save" } else { "Add" }).clicked()
-                    && pcbcraft_chrome::automation::human_input(ui.ctx())
+                } else if pcbcraft_chrome::controls::enabled_button(ui, human, if form.editing.is_some() { "Save" } else { "Add" }).clicked() && human
                 {
                     match self.save_agent(form) {
                         Ok(()) => done = true,

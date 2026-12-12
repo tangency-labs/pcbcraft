@@ -1,5 +1,5 @@
 {
-  "format": "pcbcraft-instances/2",
+  "format": "pcbcraft-instances/12",
   "board": "870bbdf6-a063-4bbb-8bba-76b1c182de8c",
   "circuit_uses": [{"id":"2cd8563a-701d-4f57-8c2b-e25af2868a53"}],
   "sheet_occurrences": [

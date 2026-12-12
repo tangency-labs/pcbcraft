@@ -1,4 +1,4 @@
-//! Reference text selection and revision-bound local print properties.
+//! Reference text selection, local print properties and shared reference proposals.
 use crate::{PcbApp, ViewInput};
 use egui::Ui;
 use pcbcraft_chrome::{
@@ -34,12 +34,14 @@ struct Edit {
     unit: Unit,
     dirty: bool,
     rename: Option<String>,
+    rename_preview: Option<String>,
     error: Option<String>,
 }
 
 pub(super) enum Action {
     Appearance { source: ViewInput, footprint: String, appearance: Option<Text>, offset: Point },
     Rename { source: ViewInput, component: String, reference: String },
+    PreviewRename { source: ViewInput, footprint: String, reference: String },
 }
 
 impl Edit {
@@ -57,6 +59,7 @@ impl Edit {
             unit,
             dirty: false,
             rename: None,
+            rename_preview: None,
             error: None,
         }
     }
@@ -107,6 +110,7 @@ impl State {
     fn completed(&mut self, error: Option<String>) {
         if let Some(error) = error {
             if let Some(edit) = &mut self.draft {
+                edit.rename_preview = None;
                 edit.error = Some(error);
             }
         } else {
@@ -134,10 +138,12 @@ impl State {
         ui.strong("Silkscreen text");
         properties::field(ui, "Part", |ui| {
             ui.label(footprint.reference.as_ref());
-            if ui
-                .add_enabled(enabled && !edit.dirty && edit.source == source, egui::Button::new("Rename…").small())
-                .on_hover_text("Rename the component in the schematic, PCB and outputs. Apply or reset pending silkscreen edits first.")
-                .clicked()
+            if !edit.component.is_empty()
+                && edit.rename.is_none()
+                && ui
+                    .add_enabled(enabled && !edit.dirty && edit.source == source, egui::Button::new("Rename…").small())
+                    .on_hover_text("Rename the component in the schematic, PCB and outputs. Apply or reset pending silkscreen edits first.")
+                    .clicked()
             {
                 edit.rename = Some(footprint.reference.to_string());
             }
@@ -149,18 +155,38 @@ impl State {
             }
             return None;
         }
-        if let Some(reference) = &mut edit.rename {
-            properties::text(ui, "Reference", reference);
-            let apply = ui.add_enabled(enabled, egui::Button::new("Rename part")).clicked();
-            let reference = reference.clone();
-            if ui.button("Cancel rename").clicked() {
-                edit.rename = None;
-                edit.error = None;
-            }
-            if let Some(error) = &edit.error {
-                ui.label(error);
-            }
-            return apply.then(|| Action::Rename { source: edit.source, component: edit.component.clone(), reference });
+        if edit.rename.is_some() {
+            return egui::ScrollArea::vertical()
+                .id_salt("reference_rename")
+                .max_height(body_height)
+                .show(ui, |ui| {
+                    let reference = edit.rename.as_mut()?;
+                    if properties::text(ui, "Reference", reference).changed() {
+                        edit.rename_preview = None;
+                        edit.error = None;
+                    }
+                    let reference = reference.clone();
+                    let preview = ui.add_enabled(enabled, pcbcraft_chrome::settings::action_button("Preview rename", false)).clicked();
+                    let apply = ui.add_enabled(enabled, egui::Button::new("Rename part")).clicked();
+                    if ui.button("Cancel rename").clicked() {
+                        edit.rename = None;
+                        edit.rename_preview = None;
+                        edit.error = None;
+                        return None;
+                    }
+                    if let Some(preview) = &edit.rename_preview {
+                        ui.label(preview);
+                    }
+                    if let Some(error) = &edit.error {
+                        ui.label(error);
+                    }
+                    if preview {
+                        Some(Action::PreviewRename { source: edit.source, footprint: edit.footprint.clone(), reference })
+                    } else {
+                        apply.then(|| Action::Rename { source: edit.source, component: edit.component.clone(), reference })
+                    }
+                })
+                .inner;
         }
         let mut action = None;
         ui.add_enabled_ui(enabled, |ui| {
@@ -282,10 +308,10 @@ impl PcbApp {
         true
     }
 
-    /// Validate form authority, then submit local appearance or a shared component rename through engine commands.
+    /// Validate form authority before running an appearance edit, rename or read-only preview.
     pub(super) fn apply_reference_action(&mut self, action: Action) {
         let source = match &action {
-            Action::Appearance { source, .. } | Action::Rename { source, .. } => *source,
+            Action::Appearance { source, .. } | Action::Rename { source, .. } | Action::PreviewRename { source, .. } => *source,
         };
         if !self.views.active.accepts(source, &self.session) {
             self.views.active.board.reference.completed(Some("View or board changed; reload properties to continue.".into()));
@@ -296,6 +322,10 @@ impl PcbApp {
                 if let Some(target) = self.views.active.board.target {
                     self.run(pcbcraft_engine::SET_FOOTPRINT_REFERENCE_TEXT, &json!({"board":target.board,"footprint":footprint,"appearance":appearance,"offset":offset,"expected_revision":source.revision}));
                 }
+            }
+            Action::PreviewRename { footprint, reference, .. } => {
+                self.preview_reference_rename(source, footprint, reference);
+                return;
             }
             Action::Rename { component, reference, .. } => {
                 let symbol = self.session.project().and_then(|project| {
@@ -316,5 +346,28 @@ impl PcbApp {
             }
         }
         self.views.active.board.reference.completed(self.message.clone());
+    }
+
+    /// Show only the response to this form's proposal; preserve input on errors and no-ops.
+    fn preview_reference_rename(&mut self, source: ViewInput, footprint: String, reference: String) {
+        let Some(target) = self.views.active.board.target else { return };
+        let result = self.session.execute(
+            pcbcraft_engine::PREVIEW_REFERENCE_RENAME,
+            &json!({"board":target.board,"footprint":footprint,"reference":reference,"expected_revision":source.revision}),
+        );
+        if let Some(edit) = &mut self.views.active.board.reference.draft {
+            edit.rename_preview = None;
+            edit.error = None;
+            match result {
+                Ok(report) => {
+                    let change = &report["back_annotation_preview"]["changes"][0];
+                    edit.rename_preview = Some(match (change["before"].as_str(), change["after"].as_str()) {
+                        (Some(before), Some(after)) => format!("Shared reference: {before} → {after}"),
+                        _ => "No reference change".into(),
+                    });
+                }
+                Err(error) => edit.error = Some(error.to_string()),
+            }
+        }
     }
 }

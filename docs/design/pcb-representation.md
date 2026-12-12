@@ -265,6 +265,19 @@ behind the same calculation interface. Altium [distinguishes its field solver
 from closed-form calculators](https://www.altium.com/documentation/knowledge-base/altium-designer/validate-transmission-impedance-computed-in-layer-stack);
 an initial estimate here must not claim equivalent accuracy.
 
+For the first explicit-section comparison (#257), keep the numerical estimate
+separate from the routing decision. The method owns applicability and supplies
+an impedance interval only when it has a supported error model. The shared
+engine comparison takes that interval and the requested band in ohms, both
+closed. It returns **keep** if the whole interval fits, **change** if the two
+are disjoint, or **too close to call** otherwise. Just touching from outside
+is not enough for either verdict. If the method cannot supply an interval,
+report why and omit the decision; **too close to call** means that a supplied
+interval contains both in-band and out-of-band values. Do not turn a point
+estimate into a zero-width error interval or assume a default allowance. This
+comparison does not certify reference copper or manufactured boards and does
+not authorize a route edit.
+
 After review, accepted width and pair spacing feed the shared net/class routing
 rules. Minimum clearance and fabrication limits remain separate constraints:
 an impedance calculation cannot override them. Material, thickness or profile
@@ -297,6 +310,25 @@ Looking at the underside changes a view transform. Flipping a footprint changes
 the document and resolves its layer purposes again. Neither operation reverses
 the authored physical stackup. General pad stacks and via manufacturing processes
 remain later work, but their references must use the same layer catalog.
+
+### Native padstacks
+
+[Issue #264](https://github.com/tangency-labs/pcbcraft/issues/264) tracks the
+native contract. [Footprint format 8](../libraries/footprint-schema.md) stores a
+circular plated through-hole pad with different concentric lands on its
+mounting and opposite faces. The pad number and terminal mapping belong to
+the pad as a whole. Its inherited land applies to the mounting and inner
+layers. The opposite land resolves to a physical board layer UUID using the
+placement side and copper stack order. Contact routing joins the two land
+groups through one plated barrel. Copper checks, fills, board rendering
+and Gerber use each group's resolved geometry. Drilling still emits one hole.
+
+Simple pads continue to use the existing footprint format. Version 8 limits
+the first override to one opposite-face land and derives nominal mask
+openings from same-side copper. Independent apertures, inner-layer overrides,
+other hole constructions, and padstack authoring in the editor remain part of
+#264. Operations that need additional per-layer contact or editing support
+explicitly refuse the new construction.
 
 ## Shared nets and cross-probing
 
@@ -380,10 +412,11 @@ project settings may provide default fabrication/profile choices, while each
 board owns its adopted pinned process/profile, stackup, local refinements and
 output recipes. Changing a project default does not mutate previously adopted
 board setups. Electrical rule defaults use explicit precedence and per-board
-resolution. The exact codec and validation cases for this ownership model belong
-to the corresponding implementation slice.
+resolution. The engine already imports and exports standalone
+[`pcbcraft-fabrication-profile/1` JSON](../formats/fabrication-profiles.md).
+Attaching, adopting and pinning a profile on a board remain planned.
 
-An editable fabrication profile should cover these initial groups:
+The portable profile schema covers these groups:
 
 | Group | Constraints |
 | --- | --- |
@@ -395,21 +428,15 @@ An editable fabrication profile should cover these initial groups:
 
 Do not reduce microvia support to a single unchecked boolean: process capability
 and valid span/dimensions must agree. Unknown capability remains unspecified,
-not permission to route that feature. The first implementation may support a
-subset of the table, but must reject unsupported required profile constraints.
+not permission to route that feature. The standalone codec rejects unsupported
+fields and validates the complete profile, including keyed records in its embedded
+setup. It stores canonical units, offline provenance and self-contained pinned
+materials, without machine-local paths, credentials, executable rules or required
+online lookups. Third-party profiles require qualified provenance and
+redistribution terms before bundling.
 
-Profiles should be shareable as a separate, portable, versioned file. The planned
-contract uses a stable profile ID and revision, a name, optional fabricator and
-process/service identification, provenance and typed constraints in canonical
-units. Optional offered stackups reference embedded pinned material definitions;
-the profile must be self-contained for those selections, without machine-local
-paths, credentials, executable rules or required online lookups. The file
-extension and exact schema will be fixed in that implementation slice, before
-publishing examples. Users can author custom profiles; third-party profiles
-require qualified provenance and redistribution terms before bundling.
-
-Import validates the complete profile and presents its constraints before an
-explicit apply to the addressed board. The project retains pinned profile data;
+In the planned editor workflow, import will present the validated constraints before
+an explicit apply to the addressed board. The project will retain pinned profile data;
 each board retains its adopted profile revision, selected offered stackup and
 its own explicit refinements, so moving the portable file or going offline does
 not change the design. A source path is a hint, not identity. Re-exporting the
@@ -423,9 +450,9 @@ The shared resolver combines process limits with electrical requirements and
 routing preferences. An impedance-derived width or pair gap must satisfy the
 selected process limits; pair spacing is not a substitute for general clearance.
 Keep unresolved/conflicting settings visible to users and MCP, with contributing
-profile/rule revisions, and invalidate calculations on input changes. Project
-settings, portable profile import/export, the resolver and DRC are planned work,
-not capabilities implemented by the current material model.
+profile/rule revisions, and invalidate calculations on input changes. The project
+settings UI, profile attachment and adoption, rule resolution and DRC remain
+planned; the standalone codec does not apply a profile to a board.
 
 ## Units and numeric input — #75
 

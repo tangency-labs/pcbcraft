@@ -1,10 +1,12 @@
 # Exact circular copper records
 
 Part of [#259](https://github.com/tangency-labs/pcbcraft/issues/259). Native
-storage, validation and shared circular arc contact geometry for copper
-connectivity, ratsnest, via inspection and short detection are available;
-clearance queries, DRC, curved routing and native Gerber arcs remain follow-up
-work.
+storage, validation, shared circular arc contact geometry (copper connectivity,
+ratsnest, via inspection, short detection, shared clearance queries and DRC),
+exact integer transforms (`pcb.transform_arc_tracks`, `pcb.move_items`), board
+clipboard (`pcb.copy`, `pcb.cut`, `pcb.paste`, `pcb.delete_items` using
+`pcbcraft-clipboard/14`), arc-aware zone refill and native Gerber fabrication
+export are available. Curved routing remains follow-up work.
 
 `pcb.set_arc_tracks` replaces the complete arc list of the addressed board.
 Supply `board`, `expected_revision` and `arcs`; `dry_run: true` validates and
@@ -12,8 +14,8 @@ returns the full `before` and `after` lists without changing the project,
 revision or undo history. Apply is one undo step, and an equal list is a no-op.
 Caller-supplied UUIDs make replay and external parametric updates explicit;
 inspect the current revision before retrying a stale request. An empty list
-removes all arcs. The engine command is shared by live and headless MCP; there
-is no interactive curved-route tool yet.
+removes all arcs. The engine command is shared by live and headless MCP; the
+[guide and numeric-radius tools](radius-routing.md) add clearance-checked circular copper interactively.
 
 Each record has these fields:
 
@@ -41,10 +43,45 @@ Equal endpoints, either endpoint at the center, and distinct endpoints on the
 same positive radial ray are rejected. Full circles are unsupported, rather
 than interpreting equal endpoints as either zero or a complete turn.
 
-A board holds at most 4,096 arcs, in UUID order. Unknown fields, explicit null,
+A board holds at most 4,096 arcs, in UUID order. The derived inspection fields
+`net`, `net_id`, `net_status`, `connected_to_pad` and `geometry_error` are
+accepted and ignored, so inspected arcs can be sent back unchanged. Other unknown fields, explicit null,
 invalid directions, duplicate identities, foreign/non-copper layers and invalid
 dimensions fail before any project or history change. This is geometric record
 validation, not a manufacturing tolerance or a claim that a route is safe.
+
+## Exact integer transforms and clipboard
+
+`pcb.transform_arc_tracks` transforms selected circular arcs on a board using
+exact integer nanometre arithmetic without trigonometric rounding or endpoint
+snapping. Supply `board`, `expected_revision`, `arcs` (non-empty array of
+unique non-nil arc UUIDs in lowercase hyphenated form), and optional `anchor` (defaults to `(0, 0)`), `mirror`
+(`"horizontal"` flips X left-to-right about the anchor; `"vertical"`
+flips Y top-to-bottom about it), `rotation` (`0`, `90`, `180`
+or `270` degrees counterclockwise about `anchor`), `dx_nm`/`dy_nm` translation,
+and `dry_run`. Transforms apply in fixed order: mirror across `anchor`,
+quarter-turn rotate about `anchor`, then translate. Every step preserves the
+exact squared integer radius (0 nm drift); a single mirror flips `direction`
+(`clockwise` ↔ `counterclockwise`), while quarter-turn rotation preserves it.
+Four 90° rotations or two identical mirrors return the exact original arc.
+`dry_run: true` runs the same validation and native board size check as apply
+and returns the `before` and `after` lists without changing revision or undo
+history; apply publishes the validated change in one undo step.
+
+`pcb.move_items`, `pcb.copy`, `pcb.cut` and `pcb.delete_items` select arcs via
+`items.arcs` (unique non-nil arc UUIDs in lowercase hyphenated form). Move translates the selection without rotating it. It refuses
+footprint selections when the board contains arcs, because moving a footprint
+cannot carry an attached arc endpoint. It also refuses `preserve_contacts: true`
+on arc boards: that mode only checks contacts between pads, straight tracks and
+vias. `pcb.paste` takes the clipboard `text` and a destination, with optional quarter-turn
+`rotation`; it has no `items` argument. Board clipboard fragments with circular
+arcs use `pcbcraft-clipboard/14`, which can also carry filled silkscreen
+drawings, editable silkscreen text and board drawings with circular-arc edges.
+Combining arcs with pinned non-plated holes, plated slots or device
+supply ranges in one fragment is refused. Fragments without arcs omit `arcs`;
+those with curved drawings still use `/14`, and the rest keep their
+existing clipboard format (including `pcbcraft-clipboard/13` for text or `/12`
+for filled silkscreen without text).
 
 ## Supported and unsupported consumers
 
@@ -55,27 +92,98 @@ geometry without chord substitution. Contact tests and spatial bounds include
 the end projected onto the start circle as well as the authored round end.
 Via inspection resolves derived `net` and
 `connected_to_pad` across arcs while retaining authored `net_assignment`,
-`assignment_mode` and registry `net_state`.
+`assignment_mode` and registry `net_state`. Each inspected arc reports the same
+derived `net`, `net_id`, `net_status` and `connected_to_pad` as straight tracks (see
+[resolved nets of routed copper](../automation/board-commands.md#resolved-nets-of-routed-copper)).
+`pcb.transform_arc_tracks`, `pcb.move_items` and board clipboard commands
+(`pcb.copy`, `pcb.cut`, `pcb.paste`, `pcb.delete_items`) also support circular
+arcs directly while enforcing coordinate and size bounds. `pcb.transform_arc_tracks`
+and `pcb.move_items` check edited copper for shorts, and `pcb.transform_arc_tracks`
+also rejects newly unauthorized net-tie bridge contacts. `pcb.paste` checks the
+added copper for shorts separately. `pcb.copy` captures and serializes the
+selection without a copper short check; `pcb.cut` and `pcb.delete_items` remove
+the selected items and check affected relation islands on relation-bearing boards.
 
-While any arc exists, board rendering/picking and PCB editing still explain
-that circular copper is unsupported. Clearance queries, route-rule contact
-queries, route planning, copper preparation, group transforms, clipboard
-capture/paste and fabrication refuse instead of omitting arcs or treating their
-endpoints as a straight segment. Session DRC refuses; the direct board-view
-DRC report contains an `unsupported_geometry` finding and no partial checks.
-Inspection exposes the exact `arcs` list and `geometry_supported: false`.
-Logical schematic inspection remains independent of physical geometry.
+PCB Layout draws circular tracks with bounded screen-space sampling and supports
+pan, zoom, Fit, and layer visibility. A saved board containing both circular
+arcs and teardrop intents is rejected during native decoding when opening the
+project.
+**Pour copper** can refill authored zones on an arc-bearing board. Fill clears
+foreign and unassigned arcs on their own copper layer and includes same-net
+arc contacts in the derived connectivity. It uses curved geometry and round
+end caps.
+
+The PCB Layout Track tool can route around arcs with Walkaround or Shove.
+Ordinary canvas selection and supported straight-track/via edits remain available
+beside arcs. Direct arc picking and reshaping remain tracked by #779. Shared
+[clearance queries](copper-clearance-query.md) and both DRC paths check arc
+spacing on common copper layers and electrical shorts. Only the two DRC paths
+also check arc track width and arc spacing to Board Outline edges (straight
+and circular-arc); clearance queries check copper spacing, shorts and
+clearance to through-hole obstacles, including non-plated holes, but not
+track width or the outline. When a current zone fill cannot be computed,
+DRC reports the affected zones as unavailable. Route-rule contact queries
+(`pcb.route_rules`), [route planning](route-planning.md) (`pcb.plan_route`,
+walkaround and shove) and `pcb.add_tracks` treat each arc as fixed copper and
+check routes against its exact sweep. Ordinary track/via movement, reshaping,
+size and net edits, via insertion and copper deletion use mixed-copper validation;
+unsupported commands keep their own refusal rather than omitting arcs or treating
+them as straight chords. Board inspection exposes the exact `arcs` list and retains
+`geometry_supported: false` for consumers that still require straight-only
+geometry. Logical schematic inspection remains independent of physical geometry.
 
 Saving, reopening, undo/redo and `pcb.set_arc_tracks` remain available.
-Folder and archive saves preserve authored arcs in
-[board format 43](../formats/native-project-storage.md#current-board-records),
+Folder and archive saves preserve authored arcs in the
+[current board format](../formats/native-project-storage.md#current-board-records),
 alongside locks, profiles, setup and via intent. Clearing the last arc
 omits the array and keeps the board header. The diagnostic single-document
 writer refuses arcs.
 
-Clearance queries, full DRC, hit testing, snapping, bounded render
-approximations, transforms, clipboard and native Gerber arcs remain follow-up
-work. There is no flattening or polyline conversion in this contract.
+Hit testing and snapping remain follow-up work. The screen approximation is
+used for drawing and never changes the saved geometry or drives connectivity;
+electrical checks use the saved geometry, and there is no flattening or
+polyline conversion in this contract.
+
+## Gerber export
+
+Fabrication (`pcb.export_fabrication` and Output Setup) strokes each circular
+track on its copper layer at its authored width using multi-quadrant `G75`
+with `G02` (clockwise in Gerber Y-up) and `G03` (counterclockwise) in the
+resolved placement-origin frame. Boards without circular tracks keep their
+existing fabrication bytes. On a board with circular tracks, copper files for
+layers without circular tracks omit the circular-track `G75` command, though
+their routed `.N` net attributes are still omitted board-wide as noted below.
+
+Sweeps greater than 270° split at the exact antipode of the start point so
+each plotted arc stays away from the near-full ambiguity described in Ucamco
+Gerber 2026.05 §4.7.2. If any plotted segment's endpoints are less than 2 µm
+apart, export refuses the whole package naming the arc UUID rather than
+flattening the curve. Board setup edits are refused while circular tracks
+exist, and arc edits and project open check each arc's copper layer; as a
+further safeguard, copper export refuses, naming the arc UUID, any circular
+track whose layer is not a copper layer of the board setup rather than
+omitting that copper.
+
+On boards with circular tracks, fabrication omits routed X2 `.N` net
+attributes across the board (for straight tracks, vias and arcs) rather than
+emitting incomplete or shorted labels. Pads and poured copper zones keep their
+authored intended `.N` attributes, and outer-layer pads keep their `.P` pin
+attributes.
+
+Copper export with poured zones requires current arc-aware zone fills. If a
+fill is pending, `pcb.export_fabrication` calculates it in memory in a
+read-only session. Edit sessions and archive export require the fill to be
+ready before exporting. Removed or failed fills prevent copper export, and
+recipes without copper layers can still export their selected outputs. Boards
+with saved teardrop intents remain refused for copper export. Export does not
+run DRC.
+
+Manufacturing review reads the same native Gerber arcs and approximates each
+arc with display chords only, charging every chord against the viewer's shared
+1,000,000-mark review budget. Because bare-board exports without Gerber X3
+assembly layers do not run `Package::read` during export, an archive with very
+many large arcs can succeed at export while Manufacturing refuses to open it;
+packages with assembly layers run that review before saving.
 
 ## External updates
 

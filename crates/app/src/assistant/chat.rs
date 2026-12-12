@@ -126,15 +126,16 @@ pub(crate) enum Verdict {
 /// Decide whether a live request from the chat runs at once or waits for the person. Reading
 /// always runs. Under Ask every command waits; under Edits project and view commands run while
 /// saving, replacing the project and closing windows wait; All runs everything. A command the
-/// person always allowed for this agent runs too. The editor's own refusals still apply after.
+/// person always allowed for this agent runs too, as does a headless-only command, which the
+/// editor refuses at once rather than after asking. The editor's own refusals still apply after.
 pub(crate) fn gate(mode: Mode, method: &str, command: Option<&str>, always: impl Fn(&str) -> bool) -> Verdict {
     let Some(command) = command.filter(|_| method == "engine.execute") else {
         return Verdict::Run;
     };
-    if matches!(command, "ui.inspect" | "ui.handles" | "ui.at" | "ui.project" | "ui.window" | "ui.cancel") {
+    if matches!(command, "ui.inspect" | "ui.handles" | "ui.at" | "ui.project" | "ui.window" | "ui.screenshot" | "ui.cancel") {
         return Verdict::Run;
     }
-    if always(command) {
+    if always(command) || pcbcraft_engine::headless_only(command) {
         return Verdict::Run;
     }
     match mode {
@@ -147,7 +148,10 @@ pub(crate) fn gate(mode: Mode, method: &str, command: Option<&str>, always: impl
 
 /// Commands that touch files, replace the project or close a window: they ask even under Edits.
 fn asks_under_edits(command: &str) -> bool {
-    command.starts_with("file.") || command.starts_with("ui.") || matches!(command, "project.new" | "window.close" | "arrangement.delete")
+    command.starts_with("file.")
+        || command.starts_with("ui.")
+        || pcbcraft_engine::replaces_project(command)
+        || matches!(command, "window.close" | "arrangement.delete")
 }
 
 /// The chat: its backend, conversation, the agent's own options and pending approvals.
@@ -347,7 +351,7 @@ impl Chat {
     /// Clear the conversation; a connected agent starts a fresh session.
     pub(super) fn new_conversation(&mut self) {
         self.items.clear();
-        self.close_turn();
+        self.close_turn("A new chat started.");
         self.deny_all("A new chat started.");
         if let Some(backend) = self.backend.as_mut() {
             backend.new_session();
@@ -372,7 +376,7 @@ impl Chat {
     /// Stop the message being answered. Held tool calls are denied with it, and calls still on
     /// their way are refused when they arrive (see [`Self::turn_open`]).
     pub(super) fn stop(&mut self) {
-        self.close_turn();
+        self.close_turn("Stopped.");
         if let Some(backend) = self.backend.as_mut() {
             backend.cancel();
         }
@@ -409,11 +413,21 @@ impl Chat {
         self.control.as_ref().map(|control| control.automation_owner(true, generation))
     }
 
-    /// End the turn and revoke every request that arrived in it, wherever it is on its way.
-    fn close_turn(&mut self) {
+    /// End the turn and revoke queued or held tool requests. Agent-owned permission questions
+    /// are separate; explicit Stop and New Chat still dismiss those through `deny_all`.
+    fn close_turn(&mut self, reason: &str) {
         self.turn_open = false;
         if let Some(control) = &self.control {
             control.next_generation();
+        }
+        let mut pending = std::mem::take(&mut self.approvals);
+        for approval in pending.drain(..) {
+            match approval.source {
+                Source::Tool { request, .. } => {
+                    request.answer(Err(pcbcraft_mcp::Failure::new(pcbcraft_engine::error_codes::ErrorCode::Cancelled, reason)));
+                }
+                Source::Agent { .. } => self.approvals.push(approval),
+            }
         }
     }
 
@@ -565,7 +579,7 @@ impl Chat {
                 }
             }
             Event::AuthRequired { methods } => {
-                self.close_turn();
+                self.close_turn("The chat needs sign-in.");
                 self.state = State::SignIn(methods);
             }
             Event::AuthStatus(status) => self.push(Item::Notice(status)),
@@ -589,7 +603,7 @@ impl Chat {
                 if !reason.is_empty() && reason != "end_turn" {
                     self.push(Item::Notice(format!("Stopped: {reason}")));
                 }
-                self.close_turn();
+                self.close_turn("The chat turn ended.");
                 if self.state == State::Running {
                     self.state = State::Ready;
                 }
@@ -692,11 +706,11 @@ impl Chat {
 /// reads it with `--token-file`, so the credential never goes in the agent's session, arguments
 /// or environment. Only the user may read it: on Unix the folder is `0700` and the file `0600`;
 /// on Windows the file's inherited permissions are replaced by one entry for the user
-/// ([`restrict_to_user`]) while it is still empty, since the temporary folder may be shared.
+/// ([`crate::live_control::restrict_to_user`]) while it is still empty, since the temporary folder may be shared.
 /// Dropping the folder removes both.
 fn write_token_file(port: u16, secret: &str) -> std::io::Result<(tempfile::TempDir, std::path::PathBuf)> {
     #[cfg(windows)]
-    let restrict = restrict_to_user;
+    let restrict = crate::live_control::restrict_to_user;
     #[cfg(not(windows))]
     let restrict = |_: &std::path::Path| Ok(());
     write_token_file_with(port, secret, restrict)
@@ -730,47 +744,6 @@ fn write_token_file_with(
     file.write_all(b"\n")?;
     file.sync_all()?;
     Ok((dir, path))
-}
-
-/// How long `icacls` may take. It finishes at once, but on some computers security software
-/// leaves the new process suspended, and waiting without a limit would freeze the window.
-#[cfg(windows)]
-const ICACLS_LIMIT: Duration = Duration::from_secs(5);
-
-/// Windows: drop the file's inherited entries and grant only the current user full access, with
-/// the system's own `icacls` (by full path, so nothing on PATH stands in for it). As SolidCraft's
-/// token file does, but failing closed: an `icacls` that fails or doesn't finish in time leaves
-/// no token, since nothing is known about who else may read the temporary folder.
-#[cfg(windows)]
-fn restrict_to_user(path: &std::path::Path) -> std::io::Result<()> {
-    use std::{io::Error, os::windows::process::CommandExt};
-    let user = std::env::var("USERNAME").map_err(|_| Error::other("USERNAME is not set"))?;
-    let who = match std::env::var("USERDOMAIN").ok().filter(|domain| !domain.is_empty()) {
-        Some(domain) => format!("{domain}\\{user}"),
-        None => user,
-    };
-    let system = std::env::var_os("SystemRoot").ok_or_else(|| Error::other("SystemRoot is not set"))?;
-    let icacls = std::path::Path::new(&system).join("System32").join("icacls.exe");
-    let mut child = std::process::Command::new(icacls)
-        .arg(path)
-        .args(["/inheritance:r", "/grant:r", &format!("{who}:F")])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(0x0800_0000)
-        .spawn()?;
-    let start = std::time::Instant::now();
-    loop {
-        match child.try_wait()? {
-            Some(status) if status.success() => return Ok(()),
-            Some(_) => return Err(Error::other(format!("icacls could not restrict {}", path.display()))),
-            None if start.elapsed() >= ICACLS_LIMIT => {
-                let _ = child.kill();
-                return Err(Error::new(std::io::ErrorKind::TimedOut, "icacls did not finish in time"));
-            }
-            None => std::thread::sleep(Duration::from_millis(20)),
-        }
-    }
 }
 
 /// Remove the agent's working folder `dir` and anything the agent left in it. The agent and the
@@ -822,6 +795,21 @@ fn cli_path() -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A normal turn end clears held tool requests without dismissing the agent's own questions.
+    #[test]
+    fn ended_turn_releases_held_tool_requests() {
+        let mut chat = Chat::default();
+        chat.turn_open = true;
+        let (request, reply) = crate::live_control::Request::local(serde_json::Value::Null, Instant::now() + APPROVAL_WAIT, 0);
+        chat.hold(request, pcbcraft_engine::SET_BOARD_SETUP.into(), String::new());
+        chat.event(Event::TurnEnded { reason: "end_turn".into() }, Mode::Ask, true);
+        assert!(!chat.turn_open());
+        assert!(chat.approvals.is_empty());
+        let answer = reply.try_recv().unwrap();
+        assert_eq!(answer["code"], "cancelled");
+        assert_eq!(answer["error"], "The chat turn ended.");
+    }
 
     /// Windows: open `path` so nobody can delete it, as a process running in the folder holds it.
     #[cfg(windows)]
@@ -896,8 +884,12 @@ mod tests {
             assert_eq!(run(Mode::All, command), Verdict::Run, "{command}");
         }
         assert_eq!(gate(Mode::Ask, "engine.execute", Some("file.save"), |command| command == "file.save"), Verdict::Run);
-        for command in ["ui.inspect", "ui.handles", "ui.at", "ui.project", "ui.window", "ui.cancel"] {
+        for command in ["ui.inspect", "ui.handles", "ui.at", "ui.project", "ui.window", "ui.screenshot", "ui.cancel"] {
             assert_eq!(run(Mode::Ask, command), Verdict::Run);
+        }
+        // The editor refuses a headless-only command at once; asking first would be for nothing.
+        for mode in [Mode::Ask, Mode::Edits] {
+            assert_eq!(run(mode, pcbcraft_engine::kicad_import::IMPORT), Verdict::Run);
         }
     }
 
@@ -954,6 +946,19 @@ mod tests {
         listed.sort_unstable();
         served.sort_unstable();
         assert_eq!(listed, served);
+    }
+
+    /// The assistant note points to the workflow guide the MCP server lists as a resource.
+    #[test]
+    fn the_assistant_note_points_to_the_served_workflow_guide() {
+        let mut server = pcbcraft_mcp::Server::new(Box::new(pcbcraft_mcp::Headless::default()));
+        let listed = server.handle(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "resources/list"})).unwrap_or_default();
+        let guide = listed["result"]["resources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|r| r["uri"].as_str().filter(|uri| uri.starts_with("pcbcraft://guides/")));
+        assert!(guide.is_some_and(|uri| acp::SYSTEM_NOTE.contains(uri)), "{listed}");
     }
 
     /// The token file holds the secret, is the user's alone and goes when its folder is dropped.

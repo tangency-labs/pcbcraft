@@ -1,6 +1,9 @@
 //! Transactional continuation evidence comes from frozen before/after graphs, never saved members.
 
-use super::{Anchor, Appearance, Lineage, MAX_RECORDS, Record, Registry, Retirement, Scope, State, graph::Graph};
+use super::{
+    Anchor, AnchorKind, Appearance, Lineage, MAX_RECORDS, Pair, PairState, Record, Registry, Retirement, Scope, State,
+    graph::{Graph, Network},
+};
 use crate::{CommandError, Project, Terminal, WireEndpoint, board::update::SourceCapture};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -35,7 +38,7 @@ fn source_capture(capture: &mut Option<SourceCapture>, before: &Project) -> Resu
 
 /// Current instance storage follows a first-board scope transfer; lineage keeps its captured owner.
 pub(super) fn requalify(records: &mut Registry, scope: Scope) {
-    for record in &mut records.records {
+    for record in Arc::make_mut(&mut records.records) {
         if !matches!(record.state, State::Active {}) {
             continue;
         }
@@ -47,15 +50,130 @@ pub(super) fn requalify(records: &mut Registry, scope: Scope) {
 }
 
 /// Choose only unique persisted anchor evidence, never largest membership or traversal order.
-fn continuation(record: &Record, targets: &[usize], after: &Graph) -> Option<usize> {
+fn continuation(record: &Record, targets: &[usize], after: &Graph, relocated: &BTreeMap<Anchor, Anchor>) -> Option<usize> {
     if targets.len() == 1 {
         return targets.first().copied();
     }
-    if let Some(index) = after.network(&record.primary).filter(|index| targets.contains(index)) {
+    let lookup = |anchor: &Anchor| after.network(anchor).or_else(|| relocated.get(anchor).and_then(|mapped| after.network(mapped)));
+    if let Some(index) = lookup(&record.primary).filter(|index| targets.contains(index)) {
         return Some(index);
     }
-    let fallbacks: BTreeSet<_> = record.fallbacks.iter().filter_map(|a| after.network(a)).filter(|index| targets.contains(index)).collect();
+    let fallbacks: BTreeSet<_> = record.fallbacks.iter().filter_map(lookup).filter(|index| targets.contains(index)).collect();
     if fallbacks.len() == 1 { fallbacks.first().copied() } else { None }
+}
+
+/// Report whether a derived network carries an authored name or explicit non-terminal anchor
+/// (label or hierarchical port), separating named rails and labelled nets from anonymous
+/// pin-only networks. Canonical anchor ordering puts labels and ports before terminals, so
+/// inspecting the first anchor is constant-time.
+fn is_named_network(network: &Network) -> bool {
+    !network.names.is_empty() || network.anchors.first().is_some_and(|anchor| anchor.kind != AnchorKind::Terminal)
+}
+
+/// Collect persistent net IDs referenced by differential pairs, unresolved ambiguity choices,
+/// authored working-voltage references (on nets or net classes) or board objects in `before`, so
+/// an unnamed network carrying such references is never treated as a disposable anonymous network
+/// during merge reconciliation.
+fn collect_referenced_ids(before: &Project, registry: &Registry, old_scope: Scope) -> BTreeSet<Uuid> {
+    let mut ids = BTreeSet::new();
+    for pair in registry.pairs.iter() {
+        ids.insert(pair.positive);
+        ids.insert(pair.negative);
+    }
+    for record in registry.records.iter() {
+        if let State::Ambiguous { branches, .. } = &record.state {
+            ids.extend(branches.iter().copied());
+        }
+        if let Some(net) = record.authored_intent.referenced_net() {
+            ids.insert(net);
+        }
+    }
+    for class in &before.net_classes.definitions {
+        if let Some(net) = class.authored_intent.referenced_net() {
+            ids.insert(net);
+        }
+    }
+    for zone in &before.board.zones {
+        ids.insert(zone.net);
+    }
+    for via in &before.board.vias {
+        if let Some(address) = &via.net_assignment
+            && address.project == before.id
+            && address.scope == old_scope
+        {
+            ids.insert(address.net);
+        }
+    }
+    for group in before.board.matching_groups.iter() {
+        for member in &group.members {
+            let crate::board::matching_groups::Member::Net { net } = member;
+            ids.insert(*net);
+        }
+    }
+    ids
+}
+
+/// Shared read-only inputs for deciding whether a reconciled network retains an existing source ID.
+struct RetainContext<'a> {
+    old: &'a Graph,
+    targets: &'a [Vec<usize>],
+    by_source: &'a BTreeMap<usize, Record>,
+    chosen: &'a BTreeMap<Uuid, Option<usize>>,
+    before: &'a Project,
+    registry: &'a Registry,
+    old_scope: Scope,
+    referenced_ids: Option<BTreeSet<Uuid>>,
+}
+
+impl<'a> RetainContext<'a> {
+    /// Choose the surviving source identity for `after_index`, or `None` when the network must
+    /// receive a fresh identity.
+    ///
+    /// A single parent retains its ID whenever `chosen` selects `after_index` as its continuation.
+    /// When multiple parents join, an existing named net still retains its ID if it is the sole
+    /// named parent, `chosen` selects `after_index` as its continuation, and every other parent is
+    /// a wholly absorbed unnamed network (not split into another result) without authored net
+    /// intent, class bindings, appearance overrides or external references (pairs, ambiguity
+    /// branches, working-voltage references, zones, explicit vias or matching groups). Joins
+    /// between two named nets, two unnamed nets, any splitting unnamed parent, or any unnamed net with
+    /// authored state or external references remain real merges and receive a fresh ID with
+    /// lineage to all sources.
+    fn source(&mut self, after_index: usize, parents: &[usize]) -> Option<&'a Record> {
+        if let &[source] = parents {
+            return self.by_source.get(&source).filter(|record| self.chosen.get(&record.id) == Some(&Some(after_index)));
+        }
+        if parents.len() < 2 {
+            return None;
+        }
+        let mut named_parent = None;
+        for &source in parents {
+            if is_named_network(&self.old.networks[source]) {
+                if named_parent.is_some() {
+                    return None;
+                }
+                named_parent = Some(source);
+            }
+        }
+        let named_source = named_parent?;
+        let candidate = self.by_source.get(&named_source).filter(|record| self.chosen.get(&record.id) == Some(&Some(after_index)))?;
+        for &source in parents {
+            if source == named_source {
+                continue;
+            }
+            if self.targets[source].len() > 1 {
+                return None;
+            }
+            let Some(other) = self.by_source.get(&source) else { continue };
+            if !other.class_bindings.is_empty() || !other.authored_intent.is_empty() || other.appearance.is_some() {
+                return None;
+            }
+            let referenced = self.referenced_ids.get_or_insert_with(|| collect_referenced_ids(self.before, self.registry, self.old_scope));
+            if referenced.contains(&other.id) {
+                return None;
+            }
+        }
+        Some(candidate)
+    }
 }
 
 /// Keep deterministic unique references without storing any endpoint membership on a record.
@@ -92,7 +210,8 @@ fn source_anchor(anchor: &Anchor, scope: Scope) -> Anchor {
 fn adopt_numbers(registry: &mut Registry, graph: &Graph, plan: &super::numbering::Plan) -> Result<(), CommandError> {
     let mut ids = registry.reserved_ids();
     let mut last = plan.records.values().copied().chain(plan.networks.iter().flatten().copied()).max().unwrap_or(0);
-    for record in &mut registry.records {
+    let records = Arc::make_mut(&mut registry.records);
+    for record in records.iter_mut() {
         if record.generated_number.is_none() {
             record.generated_number =
                 Some(match plan.records.get(&record.id).copied().or_else(|| graph.network(&record.primary).and_then(|index| plan.networks[index])) {
@@ -101,21 +220,88 @@ fn adopt_numbers(registry: &mut Registry, graph: &Graph, plan: &super::numbering
                 });
         }
     }
-    let existing: BTreeSet<_> = registry
-        .records
-        .iter()
-        .filter(|record| matches!(record.state, State::Active {}))
-        .filter_map(|record| graph.network(&record.primary))
-        .collect();
+    let existing: BTreeSet<_> =
+        records.iter().filter(|record| matches!(record.state, State::Active {})).filter_map(|record| graph.network(&record.primary)).collect();
     for (index, network) in graph.networks.iter().enumerate().filter(|(_, network)| network.meaningful()) {
         if !existing.contains(&index) {
-            let mut record = network.record(allocate(registry.records.len(), &mut ids)?, None).map_err(CommandError::InvalidParams)?;
+            let mut record = network.record(allocate(records.len(), &mut ids)?, None).map_err(CommandError::InvalidParams)?;
             record.generated_number = plan.networks[index];
-            registry.records.push(record);
+            records.push(record);
         }
     }
-    registry.records.sort_by_key(|record| record.id);
+    records.sort_by_key(|record| record.id);
     Ok(())
+}
+
+/// Compare logical endpoint membership (terminals and ports) without allocating.
+fn endpoints_changed(before: &Network, after: &Network) -> bool {
+    before.anchors.iter().filter(|a| a.kind != AnchorKind::Label).ne(after.anchors.iter().filter(|a| a.kind != AnchorKind::Label))
+}
+
+/// Explain why a topology change invalidated one pair member, or return `None` when its
+/// active identity and endpoint membership survived intact.
+fn member_invalidation_reason(
+    member: Uuid,
+    result: &BTreeMap<Uuid, Record>,
+    old: &Graph,
+    after: &Graph,
+    old_index_by_id: &BTreeMap<Uuid, usize>,
+    after_index_by_id: &BTreeMap<Uuid, usize>,
+    targets: &[Vec<usize>],
+) -> Option<&'static str> {
+    match result.get(&member).map(|record| &record.state) {
+        Some(State::Active {}) => {
+            if let (Some(&old_index), Some(&after_index)) = (old_index_by_id.get(&member), after_index_by_id.get(&member)) {
+                if targets[old_index].len() > 1 {
+                    return Some("Member net split; review endpoints.");
+                }
+                if endpoints_changed(&old.networks[old_index], &after.networks[after_index]) {
+                    return Some("Member net endpoints changed; review endpoints.");
+                }
+            }
+            None
+        }
+        Some(State::Retired { reason: Retirement::Removed, .. }) => Some("Member net retired; review endpoints."),
+        Some(State::Retired { reason: Retirement::Merged, .. }) => Some("Member net merged; review endpoints."),
+        Some(State::Retired { reason: Retirement::Resolution, .. }) => Some("Member net resolved to another net; review endpoints."),
+        Some(State::Ambiguous { .. }) => Some("Member net split ambiguously; review endpoints."),
+        None => Some("Member net is no longer active; review endpoints."),
+    }
+}
+
+/// Keep original pair and member UUIDs across topology changes, surfacing `NeedsReview`
+/// whenever a member ceases to be active or its endpoint membership changes.
+fn reconcile_pairs(
+    pairs: Arc<Vec<Arc<Pair>>>,
+    result: &BTreeMap<Uuid, Record>,
+    by_source: &BTreeMap<usize, Record>,
+    assigned: &[Option<Uuid>],
+    old: &Graph,
+    after: &Graph,
+    targets: &[Vec<usize>],
+) -> Arc<Vec<Arc<Pair>>> {
+    if pairs.is_empty() {
+        return pairs;
+    }
+    let old_index_by_id: BTreeMap<_, _> = by_source.iter().map(|(&index, record)| (record.id, index)).collect();
+    let after_index_by_id: BTreeMap<_, _> = assigned.iter().enumerate().filter_map(|(index, id)| id.map(|id| (id, index))).collect();
+    let mut changed = false;
+    let updated: Vec<Arc<Pair>> = pairs
+        .iter()
+        .map(|pair| {
+            let reason = member_invalidation_reason(pair.positive, result, old, after, &old_index_by_id, &after_index_by_id, targets)
+                .or_else(|| member_invalidation_reason(pair.negative, result, old, after, &old_index_by_id, &after_index_by_id, targets));
+            if let Some(reason) = reason {
+                let next_state = PairState::NeedsReview { reason: reason.into() };
+                if pair.state != next_state {
+                    changed = true;
+                    return Arc::new(Pair { state: next_state, ..(**pair).clone() });
+                }
+            }
+            pair.clone()
+        })
+        .collect();
+    if changed { Arc::new(updated) } else { pairs }
 }
 
 impl Project {
@@ -166,7 +352,7 @@ impl Project {
         if old.networks.iter().enumerate().any(|(index, network)| network.meaningful() && !numbered.contains(&index)) {
             return Err(CommandError::InvalidParams("Package completion requires persisted net identities and numbers.".into()));
         }
-        for record in &mut registry.records {
+        for record in Arc::make_mut(&mut registry.records) {
             if matches!(record.state, State::Active {}) {
                 record.primary = (*anchors.get(&record.primary).ok_or_else(changed)?).clone();
                 let mut seen = BTreeSet::from([record.primary.clone()]);
@@ -190,13 +376,41 @@ impl Project {
     /// by class and origin. Inherited classes must exist in the catalog, and meaningful splits
     /// require every inherited property to be shareable. Missing classes, unsupported split
     /// inheritance or a union above `MAX_BINDINGS` refuse the edit before session publication.
-    /// Stored pair members and review intent are preserved, not retargeted or evaluated here.
+    /// Stored pair and member identities are preserved; active pairs whose member retires,
+    /// merges, splits or changes endpoint membership are flagged `NeedsReview`.
     /// An explicit pair edit combined with a topology change is refused rather than discarded.
     /// Newly adopted registries and changed registries on unchanged topology also validate,
     /// even when they contain pairs but no net records. Rebuilt successors carry forward the
     /// effective appearance of their contributing sources; conflicting overrides resolve to the
     /// lowest source UUID (see [`inherited_appearance`]).
+    ///
+    /// Wholly joining one or more anonymous, unauthored networks (not split across multiple
+    /// results, and with no authored name, class bindings, authored intent, appearance override or
+    /// external pair/ambiguity/voltage/board references) into a single named net whose chosen
+    /// continuation is the resulting network retains that named net's persistent ID and retires
+    /// the absorbed anonymous records as merged into it.
+    ///
+    /// Board zones and explicit via assignments on an identity this edit retires with a unique
+    /// active successor (a merge or an explicit ambiguity resolution) follow that successor in
+    /// the same transaction; ambiguous and removed identities keep their references for review.
     pub(crate) fn reconcile_nets(&mut self, before: Option<&Project>) -> Result<(), CommandError> {
+        self.reconcile_nets_with_anchors(before, &BTreeMap::new())
+    }
+
+    /// Reconcile nets while following explicit old-to-new anchor relocations (for example a
+    /// surviving net label whose occurrence changed when its child sheet merged into its parent).
+    pub(crate) fn reconcile_nets_with_anchors(&mut self, before: Option<&Project>, relocated: &BTreeMap<Anchor, Anchor>) -> Result<(), CommandError> {
+        self.reconcile_registry(before, relocated)?;
+        if let Some(before) = before.filter(|before| before.same_document(self))
+            && !Arc::ptr_eq(&before.net_registry, &self.net_registry)
+        {
+            self.follow_retired_nets(&before.net_registry);
+        }
+        Ok(())
+    }
+
+    /// Reconcile the registry itself; see [`Self::reconcile_nets`] for the contract.
+    fn reconcile_registry(&mut self, before: Option<&Project>, relocated: &BTreeMap<Anchor, Anchor>) -> Result<(), CommandError> {
         let Some(before) = before.filter(|before| before.same_document(self)) else {
             return self.net_registry.validate(self).map_err(CommandError::InvalidParams);
         };
@@ -208,9 +422,19 @@ impl Project {
             && Arc::ptr_eq(&before.components, &self.components)
             && Arc::ptr_eq(&before.net_registry, &self.net_registry)
         {
-            return Ok(());
+            if self.net_registry.records.is_empty() || self.net_registry.has_records_proof(self) {
+                return Ok(());
+            }
+            if before.net_registry.has_records_proof(before) && !Arc::ptr_eq(&before.net_classes, &self.net_classes) {
+                return self.net_registry.revalidate_class_bindings(self).map_err(CommandError::InvalidParams);
+            }
+            return self.net_registry.validate(self).map_err(CommandError::InvalidParams);
         }
+        #[cfg(test)]
+        crate::annotation::tests::count_work(|work| work.reconcile_graphs += 1);
         let mut old = Graph::build(before).map_err(CommandError::InvalidParams)?;
+        #[cfg(test)]
+        crate::annotation::tests::count_work(|work| work.reconcile_graphs += 1);
         let after = Graph::build(self).map_err(CommandError::InvalidParams)?;
         let mut registry = (*before.net_registry).clone();
         if old_scope != scope {
@@ -243,12 +467,24 @@ impl Project {
         let plan = super::numbering::plan(&registry, &old.networks).map_err(CommandError::InvalidParams)?;
         adopt_numbers(&mut registry, &old, &plan)?;
         let mut by_source = BTreeMap::<usize, Record>::new();
-        for record in &registry.records {
+        for record in registry.records.as_slice() {
             if matches!(record.state, State::Active {}) {
                 let index = old.network(&record.primary).ok_or_else(|| CommandError::InvalidParams("Missing source net primary.".into()))?;
                 by_source.insert(index, record.clone());
             }
         }
+        let mut relocated_storage = None;
+        let relocated = if old_scope != scope && !relocated.is_empty() {
+            relocated_storage.insert(
+                relocated
+                    .iter()
+                    .map(|(old_anchor, new_anchor)| (Anchor { scope, ..old_anchor.clone() }, Anchor { scope, ..new_anchor.clone() }))
+                    .collect::<BTreeMap<_, _>>(),
+            )
+        } else {
+            relocated
+        };
+        let lookup = |anchor: &Anchor| after.network(anchor).or_else(|| relocated.get(anchor).and_then(|mapped| after.network(mapped)));
         let targets: Vec<Vec<usize>> = old
             .networks
             .iter()
@@ -256,14 +492,7 @@ impl Project {
                 if !network.meaningful() {
                     return Vec::new();
                 }
-                network
-                    .anchors
-                    .iter()
-                    .filter_map(|a| after.network(a))
-                    .filter(|i| after.networks[*i].meaningful())
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect()
+                network.anchors.iter().filter_map(lookup).filter(|i| after.networks[*i].meaningful()).collect::<BTreeSet<_>>().into_iter().collect()
             })
             .collect();
         let mut sources = vec![Vec::new(); after.networks.len()];
@@ -272,22 +501,28 @@ impl Project {
                 sources[*branch].push(index);
             }
         }
-        let chosen: BTreeMap<_, _> = by_source.iter().map(|(index, r)| (r.id, continuation(r, &targets[*index], &after))).collect();
+        let chosen: BTreeMap<_, _> = by_source.iter().map(|(index, r)| (r.id, continuation(r, &targets[*index], &after, relocated))).collect();
         let mut result: BTreeMap<_, _> = registry.records.iter().map(|r| (r.id, r.clone())).collect();
         let mut ids = registry.reserved_ids();
         let mut assigned = vec![None; after.networks.len()];
         let mut capture = None;
         let mut last_number = registry.records.iter().filter_map(|record| record.generated_number).max().unwrap_or(0);
+        let mut retain = RetainContext {
+            old: &old,
+            targets: &targets,
+            by_source: &by_source,
+            chosen: &chosen,
+            before,
+            registry: &registry,
+            old_scope,
+            referenced_ids: None,
+        };
         for (index, network) in after.networks.iter().enumerate().filter(|(_, n)| n.meaningful()) {
             let parents = &sources[index];
             let persistent = parents.iter().any(|source| by_source.contains_key(source));
-            let retained = if parents.len() == 1 {
-                parents.first().and_then(|source| by_source.get(source)).filter(|r| chosen.get(&r.id) == Some(&Some(index)))
-            } else {
-                None
-            };
+            let retained = retain.source(index, parents);
             let mut record = if let Some(retained) = retained {
-                network.retained(retained).map_err(CommandError::InvalidParams)?
+                network.retained_with_anchors(retained, relocated).map_err(CommandError::InvalidParams)?
             } else {
                 let mut record = network.record(allocate(result.len(), &mut ids)?, None).map_err(CommandError::InvalidParams)?;
                 record.generated_number = Some(super::numbering::allocate(&mut last_number).map_err(CommandError::InvalidParams)?);
@@ -353,7 +588,7 @@ impl Project {
         }
         // Existing unresolved decisions survive later graph edits with current result references.
         // No surviving candidate means retirement; choosing among survivors remains explicit.
-        for record in &registry.records {
+        for record in registry.records.as_slice() {
             if let State::Ambiguous { snapshot, branches } = &record.state {
                 let branches = unique(branches.iter().flat_map(|id| continuations.get(id).into_iter().flatten().copied()));
                 let mut next = record.clone();
@@ -365,8 +600,14 @@ impl Project {
                 result.insert(record.id, next);
             }
         }
-        let next = Registry { records: result.into_values().collect(), pairs: registry.pairs };
+        let pairs = reconcile_pairs(registry.pairs, &result, &by_source, &assigned, &old, &after, &targets);
+        let next = Registry { records: Arc::new(result.into_values().collect()), pairs };
         if next == *self.net_registry {
+            if !next.records.is_empty() {
+                // Geometry can change while every authored identity survives. Reuse the
+                // already constructed graph to prove the new immutable inputs at publication.
+                self.net_registry.validate_records_against(self, &after).map_err(CommandError::InvalidParams)?;
+            }
             return Ok(());
         }
         self.net_registry = Arc::new(next);

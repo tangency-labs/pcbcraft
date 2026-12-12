@@ -23,8 +23,8 @@ mod tests;
 /// Read-only command returning the pre-route check catalogue report without editing the board.
 pub const PREROUTE_CHECK: &str = "pcb.preroute_check";
 
-/// Checks in the OP-5237 catalogue currently blocked on unlanded per-layer width limits (`rules-09`).
-pub const BLOCKED_CHECKS: &[&str] = &["net.width_exceeds_layer_max (blocked on unlanded rules-09 per-layer maximum width)"];
+/// Checks in the pre-route catalogue that require unlanded rule-model extensions.
+pub const BLOCKED_CHECKS: &[&str] = &["net.width_exceeds_layer_max (per-layer maximum track width rules are not yet supported)"];
 
 /// Finding severity reported by `pcb.preroute_check`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -142,7 +142,10 @@ fn collect_checked_pads(view: BoardView<'_>) -> Result<Vec<CheckedPad>, CommandE
     for footprint in view.footprints() {
         for pad in footprint.pads {
             // Unconfigured boards have no physical layer UUIDs to compare.
-            let (Some(corners), Some(CopperLayers::Resolved { layers, .. })) = (pad.copper, pad.copper_layers) else {
+            let Some(contour) = pad.copper_contour() else {
+                continue;
+            };
+            let Some(CopperLayers::Resolved { layers, .. }) = pad.copper_layers else {
                 continue;
             };
             if layers.is_empty() {
@@ -161,7 +164,6 @@ fn collect_checked_pads(view: BoardView<'_>) -> Result<Vec<CheckedPad>, CommandE
                 }
                 None => (effective.values.preferred_track_width_nm, effective.values.clearance_nm),
             };
-            let contour = Contour::pad(pad.center, corners, pad.shape, pad.corner_radius_nm, pad.size_nm);
             let bounds = contour.bounds();
             pads.push(CheckedPad {
                 object_id: format!("{}:{}", footprint.id, pad.number),

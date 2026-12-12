@@ -7,7 +7,8 @@
 - [Read-only headless MCP sessions](../mcp.md) and the headless command catalog with a command API
   version and a catalog revision in discovery, and a published error code on failed project commands
   and live requests.
-- The desktop live connection runs every project command with shared undo, plus window commands for
+- The desktop live connection runs every project command except headless-only ones (the KiCad
+  import) with shared undo, plus window commands for
   schematic and PCB views, workspaces, footprint selection, named arrangements under File → Layouts,
   windows, panels, preferences, Home, in-place Save, Save As/Open to an explicit path without the
   picker, and `inspect_editor` with file location and job results.
@@ -27,10 +28,12 @@
 
 ## Implementation notes
 
-The engine's [object-query parser](../design/object-queries.md) provides bounded boolean
-syntax, text selectors and exact numeric property comparisons with byte-offset
-diagnostics. It is a Rust API only; query evaluation, object selection, paging,
-area predicates and search UI are not implemented by this parser.
+The engine's [object-query API](../design/object-queries.md) provides bounded boolean
+syntax and read-only filtering of straight tracks, circular arcs and through vias
+by kind, layer, or net on an explicitly addressed board snapshot. Parsing also
+accepts other selectors and exact numeric property comparisons; this evaluator
+does not apply them. The Rust API does not expose object selection, paging, area
+predicates or search UI.
 
 Native live MCP also provides [named UI targets and queued input](../automation/ui-automation.md)
 for demonstrations and interaction automation. Common chrome adapters and project
@@ -38,7 +41,10 @@ canvases publish targets; specialized widgets may still require coordinates.
 `ui.project` turns a model point in a schematic, PCB or definition view into
 window coordinates for a click. `ui.resize` requests a reproducible native window
 size before a recording, and `ui.window` reports the measured result.
+`ui.screenshot` returns a size-bounded PNG of the main editor window, or one view
+cropped from it, as MCP image content with the view's model-to-pixel mapping;
+rendering without the editor window remains open ([#638](https://github.com/tangency-labs/pcbcraft/issues/638)).
 Pointer, key, text and scroll operations use normal UI handling and report
 completion or cancellation through a bounded ticket. Input supports the original
-native window and its split panes; detached windows currently support lookup
-only. This does not record video.
+native window, its split panes and detached editor windows. This does not record
+video.

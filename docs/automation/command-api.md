@@ -2,28 +2,110 @@
 
 ## Command API version
 
-`list_commands` keeps returning the command array as its first text part. A
-second text part, also given as the result's `structuredContent`, reads
-`{"command_api_version": 1, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`.
+`list_commands` returns full command descriptors, including titles, summaries
+and parameter schemas, as its first text part. Use `detail: false` for a
+compact list. Without `filter`, the compact list, together with the metadata
+part, stays within 40,000 characters however large the catalog grows. That
+leaves room for the JSON escaping of the reply under the 50,000 characters
+beyond which some clients move a tool result to a file the agent cannot open
+(#636). It lists commands
+by static usage rank in three tiers:
+
+1. the most used commands, with their IDs, opening summary sentences and window
+   scopes; tier 1 is guaranteed half of the characters left for the list;
+2. less common commands, with their IDs and titles (and window scopes);
+3. every other command, folded into one line per namespace, such as
+   `{"namespace": "pcb", "more": 12, "summary": "12 more pcb commands: use search"}`.
+   Should those lines not fit, or crowd top commands out of tier 1, they fold
+   into one `{"more": N, "summary": "N more commands: use search"}` line.
+
+Folded lines carry no `id`. Searching with `filter` (a command's ID, or for
+example `"pcb."` for a namespace) finds every command, folded ones included,
+and `describe_commands` describes them. While the whole catalog fits, every
+command is listed as in tier 1, most used first. The ranks are a static table,
+`SEEDED_USAGE_ORDER` in `crates/engine/src/command_rank.rs`, hand-seeded around
+common schematic and board workflows and meant to be tuned from recorded
+command usage (`usage_order_from_counts`); they sit beside the catalog, so
+descriptors, their contracts, `catalog_revision` and `command_api_version` do
+not change with them. With `filter`, every compact match carries its ID,
+opening summary sentence and window scope. Passing a `filter` that is non-empty after trimming runs the
+shared ranked keyword and EDA-synonym search across command IDs, titles and
+summaries and returns the matches in ranked order in both modes. With `detail`
+true or omitted, a filtered search returns full summaries and parameter schemas
+for at most the top 5 matches and compact descriptors without a parameter
+schema for any further matches, so a caller can invoke one of the top 5 in one
+round trip but needs `describe_command` for a later match's parameter schema
+before invoking it. With `detail: false` every match is compact. A whitespace-only `filter` counts as
+absent: the unfiltered catalog comes back, honoring `detail` (full
+descriptors by default, the three-tier compact list with `detail: false`),
+without the top-5 cap.
+In a headless session, a command its scope refuses also carries
+`"allowed": false`, and `allowed_only: true` leaves those commands out (before
+applying the top-5 detail cap on filtered searches); see
+[read-only sessions](headless-mcp.md).
+The built-in Assistant requests the compact list to stay within its tool
+output limit and uses `describe_commands` in small batches (around 8–10
+commands, or fewer for large schemas; the tool itself accepts up to 64 IDs in
+one round trip) when inspecting multiple commands, or `describe_command` for an
+individual command's full descriptor. Builds from before the `detail` option was added reject that
+argument, so omit it when requesting full descriptors from those builds. A
+second text part reads
+`{"command_api_version": 3, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`,
+plus `scope` in a headless session. The result's `structuredContent` holds the
+same fields and the listed commands under `commands`, so a client that reads
+only `structuredContent` gets the same list as the first text part. Both lists
+honor `filter`, `allowed_only` and `detail` (the compact list ranks and folds
+only the commands left after `allowed_only`). The
+`catalog_revision` covers the unfiltered catalog. `describe_commands` uses the same two-part text and
+`structuredContent` envelope: `commands` holds the requested descriptors in
+order, with the same `"allowed": false` marks when out of scope, and per-entry
+`{"id", "error"}` objects for unknown, headless-only or live-only IDs without
+failing unrelated valid entries. A headless `describe_command`
+likewise returns `{"command": <descriptor>, "scope": "edit"}` as
+`structuredContent`; its first text part is the descriptor and its second
+`{"scope": "edit"}`. A live editor's `describe_command` returns the descriptor
+as text only.
 These are three separate things:
 
 - `command_api_version` is one number for the whole public command contract,
   `COMMAND_API_VERSION` in `crates/engine/src/command_api.rs`. It rises only
   when a published change breaks existing callers, by an explicit decision, and
-  never falls. There is no version per command.
+  never falls. Version 2 raised the version for the semantic changes to
+  `annotate.preview` (Browser page order, 1.27 mm grid-band sorting, lowest-unit-ID
+  multi-unit representative selection) and `annotate.apply` (preserving internal
+  reference numbers when writing display names). Version 3 raised it for the
+  copper-zone layer selectors described [below](#version-3). There is no version per command.
 - `catalog_revision` is the SHA-256 of every command this session describes,
   sorted by id, with object keys sorted and titles, summaries and descriptions
   included. It changes whenever a command is added or removed or a description
   changes, so a client can drop cached discovery data; a new revision alone
   does not mean existing callers are incompatible. It covers the whole catalog
-  whatever `filter` keeps. A live editor (project, window and `ui.` commands)
-  and a headless session (project commands) describe different catalogs, and
-  builds differ, so each reports its own revision; it is computed when asked,
-  not stored.
+  of full descriptors regardless of `filter` or `detail`. A live editor
+  (project, window and `ui.` commands) and a headless session (project commands)
+  describe different catalogs, and
+  builds differ, so each reports its own revision.
+  Pass a revision you already hold as `if_none_match` to `list_commands`:
+  while it is still the current revision the reply is only
+  `{"unchanged": true, "catalog_revision": "..."}` (plus `scope` in a
+  headless session, so you can confirm your cached list, with its
+  `"allowed": false` marks, was read under the same scope), as its one text
+  part and `structuredContent`, whatever `detail` or `allowed_only` say. A
+  call with a non-empty `filter` always returns its search hits, because the
+  revision covers the catalog's descriptors, not search ranking or synonyms.
+  Any other value returns the same full or compact list as a call without it.
+  The live MCP bridge keeps the editor's catalog for the connection, keyed by
+  this revision: `list_commands`, `describe_command` and `describe_commands`
+  ask the editor whether its revision is unchanged (raw live clients do the
+  same with `{"method":"engine.commands","params":{"if_none_match":"..."}}`,
+  answered by `{"result":{"unchanged":true,"catalog_revision":"..."}}`)
+  and reuse the cached descriptors while it is. A new revision replaces the
+  cache; a change of session scope, or a failed or lost request, drops it,
+  so the next call discovers the whole catalog again. An older editor ignores `if_none_match` and always
+  sends the whole catalog.
 - `capabilities` names the optional protocol features this build offers; a
   feature added later is appended and none is removed. Command schemas from
-  `list_commands` and `describe_command` say which commands and parameters the
-  running build supports.
+  `list_commands`, `describe_command` and `describe_commands` say which commands
+  and parameters the running build supports.
 
 None of them is the MCP `protocolVersion` negotiated by `initialize`,
 `serverInfo.version` (the build's version) or a native file-format version,
@@ -56,9 +138,9 @@ Without references or unevaluated keywords, the rules are:
   as every command's top-level parameters are), a required parameter made
   optional, enum values added, a type widened (`integer` to `number`
   included), a bound loosened, a `pattern`, `format`, `const`, `multipleOf`
-  or `uniqueItems` dropped, `additionalProperties` or `items` loosened,
-  `anyOf` alternatives appended, a `$defs` or `definitions` entry added,
-  `examples` changed, or an equal-length `prefixItems` child loosened;
+  or `uniqueItems` dropped, `additionalProperties`, `items` or `propertyNames`
+  loosened, `anyOf` alternatives appended, a `$defs` or `definitions` entry
+  added, `examples` changed, or an equal-length `prefixItems` child loosened;
 - breaking otherwise: a command or parameter removed, a parameter newly
   required, enum values removed, a type narrowed or added, a bound tightened or
   added, a `pattern`, `format`, `const` or `multipleOf` added or changed, a
@@ -89,9 +171,9 @@ whether a new default keeps the old behaviour. They also compare the code with
 the snapshot in the same commit, so a breaking change committed together with
 a rewritten snapshot passes them. When the pull request’s target commit has a snapshot, CI on
 a pull request also compares that `command-contracts.json` with the pull
-request's checked-out merge result, with the same classifier (the `command_contracts_against_base`
-example of `pcbcraft-engine`, run as `cargo run -p pcbcraft-engine --example
-command_contracts_against_base -- BASE.json HEAD.json`): it fails when the
+request's checked-out merge result as part of the engine tests. The same
+classifier is available locally with `cargo run -p pcbcraft-engine --example
+command_contracts_against_base -- BASE.json HEAD.json`. The comparison fails when the
 classifier detects a breaking difference in either section without a raised
 `command_api_version`, or when the version falls. If the target commit has no
 snapshot, the workspace tests check the first snapshot against discovery
@@ -99,6 +181,15 @@ instead. The cross-revision check sees only recorded contracts, so a changed
 meaning still needs review, and it cannot tell whether a raise was the right
 decision; a review must still read
 every change to `command-contracts.json`.
+
+A field added to a command's result is compatible: clients ignore result
+fields they do not know, and existing fields keep their meaning. For example,
+`pcb.add_tracks` returns `track_ids` (the route's segments in path order),
+`via_ids` (layer-change vias, in vertex order) and `replacement_track_ids` (new
+legs split from shoved tracks by `replacements`), `pcb.add_via` returns `via_id`, `pcb.add_zone` returns
+`zone_id` and `pcb.add_drawing` returns `drawing_id`, beside the
+`revision` it already returned; see [headless MCP](headless-mcp.md). This needs
+no change to the snapshot or to `COMMAND_API_VERSION`.
 
 ### Stating a version
 
@@ -114,10 +205,10 @@ The MCP bridge and raw live clients that need a guarantee across editor versions
 use `engine.execute_versioned` with a required non-null `params.version` beside
 `params.command`. Use the `command_api_version` reported by the serving
 editor's command discovery (`list_commands` over MCP, `engine.commands` on the
-raw live endpoint). For example, if the editor reports version 1:
+raw live endpoint). For example, if the editor reports version 3:
 
 ```json
-{"method":"engine.execute_versioned","params":{"command":"edit.undo","version":1}}
+{"method":"engine.execute_versioned","params":{"command":"edit.undo","version":3}}
 ```
 
 A missing or null pin on that method is `invalid_request`; an older editor
@@ -135,6 +226,25 @@ project/window editor refusal and deferred-job expiry, busy and editor refusal.
 The `ui.` handler's own checks, such as busy or native focus, run only after a
 matching or omitted pin.
 
+### Version 3
+
+Version 3 publishes the copper-zone layer selectors as whole-object schema
+constraints ([#1062](https://github.com/tangency-labs/pcbcraft/issues/1062)):
+`pcb.add_zone` has a top-level `oneOf` requiring exactly one of `layer` or
+`layers`, and `pcb.set_zone` has a top-level `not` refusing both together
+(neither keeps the zone's layers). Version 2 required `layer` on
+`pcb.add_zone`, and the classifier treats an added `oneOf` or `not` as breaking.
+No request valid under version 2 is refused or changes meaning: a
+single-layer `layer` request is still accepted by both commands, and neither
+command accepted `layers` before.
+
+The raise affects only pinned calls. A client that pins `"version": 2`, on
+`execute` or `engine.execute_versioned`, receives `version_mismatch` with
+`"current_version": 3` for a known, routable command that passes the admission
+checks above, and the command does not run.
+Refresh `list_commands` and pin 3; the requests themselves need no change.
+Unpinned calls are unaffected.
+
 ### Deprecated commands and parameters
 
 Mark a command or top-level parameter deprecated for at least one release
@@ -146,8 +256,9 @@ Marking a deprecation changes discovery and its catalog revision, not the
 command contract snapshot or the API version.
 
 A successful call that uses something deprecated still returns its ordinary
-result as the first MCP text part. A second text part, also given as
-`structuredContent`, carries `{"warnings": [...]}`. Each entry has `code`
+result as the first MCP text part. A second text part carries
+`{"warnings": [...]}`, and `structuredContent` carries
+`{"result": <the result>, "warnings": [...]}`. Each entry has `code`
 (`deprecated`), `command`, `parameter` (`null` for a whole command), `since`,
 `replacement` and a human-readable `message`. Passing a deprecated parameter
 explicitly counts as use even when its value is `null` and the command accepts
@@ -177,9 +288,9 @@ a malformed reply from another editor may omit the facts it describes.
 | Code | Meaning |
 | --- | --- |
 | `unknown_command` | No command has the requested id. |
-| `invalid_params` | The parameters are a non-null scalar or array, name a parameter the command does not describe, leave out a required one, have the wrong type or range, or fail the command's own checks. |
-| `unavailable` | The command cannot run in the current state: no project is open, nothing to undo, a dialog or file operation is open in the editor, and similar. |
-| `stale_revision` | `expected_revision` is not the current revision. `details.current_revision` gives the current one; inspect it and retry. |
+| `invalid_params` | The parameters are a non-null scalar or array, name a parameter the command does not describe, leave out a required one, have the wrong type or range, or fail the command's own checks. Some command checks name the rule in `details.reason`, such as the [matching-group refusals](../formats/matching-groups.md#refusals). When a board edit (adding, moving or pasting copper, moving footprints or changing a pad) is refused because it would connect two nets, `details` says where: `nets` (the two net names), `edited` (`id` and `kind` of the edited track, via, arc or pad, plus `segment` for a `pcb.add_tracks` track or `vertex` for its via), `obstacle` (`id` and `kind` of the copper it touches), `layer` (the copper layer ID, or `null` when the contact spans several layers) and `at` (a point on both objects' copper, or `null` when none was found). The nets in `details` and in the message are the two that this touch joins. A join that cannot be traced to one touch, or lies in a very large copper island, keeps empty `details`. A `pcb.reshape_tracks` drag in `highlight`, `shove` or `shove_vias` mode that also violates clearance reports its clearance `blockers` instead. A `pcb.add_via` without `target` inside zones of several nets has `details.reason` `choose_via_net` and the active nets in `details.choices` (see [via net assignments](../pcb/via-net-assignments.md)). Other refusals have empty details. |
+| `unavailable` | The command cannot run in the current state: no project is open, nothing to undo, a dialog or file operation is open in the editor, and similar; also a headless-only command sent to an open editor. When the refusal is because the open editor is held, `details.blocker` is `dialog`, `file_operation` or `project_action`, and a dialog adds `details.dialog` (`kind`, `title`, `window`, `dismiss`, as `inspect_editor` reports it). A refusal for an earlier reason, such as an inline text edit in progress, has no `details.blocker`. |
+| `stale_revision` | The request was prepared against an earlier revision. `details.current_revision` gives the current one. For annotation, `details.part_instances` names affected parts; preview again instead of retrying a stale token. |
 | `not_found` | An ID names nothing in the project, such as a deleted wire, symbol, net label, sheet or footprint. Some commands report an ID that is not of the expected form the same way, others as `invalid_params`. |
 | `cap_exceeded` | The edit would pass a fixed limit, such as 256 net labels on a sheet, the sheet or wire limit, bends on a wire, or the project's object IDs, or a live `schematic.complete_packages` report would exceed the 16 MiB reply limit (nothing is edited). |
 | `needs_live_editor` | A window or `ui.` command, or `inspect_editor`, in a session without an open editor. |
@@ -200,14 +311,22 @@ edit reports `stale_revision`; a malformed revision is `invalid_params`. The rea
 query keeps its existing `stale` plan outcome for otherwise valid requests. The
 part and library document revisions that some window commands take are reported
 as `unavailable` when stale, for now.
+
+The project `revision` that results report and `expected_revision` checks is local
+to one session: a counter that advances with that session's edits and project
+lifecycle steps such as opening and closing a project. It is not saved with the
+project and never goes back, so two sessions can report different revisions for
+the same saved file. Use it only to order edits within one
+session; it does not identify a saved project version across sessions.
 At direct command and live control dispatch, catalog validation treats omitted
 or null parameters as an empty map; required keys still apply. Other non-object
 parameter values reaching that validation are `invalid_params`. At the outer
 MCP `execute` boundary, omit `arguments.params` to use the same empty-map
 behavior; a supplied `arguments.params: null` is a JSON-RPC `invalid params`
 error. Deferred work can be cancelled or refused by capacity or live host policy
-before engine validation. Once admitted, deferred copper checks stale revision,
-then catalog parameters, then board identity like headless execution.
+before engine validation. Once admitted, deferred copper and matching-group
+edits check stale revision, then catalog parameters, then board identity like
+headless execution.
 After live host policy permits a window request, its catalog reports
 `unknown_command` for an unknown id and `invalid_params` for unknown keys,
 missing required keys or invalid value types. A host-policy refusal remains

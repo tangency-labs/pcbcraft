@@ -150,6 +150,12 @@ impl Graphic {
     }
     /// Validate parameters before tessellation, then bound every generated point, including text extent.
     pub fn validate(&self, limit: i64) -> Result<(), String> {
+        self.validate_geometry(limit, MIN_STROKE_NM)?;
+        self.validate_convex_fill()
+    }
+
+    /// Validate a drawing's geometry independently from the rules for filling it.
+    pub(crate) fn validate_geometry(&self, limit: i64, min_stroke_nm: i64) -> Result<(), String> {
         if limit <= 0 {
             return Err("Drawing bounds must be positive.".into());
         }
@@ -172,12 +178,16 @@ impl Graphic {
                     && *rotation < 360
             }
         };
-        if !valid || !(MIN_STROKE_NM..=MAX_STROKE_NM).contains(&self.stroke_nm) || (self.fill != Fill::None && !self.closed()) {
+        if !valid || !(min_stroke_nm..=MAX_STROKE_NM).contains(&self.stroke_nm) || (self.fill != Fill::None && !self.closed()) {
             return Err("Invalid drawing geometry, stroke or fill.".into());
         }
         if self.paths().iter().flatten().any(|p| !(-limit..=limit).contains(&p.x_nm) || !(-limit..=limit).contains(&p.y_nm)) {
             return Err("Drawing extends outside the definition bounds.".into());
         }
+        Ok(())
+    }
+
+    fn validate_convex_fill(&self) -> Result<(), String> {
         if self.fill != Fill::None
             && let Geometry::Polyline { points, .. } = &self.geometry
         {
@@ -255,12 +265,102 @@ impl Graphic {
     }
 }
 
+/// Closed fills in the same order in which the renderer paints them.
+pub struct LetteringFills<'a> {
+    layers: Vec<&'a Graphic>,
+    first_solid: Option<usize>,
+}
+
+impl<'a> LetteringFills<'a> {
+    /// Retain only graphics that paint a body fill.
+    pub fn new(graphics: impl IntoIterator<Item = &'a Graphic>) -> Self {
+        let layers: Vec<_> = graphics.into_iter().filter(|graphic| graphic.fill != Fill::None && graphic.closed()).collect();
+        let first_solid = layers.iter().position(|graphic| graphic.fill == Fill::Solid);
+        Self { layers, first_solid }
+    }
+
+    /// Whether any lettering needs contrast against a Solid fill.
+    pub fn has_solid(&self) -> bool {
+        self.first_solid.is_some()
+    }
+
+    /// Return the base knockout colour choice and the ordered rectangular clips for a label.
+    /// A non-rectangular fill uses the anchor for the whole label. Rectangles painted after it
+    /// override that choice within their bounds, including Background rectangles that cover ink.
+    pub fn contrast(&self, anchor: Point) -> (bool, impl Iterator<Item = (Point, Point, bool)> + '_) {
+        let first = self.first_solid.unwrap_or(self.layers.len());
+        let top = self.layers[first..].iter().rposition(|graphic| contains_non_rectangular_fill(graphic, anchor));
+        let (start, base_knockout) = top.map_or((first, false), |i| (first + i + 1, self.layers[first + i].fill == Fill::Solid));
+        let mut has_knockout = base_knockout;
+        let clips = self.layers[start..].iter().filter_map(move |graphic| {
+            let Geometry::Rectangle { min, max } = graphic.geometry else { return None };
+            if graphic.fill == Fill::Solid {
+                has_knockout = true;
+                Some((min, max, true))
+            } else {
+                has_knockout.then_some((min, max, false))
+            }
+        });
+        (base_knockout, clips)
+    }
+}
+
+/// Classify the lettering anchor against the rendered outline of a closed non-rectangular fill.
+fn contains_non_rectangular_fill(graphic: &Graphic, point: Point) -> bool {
+    match &graphic.geometry {
+        Geometry::Circle { center, radius_nm } => {
+            let dx = point.x_nm as f64 - center.x_nm as f64;
+            let dy = point.y_nm as f64 - center.y_nm as f64;
+            dx * dx + dy * dy < (*radius_nm as f64).powi(2)
+        }
+        Geometry::Polyline { points, closed: true } => contains(points, point),
+        _ => false,
+    }
+}
+
+/// Even-odd point-in-polygon test; a repeated closing vertex is harmless.
+fn contains(polygon: &[Point], point: Point) -> bool {
+    let (x, y) = (point.x_nm as f64, point.y_nm as f64);
+    let mut inside = false;
+    for (a, b) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
+        let (ax, ay, bx, by) = (a.x_nm as f64, a.y_nm as f64, b.x_nm as f64, b.y_nm as f64);
+        if (ay > y) != (by > y) && x < ax + (y - ay) * (bx - ax) / (by - ay) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     fn p(x_nm: i64, y_nm: i64) -> Point {
         Point { x_nm, y_nm }
     }
+    /// Later fills control contrast, and later rectangles override their clipped regions in order.
+    #[test]
+    fn lettering_contrast_follows_fill_order() {
+        let fill = |geometry, fill| Graphic { geometry, stroke_nm: 100_000, fill };
+        let rect = fill(Geometry::Rectangle { min: p(0, 0), max: p(1_000, 1_000) }, Fill::Solid);
+        let body = fill(Geometry::Rectangle { min: p(100, 100), max: p(800, 800) }, Fill::Background);
+        let circle = fill(Geometry::Circle { center: p(100, 100), radius_nm: 800 }, Fill::Solid);
+        let covering_circle = fill(circle.geometry.clone(), Fill::Background);
+        let triangle = fill(Geometry::Polyline { points: vec![p(0, 0), p(1_000, 0), p(0, 1_000)], closed: true }, Fill::Solid);
+        let plan = |graphics: &[&Graphic], point| {
+            let fills = LetteringFills::new(graphics.iter().copied());
+            let (base, clips) = fills.contrast(point);
+            (base, clips.collect::<Vec<_>>())
+        };
+        assert_eq!(plan(&[&rect, &body], p(500, 500)), (false, vec![(p(0, 0), p(1_000, 1_000), true), (p(100, 100), p(800, 800), false)]));
+        assert_eq!(plan(&[&body, &rect], p(500, 500)), (false, vec![(p(0, 0), p(1_000, 1_000), true)]));
+        assert_eq!(plan(&[&circle, &body], p(500, 500)), (true, vec![(p(100, 100), p(800, 800), false)]));
+        assert_eq!(plan(&[&circle, &rect, &covering_circle], p(500, 500)), (false, vec![]));
+        assert_eq!(plan(&[&covering_circle, &circle], p(100, -200)), (true, vec![]));
+        assert_eq!(plan(&[&circle], p(900, 900)), (false, vec![]));
+        assert_eq!(plan(&[&triangle], p(200, 200)), (true, vec![]));
+        assert_eq!(plan(&[&triangle], p(800, 800)), (false, vec![]));
+    }
+
     /// Extreme/unfilled/concave geometry is rejected before renderer-specific tessellation.
     #[test]
     fn filled_polygons_are_bounded_convex_and_nonintersecting() {
