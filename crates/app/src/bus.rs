@@ -536,8 +536,9 @@ mod tests {
         session
             .apply("schematic.draw_bus", &json!({"points":[{"x_nm":0,"y_nm":0},{"x_nm":25_400_000,"y_nm":0}],"expected_revision":session.revision()}))
             .unwrap();
-        let at = Point { x_nm: 12_700_000, y_nm: 0 };
-        session.apply("schematic.place_bus_entry", &json!({"at":at,"direction":"down_right","expected_revision":session.revision()})).unwrap();
+        session
+            .apply("schematic.place_bus_entry", &json!({"x_nm":12_700_000,"y_nm":0,"direction":"down_right","expected_revision":session.revision()}))
+            .unwrap();
         let sheet = session.project().unwrap().sheet_target().id();
         let corner = Point { x_nm: 19_050_000, y_nm: -12_700_000 };
         session
