@@ -44,6 +44,17 @@ fn prepare_open(dir: &std::path::Path, id: &str) -> Result<Opening, String> {
     })
 }
 
+/// Progress of the one-time startup recovery offer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AutoOffer {
+    #[default]
+    Done,
+    /// The initial startup scan is running; promote to `Ready` if it yields entries or an error.
+    Scanning,
+    /// The initial startup scan found something to show, waiting for an unblocked empty Home.
+    Ready,
+}
+
 /// At most one offer operation and one post-save cleanup are in flight. The source claim is
 /// tied to a particular editor opening; an unrelated save never removes it.
 #[derive(Debug, Default)]
@@ -55,16 +66,20 @@ pub(super) struct Startup {
     page: usize,
     confirm: Option<String>,
     error: Option<String>,
-    auto_offer: bool,
+    auto_offer: AutoOffer,
     source: Option<(u64, uuid::Uuid, Claim)>,
 }
 
 impl Startup {
     /// Start the initial scan without delaying Home or touching the project's normal file jobs.
     pub(super) fn start(dir: Option<PathBuf>, ctx: &egui::Context) -> Self {
-        let mut startup = Self { dir, auto_offer: true, ..Self::default() };
+        let mut startup = Self { dir, ..Self::default() };
         if startup.dir.is_some() {
+            startup.auto_offer = AutoOffer::Scanning;
             startup.refresh(ctx);
+            if startup.job.is_none() {
+                startup.auto_offer = if startup.error.is_some() { AutoOffer::Ready } else { AutoOffer::Done };
+            }
         }
         startup
     }
@@ -133,7 +148,7 @@ impl Startup {
         }
     }
 
-    /// Whether the recovery dialog currently shows the discard confirmation step.
+    /// Whether the recovery dialog is currently showing its discard confirmation step.
     pub(crate) fn confirming_discard(&self) -> bool {
         self.confirm.is_some()
     }
@@ -205,65 +220,74 @@ impl PcbApp {
     /// a project opened while it was running. Save and Close do not wait for a scan.
     pub(super) fn poll_startup_recovery(&mut self, ctx: &egui::Context) {
         self.recovery.keep_only_current(&self.session);
+        if self.session.project().is_some() {
+            self.recovery.auto_offer = AutoOffer::Done;
+        }
         if let Some(result) = self.recovery.cleanup.as_ref().and_then(poll) {
             self.recovery.cleanup = None;
             if let Err(error) = result {
                 self.message = Some(format!("Project saved, but the recovery entry could not be removed: {error}"));
             }
         }
-        let Some(job) = self.recovery.job.take() else { return };
-        match job {
-            Job::List(reply) => match poll(&reply) {
-                None => self.recovery.job = Some(Job::List(reply)),
-                Some(result) => {
-                    match result {
-                        Ok(entries) => {
-                            self.recovery.entries = entries;
-                            self.recovery.page = 0;
+        if let Some(job) = self.recovery.job.take() {
+            match job {
+                Job::List(reply) => match poll(&reply) {
+                    None => self.recovery.job = Some(Job::List(reply)),
+                    Some(result) => {
+                        match result {
+                            Ok(entries) => {
+                                self.recovery.entries = entries;
+                                self.recovery.page = 0;
+                            }
+                            Err(error) => self.recovery.report_list_failure(error),
                         }
-                        Err(error) => self.recovery.report_list_failure(error),
+                        if self.recovery.auto_offer == AutoOffer::Scanning {
+                            self.recovery.auto_offer =
+                                if !self.recovery.entries.is_empty() || self.recovery.error.is_some() { AutoOffer::Ready } else { AutoOffer::Done };
+                        }
                     }
-                    if std::mem::take(&mut self.recovery.auto_offer)
-                        && self.home
-                        && self.session.project().is_none()
-                        && !self.close_allowed
-                        && !self.files.busy()
-                        && matches!(self.dialog, Dialog::None)
-                        && (!self.recovery.entries.is_empty() || self.recovery.error.is_some())
-                    {
-                        self.dialog = Dialog::Recovery;
+                },
+                Job::Recover { reply, revision, cancelled } => match poll(&reply) {
+                    None => self.recovery.job = Some(Job::Recover { reply, revision, cancelled }),
+                    Some(result) if cancelled => {
+                        // Release any claimed entry lock before rescanning the reopened dialog.
+                        drop(result);
+                        if matches!(self.dialog, Dialog::Recovery) && self.recovery.dir.is_some() {
+                            self.recovery.refresh(ctx);
+                        }
                     }
-                }
-            },
-            Job::Recover { reply, revision, cancelled } => match poll(&reply) {
-                None => self.recovery.job = Some(Job::Recover { reply, revision, cancelled }),
-                Some(result) if cancelled => {
-                    // Release any claimed entry lock before rescanning the reopened dialog.
-                    drop(result);
-                    if matches!(self.dialog, Dialog::Recovery) && self.recovery.dir.is_some() {
+                    Some(Ok(opening)) if self.can_adopt_recovery(revision) => self.adopt_recovery(opening),
+                    Some(Ok(_)) => self.recovery.error = Some("The editor changed before recovery finished. The entry was kept.".into()),
+                    Some(Err(error)) => self.recovery.error = Some(format!("Could not recover this entry: {error}")),
+                },
+                Job::Discard(reply) => match poll(&reply) {
+                    None => self.recovery.job = Some(Job::Discard(reply)),
+                    Some(result) => {
+                        if let Err(error) = result {
+                            self.recovery.error = Some(format!("Could not discard the entire entry: {error}"));
+                        }
                         self.recovery.refresh(ctx);
                     }
-                }
-                Some(Ok(opening)) if self.can_adopt_recovery(revision) => self.adopt_recovery(opening),
-                Some(Ok(_)) => self.recovery.error = Some("The editor changed before recovery finished. The entry was kept.".into()),
-                Some(Err(error)) => self.recovery.error = Some(format!("Could not recover this entry: {error}")),
-            },
-            Job::Discard(reply) => match poll(&reply) {
-                None => self.recovery.job = Some(Job::Discard(reply)),
-                Some(result) => {
-                    if let Err(error) = result {
-                        self.recovery.error = Some(format!("Could not discard the entire entry: {error}"));
-                    }
-                    self.recovery.refresh(ctx);
-                }
-            },
+                },
+            }
+        }
+        if self.recovery.auto_offer == AutoOffer::Ready
+            && self.home
+            && self.session.project().is_none()
+            && !self.close_allowed
+            && !self.files.busy()
+            && self.waiting.is_none()
+            && matches!(self.dialog, Dialog::None)
+        {
+            self.recovery.auto_offer = AutoOffer::Done;
+            self.dialog = Dialog::Recovery;
         }
     }
 
     /// Reopen the startup offer from Home without replacing any current project.
     pub(super) fn open_recovery_offer(&mut self, ctx: &egui::Context) {
         if self.session.project().is_none() && !self.files.busy() && !self.close_allowed {
-            self.recovery.auto_offer = false;
+            self.recovery.auto_offer = AutoOffer::Done;
             self.recovery.error = None;
             self.recovery.confirm = None;
             if self.recovery.dir.is_none() {

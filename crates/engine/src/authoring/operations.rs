@@ -40,9 +40,14 @@ impl Primitive {
                 appearance: appearance.as_ref().map(|a| crate::schematic::PinAppearance { orientation: a.orientation.transformed(t), ..a.clone() }),
             },
             Self::Graphic { graphic } => Self::Graphic { graphic: graphic.transformed(t)? },
-            Self::Artwork { artwork } => {
-                Self::Artwork { artwork: footprint::Artwork { purpose: artwork.purpose, graphic: artwork.graphic.transformed(t)? } }
-            }
+            Self::Artwork { artwork } => Self::Artwork {
+                artwork: footprint::Artwork {
+                    purpose: artwork.purpose,
+                    graphic: artwork.graphic.transformed(t)?,
+                    height_min_nm: artwork.height_min_nm,
+                    height_max_nm: artwork.height_max_nm,
+                },
+            },
             Self::Line { from, to } => Self::Line { from: t.point(*from)?, to: t.point(*to)? },
             Self::Rectangle { min, max } => {
                 let a = t.point(*min)?;
@@ -105,8 +110,9 @@ pub(super) fn selected(item: &Item, objects: &[u64]) -> Result<Vec<Primitive>, S
         .collect()
 }
 /// Allocate a bounded batch into a temporary candidate, giving copied electrical objects unused numbers.
+/// The batch is bounded by the widest format the draft can move to; final validation picks the format.
 pub(super) fn paste(item: &mut Item, primitives: &[Primitive], offset: Point, cursor: &mut u64) -> Result<(), String> {
-    let limit = item.max_objects();
+    let limit = item.reachable_max_objects();
     if primitives.is_empty() || item.objects.len().saturating_add(primitives.len()) > limit {
         return Err(format!("A definition can contain at most {limit} primitives."));
     }

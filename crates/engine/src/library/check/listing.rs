@@ -1,6 +1,6 @@
 //! The findings one report lists: the longest prefix in report order whose estimated bytes fit
 //! the report budget. Findings past it are counted per rule, never refused.
-use super::{CaptureSource, CheckError, Finding, PadOccurrenceRef, Reference, RuleId, Subject, budget::Budget};
+use super::{CaptureSource, CheckError, ContactTerminal, Finding, PadOccurrenceRef, Reference, RuleId, Subject, budget::Budget};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BinaryHeap},
@@ -10,17 +10,26 @@ use std::{
 /// exactly like the subject it describes without copying its strings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum SubjectKey<'a> {
+    Footprint { footprint: &'a Reference, source: &'a CaptureSource },
     Pad { footprint: &'a Reference, number: &'a str, source: &'a CaptureSource },
     Terminal { part: &'a Reference, package: &'a str, terminal: &'a str, source: &'a CaptureSource },
     PackagePad { part: &'a Reference, package: &'a str, number: &'a str, source: &'a CaptureSource },
+    Contact { symbol: &'a Reference, unit: &'a str, at_nm: [i64; 2], terminals: &'a [ContactTerminal], source: &'a CaptureSource },
 }
 
 impl<'a> SubjectKey<'a> {
+    /// Borrow `subject` as a key of the same variant with each field borrowed in the same
+    /// order (only the `[i64; 2]` contact position is copied), without cloning a string.
+    /// Because the variant order and field order match [`Subject`], two keys compare exactly
+    /// as their subjects do; [`Listed::key`] relies on that so the report order of borrowed
+    /// keys is the subjects' own order.
     pub(super) fn of(subject: &'a Subject) -> Self {
         match subject {
+            Subject::Footprint { footprint, source } => Self::Footprint { footprint, source },
             Subject::Pad { footprint, number, source } => Self::Pad { footprint, number, source },
             Subject::Terminal { part, package, terminal, source } => Self::Terminal { part, package, terminal, source },
             Subject::PackagePad { part, package, number, source } => Self::PackagePad { part, package, number, source },
+            Subject::Contact { symbol, unit, at_nm, terminals, source } => Self::Contact { symbol, unit, at_nm: *at_nm, terminals, source },
         }
     }
 }

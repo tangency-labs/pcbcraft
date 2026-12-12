@@ -3,8 +3,12 @@
 **Status: proposed contract, partly implemented.** The engine reads, validates
 and canonically writes `pcbcraft-model/1` records, and native library folders and
 bundles load them from `models/*.json` as their own item kind (`model` in
-`library.search`). Nothing reads geometry bytes yet, and no part binding, project
-pin, panel or saved project uses a model record. This page settles the
+`library.search`). Part packages bind them in `pcbcraft-part/7`, set in the
+part form with an alignment or as no body. Model import reads a STEP file, checks
+every solid, and publishes the record with its asset `models/assets/<sha256>.step`
+(`library.prepare_model_import`, `app.library_import_model`). A project pins
+each loaded record that its parts' packages bind, in Link mode only; no panel,
+embed or project asset uses a model record yet. This page settles the
 shared contract for [#86](https://github.com/tangency-labs/pcbcraft/issues/86)
 so that later slices can build on it: the standalone 3D view, STEP export, the
 board solid and `board/1` for the Craft bridge
@@ -105,8 +109,8 @@ A model binds to a **package variant** of a part definition, not to the part as 
 whole and not to a footprint: one footprint serves many parts with different
 bodies, and one part can have several packages. The proposed `pcbcraft-part/7`
 adds an optional `model` field to each `packages.<variant>` record in
-[format 6](../libraries/part-schema.md#formats-and-implementation). The new
-part schema and codec arrive with the implementation slice.
+[format 6](../libraries/part-schema.md#formats-and-implementation). Its schema is
+[part-v7.schema.json](../schemas/part-v7.schema.json).
 
 Format 7 preserves format 6's descriptive metadata, optional terminal ratings,
 and [optional drawings](../libraries/part-schema.md#optional-drawings-and-compatibility).
@@ -114,6 +118,9 @@ A footprint-only part can carry a model binding with no `symbol` and an empty
 `mapping` on each package. When `terminal_ratings` is present, it must be
 nonempty and refer to terminals on the exact symbol under the existing rules.
 
+- **Writers today.** Format 6 is still current. A draft uses format 7 while a
+  package has a binding, including `no_body`, and returns to format 6 when the
+  last binding is removed. The rules below apply once format 7 becomes current.
 - **Writers.** Once format 7 is current, new generic part drafts and published
   revisions use it whether or not they contain a model binding, supply ranges,
   or descriptive metadata. Removing the last binding omits its `model` field.
@@ -128,7 +135,6 @@ nonempty and refer to terminals on the exact symbol under the existing rules.
   "kind": "library",
   "definition": { "library": "basic-components", "id": "sot-23", "revision": 1 },
   "alignment": {
-    "offset": { "x_nm": 0, "y_nm": 0, "z_nm": 0 },
     "rotation_mdeg": { "x": 0, "y": 0, "z": 90000 }
   }
 }
@@ -151,7 +157,9 @@ nonempty and refer to terminals on the exact symbol under the existing rules.
   Projects adopt it explicitly, as for any part revision.
 - **Part form.** The binding fills the model slot that
   [#309](https://github.com/tangency-labs/pcbcraft/issues/309) reserves on each
-  package row.
+  package row, under Package details. Publication requires the bound record to
+  be loaded. A binding whose record later goes missing is kept as authored, for
+  the `record_missing` state to report.
 
 A per-manufacturer-part override (the same footprint with a different body for
 each MPN) and models for symbol-only instances with a directly assigned footprint
@@ -363,9 +371,30 @@ height stands in for a missing model in a mechanical output.
 2. Engine codec for `pcbcraft-model/1` and native library loading of `models/`
    (implemented).
 3. Project pinning, link and embed, `pcbcraft-container/4` manifest assets and hash checks.
+   Pinning and Link are implemented: Save writes each bound record that was loaded
+   when the part was placed, under the feature-gated `pcbcraft-project/70` header
+   (with assembly variants optional). Bindings without a pinned record keep
+   `pcbcraft-project/68` (or `pcbcraft-project/69` with assembly variants), and
+   earlier headers refuse `library/models/` documents. Under `pcbcraft-project/70`,
+   a pinned record that is missing or unreadable in the decoded documents is not
+   pinned on open; the binding stays, and the `record_missing` report comes later.
+   When no valid pinned model remains, the next save returns `project.json` to
+   `pcbcraft-project/68` (or `pcbcraft-project/69`) and leaves the bad file out;
+   while another valid pinned model remains, the next save that re-encodes the
+   documents leaves it out. A `.pc` whose manifest names a missing or changed
+   entry is still refused by the manifest check; recovery from that comes with
+   `pcbcraft-container/4`, with embed, the mode and the manifest assets.
 4. Binding authoring end to end: the `pcbcraft-part/7` codec and the package
    model control, so a binding can be set, saved and reopened. Parts without a
-   binding keep saving as format 6.
-5. Model import through a shared command.
+   binding keep saving as format 6 (implemented).
+5. Model import through a shared command (implemented: `library.prepare_model_import`
+   prepares inline STEP of up to 8 MiB without writing, and the desktop's
+   `app.library_import_model` imports up to 64 MiB by path and publishes it).
 
-The 3D view, STEP export and `board/1` follow from these.
+6. Saved STEP geometry in the desktop Parts Library Preview (implemented):
+   exact asset size/hash verification, source-frame correction, fit on selection,
+   orbit/pan/zoom/Fit, and a recoverable missing/unreadable state. See the
+   [library preview controls](../libraries/library-workspace.md#how-to-import-a-3d-model).
+
+Placed component models in the board 3D view, STEP export and `board/1` follow
+from these. Library preview does not require project pinning or Link/Embed.

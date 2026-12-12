@@ -217,3 +217,114 @@ fn board_exclusion_is_enforced_without_destroying_placements() {
     assert!(s.apply(SET_SYMBOL_FIELDS, &fields).is_err());
     assert!(Arc::ptr_eq(&placed, &s.snapshot().unwrap()));
 }
+
+/// Place one library resistor away from the origin, with every field at its default layout.
+fn resistor_at_defaults() -> Session {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":10 * GRID_NM,"y_nm":20 * GRID_NM,"expected_revision":s.revision()})).unwrap();
+    s
+}
+
+/// The ID of the only placed symbol.
+fn first(s: &Session) -> String {
+    s.snapshot().map(|project| project.symbols()[0].id()).unwrap_or_default()
+}
+
+/// The first symbol's `effective_fields` entry with `id`, from the shared inspection.
+fn effective(s: &Session, id: &str) -> Value {
+    let inspected = s.inspect_with(crate::board::projection::BoardProjection::default(), true);
+    let symbol = &inspected["project"]["schematic"]["symbols"][0];
+    symbol["effective_fields"].as_array().and_then(|fields| fields.iter().find(|field| field["id"] == id)).cloned().unwrap_or_else(|| {
+        panic!("no effective {id} field; symbol field_layout is {}", symbol["field_layout"]);
+    })
+}
+
+/// Fields at the library default report where they are drawn: the reference above and the
+/// value below the drawing bounds, centered on the symbol, in sheet coordinates.
+#[test]
+fn inspection_reports_default_reference_and_value_positions() {
+    let s = resistor_at_defaults();
+    let project = s.snapshot().unwrap();
+    let symbol = &project.symbols()[0];
+    let [lo, hi] = field_body_bounds(symbol);
+    let gap = GRID_NM * 2 / 5;
+    let inspected = s.inspect_with(crate::board::projection::BoardProjection::default(), true);
+    let shown = &inspected["project"]["schematic"]["symbols"][0];
+    assert_eq!(shown["field_layout"], json!({}), "the repro: no authored layout");
+    assert_eq!(
+        effective(&s, "reference"),
+        json!({"id":"reference","text":shown["display_reference"],"x_nm":10 * GRID_NM,"y_nm":20 * GRID_NM + (lo.y_nm - gap).min(-gap),
+            "rotation":0,"align":"middle","vertical_align":"bottom","height_nm":1_270_000,"automatic":true})
+    );
+    assert_eq!(
+        effective(&s, "value"),
+        json!({"id":"value","text":shown["display_value"],"x_nm":10 * GRID_NM,"y_nm":20 * GRID_NM + hi.y_nm + gap,
+            "rotation":0,"align":"middle","vertical_align":"top","height_nm":1_270_000,"automatic":true})
+    );
+}
+
+/// A quarter-turned, mirrored body keeps both default fields to the right of its turned
+/// drawing, left-aligned, the reference above the middle and the value below it.
+#[test]
+fn inspection_reports_default_fields_beside_a_turned_mirrored_body() {
+    let mut s = resistor_at_defaults();
+    s.apply(SET_SYMBOL_FIELDS, &json!({"symbol":first(&s),"rotation":90,"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::MIRROR_SYMBOL, &json!({"symbol":first(&s),"axis":"horizontal","expected_revision":s.revision()})).unwrap();
+    let project = s.snapshot().unwrap();
+    let symbol = &project.symbols()[0];
+    assert_eq!((symbol.turns(), symbol.is_mirrored()), (3, true));
+    let [lo, hi] = field_body_bounds(symbol);
+    let x_nm = 10 * GRID_NM + hi.x_nm + GRID_NM * 2 / 5;
+    let middle = 20 * GRID_NM + (lo.y_nm + hi.y_nm) / 2;
+    let reference = effective(&s, "reference");
+    assert_eq!((&reference["x_nm"], &reference["y_nm"]), (&json!(x_nm), &json!(middle - GRID_NM / 4)));
+    assert_eq!((&reference["align"], &reference["vertical_align"]), (&json!("start"), &json!("bottom")));
+    let value = effective(&s, "value");
+    assert_eq!((&value["x_nm"], &value["y_nm"]), (&json!(x_nm), &json!(middle)));
+    assert_eq!((&value["align"], &value["vertical_align"]), (&json!("start"), &json!("top")));
+}
+
+/// An authored offset turns and mirrors with the body; the text keeps its own rotation and
+/// justification, centered vertically on the anchor. Hidden fields are not drawn or reported.
+#[test]
+fn inspection_reports_authored_offsets_in_sheet_coordinates() {
+    let mut s = resistor_at_defaults();
+    s.apply(SET_SYMBOL_FIELDS, &json!({"symbol":first(&s),"rotation":90,"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::MIRROR_SYMBOL, &json!({"symbol":first(&s),"axis":"horizontal","expected_revision":s.revision()})).unwrap();
+    let layouts = Layouts::from([
+        (
+            "reference".into(),
+            Layout { offset: Some(Point { x_nm: 2 * GRID_NM, y_nm: -4 * GRID_NM }), rotation: 90, align: TextAlign::End, ..Layout::default() },
+        ),
+        ("value".into(), Layout { visible: false, ..Layout::default() }),
+    ]);
+    s.apply(SET_SYMBOL_FIELDS, &json!({"symbol":first(&s),"field_layout":layouts,"expected_revision":s.revision()})).unwrap();
+    let reference = effective(&s, "reference");
+    // Mirror the local x, then three counterclockwise quarter turns: (2, -4) -> (-2, -4) -> (4, -2).
+    assert_eq!((&reference["x_nm"], &reference["y_nm"]), (&json!(14 * GRID_NM), &json!(18 * GRID_NM)));
+    assert_eq!(
+        (&reference["rotation"], &reference["align"], &reference["vertical_align"], &reference["automatic"]),
+        (&json!(90), &json!("end"), &json!("center"), &json!(false))
+    );
+    let inspected = s.inspect_with(crate::board::projection::BoardProjection::default(), true);
+    let ids = inspected["project"]["schematic"]["symbols"][0]["effective_fields"]
+        .as_array()
+        .map(|fields| fields.iter().map(|f| f["id"].clone()).collect::<Vec<_>>());
+    assert_eq!(ids, Some(vec![json!("reference")]));
+}
+
+/// A visible optional field at its default stacks one and a half grid steps below the value.
+#[test]
+fn inspection_reports_default_optional_fields_below_the_value() {
+    let mut s = resistor_at_defaults();
+    let mut metadata = Metadata::default();
+    metadata.fields.insert("manufacturer".into(), Field { name: "Manufacturer".into(), value: "Example".into() });
+    let layouts = Layouts::from([("manufacturer".into(), Layout { show_name: true, ..Layout::default() })]);
+    s.apply(SET_SYMBOL_FIELDS, &json!({"symbol":first(&s),"metadata":metadata,"field_layout":layouts,"expected_revision":s.revision()})).unwrap();
+    let value = effective(&s, "value");
+    let field = effective(&s, "manufacturer");
+    assert_eq!(field["text"], "Manufacturer: Example");
+    assert_eq!(field["y_nm"].as_i64(), value["y_nm"].as_i64().map(|y| y + GRID_NM * 3 / 2));
+    assert_eq!((&field["x_nm"], &field["vertical_align"]), (&value["x_nm"], &json!("top")));
+}

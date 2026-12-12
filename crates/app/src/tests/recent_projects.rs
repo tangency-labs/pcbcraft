@@ -17,7 +17,8 @@ fn project_directory() -> (tempfile::TempDir, std::path::PathBuf) {
 }
 
 /// The file worker keeps requesting repaints, so step until its result is adopted rather than
-/// asking the harness to wait for idle while I/O may still be running.
+/// asking the harness to wait for idle while I/O may still be running. After adoption, paint
+/// two frames for dependent UI state without waiting for unrelated preview or MCP repaints.
 pub(super) fn finish_file(h: &mut Harness<'_, PcbApp>) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while h.state().files.busy() && Instant::now() < deadline {
@@ -25,7 +26,7 @@ pub(super) fn finish_file(h: &mut Harness<'_, PcbApp>) {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(!h.state().files.busy(), "file worker did not complete");
-    h.run();
+    h.run_steps(2);
 }
 
 /// Let bounded background previews finish without requiring every worker to fit in one idle run.
