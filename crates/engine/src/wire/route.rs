@@ -278,7 +278,8 @@ impl Project {
     /// pins; it may not pass over a pin, hierarchy anchor, named-net anchor or bus entry end
     /// other than the two pins; and it may not touch another wire: no running along it, no
     /// corner on it and no passing over its ends or corners. It may cross another wire at right
-    /// angles. Among clear routes the lowest cost wins, counting length, each bend as
+    /// angles. It may bend only where a stored bend is valid, while its pins may lie further out.
+    /// Among clear routes the lowest cost wins, counting length, each bend as
     /// [`BEND_COST`] and each crossing as [`CROSSING_COST`] grid steps; equal costs keep the
     /// first found in a fixed search order, so the result is deterministic.
     ///
@@ -299,17 +300,24 @@ impl Project {
         let high = Point { x_nm: a.x_nm.max(b.x_nm).saturating_add(margin), y_nm: a.y_nm.max(b.y_nm).saturating_add(margin) };
         let inside = |at: &Point| low.x_nm <= at.x_nm && at.x_nm <= high.x_nm && low.y_nm <= at.y_nm && at.y_nm <= high.y_nm;
         let scene = Scene::new(self);
+        // A wire whose ends coincide draws no leg, but its ends are still contacts.
+        let (routes, spots): (Vec<Vec<Point>>, Vec<Vec<Point>>) =
+            self.wires.iter().map(|wire| self.wire_path(wire)).partition(|route| route.len() >= 2);
         // Contacts other than the two pins; the route may not pass over any of them.
-        let points: Vec<Point> =
-            scene.contacts.iter().chain(&scene.anchors).chain(&scene.tips).copied().filter(|at| *at != a && *at != b && inside(at)).collect();
-        let routes: Vec<Vec<Point>> = self
-            .wires
+        let points: Vec<Point> = scene
+            .contacts
             .iter()
-            .map(|wire| self.wire_path(wire))
+            .chain(&scene.anchors)
+            .chain(&scene.tips)
+            .chain(spots.iter().flatten())
+            .copied()
+            .filter(|at| *at != a && *at != b && inside(at))
+            .collect();
+        let routes: Vec<Vec<Point>> = routes
+            .into_iter()
             .filter(|route| {
-                route.len() >= 2
-                    && super::bounds(route.iter().copied())
-                        .is_some_and(|(min, max)| min.x_nm <= high.x_nm && max.x_nm >= low.x_nm && min.y_nm <= high.y_nm && max.y_nm >= low.y_nm)
+                super::bounds(route.iter().copied())
+                    .is_some_and(|(min, max)| min.x_nm <= high.x_nm && max.x_nm >= low.x_nm && min.y_nm <= high.y_nm && max.y_nm >= low.y_nm)
             })
             .collect();
         // A box that holds a pin is exempt, as for wire cleanup: the route has to leave it.
@@ -344,7 +352,8 @@ impl Project {
         let clear = !enters(&obstacles, &path)
             && !points.iter().any(|at| path_contains_point(&path, *at))
             && routes.iter().all(|other| !touches(&path, other));
-        if !clear || !path.iter().all(valid_point) {
+        // Only the bends are stored, so only they must lie where a wire may have a bend.
+        if !clear || !path[1..path.len() - 1].iter().all(valid_point) {
             return Err(no_route());
         }
         Ok(path)
@@ -508,8 +517,8 @@ fn blocks(
 /// Dijkstra over (node, incoming direction) from `start` to `target`, returning the nodes of
 /// the cheapest clear route. Each move costs its length, plus [`BEND_COST`] grid steps when it
 /// turns and [`CROSSING_COST`] grid steps for each wire it crosses at the node it leaves.
-/// Turning back on itself, turning on another wire and entering a blocked node other than the
-/// target are not allowed. Ties go to the lower state index, so the result is deterministic.
+/// Turning back on itself, turning on another wire or outside the bounds of stored bends, and
+/// entering a blocked node other than the target are not allowed. Ties go to the lower state index, so the result is deterministic.
 fn search(lattice: &Lattice, blocks: &Blocks, start: usize, target: usize, budget: &mut usize) -> Result<Vec<usize>, CommandError> {
     let states = lattice.len() * (DIRECTIONS + 1);
     let mut cost = vec![i64::MAX; states];
@@ -538,7 +547,7 @@ fn search(lattice: &Lattice, blocks: &Blocks, start: usize, target: usize, budge
             }
             let turning = incoming < DIRECTIONS && direction != incoming;
             let crossed = if node == start { 0 } else { i64::from(blocks.on_wire[node]) };
-            if turning && crossed > 0 {
+            if turning && (crossed > 0 || !valid_point(&lattice.point(node))) {
                 continue;
             }
             let Some((next, edge)) = lattice.step(node, direction) else { continue };

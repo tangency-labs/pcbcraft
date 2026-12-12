@@ -160,6 +160,65 @@ fn a_pin_hemmed_in_by_wire_ends_is_refused_without_editing() {
     }
 }
 
+/// Two wire ends at one point, joined by a wire that draws nothing, are still contacts: the
+/// route goes around them instead of joining their net unreported.
+#[test]
+fn a_route_avoids_a_wire_whose_ends_coincide() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"route"})).unwrap();
+    let left = place(&mut s, "resistor", p(0, 0), 0);
+    let right = place(&mut s, "resistor", p(20, 0), 0);
+    let [(from, a), (to, b)] = [nearest(&left, p(10, 0)), nearest(&right, p(10, 0))];
+    let spot = Point { x_nm: 10 * GRID_NM, y_nm: a.y_nm };
+    let end = Point { x_nm: spot.x_nm, y_nm: spot.y_nm + 2 * GRID_NM };
+    run(&mut s, DRAW_WIRE, json!({"from":spot,"to":end,"bends":[],"auto_heal":false})).unwrap();
+    let mut project = (*s.snapshot().unwrap()).clone();
+    let sheet = project.sheet_mut();
+    for at in Arc::make_mut(&mut sheet.junctions).values_mut() {
+        *at = spot;
+    }
+    Arc::make_mut(&mut sheet.wires)[0].bends = None;
+    assert_eq!(project.wire_path(&project.wires()[0]), [spot]);
+
+    let path = project.route_pins([from, to]).unwrap();
+    assert_eq!((path[0], path[path.len() - 1]), (a, b));
+    assert!(!path_contains_point(&path, spot), "{path:?}");
+}
+
+/// Beside the sheet edge the shorter way around a capacitor would bend where no bend can be
+/// stored; the longer way on the other side is used.
+#[test]
+fn a_route_by_the_sheet_edge_bends_only_where_bends_are_valid() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"route"})).unwrap();
+    let row = crate::schematic::MAX_CENTER_NM / GRID_NM;
+    let left = place(&mut s, "resistor", p(0, row), 0);
+    let right = place(&mut s, "resistor", p(20, row), 0);
+    let capacitor = place(&mut s, "capacitor", p(10, row - 1), 90);
+    let [(from, a), (to, b)] = [nearest(&left, p(10, row)), nearest(&right, p(10, row))];
+    assert!(capacitor.iter().any(|(_, at)| at.y_nm > a.y_nm) && capacitor.iter().any(|(_, at)| at.y_nm < a.y_nm));
+
+    let reply = run(&mut s, ROUTE_WIRE, json!({"from":from.inspect(),"to":to.inspect()})).unwrap();
+    let path: Vec<Point> = serde_json::from_value(reply["route"]["path"].clone()).unwrap();
+    assert_eq!((path[0], path[path.len() - 1]), (a, b));
+    assert!(path.len() > 2 && path.iter().all(|at| at.y_nm <= a.y_nm), "{path:?}");
+}
+
+/// Pins may lie further out than a bend may: two of them are joined by a straight wire.
+/// These resistors draw their leads as pins, so the body outline stops short of the pin ends.
+#[test]
+fn pins_beyond_the_bounds_of_bends_can_be_routed() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"route"})).unwrap();
+    let row = crate::schematic::MAX_CENTER_NM / GRID_NM;
+    let left = place(&mut s, "resistor-iec", p(0, row), 90);
+    let right = place(&mut s, "resistor-iec", p(20, row), 90);
+    let [(from, a), (to, b)] = [nearest(&left, p(0, row + 20)), nearest(&right, p(20, row + 20))];
+    assert!(a.y_nm == b.y_nm && !valid_point(&a));
+    let reply = run(&mut s, ROUTE_WIRE, json!({"from":from.inspect(),"to":to.inspect()})).unwrap();
+    assert_eq!(reply["route"]["path"], json!([a, b]));
+}
+
 /// The request checks are those of `schematic.connect_pins`: one terminal twice, an unknown
 /// terminal and a pair already joined by a wire are refused as invalid parameters.
 #[test]
