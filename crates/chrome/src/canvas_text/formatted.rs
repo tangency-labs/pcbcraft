@@ -20,6 +20,7 @@ pub(super) fn layout(painter: &Painter, mut job: LayoutJob) -> Arc<Galley> {
     let Some(base) = job.sections.first().map(|s| s.format.clone()) else { return painter.layout_job(job) };
     let metrics = painter.layout_no_wrap("M".into(), base.font_id.clone(), base.color);
     let baseline = metrics.rows.first().and_then(|r| r.glyphs.first()).map_or(base.font_id.size, |g| g.pos.y);
+    let cap_height = metrics.rows.first().map_or(base.font_id.size, |row| (baseline - row.visuals.mesh_bounds.top()).max(1.));
     let sections = std::mem::take(&mut job.sections);
     job.text.clear();
     let mut formats = Vec::new();
@@ -57,7 +58,7 @@ pub(super) fn layout(painter: &Painter, mut job: LayoutJob) -> Arc<Galley> {
             let start = row.glyphs[index].first_vertex as usize;
             let end = row.glyphs.get(index + 1).map_or(row.visuals.glyph_vertex_range.end, |g| g.first_vertex as usize);
             let glyph = &mut row.glyphs[index];
-            let dy = baseline - glyph.pos.y - format.rise * base.font_id.size;
+            let dy = baseline - glyph.pos.y - format.rise * cap_height;
             glyph.pos.y += dy;
             if let Some(vertices) = row.visuals.mesh.vertices.get_mut(start..end) {
                 for vertex in vertices {
@@ -66,7 +67,7 @@ pub(super) fn layout(painter: &Painter, mut job: LayoutJob) -> Arc<Galley> {
             }
             if let Some(height) = format.overbar {
                 let thickness = (base.font_id.size / 15.).max(1.);
-                let y = baseline - height * base.font_id.size;
+                let y = baseline - height * cap_height;
                 bars.push((Rect::from_min_size(Pos2::new(glyph.pos.x, y), Vec2::new(glyph.advance_width, thickness)), color));
             }
         }

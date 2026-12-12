@@ -100,7 +100,7 @@ mod tests {
             let barred = layout_no_wrap(ui.painter(), "~{RESET}".into(), FontId::proportional(24.), Color32::WHITE);
             assert_eq!(barred.job.text, "RESET");
             assert!(barred.num_vertices > plain.num_vertices);
-            assert!(barred.size().y > plain.size().y);
+            assert!(barred.mesh_bounds.top() < plain.mesh_bounds.top());
             let scripted = layout_no_wrap(ui.painter(), "V_{out} + V^{2}".into(), FontId::proportional(24.), Color32::WHITE);
             assert_eq!(scripted.job.text, "Vout + V2");
             let glyphs = &scripted.rows[0].glyphs;

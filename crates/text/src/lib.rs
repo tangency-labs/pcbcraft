@@ -94,6 +94,7 @@ fn collect<'a>(text: &'a str, pairs: &[usize], start: usize, end: usize, format:
                     if !push(text, plain, cursor, format, out) {
                         return false;
                     }
+                    let first = out.len();
                     let mut child = format;
                     match byte {
                         b'~' => child.overbar = Some(format.overbar.unwrap_or(f32::NEG_INFINITY).max(format.rise + format.scale * 1.1)),
@@ -109,6 +110,13 @@ fn collect<'a>(text: &'a str, pairs: &[usize], start: usize, end: usize, format:
                     }
                     if !collect(text, pairs, cursor + 2, close, child, depth + 1, out) {
                         return false;
+                    }
+                    if byte == b'~' {
+                        let height =
+                            out[first..].iter().fold(child.overbar.unwrap_or(0.), |height, run| height.max(run.format.rise + run.format.scale * 1.1));
+                        for run in &mut out[first..] {
+                            run.format.overbar = Some(height);
+                        }
                     }
                     cursor = close + 1;
                     plain = cursor;
@@ -178,5 +186,20 @@ mod tests {
         }
         assert!(!text_brace("I2C{SDA SCL}", 3));
         assert!(!text_brace("{SDA SCL}", 0));
+    }
+}
+
+#[cfg(test)]
+mod overbar_tests {
+    use super::*;
+
+    /// One straight overbar clears the tallest superscript across its whole enclosing group.
+    #[test]
+    fn overbar_clears_superscripts_without_stepping_between_runs() {
+        let runs = runs("~{V^{2}}");
+        assert_eq!(runs.len(), 2);
+        let height = runs[0].format.overbar.unwrap_or(0.);
+        assert!(height > runs[1].format.rise + runs[1].format.scale);
+        assert_eq!(runs[1].format.overbar, Some(height));
     }
 }
