@@ -10,6 +10,8 @@ pub(crate) struct Comparison {
 
 /// Compare a complete, bounded cache to a native calculation without altering authored
 /// connectivity or saving either derived result. Contact means positive-area overlap.
+/// Imported zones each have one layer; a zone on several layers is refused, because the
+/// reference holds one material per zone.
 pub(crate) fn compare(view: BoardView<'_>, reference: BTreeMap<Uuid, Regions>) -> Result<Comparison, String> {
     view.require_pad_group_drc_support()?;
     view.require_no_teardrops()?;
@@ -22,20 +24,23 @@ pub(crate) fn compare(view: BoardView<'_>, reference: BTreeMap<Uuid, Regions>) -
     if conductors + extra_copper > 1024 {
         return Err("routed and footprint copper exceeds the import verification budget".into());
     }
-    let mut source = Fill { board: view.target, zones: Vec::new(), problems: Vec::new(), copper, members };
+    let mut source = Fill { board: view.target, zones: Vec::new(), problems: Vec::new(), copper, members, island_components: Vec::new() };
     let native = compute(view)?;
     let mut contours = BTreeMap::new();
     let mut changed_zones = BTreeSet::new();
     let mut touches_bridge = false;
     for zone in view.zones() {
+        let &[layer] = zone.layers.as_slice() else { return Err("import verification supports only single-layer zones".into()) };
         let material = reference.get(&zone.id).ok_or("source fill is missing a zone")?;
         let mut islands = Vec::new();
         for piece in material.islands() {
             let bounds = piece.bounds_nm().ok_or("cached fill contains an empty island")?;
             let mut contacts = Vec::new();
-            for (index, item) in geometry.items.iter().enumerate().filter(|(_, item)| {
-                !item.mechanical && item.layers.contains(&zone.layer) && near(bounds, item.contour.bounds(), cuts::BOUND_RESERVE_NM)
-            }) {
+            for (index, item) in
+                geometry.items.iter().enumerate().filter(|(_, item)| {
+                    !item.mechanical && item.layers.contains(&layer) && near(bounds, item.contour.bounds(), cuts::BOUND_RESERVE_NM)
+                })
+            {
                 if !piece.may_intersect_box(item.contour.bounds()).map_err(|e| e.to_string())? {
                     continue;
                 }
@@ -60,7 +65,8 @@ pub(crate) fn compare(view: BoardView<'_>, reference: BTreeMap<Uuid, Regions>) -
             }
             islands.push(Island { region: piece, mesh: DisplayMesh::default(), contacts });
         }
-        let expected = native.zones.iter().find(|filled| filled.id == zone.id).ok_or("native fill could not produce an active zone")?;
+        let expected =
+            native.zones.iter().find(|filled| filled.id == zone.id && filled.layer == layer).ok_or("native fill could not produce an active zone")?;
         let signature = |islands: &[Island]| {
             let mut contacts = islands.iter().map(|island| island.contacts.clone()).collect::<Vec<_>>();
             contacts.sort_unstable();
@@ -69,7 +75,7 @@ pub(crate) fn compare(view: BoardView<'_>, reference: BTreeMap<Uuid, Regions>) -
         if signature(&islands) != signature(&expected.islands) {
             changed_zones.insert(zone.id);
         }
-        source.zones.push(ZoneFill { id: zone.id, net: zone.net, layer: zone.layer, islands, dropped: 0, removed: Vec::new(), clearance_nm: 0 });
+        source.zones.push(ZoneFill { id: zone.id, net: zone.net, layer, islands, dropped: 0, removed: Vec::new(), clearance_nm: 0 });
     }
     join_contacts(&geometry.members, |node| geometry.items[node].island, &mut source, None)?;
     Ok(Comparison { changed_zones, copper_matches: !touches_bridge && source.copper == native.copper })

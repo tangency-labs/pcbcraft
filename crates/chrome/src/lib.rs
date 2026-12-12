@@ -12,6 +12,9 @@ pub mod authoring;
 pub mod automation;
 pub mod board;
 pub mod canvas_navigation;
+pub mod canvas_scheme;
+pub mod canvas_scheme_picker;
+pub mod canvas_scheme_themes;
 pub mod canvas_text;
 pub mod canvas_warning;
 pub mod catalog;
@@ -20,12 +23,14 @@ pub mod cursor;
 pub mod editor;
 pub mod empty_state;
 pub mod fonts;
+pub mod frame_rate;
 pub mod grid;
 pub mod home;
 pub mod i18n;
 pub mod library_sources;
 pub mod library_workspace;
 pub mod menu;
+mod movable_modal;
 pub mod net_label;
 pub mod paper;
 pub mod part_form;
@@ -42,11 +47,13 @@ pub mod selection_filters;
 pub mod settings;
 pub mod shell;
 pub mod theme;
+pub mod theme_picker;
 mod titlebar;
 pub mod units;
 pub mod workspace;
 
 pub use menu::MenuItem;
+pub use solidcraft_ui_kit::{chord_label, chord_label_for_platform};
 pub use theme::Tokens;
 
 pub mod board_setup;
@@ -54,6 +61,7 @@ pub mod board_setup;
 /// Install the shared icon set and PCBcraft's interface fonts before drawing the application.
 pub fn install(ctx: &egui::Context) {
     install_text();
+    theme::install_themes();
     ribbon_icons::install();
     #[cfg(not(target_arch = "wasm32"))]
     solidcraft_look::glyphs::install();
@@ -70,7 +78,11 @@ pub fn begin_frame() {
 pub(crate) fn install_text() {
     static ENGLISH: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("en", "English", include_str!("../assets/shared-ui/en.json"));
     static HEBREW: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("he", "עברית", include_str!("../assets/shared-ui/he.json"));
-    static CATALOGS: [&solidcraft_ui_text::Catalog; 2] = [&ENGLISH, &HEBREW];
+    static FRENCH: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("fr", "Français", include_str!("../assets/shared-ui/fr.json"));
+    static CHINESE: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("zh", "简体中文", include_str!("../assets/shared-ui/zh.json"));
+    static PORTUGUESE: solidcraft_ui_text::Catalog =
+        solidcraft_ui_text::Catalog::new("pt-BR", "Português do Brasil", include_str!("../assets/shared-ui/pt-BR.json"));
+    static CATALOGS: [&solidcraft_ui_text::Catalog; 5] = [&ENGLISH, &HEBREW, &FRENCH, &CHINESE, &PORTUGUESE];
     solidcraft_ui_text::install(&CATALOGS);
 }
 

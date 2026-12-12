@@ -127,6 +127,7 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
             symbol: selection.resolved.symbol.clone(),
             category: selection.resolved.category.clone(),
             footprints,
+            models: selection.resolved.models.clone(),
         });
         let next_selection = Selection {
             resolved: derived_resolved,

@@ -67,6 +67,7 @@ fn native_connector_library() -> Documents {
                 Package {
                     name: "Standard".into(),
                     footprint: Reference { library: LIB.into(), id: "conn-std".into(), revision: 1 },
+                    model: None,
                     mapping: BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]),
                     unconnected_pads: Vec::new(),
                 },
@@ -76,6 +77,7 @@ fn native_connector_library() -> Documents {
                 Package {
                     name: "Alternate".into(),
                     footprint: Reference { library: LIB.into(), id: "conn-alt".into(), revision: 1 },
+                    model: None,
                     mapping: BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]),
                     unconnected_pads: Vec::new(),
                 },
