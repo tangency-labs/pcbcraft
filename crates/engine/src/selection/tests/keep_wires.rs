@@ -171,3 +171,41 @@ fn keep_wires_reserves_no_id_for_a_wire_its_label_removes() {
     s.apply(DELETE_ITEMS, &json!({"items":items,"keep_wires":true,"expected_revision":s.revision()})).unwrap();
     assert_eq!(s.project().unwrap().wires().len(), 2);
 }
+
+/// A valid saved pin may lie beyond the junction bounds. A keep-wires delete must not
+/// write a junction there or change the project when it cannot preserve the wire.
+#[test]
+fn keep_wires_refuses_a_pin_outside_the_junction_bounds() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let edge = crate::schematic::MAX_CENTER_NM;
+    for x in [edge, edge - 20 * GRID_NM] {
+        s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    s.apply(
+        DRAW_WIRE,
+        &json!({"from":{"symbol":"symbol-2","terminal":"2"},"to":{"symbol":"symbol-3","terminal":"1"},"bends":[],"auto_heal":false,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let saved = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    s.open_snapshot(persistence::decode_documents(&saved).unwrap());
+    let before = s.snapshot().unwrap();
+    let pin = before.endpoint_position(before.wires()[0].endpoints()[0]).unwrap();
+    assert!(pin.x_nm > edge);
+    let revision = s.revision();
+    let items = Selection::one_symbol("symbol-2".into());
+    for (command, params) in [
+        (DELETE_SYMBOL, json!({"symbol":"symbol-2","keep_wires":true,"expected_revision":revision})),
+        (DELETE_ITEMS, json!({"items":items,"keep_wires":true,"expected_revision":revision})),
+    ] {
+        let error = s.apply(command, &params).unwrap_err().to_string();
+        assert!(error.contains("outside the schematic bounds"), "{command}: {error}");
+        assert_eq!(s.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    }
+
+    let selected = Selection { wires: [before.wires()[0].id()].into(), ..items };
+    s.apply(DELETE_ITEMS, &json!({"items":selected,"keep_wires":true,"expected_revision":revision})).unwrap();
+    let saved = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(persistence::decode_documents(&saved).unwrap().wires().is_empty());
+}
