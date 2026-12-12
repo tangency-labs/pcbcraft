@@ -1,8 +1,11 @@
 //! Reuse courtyard, silkscreen and drill-spacing findings across edits to one open board.
 //!
 //! Each update captures the courtyards, legend ink, mask openings and holes of the whole
-//! board again, which is linear in the board. The pair and gap decisions, the costly part,
-//! are repeated only where an input of that decision changed; every other finding is kept.
+//! board again, which takes time at least linear in the board (index builds are n log n);
+//! each changed courtyard is compared with every courtyard, and any copper change repeats
+//! every hole's copper window query, though not its measurements. The pair and gap
+//! decisions, the costly part, are repeated only where an input of that decision changed;
+//! every other finding is kept.
 
 use super::{
     Contour, Findings, Report, Violation,
