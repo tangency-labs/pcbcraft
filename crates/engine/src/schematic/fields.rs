@@ -220,6 +220,11 @@ pub(crate) fn shown_text(project: Option<&crate::Project>, symbol: &SymbolPlacem
     }
     if layout.show_name {
         let combined = format!("{name}: {value}");
+        if symbol.definition.power_terminal().is_some() {
+            let caption = resolve(name).map_or(Cow::Borrowed(name), Cow::Owned);
+            let shown = format!("{caption}: {resolved}");
+            return Some(if crate::parameters::fits_symbol_text(&combined, &shown) { shown } else { combined });
+        }
         Some(resolve(&combined).unwrap_or(combined))
     } else {
         Some(resolved.into_owned())

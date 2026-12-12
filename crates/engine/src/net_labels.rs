@@ -99,10 +99,19 @@ impl Project {
     /// authored label. Unknowns or values outside native net-name limits keep the literal name.
     /// Formatting markers remain part of the net identity; this never strips an overbar.
     pub fn resolved_net_name<'a>(&self, name: &'a str) -> std::borrow::Cow<'a, str> {
+        self.resolved_net_name_on_page(name, None)
+    }
+
+    /// Resolve electrical identity with an optional source instance page for a flat clipboard.
+    pub(crate) fn resolved_net_name_on_page<'a>(&self, name: &'a str, page: Option<(usize, usize)>) -> std::borrow::Cow<'a, str> {
         if !name.contains("${") {
             return std::borrow::Cow::Borrowed(name);
         }
-        let resolved = self.resolve_text(Some(self.sheet_target()), name);
+        let sheet = self.sheet_target();
+        let resolved = match page {
+            Some((number, total)) => self.resolve_text_for_output_page(sheet, name, number, total),
+            None => self.resolve_text(Some(sheet), name),
+        };
         if !resolved.unknown.is_empty()
             || resolved.text.trim().is_empty()
             || resolved.text.trim() != resolved.text
@@ -229,7 +238,7 @@ impl Project {
     /// Resolve names and hierarchy project-wide before projecting back to a sheet. All
     /// aliases remain visible; display primary uses UTF-8 byte ordering.
     pub(crate) fn named_connectivity(&self, whole_project: bool) -> Connectivity {
-        let mut graph = self.named_graph.get_or_init(|| self.build_named_graph()).clone();
+        let mut graph = self.named_graph.get_or_init(|| self.build_named_graph(None)).clone();
         if !whole_project {
             let own: BTreeSet<_> = self
                 .symbols()
@@ -246,7 +255,7 @@ impl Project {
     /// Borrow the authoritative whole-project graph for bounded read-only report preparation.
     /// The cache remains attached to this immutable project; no second graph store is created.
     pub fn borrowed_electrical_connectivity(&self) -> &Connectivity {
-        self.named_graph.get_or_init(|| self.build_named_graph())
+        self.named_graph.get_or_init(|| self.build_named_graph(None))
     }
 
     /// Endpoints an ordinary named marker can join by exact coincidence on this sheet.
@@ -258,8 +267,9 @@ impl Project {
     }
 
     /// Build the full graph once per immutable snapshot. Cache pin positions and routes once
-    /// per sheet rather than resolving each wire's geometry again for every label.
-    fn build_named_graph(&self) -> Connectivity {
+    /// per sheet rather than resolving each wire's geometry again for every label. A flat
+    /// clipboard may supply its source page instead of using the fragment's page order.
+    pub(crate) fn build_named_graph(&self, source_page: Option<(usize, usize)>) -> Connectivity {
         let symbols: Vec<_> = self.all_symbols().cloned().collect();
         let wires: Vec<_> = self.sheets.iter().flat_map(|s| s.wires.iter().cloned()).collect();
         if !self.requires_project_graph() {
@@ -283,7 +293,7 @@ impl Project {
             for label in project.hierarchical_labels() {
                 let end = WireEndpoint::Label(label.id);
                 links.push([end, end]);
-                let name = project.resolved_net_name(&label.name).into_owned();
+                let name = project.resolved_net_name_on_page(&label.name, source_page).into_owned();
                 names.insert(end, (1, name.clone()));
                 if let Some(previous) = local.insert(name, end) {
                     links.push([previous, end]);
@@ -301,7 +311,7 @@ impl Project {
                 .map(|label| (WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at, label.style.global()))
                 .chain(project.power_terminals().map(|(end, name, at)| (end, name, at, true)));
             for (end, name, at, global) in markers {
-                let name = project.resolved_net_name(name);
+                let name = project.resolved_net_name_on_page(name, source_page);
                 links.push([end, end]);
                 names.insert(end, (u8::from(!global), name.to_string()));
                 if let Some(previous) = local.insert(name.to_string(), end) {

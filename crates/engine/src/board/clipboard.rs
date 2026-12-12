@@ -171,6 +171,7 @@ pub struct Circuit {
     pub source_sheet: Uuid,
     /// Source sheet name for presentation only.
     pub name: String,
+    source_page: Option<(usize, usize)>,
     fragment: Fragment,
 }
 impl Circuit {
@@ -209,6 +210,8 @@ struct CircuitEnvelope {
     sheet: Uuid,
     name: String,
     text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_page: Option<(usize, usize)>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -476,6 +479,7 @@ impl BoardFragment {
             return Err(invalid("a copied footprint must have a live board-eligible schematic component"));
         }
         let mut circuits = Vec::new();
+        let page_order = std::cell::LazyCell::new(|| project.page_order());
         for sheet in project.sheets() {
             let projection = project.for_sheet(sheet.target).ok_or_else(|| invalid("source sheet unavailable"))?;
             let items = circuit_selection(&projection, &components);
@@ -508,7 +512,12 @@ impl BoardFragment {
                 }
             }
             Arc::make_mut(&mut fragment.project).schematic_packages = Arc::new(packages);
-            circuits.push(Circuit { source_sheet: sheet.target.id(), name: sheet.name.into(), fragment });
+            let source_page = connectivity::expression_names(&fragment.project)
+                .next()
+                .and_then(|_| page_order.iter().position(|page| *page == sheet.target))
+                .map(|index| (index + 1, page_order.len()))
+                .filter(|page| *page != (1, 1));
+            circuits.push(Circuit { source_sheet: sheet.target.id(), name: sheet.name.into(), source_page, fragment });
         }
         connectivity::validate(project, &circuits, &components)?;
         let used: BTreeSet<_> = drawings.iter().map(|d| d.layer).chain(tracks.iter().map(|t| t.layer)).chain(arcs.iter().map(|a| a.layer)).collect();
@@ -597,6 +606,7 @@ impl BoardFragment {
             if circuit.sheet != fragment.project.sheet_target().id()
                 || fragment.project.id() != envelope.source_project
                 || !sheets.insert(circuit.sheet)
+                || circuit.source_page.is_some_and(|(page, total)| page == 0 || page > total || total > crate::sheets::MAX_SHEETS)
                 || circuit.name.trim() != circuit.name
                 || circuit.name.is_empty()
                 || circuit.name.chars().count() > 200
@@ -609,7 +619,7 @@ impl BoardFragment {
                     return Err(invalid("component occurs in two clipboard circuits"));
                 }
             }
-            circuits.push(Circuit { source_sheet: circuit.sheet, name: circuit.name, fragment });
+            circuits.push(Circuit { source_sheet: circuit.sheet, name: circuit.name, source_page: circuit.source_page, fragment });
         }
         let pinned_format = circuit_format(&circuits);
         refuse_mixed_arc_clipboard(pinned_format, has_arcs)?;
@@ -743,7 +753,7 @@ impl BoardFragment {
         let circuits = self
             .circuits
             .iter()
-            .map(|c| Ok(CircuitEnvelope { sheet: c.source_sheet, name: c.name.clone(), text: c.fragment.to_text()? }))
+            .map(|c| Ok(CircuitEnvelope { sheet: c.source_sheet, name: c.name.clone(), text: c.fragment.to_text()?, source_page: c.source_page }))
             .collect::<Result<_, CommandError>>()?;
         let text = serde_json::to_string(&Envelope {
             format: if has_arcs || self.drawings.iter().any(|drawing| !drawing.arcs.is_empty()) {
@@ -937,7 +947,7 @@ impl BoardFragment {
                 let sheet = next.resolve_sheet(Some(&placement.sheet.to_string()))?;
                 let projection = next.for_sheet(sheet).ok_or_else(|| invalid("destination sheet unavailable"))?;
                 let fragment = &circuit.fragment.project;
-                connectivity::validate_names(fragment, fragment, &projection, &options.items.net_name_suffix)?;
+                connectivity::validate_names(fragment, fragment, circuit.source_page, &projection, None, &options.items.net_name_suffix)?;
             }
             next.sheet_index = 0;
             if let Some(accepted) = destination.board.baseline.as_ref() {

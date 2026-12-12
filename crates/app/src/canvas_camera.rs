@@ -1049,7 +1049,12 @@ impl Camera {
         ) {
             bounds = bounds.union(Rect::from_pos((self.screen(point, rect) - rect.center()).to_pos2()).expand(theme::SCHEMATIC_FIT_MARGIN));
         }
-        for [min, max] in project.texts().iter().map(|text| crate::sheet_text::extent(&text.resolved(project))).chain(project.graphics().iter().map(|graphic| graphic.extent())) {
+        for [min, max] in project
+            .texts()
+            .iter()
+            .map(|text| crate::sheet_text::extent(&text.resolved(project)))
+            .chain(project.graphics().iter().map(|graphic| graphic.extent()))
+        {
             let drawn = Rect::from_two_pos(self.screen(min, rect), self.screen(max, rect)).translate(-rect.center().to_vec2());
             bounds = bounds.union(drawn.expand(theme::SCHEMATIC_FIT_MARGIN));
         }

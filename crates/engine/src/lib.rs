@@ -6598,8 +6598,9 @@ impl Session {
         self.erc = None;
     }
 
-    /// Adopt the name, storage layout and occurrence IDs of a completed save without an electrical
-    /// edit or changing the revision. New names apply only to snapshots still bearing the
+    /// Adopt the name, storage layout and occurrence IDs of a completed save without changing
+    /// the revision. Discard retained ERC if adoption changes current electrical names.
+    /// New names apply only to snapshots still bearing the
     /// captured name. Storage adoption remains across Undo, preserves each snapshot's board
     /// identity/absence and retains a later root/folder choice made since the save began.
     /// Later created sheets retain their inspected compatibility IDs through occurrence adoption.
@@ -6610,6 +6611,7 @@ impl Session {
         if !saved.same_document(original) {
             return false;
         }
+        let erc_source = self.erc.as_ref().and_then(|_| self.snapshot());
         let mut changed = false;
         for slot in std::iter::once(&mut self.project).chain(self.undo.iter_mut().chain(self.redo.iter_mut()).filter_map(HistoryEntry::project_mut)) {
             let Some(project) = slot.as_mut() else { continue };
@@ -6659,6 +6661,13 @@ impl Session {
             }
         }
         if changed {
+            if erc_source
+                .as_ref()
+                .zip(self.project.as_ref())
+                .is_some_and(|(before, after)| !Arc::ptr_eq(before, after) && before.electrical_names_change(after))
+            {
+                self.erc = None;
+            }
             self.update_plan = None;
             if self.board_setup_preview().is_none() {
                 self.setup_preview = None;

@@ -327,6 +327,11 @@ pub fn has_references(text: &str) -> bool {
     (text.contains('@') || text.contains("${")) && pieces(text).iter().any(|piece| matches!(piece, Piece::Reference { .. } | Piece::Variable { .. }))
 }
 
+/// Whether the expanded field fits the display budget and has no control characters.
+pub(crate) fn fits_symbol_text(raw: &str, shown: &str) -> bool {
+    shown.chars().count() <= raw.chars().count().max(2048) && !shown.chars().any(char::is_control)
+}
+
 /// Whether text needs substitution or contains a literal-at escape.
 pub fn needs_resolution(text: &str) -> bool {
     text.contains("@@") || has_references(text)
@@ -575,7 +580,7 @@ impl Project {
             };
         }
         let resolved = self.resolve_component_text(Some(self.sheet_target()), Some(symbol.component), text);
-        if resolved.text.chars().count() > text.chars().count().max(2048) || resolved.text.chars().any(char::is_control) {
+        if !fits_symbol_text(text, &resolved.text) {
             return Resolved::unexpanded(text);
         }
         resolved
