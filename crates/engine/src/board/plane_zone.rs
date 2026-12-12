@@ -367,7 +367,7 @@ fn disjoint_segment_dist_sq(a: Point, b: Point, c: Point, d: Point) -> f64 {
 /// or cross itself or the exterior, and respects the pullback distance across every edge pair.
 fn try_direct_miter_inset(exterior: &[Point], pullback_nm: i64) -> Option<Vec<Point>> {
     let n = exterior.len();
-    if n < 3 || n > zones::MAX_POINTS {
+    if !(3..=zones::MAX_POINTS).contains(&n) {
         return None;
     }
     let d = pullback_nm as f64;
@@ -423,7 +423,7 @@ fn try_direct_miter_inset(exterior: &[Point], pullback_nm: i64) -> Option<Vec<Po
             (i128::from(p.x_nm) + ox as i128, i128::from(p.y_nm) + oy as i128)
         };
         let limit = i128::from(crate::schematic::MAX_CENTER_NM);
-        if qx < -limit || qx > limit || qy < -limit || qy > limit {
+        if !(-limit..=limit).contains(&qx) || !(-limit..=limit).contains(&qy) {
             return None;
         }
         let q = Point { x_nm: qx as i64, y_nm: qy as i64 };
