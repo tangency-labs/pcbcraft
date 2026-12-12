@@ -850,7 +850,8 @@ impl PcbApp {
     /// Run a command through the shared session, then discard view state invalidated by it.
     /// A failure shows in the status bar and leaves the document and surviving view state intact.
     /// Commands that support automatic wire cleanup default to the person's current preference;
-    /// the explicit Heal command always cleans up, without changing that preference. On the
+    /// the explicit Heal command always cleans up, without changing that preference. Schematic
+    /// deletes likewise take the keep-wires preference unless `keep_wires` is given. On the
     /// desktop, a command that changes the session and ran for a long time requests a recovery
     /// snapshot on the next frame.
     fn run(&mut self, id: &str, params: &Value) {
@@ -945,14 +946,20 @@ impl PcbApp {
     }
 
     /// Add the values the window's own controls give a project command in an object of
-    /// parameters, keeping any already given: the wire auto-heal preference for a command that
-    /// takes one, and the focused view's sheet for a sheet-scoped command. Other values and
-    /// non-object parameters are left as they are.
+    /// parameters, keeping any already given: the wire auto-heal and keep-wires-on-delete
+    /// preferences for a command that takes them, and the focused view's sheet for a
+    /// sheet-scoped command. Other values and non-object parameters are left as they are.
     fn window_defaults(&self, id: &str, params: &mut Value) {
-        if pcbcraft_engine::command(id).is_some_and(|c| c.params.iter().any(|p| p.name == "auto_heal"))
+        let takes = |name: &str| pcbcraft_engine::command(id).is_some_and(|c| c.params.iter().any(|p| p.name == name));
+        if takes("auto_heal")
             && let Some(params) = params.as_object_mut()
         {
             params.entry("auto_heal").or_insert(json!(self.preferences.auto_heal_wires));
+        }
+        if takes("keep_wires")
+            && let Some(params) = params.as_object_mut()
+        {
+            params.entry("keep_wires").or_insert(json!(self.preferences.keep_wires_on_delete));
         }
         if pcbcraft_engine::sheets::scoped_command(id)
             && let Some(object) = params.as_object_mut()

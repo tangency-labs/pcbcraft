@@ -290,6 +290,8 @@ enum ParamKind {
     AutoHeal,
     Disconnect,
     KeepConnected,
+    /// Optional boolean: keep wires attached to deleted symbols, ending at the former pins.
+    KeepWires,
     Junctions,
     Name,
     /// Free text for a symbol's reference or value. Its length and characters are checked by the command.
@@ -901,7 +903,7 @@ impl ParamKind {
             }
             Self::CopperLayers => json!({"type":"integer", "minimum":2,"maximum":64,"multipleOf":2}),
             Self::AutoHeal => json!({"type":"boolean","default":true}),
-            Self::Disconnect | Self::KeepConnected => json!({"type":"boolean","default":false}),
+            Self::Disconnect | Self::KeepConnected | Self::KeepWires => json!({"type":"boolean","default":false}),
             Self::Junctions => json!({"type":"array","maxItems":2,"uniqueItems":true,"items":Self::JunctionId.schema()}),
             Self::Selection => json!({"type":"object", "properties": {
                 "symbols": {"type":"array", "maxItems":MAX_SYMBOLS, "uniqueItems":true, "items":Self::SymbolId.schema()},
@@ -1756,7 +1758,7 @@ impl ParamKind {
             }
             Self::BoardSetup | Self::ReferenceIntent | Self::SilkscreenSettings if value.is_object() => Ok(()),
             Self::CopperLayers if value.as_u64().is_some_and(|n| (2..=64).contains(&n) && n.is_multiple_of(2)) => Ok(()),
-            Self::AutoHeal | Self::Disconnect | Self::KeepConnected if value.is_boolean() => Ok(()),
+            Self::AutoHeal | Self::Disconnect | Self::KeepConnected | Self::KeepWires if value.is_boolean() => Ok(()),
             Self::Junctions
                 if value.as_array().is_some_and(|ends| {
                     ends.len() <= 2 && ends.iter().all(|end| Self::JunctionId.validate(end).is_ok()) && (ends.len() < 2 || ends[0] != ends[1])
@@ -1870,7 +1872,7 @@ impl ParamKind {
             Self::NetTarget => Err("must identify a terminal, net label or hierarchical port"),
             Self::BoardSetup | Self::ReferenceIntent | Self::SilkscreenSettings => Err("must contain a settings object"),
             Self::CopperLayers => Err("must select an even copper-layer count from 2 through 64"),
-            Self::AutoHeal | Self::Disconnect | Self::KeepConnected => Err("must be a boolean"),
+            Self::AutoHeal | Self::Disconnect | Self::KeepConnected | Self::KeepWires => Err("must be a boolean"),
             Self::Junctions => Err("must contain at most two distinct junction IDs"),
             Self::FootprintDefinition => Err("must identify an available built-in footprint"),
             Self::FootprintMapping => Err("must map terminal IDs to pad IDs of 1 to 8 letters, digits, +, - or _"),
@@ -2126,7 +2128,7 @@ pub const MOVE_SYMBOL: &str = "schematic.move_symbol";
 pub const ROTATE_SYMBOL: &str = "schematic.rotate_symbol";
 /// Reflect a symbol horizontally or vertically about its center, retaining attached wires.
 pub const MIRROR_SYMBOL: &str = "schematic.mirror_symbol";
-/// Remove a symbol and the wires attached to it.
+/// Remove a symbol and, unless `keep_wires` is set, the wires attached to it.
 pub const DELETE_SYMBOL: &str = "schematic.delete_symbol";
 /// Set component fields and optional placed-symbol coordinates/orientation in one undo step.
 pub const SET_SYMBOL_FIELDS: &str = "schematic.set_symbol_fields";
@@ -2250,6 +2252,14 @@ pub const MOVE_ITEMS: &str = "schematic.move_items";
 pub const MIRROR_ITEMS: &str = "schematic.mirror_items";
 /// Delete a group and its incident connections as one revision and undo step.
 pub const DELETE_ITEMS: &str = "schematic.delete_items";
+/// Delete-time choice shared by Delete Symbol and Delete Selected Items. The editor passes the
+/// schematic preference; other clients pass it explicitly, and omission keeps today's cleanup.
+const KEEP_WIRES: Param = Param {
+    required: false,
+    name: "keep_wires",
+    summary: "Keep unselected wires attached to deleted symbols; each ends at the former pin with a free end and stays connected at its other end. Defaults to false, which removes them.",
+    kind: ParamKind::KeepWires,
+};
 const ITEMS: Param = Param { required: true, name: "items", summary: "Symbol and wire IDs from project inspection", kind: ParamKind::Selection };
 const TRANSFORMED_ITEMS: Param = Param {
     required: true,
@@ -3265,8 +3275,8 @@ const CATALOG: &[Command] = &[
     Command {
         id: DELETE_SYMBOL,
         title: "Delete Symbol",
-        summary: "Remove a symbol, its incident wires and unused component. With an accepted baseline, retain its footprint pending review; otherwise remove it. Undoable.",
-        params: &[SYMBOL, EXPECTED_REVISION],
+        summary: "Remove a symbol, its incident wires and unused component. With keep_wires, its wires stay as free-ended routes. With an accepted baseline, retain its footprint pending review; otherwise remove it. Undoable.",
+        params: &[SYMBOL, EXPECTED_REVISION, KEEP_WIRES],
     },
     Command {
         id: annotation::APPLY,
@@ -3741,8 +3751,8 @@ const CATALOG: &[Command] = &[
     Command {
         id: DELETE_ITEMS,
         title: "Delete Selected Items",
-        summary: "Remove selected no-connect markers (keeping their owners), or symbols, named-net anchors, selected and incident wires and unused components. With an accepted baseline, retain their footprints pending review; otherwise remove them. One undoable edit.",
-        params: &[ITEMS, EXPECTED_REVISION],
+        summary: "Remove selected no-connect markers (keeping their owners), or symbols, named-net anchors, selected and incident wires and unused components. With keep_wires, wires attached to deleted symbols stay as free-ended routes unless selected. With an accepted baseline, retain their footprints pending review; otherwise remove them. One undoable edit.",
+        params: &[ITEMS, EXPECTED_REVISION, KEEP_WIRES],
     },
     Command {
         id: INITIALIZE_BOARD_SETUP,
@@ -9049,7 +9059,8 @@ impl Session {
         Ok(())
     }
 
-    /// Remove a unit and its wires. Retiring the last unit keeps an accepted footprint
+    /// Remove a unit and its wires, or with `keep_wires` keep those wires ending at the former
+    /// pins as free endpoints. Retiring the last unit keeps an accepted footprint
     /// for review or removes an unaccepted placement if unlocked. Undo restores the snapshot.
     fn delete_symbol(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
@@ -9058,6 +9069,9 @@ impl Session {
         let symbol = project.symbols[index].clone();
         let ordinal = symbol.ordinal;
         let mut project = project.clone();
+        if params["keep_wires"].as_bool().unwrap_or(false) {
+            self.free_wire_ends(&mut project, |symbol| symbol == ordinal)?;
+        }
         Arc::make_mut(&mut project.sheet_mut().symbols).remove(index);
         Arc::make_mut(&mut project.sheet_mut().wires).retain(|wire| wire.terminals().iter().all(|terminal| terminal.symbol != ordinal));
         project.prune_junctions();

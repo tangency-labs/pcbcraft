@@ -1995,6 +1995,10 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(!required.contains(&json!("target")));
                 required.insert(1, json!("target"));
             }
+            // Optional keep-wires choice on schematic Delete (#1215); omission keeps the cleanup.
+            crate::DELETE_ITEMS | crate::DELETE_SYMBOL => {
+                assert_eq!(props.remove("keep_wires"), Some(json!({"type": "boolean", "default": false})), "{name}");
+            }
             // Schematic moves reporting net changes (#963): optional `dry_run`, and every list of
             // the moved `items` optional. Nothing else changes.
             crate::MOVE_ITEMS | crate::MIRROR_ITEMS | crate::MOVE_SYMBOL | crate::ROTATE_SYMBOL | crate::MIRROR_SYMBOL => {
