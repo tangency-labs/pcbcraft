@@ -58,12 +58,14 @@ impl Fixture {
         Self { dir, path, session, files }
     }
 
-    /// Save through the production archive path against its retained snapshot and baseline.
+    /// Save through the production archive path and call the supplied hook only after staging.
     fn save(&mut self, after_staging: impl FnOnce() -> Result<(), String>) -> Option<Update> {
         let snapshot = self.session.snapshot().unwrap();
         let saved = self.files.saved.as_ref().unwrap();
         let mut after_staging = Some(after_staging);
-        let result = save_target(snapshot, Some(&saved.snapshot), saved.target.clone(), &mut |_| after_staging.take().unwrap()());
+        let result = save_target(snapshot, Some(&saved.snapshot), saved.target.clone(), &mut |phase| {
+            if phase == "staged" { after_staging.take().unwrap()() } else { Ok(()) }
+        });
         complete(&mut self.files, &mut self.session, result)
     }
 }
@@ -484,7 +486,10 @@ fn assert_late_move() {
         let (ready, wait_ready) = mpsc::sync_channel(0);
         let (release, wait_release) = mpsc::sync_channel(0);
         scope.spawn(move || {
-            let result = save_target(staged, Some(&original), target, &mut |_| {
+            let result = save_target(staged, Some(&original), target, &mut |phase| {
+                if phase != "staged" {
+                    return Ok(());
+                }
                 ready.send(()).map_err(|error| error.to_string())?;
                 wait_release.recv().map_err(|error| error.to_string())
             });

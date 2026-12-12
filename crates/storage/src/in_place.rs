@@ -143,7 +143,7 @@ impl Baseline {
                 target.documents = Some(Arc::new(documents));
                 Arc::from(bytes)
             };
-            publish(&target.path, previous.map(|_| target.bytes.as_ref()), &bytes, || checkpoint("staged"))?;
+            publish(&target.path, previous.map(|_| target.bytes.as_ref()), &bytes, checkpoint)?;
             target.needs_manifest = false;
             target.needs_upgrade = false;
             target.bytes = bytes;
@@ -276,7 +276,7 @@ pub fn create(
         if deflated && decode_packed(&target.bytes)?.documents != documents {
             return Err("The archive did not reproduce the saved project documents.".into());
         }
-        publish(&target.path, None, &target.bytes, || Ok(()))?;
+        publish(&target.path, None, &target.bytes, &mut |_| Ok(()))?;
     } else {
         crate::folder::save(&target.path, None, &documents, &mut |_| Ok(()))?;
     }
@@ -354,9 +354,11 @@ fn lock_archive(path: &Path) -> Result<File, String> {
 
 /// Serialize writers using a persistent sibling lock. Stage, flush, check the destination again,
 /// then atomically publish. Preserve Unix permissions on replacement and leave an unchanged file
-/// untouched; the lock is taken before that check, so a held lock refuses even an unchanged save. `expected` is the archive's bytes at the baseline, or `None` for a new archive; a
-/// mismatch refuses the save before anything is replaced.
-fn publish(path: &Path, expected: Option<&[u8]>, bytes: &[u8], after_staging: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+/// untouched; the lock is taken before that check, so a held lock refuses even an unchanged save.
+/// `expected` is the archive's bytes at the baseline, or `None` for a new archive; a mismatch
+/// refuses the save before anything is replaced. `checkpoint` is called at `"staged"`,
+/// `"verified"` and `"published"` so interruption tests can stop around the atomic rename.
+fn publish(path: &Path, expected: Option<&[u8]>, bytes: &[u8], checkpoint: &mut impl FnMut(&str) -> Result<(), String>) -> Result<(), String> {
     let verify = || {
         if existing(path)?.as_deref() != expected {
             let message = if expected.is_some() {
@@ -377,7 +379,7 @@ fn publish(path: &Path, expected: Option<&[u8]>, bytes: &[u8], after_staging: im
 
     let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
     staged.write_all(bytes).and_then(|()| staged.as_file().sync_all()).map_err(|error| format!("Could not stage project: {error}"))?;
-    after_staging()?;
+    checkpoint("staged")?;
     #[cfg(unix)]
     if expected.is_some() {
         let metadata = fs::symlink_metadata(path).map_err(|error| format!("Could not read project permissions: {error}"))?;
@@ -391,11 +393,13 @@ fn publish(path: &Path, expected: Option<&[u8]>, bytes: &[u8], after_staging: im
             .map_err(|error| format!("Could not preserve project permissions: {error}"))?;
     }
     verify()?;
+    checkpoint("verified")?;
     if expected.is_some() {
         staged.persist(path).map_err(|error| format!("Could not replace project: {error}"))?;
     } else {
         staged.persist_noclobber(path).map_err(|error| format!("Could not publish project: {error}"))?;
     }
+    checkpoint("published")?;
     Ok(())
 }
 
