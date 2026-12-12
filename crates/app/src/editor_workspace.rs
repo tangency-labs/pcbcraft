@@ -111,8 +111,9 @@ struct PendingReveal {
     target: ViewInput,
     policy: SelectionFollow,
     net: bool,
-    /// The source had an inspection when the reveal was queued. The reveal ends with it, so a
-    /// pruned inspection never hands its queued camera move to a kept edit selection.
+    /// A selection reveal was queued from an inspection. It ends with that inspection, so a
+    /// pruned inspection never hands its camera move to a kept edit selection. Net reveals
+    /// follow the net probe and never set it.
     inspection: bool,
 }
 
@@ -783,7 +784,7 @@ impl EditorViews {
                 })
                 && let Some(target) = view.input(session)
             {
-                let inspection = self.view(source.view()).is_some_and(|view| !view.inspection.is_empty());
+                let inspection = !net && self.view(source.view()).is_some_and(|view| !view.inspection.is_empty());
                 self.pending_reveal.insert(id, PendingReveal { source, target, policy, net, inspection });
             }
         }

@@ -507,3 +507,36 @@ fn a_pruned_inspection_does_not_follow_a_kept_selection() {
     assert!(h.state().views.view(pcb).unwrap().inspection.is_empty(), "hiding the pad's layers prunes the inspection");
     assert_eq!(placement(&h, sch), parked, "R1's kept footprint is not followed to its symbol");
 }
+
+/// A net Follow does not depend on an inspection beside it: pruning the inspected pad before the
+/// schematic pane paints still reveals the probed net there.
+#[test]
+fn a_pruned_inspection_keeps_a_queued_net_follow() {
+    let (mut h, sch, pcb) = fixture();
+    let ctx = h.ctx.clone();
+    let [r1, r2] = ["R1", "R2"].map(|reference| {
+        let project = h.state().session.project().unwrap();
+        project.symbols().iter().find(|symbol| project.reference(symbol) == reference).unwrap().id().to_string()
+    });
+    let pin = |symbol: &str| json!({"symbol":symbol,"terminal":"1"});
+    edit(&mut h, pcbcraft_engine::CONNECT_PINS, json!({"from":pin(&r1),"to":pin(&r2)}));
+    let footprint = keep_board_selection(&mut h, sch, pcb);
+    let parked = placement(&h, sch);
+    let land = pad(&h, "3");
+    h.state_mut().select_inspection(pcb, vec![land], "add").unwrap();
+    let (revision, root) = (h.state().session.revision(), h.state().session.history_root_revision());
+    let probe =
+        json!({"view":pcb.0,"target":{"kind":"pad","footprint":footprint,"pad":"3"},"expected_revision":revision,"history_root_revision":root});
+    h.state_mut().run_window_command(&ctx, "view.highlight_net", &probe).unwrap();
+    let layers: Vec<String> = {
+        let project = h.state().session.project().unwrap();
+        let target = h.state().views.view(pcb).unwrap().board.target.unwrap();
+        project.board_view(target).unwrap().layers().iter().map(|record| record.id.to_string()).collect()
+    };
+    for layer in layers {
+        h.state_mut().run_window_command(&ctx, "view.set_layer", &json!({"view":pcb.0,"layer":layer,"visible":false})).unwrap();
+    }
+    h.run();
+    assert!(h.state().views.view(pcb).unwrap().inspection.is_empty(), "hiding the pad's layers prunes the inspection");
+    assert_ne!(placement(&h, sch), parked, "the probed net is revealed in the schematic pane");
+}
