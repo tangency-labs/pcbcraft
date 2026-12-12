@@ -211,7 +211,8 @@ pub(crate) fn is_copper_contact_move(command: &str, params: &Value) -> bool {
 }
 
 /// The validated candidate of a [`MOVE_ITEMS`] edit against `source`, and the footprints it
-/// moves, or `None` when the move changes nothing. Shared by the synchronous command and the
+/// moves (the selection and the parts that follow it to keep driving dimensions, see
+/// `relations::follow`), or `None` when the move changes nothing. Shared by the synchronous command and the
 /// prepared copper-edit job so both publish the same document and refuse with the same errors:
 /// locked geometry, detached contacts (with `preserve_contacts`), shorts, out-of-range points
 /// and invalid references. Reads only `source`; the caller checks the revision and publishes.
@@ -238,6 +239,18 @@ pub(crate) fn move_candidate(source: &Arc<Project>, params: &Value) -> Result<Op
     if preserve_contacts && next.board == source.board {
         return Ok(None);
     }
+    let mut footprints = plan.items.footprints.clone();
+    if next.board.relations.is_some() {
+        // Dimension followers move after the selection, so their own track ends follow them.
+        let placed = next.clone();
+        let fixed = footprints.iter().filter_map(|id| crate::schematic::wiring::parse_id(id, "footprint-")).collect();
+        let followers: BTreeSet<String> =
+            super::relations::follow(source, &mut next, &fixed)?.into_iter().map(|id| format!("footprint-{id}")).collect();
+        if !followers.is_empty() {
+            super::track::carry_copper(&placed, &mut next, &followers)?;
+            footprints.extend(followers);
+        }
+    }
     let (mut tracks, mut vias) = (next.board.tracks.clone(), next.board.vias.clone());
     super::track::validate(&next, &mut tracks, &mut vias).map_err(invalid)?;
     super::arc::validate(&next, &next.board.arcs).map_err(invalid)?;
@@ -251,15 +264,15 @@ pub(crate) fn move_candidate(source: &Arc<Project>, params: &Value) -> Result<Op
         .chain(plan.carried.keys().copied())
         .chain(reshaped)
         .collect();
-    if preserve_contacts && (!affected.is_empty() || !plan.items.footprints.is_empty()) {
+    if preserve_contacts && (!affected.is_empty() || !footprints.is_empty()) {
         let before = source.board_view(target).ok_or_else(|| invalid("Board is unavailable."))?;
         let after = next.board_view(target).ok_or_else(|| invalid("Board is unavailable."))?;
-        if super::track::loses_contact(before, after, &affected, &plan.items.footprints) {
+        if super::track::loses_contact(before, after, &affected, &footprints) {
             return Err(invalid("This move would detach existing copper. Move the anchor with the selection or choose a different direction."));
         }
     }
-    if (!affected.is_empty() || !plan.items.footprints.is_empty())
-        && let Some(join) = super::track::short_for_copper_edit(&next, &affected, &plan.items.footprints).map_err(invalid)?
+    if (!affected.is_empty() || !footprints.is_empty())
+        && let Some(join) = super::track::short_for_copper_edit(&next, &affected, &footprints).map_err(invalid)?
     {
         return Err(join.refuse(|a, b| format!("This move would connect nets {a} and {b}."), &Default::default()));
     }
@@ -269,7 +282,7 @@ pub(crate) fn move_candidate(source: &Arc<Project>, params: &Value) -> Result<Op
         board.vias = vias;
     }
     let next = crate::clipboard::validate_candidate(next)?;
-    Ok(Some((next, plan.items.footprints)))
+    Ok(Some((next, footprints)))
 }
 
 impl Session {

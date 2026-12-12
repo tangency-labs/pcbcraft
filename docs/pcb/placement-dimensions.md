@@ -26,8 +26,10 @@ along a board axis the measure stays a `projection` on `x` or `y`.
   tie, so rounding never reverses the sign. A near-vertical edge therefore
   measures along +x and a near-horizontal edge along +y, as the axis edges do.
   An edge-to-edge dimension uses the normal of its first edge.
-- An edge-to-edge dimension needs parallel edges. A turn that takes one edge
-  out of parallel loses the dimension, and a new one between edges that are not
+- An edge-to-edge dimension needs parallel edges. Turning one of its parts
+  turns the other with it (see [turn and move](#turn-and-move-that-keep-dimensions)),
+  so the edges stay parallel.
+  A flip that takes one edge out of parallel loses the dimension, and a new one between edges that are not
   parallel is refused (`lost_reference`).
 - Turning a part keeps its point-to-edge dimensions, and its edge-to-edge
   dimensions whose edges stay parallel, while the edge stays available (a turned
@@ -88,10 +90,39 @@ nothing, so it does not count for these rules.
 ## What does not re-place parts
 
 Nothing is re-solved on undo, save or open, or by another edit. Moving or
-turning a footprint with the native commands keeps every dimension's value;
-`pcb.relations` then shows a driving dimension with its `target_nm` beside the
-live `measure` until its value is set again. On a board without dimensions,
+turning a footprint keeps its dimensions, as the next section says, and never
+changes a dimension's value. A driving dimension whose live measure differs from its value
+(on a board edited before this rule) shows its `target_nm` beside the live
+`measure` until its value is set again; a move keeps that measure as it is. On a board without dimensions,
 moves, locks and DRC are unchanged.
+
+## Turn and move that keep dimensions
+
+`pcb.move_items`, `pcb.set_footprint_transform` and `pcb.align_footprints`
+keep the dimensions of the parts they move or turn by any whole degree, in
+closed form, with no solver (Least movement):
+
+- The parts the command places end exactly where it puts them.
+- A turned part turns each edge-to-edge (`gap`) partner with it by the same
+  angle about the turned part's origin, so the edges stay parallel; the
+  partner's partners turn too. A flip to the other side turns no partner.
+- Then, on each axis, the parts tied to those parts by driving dimensions
+  follow along that axis, out through the axis tree, each by the distance that
+  gives its dimension back the measure it had before the edit. Nothing else
+  moves. A move by `dx` therefore carries every part on the same x tree by
+  `dx`; a turn carries the parts placed from a pad by that pad's movement.
+- Attached track ends follow every moved part, and the edit is one undo step.
+- A part cannot follow when a dimension holds it to the board origin: the edit
+  is refused with that dimension named (`held_by_origin`) and nothing changes.
+  A part placed from the origin by its own origin can still turn, and can move
+  along the other axis.
+- A dimension between two parts the command places differently, such as an
+  alignment of both, is refused with that dimension named
+  (`held_by_dimension`).
+- A locked part that would follow refuses the edit, with the dimension and
+  the locked part named.
+
+Reference dimensions only measure: they move nothing and refuse nothing.
 
 ## Storage
 
