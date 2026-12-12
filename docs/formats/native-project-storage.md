@@ -109,8 +109,10 @@ Folder saves and packed exports write `pcbcraft-project/68` for `project.json`
 `pcbcraft-project/70` while any placed part pins a 3D model record, with
 assembly variants optional, `pcbcraft-project/71` when a placed component
 has simulation source settings, `pcbcraft-project/72` while the
-[3D model storage](#3d-model-storage) setting is not all Link, or `pcbcraft-project/73`
-when scalar electrical names contain the reserved `${` prefix), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/20 for the
+[3D model storage](#3d-model-storage) setting is not all Link, `pcbcraft-project/73`
+when scalar electrical names contain the reserved `${` prefix, or `pcbcraft-project/74`
+while a net class has [thermal settings](net-classes.md#class-thermal-settings), with every
+earlier record optional), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/20 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
 `pcbcraft-board/59` for `board.json` unless its authored records require one of the
 [other current board write formats](#current-board-records). The instance document uses `pcbcraft-instances/12`.
@@ -236,8 +238,8 @@ net-class definition, stored as an optional `authored_intent` field under the
 net intent requires `pcbcraft-instances/12`; schematic-only net intent stays
 under `schematic_instances.net_registry`. The project envelope versions class
 intent too, so the nested `pcbcraft-net-classes/1` header is unchanged. Class
-[thermal settings](net-classes.md#class-thermal-settings) are versioned by that
-nested header instead: it becomes `pcbcraft-net-classes/2` only while a class has them. There is no
+[thermal settings](net-classes.md#class-thermal-settings) select `pcbcraft-project/74` with a
+nested `pcbcraft-net-classes/2` header, only while a class has them. There is no
 extra file, and physical board, sheet and archive container versions are unchanged.
 
 The payload contains one field, `voltage`, with `magnitude_volts`, `basis` and
@@ -352,7 +354,7 @@ pinned model records, as one undo step through the same command in the editor
 and over MCP. **Link** (the default) saves only the record. **Embed** also saves
 the exact bytes once per hash as `assets/<sha256>.step`, so the project reopens
 offline with them. The project default and a mode for single models are saved in
-`project.json` under `pcbcraft-project/72` or `pcbcraft-project/73`:
+`project.json` under `pcbcraft-project/72`, `/73` or `/74`:
 
 ```json
 "model_storage": {"default":"embed","models":[{"library":"parts-demo","id":"resistor-tall","revision":1,"mode":"link"}]},
@@ -363,8 +365,9 @@ offline with them. The project default and a mode for single models are saved in
   Entries are sorted by exact identity (library, id, revision), each listed once,
   at most 4,096. A project whose setting is all Link omits the field. It uses
   `pcbcraft-project/68`–`/71` unless a scalar electrical name contains the
-  reserved `${` prefix, which selects project/73. Project/72 requires the field.
-  Project/73 accepts it when present, and both formats require it for embedded
+  reserved `${` prefix, which selects project/73, or a net class has thermal settings,
+  which selects project/74. Project/72 requires the field. Project/73 and project/74
+  accept it when present, and all three formats require it for embedded
   `assets/<sha256>.step` files.
 - **What Embed copies.** A pinned record is embedded when its mode is Embed, its
   record says `redistribution: allowed`, and its bytes match the record's size and
@@ -1073,7 +1076,7 @@ so saving a project does not advance the format of an existing pinned footprint.
 | `library/symbols/<library>/<symbol>.r<revision>.json` | `pcbcraft-symbol/1` | One full pinned symbol copy, including its library ID |
 | `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance, and any authored assembly orientation statement or assembly label settings |
 | `library/models/<library>/<model>.r<revision>.json` | `pcbcraft-model/1` (accepted only with `project.json` format `pcbcraft-project/70`–`/73`) | One pinned 3D model record bound by a pinned part's package; never its geometry bytes |
-| `assets/<sha256>.step` | Exact STEP bytes (accepted with model storage in `project.json` format `pcbcraft-project/72` or `pcbcraft-project/73`) | The geometry of an embedded model record; see [3D model storage](#3d-model-storage) |
+| `assets/<sha256>.step` | Exact STEP bytes (accepted with model storage in `project.json` format `pcbcraft-project/72`, `/73` or `/74`) | The geometry of an embedded model record; see [3D model storage](#3d-model-storage) |
 | `library/lifecycle.json` | No own `format` field; optional, and accepted only with `project.json` format `pcbcraft-project/68` | Adopted publisher lifecycle assertions (full content) and project lifecycle policies; see the [lifecycle schema](../schemas/lifecycle-v1.schema.json) |
 
 A sheet-list entry contains `id`, `name` and `file`. The file and the document's

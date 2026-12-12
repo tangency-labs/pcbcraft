@@ -113,20 +113,22 @@ fn update_keeps_omitted_thermal_clears_an_empty_object_and_refuses_bad_values() 
     assert!(thermal(&s).is_empty());
 }
 
-/// Thermal settings select catalog format 2 only while a class has them. Saves without them keep
-/// format 1, reopening and saving again is a zero diff, and older vocabularies refuse them.
+/// Thermal settings select project/74 and catalog format 2 only while a class has them. Saves
+/// without them keep their project header and format 1, reopening and saving again is a zero diff,
+/// and an earlier reader reports a newer file rather than the unknown class field.
 #[test]
 fn thermal_settings_select_catalog_format_two_and_round_trip() {
     let mut s = schematic_project();
     let id = class(&mut s, "Power", json!({}));
     let plain = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(document(&plain, ENTRY_POINT)["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
     assert_eq!(document(&plain, ENTRY_POINT)["net_classes"]["format"], FORMAT);
 
     apply(&mut s, net_classes::UPDATE, json!({"class":id,"name":"Power","rules":{},"thermal":{"connection":"thermal","spoke_width_nm":250_000}}))
         .unwrap();
     let thermal = encode_documents(s.snapshot().unwrap()).unwrap();
     let entry = document(&thermal, ENTRY_POINT);
-    assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT, "the project envelope is unchanged");
+    assert_eq!(entry["format"], "pcbcraft-project/74");
     assert_eq!(entry["net_classes"]["format"], THERMAL_FORMAT);
     assert_eq!(entry["net_classes"]["definitions"][0]["thermal"], json!({"connection":"thermal","spoke_width_nm":250_000}));
     assert_eq!(encode_documents(decode_documents(&thermal).unwrap()).unwrap(), thermal);
@@ -138,7 +140,16 @@ fn thermal_settings_select_catalog_format_two_and_round_trip() {
     refused(&thermal, |v| v["net_classes"]["definitions"][0]["thermal"] = json!({}), "requires class thermal settings");
     refused(&thermal, |v| v["net_classes"]["definitions"][0]["thermal"]["spoke_width_nm"] = json!(1), "spoke_width_nm must be");
     refused(&thermal, |v| v["net_classes"]["definitions"][0]["thermal"]["spoke_angle_mdeg"] = json!(0), "unknown field");
-    refused(&thermal, |v| v["format"] = json!("pcbcraft-project/63"), "Class thermal settings require pcbcraft-project/68");
+    for earlier in ["pcbcraft-project/68", "pcbcraft-project/73"] {
+        refused(&thermal, |v| v["format"] = json!(earlier), "Class thermal settings require pcbcraft-project/74");
+    }
+    refused(&plain, |v| v["format"] = json!("pcbcraft-project/74"), "that format requires them");
+    // How a reader that knows neither the project format nor the class field reports the file.
+    let unknown = |v: &mut Value| {
+        v["format"] = json!("pcbcraft-project/75");
+        v["net_classes"]["definitions"][0]["thermal_of_the_future"] = json!({});
+    };
+    refused(&thermal, unknown, "saved by a newer PCBCraft in format pcbcraft-project/75; this version reads formats up to pcbcraft-project/74");
 
     // Clearing returns to format 1; the definition differs from `plain` only in its revision.
     apply(&mut s, net_classes::UPDATE, json!({"class":id,"name":"Power","rules":{},"thermal":{}})).unwrap();
@@ -146,6 +157,7 @@ fn thermal_settings_select_catalog_format_two_and_round_trip() {
     let mut expected = document(&plain, ENTRY_POINT);
     expected["net_classes"]["definitions"][0]["revision"] = json!(3);
     assert_eq!(document(&cleared, ENTRY_POINT)["net_classes"], expected["net_classes"]);
+    assert_eq!(document(&cleared, ENTRY_POINT)["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
     s.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), thermal);
 }

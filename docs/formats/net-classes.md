@@ -190,14 +190,13 @@ Older project headers reject class records; formats 20/21 reject missing, null,
 empty or invalid catalogs. The historical single-document encoder refuses to
 discard classes.
 
-Thermal settings are versioned by the catalog's own header. A catalog is written
-as `pcbcraft-net-classes/2` only while at least one class has thermal settings,
-and as `pcbcraft-net-classes/1` otherwise, so projects without them keep their
-bytes. Format 2 requires a class with thermal settings and format 1 refuses them,
-so each catalog has one encoding, and builds that know only format 1 refuse the
-settings by version instead of dropping them. Format 2 is accepted only under the
-current project vocabulary (`pcbcraft-project/68` and later); the project
-header itself is unchanged.
+Thermal settings are versioned by the project header and the catalog's own. While at
+least one class has them, the project is written as `pcbcraft-project/74` and its
+catalog as `pcbcraft-net-classes/2`; otherwise the project keeps its earlier header and
+`pcbcraft-net-classes/1`, so projects without them keep their bytes. Format 2 requires a class with thermal settings and format 1 refuses them,
+so each catalog has one encoding. Project/74 likewise requires the settings and other
+project formats refuse them. An older build reports that the project was saved by a
+newer version.
 
 Inspection does not migrate a legacy snapshot. A successful authored class edit
 adopts current folder/occurrence metadata atomically when needed; Undo restores

@@ -61,6 +61,10 @@ pub const STORAGE_PROJECT_FORMAT: &str = "pcbcraft-project/72";
 /// Current optional records plus variable substitution in scalar electrical names. Earlier
 /// readers must refuse this envelope instead of silently treating those names as literals.
 const VARIABLE_NET_PROJECT_FORMAT: &str = "pcbcraft-project/73";
+/// Project/73 (each of its optional records still optional) plus net classes with thermal
+/// settings, which it requires. Written only while a class has them, so earlier readers report a
+/// newer file instead of an unknown class field, and other projects keep their header.
+pub(crate) const CLASS_THERMAL_PROJECT_FORMAT: &str = "pcbcraft-project/74";
 /// All files of a project together: the JSON document set plus its embedded model assets.
 pub const MAX_STORED_BYTES: usize = MAX_DOCUMENTS_BYTES + super::assets::MAX_MODEL_ASSETS_BYTES;
 
@@ -356,7 +360,7 @@ pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> b
 }
 
 /// Whether a native project entry point owns the top-level `variants` folder:
-/// `pcbcraft-project/69` always does, and versions 70–73 do when they carry a non-null
+/// `pcbcraft-project/69` always does, and versions 70–74 do when they carry a non-null
 /// `assembly_variants` field.
 pub fn project_owns_variants(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -369,7 +373,11 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
         header.format == VARIANT_PROJECT_FORMAT
             || (matches!(
                 header.format.as_str(),
-                MODEL_PROJECT_FORMAT | SIMULATION_PROJECT_FORMAT | STORAGE_PROJECT_FORMAT | VARIABLE_NET_PROJECT_FORMAT
+                MODEL_PROJECT_FORMAT
+                    | SIMULATION_PROJECT_FORMAT
+                    | STORAGE_PROJECT_FORMAT
+                    | VARIABLE_NET_PROJECT_FORMAT
+                    | CLASS_THERMAL_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
@@ -386,8 +394,11 @@ fn project_write_format_for(
     has_source_settings: bool,
     has_model_storage: bool,
     has_variable_names: bool,
+    has_class_thermal: bool,
 ) -> &'static str {
-    if has_variable_names {
+    if has_class_thermal {
+        CLASS_THERMAL_PROJECT_FORMAT
+    } else if has_variable_names {
         VARIABLE_NET_PROJECT_FORMAT
     } else if has_model_storage {
         STORAGE_PROJECT_FORMAT
@@ -420,6 +431,7 @@ fn project_write_format(project: &Project) -> &'static str {
         project.components.values().any(|part| part.simulation_source.is_some()),
         !project.model_storage.is_default(),
         has_variable_net_names(project),
+        project.net_classes.has_thermal(),
     )
 }
 
@@ -564,7 +576,8 @@ impl ProjectDocument {
             | MODEL_PROJECT_FORMAT
             | SIMULATION_PROJECT_FORMAT
             | STORAGE_PROJECT_FORMAT
-            | VARIABLE_NET_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | VARIABLE_NET_PROJECT_FORMAT
+            | CLASS_THERMAL_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -880,7 +893,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Project/70 is the current vocabulary with pinned 3D model records and optional assembly
     // variants; project/69 requires a nonempty variant registry and forbids pinned model records.
     // Project/73 allows scalar name substitution and carries embedded assets if configured.
-    let variable_format = project.format == VARIABLE_NET_PROJECT_FORMAT;
+    // Project/74 accepts every project/73 record and requires a class with thermal settings.
+    let class_thermal_format = project.format == CLASS_THERMAL_PROJECT_FORMAT;
+    let variable_format = class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
     let storage_format = project.format == STORAGE_PROJECT_FORMAT || (variable_format && project.model_storage.is_some());
     let simulation_format = variable_format || storage_format || project.format == SIMULATION_PROJECT_FORMAT;
     if !simulation_format && project.components.iter().any(|part| part.simulation_source.is_some()) {
@@ -1300,10 +1315,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if !current_format && (net_intent || class_intent) {
         return Err(format!("Authored electrical intent requires {CURRENT_PROJECT_FORMAT}."));
     }
-    // The catalog's own format versions class thermal settings; only the current project
-    // vocabulary (project/68 and later) ever carries a format 2 catalog.
-    if !current_format && net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal) {
-        return Err(format!("Class thermal settings require {CURRENT_PROJECT_FORMAT} or later."));
+    if class_thermal_format != net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal) {
+        return Err(format!("Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT}, and that format requires them."));
     }
     let has_numbers = stored_registry.is_some_and(crate::nets::Registry::has_generated_numbers);
     if !supports_part_groups {
@@ -2832,7 +2845,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = VARIABLE_NET_PROJECT_FORMAT;
+    const NEWEST: &'static str = CLASS_THERMAL_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3384,6 +3397,7 @@ impl DocumentsEncoder {
                         self.header.has_source_settings,
                         !p.model_storage.is_default(),
                         self.header.has_variable_names,
+                        p.net_classes.has_thermal(),
                     );
                     write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
