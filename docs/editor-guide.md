@@ -183,13 +183,23 @@ file…** asks you to finish it first. Right-click an imported card and choose *
 in use, its light or dark base takes over. Removing is not undone by **Cancel**:
 to use that theme again, import its file again.
 
+The **Theme** heading says how many themes there are, such as "28 themes". The
+filter buttons above the cards limit them: **Light** or **Dark**, **Standard** or
+**High contrast**, and **Imported**. Each button shows how many themes it would
+leave with the other filters kept. Click a button again to turn it off. When no
+theme matches, the picker says so; **Clear filters** shows every theme again.
+Filters only change which cards show, never the theme in use, and they are not
+saved.
+
 A theme changes the interface: panels, text, accents, fields, the Home page and
 dialogs. The schematic and stackup material colours keep PCBCraft's own, picked
 by the theme's light or dark base. PCB canvas colours have their own section on
 the same page, described under [PCB colour scheme](#pcb-colour-scheme).
 Agents choose a theme with `app.set_preferences` `theme_file` (an ID from
 `inspect_editor` `preferences.themes`), import one with `theme_import`, or click
-the live targets `preferences:theme:<id>` and `preferences:theme_import`.
+the live targets `preferences:theme:<id>` and `preferences:theme_import`. The
+filter buttons are `preferences:theme_filter:light`, `:dark`, `:standard`,
+`:high_contrast` and `:imported`.
 
 The PCB canvas starts with its grid hidden; **Appearance → PCB grid** chooses
 **Off**, **Dots** or **Lines** for all PCB views and windows. This choice is remembered
@@ -414,7 +424,7 @@ not place; select the wire too, or use **M** to disconnect it.
 
 To line selected symbols up or space them evenly, choose **Align to Left**, **Right**,
 **Top**, **Bottom**, a center line, or **Distribute Horizontally** or **Vertically** from
-the **Modify** menu. Ground stubs and labels hanging off a pin move with the symbol,
+the **Modify** menu, or right-click the selection and open **Align**. Ground stubs and labels hanging off a pin move with the symbol,
 T-junctions slide along their rail, and other wires stretch; a choice that would change
 connectivity is refused. See [align and distribute symbols](schematic/align-distribute.md).
 
@@ -448,8 +458,11 @@ including with **W**; remove the mark first. Hovering or quickly clicking near
 an X does not start a wire. Older saved conflicts remain visible in the check.
 The check is a snapshot of one revision: after a project edit, or an Undo or Redo of one, the
 dialog hides its rows and says the schematic changed until you choose **Run again**.
-MCP reads the same report. The no-connect rule is the only ERC rule so far; it
-does not implement type-conflict or power-driver checks.
+MCP reads the same report. ERC checks no-connect markers and open endpoints,
+[bus names and entries](schematic/net-labels.md#bus-wires-and-entries),
+and [hierarchical labels on sheets without a parent placement](schematic/hierarchical-sheets.md).
+Choose **Show** to navigate to an unmatched label finding. Parent sheet-pin mismatch,
+boundary direction, type-conflict and power-driver checks are not part of this report.
 See the [identity and storage contract](schematic/no-connect-markers.md).
 
 ### Wires
@@ -915,7 +928,9 @@ offers highlight only (the default), all views, other views following primary,
 or primary following other views. Following reveals out-of-view items once while
 preserving zoom. When you select a PCB footprint, a following schematic pane
 can switch to the sheet containing its linked symbol. The pane does not take
-focus or select that symbol for editing. Primary is the original view even if detached, and its
+focus or select that symbol for editing. An inspected pin or pad highlights its exact
+[counterparts](schematic/pin-pad-selection.md#counterparts-in-other-views) in the other views
+without following them, and the status bar names one that has none. Primary is the original view even if detached, and its
 pane keeps the role whichever sheet it shows; closing it transfers that role to the main window's focused view. Delete acts only on the
 focused view's own selection, and clearing the source selection clears its
 highlights.
@@ -1105,6 +1120,19 @@ remain documentation in the native board.
 
 Select **Board Outline** when drawing the physical boundary. Its centerline
 continues to define the board edge; a closed boundary is required for fabrication.
+Board drawings also support exact circular-arc edges (such as rounded corners or
+two-arc circular cut-outs), authored through MCP or command calls. DRC measures
+edge clearance against the circular arcs, not their chords. For containment it
+uses the same sweeps and closes quantized joins with a radial step of at most
+1 nm; points on a curved contour's boundary are outside its fill. The 2D canvas
+currently displays, hit-tests and fits curved drawings using their straight
+chords and moves them as whole shapes, preserving and translating their arc
+centers. Fabrication export refuses curved drawings on any layer. Exact and
+display 3D substrate generation refuse curved **Board Outline** drawings only;
+curved artwork elsewhere does not block a valid straight substrate, and 3D
+solder-mask and silkscreen surfaces render curved strokes along their circular arcs.
+Copper zone fill is unavailable with a curved closed **Board Outline**, including
+curved cut-outs; curved artwork on other layers does not block pouring.
 A closed Board Outline drawn inside another is a cut-out, a hole through the board,
 and one drawn inside a cut-out is board again: closed outlines whose boundaries cross,
 touch or share an edge (such as an L-shaped board drawn as two overlapping rectangles or
@@ -1248,7 +1276,9 @@ and leaves them in the design. Repeated generation from the same captured inputs
 exporter build produces the same archive. The stem determines filenames, and exporter
 versions appear in the Gerber header. Saving can be cancelled, busy or fail at the
 destination; generation alone is not a successful save. Run DRC first: outputs do not
-check the design.
+check the design. **Generate assembly drawing** in the same form saves the board's
+[assembly drawing](manufacturing/assembly-drawings.md#in-the-editor) PDF, with notes from the
+chosen User layer.
 
 Choose **Manufacturing** from the workspace picker, or from **Manufacture →
 Fabrication** in PCB Layout. In Manufacturing, **Open ZIP** opens a PCBcraft
@@ -1264,7 +1294,8 @@ checked for required copper, outline and plated drill files. Select an open
 outline finding to center on an endpoint.
 
 The review uses the exported coordinates and checks that frame identifiers agree
-when present. The workspace is read-only. The manifest records
+when present. The workspace is read-only. Its bottom status bar names the project
+and shows errors and notices, as in Schematic and PCB Layout. The manifest records
 the generator version and file hashes. It cannot identify the source board
 revision or tell whether it matches a board currently open in the editor. The
 viewer supports PCBcraft’s bare-board exports, including round drill hits and
@@ -1420,6 +1451,23 @@ MCP; both join the selected segments that lie on one line with the same layer an
 width into one segment per run, in one undo step. Two segments join only at an
 end where no other track ends and no via or pad touches, so junctions and
 connections stay where they are; locked segments are left alone.
+
+When re-routing an existing connection through `pcb.add_tracks`, passing
+`remove_loops: true` deletes the redundant old segments (and any now-redundant
+internal vias, reporting any removed authored teardrops in `removed_teardrops`)
+of the cycle closed by the new route in the same undo step, leaving pad
+connectivity and copper outside the cycle unchanged; a ring that already had two
+old paths keeps both. Loop removal keeps and reports old paths that are wider
+than the new route, contain locked copper, or contain an internal via with an
+explicit net assignment (including board-local net assignments) or a test-point
+mark, or a segment whose board-local net no pad, via or new copper on the same
+island also carries (every such old segment is kept, so the island never loses
+that net), or copper that touches a copper pour of the same net (or of a net
+that cannot be confirmed), since the pour may connect it to other pads. Locked
+copper is reported in place of the wider-path reason when a path has both.
+Previewing loop removals without changing the board requires both
+`remove_loops: true` and `dry_run: true`, with `replacements` and `via_moves`
+omitted.
 
 The **Tracks** and **Vias**
 selection filters turn picking of each off, by click, drag, U or box, and drop that kind

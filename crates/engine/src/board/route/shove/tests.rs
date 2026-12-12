@@ -2121,42 +2121,53 @@ fn connected_drag_does_not_highlight_its_own_forward_bend() {
     }
 }
 
-/// Touching a foreign via must light up that via alone, even while the proposed
-/// segment still touches the original via and a fixed leg on its own net.
+/// With and without an unrelated arc, the foreign via is the only blocker while the
+/// segment retains its own via/leg. The explicit collision override permits the short
+/// as a warning and Undo restores the original board.
 #[test]
 fn highlight_drag_identifies_only_the_foreign_contact() {
-    let mut s = crate::board::track::tests::routed_fixture();
-    let layer = copper_layers(&s)[0];
-    let joint = p(50, 100);
-    let foreign = p(85, 150);
-    let (own, legs) = via_with_followers(&mut s, joint, &[(layer, p(85, 100), 250_000), (layer, p(25, 100), 250_000)]);
-    let (obstacle, _) = via_with_followers(&mut s, foreign, &[]);
-    let registry = s.snapshot().unwrap().inspect_net_registry().unwrap();
-    for (i, via) in [own, obstacle].into_iter().enumerate() {
-        s.apply(
-            crate::board::via_nets::SET_VIA_NET,
-            &json!({"vias":[via],"target":{"kind":"derived","anchor":registry["nets"][i]["anchor"]},"expected_revision":s.revision()}),
-        )
-        .unwrap();
+    for with_arc in [false, true] {
+        let mut s = crate::board::track::tests::routed_fixture();
+        let layer = copper_layers(&s)[0];
+        let joint = p(50, 100);
+        let foreign = p(85, 150);
+        let (own, legs) = via_with_followers(&mut s, joint, &[(layer, p(85, 100), 250_000), (layer, p(25, 100), 250_000)]);
+        let (obstacle, _) = via_with_followers(&mut s, foreign, &[]);
+        let registry = s.snapshot().unwrap().inspect_net_registry().unwrap();
+        for (i, via) in [own, obstacle].into_iter().enumerate() {
+            s.apply(
+                crate::board::via_nets::SET_VIA_NET,
+                &json!({"vias":[via],"target":{"kind":"derived","anchor":registry["nets"][i]["anchor"]},"expected_revision":s.revision()}),
+            )
+            .unwrap();
+        }
+        if with_arc {
+            s.apply(
+                crate::board::arc::SET_ARCS,
+                &json!({"board":view(&s).target.board,"arcs":[{"id":Uuid::from_u128(17),"layer":layer,"width_nm":250_000,
+        "center":p(200,200),"start":p(210,200),"end":p(200,210),"direction":"clockwise"}],"expected_revision":s.revision()}),
+            )
+            .unwrap();
+        }
+        for warn in [true, false] {
+            let params = json!({"tracks":[{"track":legs[0].id,"start":foreign,"end":joint}],"mode":"highlight","allow_clearance_violations":warn,"expected_revision":s.revision()});
+            assert!(
+                matches!(s.apply(crate::RESHAPE_TRACKS, &params), Err(crate::CommandError::CopperCollision { blockers }) if blockers == BTreeSet::from([obstacle.to_string()]))
+            );
+        }
+        let original = encode_documents(s.snapshot().unwrap()).unwrap();
+        let free = json!({"tracks":[{"track":legs[0].id,"start":foreign,"end":joint}],"mode":"highlight","allow_copper_collisions":true,"expected_revision":s.revision()});
+        let mut job = s.prepare_copper_edit(crate::RESHAPE_TRACKS, &free).unwrap();
+        while !job.step(256) {}
+        let candidate = job.take_result().unwrap().unwrap();
+        assert_eq!(candidate.drag_clearance_collisions(), &BTreeSet::from([obstacle.to_string()]));
+        s.commit_copper_edit(candidate).unwrap();
+        let board = view(&s);
+        assert_eq!(board.tracks().iter().find(|t| t.id == legs[0].id).unwrap().start, foreign);
+        assert!(board.check_design(board.effective_rules().values).counts.contains_key(&crate::board::drc::Kind::Short));
+        s.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), original);
     }
-    for warn in [true, false] {
-        let params = json!({"tracks":[{"track":legs[0].id,"start":foreign,"end":joint}],"mode":"highlight","allow_clearance_violations":warn,"expected_revision":s.revision()});
-        assert!(
-            matches!(s.apply(crate::RESHAPE_TRACKS, &params), Err(crate::CommandError::CopperCollision { blockers }) if blockers == BTreeSet::from([obstacle.to_string()]))
-        );
-    }
-    let original = encode_documents(s.snapshot().unwrap()).unwrap();
-    let free = json!({"tracks":[{"track":legs[0].id,"start":foreign,"end":joint}],"mode":"highlight","allow_copper_collisions":true,"expected_revision":s.revision()});
-    let mut job = s.prepare_copper_edit(crate::RESHAPE_TRACKS, &free).unwrap();
-    while !job.step(256) {}
-    let candidate = job.take_result().unwrap().unwrap();
-    assert_eq!(candidate.drag_clearance_collisions(), &BTreeSet::from([obstacle.to_string()]));
-    s.commit_copper_edit(candidate).unwrap();
-    let board = view(&s);
-    assert_eq!(board.tracks().iter().find(|t| t.id == legs[0].id).unwrap().start, foreign);
-    assert!(board.check_design(board.effective_rules().values).counts.contains_key(&crate::board::drc::Kind::Short));
-    s.apply("edit.undo", &Value::Null).unwrap();
-    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), original);
 }
 
 /// Stacking tracks is still a collision when they already connect elsewhere.

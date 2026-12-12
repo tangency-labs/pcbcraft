@@ -205,6 +205,10 @@ menu with a right click on a projected point or the canvas. Contexts include
 `board`, `route`, `schematic`, and `schematic_tool`. Schematic symbol and wire
 menus include the object ID, and wire menus also include the segment index.
 Use `ui.handles` to discover the current menu actions and their availability.
+A multi-object schematic selection with two or more symbols adds the
+`canvas_menu:VIEW_ID:schematic:Align` submenu; open it to reach rows named
+after the Modify menu choices, such as
+`canvas_menu:VIEW_ID:schematic:Align:Align to Left`.
 Over a pad, copper or airwire with a persistent net, the `board` menu also has
 `ratsnest:hide` or `ratsnest:show`, `ratsnest:only` and `ratsnest:all`, for
 example `canvas_menu:VIEW_ID:board:ratsnest:only`; `all` is disabled while the
@@ -346,6 +350,11 @@ prefix. When density choices are visible, use `catalog:density:small`,
 `catalog:filters:has_manufacturer_parts` keeps parts with an orderable option,
 and `catalog:filters:enabled`, `catalog:filters:manufacturer` and
 `catalog:filters:footprint` change the saved placement filters.
+`catalog:filters:package_name` and `catalog:filters:manufacturer_name` open the
+name dropdowns; choose `:any` or the JSON-quoted name under that prefix, such as
+`catalog:filters:package_name:"0603"`.
+`catalog:compare:add` picks the selected part or manufacturer part for the
+comparison, and `catalog:compare:close` closes it.
 Where a pinned project part has an unplaced unit, open `catalog:existing_unit` and select
 `catalog:existing_unit:[COMPONENT_ID,UNIT_ID]`.
 
@@ -520,7 +529,10 @@ engine mutation disguised by a cursor animation.
 The addressed window must be focused. Physical input, loss of focus/visibility,
 resizing/scaling, a changed project/input destination (including detaching,
 redocking or closing the addressed window), a file operation, endpoint
-revocation or the five-second deadline cancels remaining events. Assistant jobs
+revocation or the five-second deadline cancels remaining events. Input-method
+state changes, such as the IME opening or closing when a text field gains or
+loses focus, are not physical input; text composed or committed through an IME
+is. Assistant jobs
 also belong to their originating reply and stop when that reply is stopped or
 replaced. Named destinations are checked again before button events. `ui.cancel`
 takes empty parameters and cancels explicitly. Cancellation releases owned input

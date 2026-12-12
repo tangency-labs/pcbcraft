@@ -147,9 +147,10 @@ fn a_final_bytes_copper_latch_fit_and_overflow() {
         &[crate::Point { x_nm: 40_000_000, y_nm: 40_000_000 }, crate::Point { x_nm: 41_000_000, y_nm: 40_000_000 }],
     )
     .unwrap();
+    // A turn that leaves the two edges out of parallel latches the gap as lost.
     let edge = pick(&mut s, 0, "pad.edge", Some("1"));
-    let point = pick(&mut s, 1, "fp.origin", None);
-    add(&mut s, "point_edge", edge, point);
+    let other = pick(&mut s, 1, "pad.edge", Some("1"));
+    add(&mut s, "gap", edge, other);
     let fp = &s.project().unwrap().board.footprints()[0];
     let args = json!({"footprint":format!("footprint-{}",fp.id),"x_nm":fp.x_nm,"y_nm":fp.y_nm,"rotation":37});
     let start = bytes(&s);

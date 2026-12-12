@@ -1,7 +1,11 @@
 use super::*;
 use crate::{
-    Session,
+    CommandError, Session,
     board::{
+        arc::Direction,
+        drawing::{ADD_DRAWING, DrawingArc, SET_DRAWING},
+        drc::Kind::ZoneFillUnavailable,
+        setup::LayerPurpose,
         track::tests::{copper_layers, routed_fixture, view},
         zones::{ADD_ZONE, Options},
     },
@@ -49,6 +53,58 @@ fn headless_refill_and_status_are_revision_checked_derived_results() {
     assert_eq!(ready["revision"], revision);
     assert_eq!(s.revision(), revision);
     assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), native);
+}
+
+/// A multi-vertex outline with an inward arc must not pour across the notch's chord.
+#[test]
+fn curved_outer_outline_refuses_zone_fill() {
+    let mut s = fixture(Connection::Solid, 0);
+    let outline = view(&s).drawings().into_iter().find(|d| d.closed).unwrap();
+    let arcs = [DrawingArc { edge: 0, center: Point { x_nm: 10_000_000, y_nm: -5_000_000 }, direction: Direction::Counterclockwise }];
+    s.apply(SET_DRAWING, &json!({"drawing":outline.id,"points":outline.points,"closed":true,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
+    assert_curved_outline_fill_unavailable(&mut s);
+}
+
+/// A two-vertex circular cut-out is valid drawing geometry, not a malformed polygon.
+#[test]
+fn circular_cutout_refuses_zone_fill() {
+    let mut s = fixture(Connection::Solid, 0);
+    add_closed_curved_drawing(&mut s, LayerPurpose::Outline);
+    assert_curved_outline_fill_unavailable(&mut s);
+}
+
+/// Even a closed curved drawing on a different layer is not a fill boundary.
+#[test]
+fn curved_silkscreen_does_not_block_zone_fill() {
+    let mut s = fixture(Connection::Solid, 0);
+    add_closed_curved_drawing(&mut s, LayerPurpose::Silkscreen);
+    let ready = s.execute(REFILL_ZONES, &json!({})).unwrap();
+    assert_eq!(ready["zone_fill"]["result"]["state"], "ready");
+    let fill = view(&s).filled_zones().unwrap().unwrap();
+    assert_eq!(fill.zones.len(), 1);
+    assert!(!fill.zones[0].islands.is_empty());
+}
+
+/// Author the same closed circle on the selected layer to isolate layer purpose in fill.
+fn add_closed_curved_drawing(s: &mut Session, purpose: LayerPurpose) {
+    let layer = view(s).layers().into_iter().find(|layer| layer.purpose == purpose).unwrap().id;
+    let points = [Point { x_nm: 9_000_000, y_nm: 15_000_000 }, Point { x_nm: 11_000_000, y_nm: 15_000_000 }];
+    let center = Point { x_nm: 10_000_000, y_nm: 15_000_000 };
+    let arcs = [0, 1].map(|edge| DrawingArc { edge, center, direction: Direction::Clockwise });
+    s.apply(ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"stroke_nm":250_000,"arcs":arcs,"expected_revision":s.revision()}))
+        .unwrap();
+}
+
+/// Assert that both the explicit pour and DRC surface the refusal without publishing copper.
+fn assert_curved_outline_fill_unavailable(s: &mut Session) {
+    let error = s.execute(REFILL_ZONES, &json!({})).unwrap_err();
+    assert!(matches!(error, CommandError::Unavailable(ref message) if message.contains("curved Board Outline")), "{error:?}");
+    let status = s.execute(INSPECT_FILL, &json!({})).unwrap();
+    assert_eq!(status["zone_fill"]["result"]["state"], "unavailable");
+    let v = view(s);
+    let report = v.check_design(v.effective_rules().values);
+    assert_eq!(report.counts.get(&ZoneFillUnavailable), Some(&1), "{report:#?}");
+    assert!(report.violations.iter().any(|finding| finding.kind == ZoneFillUnavailable && finding.message.contains("curved Board Outline")));
 }
 
 /// Read-only observations capture authority even without material. A ready observation retains
@@ -1523,8 +1579,12 @@ fn unconnected_island_area_limit_selects_its_board_format() {
     assert!(decode_documents(&combined).err().unwrap().contains("unconnected island area limit must be 0"));
     let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/82")).err().unwrap();
     assert!(error.contains("board format 82 requires a zone minimum width"), "{error}");
+    // Format 83 is the readable reference-intent header; without reference records it refuses
+    // on its own gate, so the newer-release probe moves above the reader ceiling at 85.
     let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/83")).err().unwrap();
-    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/83"), "{error}");
+    assert!(error.contains("reference_intent requires board format 83, 84, 85, 86 or 87"), "{error}");
+    let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/88")).err().unwrap();
+    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/88"), "{error}");
     // Format 81 also requires a multi-layer zone, which this board lacks.
     let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/81")).err().unwrap();
     assert!(error.contains("board format 81 requires a zone on several copper layers"), "{error}");
@@ -1572,17 +1632,12 @@ fn unconnected_island_area_limit_with_a_multi_layer_zone_selects_format_81() {
         documents.insert(path.clone(), text(&both).replacen("\"format\": \"pcbcraft-board/81\"", &format!("\"format\": \"{to}\""), 1).into_bytes());
         documents
     };
-    assert!(
-        decode_documents(&with_header("pcbcraft-board/73"))
-            .err()
-            .unwrap()
-            .contains("a zone layers list requires board format 70, 75, 79, 80, 81 or 82")
-    );
+    assert!(decode_documents(&with_header("pcbcraft-board/73")).err().unwrap().contains("a zone layers list requires board format 70, 75 or 79–87"));
     assert!(
         decode_documents(&with_header("pcbcraft-board/70"))
             .err()
             .unwrap()
-            .contains("min_unconnected_island_area_nm2 requires board format 73, 81 or 82")
+            .contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86 or 87")
     );
     // Format 79 refuses this board earlier, for lacking matching groups or a mask entry.
     assert!(decode_documents(&with_header("pcbcraft-board/79")).is_err());
@@ -1590,8 +1645,12 @@ fn unconnected_island_area_limit_with_a_multi_layer_zone_selects_format_81() {
     // which this board lacks.
     let error = decode_documents(&with_header("pcbcraft-board/82")).err().unwrap();
     assert!(error.contains("board format 82 requires a zone minimum width"), "{error}");
+    // Format 83 is the readable reference-intent header and refuses on its own gate; the
+    // newer-release probe sits above the reader ceiling at 85.
     let error = decode_documents(&with_header("pcbcraft-board/83")).err().unwrap();
-    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/83; this version reads formats up to pcbcraft-board/82"), "{error}");
+    assert!(error.contains("reference_intent requires board format 83, 84, 85, 86 or 87"), "{error}");
+    let error = decode_documents(&with_header("pcbcraft-board/88")).err().unwrap();
+    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/88; this version reads formats up to pcbcraft-board/87"), "{error}");
 
     // Back to one layer: format 73 and its earlier bytes.
     s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone,"layers":[copper_layers(&s)[0]],"expected_revision":s.revision()})).unwrap();
@@ -1658,18 +1717,22 @@ fn minimum_width_with_an_unconnected_island_area_limit_selects_format_82() {
     };
     for header in ["pcbcraft-board/69", "pcbcraft-board/75"] {
         let error = with_header(&both, header);
-        assert!(error.contains("min_unconnected_island_area_nm2 requires board format 73, 81 or 82"), "{header}: {error}");
+        assert!(error.contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86 or 87"), "{header}: {error}");
     }
     let error = with_header(&both, "pcbcraft-board/73");
-    assert!(error.contains("minimum width requires board format 69, 75, 80 or 82"), "{error}");
+    assert!(error.contains("minimum width requires board format 69, 75, 80 or 82–87"), "{error}");
     // Format 81 refuses this board first for lacking a multi-layer zone; it never accepts a width.
     assert!(!with_header(&both, "pcbcraft-board/81").is_empty());
     // Format 80 accepts the width but requires a driving relation and refuses the limit.
-    assert!(with_header(&both, "pcbcraft-board/80").contains("driving relations require board format 80 or 82"));
+    assert!(with_header(&both, "pcbcraft-board/80").contains("driving relations require board format 80, 82, 83, 84, 85, 86 or 87"));
     assert!(with_header(&width_only, "pcbcraft-board/82").contains("board format 82 requires a zone with min_unconnected_island_area_nm2"));
     assert!(with_header(&limit_only, "pcbcraft-board/82").contains("board format 82 requires a zone minimum width"));
+    // Format 83 is the readable reference-intent header and refuses on its own gate; the
+    // newer-release probe sits above the reader ceiling at 85.
     let error = with_header(&both, "pcbcraft-board/83");
-    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/83; this version reads formats up to pcbcraft-board/82"), "{error}");
+    assert!(error.contains("reference_intent requires board format 83, 84, 85, 86 or 87"), "{error}");
+    let error = with_header(&both, "pcbcraft-board/88");
+    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/88; this version reads formats up to pcbcraft-board/87"), "{error}");
 
     // A multi-layer zone keeps format 82; without the width it is format 81.
     let zone = view(&s).zones()[0].id;
@@ -1683,8 +1746,10 @@ fn minimum_width_with_an_unconnected_island_area_limit_selects_format_82() {
     let reopened = decode_documents(&layered).unwrap();
     assert_eq!(reopened.board.zones[0].layers, layers);
     assert_eq!(encode_documents(reopened).unwrap(), layered);
-    assert!(with_header(&layered, "pcbcraft-board/81").contains("minimum width requires board format 69, 75, 80 or 82"));
-    assert!(with_header(&layered, "pcbcraft-board/75").contains("min_unconnected_island_area_nm2 requires board format 73, 81 or 82"));
+    assert!(with_header(&layered, "pcbcraft-board/81").contains("minimum width requires board format 69, 75, 80 or 82–87"));
+    assert!(
+        with_header(&layered, "pcbcraft-board/75").contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86 or 87")
+    );
     set_zone_options(&mut s, limited.clone()).unwrap();
     assert_eq!(format(&save(&s)), "pcbcraft-board/81");
     s.apply("edit.undo", &json!(null)).unwrap();
@@ -1803,6 +1868,120 @@ fn stricter_zone_clearance_reports_curved_copper_in_native_and_worker_checks() {
     let report = &stricter["design_check"];
     assert!(arc_zone_clearance(report), "{report:#}");
     assert_eq!(json!(job.take_report().unwrap()), *report);
+}
+
+/// Adding a drawing arc preserves the explicit board/59 zone policy in the new envelope.
+#[test]
+fn curved_board_round_trip_retains_required_island_policy() {
+    use crate::persistence::{decode_documents, encode_documents, test_board_path};
+
+    let mut s = two_islands(true);
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == super::super::setup::LayerPurpose::Outline).unwrap().id;
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({"layer":layer,"points":[p(5_000_000,0),p(0,5_000_000)],"closed":false,
+            "arcs":[{"edge":0,"center":p(0,0),"direction":"clockwise"}],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = test_board_path(&saved);
+    let mut board: serde_json::Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/85");
+    assert_eq!(board["zones"][0]["options"]["remove_unconnected_islands"], true);
+    let reopened = decode_documents(&saved).unwrap();
+    assert!(reopened.board.zones[0].options.remove_unconnected_islands);
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+
+    board["zones"][0]["options"].as_object_mut().unwrap().remove("remove_unconnected_islands");
+    let mut incomplete = saved;
+    incomplete.insert(path, serde_json::to_vec(&board).unwrap());
+    assert!(decode_documents(&incomplete).unwrap_err().contains("remove_unconnected_islands is required"));
+}
+
+/// A zone minimum width on a board with a curved drawing is written in format 85, which keeps
+/// the width through a round trip; without the drawing the same board is format 69.
+#[test]
+fn curved_board_keeps_a_zone_minimum_width_in_format_85() {
+    use crate::persistence::{decode_documents, encode_documents, test_board_path};
+
+    let mut s = two_islands(false);
+    let zone = view(&s).zones()[0].clone();
+    let options = Options { min_width_nm: 150_000, ..zone.options.clone() };
+    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone.id,"options":options,"expected_revision":s.revision()})).unwrap();
+    let flat = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = test_board_path(&flat);
+    let board: serde_json::Value = serde_json::from_slice(&flat[&path]).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/69");
+
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == super::super::setup::LayerPurpose::Outline).unwrap().id;
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({"layer":layer,"points":[p(5_000_000,0),p(0,5_000_000)],"closed":false,
+            "arcs":[{"edge":0,"center":p(0,0),"direction":"clockwise"}],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let board: serde_json::Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/85");
+    assert_eq!(board["zones"][0]["options"]["min_width_nm"], 150_000);
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.board.zones[0].options.min_width_nm, 150_000);
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+}
+
+/// Boards combining circular copper tracks with curved drawings refill across native and
+/// worker codecs when only non-outline artwork is curved, and still refuse curved outlines.
+#[test]
+fn curved_drawings_and_circular_copper_refill_parity() {
+    use super::super::arc::{ArcTrack, SET_ARCS};
+    use crate::persistence::{encode_documents, test_board_path};
+
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let add_foreign_arc = |s: &mut Session| {
+        let [front, _] = copper_layers(s).try_into().unwrap();
+        let target = view(s).target;
+        let arc = ArcTrack {
+            id: Uuid::from_u128(11),
+            layer: front,
+            width_nm: 200_000,
+            center: p(8_000_000, 14_000_000),
+            start: p(8_000_000, 12_000_000),
+            end: p(10_000_000, 14_000_000),
+            direction: Direction::Clockwise,
+        };
+        s.apply(SET_ARCS, &json!({"arcs":[arc],"board":target.board,"expected_revision":s.revision()})).unwrap();
+        target
+    };
+
+    let mut silk = fixture(Connection::Solid, 0);
+    add_closed_curved_drawing(&mut silk, LayerPurpose::Silkscreen);
+    let silk_target = add_foreign_arc(&mut silk);
+    let saved = encode_documents(silk.snapshot().unwrap()).unwrap();
+    let board: serde_json::Value = serde_json::from_slice(&saved[&test_board_path(&saved)]).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/85");
+    let native = compute(view(&silk)).unwrap();
+    let area_has = |at| native.zones[0].islands.iter().any(|island| island.region.contains(at).unwrap() == Some(true));
+    assert!(!area_has([8_000_000, 12_000_000]));
+    assert!(!area_has([8_000_000, 11_800_000]));
+    assert!(area_has([8_000_000, 11_600_000]));
+    let mut job = silk.prepare_zone_fill(silk_target, true).unwrap();
+    let request = job.worker_request().unwrap();
+    let accepted = job.accept_worker_response(&super::worker::execute(&request)).unwrap().unwrap();
+    assert_eq!(accepted.copper, native.copper);
+    assert_eq!(accepted.zones[0].islands[0].contacts, native.zones[0].islands[0].contacts);
+    let ready = silk.execute(REFILL_ZONES, &json!({})).unwrap();
+    assert_eq!(ready["zone_fill"]["result"]["state"], "ready");
+
+    let mut outline = fixture(Connection::Solid, 0);
+    add_closed_curved_drawing(&mut outline, LayerPurpose::Outline);
+    let outline_target = add_foreign_arc(&mut outline);
+    assert_curved_outline_fill_unavailable(&mut outline);
+    let mut job = outline.prepare_zone_fill(outline_target, true).unwrap();
+    let request = job.worker_request().unwrap();
+    let error = job.accept_worker_response(&super::worker::execute(&request)).unwrap_err();
+    assert!(error.contains("curved Board Outline"), "{error}");
 }
 
 /// A square of side `side` nm with its lower-left corner at (`x`, `y`).

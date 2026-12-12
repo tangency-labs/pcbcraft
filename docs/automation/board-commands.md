@@ -227,14 +227,22 @@ project data, revision or undo history. A successful run returns `revision`,
 The `erc_report` object contains `project`, the `revision` it ran on,
 `total_findings` and a `rules` array. Each entry has a stable `rule` id,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
-The rules are `no_connect`, whose `result.no_connect_check` matches what
-`schematic.check_no_connects` returns under that key, then `bus`, whose
-`result.bus_check` lists bus and bus entry findings with `key`, `rule`,
-`severity`, `sheet`, `object` and `at`. A finding also has `names` when it has
-any: the bus label IDs for `bus_label_conflict`, otherwise the net or member
-names involved (see
-[bus wires and entries](../schematic/net-labels.md#bus-wires-and-entries)). Two runs on one
-revision return identical bytes.
+The rules, in this order, are:
+
+- `no_connect`: `result.no_connect_check` matches what `schematic.check_no_connects`
+  returns under that key.
+- `bus`: `result.bus_check` lists bus and bus entry findings with `key`, `rule`,
+  `severity`, `sheet`, `object` and `at`. A finding also has `names` when it has
+  any: the bus label IDs for `bus_label_conflict`, otherwise the net or member
+  names involved (see
+  [bus wires and entries](../schematic/net-labels.md#bus-wires-and-entries)).
+- `hierarchy_pairing`: `result.hierarchy_pairing` contains
+  `unmatched_hierarchical_label` errors for hierarchical labels on sheets without a
+  parent sheet-symbol placement. Findings name the label and give its sheet path and
+  position. The result includes at most 256 detailed findings, with the exact
+  `total_findings` and a `truncated` flag.
+
+Two runs on one revision return identical bytes.
 
 `schematic.erc_report` reads the cached report without running anything.
 Before the first run it returns `status: "not_run"`. After an edit, Undo or
@@ -573,6 +581,59 @@ that layer. A footprint's `copper_bounds` is the union of its pads' boxes.
 Net names are the snapshot-local connectivity labels that project inspection
 reports. Like the other copper reads, the command refuses a board with active
 teardrops with `unavailable` before listing anything.
+
+## Sheet inspection
+
+`schematic.inspect_sheet` lists the items of one schematic sheet, or only those
+meeting one rectangle of it, so an agent working on one sheet or one area does
+not have to read the whole project inspection, which reports every sheet's full
+schematic. Like [region inspection](#region-inspection) it is a read: the
+revision, Undo history and saved files do not change. It works headless and in a
+live editor, is admitted by read-only sessions, and keeps its result with
+`inspect: false`.
+
+Parameters, all optional:
+
+- `sheet`: the sheet UUID. It may be omitted only when the project has exactly
+  one sheet; otherwise omission is refused with `invalid_params`. An unknown ID
+  is refused with `not_found`.
+- `bounds`: `{"min":{"x_nm":…,"y_nm":…},"max":{"x_nm":…,"y_nm":…}}` in sheet
+  coordinates, integer nanometres, edges included; `min` may not exceed `max`
+  on either axis. Omit it for the whole sheet.
+- `kinds`: a nonempty list from `symbols`, `wires`, `junctions`, `net_labels`,
+  `hierarchical_labels`, `sheet_symbols`, `buses`, `bus_entries` and `texts`.
+  Omit it for all of them.
+- `limit`, `max_bytes`, `offset` and `expected_revision`: the same page limits
+  (default 200 records and 32,000 bytes of records, at least one record per
+  page while any remain) and the same continuation rule as region inspection.
+  A nonzero `offset` without `expected_revision` is refused with
+  `invalid_params`, and a continuation after the project changed is refused
+  with `stale_revision` and the current revision; start again from offset 0.
+
+The reply is `{"revision":…, "sheet":{…}}`. `sheet` carries `version` (1), the
+sheet's `id` and `name`, the echoed `bounds` (null without them) and `kinds`,
+the `total` number of matching records, this page's `offset`, `returned`,
+`returned_by_kind` and `bytes`, the `objects`, and `next` (null on the last
+page, otherwise `{"offset":…, "expected_revision":…}`).
+
+Each object is `{"kind":…, "record":…}`, plus `"relation"` when `bounds` is
+given. `record` is the sheet's own record from project inspection
+(`project.sheets[].schematic`), unchanged; it is wrapped because a symbol record
+already has a `kind` of its own (its definition). `kind` is `symbol`, `wire`,
+`junction`, `net_label`, `hierarchical_label`, `sheet_symbol`, `bus`,
+`bus_entry` or `text`. `relation` is `inside` when the item lies wholly in the
+rectangle, otherwise `crossing`. Objects are ordered
+by kind in the list above, then in the sheet's stored order, and all pages read
+at one revision together give the result once each. A symbol meets the
+rectangle by the box of its drawn body and pin ends, a sheet symbol by its box,
+a wire or bus by its drawn path, and a junction, label, bus entry or text by
+its anchor point.
+
+A symbol record keeps the placed symbol `id`. To read the symbol's definition
+(pins, drawings and default fields), pass that ID as `symbol` to
+`library.read_symbol`; see
+[reading a symbol definition](../libraries/native-library-sources.md#reading-a-symbol-definition).
+The project netlist and `effective_fields` stay in project inspection.
 
 ## Outline corners
 

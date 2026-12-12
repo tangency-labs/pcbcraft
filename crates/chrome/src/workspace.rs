@@ -43,7 +43,9 @@ pub enum ToolIcon {
     LibraryFolder(LibraryFolderAction),
     /// Pure source refresh has no matching standalone master in the pinned toolkit.
     LibraryRefresh,
-    /// Generic interface masters come directly from the pinned Craft icon set.
+    /// Generic interface masters come directly from the pinned Craft icon set. The generic
+    /// command variants below (Select, Line, Delete, Fit, Settings and similar) map to shared
+    /// masters too, through `ribbon_icons::shared_master`.
     Shared(&'static str),
     /// Original lead-and-cross intentional-disconnection glyph.
     NoConnect,
@@ -80,17 +82,19 @@ pub enum ToolIcon {
     Delete,
     Nets,
     Fit,
-    /// Original magnifier glyphs: a plus, a minus, or the framed object for Zoom to selection.
+    /// The canvas navigation bar's zoom masters: a plus, a minus, or the framed object for
+    /// Zoom to selection.
     ZoomIn,
     ZoomOut,
     ZoomSelection,
-    /// Dots for the drawing-grid visibility control.
+    /// The shared grid master for the drawing-grid visibility control.
     Grid,
     Browser,
     SplitView,
     EditorWindow,
     Settings,
-    /// PCB layout glyphs, drawn natively: a package, copper routing and board-level actions.
+    /// PCB layout glyphs: a package, copper routing and board-level actions. Align, Measure and
+    /// Outputs draw shared masters; the others are drawn natively.
     Footprint,
     Track,
     Via,
@@ -1816,21 +1820,27 @@ fn paint_workspace_glyph(p: &egui::Painter, icon: WorkspaceIcon, center: Pos2, s
     }
 }
 
-/// Draw a ribbon glyph in the theme's icon roles: line art in `icon_line` and accents in the
-/// strongest icon blue, both faded when the action is unavailable. Registered SVG masters use
-/// the embedded loader; other chrome glyphs retain their native painter and menu artwork.
+/// Draw a ribbon glyph in the theme's icon palette, faded when the action is unavailable.
+/// Generic commands draw the pinned shared master through the toolkit's renderer; EDA commands
+/// with a registered SVG master use the embedded loader with PCBcraft's icon roles. The other
+/// glyphs keep their native painter: line art in `icon_line`, accents in `icon_active_3`.
 pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: f32, t: Tokens, enabled: bool) {
+    let opacity = if enabled { 1.0 } else { crate::ribbon_icons::DISABLED_OPACITY };
+    if let Some(name) = crate::ribbon_icons::shared_master(icon) {
+        solidcraft_ui_kit::icons::paint_icon(p, Rect::from_center_size(center, vec2(size, size)), name, opacity);
+        return;
+    }
     if crate::ribbon_icons::paint(p, icon, center, size, t, enabled) {
         return;
     }
-    let fade = |color: Color32| if enabled { color } else { color.gamma_multiply(0.33) };
+    let fade = |color: Color32| color.gamma_multiply(opacity);
     let (ink, accent) = (fade(t.icon_line), fade(t.icon_active_3));
     let at = |x: f32, y: f32| center + vec2(x - 32.0, y - 32.0) * (size / 64.0);
     let stroke = |width: f32, color| Stroke::new(width * size / 64.0, color);
     let line = |points: &[(f32, f32)], stroke: Stroke| p.add(Shape::line(points.iter().map(|&(x, y)| at(x, y)).collect(), stroke));
     match icon {
         ToolIcon::LibraryFolder(action) => {
-            solidcraft_ui_kit::icons::paint_icon(p, Rect::from_center_size(center, vec2(size, size)), "folder", if enabled { 1.0 } else { 0.35 });
+            solidcraft_ui_kit::icons::paint_icon(p, Rect::from_center_size(center, vec2(size, size)), "folder", opacity);
             let center = at(47.0, 47.0);
             let radius = size * 0.16;
             p.circle_filled(center, radius * 1.3, t.panel);
@@ -1857,9 +1867,6 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
             p.add(Shape::line(points, stroke(4.25, ink)));
             line(&[(39.0, 14.0), (47.0, 17.0), (48.0, 8.0)], stroke(4.25, ink));
         }
-        ToolIcon::Shared(name) => {
-            solidcraft_ui_kit::icons::paint_icon(p, Rect::from_center_size(center, vec2(size, size)), name, if enabled { 1.0 } else { 0.35 })
-        }
         ToolIcon::NoConnect => {
             line(&[(10., 32.), (42., 32.)], stroke(4., ink));
             line(&[(30., 20.), (54., 44.)], stroke(4., ink));
@@ -1871,27 +1878,6 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
                 line(&[(32. - width, y), (32. + width, y)], stroke(3., ink));
             }
         }
-        ToolIcon::Line => {
-            line(&[(10., 50.), (54., 14.)], stroke(4., ink));
-            p.circle_filled(at(10., 50.), 4. * size / 64., accent);
-            p.circle_filled(at(54., 14.), 4. * size / 64., accent);
-        }
-        ToolIcon::Rectangle => {
-            line(&[(10.0, 16.0), (54.0, 16.0), (54.0, 48.0), (10.0, 48.0), (10.0, 16.0)], stroke(4.0, ink));
-            for (x, y) in [(10.0, 16.0), (54.0, 16.0), (54.0, 48.0), (10.0, 48.0)] {
-                p.rect_filled(Rect::from_center_size(at(x, y), vec2(7.0, 7.0) * (size / 64.0)), 0, accent);
-            }
-        }
-        ToolIcon::Chamfer => {
-            line(&[(12.0, 50.0), (12.0, 26.0)], stroke(4.0, ink));
-            line(&[(26.0, 12.0), (52.0, 12.0)], stroke(4.0, ink));
-            line(&[(12.0, 26.0), (26.0, 12.0)], stroke(4.2, accent));
-            p.circle_filled(at(12.0, 26.0), 3.6 * size / 64.0, accent);
-            p.circle_filled(at(26.0, 12.0), 3.6 * size / 64.0, accent);
-        }
-        ToolIcon::Select => {
-            line(&[(18.0, 8.0), (18.0, 52.0), (30.0, 39.0), (40.0, 56.0), (47.0, 51.0), (36.0, 34.0), (54.0, 32.0), (18.0, 8.0)], stroke(3.5, ink));
-        }
         ToolIcon::Pin => {
             line(&[(12.0, 32.0), (46.0, 32.0)], stroke(4.0, ink));
             p.circle_stroke(at(12.0, 32.0), 5.0 * size / 64.0, stroke(3.0, accent));
@@ -1901,9 +1887,8 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
             p.rect_filled(Rect::from_min_max(at(15.0, 10.0), at(49.0, 54.0)), size / 10.0, accent);
             p.circle(at(32.0, 32.0), 7.0 * size / 64.0, t.panel, stroke(3.0, ink));
         }
-        ToolIcon::Circle => {
-            p.circle_stroke(at(32.0, 32.0), 22.0 * size / 64.0, stroke(4.0, ink));
-        }
+        ToolIcon::Sheet | ToolIcon::HierarchicalLabel | ToolIcon::Symbol | ToolIcon::Wire => {}
+        // Schematic and EDA glyphs that `ribbon_icons::paint` draws above in the theme palette.
         ToolIcon::Subsheet
         | ToolIcon::Power
         | ToolIcon::Text
@@ -1917,7 +1902,25 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
         | ToolIcon::Annotate
         | ToolIcon::Bom
         | ToolIcon::Sync => {}
-        ToolIcon::Sheet | ToolIcon::HierarchicalLabel | ToolIcon::Symbol | ToolIcon::Wire => {}
+        // Generic commands draw their shared master above.
+        ToolIcon::Shared(_)
+        | ToolIcon::Select
+        | ToolIcon::Line
+        | ToolIcon::Rectangle
+        | ToolIcon::Circle
+        | ToolIcon::Chamfer
+        | ToolIcon::Delete
+        | ToolIcon::Fit
+        | ToolIcon::ZoomIn
+        | ToolIcon::ZoomOut
+        | ToolIcon::ZoomSelection
+        | ToolIcon::Grid
+        | ToolIcon::Settings
+        | ToolIcon::Browser
+        | ToolIcon::EditorWindow
+        | ToolIcon::Measure
+        | ToolIcon::Align
+        | ToolIcon::Outputs => {}
         ToolIcon::Slice => {
             line(&[(8.0, 32.0), (56.0, 32.0)], stroke(4.0, ink));
             line(&[(32.0, 10.0), (32.0, 24.0)], stroke(4.0, accent));
@@ -1933,66 +1936,15 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
             line(&[(8.0, 44.0), (24.0, 44.0), (24.0, 20.0), (56.0, 20.0)], stroke(4.0, ink));
             line(&[(35.0, 42.0), (43.0, 50.0), (58.0, 32.0)], stroke(4.0, accent));
         }
-        ToolIcon::Delete => {
-            line(&[(14.0, 18.0), (50.0, 18.0)], stroke(4.0, ink));
-            line(&[(24.0, 18.0), (24.0, 10.0), (40.0, 10.0), (40.0, 18.0)], stroke(3.5, ink));
-            line(&[(18.0, 24.0), (21.0, 54.0), (43.0, 54.0), (46.0, 24.0)], stroke(4.0, ink));
-            for x in [28.0, 36.0] {
-                line(&[(x, 28.0), (x, 46.0)], stroke(3.0, accent));
-            }
-        }
         ToolIcon::Nets => {
             for y in [17.0, 32.0, 47.0] {
                 p.circle_filled(at(13.0, y), 4.0 * size / 64.0, accent);
                 line(&[(25.0, y), (54.0, y)], stroke(4.0, ink));
             }
         }
-        ToolIcon::ZoomIn | ToolIcon::ZoomOut | ToolIcon::ZoomSelection => {
-            p.circle_stroke(at(27.0, 27.0), 17.0 * size / 64.0, stroke(4.5, ink));
-            line(&[(40.0, 40.0), (55.0, 55.0)], stroke(5.6, ink));
-            if icon == ToolIcon::ZoomSelection {
-                p.rect_filled(Rect::from_min_max(at(20.0, 20.0), at(34.0, 34.0)), (2.0 * size / 64.0) as u8, accent);
-            } else {
-                line(&[(19.0, 27.0), (35.0, 27.0)], stroke(4.0, accent));
-                if icon == ToolIcon::ZoomIn {
-                    line(&[(27.0, 19.0), (27.0, 35.0)], stroke(4.0, accent));
-                }
-            }
-        }
-        ToolIcon::Fit => {
-            let s = stroke(5.6, ink);
-            for corner in [
-                [(10.0, 24.0), (10.0, 10.0), (24.0, 10.0)],
-                [(40.0, 10.0), (54.0, 10.0), (54.0, 24.0)],
-                [(54.0, 40.0), (54.0, 54.0), (40.0, 54.0)],
-                [(24.0, 54.0), (10.0, 54.0), (10.0, 40.0)],
-            ] {
-                line(&corner, s);
-            }
-            p.rect_filled(Rect::from_min_max(at(24.0, 24.0), at(40.0, 40.0)), (2.0 * size / 64.0) as u8, ink);
-        }
-        ToolIcon::Grid => {
-            for x in [-0.3, 0.0, 0.3] {
-                for y in [-0.3, 0.0, 0.3] {
-                    p.circle_filled(center + vec2(x, y) * size, size * 0.055, ink);
-                }
-            }
-        }
-        ToolIcon::Settings => {
-            let mut painter = p.clone();
-            if !enabled {
-                painter.set_opacity(0.33);
-            }
-            crate::menu::MenuIcon::Settings.paint_sized(&painter, center, size, t, false);
-        }
-        ToolIcon::Browser => paint_folder(p, center, size, ink),
         ToolIcon::SplitView => {
             line(&[(8.0, 12.0), (56.0, 12.0), (56.0, 52.0), (8.0, 52.0), (8.0, 12.0)], stroke(4.0, ink));
             line(&[(32.0, 12.0), (32.0, 52.0)], stroke(4.0, accent));
-        }
-        ToolIcon::EditorWindow => {
-            line(&[(12.0, 20.0), (8.0, 20.0), (8.0, 54.0), (44.0, 54.0), (44.0, 50.0)], stroke(4.0, ink));
-            line(&[(20.0, 10.0), (56.0, 10.0), (56.0, 44.0), (20.0, 44.0), (20.0, 10.0)], stroke(4.0, accent));
         }
         ToolIcon::Footprint => {
             line(&[(18.0, 18.0), (46.0, 18.0), (46.0, 46.0), (18.0, 46.0), (18.0, 18.0)], stroke(4.0, ink));
@@ -2041,21 +1993,9 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
             p.circle_filled(at(6.0, 44.0), 4.0 * size / 64.0, accent);
             p.circle_filled(at(58.0, 44.0), 4.0 * size / 64.0, accent);
         }
-        ToolIcon::Align => {
-            line(&[(12.0, 8.0), (12.0, 56.0)], stroke(4.0, accent));
-            for (y, length) in [(18.0, 38.0), (32.0, 26.0), (46.0, 32.0)] {
-                p.rect_filled(Rect::from_min_max(at(16.0, y - 4.0), at(16.0 + length, y + 4.0)), (size / 32.0) as u8, ink);
-            }
-        }
         ToolIcon::Drc => {
             line(&[(10.0, 10.0), (54.0, 10.0), (54.0, 54.0), (10.0, 54.0), (10.0, 10.0)], stroke(4.0, ink));
             line(&[(20.0, 32.0), (29.0, 42.0), (46.0, 22.0)], stroke(5.0, accent));
-        }
-        ToolIcon::Measure => {
-            line(&[(6.0, 26.0), (58.0, 26.0), (58.0, 40.0), (6.0, 40.0), (6.0, 26.0)], stroke(3.5, ink));
-            for (index, x) in [14.0, 22.0, 30.0, 38.0, 46.0].into_iter().enumerate() {
-                line(&[(x, 26.0), (x, if index % 2 == 0 { 35.0 } else { 31.0 })], stroke(3.0, accent));
-            }
         }
         ToolIcon::FlipView => {
             line(&[(32.0, 6.0), (32.0, 58.0)], stroke(3.0, ink));
@@ -2063,11 +2003,6 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
             line(&[(38.0, 16.0), (56.0, 46.0), (38.0, 46.0), (38.0, 16.0)], stroke(4.0, accent));
         }
         ToolIcon::Factory => paint_factory(p, center, size, ink, accent),
-        ToolIcon::Outputs => {
-            line(&[(14.0, 6.0), (40.0, 6.0), (50.0, 16.0), (50.0, 58.0), (14.0, 58.0), (14.0, 6.0)], stroke(4.0, ink));
-            line(&[(32.0, 20.0), (32.0, 46.0)], stroke(4.0, accent));
-            line(&[(22.0, 36.0), (32.0, 46.0), (42.0, 36.0)], stroke(4.0, accent));
-        }
         ToolIcon::Refill => {
             line(&[(10.0, 14.0), (44.0, 14.0), (54.0, 26.0), (54.0, 52.0), (10.0, 52.0), (10.0, 14.0)], stroke(4.0, ink));
             p.rect_filled(Rect::from_min_max(at(18.0, 22.0), at(46.0, 44.0)), (size / 32.0) as u8, accent);

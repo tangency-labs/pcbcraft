@@ -1,0 +1,170 @@
+//! Two picked catalog candidates side by side through the engine comparison behind
+//! `library.compare_parts`; nothing here compares values itself, and nothing edits the project.
+use super::*;
+use pcbcraft_engine::{
+    library::{
+        parts::{Requirement, Value as Fact},
+        sources::{Catalog, Key as Item, Kind, compare_parts},
+    },
+    part_instances::Selection,
+};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The candidate a selection stands for: its chosen orderable record, else the generic part,
+/// with the name the comparison shows for it.
+fn candidate(part: &Selection) -> (Item, String) {
+    match &part.manufacturer {
+        Some(record) => {
+            let address = record.reference();
+            let item = Item { library: address.library, kind: Kind::ManufacturerPart, id: address.id, revision: address.revision };
+            (item, format!("{} · {}", record.manufacturer, record.mpn))
+        }
+        None => {
+            let address = part.resolved.definition.reference();
+            let item = Item { library: address.library, kind: Kind::Part, id: address.id, revision: address.revision };
+            (item, part.resolved.definition.name.clone())
+        }
+    }
+}
+
+/// One candidate's value cell: the readable value, or Unknown when it is missing, followed by
+/// the requirement finding when the field has a requirement.
+fn value_text(value: &Value, result: &Value) -> String {
+    let text = serde_json::from_value::<Fact>(value.clone()).map_or_else(|_| "Unknown".to_owned(), |value| value.display());
+    match result.as_str() {
+        Some("pass") => format!("{text} (meets)"),
+        Some("fail") => format!("{text} (fails)"),
+        _ => text,
+    }
+}
+
+/// Enter that presses a focused comparison button is spent on that button, so the catalog's own
+/// Enter confirmation in the same frame does not also place the selected part.
+fn spend_enter(ui: &Ui, button: &egui::Response) {
+    if button.has_focus() {
+        ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+    }
+}
+
+/// A finding or suitability word as the table shows it.
+fn finding_word(finding: &Value) -> String {
+    match finding.as_str() {
+        Some("pass") => "Meets",
+        Some("fail") => "Fails",
+        _ => "Unknown",
+    }
+    .to_owned()
+}
+
+/// Table rows of a comparison reply: one per category field (name, both values, requirement,
+/// match), then the packages and, when requirements apply, each candidate's suitability. A
+/// presence-only requirement reads "Present", as in the placement filter.
+fn rows(reply: &Value) -> Vec<[String; 5]> {
+    let mut rows: Vec<[String; 5]> = reply["fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|row| {
+            // A judged row without a typed requirement only requires the value to be present.
+            let requirement = match serde_json::from_value::<Requirement>(row["requirement"].clone()) {
+                Ok(requirement) => crate::native_part_properties::requirement_text(&requirement),
+                Err(_) if !row["results"].is_null() => "Present".to_owned(),
+                Err(_) => String::new(),
+            };
+            let same = match row["same"].as_bool() {
+                Some(true) => "Same",
+                Some(false) => "Different",
+                None => "Unknown",
+            };
+            [
+                row["name"].as_str().unwrap_or_default().to_owned(),
+                value_text(&row["values"][0], &row["results"][0]),
+                value_text(&row["values"][1], &row["results"][1]),
+                requirement,
+                same.to_owned(),
+            ]
+        })
+        .collect();
+    let candidates = &reply["candidates"];
+    let packages = |index: usize| {
+        let names: Vec<&str> =
+            candidates[index]["packages"].as_array().into_iter().flatten().filter_map(|package| package["name"].as_str()).collect();
+        if names.is_empty() { "None".to_owned() } else { names.join(", ") }
+    };
+    rows.push(["Package".into(), packages(0), packages(1), String::new(), String::new()]);
+    if !candidates[0]["suitability"].is_null() {
+        let [first, second] = [0, 1].map(|index| finding_word(&candidates[index]["suitability"]));
+        rows.push(["Suitability".into(), first, second, String::new(), String::new()]);
+    }
+    rows
+}
+
+impl PartsBrowser {
+    /// "Add to comparison" pins the selected part, or its chosen orderable option, as a
+    /// candidate; the second pick shows the comparison in place of the parts list.
+    pub(super) fn compare_control(&mut self, ui: &mut Ui) {
+        let Some(part) = &self.part else {
+            return;
+        };
+        let candidate = candidate(part);
+        let enabled = self.compare.len() < 2 && !self.compare.iter().any(|(item, _)| *item == candidate.0);
+        let response = pcbcraft_chrome::controls::enabled_button(ui, enabled, "Add to comparison");
+        pcbcraft_chrome::automation::publish(ui, &response, "catalog:compare:add");
+        spend_enter(ui, &response);
+        if response.clicked() && enabled {
+            self.compare.push(candidate);
+        }
+        if let [(_, first)] = self.compare.as_slice() {
+            ui.label(pcbcraft_chrome::shell::dim(format!("Compare with {first}")));
+        }
+    }
+
+    /// The active placement filter's typed requirements and required-present fields when it is
+    /// scoped to the compared `category`; every filter parameter requires its value to be
+    /// present. Another or no category contributes none.
+    fn requirements(&self, category: &Value) -> (BTreeMap<String, Requirement>, BTreeSet<String>) {
+        match &self.filter.category {
+            Some(scope) if self.filter.enabled && serde_json::json!(scope.reference()) == *category => {
+                let parameters = &self.filter.parameters;
+                (
+                    parameters.iter().filter_map(|parameter| Some((parameter.field.clone(), parameter.requirement.clone()?))).collect(),
+                    parameters.iter().map(|parameter| parameter.field.clone()).collect(),
+                )
+            }
+            _ => Default::default(),
+        }
+    }
+
+    /// Show the two pinned candidates side by side, judged against the placement filter's
+    /// requirements, or the engine's reason when they cannot be compared (another category, a
+    /// source no longer loaded). Close comparison returns to the parts list.
+    pub(super) fn comparison(&mut self, ui: &mut Ui, catalog: &Catalog) {
+        let close = pcbcraft_chrome::controls::button(ui, "Close comparison");
+        pcbcraft_chrome::automation::publish(ui, &close, "catalog:compare:close");
+        spend_enter(ui, &close);
+        let items: Vec<Item> = self.compare.iter().map(|(item, _)| item.clone()).collect();
+        let reply = compare_parts(catalog, &items, &BTreeMap::new(), &BTreeSet::new()).and_then(|plain| {
+            let (requirements, present) = self.requirements(&plain["category"]);
+            if present.is_empty() { Ok(plain) } else { compare_parts(catalog, &items, &requirements, &present) }
+        });
+        match reply {
+            Err(error) => {
+                ui.label(pcbcraft_chrome::shell::error(error));
+            }
+            Ok(reply) => {
+                let rows = rows(&reply);
+                let [first, second] = [0, 1].map(|index| self.compare.get(index).map_or("", |(_, name)| name.as_str()));
+                let headers = [("Specification", 2.), (first, 2.), (second, 2.), ("Requirement", 1.5), ("Match", 1.)];
+                chrome::part_table(ui, "catalog_compare", &headers, &rows, None, |ui, table, row| {
+                    let cells: Vec<&str> = row.iter().map(String::as_str).collect();
+                    let accessible = cells.iter().copied().filter(|cell| !cell.is_empty()).collect::<Vec<_>>().join(" · ");
+                    chrome::table_row(ui, table, &cells, &accessible, false);
+                });
+            }
+        }
+        if close.clicked() {
+            self.compare.clear();
+        }
+    }
+}
