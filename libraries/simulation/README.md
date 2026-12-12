@@ -23,6 +23,8 @@ multi-source circuit, connect a **Ground** symbol to the reference node, or name
 the reference net `GND` or `0`. Single-source circuits can use the source’s
 return terminal as the reference. For DC Sweep, select the source to sweep.
 The controls use volts for voltage sources and milliamps for current sources.
+Wire current probes and flow markers follow power symbols and net labels when
+the current in the drawn branch can be determined from the solved terminals.
 With **Exclude from simulation** set on a component, its model is omitted
 while its schematic wires still define their nets.
 
