@@ -121,11 +121,29 @@ pub fn drawing_vertices(p: &Painter, points: impl IntoIterator<Item = Pos2>) {
     vertex_handles(p, points, canvas_scheme::active().selection);
 }
 
-/// Draw the shared handles for an editable canvas path in `color`; canvases outside the PCB
-/// scheme, such as the symbol editor, pass their own.
+/// Draw the shared handles for an editable canvas path: white squares bordered in `color`, so
+/// they stand out on light and dark canvases and on ink of the same colour. Canvases outside the
+/// PCB scheme, such as the symbol editor, pass their own colour.
 pub fn vertex_handles(p: &Painter, points: impl IntoIterator<Item = Pos2>, color: Color32) {
     for point in points {
-        p.rect_filled(Rect::from_center_size(point, vec2(7., 7.)), 0, color);
+        p.rect(Rect::from_center_size(point, vec2(9., 9.)), 0, Color32::WHITE, Stroke::new(1.5, color), egui::StrokeKind::Inside);
+    }
+}
+
+/// Paint a translucent halo along a selected path, 4 points past each side of ink `width` points
+/// wide. Paint it before the ink. Paths with fewer than two points are skipped.
+pub fn selection_halo(p: &Painter, points: Vec<Pos2>, closed: bool, width: f32, color: Color32) {
+    if points.len() < 2 {
+        return;
+    }
+    let stroke = Stroke::new(width + 8., color.gamma_multiply(0.35));
+    p.add(if closed { egui::Shape::closed_line(points, stroke) } else { egui::Shape::line(points, stroke) });
+}
+
+/// Tint the inside of a selected shape. `points` must outline a convex polygon.
+pub fn selection_tint(p: &Painter, points: Vec<Pos2>, color: Color32) {
+    if points.len() >= 3 {
+        p.add(egui::Shape::convex_polygon(points, color.gamma_multiply(0.12), Stroke::NONE));
     }
 }
 
