@@ -203,8 +203,8 @@ fn check_design_command_reports_mask_slivers() {
 }
 
 /// Unset rules keep saved bytes. Setting the rule saves a `solder_mask` object under board format
-/// 88, which older builds report as newer. It round-trips and applies with a board source; a request cannot weaken it, a rules edit
-/// without `solder_mask` keeps it, and clearing it restores the earlier bytes. Malformed
+/// 88, which older builds report as newer. It round-trips and applies with a board source; a
+/// request cannot weaken it, a rules edit without `solder_mask` keeps it, and clearing it restores the earlier bytes. Malformed
 /// saved records are refused on load.
 #[test]
 fn saved_mask_rule_round_trips_and_unset_keeps_bytes() {
@@ -261,6 +261,29 @@ fn saved_mask_rule_round_trips_and_unset_keeps_bytes() {
         documents.insert(path.clone(), text.replace(authored, mask).into_bytes());
         assert!(decode_documents(&documents).is_err(), "{mask}");
     }
+}
+
+/// A board whose pad overrides were all reset keeps format 60. The mask rule's format records
+/// that, so clearing the rule after a reopen restores the format-60 bytes.
+#[test]
+fn a_mask_rule_keeps_the_pad_override_marker_across_a_reopen() {
+    let mut s = two_layers();
+    set_rules(&mut s, json!(Values::default()), None).unwrap();
+    let mut project = (*s.snapshot().unwrap()).clone();
+    std::sync::Arc::make_mut(&mut project.board).pad_override_format = true;
+    s.open_snapshot(std::sync::Arc::new(project));
+    let flagged = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = crate::persistence::test_board_path(&flagged);
+    assert!(String::from_utf8_lossy(&flagged[&path]).contains("pcbcraft-board/60"));
+
+    set_rules(&mut s, json!(Values::default()), Some(json!({"min_mask_sliver_nm":100_000}))).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), saved);
+    let mut s = Session::default();
+    s.open_snapshot(reopened);
+    set_rules(&mut s, json!(Values::default()), Some(json!({}))).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), flagged);
 }
 
 /// A round opening on the front face.
