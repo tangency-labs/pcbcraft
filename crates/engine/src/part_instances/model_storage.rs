@@ -266,13 +266,15 @@ pub(crate) fn embed_new_pins(previous: Option<&Project>, project: &mut Project, 
     let mut payloads = (*project.asset_payloads).clone();
     payloads.retain(|path, _| !assets::is_model_asset_path(path) || used.contains(path));
     for (reference, record) in pinned.into_iter().filter(|(reference, _)| !before.contains_key(reference)) {
-        if storage.mode(&reference) != ModelMode::Embed || held(&payloads, &record).is_some() {
+        if storage.mode(&reference) != ModelMode::Embed {
             continue;
         }
+        // The record's own permission decides; bytes shared with another record never do.
         let embedded = record.redistribution == Redistribution::Allowed
-            && model_bytes(catalog, &[&payloads], &record)
-                .and_then(|bytes| assets::insert_model(&mut payloads, &record.geometry.sha256, bytes))
-                .is_ok();
+            && (held(&payloads, &record).is_some()
+                || model_bytes(catalog, &[&payloads], &record)
+                    .and_then(|bytes| assets::insert_model(&mut payloads, &record.geometry.sha256, bytes))
+                    .is_ok());
         if !embedded {
             storage.models.insert(reference, ModelMode::Link);
         }

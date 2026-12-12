@@ -474,3 +474,18 @@ fn bytes_no_part_uses_are_dropped_before_a_new_model_is_embedded() {
     assert_eq!(snapshot.asset_payload(&asset(WIDE)), Some(WIDE));
     assert_eq!(snapshot.asset_payload(&asset(BODY)), Some(BODY));
 }
+
+/// A restricted model that shares its bytes with an embedded one is still linked by choice: the
+/// shared bytes never stand in for the record's own permission.
+#[test]
+fn a_restricted_model_sharing_embedded_bytes_is_linked_by_choice() {
+    let models: &[(&str, &[u8], &str)] = &[("resistor-body", BODY, "allowed"), ("resistor-copy", BODY, "not_allowed")];
+    let mut session = unplaced(models, library(&[BODY]), Arc::default());
+    place(&mut session, models, 0);
+    try_set(&mut session, json!({"default":"embed"})).unwrap();
+    place(&mut session, models, 1);
+    assert_eq!(
+        session.inspect()["project"]["model_storage"],
+        json!({"default":"embed","models":[{"library":"parts-demo","id":"resistor-copy","revision":1,"mode":"link"}]})
+    );
+}

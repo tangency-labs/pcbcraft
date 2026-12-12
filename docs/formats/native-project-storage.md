@@ -369,15 +369,20 @@ offline with them. The project default and a mode for single models are saved in
   reached), the command is refused and names each such model with its reason. To
   keep one linked, choose `link` for it in the same edit; with an Embed default
   that choice is saved.
-- **Switching.** Link removes the bytes from the project; the record, the binding
-  and its alignment do not change, so returning to Link gives the bytes the project
-  had before Embed.
-- **New parts.** An edit that pins a model whose mode is Embed embeds its bytes in
-  the same edit. When that model cannot be embedded, the edit saves an explicit
-  `link` choice for it, so a saved Embed always comes with its bytes.
+- **Switching.** Link removes the bytes from the project unless another model
+  still in Embed uses the same bytes; the record, the binding and its alignment do
+  not change, so returning to Link gives the bytes the project had before Embed.
+- **New parts.** An edit that pins a new model whose mode is Embed embeds its bytes
+  in the same edit. When that model cannot be embedded, the edit is not refused,
+  because a model never blocks electrical editing: it saves an explicit `link`
+  choice for the model instead, which `project.set_model_storage` can change later.
+  So a model an edit pins is never saved as Embed without its bytes.
 - **Opening.** A model asset is used only when an embedded record verifies it.
   An asset that is empty, whose bytes differ from its name, or that no embedded
-  record uses, never blocks the open and is left out of the next save.
+  record uses, never blocks the open and is left out of the next save. Its model
+  keeps its Embed setting without bytes until `project.set_model_storage` embeds it
+  again. An asset over 64 MiB, or files over the folder or archive totals, still
+  fail the open.
 - **Limits.** One model asset is at most 64 MiB, the model record's own limit, and
   all model assets of a project at most 256 MiB. They count apart from the 48 MiB
   document set and the 24 MiB of other project assets.
@@ -1937,8 +1942,9 @@ written as `pcbcraft-container/4`; every other archive stays
 `pcbcraft-container/3`, and an unchanged save keeps its bytes. Container/4 has
 the same rules with one exception: a listed model record
 (`library/models/...`) or model asset (`assets/<sha256>.step`) whose file is
-missing or differs from its entry is left out, and the project opens. Its
-binding stays, and the next save rewrites the archive without it. An unlisted
+missing or differs from its entry is left out, and the project opens, as long as
+the entry stays within the size limits. Its binding stays, and the next save
+rewrites the archive without it. An unlisted
 file still fails the open, as does any other entry that is missing or changed.
 Container/3 refuses model assets. Earlier releases refuse container/4 as saved
 by a newer PCBCraft. A broken manifest never falls back to manifest-less loading.

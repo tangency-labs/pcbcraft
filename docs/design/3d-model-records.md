@@ -264,9 +264,11 @@ assets/<sha256>.step                             # Embed only
   alignment. Caching a linked model never changes the mode or marks the project
   changed.
 - **Explicit choice.** When redistribution, missing or changed bytes, or the size
-  limits prevent a model left in Embed from being embedded, the edit is refused and
-  names each such model with its reason. Keeping one linked is a `link` choice for
-  it in the same edit; with an Embed default that choice is saved.
+  limits prevent a model left in Embed from being embedded, the mode edit is refused
+  and names each such model with its reason. Keeping one linked is a `link` choice
+  for it in the same edit; with an Embed default that choice is saved. An edit that
+  places a part is not refused for its model, since a model never blocks electrical
+  editing: a new model that cannot be embedded gets that saved `link` choice.
 - **Asset path.** A project model asset is `assets/<sha256>.step`. Existing
   project assets without an extension keep their paths.
 - **Integrity.** Bytes whose SHA-256 or size differ from the record are rejected,
