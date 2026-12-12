@@ -3858,6 +3858,10 @@ async fn verify_surviving_connectivity_async(
     // Consecutive tails of one split straight track are ordered along the same line; connect
     // adjacent tails whose endcaps still physically touch across a short removed span.
     for tails in split_tails.values() {
+        split_steps = split_steps.saturating_add(1);
+        if split_steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
         for pair in tails.windows(2) {
             split_steps = split_steps.saturating_add(1);
             if split_steps.is_multiple_of(WORK_CHUNK) {
@@ -3898,6 +3902,9 @@ async fn verify_surviving_connectivity_async(
                     }
                     Hit::Candidate(j) => {
                         tested = tested.saturating_add(1);
+                        if tested.is_multiple_of(WORK_CHUNK) {
+                            yield_unit().await;
+                        }
                         if surviving.get(j).copied().unwrap_or(false) {
                             connect_surviving_pair_async(
                                 i,
@@ -3916,9 +3923,6 @@ async fn verify_surviving_connectivity_async(
                             )
                             .await;
                         }
-                        if tested.is_multiple_of(WORK_CHUNK) {
-                            yield_unit().await;
-                        }
                     }
                     Hit::Done => break,
                 }
@@ -3926,6 +3930,9 @@ async fn verify_surviving_connectivity_async(
         } else {
             for j in 0..i {
                 tested = tested.saturating_add(1);
+                if tested.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
                 if surviving.get(j).copied().unwrap_or(false) {
                     connect_surviving_pair_async(
                         i,
@@ -3943,9 +3950,6 @@ async fn verify_surviving_connectivity_async(
                         &mut tested,
                     )
                     .await;
-                }
-                if tested.is_multiple_of(WORK_CHUNK) {
-                    yield_unit().await;
                 }
             }
         }
