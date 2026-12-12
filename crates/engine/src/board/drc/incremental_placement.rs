@@ -128,8 +128,7 @@ fn unchanged<K: std::hash::Hash + Eq, T>(
     if index.len() != prior.len() {
         return None;
     }
-    let previous: Vec<_> =
-        current.into_iter().map(|(key, value)| index.get(&key).copied().filter(|&old| same(&prior[old].1, &value))).collect();
+    let previous: Vec<_> = current.into_iter().map(|(key, value)| index.get(&key).copied().filter(|&old| same(&prior[old].1, &value))).collect();
     previous.iter().flatten().is_sorted_by(|a, b| a < b).then_some(previous)
 }
 
@@ -270,13 +269,13 @@ impl Silk {
 
 /// Index the bounds, before and after, of every opening object whose ordered shapes differ.
 fn changed_openings(before: &[silkscreen::Shape], after: &[silkscreen::Shape]) -> Tree {
-    let group = |shapes: &'_ [silkscreen::Shape]| {
+    fn group(shapes: &[silkscreen::Shape]) -> HashMap<&str, Vec<&Contour>> {
         let mut items = HashMap::<&str, Vec<&Contour>>::new();
         for shape in shapes {
             items.entry(&shape.item).or_default().push(&shape.contour);
         }
         items
-    };
+    }
     let (old, new) = (group(before), group(after));
     let mut bounds = Vec::new();
     for (item, contours) in old.iter().chain(&new) {
@@ -348,7 +347,14 @@ impl Holes {
         (Self::with(rules, &check, after, &self.pairs, &previous, copper), reused)
     }
 
-    fn with(rules: HoleSpacing, check: &HoleCheck, query: &ClearanceQuery, prior: &Pairs, previous: &[Option<usize>], copper: Vec<Vec<Violation>>) -> Self {
+    fn with(
+        rules: HoleSpacing,
+        check: &HoleCheck,
+        query: &ClearanceQuery,
+        prior: &Pairs,
+        previous: &[Option<usize>],
+        copper: Vec<Vec<Violation>>,
+    ) -> Self {
         let geometry = query.geometry();
         let pairs = carry_pairs(prior, previous, |index| check.pair_candidates(index, geometry), |i, j| check.measure_pair(i, j));
         Self { rules, copper_layers: check.copper_layers().to_vec(), holes: keyed(check), pairs, copper }
