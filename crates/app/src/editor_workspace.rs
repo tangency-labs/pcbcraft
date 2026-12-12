@@ -252,7 +252,6 @@ impl EditorViews {
     }
 
     /// Inline drafts own text input until accepted or cancelled, including in a native host.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn editing_text(&self) -> bool {
         self.active.schematic.text_edit.is_some() || self.rest.values().any(|view| view.schematic.text_edit.is_some())
     }

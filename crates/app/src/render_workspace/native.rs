@@ -698,7 +698,7 @@ impl PcbApp {
             "3D render",
             &["View"],
             &mut 0,
-            workspace::Workspaces { entries: &entries, search: search.as_deref(), ..crate::WORKSPACES },
+            workspace::Workspaces { entries: &entries, search: Some(&search), ..crate::WORKSPACES },
             &[],
             |ui, _| action = workspace::ribbon_group(ui, "Board", &tools),
         );

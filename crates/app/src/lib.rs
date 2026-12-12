@@ -46,13 +46,11 @@ mod canvas_scheme_files;
 #[cfg(not(target_arch = "wasm32"))]
 mod circuit_flow;
 mod clipboard;
-#[cfg(not(target_arch = "wasm32"))]
 mod command_search;
 mod component_table;
 mod definition_graphics;
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop_update;
-#[cfg(not(target_arch = "wasm32"))]
 mod dialog_report;
 mod editor_layout;
 mod editor_view;
@@ -76,6 +74,7 @@ mod library_preview;
 mod library_workspace;
 #[cfg(not(target_arch = "wasm32"))]
 mod live_control;
+mod live_editor;
 mod manufacturing;
 #[cfg(not(target_arch = "wasm32"))]
 mod model_preview;
@@ -435,7 +434,6 @@ enum Dialog {
     },
     Preferences(preferences::PreferencesWindow),
     /// Finds a command of the live catalog by name and runs it.
-    #[cfg(not(target_arch = "wasm32"))]
     CommandSearch(Box<command_search::Search>),
     /// Add an agent. `return_to` is the Preferences window to go back to, when it opened from there.
     #[cfg(not(target_arch = "wasm32"))]
@@ -827,15 +825,17 @@ impl PcbApp {
         &mut self.keymap
     }
 
-    /// Shortcut hint for the ribbon's Search commands control on desktop; `None` in the browser.
-    pub(crate) fn command_search_shortcut(&self) -> Option<String> {
+    /// The key shown on the ribbon's Search commands control and the File menu row: the keymap's
+    /// key on desktop, none in the browser, which keeps Ctrl+K for itself. The control is shown in
+    /// both, so the browser keeps a pointer and keyboard-reachable way to open command search.
+    pub(crate) fn command_search_shortcut(&self) -> String {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            Some(self.keymap.display_or_empty(keymap::FILE_COMMAND_SEARCH))
+            self.keymap.display_or_empty(keymap::FILE_COMMAND_SEARCH)
         }
         #[cfg(target_arch = "wasm32")]
         {
-            None
+            String::new()
         }
     }
 
@@ -1163,12 +1163,10 @@ impl PcbApp {
         if MenuItem::new("Keyboard Shortcuts…").named("file:keyboard_shortcuts").icon(MenuIcon::Keyboard).show(ui) {
             self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences.clone()));
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let search_shortcut = self.keymap.display_or_empty(keymap::FILE_COMMAND_SEARCH);
-            if MenuItem::new("Search Commands…").icon(MenuIcon::Search).shortcut(&search_shortcut).show(ui) {
-                self.open_command_search(ui.ctx());
-            }
+        // The browser keeps its own Ctrl+K, so this row and the ribbon control open command search there.
+        let search_shortcut = self.command_search_shortcut();
+        if MenuItem::new("Search Commands…").icon(MenuIcon::Search).shortcut(&search_shortcut).show(ui) {
+            self.open_command_search(ui.ctx());
         }
         if !IN_BROWSER {
             let quit_shortcut = self.keymap.display_or_empty(keymap::FILE_QUIT);
@@ -1402,7 +1400,6 @@ impl PcbApp {
         match &self.dialog {
             Dialog::Report(draft) => Some(draft.host),
             Dialog::LibrarySimulationModel(draft) => self.views.owner(draft.view),
-            #[cfg(not(target_arch = "wasm32"))]
             Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
             _ => None,
         }
@@ -1633,7 +1630,7 @@ impl PcbApp {
             tabs,
             &mut tab,
             workspace::RibbonLayout {
-                workspaces: workspace::Workspaces { entries: &entries, search: search.as_deref(), ..WORKSPACES },
+                workspaces: workspace::Workspaces { entries: &entries, search: Some(&search), ..WORKSPACES },
                 quick: &quick,
                 pinned_fields: if board { if self.views.active.board.tracks.via_tool { 4 } else { 3 } } else { 0 },
                 controls_label: "Layer & sizes",
@@ -1661,7 +1658,6 @@ impl PcbApp {
         if response.quick.is_some() {
             self.fit_view(self.views.active.id());
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if response.search {
             self.open_command_search(ui.ctx());
         }
@@ -3413,7 +3409,6 @@ impl PcbApp {
             Dialog::LocalMcp { error, copied } => self.local_mcp_dialog(ctx, error, copied),
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::Recovery => self.recovery_dialog(ctx),
-            #[cfg(not(target_arch = "wasm32"))]
             Dialog::CommandSearch(search) => self.command_search_dialog(ctx, search),
             Dialog::Preferences(mut window) => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -3841,7 +3836,6 @@ impl PcbApp {
         let before = self.frame_state();
         self.sync_style(&ctx);
         // The window showing open command search draws it in place of its ribbon control.
-        #[cfg(not(target_arch = "wasm32"))]
         pcbcraft_chrome::controls::set_command_search_window(
             &ctx,
             matches!(self.dialog, Dialog::CommandSearch(_)).then(|| editor_windows::viewport(self.window_dialog_host().unwrap_or(self.views.main))),

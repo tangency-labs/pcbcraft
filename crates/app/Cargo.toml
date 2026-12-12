@@ -42,6 +42,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { version = "=1.29.0", features = ["serde"] }
 sha2 = { version = "=0.10.9", optional = true }
+# Command search runs through the live dispatcher in every build, the browser's too.
+pcbcraft-mcp = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pcbcraft-simulation = { path = "../simulation" }
@@ -68,7 +70,6 @@ ureq = { version = "=3.4.2", default-features = false, features = ["rustls-no-pr
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 keyring = { version = "=3.6.3", default-features = false, features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
 craft-control = { path = "../craft-control" }
-pcbcraft-mcp = { workspace = true }
 eframe = { workspace = true, features = ["wayland", "x11"] }
 rfd = "=0.17.2"
 tempfile = "=3.27.0"
