@@ -102,7 +102,12 @@ fn footprint_arrays_and_layered_artwork_roundtrip() {
             &mut s,
             Action::Insert {
                 primitive: Primitive::Artwork {
-                    artwork: footprint::Artwork { purpose, graphic: Graphic { geometry, stroke_nm: 150_000, fill: Fill::None } },
+                    artwork: footprint::Artwork {
+                        purpose,
+                        graphic: Graphic { geometry, stroke_nm: 150_000, fill: Fill::None },
+                        height_min_nm: None,
+                        height_max_nm: None,
+                    },
                 },
             },
         );
@@ -208,6 +213,8 @@ fn draft_footprint_resolves_a_draft_without_pads() {
         width_nm: 1_600_000,
         height_nm: 800_000,
         rotation: 0,
+        height_min_nm: None,
+        height_max_nm: None,
     };
     apply(&mut editor, Action::Insert { primitive: Primitive::Outline { graphic: body } });
     let item = editor.snapshot();
@@ -220,7 +227,7 @@ fn draft_footprint_resolves_a_draft_without_pads() {
 
 /// The Footprint Editor sets, changes and resets assembly label settings in one metadata edit
 /// each. Omission preserves them, an empty record means the defaults, and the settings are an
-/// optional record: neither the editor format nor the native format 21 changes.
+/// optional record: neither the editor format nor the native format 22 changes.
 #[test]
 fn metadata_sets_changes_and_resets_assembly_label_settings() {
     let mut editor = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
@@ -234,7 +241,7 @@ fn metadata_sets_changes_and_resets_assembly_label_settings() {
         let action: Action = serde_json::from_value(action).map_err(|error| error.to_string())?;
         editor.execute(editor.revision(), action)
     };
-    assert_eq!(editor.snapshot().export_native().unwrap()["format"], "pcbcraft-footprint/21", "a new footprint uses format 21");
+    assert_eq!(editor.snapshot().export_native().unwrap()["format"], "pcbcraft-footprint/22", "a new footprint uses format 22");
     edit(&mut editor, Some(json!({"rotation":90}))).unwrap();
     let added = editor.snapshot();
     assert_eq!(added.format, FORMAT);
@@ -268,7 +275,7 @@ fn metadata_sets_changes_and_resets_assembly_label_settings() {
     edit(&mut editor, Some(Value::Null)).unwrap();
     assert_eq!(editor.snapshot().format, FORMAT);
     let native = editor.snapshot().export_native().unwrap();
-    assert_eq!(native["format"], "pcbcraft-footprint/21");
+    assert_eq!(native["format"], "pcbcraft-footprint/22");
     assert!(native.get("assembly_label").is_none());
     let saved = String::from_utf8(editor.snapshot().encode().unwrap()).unwrap();
     assert!(!saved.contains("assembly_label"), "a reset leaves no field behind");

@@ -65,10 +65,14 @@ fn card_headers_keep_grips_near_the_edge_without_hover_fill() {
     }
 }
 
-/// Browser headers used to register three tooltips at once. Both workspace hosts must show
-/// just the collapse action and leave the title background unchanged while hovered.
+/// Browser headers used to register three tooltips at once. Both workspace hosts keep the title
+/// background unchanged and tooltip-free while hovered; only the disclosure names its action.
 #[test]
 fn browser_headers_have_one_action_tooltip_and_no_hover_fill() {
+    /// Count the text shapes in the last frame whose whole text is `text`.
+    fn painted(h: &Harness<'_, PcbApp>, text: &str) -> usize {
+        h.output().shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == text)).count()
+    }
     for board in [false, true] {
         let mut h = fixture(board);
         h.ctx.global_style_mut(|style| {
@@ -76,24 +80,31 @@ fn browser_headers_have_one_action_tooltip_and_no_hover_fill() {
             style.interaction.show_tooltips_only_when_still = false;
         });
         let before = document(&h);
-        let header = h.get_by_role_and_label(egui::Role::Button, "Collapse Browser").rect();
-        h.hover_at(header.center());
+        let disclosure = h.get_by_role_and_label(egui::Role::Button, "Collapse Browser").rect();
+        // The header band from its painted title (and the grip before it) to the disclosure.
+        let text = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(glyphs) if glyphs.galley.job.text == "Browser" && disclosure.y_range().contains(glyphs.pos.y) => {
+                    Some(glyphs.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .expect("the Browser header paints its title");
+        let title = egui::Rect::from_min_max(egui::pos2(text.left() - 18.0, disclosure.top()), disclosure.left_bottom());
+        assert!(title.contains_rect(text) && title.width() > text.width());
+        h.hover_at(text.center());
         h.run_steps(3);
-        let painted = |text: &str| {
-            h.output()
-                .shapes
-                .iter()
-                .filter(|shape| {
-                    matches!(&shape.shape,
-            egui::Shape::Text(glyphs) if glyphs.galley.job.text == text)
-                })
-                .count()
-        };
-        assert_eq!(painted("Browser"), 1, "the visible title must not be repeated as a tooltip");
-        assert_eq!(painted("Collapse Browser"), 1, "the header has exactly one action tooltip");
-        assert_eq!(painted("Collapse panel"), 0);
+        assert_eq!(painted(&h, "Browser"), 1, "the visible title must not be repeated as a tooltip");
+        assert_eq!(painted(&h, "Collapse Browser"), 0, "the title is not an action");
         assert!(!h.output().shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::Rect(tile) if header.contains_rect(tile.rect) && tile.fill != egui::Color32::TRANSPARENT)));
+            egui::Shape::Rect(tile) if title.contains_rect(tile.rect) && tile.fill != egui::Color32::TRANSPARENT)));
+        h.hover_at(disclosure.center());
+        h.run_steps(3);
+        assert_eq!(painted(&h, "Collapse Browser"), 1, "the header has exactly one action tooltip");
+        assert_eq!(painted(&h, "Collapse panel"), 0);
         assert_eq!(document(&h), before);
     }
 }
@@ -407,6 +418,29 @@ fn net_inspector_reserves_space_above_filters_without_moving_properties() {
     }
 }
 
+/// In PCB Layout the Net Inspector also takes a right-docked slot above Selection filters,
+/// whatever the stored Properties position, and closing it restores that position.
+#[test]
+fn board_net_inspector_reserves_space_above_filters_without_moving_properties() {
+    for position in [Position::Left, Position::Floating, Position::Right] {
+        let mut h = fixture(true);
+        h.state_mut().views.active.panels[PROPERTIES].set_position(position, None);
+        let before = document(&h);
+        h.state_mut().net_inspector.open = true;
+        h.run();
+        assert!(h.query_by_label("Move Properties").is_none());
+        let inspector = h.state().net_inspector.rect;
+        let filters = h.get_by_label("Move Selection filters").rect();
+        assert!(inspector.is_positive());
+        assert!(inspector.bottom() <= filters.top(), "{position:?}: {inspector:?} {filters:?}");
+        h.state_mut().net_inspector.open = false;
+        h.run();
+        h.get_by_label("Move Properties");
+        assert_eq!(h.state().views.active.panels[PROPERTIES].position(), position);
+        assert_eq!(document(&h), before);
+    }
+}
+
 /// Exhausting a short Compact column hides DRC without changing its open state or dock intent.
 #[test]
 fn compact_short_column_does_not_overlay_filters_and_drc() {
@@ -475,12 +509,9 @@ fn live_card_collapse_matches_the_header_toggles_and_leaves_the_document_alone()
         let history = (h.state().session.available("edit.undo"), h.state().session.available("edit.redo"));
         let ctx = h.ctx.clone();
         let window = h.state().views.main.0;
-        let cards: &[(&str, &str)] = if board {
-            &[("Browser", "browser"), ("Properties", "properties")]
-        } else {
-            &[("Browser", "browser"), ("Properties", "properties"), ("Net Inspector", "nets")]
-        };
-        for &(title, key) in cards {
+        // PCB Layout has its own board Net Inspector, so both workspaces collapse all three cards.
+        let cards = [("Browser", "browser"), ("Properties", "properties"), ("Net Inspector", "nets")];
+        for (title, key) in cards {
             if key == "nets" {
                 h.state_mut().net_inspector.open = true;
                 h.run();

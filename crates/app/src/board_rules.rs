@@ -319,7 +319,7 @@ impl PcbApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::click;
+    use crate::tests::{click, click_ribbon};
     use egui_kittest::{
         Harness,
         kittest::{NodeT, Queryable},
@@ -358,7 +358,7 @@ mod tests {
             h.state_mut().preferences.units = units::Unit::Mil;
             let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
             click(&mut h, "Analyze");
-            click(&mut h, "Edit net classes, assignments and board defaults.");
+            click_ribbon(&mut h, "Edit net classes, assignments and board defaults.", "Checks", "Rules");
             click(&mut h, "Board defaults…");
             click(&mut h, "Cancel");
             assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());

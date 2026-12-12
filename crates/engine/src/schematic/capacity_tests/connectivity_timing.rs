@@ -24,7 +24,7 @@ fn pins(project: &Project, mut terminals: Vec<Terminal>) -> Result<[(Terminal, P
 /// Insert one straight synthetic route with an explicitly assigned object ID.
 fn wire(wires: &mut Vec<Wire>, high: &mut u64, from: WireEndpoint, to: WireEndpoint) -> u64 {
     *high += 1;
-    wires.push(Wire { ordinal: *high, endpoints: [from, to], bends: Some(Vec::new()) });
+    wires.push(Wire { ordinal: *high, endpoints: [from, to], bends: Some(Vec::new()), locked: false });
     *high
 }
 

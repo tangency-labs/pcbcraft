@@ -1,7 +1,7 @@
 //! Loop removal only follows existing electrical identities. Crossings between separate
 //! routes never acquire a connection, and no pin or intermediate branch may be discarded.
 
-use super::{Edit, on_segment, simplify};
+use super::{Edit, on_segment, simplify_keeping};
 use crate::{
     CommandError, Project,
     schematic::{Point, Wire, WireEndpoint},
@@ -68,17 +68,20 @@ fn length(project: &Project, wire: &Wire) -> u128 {
     project.wire_path(wire).windows(2).map(|p| u128::from(p[0].x_nm.abs_diff(p[1].x_nm)) + u128::from(p[0].y_nm.abs_diff(p[1].y_nm))).sum()
 }
 
-/// Erase returns to an earlier point on this same wire. A wire has no internal electrical
-/// anchors, so its endpoints remain fixed and no attached branch or pin can be skipped.
-/// Each splice removes points; the shared comparison budget bounds dense self-intersections.
-pub(super) fn erase_path_loops(path: &mut Vec<Point>, budget: &mut usize) -> Result<(), CommandError> {
+/// Erase returns to an earlier point on this same wire. Its endpoints remain fixed, and a loop
+/// that carries one of `keep` (a label or power pin sitting on the route) stays, so the splice
+/// never drops a marker off its net. Each splice removes points; the shared comparison budget
+/// bounds dense self-intersections.
+pub(super) fn erase_path_loops(path: &mut Vec<Point>, keep: &[Point], budget: &mut usize) -> Result<(), CommandError> {
     loop {
         let mut found = None;
         'scan: for later in 2..path.len().saturating_sub(1) {
             for earlier in 0..later - 1 {
                 *budget =
                     budget.checked_sub(1).ok_or_else(|| CommandError::CapExceeded("wire healing exceeds this edit's comparison budget".into()))?;
-                if let Some(at) = intersection(path[earlier], path[earlier + 1], path[later], path[later + 1]) {
+                if let Some(at) = intersection(path[earlier], path[earlier + 1], path[later], path[later + 1])
+                    && !loop_carries(path, earlier, later, at, keep)
+                {
                     found = Some((earlier, later, at));
                     break 'scan;
                 }
@@ -86,8 +89,15 @@ pub(super) fn erase_path_loops(path: &mut Vec<Point>, budget: &mut usize) -> Res
         }
         let Some((earlier, later, at)) = found else { return Ok(()) };
         path.splice(earlier + 1..later + 1, [at]);
-        simplify(path);
+        simplify_keeping(path, keep);
     }
+}
+
+/// Whether the loop a splice at `at` would remove, from `at` through `path[earlier + 1..=later]`
+/// and back to `at`, passes a kept point other than `at` itself.
+fn loop_carries(path: &[Point], earlier: usize, later: usize, at: Point, keep: &[Point]) -> bool {
+    let route: Vec<Point> = std::iter::once(at).chain(path[earlier + 1..=later].iter().copied()).chain(std::iter::once(at)).collect();
+    keep.iter().any(|&point| point != at && route.windows(2).any(|leg| on_segment(point, leg[0], leg[1])))
 }
 
 impl Edit {

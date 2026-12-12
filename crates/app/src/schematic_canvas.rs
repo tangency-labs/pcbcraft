@@ -113,6 +113,22 @@ pub(crate) enum Tool {
         drag: wires::ReshapeDrag,
         revision: u64,
     },
+    /// Drawing a bus: the clicked chain so far, empty before the first click.
+    Bus {
+        revision: u64,
+        points: Vec<Point>,
+    },
+    /// Placing bus entries that leave their bus this way.
+    BusEntry {
+        revision: u64,
+        direction: pcbcraft_engine::buses::Direction,
+    },
+    /// Dragging a bus or entry from this snapped point.
+    BusMove {
+        item: crate::bus::Item,
+        origin: Point,
+        revision: u64,
+    },
 }
 
 impl Tool {
@@ -130,7 +146,10 @@ impl Tool {
             | Self::Move { revision, .. }
             | Self::BoxSelect { revision, .. }
             | Self::MoveItems { revision, .. }
-            | Self::Reshape { revision, .. } => *revision,
+            | Self::Reshape { revision, .. }
+            | Self::Bus { revision, .. }
+            | Self::BusEntry { revision, .. }
+            | Self::BusMove { revision, .. } => *revision,
         }
     }
 }
@@ -193,6 +212,8 @@ pub(crate) enum Click {
     FinishMove(Option<Point>),
     /// Select a symbol by ID, or clear the selection after a click on empty canvas.
     Select(Option<String>),
+    /// Draw, place, pick or move a bus or bus entry.
+    Bus(crate::bus::Event),
     /// A row of the selected symbol's context menu.
     Edit(SymbolAction, String),
     /// A row of a wire's context menu, with the leg it was opened on.
@@ -303,7 +324,9 @@ pub(crate) enum SymbolAction {
 /// selection on empty canvas. Shift/Ctrl combine those hits with the previous selection. A secondary click selects the symbol under it and opens its menu; a row
 /// picked there returns `Click::Edit`. A secondary click on a wire selects it and opens Slice, Break, Delete Segment and Delete Wire for the leg under the click, returning `Click::WireEdit`
 /// bound to `revision`. `selected_leg` limits blue ink and Delete to one leg; `whole_wire_drag`
-/// opts out of handles and reshaping for explicit whole-route movement. G over a wire starts
+/// opts out of handles and reshaping for explicit whole-route movement. In Wire mode the canvas
+/// hides selected wire ink and net highlights while preserving selection for subsequent commands.
+/// G over a wire starts
 /// a reshape completed by the next click. Other `selected` items use the accent colour. Both mouse buttons can start a box;
 /// direction chooses containment or crossing, and Shift/Ctrl add or toggle hits. A box commits on
 /// release even over a floating panel; Escape, focus loss or disabled input cancel it. Group moves
@@ -318,8 +341,9 @@ pub(crate) enum SymbolAction {
 /// the paper. It never changes where points snap. The camera's snap spacing sets both the drawn grid and every snapped point;
 /// pins and junctions are picked by distance, so they stay reachable at any spacing.
 /// `label` distinguishes simultaneously visible canvases in accessibility output.
-/// `highlighted` marks counterparts selected in another view. It affects paint only; hit
-/// testing, group moves and deletion use `selected`, which takes visual precedence on overlap.
+/// `highlighted` marks counterparts selected in another view, and `counterparts` the exact pins
+/// of another view's pin/pad inspection. They affect paint only; hit testing, group moves and
+/// deletion use `selected`, which takes visual precedence on overlap.
 /// Drawing-bound overlaps have persistent view-only markers and placement warnings; coincident
 /// bodies remain allowed. The symbol context menu clarifies selection without authoring edits.
 /// `filters` restricts item picking, boxes and context menus without disabling explicit drawing tools.
@@ -329,6 +353,7 @@ pub(crate) enum SymbolAction {
 pub(crate) fn show(
     ui: &mut Ui,
     project: &Project,
+    sources: &fields::SourceLabels,
     revision: u64,
     view_id: crate::editor_view::ViewId,
     camera: &mut Camera,
@@ -339,9 +364,11 @@ pub(crate) fn show(
     selected_leg: Option<&LegTarget>,
     whole_wire_drag: bool,
     selected_hierarchy: Option<(crate::hierarchy::Kind, u64)>,
+    selected_bus: Option<crate::bus::Item>,
     highlighted: &Selection,
     net: Option<&std::collections::BTreeSet<WireEndpoint>>,
     inspection: &[pcbcraft_engine::board::correspondence::Source],
+    counterparts: &[pcbcraft_engine::board::correspondence::Source],
     filters: crate::selection_filters::Filters,
     input_enabled: bool,
     navigation_enabled: bool,
@@ -372,6 +399,7 @@ pub(crate) fn show(
                 | Tool::MoveItems { .. }
                 | Tool::BoxSelect { .. }
                 | Tool::Reshape { .. }
+                | Tool::BusMove { .. }
         )
     );
     camera.navigate(&response, rect, project, navigation_enabled && !moving, navigation);
@@ -490,26 +518,34 @@ pub(crate) fn show(
         .unwrap_or(project);
     let painter = ui.painter_at(rect);
     let tokens = Tokens::drawing();
+    let wiring = matches!(tool, Some(Tool::Wire { .. }));
+    let net = net.filter(|_| !wiring);
     let overlap_index = overlap_cache.get(project, revision, &painter, camera.unit_step());
     let screen = |point| camera.screen(point, rect);
     let unit_step = camera.unit_step();
     painter.extend(backdrop(&painter, project, camera, rect, rect, Rect::EVERYTHING, display));
-    let mut whole_wires = selected.wires.clone();
-    if let Some(leg) = selected_leg {
+    // Keep wire selection for subsequent commands, but give the active draft the wire accent.
+    let selected_leg_ink = selected_leg.filter(|_| !wiring);
+    let mut whole_wires = if wiring { Default::default() } else { selected.wires.clone() };
+    if let Some(leg) = selected_leg_ink {
         whole_wires.remove(&leg.wire);
     }
     // A transformed snapshot already contains the preview's pin positions and orientation.
     // Overriding them with the captured starting symbol would draw wires to its old rotation.
     let moved_wires = if group_preview.is_some() { None } else { moved.clone() };
     let appearances: wires::Appearances = draft.appearances(project, revision, !std::ptr::eq(project, base_project));
-    wires::paint(&painter, rect, project, camera, moved_wires, &whole_wires, &highlighted.wires, net, &appearances, display.appearance);
+    let no_highlight = Default::default();
+    let highlighted_wires = if wiring { &no_highlight } else { &highlighted.wires };
+    wires::paint(&painter, rect, project, camera, moved_wires, &whole_wires, highlighted_wires, net, &appearances, display.appearance);
+    let bus_pointer = response.hover_pos().or_else(|| response.interact_pointer_pos()).filter(|p| rect.contains(*p)).map(|p| camera.snap(p, rect));
+    crate::bus::paint(ui, rect, camera, project, tool.as_ref(), bus_pointer, selected_bus);
     if group_preview.is_some()
         && let Some(target) = reshape_target
         && !matches!(target, Anchor::Free(_))
     {
         wires::paint_attachment(&painter, rect, project, camera, target);
     }
-    if let Some(leg) = selected_leg {
+    if let Some(leg) = selected_leg_ink {
         let offset = match (&tool, reshape_target) {
             (Some(Tool::Reshape { drag, .. }), Some(Anchor::Free(to))) if group_preview.is_some() => {
                 Point { x_nm: to.x_nm - drag.grabbed.x_nm, y_nm: to.y_nm - drag.grabbed.y_nm }
@@ -548,8 +584,8 @@ pub(crate) fn show(
         }
     }
 
-    fields::paint(ui, project, camera, rect, selected, highlighted, tool.as_ref(), input_enabled && filters.symbols, editing);
-    crate::inspection_selection::paint_pins(&painter, camera, rect, project, inspection);
+    fields::paint(ui, project, camera, rect, selected, highlighted, tool.as_ref(), input_enabled && filters.symbols, editing, sources);
+    crate::inspection_selection::paint_pins(&painter, camera, rect, project, inspection, counterparts);
     if let Some(net) = net {
         for &end in net {
             if matches!(end, WireEndpoint::Terminal(_) | WireEndpoint::Label(_) | WireEndpoint::SheetPin(_))
@@ -699,6 +735,16 @@ pub(crate) fn show(
     {
         return click;
     }
+    // Wires, pins, labels, notes, symbols and symbol fields under the pointer keep their own
+    // clicks and drags.
+    let occupied = |p: Pos2| {
+        !selection::at(ui, project, camera, rect, p, filters, &appearances).is_empty()
+            || wires::node_at(project, camera, rect, p, draft, revision).is_some()
+            || (filters.symbols && fields::at(ui, project, camera, rect, p, sources).is_some())
+    };
+    if let Some(click) = crate::bus::input(ui, &response, rect, camera, project, tool.as_ref(), input_enabled, filters.wires, bus_pointer, occupied) {
+        return click;
+    }
     // Inspection cannot turn a press on a pin into a drag of its owning definition.
     if input_enabled
         && tool.is_none()
@@ -799,7 +845,7 @@ pub(crate) fn show(
         && !ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command)
         && response.drag_started_by(egui::PointerButton::Primary)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
-        && (!filters.symbols || fields::at(ui, project, camera, rect, origin).is_none())
+        && (!filters.symbols || fields::at(ui, project, camera, rect, origin, sources).is_none())
     {
         let selected_drag =
             selected.single_wire().and_then(|wire| wires::reshape_at(project, camera, rect, wire, origin, camera.snap(origin, rect), &appearances));
@@ -826,7 +872,7 @@ pub(crate) fn show(
             && !modifiers.ctrl
             && !modifiers.command
             && filters.symbols
-            && let Some(field) = fields::at(ui, project, camera, rect, origin)
+            && let Some(field) = fields::at(ui, project, camera, rect, origin, sources)
         {
             return Some(Click::GrabField(field));
         }
@@ -1038,6 +1084,10 @@ pub(crate) fn show(
             }
             menu::separator(ui);
             if group {
+                // Two or more selected symbols add the Modify menu's align choices here.
+                if let Some(action) = tool_menu::align(ui, selected.symbols.len()) {
+                    return Some(Click::ToolAction(action, ui.ctx().clone()));
+                }
                 if let Some(join) = join.clone()
                     && let Some(click) = join_row(ui, &painter, rect, camera, join)
                 {
@@ -1139,7 +1189,7 @@ pub(crate) fn show(
         && let Some(pointer) = response.hover_pos()
         && !(filters.pins && crate::no_connect::pin_at(project, camera, rect, pointer, selected).is_some())
         && !(filters.no_connects && crate::no_connect::marker_at(project, camera, rect, pointer).is_some())
-        && (!filters.symbols || fields::at(ui, project, camera, rect, pointer).is_none())
+        && (!filters.symbols || fields::at(ui, project, camera, rect, pointer, sources).is_none())
         && !crate::hierarchy::selects_pin(project, camera, ui.ctx(), rect, pointer, filters)
         && let Some(anchor) = wires::node_at(project, camera, rect, pointer, draft, revision)
         && let Some(point) = anchor.position(project)
@@ -1159,7 +1209,7 @@ pub(crate) fn show(
         if selected.len() > 1 {
             return Some(Click::MoveItems { items: selected.clone(), origin: camera.snap(pointer, rect), pickup: true, disconnect: false });
         }
-        if filters.symbols && fields::at(ui, project, camera, rect, pointer).is_some() {
+        if filters.symbols && fields::at(ui, project, camera, rect, pointer, sources).is_some() {
             return None;
         }
         if filters.wires {
@@ -1181,7 +1231,7 @@ pub(crate) fn show(
                 return Some(Click::GrabReshape(drag));
             }
         }
-        if filters.symbols && fields::at(ui, project, camera, rect, pointer).is_none() {
+        if filters.symbols && fields::at(ui, project, camera, rect, pointer, sources).is_none() {
             return grab_symbol(project, camera, rect, pointer, true, selected);
         }
     }
@@ -1202,7 +1252,7 @@ pub(crate) fn show(
         && !ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command)
     {
         let pointer = response.interact_pointer_pos()?;
-        if let Some(field) = fields::at(ui, project, camera, rect, pointer) {
+        if let Some(field) = fields::at(ui, project, camera, rect, pointer, sources) {
             return Some(Click::EditField(field));
         }
         if (!filters.wires || wires::at(project, camera, rect, pointer, &appearances).is_none())
@@ -1225,7 +1275,7 @@ pub(crate) fn show(
             return Some(choose(selected.combine(&Selection::one_no_connect(target), modifiers.shift, modifiers.ctrl || modifiers.command)));
         }
         if filters.symbols
-            && let Some(field) = fields::at(ui, project, camera, rect, pointer)
+            && let Some(field) = fields::at(ui, project, camera, rect, pointer, sources)
         {
             let modifiers = ui.input(|i| i.modifiers);
             return Some(choose(selected.combine(&Selection::one_symbol(field.symbol), modifiers.shift, modifiers.ctrl || modifiers.command)));
@@ -1256,7 +1306,7 @@ pub(crate) fn show(
         }
         let click = choose(selected.combine(&hit, modifiers.shift, modifiers.ctrl || modifiers.command));
         if hit.is_empty() {
-            let excluded = selection::excluded_at(ui, project, camera, rect, pointer, filters, &appearances);
+            let excluded = selection::excluded_at(ui, project, camera, rect, pointer, filters, &appearances, sources);
             if !excluded.is_empty() {
                 return Some(Click::Excluded(Box::new(click), excluded));
             }
@@ -1292,7 +1342,10 @@ pub(crate) fn show(
         | Tool::Move { .. }
         | Tool::BoxSelect { .. }
         | Tool::MoveItems { .. }
-        | Tool::Reshape { .. } => None,
+        | Tool::Reshape { .. }
+        | Tool::Bus { .. }
+        | Tool::BusEntry { .. }
+        | Tool::BusMove { .. } => None,
     }
 }
 
