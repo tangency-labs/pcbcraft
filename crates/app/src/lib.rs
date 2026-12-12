@@ -2147,6 +2147,9 @@ impl PcbApp {
                     ui.label(shell::error(message));
                 } else if let Some(warning) = net_warning.as_deref() {
                     pcbcraft_chrome::controls::warning(ui, "status:net_names_lost", warning);
+                    if let Some(notice) = &self.file_notice {
+                        ui.label(dim(notice.as_str()));
+                    }
                 } else if self.views.active.board.clipboard.active() {
                     ui.label(dim("Paste · Click to place · R rotate · Esc cancel"));
                 } else if self.views.active.workspace == Workspace::Board && self.views.active.board.placement.is_some() {
