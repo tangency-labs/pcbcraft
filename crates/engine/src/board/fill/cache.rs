@@ -23,6 +23,15 @@ pub(crate) struct SlotStamp {
     slot: Weak<OnceLock<Result<Arc<Fill>, String>>>,
 }
 
+impl PartialEq for SlotStamp {
+    /// Compare the captured allocation as well as its generation, which can wrap.
+    fn eq(&self, other: &Self) -> bool {
+        self.generation == other.generation && self.slot.ptr_eq(&other.slot)
+    }
+}
+
+impl Eq for SlotStamp {}
+
 /// All per-check fill authority and work originate from one cache observation. A missing
 /// worker means pours were suppressed or no authored zones need fill, never a failed lookup.
 pub(in crate::board) struct CheckerFill {
@@ -67,6 +76,16 @@ impl Cache {
             && self.nets.as_ptr() == Arc::as_ptr(&project.net_registry)
             && self.classes.as_ptr() == Arc::as_ptr(&project.net_classes)
     }
+    /// A reference-only setup edit replaces the board allocation without touching any pour
+    /// input. Re-point this slot's board identity at the new allocation so a completed pour
+    /// stays served instead of blanking until a refill; every other edit keeps the old
+    /// pointer and misses as before.
+    pub(crate) fn rekey_reference_only(&mut self, old: &Arc<super::super::Board>, new: &Arc<super::super::Board>) {
+        if !self.suppressed && self.board.as_ptr() == Arc::as_ptr(old) {
+            self.board = Arc::downgrade(new);
+        }
+    }
+
     /// Borrow the matching slot's completed result; never start work or wait for it.
     fn current_result(&self, project: &Project) -> Option<&Result<Arc<Fill>, String>> {
         if self.suppressed || !self.matches(project) { None } else { self.slot.get() }
@@ -261,7 +280,8 @@ impl Session {
             Observation::Pending => (serde_json::json!({"state":"pending"}), None),
             Observation::Failed { message, .. } => (serde_json::json!({"state":"unavailable","message":message}), None),
             Observation::Ready { fill, .. } => {
-                let report = serde_json::json!({"state":"ready","zones":fill.zones.iter().map(|z|serde_json::json!({"id":z.id,"net":z.net,"layer":z.layer,"islands":z.islands.len(),"dropped":z.dropped,"removed":z.removed})).collect::<Vec<_>>(),"problems":fill.problems});
+                let zones = fill.zones.iter().map(|z| zone_report(z, view.zones().iter().find(|authored| authored.id == z.id))).collect::<Vec<_>>();
+                let report = serde_json::json!({"state":"ready","zones":zones,"problems":fill.problems});
                 (report, Some(fill))
             }
         };
@@ -393,4 +413,21 @@ impl FillJob {
     pub fn take_result(&mut self) -> Result<Option<Arc<Fill>>, String> {
         self.output.take().transpose()
     }
+}
+
+/// One zone's row of a ready fill report: retained island count and removals, plus a
+/// `warnings` list of `{reason, message}` for valid but probably unintended settings of the
+/// authored zone. The list is omitted when empty, so zones without advice report as before.
+fn zone_report(fill: &ZoneFill, authored: Option<&super::super::zones::Zone>) -> serde_json::Value {
+    let mut row = serde_json::json!({"id":fill.id,"net":fill.net,"layer":fill.layer,"islands":fill.islands.len(),"dropped":fill.dropped,"removed":fill.removed});
+    let warnings: Vec<_> = authored
+        .map(|zone| zone.options.warnings())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|warning| serde_json::json!({"reason":warning,"message":warning.message()}))
+        .collect();
+    if !warnings.is_empty() {
+        row["warnings"] = serde_json::json!(warnings);
+    }
+    row
 }

@@ -14,6 +14,8 @@ use crate::{Dialog, PcbApp, dialog_target, name_prompt};
 const ADD_LIBRARY: &str = "add_library";
 /// Command search, open over the ribbon; like the Add Library menu it has no target to click.
 const COMMAND_SEARCH: &str = "command_search";
+/// The via net menu at a Via tool click inside zones of several nets.
+const VIA_ZONE_NET: &str = "via_zone_net";
 
 /// The pin remap review's kind and title, shared by the open dialog and its preflight report.
 const PIN_REMAP: (&str, Option<&str>) = ("library_pin_remap", Some("Remap symbol pins"));
@@ -82,11 +84,15 @@ pub(crate) enum Blocker {
 impl Blocker {
     /// The refusal for `command`, naming the blocker and how to clear it: the dialog's dismiss
     /// target, `file.abandon` with the operation ID for a loading import, or Escape for the Add
-    /// library menu and command search, which have no target to click.
+    /// library menu, the via net menu and command search, which have no target to click.
     pub(crate) fn message(&self, command: &str) -> String {
         match self {
             Self::Dialog(report) if report.kind == ADD_LIBRARY => format!(
                 "The Add Library menu is open in window {window}. Press Escape to close the Add Library menu (`ui.key` in window {window}) before running `{command}`",
+                window = report.window
+            ),
+            Self::Dialog(report) if report.kind == VIA_ZONE_NET => format!(
+                "The via net menu is open in window {window}. Press Escape to close it (`ui.key` in window {window}) before running `{command}`",
                 window = report.window
             ),
             Self::Dialog(report) if report.kind == COMMAND_SEARCH => format!(
@@ -136,9 +142,9 @@ type Description = (&'static str, Option<&'static str>, Option<Cow<'static, str>
 /// Kind, title and dismiss target of an open dialog, or `None` when no dialog is open.
 /// The match is exhaustive so that a new dialog cannot ship without a stable kind.
 ///
-/// Every dialog reports a dismiss target except `add_library` and `command_search`: an anchored
-/// action menu with no Cancel row and the search expanded from the ribbon, which Escape
-/// (`ui.key`) or a click outside closes. A loading KiCad import
+/// Every dialog reports a dismiss target except `add_library`, `via_zone_net` and
+/// `command_search`: two anchored menus with no Cancel row and the search expanded from the
+/// ribbon, which Escape (`ui.key`) or a click outside closes. A loading KiCad import
 /// has none either: UI input waits for the file job, so its report carries the operation ID
 /// that `file.abandon` takes instead. Some targets do more
 /// than close: `copper_pour` cancels the running pour (derived fill only, no project edit),
@@ -162,6 +168,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Variants(_) => ("variants", Some("Assembly variants"), fixed(dialog_target!("variants", "close"))),
         Dialog::Bom(_) => ("bom", Some("Bill of materials"), fixed(dialog_target!("bom", "close"))),
         Dialog::AddLibrary(_) => (ADD_LIBRARY, None, None),
+        Dialog::ViaZoneNet(_) => (VIA_ZONE_NET, None, None),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::CommandSearch(_) => (COMMAND_SEARCH, Some("Search commands"), None),
         Dialog::DeleteLibrary(_) => ("delete_library", Some("Delete library"), fixed(dialog_target!("delete_library", "cancel"))),
@@ -188,6 +195,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Sheet(edit) => ("sheet", None, owned(edit.dismiss_target())),
         Dialog::Hierarchy(edit) => ("hierarchy", None, owned(edit.dismiss_target())),
         Dialog::SplitSheet(edit) => ("split_sheet", Some("Move to New Sheet"), owned(edit.dismiss_target())),
+        Dialog::MergeSheet(edit) => ("merge_sheet", Some("Merge into Parent Sheet"), owned(edit.dismiss_target())),
         Dialog::WireCleanup(edit) => ("wire_cleanup", Some("Clean Up Wires"), owned(edit.dismiss_target())),
         Dialog::NetLabel(_) => ("net_label", None, fixed("net_label_properties:cancel")),
         Dialog::Text(_) => ("text", None, fixed("sheet_text_properties:cancel")),
@@ -222,6 +230,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::LibraryPinRemap(draft) => (PIN_REMAP.0, PIN_REMAP.1, owned(draft.dismiss_target())),
         Dialog::LibraryPinTable(draft) => ("library_pin_table", Some("Pin table preview"), owned(draft.dismiss_target())),
         Dialog::LibraryPinList(_) => ("library_pin_list", Some("Pin table"), fixed("library_pin_list:cancel")),
+        Dialog::LibrarySimulationModel(_) => ("library_simulation_model", Some("Simulation model"), fixed("library_simulation_model:cancel")),
         Dialog::LibraryLandPattern(draft) => ("library_land_pattern", Some("Check land pattern deviation"), owned(draft.dismiss_target())),
         Dialog::LibraryPublish(_) => ("library_publish", None, fixed("library_publish:cancel")),
         Dialog::PartReference(_) => ("part_reference", None, fixed("part_reference_picker:cancel")),
@@ -339,7 +348,7 @@ mod tests {
     fn checked(dialog: &Dialog) -> Checked {
         match dialog {
             Dialog::None => Checked::NotOpen,
-            Dialog::AddLibrary(_) => Checked::Menu,
+            Dialog::AddLibrary(_) | Dialog::ViaZoneNet(_) => Checked::Menu,
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::CommandSearch(_) => Checked::Menu,
             Dialog::About
@@ -378,6 +387,7 @@ mod tests {
             | Dialog::Arrangement(_)
             | Dialog::Hierarchy(_)
             | Dialog::SplitSheet(_)
+            | Dialog::MergeSheet(_)
             | Dialog::WireCleanup(_)
             | Dialog::Footprint(_)
             | Dialog::BoardColor(_)
@@ -394,6 +404,7 @@ mod tests {
             | Dialog::LibraryPinRemap(_)
             | Dialog::LibraryPinTable(_)
             | Dialog::LibraryPinList(_)
+            | Dialog::LibrarySimulationModel(_)
             | Dialog::LibraryLandPattern(_)
             | Dialog::LibraryPublish(_)
             | Dialog::PartReference(_) => Checked::Source,

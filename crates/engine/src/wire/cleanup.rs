@@ -2,8 +2,10 @@
 //!
 //! Cleanup only replaces the bends of selected wires. Endpoints, junctions, wire identities
 //! and every unselected wire stay as they are, and a rerouted wire still runs through exactly
-//! the named-net anchors it ran through before, so the netlist cannot change. The editor and
-//! MCP share [`Project::wire_cleanup`], which is deterministic for a given project.
+//! the named-net anchors and bus entry wire ends it ran through before, so the netlist and every
+//! entry's assignment cannot change. Locked wires in the selection stay as drawn and are
+//! reported as skipped. The editor and MCP share [`Project::wire_cleanup`], which is
+//! deterministic for a given project.
 
 use std::collections::BTreeSet;
 
@@ -64,12 +66,21 @@ fn wire_id<S: serde::Serializer>(ordinal: &u64, serializer: S) -> Result<S::Ok, 
     serializer.serialize_str(&format!("wire-{ordinal}"))
 }
 
-/// The reviewed result of one cleanup: only rerouted wires are listed.
+/// Publish a list of wire ordinals as their `wire-N` identities.
+fn wire_ids<S: serde::Serializer>(ordinals: &[u64], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(ordinals.iter().map(|ordinal| format!("wire-{ordinal}")))
+}
+
+/// The reviewed result of one cleanup: only rerouted wires are listed. Totals cover the
+/// selected wires cleanup may redraw; skipped locked wires are listed but not counted.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Cleanup {
     pub before: Totals,
     pub after: Totals,
     pub wires: Vec<Reroute>,
+    /// Selected wires left exactly as drawn because they are locked, in ID order.
+    #[serde(rename = "skipped_locked_wires", serialize_with = "wire_ids")]
+    pub skipped_locked: Vec<u64>,
     /// Selected wires that, after cleanup, still pass through or along a symbol body or over a
     /// pin they do not end on (see [`Project::wire_obstructions`]).
     pub obstructed: Vec<Obstruction>,
@@ -89,6 +100,9 @@ pub struct Obstruction {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pin: Option<String>,
 }
+
+/// Why a cleanup of only locked wires has nothing to do.
+pub const ALL_LOCKED: &str = "Nothing to apply: all selected wires are locked. Unlock a wire to let cleanup redraw it.";
 
 /// An axis-aligned box a route must not enter; touching its edge is allowed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -292,6 +306,10 @@ struct Scene {
     anchors: Vec<Point>,
     /// The positions of `anchors`, for lookup.
     joined: BTreeSet<(i64, i64)>,
+    /// Bus entry wire ends. An entry reaches the net of any wire through its end, so a wire
+    /// must keep running through exactly the ones it ran through. They join no wires, so
+    /// crossings there still count.
+    tips: Vec<Point>,
 }
 
 impl Scene {
@@ -328,7 +346,8 @@ impl Scene {
             .chain(project.hierarchy_endpoints().map(|(_, at)| at))
             .filter(|at| !joined.contains(&(at.x_nm, at.y_nm)))
             .collect();
-        Self { obstacles, firm, contacts, anchors, joined }
+        let tips = project.bus_entry_wire_ends().collect();
+        Self { obstacles, firm, contacts, anchors, joined, tips }
     }
 
     /// The part of the scene a route inside the box `low..=high` can meet: obstacles reaching
@@ -346,12 +365,13 @@ impl Scene {
             contacts: self.contacts.iter().copied().filter(inside).collect(),
             joined: anchors.iter().map(|at| (at.x_nm, at.y_nm)).collect(),
             anchors,
+            tips: self.tips.iter().copied().filter(inside).collect(),
         }
     }
 
-    /// The named anchors a route runs through, in scene order.
+    /// The named anchors and bus entry wire ends a route runs through, in scene order.
     fn held(&self, path: &[Point]) -> Vec<Point> {
-        self.anchors.iter().copied().filter(|at| path_contains_point(path, *at)).collect()
+        self.anchors.iter().chain(&self.tips).copied().filter(|at| path_contains_point(path, *at)).collect()
     }
 
     /// Score one route of a wire between `a` and `b` against every other wire's route.
@@ -521,7 +541,9 @@ impl Project {
     /// symbols, labels and other wires' contacts first, then the lowest weighted cost of
     /// crossings, bends and length. A route must run through exactly the single-net label and
     /// power terminal anchors the wire already runs through, because those connect every leg
-    /// through them. Bus labels remain drawn obstacles but make no electrical contact. A wire
+    /// through them, and through exactly the bus entry wire ends it already runs through, so no
+    /// entry changes the net it reaches. Bus labels remain drawn obstacles but make no
+    /// electrical contact. A wire
     /// with no better route keeps its drawing. After the rounds of redrawing,
     /// one bounded pass puts back original routes that make the selection's weighted cost
     /// higher, and when the total is still higher and no wire left a drawn shape or pin, every
@@ -529,7 +551,9 @@ impl Project {
     /// symbol body or over a pin after all that. Unselected
     /// wires are fixed. The selection must name one to [`MAX_WIRES`] existing wires and
     /// nothing else; a selection in a region too dense to compare within the work bound is
-    /// refused as a whole.
+    /// refused as a whole. Selected locked wires are fixed like unselected ones and listed in
+    /// [`Cleanup::skipped_locked`]; a selection of only locked wires is refused with
+    /// [`ALL_LOCKED`].
     pub fn wire_cleanup(&self, items: &Selection) -> Result<Cleanup, CommandError> {
         if items.wires.is_empty() || items.len() != items.wires.len() {
             return Err(CommandError::InvalidParams("select one or more wires to clean up".into()));
@@ -538,10 +562,18 @@ impl Project {
             return Err(CommandError::CapExceeded(format!("clean up at most {MAX_WIRES} wires at once")));
         }
         let mut selected = BTreeSet::new();
+        let mut skipped_locked = BTreeSet::new();
         for id in &items.wires {
             let wire =
                 self.wires.iter().find(|wire| wire.id() == *id).ok_or_else(|| CommandError::NotFound("selected wire does not exist".into()))?;
-            selected.insert(wire.ordinal);
+            if wire.locked {
+                skipped_locked.insert(wire.ordinal);
+            } else {
+                selected.insert(wire.ordinal);
+            }
+        }
+        if selected.is_empty() {
+            return Err(CommandError::InvalidParams(ALL_LOCKED.into()));
         }
         let original: Vec<Vec<Point>> = self.wires.iter().map(|wire| self.wire_path(wire)).collect();
         let chosen: Vec<usize> = self.wires.iter().enumerate().filter(|(_, wire)| selected.contains(&wire.ordinal)).map(|(index, _)| index).collect();
@@ -589,8 +621,10 @@ impl Project {
                     .sum::<usize>()
                     .saturating_add(local.obstacles.len())
                     .saturating_add(local.contacts.len())
-                    .saturating_add(local.anchors.len());
-                let scanned = scene.obstacles.len().saturating_add(scene.contacts.len()).saturating_add(scene.anchors.len());
+                    .saturating_add(local.anchors.len())
+                    .saturating_add(local.tips.len());
+                let scanned =
+                    scene.obstacles.len().saturating_add(scene.contacts.len()).saturating_add(scene.anchors.len()).saturating_add(scene.tips.len());
                 budget = budget.checked_sub(legs.saturating_mul(around).saturating_add(scanned)).ok_or_else(dense)?;
                 let kept = local.score(current, &others);
                 let held = local.held(current);
@@ -647,7 +681,7 @@ impl Project {
             .map(|&index| Reroute { wire: self.wires[index].ordinal, before: original[index].clone(), after: routes[index].clone() })
             .collect();
         let obstructed = self.obstructions(&chosen, &routes, &scene.joined, &mut budget).ok_or_else(dense)?;
-        Ok(Cleanup { before, after, wires, obstructed })
+        Ok(Cleanup { before, after, wires, skipped_locked: skipped_locked.into_iter().collect(), obstructed })
     }
 
     /// List the selected wires that still pass through or along a symbol body as drawn now, or
@@ -656,7 +690,8 @@ impl Project {
     /// neither of its ends is one of the wire's ends, so a wire leaving a pin on the outline is
     /// not listed. A pin on a single-net label or power terminal anchor is a
     /// connection and is not listed. Unlike routing, a body that holds one of the wire's ends is
-    /// still listed. The selection is checked as for [`Self::wire_cleanup`]. Refused when the
+    /// still listed. Locked wires, which cleanup skips, are not listed. The selection is checked
+    /// as for [`Self::wire_cleanup`]. Refused when the
     /// work bound runs out, which cleanup of the same selection would also refuse.
     pub fn wire_obstructions(&self, items: &Selection) -> Result<Vec<Obstruction>, CommandError> {
         if items.wires.is_empty() || items.len() != items.wires.len() {
@@ -667,9 +702,12 @@ impl Project {
         }
         let mut chosen = Vec::new();
         for id in &items.wires {
-            chosen.push(
-                self.wires.iter().position(|wire| wire.id() == *id).ok_or_else(|| CommandError::NotFound("selected wire does not exist".into()))?,
-            );
+            let index =
+                self.wires.iter().position(|wire| wire.id() == *id).ok_or_else(|| CommandError::NotFound("selected wire does not exist".into()))?;
+            // Cleanup leaves locked wires as drawn and reports them as skipped instead.
+            if !self.wires[index].locked {
+                chosen.push(index);
+            }
         }
         chosen.sort_unstable();
         chosen.dedup();
@@ -735,7 +773,7 @@ impl Project {
 
     /// Apply a cleanup planned on this same project: each listed wire takes its new bends.
     /// Endpoints, identities, junctions and connectivity are untouched. A wire the plan
-    /// names that no longer exists is refused.
+    /// names that no longer exists, or that is now locked, is refused.
     pub fn with_wire_cleanup(&self, cleanup: &Cleanup) -> Result<Project, CommandError> {
         let mut next = self.clone();
         let wires = std::sync::Arc::make_mut(&mut next.sheet_mut().wires);
@@ -744,6 +782,9 @@ impl Project {
                 .iter_mut()
                 .find(|wire| wire.ordinal == reroute.wire)
                 .ok_or_else(|| CommandError::NotFound("selected wire does not exist".into()))?;
+            if wire.locked {
+                return Err(CommandError::InvalidParams(format!("{} is locked; unlock it before cleaning it up", wire.id())));
+            }
             wire.bends = Some(interior(&reroute.after)?);
         }
         Ok(next)
@@ -764,13 +805,16 @@ impl Session {
     /// The `wire_cleanup` part of the [`CLEAN_UP`] reply, read after the cleanup was applied:
     /// `obstructed` lists the selected wires that still pass through or along a symbol body or
     /// over a pin, on the target sheet as drawn now. Because apply commits exactly the routes
-    /// the preview reports, this equals the preview's `obstructed` list.
+    /// the preview reports, this equals the preview's `obstructed` list. `skipped_locked_wires`
+    /// lists the selected locked wires as `wire-N` IDs in ID order; cleanup never changes a lock,
+    /// so these are the wires the applied plan skipped, as in the preview.
     pub(crate) fn wire_cleanup_reply(&self, params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_sheet(params.get("sheet").and_then(Value::as_str))?;
         let view = project.for_sheet(target).ok_or_else(|| CommandError::NotFound("unknown sheet ID".into()))?;
         let items = Selection::parse(&params["items"]).ok_or_else(|| CommandError::InvalidParams("invalid wire selection".into()))?;
-        Ok(json!({"obstructed": view.wire_obstructions(&items)?}))
+        let skipped: Vec<String> = view.wires.iter().filter(|wire| wire.locked && items.wires.contains(&wire.id())).map(Wire::id).collect();
+        Ok(json!({"obstructed": view.wire_obstructions(&items)?, "skipped_locked_wires": skipped}))
     }
 
     /// Reroute the selected wires exactly as [`PREVIEW`] reports at the caller's revision, as

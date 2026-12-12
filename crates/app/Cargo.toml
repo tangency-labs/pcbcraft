@@ -44,6 +44,8 @@ uuid = { version = "=1.29.0", features = ["serde"] }
 sha2 = { version = "=0.10.9", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pcbcraft-simulation = { path = "../simulation" }
+faer = { version = "=0.24.4", default-features = false, features = ["std", "sparse-linalg"] }
 semver = "=1.0.28"
 sha2 = "=0.10.9"
 pcbcraft-board-solid = { path = "../board-solid" }
@@ -56,8 +58,8 @@ base64 = "=0.22.1"
 solidcraft-viewport = { workspace = true }
 solidcraft-viewport-egui = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }
-# The viewport uses the Vec3 type from its own SolidCraft revision.
-solidcore-record = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "de3c68956eebed3aa0ac0ba26e91492fa6adaea8" }
+# Geometry and the viewport share the same SolidCraft release and record types.
+solidcore-record = { workspace = true }
 craft-agents = { path = "../craft-agents" }
 # Model endpoints in the Assistant, as SolidCraft's agent chat does: HTTPS with rustls and the
 # operating system's certificates, and API keys in the system keychain (Keychain on macOS,

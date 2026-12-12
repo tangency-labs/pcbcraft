@@ -37,7 +37,7 @@ pub(super) fn board<'a>(accept: bool) -> Harness<'a, PcbApp> {
 }
 
 /// Extract only the chrome-owned thin accepted-connection strokes from the PCB canvas.
-fn airwires(h: &Harness<'_, PcbApp>) -> Vec<[egui::Pos2; 2]> {
+pub(super) fn airwires(h: &Harness<'_, PcbApp>) -> Vec<[egui::Pos2; 2]> {
     let canvas = h.get_by_label("PCB canvas").rect();
     h.output()
         .shapes

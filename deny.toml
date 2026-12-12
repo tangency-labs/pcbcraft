@@ -25,58 +25,24 @@ allow = [
     "Zlib",
 ]
 
+# Dune declares ECL-2.0 in the crate manifest even with its BSIM3/4 feature disabled.
+# The first simulation slice builds the BSD engine without those optional models.
+[[licenses.exceptions]]
+crate = "dune-core@=0.8.1"
+allow = ["ECL-2.0"]
+
 # Mozilla's root certificate list, as data, for HTTPS to the Assistant's model endpoints
 # (through rustls-platform-verifier). SolidCraft ships the same crate. Only this crate may use it.
 [[licenses.exceptions]]
 crate = "webpki-root-certs"
 allow = ["CDLA-Permissive-2.0"]
 
-# Local official Tangency Labs migration, explicitly authorized by the task owner.
-# Keep the actual Brand and Interface licence distinct from PCBcraft's MIT/Apache code.
-# The external written-permission record is tracked in SolidCraft issue #14690.
-[[licenses.exceptions]]
-name = "solidcraft-ui-kit"
-version = "=0.50.0"
-allow = ["LicenseRef-SolidCraft-Brand-and-Interface"]
-
-[[licenses.exceptions]]
-name = "solidcraft-theme"
-version = "=0.50.0"
-allow = ["LicenseRef-SolidCraft-Brand-and-Interface"]
-
+# Official Tangency Labs adoption is recorded in ATTRIBUTION.md. In v0.62.0,
+# UI code is MIT/Apache; only the look crate bundles restricted icon artwork.
 [[licenses.exceptions]]
 name = "solidcraft-look"
-version = "=0.50.0"
-allow = ["LicenseRef-SolidCraft-Brand-and-Interface"]
-
-[[licenses.exceptions]]
-name = "solidcraft-icon-svg"
-version = "=0.50.0"
-allow = ["LicenseRef-SolidCraft-Brand-and-Interface"]
-
-[[licenses.clarify]]
-name = "solidcraft-ui-kit"
-version = "=0.50.0"
-expression = "LicenseRef-SolidCraft-Brand-and-Interface"
-license-files = [{ path = "LICENSE", hash = 0x4b91093f }]
-
-[[licenses.clarify]]
-name = "solidcraft-theme"
-version = "=0.50.0"
-expression = "LicenseRef-SolidCraft-Brand-and-Interface"
-license-files = [{ path = "LICENSE", hash = 0x4b91093f }]
-
-[[licenses.clarify]]
-name = "solidcraft-look"
-version = "=0.50.0"
-expression = "LicenseRef-SolidCraft-Brand-and-Interface AND OFL-1.1"
-license-files = [{ path = "LICENSE", hash = 0x4b91093f }]
-
-[[licenses.clarify]]
-name = "solidcraft-icon-svg"
-version = "=0.50.0"
-expression = "LicenseRef-SolidCraft-Brand-and-Interface"
-license-files = [{ path = "LICENSE", hash = 0xc5b46ef3 }]
+version = "=0.62.0"
+allow = ["LicenseRef-SolidCraft-Brand"]
 
 [licenses.private]
 ignore = true

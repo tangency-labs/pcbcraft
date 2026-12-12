@@ -364,7 +364,7 @@ fn reader_refuses_misplaced_or_invalid_text_records() {
         });
         assert!(refused.unwrap_err().contains("require sheet format 14"), "{format} cannot carry a line break");
     }
-    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/14")).unwrap_err().contains("format 14 requires one"));
+    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/14")).unwrap_err().contains("formats 14 and 16 require one"));
     assert!(
         edit(&|v| {
             multi_line(v);
@@ -401,7 +401,7 @@ fn reader_refuses_misplaced_or_invalid_text_records() {
         .is_err(),
         "duplicate IDs are refused"
     );
-    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/15")).unwrap_err().contains("saved by a newer PCBCraft"));
+    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/18")).unwrap_err().contains("saved by a newer PCBCraft"));
 }
 
 /// A sheet holds at most 256 notes; the next placement is refused without changing anything.

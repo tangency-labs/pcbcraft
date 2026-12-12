@@ -84,6 +84,7 @@ impl Key {
     }
 }
 
+mod comparison;
 mod native_parts;
 mod results;
 use native_parts::Entry;
@@ -157,6 +158,9 @@ pub(crate) struct PartsBrowser {
     symbol_camera: crate::library_preview::Camera,
     footprint_camera: crate::library_preview::Camera,
     preview_footprint: Option<pcbcraft_engine::library::parts::Reference>,
+    /// Up to two candidates picked with Add to comparison, with their shown names; two show the
+    /// comparison in place of the parts list until Close comparison.
+    compare: Vec<(library::sources::Key, String)>,
 }
 impl Default for PartsBrowser {
     /// Catalogs open explicitly and start with readable list rows and a separate large preview.
@@ -189,6 +193,7 @@ impl Default for PartsBrowser {
             symbol_camera: Default::default(),
             footprint_camera: Default::default(),
             preview_footprint: None,
+            compare: Vec::new(),
         }
     }
 }
@@ -485,6 +490,10 @@ impl PartsBrowser {
                         pcbcraft_chrome::library_sources::heading(ui, "Libraries", collections(sources).len());
                         pcbcraft_chrome::library_sources::list(ui, "catalog_libraries", |ui| self.library_rows(ui, &catalog_results, sources));
                     }
+                    chrome::Region::Results if self.compare.len() == 2 => {
+                        pcbcraft_chrome::library_sources::heading(ui, "Comparison", 2);
+                        self.comparison(ui, libraries);
+                    }
                     chrome::Region::Results => {
                         pcbcraft_chrome::library_sources::heading(ui, "Parts", entries.len());
                         if narrow {
@@ -731,6 +740,7 @@ impl PartsBrowser {
                 let field = properties::text(ui, "Value", &mut self.value);
                 self.focus_ids.push(field.id);
                 self.part_controls(ui, catalog);
+                self.compare_control(ui);
                 properties::field(ui, "Pins", |ui| {
                     ui.label(entry.0.pins().len().to_string());
                 });
@@ -797,8 +807,9 @@ impl PartsBrowser {
     }
 
     /// The Filters menu: the shared list's sort and "Has manufacturer parts" choices beside the
-    /// saved Parts Catalog placement requirements, whose changes the host saves. Typed category
-    /// fields stay in Preferences; returns whether Library preferences was chosen.
+    /// saved Parts Catalog placement requirements and package/manufacturer names, whose changes
+    /// the host saves. Typed category fields stay in Preferences; returns whether Library
+    /// preferences was chosen.
     fn filters_menu(&mut self, ui: &mut Ui) -> bool {
         use pcbcraft_chrome::{automation::publish, controls};
         let button = controls::button(ui, "Filters…");
@@ -818,6 +829,11 @@ impl PartsBrowser {
             controls::named_checkbox(ui, &mut filter.enabled, "Use placement filters", "catalog:filters:enabled");
             controls::named_checkbox(ui, &mut filter.manufacturer, "Require manufacturer and MPN", "catalog:filters:manufacturer");
             controls::named_checkbox(ui, &mut filter.footprint, "Require footprint and pin map", "catalog:filters:footprint");
+            if let Some((_, rows)) = &self.results {
+                let [packages, manufacturers] = &rows.names;
+                name_choice(ui, "Package name", "Any package", &mut filter.package_name, packages);
+                name_choice(ui, "Manufacturer name", "Any manufacturer", &mut filter.manufacturer_name, manufacturers);
+            }
             if filter != self.filter {
                 self.filter_edit = Some(filter.clone());
                 self.set_filter(filter);
@@ -836,6 +852,22 @@ impl PartsBrowser {
     pub(crate) fn take_filter_edit(&mut self) -> Option<library::filter::Filter> {
         self.filter_edit.take()
     }
+}
+
+/// One placement-filter name submenu of the Filters menu over the loaded names; its first row
+/// clears the name. A saved name no loaded source declares stays shown until another is chosen.
+fn name_choice(ui: &mut Ui, label: &str, any: &str, value: &mut Option<String>, names: &[String]) {
+    use pcbcraft_chrome::automation::publish;
+    let key = format!("catalog:filters:{}", label.to_lowercase().replace(' ', "_"));
+    let menu = ui.menu_button(format!("{label}: {}", value.as_deref().unwrap_or(any)), |ui| {
+        let response = ui.selectable_value(value, None, any);
+        publish(ui, &response, format!("{key}:any"));
+        for name in names {
+            let response = ui.selectable_value(value, Some(name.clone()), name);
+            publish(ui, &response, format!("{key}:{}", serde_json::json!(name)));
+        }
+    });
+    publish(ui, &menu.response, key);
 }
 
 /// Native drawings use one painter for bundled, folder and portable-bundle sources.

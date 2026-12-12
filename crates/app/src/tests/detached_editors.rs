@@ -2902,3 +2902,85 @@ fn chamfer_dialog_renders_in_detached_board_window() {
     assert!(h.query_by_label("Chamfer Outline Corners").is_none(), "dialog must not render in main libraries host");
     child_rect(&peer, "Chamfer Outline Corners");
 }
+
+/// A Via tool click inside zones of two nets in a detached PCB window opens the net menu in that
+/// window, at the via's point, and a choice there places the via on that net.
+#[test]
+fn via_zone_menu_opens_in_the_detached_board_window() {
+    use super::board_via_nets::{copper_layers, named_net, zone_at_placement};
+    let (mut h, peer) = multi_window();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    let gnd = named_net(&mut h, "GND", 0);
+    let vcc = named_net(&mut h, "VCC", 10_000_000);
+    let top = copper_layers(&h).into_iter().find(|layer| layer.1 == "Top").unwrap().0;
+    zone_at_placement(&mut h, &gnd, &top);
+    zone_at_placement(&mut h, &vcc, &top);
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout in new window");
+    h.run_steps(4);
+    let child = h.state().views.hosts[&HostId(1)].focused;
+    // Focus the child first: a focus change ends canvas tools.
+    focus(&mut h, &peer, true);
+    h.state_mut().views.view_mut(child).unwrap().board.tracks.start_via();
+    h.run();
+    let canvas = child_rect(&peer, "PCB canvas");
+    let point = Point { x_nm: 5_080_000, y_nm: 5_080_000 };
+    let anchor = h.state().views.view(child).unwrap().camera.screen(point, canvas);
+    assert!(canvas.contains(anchor));
+    child_click_at(&mut h, &peer, anchor + vec2(5., 4.));
+    for _ in 0..200 {
+        if matches!(h.state().dialog, Dialog::ViaZoneNet(_)) {
+            break;
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    h.run_steps(4);
+    assert!(matches!(h.state().dialog, Dialog::ViaZoneNet(_)), "{:?}", h.state().message);
+    assert_eq!(h.state().dialog_host(), HostId(1));
+    assert!(h.query_by_label("VCC (Top zone)").is_none(), "the menu must not open in the main window");
+    let row = child_rect(&peer, "VCC (Top zone)");
+    let other = child_rect(&peer, "GND (Top zone)");
+    let menu = row.min.min(other.min);
+    child_click_at(&mut h, &peer, row.center());
+    for _ in 0..200 {
+        if !h.state().views.view(child).unwrap().board.tracks.committing() && !matches!(h.state().dialog, Dialog::ViaZoneNet(_)) {
+            break;
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    h.run_steps(4);
+    let vias = h.state().session.project().unwrap().boards().next().unwrap().vias().to_vec();
+    assert_eq!(vias.len(), 1, "{:?}", h.state().message);
+    // The first row starts inside the menu frame's margin from the via's point in the child view.
+    let anchor = h.state().views.view(child).unwrap().camera.screen(vias[0].at, canvas);
+    let offset = menu - anchor;
+    assert!((0.0..10.0).contains(&offset.x) && (0.0..10.0).contains(&offset.y), "menu at {menu:?} is not at the via point {anchor:?}");
+    let project = h.state().session.project().unwrap();
+    assert_eq!(project.boards().next().unwrap().copper_nets().unwrap()[&vias[0].id], "VCC");
+}
+
+/// Opening another sheet from a detached window keeps that window's panels with it: the Net
+/// Inspector opened there stays out of the root window when the root takes the render slot back.
+#[test]
+fn opening_a_sheet_from_a_detached_window_keeps_each_windows_panels() {
+    let (mut h, _peer) = multi_window();
+    let revision = h.state().session.revision();
+    h.state_mut().session.apply(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":"Power","expected_revision":revision})).unwrap();
+    let power = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+    h.run();
+    detach(&mut h);
+    let app = h.state_mut();
+    let source = app.views.hosts[&HostId(1)].focused;
+    app.bind_editor_host(HostId(1));
+    app.net_inspector.open = true;
+    let opened = app.views.open_document(source, crate::editor_view::DocumentTarget::Sheet(power), &app.session);
+    assert!(opened.is_some());
+    assert_eq!(app.views.host, HostId(1), "opening a sheet must not move the painting host");
+    app.bind_editor_host(HostId::ROOT);
+    assert!(!app.net_inspector.open, "the root window must keep its own closed Net Inspector");
+    assert!(app.saved_editor_panels(HostId(1)).nets, "the detached window keeps its open Net Inspector");
+}
