@@ -121,6 +121,13 @@ pub(crate) fn transform_text(text: &mut crate::sheet_text::Text, anchor: Point, 
     text.validate().map_err(invalid)
 }
 
+/// Move and turn one pasted drawing with the whole-group transform and check it again. The
+/// committed paste and its preview both use this, so they place drawings by the same rule.
+pub(crate) fn transform_graphic(graphic: &mut crate::sheet_graphics::SheetGraphic, anchor: Point, at: Point, turns: u8) -> Result<(), CommandError> {
+    graphic.shape = graphic.shape.mapped(|point| transformed(point, anchor, at, turns))?;
+    graphic.validate().map_err(invalid)
+}
+
 impl Fragment {
     /// Capture exactly the selected objects. Unselected endpoints become independent free endpoints;
     /// selected wire routes retain their full geometry and shared endpoint identities.
@@ -138,11 +145,17 @@ impl Fragment {
         if items.is_empty() || &found != items {
             return Err(invalid("copy needs existing selected objects"));
         }
-        let mut sheet = crate::sheets::SchematicSheet::empty(project.sheet_target().id(), "Clipboard".into());
+        let source_sheet = &project.sheets[project.sheet_index];
+        let mut sheet = crate::sheets::SchematicSheet::empty(source_sheet.sheet_id, source_sheet.sheet_name.clone());
+        if !source_sheet.parameters.is_empty() {
+            sheet.page = source_sheet.page;
+            sheet.parameters = source_sheet.parameters.clone();
+        }
         sheet.occurrence_id = project.sheet_occurrence(project.sheet_target()).map(|record| record.id);
         sheet.symbols = Arc::new(project.symbols().iter().filter(|s| items.symbols.contains(&s.id())).cloned().collect());
         sheet.net_labels = Arc::new(project.net_labels().iter().filter(|l| items.net_labels.contains(&l.object_id())).cloned().collect());
         sheet.texts = Arc::new(project.texts().iter().filter(|t| items.texts.contains(&t.object_id())).cloned().collect());
+        sheet.graphics = Arc::new(project.graphics().iter().filter(|g| items.graphics.contains(&g.object_id())).cloned().collect());
         let symbols: BTreeSet<_> = sheet.symbols.iter().map(|s| s.ordinal).collect();
         let labels: BTreeSet<_> = sheet.net_labels.iter().map(|l| l.id).collect();
         let mut detached = BTreeMap::new();
@@ -195,6 +208,7 @@ impl Fragment {
         fragment.part_groups = Arc::default();
         fragment.part_group_memberships = Arc::default();
         fragment.pin_functions = Arc::default();
+        fragment.simulation_setups = Arc::default();
         fragment.sheets = Arc::new(sheets);
         fragment.sheet_index = 0;
         Arc::make_mut(&mut fragment.components).retain(|id, _| components.contains(id));
@@ -249,6 +263,7 @@ impl Fragment {
             .or_else(|| fragment.hierarchical_labels().first().map(|l| l.at))
             .or_else(|| fragment.sheet_symbols().first().map(|s| s.at))
             .or_else(|| fragment.texts().first().map(|t| t.at))
+            .or_else(|| fragment.graphics().first().and_then(|g| g.shape.points().first().copied()))
             .ok_or_else(|| invalid("nothing to copy"))?;
         Ok(Self { project: Arc::new(fragment), anchor, cut_sheets })
     }
@@ -429,6 +444,7 @@ impl Fragment {
             ),
             ("named labels", "sheet", destination.net_labels().len(), self.project.net_labels().len(), crate::net_labels::MAX_LABELS),
             ("text notes", "sheet", destination.texts().len(), self.project.texts().len(), crate::sheet_text::MAX_TEXTS),
+            ("drawings", "sheet", destination.graphics().len(), self.project.graphics().len(), crate::sheet_graphics::MAX_GRAPHICS),
         ];
         if let Some((items, scope, present, added, max)) = limits.into_iter().find(|&(_, _, present, added, max)| present + added > max) {
             return Err(CommandError::CapExceeded(format!(
@@ -546,6 +562,7 @@ impl Fragment {
         let mut new_labels = Vec::new();
         let mut new_wires = Vec::new();
         let mut new_texts = Vec::new();
+        let mut new_graphics = Vec::new();
         for source in self.project.symbols() {
             let mut copy = source.clone();
             copy.ordinal = allocate(&mut cursor)?;
@@ -582,6 +599,13 @@ impl Fragment {
             selected.texts.insert(copy.object_id());
             new_texts.push(copy);
         }
+        for source in self.project.graphics() {
+            let mut copy = source.clone();
+            copy.id = allocate(&mut cursor)?;
+            transform_graphic(&mut copy, self.anchor, at, options.quarter_turns)?;
+            selected.graphics.insert(copy.object_id());
+            new_graphics.push(copy);
+        }
         for source in self.project.wires() {
             let mut copy = source.clone();
             copy.ordinal = allocate(&mut cursor)?;
@@ -613,6 +637,7 @@ impl Fragment {
         Arc::make_mut(&mut sheet.net_labels).extend(new_labels);
         Arc::make_mut(&mut sheet.wires).extend(new_wires);
         Arc::make_mut(&mut sheet.texts).extend(new_texts);
+        Arc::make_mut(&mut sheet.graphics).extend(new_graphics);
         Arc::make_mut(&mut sheet.no_connect_ends).extend(self.project.no_connect_ends.iter().filter_map(|id| junctions.get(id).copied()));
         sheet.connectivity = Arc::default();
         next.numeric_id_high_water = Some(next.allocation_high_water().max(cursor.saturating_sub(1)));
@@ -697,6 +722,7 @@ impl Session {
         Arc::make_mut(&mut next.sheet_mut().symbols).retain(|s| !items.symbols.contains(&s.id()));
         Arc::make_mut(&mut next.sheet_mut().net_labels).retain(|l| !items.net_labels.contains(&l.object_id()));
         Arc::make_mut(&mut next.sheet_mut().texts).retain(|t| !items.texts.contains(&t.object_id()));
+        Arc::make_mut(&mut next.sheet_mut().graphics).retain(|g| !items.graphics.contains(&g.object_id()));
         Arc::make_mut(&mut next.units).retain(|_, s| !removed_symbols.contains(s));
         let removed: BTreeSet<_> = project
             .symbols()

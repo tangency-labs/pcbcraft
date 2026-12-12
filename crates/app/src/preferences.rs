@@ -346,7 +346,10 @@ impl Preferences {
     }
 
     /// Resolve canvas and paper colours from the current palette, including System theme changes.
-    /// Missing overrides follow the theme. Uniform mode uses the canvas for the whole drawing area.
+    /// Missing overrides follow the theme. Uniform mode fills the paper with the canvas colour;
+    /// the surround is the theme's backdrop, which differs from the canvas under a shared theme.
+    /// A personal canvas colour is the exception: it fills the surround too, so a uniform page
+    /// with that override is one colour and casts no shadow, under a shared theme as well.
     pub(crate) fn paper(&self) -> pcbcraft_chrome::paper::Appearance {
         let t = pcbcraft_chrome::Tokens::get();
         let dark = pcbcraft_chrome::theme::is_dark();
@@ -1098,6 +1101,15 @@ fn paper_color(ui: &mut Ui, name: &str, saved: &mut Option<[u8; 3]>, theme_color
     }
 }
 
+/// What Uniform paper shows around the page with the current theme and canvas colour.
+fn uniform_hint(paper: pcbcraft_chrome::paper::Appearance) -> &'static str {
+    if paper.surround == paper.canvas {
+        "The page and the area around it both use the canvas color."
+    } else {
+        "The page uses the canvas color. This theme has its own color around the page; set a canvas color to use one color for both."
+    }
+}
+
 /// Theme, scale, panel style, grid display, schematic paper/canvas colours and units.
 /// The PCB style reflects effective visibility; choosing dots or lines restores a hidden grid.
 fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
@@ -1125,7 +1137,7 @@ fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
         }
         settings::hint(
             ui,
-            "Themes change the interface. The schematic and material colours keep PCBCraft's own, following the theme's light or dark base.",
+            "Themes change the interface and the schematic colors. Stackup materials keep PCBCraft's own colors, following the theme's light or dark base.",
         );
     });
     let preferences = &mut *data.preferences;
@@ -1137,6 +1149,9 @@ fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
                 &[(PaperBackground::Uniform, "Uniform"), (PaperBackground::Shaded, "Shaded"), (PaperBackground::Custom, "Custom")],
             );
         });
+        if preferences.schematic_paper_background == PaperBackground::Uniform {
+            settings::hint(ui, uniform_hint(preferences.paper()));
+        }
         let t = pcbcraft_chrome::Tokens::get();
         let dark = pcbcraft_chrome::theme::is_dark();
         settings::row_with_keywords(ui, "Canvas color", &["background", "schematic", "theme", "colour"], |ui| {
@@ -1679,6 +1694,23 @@ mod tests {
         }
     }
 
+    /// The Uniform hint says when the theme colours the area around the page differently, and a
+    /// canvas colour override brings both back to one colour.
+    #[test]
+    fn uniform_hint_follows_the_surround() {
+        let ctx = egui::Context::default();
+        pcbcraft_chrome::theme::apply(&ctx, false);
+        let mut preferences = Preferences::default();
+        assert!(uniform_hint(preferences.paper()).contains("both use the canvas color"));
+        pcbcraft_chrome::theme::install_themes();
+        preferences.select_theme("solidcraft-95").unwrap();
+        pcbcraft_chrome::theme::apply_theme(&ctx, false, preferences.active_theme_file());
+        assert!(uniform_hint(preferences.paper()).contains("its own color around the page"));
+        preferences.schematic_canvas_color_light = Some([240, 242, 245]);
+        assert!(uniform_hint(preferences.paper()).contains("both use the canvas color"));
+        pcbcraft_chrome::theme::apply(&ctx, true);
+    }
+
     /// Switch the actual chrome theme without rendering a window or changing the project.
     /// Neither print style may inherit view inks; the same style produces identical PDF bytes.
     #[test]
@@ -1958,7 +1990,7 @@ mod tests {
         assert_eq!(preferences.theme_id(), "bench", "Cancel after Apply keeps the applied theme");
         let bench = apply(&preferences);
         assert_eq!(bench.panel, egui::Color32::from_rgb(0xf4, 0xef, 0xe2));
-        assert_eq!(bench.canvas, bench.backdrop, "the schematic canvas takes the theme's backdrop");
+        assert_ne!(bench.canvas, bench.backdrop, "the schematic draws on an opaque sheet apart from the theme's backdrop");
         pcbcraft_chrome::theme::apply(&ctx, true);
     }
 

@@ -6,7 +6,7 @@
 
 - Up to 64 flat or hierarchical sheets with create/rename/delete and A4–A0 landscape/portrait paper
   (sheet Properties, Browser **Paper** menu or `sheet.set_page`), drawn on a uniform theme-following
-  canvas by default with a frame (sheet Properties, Browser **Frame** menu or `sheet.set_template`):
+  canvas by default (under a shared Craft theme, an opaque sheet with a shadow over the theme's backdrop) with a frame (sheet Properties, Browser **Frame** menu or `sheet.set_template`):
   the Default border, zone markers and parameter-filled title block, or a plain border.
 - Appearance preferences offer optional paper shading and per-theme sheet/canvas colours, while the
   canvas around it stays editable and keeps its grid unless **Show grid outside paper** is off.
@@ -43,6 +43,12 @@
   quarter-turn rotation and alignment, edited in Properties, moved, rotated, mirrored, deleted,
   copied across sheets and exported to PDF through shared GUI/MCP commands and a Text selection
   filter. See [text notes](../schematic/sheet-text.md).
+- Standalone lines and rectangles on sheets (Capture → Line and Rectangle) with no electrical
+  meaning: solid, dashed or dotted at 0.01–2 mm, picked below electrical objects, dragged by their
+  line or handles, edited in Properties, moved, mirrored, deleted, copied across sheets, imported
+  from KiCad sheet polylines and rectangles and exported to PDF through shared GUI/MCP commands
+  and a Graphics selection filter. Circles, arcs and fills are not available. See
+  [lines and rectangles](../schematic/sheet-graphics.md).
 - M/Disconnect and Move picks a selected or hovered symbol and preserves old wiring for replacement.
 - M moves a selected whole wire or mixed group while disconnecting contacts to unselected objects
   and preserving internal connections/no-connect markers.
@@ -89,6 +95,9 @@
 - Slice, Heal and Delete in the ribbon.
 - Contextual Break releases one or both attached ends, with free movement of detached straight
   pieces, guarded departure and reconnection on return.
+- `schematic.route_wire` (MCP) joins two pins with a wire routed around symbol bodies, labels,
+  other pins and wires, reports each crossing it makes and whether it joins two named nets, and
+  refuses when no clear route exists near the pins; `dry_run` previews the report.
 - **Join at Crossing** on two selected wires connects them at one ordinary crossing with a
   junction, after a preview of the nets that join (`schematic.join_wires`, with `dry_run`).
 - A selected wire’s **Net appearance** in Properties sets the color and width for all wires on
