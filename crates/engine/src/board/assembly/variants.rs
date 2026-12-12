@@ -694,25 +694,36 @@ impl Session {
     /// variant adopts the native folder layout and sheet occurrences in the same step, so the
     /// project saves and reopens with it.
     pub(crate) fn edit_variant(&mut self, command: &str, params: &Value) -> Result<(), CommandError> {
-        let Some(candidate) = self.variant_candidate(command, params)? else { return Ok(()) };
+        let Some(prepared) = self.prepare_variant(command, params)? else { return Ok(()) };
         if params["dry_run"].as_bool() == Some(true) {
             return Ok(());
         }
-        self.change(candidate)
+        self.publish(prepared);
+        Ok(())
     }
 
     /// Check an override or substitution edit without publishing it: the revision, `dry_run`
     /// and the variant as inspection would list it after the edit.
     pub(crate) fn preview_variant(&self, command: &str, params: &Value) -> Result<Value, CommandError> {
         let id = variant_id(&params["variant"])?;
-        let candidate = self.variant_candidate(command, params)?;
-        let project = match &candidate {
-            Some(candidate) => candidate,
+        let prepared = self.prepare_variant(command, params)?;
+        let project = match &prepared {
+            Some(prepared) => prepared.snapshot.as_ref(),
             None => self.open_project()?,
         };
         let variant = project.assembly_variants.iter().find(|variant| variant.id == id).ok_or_else(|| missing(id))?;
         let assignments = project.effective_package_assignments();
         Ok(json!({"revision": self.revision, "dry_run": true, "variant": entry(project, variant, &assignments)}))
+    }
+
+    /// Build, prepare and natively validate the project after the edit, or return None when it
+    /// changes nothing. Checking native encoding here refuses colliding pinned library records
+    /// and document limits before publishing or approving a dry run.
+    fn prepare_variant(&self, command: &str, params: &Value) -> Result<Option<crate::board::relations::Prepared>, CommandError> {
+        let Some(candidate) = self.variant_candidate(command, params)? else { return Ok(None) };
+        let prepared = self.prepare_change(candidate)?;
+        crate::persistence::encode_documents(prepared.snapshot.clone()).map_err(CommandError::InvalidParams)?;
+        Ok(Some(prepared))
     }
 
     /// The project after the edit, or None when it changes nothing.

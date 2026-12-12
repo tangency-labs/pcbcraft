@@ -2351,7 +2351,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         super::assets::check_references(definition, &payloads)?;
     }
     let mut checked_parts = BTreeSet::new();
-    for selection in selections.values() {
+    for selection in selections.values().chain(assembly_variants.iter().flat_map(|variant| variant.substitutions.values())) {
         if checked_parts.insert(selection.resolved.definition.reference()) {
             for definition in selection.resolved.footprints.values() {
                 super::assets::check_references(definition, &payloads)?;

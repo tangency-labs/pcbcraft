@@ -1530,4 +1530,123 @@ mod substitution {
         assert!(matches!(error, CommandError::InvalidParams(_)), "{error:?}");
         assert_eq!(inspect(&mut s)[0]["overrides"], json!([]));
     }
+
+    /// A substitute whose pinned library records collide with records already pinned in the
+    /// project (same library, ID and revision with a different body) is refused before
+    /// publishing and on dry run, leaving revision, undo history and native save intact.
+    #[test]
+    fn a_substitute_with_a_conflicting_pinned_library_record_is_refused() {
+        let (mut s, component) = fixture();
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let revision = s.revision();
+        let steps = s.undo.len();
+
+        let reload = |s: &mut Session, path: &str, name: &str| {
+            let mut docs = documents();
+            let mut record: Value = serde_json::from_str(&docs[path]).unwrap();
+            record["name"] = json!(name);
+            docs.insert(path.into(), record.to_string());
+            s.execute(sources::REMOVE, &json!({"source":"native-parts"})).unwrap();
+            let loaded = s.execute(sources::LOAD, &json!({"source":"native-parts","documents":docs})).unwrap();
+            let loaded = loaded.as_array().unwrap().iter().find(|source| source["source"] == "native-parts").unwrap();
+            assert_eq!(loaded["problems"], json!([]), "{loaded}");
+        };
+
+        // Colliding pinned category at the same revision.
+        reload(&mut s, "categories/resistor.json", "Changed resistor category");
+        let other = request(&s, "resistor-alt", None);
+        let error = substitute(&mut s, &component, other.clone()).unwrap_err();
+        assert!(matches!(error, CommandError::InvalidParams(_)), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains("Conflicting pinned definition") && message.contains("library/categories/parts-demo/resistor.r1.json"), "{message}");
+        let dry = json!({"variant":LITE,"component":component,"substitute":other,"dry_run":true,"expected_revision":revision});
+        assert_eq!(s.execute(SET_VARIANT_SUBSTITUTION, &dry).unwrap_err().to_string(), message);
+        assert_eq!((s.revision(), s.undo.len()), (revision, steps));
+        assert_eq!(inspect(&mut s)[0]["substitutions"], json!([]));
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+
+        // Colliding pinned symbol at the same revision (same terminals and footprint).
+        reload(&mut s, "symbols/resistor.json", "Changed resistor symbol");
+        let other = request(&s, "resistor-alt", None);
+        let error = substitute(&mut s, &component, other.clone()).unwrap_err();
+        assert!(matches!(error, CommandError::InvalidParams(_)), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains("Conflicting pinned symbol") && message.contains("parts-demo/resistor.r1"), "{message}");
+        let dry = json!({"variant":LITE,"component":component,"substitute":other,"dry_run":true,"expected_revision":revision});
+        assert_eq!(s.execute(SET_VARIANT_SUBSTITUTION, &dry).unwrap_err().to_string(), message);
+        assert_eq!((s.revision(), s.undo.len()), (revision, steps));
+        assert_eq!(inspect(&mut s)[0]["substitutions"], json!([]));
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+
+    /// A saved variant substitute whose unselected package footprint carries a packaged asset
+    /// reference opens when its payload is present, and is refused on open when the payload is
+    /// missing or its path does not match its SHA-256 digest.
+    #[test]
+    fn a_saved_substitute_footprint_with_a_missing_or_mismatched_packaged_asset_is_refused() {
+        use crate::board::footprint_assets::{Asset, MediaType, Storage};
+        let mut docs = documents();
+        let mut extra_fp: Value = serde_json::from_str(FOOTPRINT).unwrap();
+        extra_fp["id"] = json!("resistor-0603-altpkg");
+        docs.insert("footprints/resistor-0603-altpkg.json".into(), extra_fp.to_string());
+        let mut two_pkg: Value = serde_json::from_str(PARTS).unwrap();
+        two_pkg["id"] = json!("resistor-alt-two-pkg");
+        two_pkg["name"] = json!("Resistor Two Packages");
+        let mut alt_pkg = two_pkg["packages"]["0603"].clone();
+        alt_pkg["footprint"]["id"] = json!("resistor-0603-altpkg");
+        two_pkg["packages"]["alt"] = alt_pkg;
+        docs.insert("parts/resistor-alt-two-pkg.json".into(), two_pkg.to_string());
+
+        let mut s = Session::default();
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        let loaded = s.execute(sources::LOAD, &json!({"source":"native-parts","documents":docs})).unwrap();
+        let loaded = loaded.as_array().unwrap().iter().find(|source| source["source"] == "native-parts").unwrap();
+        assert_eq!(loaded["problems"], json!([]), "{loaded}");
+        let mut params = request(&s, "resistor", None);
+        params["x_nm"] = json!(0);
+        params["y_nm"] = json!(0);
+        apply(&mut s, crate::part_instances::PLACE_PART, params);
+        let component = s.project().unwrap().components().next().unwrap().id();
+        apply(&mut s, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":0,"y_nm":0}));
+        create(&mut s, LITE, "Lite");
+        let mut sub = request(&s, "resistor-alt-two-pkg", None);
+        sub["package"] = json!("0603");
+        substitute(&mut s, &component, sub).unwrap();
+
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        let unselected = "library/footprints/parts-demo/resistor-0603-altpkg.r1.json";
+        assert!(saved.contains_key(unselected), "{:?}", saved.keys().collect::<Vec<_>>());
+        let mut payloads = crate::persistence::assets::Payloads::new();
+        let (asset_path, digest) = crate::persistence::assets::store(&mut payloads, b"substitute-footprint-png".to_vec()).unwrap();
+
+        let with_packaged = |path: String| {
+            let mut footprint = crate::board::definition::read_saved(&saved[unselected]).unwrap();
+            let mutable = std::sync::Arc::make_mut(&mut footprint);
+            mutable.format = crate::board::definition::USER_ARTWORK_FORMAT.into();
+            mutable.assets.push(Asset {
+                id: "drawing".into(),
+                sha256: digest.clone(),
+                media_type: MediaType::Png,
+                storage: Storage::Packaged,
+                path,
+            });
+            crate::board::definition::write_saved(&footprint).unwrap()
+        };
+
+        let mut valid = saved.clone();
+        valid.insert(unselected.into(), with_packaged(asset_path.clone()));
+        valid.insert(asset_path.clone(), b"substitute-footprint-png".to_vec());
+        assert!(decode_documents(&valid).is_ok(), "valid packaged asset on a substitute footprint opens");
+
+        let mut missing = valid.clone();
+        missing.remove(&asset_path);
+        let error = decode_documents(&missing).unwrap_err();
+        assert!(error.contains(&asset_path) && error.contains("missing or mismatched packaged footprint asset"), "{error}");
+
+        let mut mismatched = valid;
+        let wrong_path = format!("assets/{}", "0".repeat(64));
+        mismatched.insert(unselected.into(), with_packaged(wrong_path.clone()));
+        let error = decode_documents(&mismatched).unwrap_err();
+        assert!(error.contains(&wrong_path) && error.contains("missing or mismatched packaged footprint asset"), "{error}");
+    }
 }

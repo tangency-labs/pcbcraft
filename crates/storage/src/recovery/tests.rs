@@ -222,6 +222,90 @@ fn base_edits_are_recovered_while_a_variant_holds_an_override() {
     assert_eq!((&reopened_bom["columns"], &reopened_bom["rows"]), (&expected_bom["columns"], &expected_bom["rows"]));
 }
 
+/// A variant substitution whose pinned library record collides with a record already pinned in
+/// the project is refused on both dry run and apply without mutating the project or faulting
+/// recovery, so subsequent edits journal and recover cleanly.
+#[test]
+fn colliding_variant_substitution_is_refused_without_faulting_recovery() {
+    use pcbcraft_engine::{
+        CREATE_VARIANT, SET_SYMBOL_FIELDS, SET_VARIANT_SUBSTITUTION, library::sources, part_instances::PLACE_PART, persistence::encode_documents,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let base_part = include_str!("../../../../examples/native-parts/parts/resistor.json");
+    let mut alt_part: Value = serde_json::from_str(base_part).unwrap();
+    alt_part["id"] = json!("resistor-alt");
+    alt_part["name"] = json!("Resistor resistor-alt");
+    let mut documents: BTreeMap<String, String> = [
+        ("library.json", include_str!("../../../../examples/native-parts/library.json").to_owned()),
+        ("symbols/resistor.json", include_str!("../../../../examples/native-parts/symbols/resistor.json").to_owned()),
+        ("footprints/resistor-0603.json", include_str!("../../../../examples/native-parts/footprints/resistor-0603.json").to_owned()),
+        ("categories/resistor.json", include_str!("../../../../examples/native-parts/categories/resistor.json").to_owned()),
+        ("parts/resistor.json", base_part.to_owned()),
+        ("parts/resistor-alt.json", alt_part.to_string()),
+    ]
+    .into_iter()
+    .map(|(path, text)| (path.into(), text))
+    .collect();
+    session.execute(sources::LOAD, &json!({"source":"native-parts","documents":documents})).unwrap();
+    let digest = |session: &mut Session, id: &str| {
+        let part = session.execute(sources::RESOLVE_PART, &json!({"library":"parts-demo","definition":id,"definition_revision":1})).unwrap();
+        part["digest"].as_str().unwrap().to_owned()
+    };
+    let base_digest = digest(&mut session, "resistor");
+    let place = json!({
+        "library": "parts-demo",
+        "definition": "resistor",
+        "definition_revision": 1,
+        "definition_digest": base_digest,
+        "x_nm": 0,
+        "y_nm": 0,
+        "expected_revision": session.revision(),
+    });
+    session.apply(PLACE_PART, &place).unwrap();
+    let symbol = last_symbol(&session);
+    let component = session.project().unwrap().components().next().unwrap().id();
+    let recorder = Arc::new(JournalRecorder::start(dir.path().to_owned(), "entry".to_owned()).unwrap());
+    session.observe_edits(Some(recorder.clone()));
+    let variant = "11111111-0000-4000-8000-000000000001";
+    session.apply(CREATE_VARIANT, &json!({"variant":variant,"name":"Lite","expected_revision":session.revision()})).unwrap();
+
+    // Reload the source with a different category body at the same revision 1 so resistor-alt
+    // passes mapping checks but collides with the placed part's pinned category record.
+    let mut category: Value = serde_json::from_str(&documents["categories/resistor.json"]).unwrap();
+    category["name"] = json!("Changed resistor category");
+    documents.insert("categories/resistor.json".into(), category.to_string());
+    session.execute(sources::REMOVE, &json!({"source":"native-parts"})).unwrap();
+    session.execute(sources::LOAD, &json!({"source":"native-parts","documents":documents})).unwrap();
+    let alt_digest = digest(&mut session, "resistor-alt");
+
+    let revision = session.revision();
+    let substitute = json!({"library":"parts-demo","definition":"resistor-alt","definition_revision":1,"definition_digest":alt_digest});
+    let dry = json!({"variant":variant,"component":component,"substitute":substitute,"dry_run":true,"expected_revision":revision});
+    let dry_error = session.execute(SET_VARIANT_SUBSTITUTION, &dry).unwrap_err().to_string();
+    assert!(dry_error.contains("Conflicting pinned definition"), "{dry_error}");
+    let live = json!({"variant":variant,"component":component,"substitute":substitute,"expected_revision":revision});
+    let live_error = session.apply(SET_VARIANT_SUBSTITUTION, &live).unwrap_err().to_string();
+    assert_eq!(live_error, dry_error);
+    assert_eq!(session.revision(), revision);
+    assert!(session.project().unwrap().assembly_variants()[0].substitutions.is_empty());
+    recorder.sync().unwrap();
+    assert_eq!(recorder.fault(), None);
+
+    session.apply(SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R9","expected_revision":session.revision()})).unwrap();
+    recorder.sync().unwrap();
+    assert_eq!(recorder.fault(), None);
+    session.observe_edits(None);
+    Arc::try_unwrap(recorder).unwrap().finish().unwrap();
+
+    let recovered = recover(dir.path(), "entry").unwrap();
+    assert_eq!(recovered.stop, None);
+    assert_eq!(recovered.project.components().next().unwrap().reference(), "R9");
+    assert!(recovered.project.assembly_variants()[0].substitutions.is_empty());
+    assert_eq!(recovered.documents, encode_documents(session.snapshot().unwrap()).unwrap());
+}
+
 /// Tokenized board setup Apply recovers its document changes without recording spent authority.
 #[test]
 fn setup_preview_token_does_not_enter_recovery_records() {
