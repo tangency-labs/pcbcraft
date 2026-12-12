@@ -85,7 +85,18 @@ struct Pending {
     kind: Kind,
     /// The board a ZIP describes; a BOM file has none.
     source: Option<Source>,
+    /// Whether the finished fabrication save should open or focus Manufacturing.
+    open_in_viewer: bool,
     result: Receiver<Result<Outcome, String>>,
+}
+
+/// One completed export, carrying the source and viewer intent captured when it started.
+#[derive(Debug)]
+pub(super) struct Completed {
+    pub kind: Kind,
+    pub source: Option<Source>,
+    pub open_in_viewer: bool,
+    pub result: Result<Outcome, String>,
 }
 
 /// The single export slot and the most recent successful desktop destination.
@@ -109,18 +120,20 @@ impl Exports {
         self.pending.is_some()
     }
 
-    /// Take a finished export's kind and result without waiting. A worker that stopped without
-    /// reporting is an error, and the slot is released either way.
-    pub(super) fn poll(&mut self) -> Option<(Kind, Result<Outcome, String>)> {
+    /// Take a finished export's kind, source, viewer intent and result without waiting. A worker
+    /// that stopped without reporting is an error, and the slot is released either way.
+    pub(super) fn poll(&mut self) -> Option<Completed> {
         let pending = self.pending.as_ref()?;
         let kind = pending.kind;
+        let source = pending.source;
+        let open_in_viewer = pending.open_in_viewer;
         let result = match pending.result.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err(format!("The {} stopped before reporting its result.", kind.export())),
         };
         if let Ok(Outcome::Saved(path)) = &result {
-            match (kind, pending.source) {
+            match (kind, source) {
                 (Kind::Fabrication, Some(source)) => self.latest = Some((source, path.clone())),
                 // A BOM file saved over the recorded fabrication ZIP replaced it.
                 (_, _) if self.latest.as_ref().is_some_and(|(_, latest)| latest == path) => self.latest = None,
@@ -128,7 +141,7 @@ impl Exports {
             }
         }
         self.pending = None;
-        Some((kind, result))
+        Some(Completed { kind, source, open_in_viewer, result })
     }
 
     /// Successful saves are discoverable while their captured board belongs to this opening.
@@ -148,13 +161,14 @@ impl Exports {
         name: String,
         archive: Archive,
         directory: Option<PathBuf>,
+        open_in_viewer: bool,
     ) -> Result<(), String> {
         self.idle()?;
         #[cfg(test)]
         {
             self.captured = Some((name.clone(), archive.clone()));
         }
-        self.spawn(ctx, source.kind, Some(source), name, archive.bytes().to_vec(), directory)
+        self.spawn(ctx, source.kind, Some(source), open_in_viewer && source.kind == Kind::Fabrication, name, archive.bytes().to_vec(), directory)
     }
 
     /// Save one BOM file or assembly drawing (`kind`) under its suggested `name`, or request its
@@ -172,7 +186,7 @@ impl Exports {
         {
             self.captured_file = Some((name.clone(), bytes.clone()));
         }
-        self.spawn(ctx, kind, None, name, bytes, directory)
+        self.spawn(ctx, kind, None, false, name, bytes, directory)
     }
 
     /// Refuse a second export while one is running.
@@ -184,11 +198,13 @@ impl Exports {
     }
 
     /// Hand the captured bytes to the native save worker or the browser, and hold the slot.
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         &mut self,
         ctx: &egui::Context,
         kind: Kind,
         source: Option<Source>,
+        open_in_viewer: bool,
         name: String,
         bytes: Vec<u8>,
         directory: Option<PathBuf>,
@@ -217,7 +233,7 @@ impl Exports {
                 ctx.request_repaint();
             }
         }
-        self.pending = Some(Pending { kind, source, result: receive });
+        self.pending = Some(Pending { kind, source, open_in_viewer, result: receive });
         Ok(())
     }
 

@@ -1270,7 +1270,10 @@ cutout, gets its own loop in the profile file. Export omits open Board Outline p
 and leaves them in the design. Repeated generation from the same captured inputs and
 exporter build produces the same archive. The stem determines filenames, and exporter
 versions appear in the Gerber header. Saving can be cancelled, busy or fail at the
-destination; generation alone is not a successful save. Run DRC first: outputs do not
+destination; generation alone is not a successful save. On desktop, selecting
+**Open in Manufacturing viewer after export** opens or focuses the Manufacturing
+workspace with the saved ZIP once saving completes; this session option is not
+stored in output recipes and does not change the exported archive. Run DRC first: outputs do not
 check the design. **Generate assembly drawing** in the same form saves the board's
 [assembly drawing](manufacturing/assembly-drawings.md#in-the-editor) PDF, with notes from the
 chosen User layer.

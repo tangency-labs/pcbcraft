@@ -360,3 +360,186 @@ fn an_assembly_drawing_refusal_shows_the_engine_reason_in_the_status_bar() {
     let shown = h.get_by_label_contains(reason).rect();
     assert!(shown.top() > 900. - 48., "reason drawn at {shown:?}, not in the bottom status bar");
 }
+
+/// Output Setup's opt-in checkbox stays off by default, leaves exported fabrication ZIP bytes
+/// byte-identical whether on or off, opens/focuses the Manufacturing viewer with every layer of
+/// the run when enabled, reuses an existing Manufacturing pane, and opens nothing when off.
+#[test]
+fn output_setup_opens_manufacturing_viewer_after_export_only_when_opted_in() {
+    let mut h = board_harness();
+    let ctx = h.ctx.clone();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}))
+        .unwrap();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    let outline = h
+        .state()
+        .session
+        .project()
+        .and_then(|p| p.board_view(p.board_target()?))
+        .unwrap()
+        .layers()
+        .iter()
+        .find(|layer| layer.name == "Board Outline")
+        .unwrap()
+        .id;
+    let at = |x_nm, y_nm| json!({"x_nm": x_nm, "y_nm": y_nm});
+    let revision = h.state().session.revision();
+    h.state_mut().session.apply(pcbcraft_engine::ADD_DRAWING, &json!({
+        "layer": outline, "points": [at(-4_000_000, -3_000_000), at(4_000_000, -3_000_000), at(4_000_000, 3_000_000), at(-4_000_000, 3_000_000)],
+        "closed": true, "expected_revision": revision,
+    })).unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::ADD_VIA,
+            &json!({"at":at(2_500_000,1_000_000),"via_diameter_nm":700_000,"via_drill_nm":356_000,"expected_revision":revision}),
+        )
+        .unwrap();
+    h.run();
+
+    let board = h.state().views.active.id();
+    let before_revision = h.state().session.revision();
+    let before_docs = pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let option_label = "Open in Manufacturing viewer after export";
+
+    // Default (off): nothing opens after saving.
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    assert_eq!(h.get_by_label(option_label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+    click(&mut h, "Generate ZIP");
+    let off_bytes = h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes().to_vec();
+    let off_path = dir.path().join("off.zip");
+    std::fs::write(&off_path, &off_bytes).unwrap();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(off_path))).unwrap();
+    h.run();
+    assert_eq!(h.state().views.active.id(), board);
+    assert!(h.state().views.active.manufacturing.is_none());
+    assert!(!h.state().views.is_split());
+    assert!(h.query_by_label("Saved fabrication ZIP").is_some());
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), before_revision);
+
+    // Enabled (on): exported ZIP bytes are identical and Manufacturing opens with all layers.
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(&mut h, option_label);
+    assert_eq!(h.get_by_label(option_label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    click(&mut h, "Generate ZIP");
+    let on_bytes = h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes().to_vec();
+    assert_eq!(on_bytes, off_bytes, "viewer option must leave exported fabrication ZIP bytes identical");
+    let expected_package = pcbcraft_engine::board::fabrication::review::Package::read(&on_bytes).unwrap();
+    assert!(expected_package.layers.len() >= 10, "expected full 2-layer board outputs: {}", expected_package.layers.len());
+    let expected_layers: Vec<(String, Value)> =
+        expected_package.layers.iter().map(|layer| (layer.name.clone(), serde_json::to_value(layer.role).unwrap())).collect();
+
+    let on_path = dir.path().join("on.zip");
+    std::fs::write(&on_path, &on_bytes).unwrap();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(on_path))).unwrap();
+    h.run();
+    let view = h.state().views.active.id();
+    assert_ne!(view, board);
+    assert!(h.state().views.active.manufacturing.is_some());
+    assert!(h.state().views.view(board).is_some());
+    let inspect = |app: &PcbApp| app.views.view(view).unwrap().manufacturing.as_ref().unwrap().inspect(&app.manufacturing_files, view);
+    for _ in 0..120 {
+        h.run();
+        if !inspect(h.state())["package"].is_null() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let state = inspect(h.state());
+    assert!(state["error"].is_null(), "{state:#}");
+    assert_eq!(state["package"]["filename"], "on.zip", "{state:#}");
+    let loaded_layers: Vec<(String, Value)> = state["package"]["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|layer| (layer["filename"].as_str().unwrap().to_owned(), layer["role"].clone()))
+        .collect();
+    assert_eq!(loaded_layers, expected_layers, "Manufacturing viewer must load every layer of the run");
+    for label in ["Top copper", "Bottom copper", "Board outline", "Plated drill"] {
+        assert!(h.query_by_label(label).is_some(), "missing layer label {label}");
+    }
+    assert_eq!(h.state().session.revision(), before_revision);
+    assert_eq!(pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_docs);
+
+    // Re-exporting while a Manufacturing pane is already open reuses and focuses it; Cancel does
+    // not change the session preference, and unchecking prevents stealing focus.
+    h.state_mut().activate_editor(&ctx, board);
+    h.run();
+    assert_eq!(h.state().views.active.id(), board);
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    assert_eq!(h.get_by_label(option_label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    click(&mut h, option_label);
+    click(&mut h, "Cancel");
+
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    assert_eq!(h.get_by_label(option_label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    click(&mut h, "Generate ZIP");
+    let second_path = dir.path().join("second.zip");
+    std::fs::write(&second_path, &on_bytes).unwrap();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(second_path))).unwrap();
+    for _ in 0..120 {
+        h.run();
+        if inspect(h.state())["package"]["filename"] == "second.zip" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(h.state().views.active.id(), view, "existing Manufacturing pane should be reused and focused");
+    assert_eq!(h.state().views.hosts[&h.state().views.host].layout.visible_views().len(), 2, "must not open a duplicate Manufacturing pane");
+
+    // Disabling the checkbox leaves focus on PCB Layout and does not reload the existing viewer.
+    h.state_mut().activate_editor(&ctx, board);
+    h.run();
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(&mut h, option_label);
+    assert_eq!(h.get_by_label(option_label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+    click(&mut h, "Generate ZIP");
+    let third_path = dir.path().join("third.zip");
+    std::fs::write(&third_path, &on_bytes).unwrap();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(third_path))).unwrap();
+    h.run();
+    assert_eq!(h.state().views.active.id(), board);
+    assert_eq!(inspect(h.state())["package"]["filename"], "second.zip");
+}
+
+/// Cancelling a fabrication save or exporting an assembly drawing PDF never opens Manufacturing,
+/// even when the Output Setup checkbox is checked.
+#[test]
+fn output_setup_viewer_option_ignores_cancelled_exports_and_assembly_drawings() {
+    let mut h = board_harness();
+    assembly_drawing_board(&mut h, true);
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    let board = h.state().views.active.id();
+    let option_label = "Open in Manufacturing viewer after export";
+
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(&mut h, option_label);
+    click(&mut h, "Generate assembly drawing");
+    let (pdf_name, _) = h.state().fabrication_exports.captured_file.clone().expect("assembly drawing PDF captured");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(pdf_name.into()))).unwrap();
+    h.run();
+    assert_eq!(h.state().views.active.id(), board);
+    assert!(h.state().views.active.manufacturing.is_none());
+    assert!(!h.state().views.is_split());
+    assert_eq!(h.state().message, None);
+
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(&mut h, option_label);
+    click(&mut h, "Generate ZIP");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+    h.run();
+    assert_eq!(h.state().views.active.id(), board);
+    assert!(h.state().views.active.manufacturing.is_none());
+    assert!(!h.state().views.is_split());
+    assert_eq!(h.state().message, None);
+}

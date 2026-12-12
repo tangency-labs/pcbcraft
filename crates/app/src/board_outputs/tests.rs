@@ -63,32 +63,33 @@ fn completion_releases_the_export_slot_on_every_outcome() {
     let destination = Path::new("board.zip");
     let mut exports = Exports::default();
     for result in [Ok(Outcome::Saved(destination.to_owned())), Ok(Outcome::DownloadRequested), Ok(Outcome::Cancelled), Err("save failed".into())] {
-        exports.start(&ctx, source, "board.zip".into(), capture("archive").unwrap(), None).unwrap();
+        exports.start(&ctx, source, "board.zip".into(), capture("archive").unwrap(), None, false).unwrap();
         assert!(exports.busy());
         assert!(exports.poll().is_none());
         assert_eq!(
-            exports.start(&ctx, source, "overlap.zip".into(), capture("").unwrap(), None).unwrap_err(),
+            exports.start(&ctx, source, "overlap.zip".into(), capture("").unwrap(), None, false).unwrap_err(),
             "Finish the current fabrication export first."
         );
         let saved = matches!(&result, Ok(Outcome::Saved(_)));
         let cancelled = matches!(&result, Ok(Outcome::Cancelled));
         let requested = matches!(&result, Ok(Outcome::DownloadRequested));
         exports.complete_captured(result).unwrap();
-        let (kind, completed) = exports.poll().unwrap();
-        assert_eq!(kind, Kind::Fabrication);
-        assert_eq!(matches!(&completed, Ok(Outcome::Saved(_))), saved);
-        assert_eq!(matches!(&completed, Ok(Outcome::Cancelled)), cancelled);
-        assert_eq!(matches!(&completed, Ok(Outcome::DownloadRequested)), requested);
+        let completed = exports.poll().unwrap();
+        assert_eq!(completed.kind, Kind::Fabrication);
+        assert!(!completed.open_in_viewer);
+        assert_eq!(matches!(&completed.result, Ok(Outcome::Saved(_))), saved);
+        assert_eq!(matches!(&completed.result, Ok(Outcome::Cancelled)), cancelled);
+        assert_eq!(matches!(&completed.result, Ok(Outcome::DownloadRequested)), requested);
         assert_eq!(exports.latest(&session), Some(destination));
         if !saved && !cancelled && !requested {
-            assert_eq!(completed.unwrap_err(), "save failed");
+            assert_eq!(completed.result.unwrap_err(), "save failed");
         }
         assert!(!exports.busy());
         assert!(exports.poll().is_none());
     }
-    exports.start(&ctx, source, "board.zip".into(), capture("").unwrap(), None).unwrap();
+    exports.start(&ctx, source, "board.zip".into(), capture("").unwrap(), None, false).unwrap();
     drop(exports.completion.take());
-    assert_eq!(exports.poll().unwrap().1.unwrap_err(), "The fabrication export stopped before reporting its result.");
+    assert_eq!(exports.poll().unwrap().result.unwrap_err(), "The fabrication export stopped before reporting its result.");
     assert!(!exports.busy());
     assert_eq!(exports.latest(&session), Some(destination));
     session.open_snapshot(session.snapshot().unwrap());
@@ -104,27 +105,30 @@ fn assembly_exports_share_the_slot_without_becoming_the_latest_fabrication() {
     session.apply("project.new", &serde_json::json!({"name":"Outputs","create_board":true})).unwrap();
     let source = Source { board: session.project().unwrap().board_target().unwrap(), opening: session.history_root_revision(), kind: Kind::Assembly };
     let mut exports = Exports::default();
-    exports.start(&ctx, source, "board-assembly.zip".into(), capture("").unwrap(), None).unwrap();
+    exports.start(&ctx, source, "board-assembly.zip".into(), capture("").unwrap(), None, true).unwrap();
     assert_eq!(
-        exports.start(&ctx, source, "again.zip".into(), capture("").unwrap(), None).unwrap_err(),
+        exports.start(&ctx, source, "again.zip".into(), capture("").unwrap(), None, false).unwrap_err(),
         "Finish the current BOM and placement export first."
     );
     exports.complete_captured(Ok(Outcome::Saved("board-assembly.zip".into()))).unwrap();
-    assert!(matches!(exports.poll(), Some((Kind::Assembly, Ok(Outcome::Saved(_))))));
+    let completed = exports.poll().unwrap();
+    assert!(matches!(completed, Completed { kind: Kind::Assembly, open_in_viewer: false, result: Ok(Outcome::Saved(_)), .. }));
     assert_eq!(exports.latest(&session), None);
-    exports.start(&ctx, source, "board-assembly.zip".into(), capture("").unwrap(), None).unwrap();
+    exports.start(&ctx, source, "board-assembly.zip".into(), capture("").unwrap(), None, false).unwrap();
     drop(exports.completion.take());
-    assert_eq!(exports.poll().unwrap().1.unwrap_err(), "The BOM and placement export stopped before reporting its result.");
+    assert_eq!(exports.poll().unwrap().result.unwrap_err(), "The BOM and placement export stopped before reporting its result.");
 
     // A BOM ZIP saved elsewhere keeps the fabrication destination; saved over it, it clears it.
     let fabrication = Source { kind: Kind::Fabrication, ..source };
-    exports.start(&ctx, fabrication, "board.zip".into(), capture("").unwrap(), None).unwrap();
+    exports.start(&ctx, fabrication, "board.zip".into(), capture("").unwrap(), None, true).unwrap();
     exports.complete_captured(Ok(Outcome::Saved("board.zip".into()))).unwrap();
-    assert!(exports.poll().unwrap().1.is_ok());
+    let completed = exports.poll().unwrap();
+    assert!(completed.open_in_viewer);
+    assert!(completed.result.is_ok());
     for (path, latest) in [("board-assembly.zip", Some(Path::new("board.zip"))), ("board.zip", None)] {
-        exports.start(&ctx, source, path.into(), capture("").unwrap(), None).unwrap();
+        exports.start(&ctx, source, path.into(), capture("").unwrap(), None, false).unwrap();
         exports.complete_captured(Ok(Outcome::Saved(path.into()))).unwrap();
-        assert!(exports.poll().unwrap().1.is_ok());
+        assert!(exports.poll().unwrap().result.is_ok());
         assert_eq!(exports.latest(&session), latest, "{path}");
     }
 }
@@ -139,7 +143,7 @@ fn bom_files_share_the_slot_and_name_their_media_type() {
     assert_eq!(exports.start_file(&ctx, Kind::Bom, "x.csv".into(), Vec::new(), None).unwrap_err(), "Finish the current BOM export first.");
     assert_eq!(exports.captured_file, Some(("Sensor-BOM.csv".to_owned(), b"a,b\r\n".to_vec())));
     exports.complete_captured(Ok(Outcome::Saved("Sensor-BOM.csv".into()))).unwrap();
-    assert!(matches!(exports.poll(), Some((Kind::Bom, Ok(Outcome::Saved(_))))));
+    assert!(matches!(exports.poll(), Some(Completed { kind: Kind::Bom, open_in_viewer: false, result: Ok(Outcome::Saved(_)), .. })));
     assert!(!exports.busy());
     assert_eq!(exports.latest(&Session::default()), None);
     for (name, media) in [

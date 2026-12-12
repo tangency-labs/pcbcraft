@@ -49,6 +49,8 @@ pub(super) struct Draft {
     user_layers: Vec<Layer>,
     /// The chosen notes layer; never saved in a recipe.
     notes: Option<Uuid>,
+    /// Whether to open the Manufacturing viewer once the ZIP finishes saving; never saved in a recipe.
+    open_in_viewer: bool,
 }
 
 impl Draft {
@@ -196,6 +198,11 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> bool {
         ui.label(shell::dim("Component outlines and pin flashes, one file per populated side"));
     });
     ui.label(shell::dim("Gerber X2, optional X3 assembly layers and Excellon · millimeters"));
+    if !crate::IN_BROWSER {
+        ui.horizontal_wrapped(|ui| {
+            controls::named_checkbox(ui, &mut draft.open_in_viewer, "Open in Manufacturing viewer after export", format!("{scope}:open_in_viewer"));
+        });
+    }
     if changed {
         draft.feedback = None;
     }
@@ -345,6 +352,7 @@ impl PcbApp {
             feedback: None,
             user_layers,
             notes: None,
+            open_in_viewer: self.open_manufacturing_after_export,
         }));
     }
 
@@ -450,7 +458,8 @@ impl PcbApp {
         let archive = self.session.export_fabrication_archive(&params).map_err(|error| error.to_string())?;
         let source = board_outputs::Source { board: draft.board, opening: draft.opening, kind: board_outputs::Kind::Fabrication };
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
-        self.fabrication_exports.start(ctx, source, archive_name(&content.file_stem), archive, directory)?;
+        self.fabrication_exports.start(ctx, source, archive_name(&content.file_stem), archive, directory, draft.open_in_viewer)?;
+        self.open_manufacturing_after_export = draft.open_in_viewer;
         self.message = None;
         Ok(())
     }
