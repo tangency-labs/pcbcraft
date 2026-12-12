@@ -384,6 +384,11 @@ hides the others and cancels unfinished drawing in that view.
 `view.set_dim_inactive_layers` takes `view` and `dim` and uses the same handler as
 **Layers → Dim inactive layers**. It fades copper off the active layer in that view
 only, without changing project revision or undo; `inspect_editor` reports the choice in `board.dim_inactive_layers`.
+`view.set_relation_visibility` takes `view` and `dimensions`, `relations` or both, and
+uses the same handler as **View → Display → Show dimensions / Show relations**. It shows
+or hides the board's [placement dimensions](../pcb/placement-dimensions.md#on-the-canvas)
+in that view only, without changing project revision or undo; `inspect_editor` reports
+`board.dimensions_visible` and `board.relations_visible`.
 `view.set_layer_color` takes `view`, `layer` (a layer UUID) and `color`
 (`#RRGGBB`, or null to reset). It uses the swatch form's handler and shares the
 personal board/layer palette across all views. `inspect_editor` reports effective

@@ -1,4 +1,5 @@
-//! Bounded read-only projection of authored relations, shared by DRC and relation queries.
+//! Bounded read-only projections of authored relations, shared by DRC, relation queries and
+//! the PCB canvas.
 
 use super::{
     Kind, MAX_RELATIONS, Point, Reference, State, Witness,
@@ -99,4 +100,89 @@ impl RelationAdvisory {
                 .collect(),
         ))
     }
+}
+
+/// One live placement dimension or alignment relation as a canvas draws it, in board space.
+/// Display only: nothing here is stored, resolved again or used as edit authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlacementDimension {
+    /// The measured point of each pick, first then second; an edge pick gives its midpoint.
+    pub anchors: [Point; 2],
+    /// The value line: from the first anchor to the second anchor's foot along the measured
+    /// direction. An alignment relation joins the two anchors.
+    pub ends: [Point; 2],
+    /// The distance shown, in whole nanometres; `None` for an alignment relation.
+    pub value_nm: Option<i64>,
+    /// Whether the value places the second pick (driving) rather than only measuring it.
+    pub driving: bool,
+    /// The stored label position, when the relation has one.
+    pub label: Option<Point>,
+}
+
+impl crate::board::view::BoardView<'_> {
+    /// Live placement dimensions and alignment relations of this board, in authored order. Lost
+    /// rows and rows whose picks no longer resolve are left out: they have no live geometry. A
+    /// board without relations returns at once without building a resolver.
+    pub fn placement_dimensions(self) -> Vec<PlacementDimension> {
+        let project = self.project();
+        let Some(relations) = project.board.relations.as_deref() else { return Vec::new() };
+        let resolver = catalog::Resolver::new(project);
+        relations
+            .relations
+            .iter()
+            .take(MAX_RELATIONS)
+            .filter_map(|row| {
+                let measure = catalog::live_measure(&resolver, row)?;
+                Some(PlacementDimension { driving: row.driving, label: row.label, ..PlacementDimension::of(row.kind, measure) })
+            })
+            .collect()
+    }
+}
+
+/// The point an anchor measures from: the point itself, or the middle of an edge.
+fn anchor(witness: Witness) -> Point {
+    match witness {
+        Witness::Point { at } => at,
+        Witness::Segment { a, b } => Point { x_nm: a.x_nm + (b.x_nm - a.x_nm) / 2, y_nm: a.y_nm + (b.y_nm - a.y_nm) / 2 },
+    }
+}
+
+impl PlacementDimension {
+    /// Lay out the value line of one live measure. A projection runs along its board axis from
+    /// the first anchor; a perpendicular measure runs along the edge normal; an aligned distance
+    /// and an alignment relation join the anchors.
+    fn of(kind: Kind, measure: Measure) -> Self {
+        let anchors = measure.witnesses().map(anchor);
+        let [first, second] = anchors;
+        let (ends, value_nm) = match measure {
+            Measure::Projection { axis, signed_nm, .. } => {
+                let foot = match axis {
+                    Axis::X => Point { x_nm: second.x_nm, y_nm: first.y_nm },
+                    Axis::Y => Point { x_nm: first.x_nm, y_nm: second.y_nm },
+                };
+                (if matches!(kind, Kind::AlignH | Kind::AlignV) { anchors } else { [first, foot] }, Some(signed_nm.abs()))
+            }
+            Measure::Perpendicular { signed_nm, witnesses } => {
+                // The edge is the first witness of a gap, or whichever pick is an edge.
+                let edge = witnesses.into_iter().find(|w| matches!(w, Witness::Segment { .. })).unwrap_or(witnesses[0]);
+                ([first, perpendicular_foot(first, second, edge)], Some(signed_nm.abs()))
+            }
+            Measure::Aligned { distance_nm, .. } => (anchors, Some(distance_nm.round() as i64)),
+        };
+        let value_nm = value_nm.filter(|_| !matches!(kind, Kind::AlignH | Kind::AlignV));
+        Self { anchors, ends, value_nm, driving: false, label: None }
+    }
+}
+
+/// Where `point` lands when it slides along `edge` onto the edge's normal through `from`.
+fn perpendicular_foot(from: Point, point: Point, edge: Witness) -> Point {
+    let Witness::Segment { a, b } = edge else { return point };
+    let (dx, dy) = ((b.x_nm - a.x_nm) as f64, (b.y_nm - a.y_nm) as f64);
+    let length = dx.hypot(dy);
+    if length == 0. {
+        return point;
+    }
+    let (nx, ny) = (-dy / length, dx / length);
+    let distance = (point.x_nm - from.x_nm) as f64 * nx + (point.y_nm - from.y_nm) as f64 * ny;
+    Point { x_nm: from.x_nm + (distance * nx).round() as i64, y_nm: from.y_nm + (distance * ny).round() as i64 }
 }

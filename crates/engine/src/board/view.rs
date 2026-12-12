@@ -2,6 +2,7 @@
 
 mod net_counterparts;
 
+pub use super::relations::advisory::PlacementDimension;
 pub use net_counterparts::{NetCounterpart, NetCounterparts};
 
 use super::setup::Side;

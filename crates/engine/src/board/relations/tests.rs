@@ -2236,3 +2236,41 @@ fn gap_parallel_saved_witness_remains_readable_when_original_features_are_missin
     let reopened_horizontal = decode_documents(&horizontal_doc).unwrap();
     assert_eq!(reopened_horizontal.board.relations.as_ref().unwrap().relations.len(), 1);
 }
+
+/// The canvas projection of each live row, in board nanometres: anchors, value line and value.
+fn drawn(s: &Session) -> Vec<(Point, Point, Point, Option<i64>, bool)> {
+    let p = s.project().unwrap();
+    let view = p.board_view(p.board_target().unwrap()).unwrap();
+    view.placement_dimensions().into_iter().map(|d| (d.anchors[1], d.ends[0], d.ends[1], d.value_nm, d.driving)).collect()
+}
+
+/// An axis dimension runs along its axis from the first pick to the second pick's foot, an
+/// aligned distance and an alignment relation join the picks, only dimensions carry a value,
+/// and driving rows are marked. A board without relations draws nothing.
+#[test]
+fn placement_dimensions_lay_out_live_rows_for_the_canvas() {
+    let mut s = fixture(false);
+    assert!(drawn(&s).is_empty());
+    let f = s.project().unwrap().board.footprints()[2].id;
+    run(&mut s, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":format!("footprint-{f}"),"x_nm":23_000_000,"y_nm":6_000_000,"rotation":0}))
+        .unwrap();
+    let (a, b) = (pick(&mut s, 0, "fp.origin", None), pick(&mut s, 2, "fp.origin", None));
+    let horizontal = add(&mut s, "horizontal", a.clone(), b.clone());
+    for kind in ["vertical", "aligned"] {
+        add(&mut s, kind, a.clone(), b.clone());
+    }
+    let level = pick(&mut s, 1, "fp.origin", None);
+    add(&mut s, "align_h", a.clone(), level);
+    run(&mut s, EDIT, json!({"id":horizontal,"edit":{"driving":true}})).unwrap();
+    let pt = |x_mm: i64, y_mm: i64| Point { x_nm: x_mm * 1_000_000, y_nm: y_mm * 1_000_000 };
+    let (first, second) = (pt(3, 2), pt(23, 6));
+    assert_eq!(
+        drawn(&s),
+        vec![
+            (second, first, pt(23, 2), Some(20_000_000), true),
+            (second, first, pt(3, 6), Some(4_000_000), false),
+            (second, first, second, Some(20_396_078), false),
+            (pt(13, 2), first, pt(13, 2), None, false),
+        ]
+    );
+}

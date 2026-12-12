@@ -5,6 +5,26 @@ the board origin or a feature of one footprint first, a feature of another
 footprint second. `pcb.add_relation` adds it as a reference, which only
 measures. `pcb.relations` lists each one with its live measure.
 
+## On the canvas
+
+PCB Layout draws every live dimension between its two picks: an extension line from
+each pick, the value line with end ticks, and the value in the display units. A
+driving dimension is drawn at full strength with its plain value. A reference
+dimension is thinner and dimmer, with its value in brackets, for example `(10 mm)`.
+A horizontal or vertical dimension runs along its axis, a dimension to a slanted
+edge runs along the edge normal, and an aligned distance joins the picks. The value
+line goes through the stored label position, or sits a little above the picks when
+the relation has none. An alignment relation (`align_h` or `align_v`) is a thin
+dashed line between its picks. A lost dimension, or one whose picks no longer
+resolve, is not drawn; `pcb.relations` still lists it.
+
+**View → Display → Show dimensions** and **Show relations** turn the two kinds on or
+off in the focused view. Both are on by default. Each view keeps its own choice with
+its other display settings, so it is saved, restored and copied with the view and
+never enters the project or undo. Live MCP sets the same choice with
+`view.set_relation_visibility` (`view`, and `dimensions`, `relations` or both), and
+`inspect_editor` reports `board.dimensions_visible` and `board.relations_visible`.
+
 ## Slanted edges
 
 A footprint or pad turned by any whole degree offers its pad and courtyard
