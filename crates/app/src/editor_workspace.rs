@@ -1461,7 +1461,7 @@ impl PcbApp {
     pub(super) fn paint_ribbon_background(&self, ribbon: Option<workspace::RibbonBackground>) {
         let Some(ribbon) = ribbon else { return };
         let t = pcbcraft_chrome::Tokens::get();
-        let mut shapes = vec![egui::Shape::rect_filled(ribbon.area, 0, t.canvas)];
+        let mut shapes = vec![egui::Shape::rect_filled(ribbon.area, 0, t.backdrop)];
         if let Some(host) = self.views.hosts.get(&self.views.host) {
             let top = host.rects.iter().map(|(_, pane)| pane.top()).fold(f32::INFINITY, f32::min);
             for (id, pane) in host.rects.iter().filter(|(_, pane)| (pane.top() - top).abs() < 0.5) {
@@ -1876,6 +1876,7 @@ impl PcbApp {
                     .err();
                 self.repaint_editors(ui.ctx());
             }
+            self.drop_stale_graphic_draft();
             properties_rect = if self.net_inspector.open {
                 self.net_inspector.rect
             } else if self.views.active.is_simulation() && !self.views.active.any_selected() {

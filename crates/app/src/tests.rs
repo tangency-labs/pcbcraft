@@ -78,6 +78,7 @@ mod ribbon;
 mod save_changes;
 mod selection_filters;
 mod selection_move;
+mod sheet_graphics;
 mod sheet_parameters;
 mod sheet_split;
 mod sheet_text;
