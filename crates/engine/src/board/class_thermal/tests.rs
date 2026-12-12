@@ -39,6 +39,8 @@ fn refused(docs: &Documents, change: impl FnOnce(&mut Value), reason: &str) {
     assert!(error.contains(reason), "expected {reason:?}, got {error:?}");
 }
 
+/// Classes on one net are resolved one setting at a time: equal values agree, different values
+/// leave that setting without a value and list it as a conflict, and the other settings still apply.
 #[test]
 fn equal_precedence_classes_agree_or_conflict_per_setting() {
     let mut s = schematic_project();
@@ -71,6 +73,8 @@ fn equal_precedence_classes_agree_or_conflict_per_setting() {
     assert!(plain["resolution"].get("thermal").is_none(), "{plain}");
 }
 
+/// An update without `thermal` keeps the saved settings, an empty object clears them, and a bad
+/// value is refused without changing the class.
 #[test]
 fn update_keeps_omitted_thermal_clears_an_empty_object_and_refuses_bad_values() {
     let mut s = schematic_project();
@@ -160,4 +164,20 @@ fn zones_without_class_intent_report_their_own_settings() {
     let inspected = project.inspect_zones();
     assert_eq!(inspected[0]["effective_thermal"]["sources"]["connection"], json!({"kind":"zone"}));
     assert!(inspected[0]["effective_thermal"].get("resolution").is_none());
+}
+
+/// A merged net can bind one class once per origin. Repeated bindings count once, so they never
+/// reach the resolver's limit on explicit class IDs.
+#[test]
+fn repeated_class_bindings_of_a_merged_net_count_once() {
+    let mut s = crate::board::fill::tests::fixture(Connection::Solid, 0);
+    let id = class(&mut s, "Relief", json!({"connection":"thermal"}));
+    let mut project = s.project().unwrap().clone();
+    let zone = project.board.zones[0].clone();
+    let registry = std::sync::Arc::make_mut(&mut project.net_registry);
+    let record = std::sync::Arc::make_mut(&mut registry.records).iter_mut().find(|record| record.id == zone.net).unwrap();
+    record.class_bindings = (1..=300).map(|origin| crate::nets::ClassBinding { class: id, origin: Uuid::from_u128(origin) }).collect();
+    let thermal = project.zone_thermal(&zone).unwrap();
+    assert_eq!(thermal.connection, Connection::Thermal);
+    assert_eq!(thermal.sources.connection, Source::Class { classes: vec![id] });
 }

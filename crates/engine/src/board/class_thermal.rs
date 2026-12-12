@@ -8,6 +8,7 @@ mod tests;
 use super::zones::{Connection, Options, Zone};
 use crate::{CommandError, Project, net_classes::ThermalResolution};
 use serde::Serialize;
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
 /// Where an effective zone thermal setting comes from.
@@ -90,7 +91,8 @@ impl Project {
             return Ok(ZoneThermal::zone_only(zone));
         }
         let Some(record) = self.net_registry.record(zone.net) else { return Ok(ZoneThermal::zone_only(zone)) };
-        let classes: Vec<Uuid> = record.class_bindings.iter().map(|binding| binding.class).collect();
+        // A merged net can bind one class several times, once per origin.
+        let classes: Vec<Uuid> = record.class_bindings.iter().map(|binding| binding.class).collect::<BTreeSet<_>>().into_iter().collect();
         let resolution = self.resolve_class_thermal(&classes)?;
         if resolution.is_empty() {
             return Ok(ZoneThermal::zone_only(zone));
