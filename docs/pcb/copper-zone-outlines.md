@@ -263,8 +263,9 @@ lie on the problem.
 DRC checks Gerber conversion for every retained island in the placement
 origin's frame and reports refusals as `zone_fabrication` findings. An export
 setup that specifies a different origin can shift rounding at half-nanometre
-ties. Changing the zone or moving nearby copper can remove the strip, notch
-or corner that caused the refusal. Processing may move
+ties. While the zone's **Minimum width** is 0, both the refusal and the finding
+suggest setting it, which removes such strips and corners from the fill.
+Changing the zone or moving nearby copper can remove them too. Processing may move
 each coordinate by 0.5 µm and must still leave 1 µm between edges that do not
 meet (§4.14.2); a coordinate moved by 0.5 µm on both axes travels up to 0.71 µm,
 so two edges need 1 + 2 × 0.71 = 2.41 µm. Only edges that share an end point,

@@ -50,7 +50,7 @@ here.
 | Ctrl+S | Save project | Desktop only, with a project open |
 | Ctrl+Shift+S | Save project as | Desktop only, with a project open; opens the encoding dialog |
 | Ctrl+, | Preferences | Opens the preferences window |
-| Ctrl+K | Search commands | Desktop only; finds a live command by name or ID and runs it (see the [editor guide](../editor-guide.md#preferences-and-grid)) |
+| Ctrl+K | Search commands | Desktop only (in the browser use the ribbon's Search commands control or File → Search Commands…); finds a live command by name or ID and runs it (see the [editor guide](../editor-guide.md#preferences-and-grid)) |
 | Ctrl+Q | Quit | Desktop only; asks about unsaved changes |
 | Ctrl+Z | Undo | When the undo history has an entry |
 | Ctrl+Y | Redo | When the redo history has an entry |

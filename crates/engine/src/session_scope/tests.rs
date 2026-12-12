@@ -329,6 +329,9 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 }
                 continue;
             }
+            // A read: without stackup thicknesses both hosts report the same missing inputs;
+            // the estimates are in board::impedance::command::tests.
+            board::impedance::ESTIMATE_IMPEDANCE => json!({"board":board,"side":"front","width_nm":300_000,"cover":"none"}),
             board::route::PLAN_ROUTE => json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":1_000_000,"y_nm":0},"layer":layer}),
             board::route_quality::ROUTE_QUALITY => json!({"limit":10}),
             board::placement_report::PLACEMENT_REPORT => {
@@ -359,6 +362,19 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             }
             sources::PREVIEW_PIN_REMAP => json!({"item":remap_item,"pins":[{"unit":"main","object":"1","number":"7"}]}),
             sources::PREVIEW_PIN_TABLE => json!({"text":"Number,Name,Type,Unit,Side\n1,VCC,power_in,main,top\n"}),
+            sources::GENERATE_LAND_PATTERN_FOOTPRINT => json!({
+                "input": {
+                    "family": "chip",
+                    "density": "b",
+                    "nominal_length_nm": 1_600_000,
+                    "lead_span": {"min_nm": 1_500_000, "max_nm": 1_700_000},
+                    "terminal_length": {"min_nm": 200_000, "max_nm": 500_000},
+                    "terminal_width": {"min_nm": 700_000, "max_nm": 900_000},
+                    "fabrication_tolerance_nm": 100_000,
+                    "placement_tolerance_nm": 50_000
+                },
+                "footprint": {"id": "r-0603-generated", "name": "R_0603_generated"}
+            }),
             sources::CHECK_LAND_PATTERN_DEVIATION => json!({
                 "library": "basic-components",
                 "definition": "resistor-0603",
@@ -496,6 +512,11 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             assert_eq!(actual["findings"], json!([]));
             assert_eq!(actual["can_accept"], true);
             assert_eq!(actual["created"], false);
+            assert_eq!(actual["saved"], false);
+        }
+        if id == sources::GENERATE_LAND_PATTERN_FOOTPRINT {
+            assert_eq!(actual["item"]["id"], "r-0603-generated");
+            assert_eq!(actual["pattern"]["lands"].as_array().map(Vec::len), Some(2));
             assert_eq!(actual["saved"], false);
         }
         if id == sources::CHECK_LAND_PATTERN_DEVIATION {

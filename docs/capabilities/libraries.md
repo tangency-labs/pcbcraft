@@ -51,8 +51,10 @@
 - [3D model records](../design/3d-model-records.md) load from `models/` and appear in search
   and the library list. A part's package can bind one with an alignment, or be marked
   as having no body, in `pcbcraft-part/7`. A placed part pins the bound record that was
-  loaded when it was placed, as the record only; a record loaded later is not added to
-  parts already placed. No geometry is read or saved. A STEP file can be
+  loaded when it was placed; a record loaded later is not added to parts already placed.
+  Pinned records are linked by default (the record only). `project.set_model_storage`
+  [embeds](../formats/native-project-storage.md#3d-model-storage) the exact STEP bytes from
+  the library folder, for the whole project or one model at a time. A STEP file can be
   [prepared as a model record](../libraries/native-library-sources.md#importing-a-3d-model).
 - Native part placement and typed requirements.
 - External footprint assignment.
@@ -138,6 +140,10 @@ package dimension limits and report per-land deviations in the footprint's drawn
 tolerance pass/fail). Both routes share the same validation, work without an open
 project and in read-only sessions (including live and headless MCP with
 `inspect: false`), and never alter footprint geometry or undo history.
+Read-only `library.generate_land_pattern_footprint` builds a new chip or gull-wing
+footprint draft from the same inputs (pads, fabrication outline, courtyard and
+silkscreen with a pin 1 mark) and returns it unsaved for `library.prepare_publication`;
+see [the footprint library guide](../libraries/footprint-library.md#footprints-generated-from-a-land-pattern).
 Symbol **Library → Remap pins…** and live `app.library_pin_remap` preview explicit
 pin renumbering with separate draft names and pinned-before-number names/nets/native
 package-pad evidence before an effective

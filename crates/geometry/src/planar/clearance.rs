@@ -1,6 +1,6 @@
 //! Closest material distance for regions bounded by lines and circular arcs.
 
-use super::{Region2, Regions, Vec2, guard, invalid};
+use super::{Region2, Regions, Vec2, guard, invalid, nm};
 use crate::{ErrorCode, GeometryError, Result};
 use pcbcraft_units::{MAX_LENGTH_NM, NM_PER_MM};
 use solidcore_record::Seg2;
@@ -52,6 +52,31 @@ impl Regions {
                 return Ok(Some(0.0));
             }
             Ok(Some(gap * NM_PER_MM as f64))
+        })
+    }
+
+    /// Return the closest pair of boundary points of two separated material sets, on `self`
+    /// and then on `other`, in unrounded board nanometres. Their distance is the one
+    /// [`Self::material_gap_nm`] reports. Material that touches or overlaps, or an empty set,
+    /// has no such pair and returns `None`. Of several equally close pairs the first in
+    /// boundary order is returned. Refused on the same terms as the gap query.
+    pub fn nearest_boundary_points_nm(&self, other: &Self) -> Result<Option<[[f64; 2]; 2]>> {
+        if !self.material_gap_nm(other)?.is_some_and(|gap| gap > 0.0) {
+            return Ok(None);
+        }
+        guard("planar nearest boundary points", || {
+            let mut best: Option<(f64, [Vec2; 2])> = None;
+            for &left in self.boundary_edges()? {
+                for &right in other.boundary_edges()? {
+                    for pair in nearest_candidates(left, right) {
+                        let gap = norm(pair[1] - pair[0]);
+                        if best.is_none_or(|(known, _)| gap < known) {
+                            best = Some((gap, pair));
+                        }
+                    }
+                }
+            }
+            Ok(best.map(|(_, pair)| pair.map(nm)))
         })
     }
 
@@ -283,6 +308,50 @@ impl BoundaryEdge {
             }
         }
     }
+
+    /// The point of this closed edge nearest to `point`. A point at an arc's centre is equally
+    /// far from all of it and takes the arc's start.
+    fn nearest(self, point: Vec2) -> Vec2 {
+        let [a, b] = self.endpoints();
+        match self {
+            Self::Line(_, _) => {
+                let along = b - a;
+                let length_sq = dot(along, along);
+                if length_sq == 0.0 { a } else { a + along * (dot(point - a, along) / length_sq).clamp(0.0, 1.0) }
+            }
+            Self::Arc(arc) => {
+                let radial = point - arc.center;
+                let distance = norm(radial);
+                if distance > 0.0 && arc.accepts(radial) {
+                    arc.center + radial * (arc.radius / distance)
+                } else if norm(point - a) <= norm(point - b) {
+                    a
+                } else {
+                    b
+                }
+            }
+        }
+    }
+
+    /// The point whose projection gives this edge's interior candidate: an arc's centre, or a
+    /// line's start, which only repeats an endpoint candidate.
+    fn pivot(self) -> Vec2 {
+        match self {
+            Self::Line(a, _) => a,
+            Self::Arc(arc) => arc.center,
+        }
+    }
+}
+
+/// Pairs of points on two edges that include their closest pair when the edges do not meet.
+/// That pair has an endpoint of one edge, or lies on the normal from a line to an arc's
+/// centre, or lies on the line through two arc centres. Every pair returned is on both edges,
+/// so the shortest one is never shorter than the true distance.
+fn nearest_candidates(left: BoundaryEdge, right: BoundaryEdge) -> [[Vec2; 2]; 6] {
+    let from_left = |point: Vec2| [point, right.nearest(point)];
+    let from_right = |point: Vec2| [left.nearest(point), point];
+    let ([a, b], [c, d]) = (left.endpoints(), right.endpoints());
+    [from_left(a), from_left(b), from_right(c), from_right(d), from_left(left.nearest(right.pivot())), from_right(right.nearest(left.pivot()))]
 }
 
 /// Convert one derived region set's loops to distance-query boundary edges. Callers go
