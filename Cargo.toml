@@ -18,27 +18,27 @@ pcbcraft-kicad = { path = "crates/kicad" }
 pcbcraft-mcp = { path = "crates/mcp" }
 pcbcraft-storage = { path = "crates/storage" }
 pcbcraft-units = { path = "crates/units" }
-solidcraft-ui-text = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "de3c68956eebed3aa0ac0ba26e91492fa6adaea8" }
-solidcraft-ui-kit = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "de3c68956eebed3aa0ac0ba26e91492fa6adaea8" }
-solidcraft-ui-registry = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "de3c68956eebed3aa0ac0ba26e91492fa6adaea8" }
-solidcraft-theme = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "de3c68956eebed3aa0ac0ba26e91492fa6adaea8" }
-solidcraft-look = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "de3c68956eebed3aa0ac0ba26e91492fa6adaea8" }
-# SolidCraft's geometry and viewport dependencies.
-# Only pcbcraft-geometry depends on them (docs/design/geometry-kernel.md).
+solidcraft-ui-text = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+solidcraft-ui-kit = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+solidcraft-ui-registry = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+solidcraft-theme = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+solidcraft-look = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+# The geometry boundary and app-owned viewport adapters share one released source.
+# Kernel types stay private to pcbcraft-geometry (docs/design/geometry-kernel.md).
 pcbcraft-geometry = { path = "crates/geometry" }
-solidcraft-geom = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "de3c68956eebed3aa0ac0ba26e91492fa6adaea8" }
-solidcraft-gpu = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "de3c68956eebed3aa0ac0ba26e91492fa6adaea8" }
-solidcraft-render = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "de3c68956eebed3aa0ac0ba26e91492fa6adaea8" }
-solidcraft-viewport = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "de3c68956eebed3aa0ac0ba26e91492fa6adaea8" }
-solidcraft-viewport-egui = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "de3c68956eebed3aa0ac0ba26e91492fa6adaea8" }
-solidcraft-viewport-gpu = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "de3c68956eebed3aa0ac0ba26e91492fa6adaea8" }
-# SolidCore and STEP crates use the CI-passing revision that fixes short-edge planar faces.
-solidcore = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "f8c2d0d9db0c64e53e885526fed3247143da1c09" }
-solidcore-convert = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "f8c2d0d9db0c64e53e885526fed3247143da1c09" }
-solidcore-ops = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "f8c2d0d9db0c64e53e885526fed3247143da1c09" }
-solidcore-record = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "f8c2d0d9db0c64e53e885526fed3247143da1c09" }
-solidcore-step = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "f8c2d0d9db0c64e53e885526fed3247143da1c09" }
-solidcore-tess = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "f8c2d0d9db0c64e53e885526fed3247143da1c09" }
+solidcraft-geom = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+solidcraft-gpu = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+solidcraft-render = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+solidcraft-viewport = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+solidcraft-viewport-egui = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+solidcraft-viewport-gpu = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+# SolidCraft v0.62.0 supplies the UI, rendering and SolidCore/STEP crates together.
+solidcore = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+solidcore-convert = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+solidcore-ops = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+solidcore-record = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+solidcore-step = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+solidcore-tess = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
 eframe = { version = "=0.37.0", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "persistence", "clipboard"] }
 egui = "=0.37.0"
 egui_kittest = "=0.37.0"
@@ -85,11 +85,11 @@ egui-winit = { path = "vendor/egui-winit" }
 
 # SolidCraft vendors egui with its own fixes; its egui-wgpu and the toolkit build against that copy,
 # so the whole egui family comes from the same revision.
-ecolor = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "de3c68956eebed3aa0ac0ba26e91492fa6adaea8" }
-egui = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "de3c68956eebed3aa0ac0ba26e91492fa6adaea8" }
-emath = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "de3c68956eebed3aa0ac0ba26e91492fa6adaea8" }
-epaint = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "de3c68956eebed3aa0ac0ba26e91492fa6adaea8" }
-epaint_default_fonts = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "de3c68956eebed3aa0ac0ba26e91492fa6adaea8" }
+ecolor = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+egui = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+emath = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+epaint = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+epaint_default_fonts = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
 # Shared viewport callbacks require SolidCraft's published renderer fixes.
-egui-wgpu = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "de3c68956eebed3aa0ac0ba26e91492fa6adaea8" }
-winit = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "de3c68956eebed3aa0ac0ba26e91492fa6adaea8" }
+egui-wgpu = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+winit = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }

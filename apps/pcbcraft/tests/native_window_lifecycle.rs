@@ -107,13 +107,37 @@ impl eframe::App for Verify {
         }
         // Destruction notifications can trail the frame that dropped the native Window.
         // Wait for those events; Observe's deadline still fails a driverless or stuck app.
-        if matches!(self.stage, 1 | 5 | 8 | 13) && self.evidence.lock().unwrap().ids.len() != 1 {
+        // At stage 3 the child-close callback has cleared `self.child`, but its parent frame
+        // may not have pruned the native window yet (including another egui layout pass).
+        // Reopen only after the destruction notification, not merely after changing the flag.
+        if matches!(self.stage, 1 | 3 | 5 | 6 | 8 | 11 | 13) && self.evidence.lock().unwrap().ids.len() != 1 {
             return;
         }
-        // A new child's native notifications can also trail a slow software-rendered frame.
-        // Keep the exact creation-count assertion below; Observe's deadline rejects a child
-        // that never appears, without treating an unprocessed native event as a lost window.
-        if self.stage == 12 && self.evidence.lock().unwrap().created < 8 {
+        // Native creation notifications can trail any slow software-rendered frame, including
+        // root restoration and child recreation. Keep every exact count assertion below;
+        // Observe's deadline rejects missing windows rather than assuming notifications are
+        // delivered before the UI callback that creates the window has returned.
+        let required_creations = match self.stage {
+            0 => 2,
+            2 => 3,
+            4 => 4,
+            6 => 5,
+            7 => 6,
+            11 => 7,
+            12 => 8,
+            _ => 0,
+        };
+        if self.evidence.lock().unwrap().created < required_creations {
+            return;
+        }
+        // A child callback queues root Close for publication after this app callback returns.
+        // Let the next root input deliver it and run the cancellation before checking its count.
+        let required_cancellations = match self.stage {
+            10 => 1,
+            11 => 2,
+            _ => 0,
+        };
+        if (self.stage == 9 && !self.cancelled) || self.root_cancellations < required_cancellations {
             return;
         }
         self.due = Instant::now() + Duration::from_secs(1);
