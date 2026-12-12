@@ -14,11 +14,9 @@ use std::{
 use uuid::Uuid;
 
 use super::{
-    clearance::{
-        Authority, ClearanceQuery,
-        overlay::{ObstacleId, Overlay, OverlayDecision, OverlayResults},
-    },
+    clearance::{Authority, BindingMismatch, BoardGeometry, ClearanceQuery, ObstacleId, Overlay, OverlayDecision, OverlayResults, QueryBinding},
     drc::{Report as DrcReport, Violation as DrcViolation},
+    footprint_rule_area,
     geometry::Contour,
     track::{self, Track, Via},
 };
@@ -74,8 +72,15 @@ pub struct ProposalDrcReport {
 
 impl ProposalDrcReport {
     /// True when the proposal introduces zero DRC findings beyond the captured baseline.
+    ///
+    /// Fails closed when either report is truncated past the single-page listing limit or when
+    /// any per-kind count exceeds the baseline count, so a new finding past the listed page
+    /// cannot be reported as clean.
     pub fn introduces_no_new_findings(&self) -> bool {
         self.new_violations.is_empty()
+            && self.baseline.next.is_none()
+            && self.candidate.next.is_none()
+            && self.candidate.counts.iter().all(|(kind, &count)| count <= self.baseline.counts.get(kind).copied().unwrap_or(0))
     }
 }
 
@@ -86,7 +91,11 @@ impl ProposalDrcReport {
 #[derive(Clone, Debug)]
 pub struct RoutingProposal {
     authority: Authority,
+    binding: QueryBinding,
     copper_layers: Vec<Uuid>,
+    source_object_count: usize,
+    existing_tracks: usize,
+    existing_vias: usize,
     tracks: Vec<ProposedTrack>,
     vias: Vec<ProposedVia>,
     used_ids: BTreeSet<Uuid>,
@@ -96,11 +105,26 @@ impl RoutingProposal {
     /// Start an empty routing proposal anchored to a captured [`ClearanceQuery`].
     pub fn new(query: &ClearanceQuery) -> Self {
         let mut used_ids = BTreeSet::new();
+        let mut existing_tracks = 0;
+        let mut existing_vias = 0;
         if let Some(view) = query.authority().view() {
+            existing_tracks = view.tracks().len();
+            existing_vias = view.vias().len();
             used_ids.extend(view.tracks().iter().map(|track| track.id));
             used_ids.extend(view.vias().iter().map(|via| via.id));
+            used_ids.extend(view.arc_tracks().iter().map(|arc| arc.id));
         }
-        Self { authority: query.authority().clone(), copper_layers: query.copper_layers().to_vec(), tracks: Vec::new(), vias: Vec::new(), used_ids }
+        Self {
+            authority: query.authority().clone(),
+            binding: query.binding(),
+            copper_layers: query.copper_layers().to_vec(),
+            source_object_count: query.objects().len(),
+            existing_tracks,
+            existing_vias,
+            tracks: Vec::new(),
+            vias: Vec::new(),
+            used_ids,
+        }
     }
 
     /// Snapshot authority (board target, revision, session and effective rules) captured at build.
@@ -152,7 +176,9 @@ impl RoutingProposal {
     /// Locate a source copper object index in `query` whose contour touches `at` on `layer`.
     pub fn source_index_at(query: &ClearanceQuery, layer: Uuid, at: Point) -> Option<usize> {
         let probe = Contour::capsule(at, at, 1.0);
-        query.objects().iter().position(|object| object.layers.contains(&layer) && object.contour.touches(&probe))
+        let mut ids = query.candidates_within(&probe, &[layer], 1.0).ok()?;
+        ids.sort_unstable();
+        ids.into_iter().find(|&index| !query.objects()[index].mechanical && query.objects()[index].contour.touches(&probe))
     }
 
     /// Add one validated track segment to this proposal without editing the session.
@@ -160,6 +186,12 @@ impl RoutingProposal {
         track.validate().map_err(CommandError::InvalidParams)?;
         if !self.copper_layers.contains(&track.layer) {
             return Err(CommandError::InvalidParams("proposed track layer is not a copper layer in the captured board setup".into()));
+        }
+        if self.existing_tracks + self.tracks.len() >= track::MAX_TRACKS {
+            return Err(CommandError::InvalidParams(format!("a board can hold at most {} track segments", track::MAX_TRACKS)));
+        }
+        if intended_from.is_some_and(|index| index >= self.source_object_count) {
+            return Err(CommandError::NotFound("unknown source copper object".into()));
         }
         if self.used_ids.contains(&track.id) {
             return Err(CommandError::InvalidParams("proposed track identity duplicates an existing or proposed object".into()));
@@ -175,6 +207,17 @@ impl RoutingProposal {
         if self.copper_layers.len() < 2 {
             return Err(CommandError::InvalidParams("proposed via requires at least two copper layers".into()));
         }
+        if self.existing_vias + self.vias.len() >= track::MAX_VIAS {
+            return Err(CommandError::InvalidParams(format!("a board can hold at most {} vias", track::MAX_VIAS)));
+        }
+        if intended_from.is_some_and(|index| index >= self.source_object_count) {
+            return Err(CommandError::NotFound("unknown source copper object".into()));
+        }
+        if let Some(address) = via.net_assignment
+            && self.authority.snapshot().via_net_state(address) != "active"
+        {
+            return Err(CommandError::InvalidParams("proposed via net assignment must target an active net".into()));
+        }
         if self.used_ids.contains(&via.id) {
             return Err(CommandError::InvalidParams("proposed via identity duplicates an existing or proposed object".into()));
         }
@@ -185,8 +228,13 @@ impl RoutingProposal {
 
     /// Materialize this proposal onto a disposable [`Overlay`] sharing `query`'s spatial index.
     pub fn populate_overlay<'a>(&self, query: &'a ClearanceQuery) -> Result<Overlay<'a>, CommandError> {
-        if !Arc::ptr_eq(self.authority.snapshot(), query.authority().snapshot()) || self.authority.target() != query.authority().target() {
-            return Err(CommandError::StaleRevision { current: query.authority().revision() });
+        if let Err(mismatch) = self.binding.check(query) {
+            return Err(match mismatch {
+                BindingMismatch::Rules => CommandError::InvalidParams("proposal was built under different board rules or clearance".into()),
+                BindingMismatch::Target | BindingMismatch::Revision | BindingMismatch::Snapshot => {
+                    CommandError::StaleRevision { current: query.authority().revision() }
+                }
+            });
         }
         let mut overlay = query.overlay();
         for entry in &self.tracks {
@@ -242,10 +290,20 @@ impl RoutingProposal {
                 added_ids.insert(entry.via.id);
                 board.vias.push(entry.via.clone());
             }
-            track::validate(&candidate, &mut board.tracks, &mut board.vias).map_err(CommandError::InvalidParams)?;
+            track::validate(self.authority.snapshot(), &mut board.tracks, &mut board.vias).map_err(CommandError::InvalidParams)?;
         }
-        if let Some((a, b)) = track::short_for_copper_edit(&candidate, &added_ids, &BTreeSet::new()).map_err(CommandError::Unavailable)? {
-            return Err(CommandError::CopperCollision { blockers: BTreeSet::from([format!("would join nets {a} and {b}")]) });
+        if !added_ids.is_empty() {
+            let view = candidate
+                .board_view(self.authority.target())
+                .ok_or_else(|| CommandError::NotFound("captured board is no longer available".into()))?;
+            footprint_rule_area::refuse_added_copper(view, &added_ids)?;
+            if let Some(join) = track::short_for_copper_edit(&candidate, &added_ids, &BTreeSet::new()).map_err(CommandError::Unavailable)? {
+                return Err(join.refuse(|a, b| format!("Routing proposal would connect nets {a} and {b}."), &Default::default()));
+            }
+            if track::has_placed_net_ties(&candidate) {
+                let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
+                track::validate_tie_contacts(self.authority.snapshot(), self.authority.target(), &geometry, &added_ids, &BTreeSet::new())?;
+            }
         }
         Ok(candidate)
     }

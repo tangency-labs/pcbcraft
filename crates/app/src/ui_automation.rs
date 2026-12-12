@@ -5,12 +5,16 @@ use std::{
 };
 
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
-use pcbcraft_chrome::automation::Target;
+use pcbcraft_chrome::automation::{Folded, Target};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{PcbApp, ViewId, editor_layout::HostId, editor_windows::viewport};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod detached;
+#[cfg(not(target_arch = "wasm32"))]
+mod screenshot;
 #[cfg(test)]
 mod tests;
 mod window;
@@ -59,8 +63,12 @@ struct Snapshot {
     rect: Rect,
     focused: bool,
     modifiers: Modifiers,
+    /// A pointer button was held when this window last painted.
+    pointer_down: bool,
     scale: f32,
     targets: Vec<Target>,
+    /// Named controls folded into a menu, each with the visible control that reveals it.
+    folded: Vec<Folded>,
     authority: Authority,
     canvases: Vec<Canvas>,
     /// Popup, menu, window and tooltip areas painted over the editor background.
@@ -98,6 +106,17 @@ struct Job {
     restore: Modifiers,
     guards: Vec<(String, Pos2)>,
     coordinates: Option<CoordinateGuard>,
+    /// A named click on a folded control, waiting for the paint that shows its menu row.
+    reveal: Option<Reveal>,
+}
+
+/// A click whose target is folded into a collapsed ribbon group or the » menu. The host is
+/// asked to open the menu holding it; the click's frames are built once a paint shows it.
+#[derive(Debug)]
+struct Reveal {
+    handle: String,
+    button: PointerButton,
+    keys: Modifiers,
 }
 
 /// At most one bounded input operation and one completion record per editor session.
@@ -108,6 +127,9 @@ pub(super) struct Automation {
     next_ticket: u64,
     next_layout: u64,
     job: Option<Job>,
+    /// The window whose pending menu reveal belonged to a job that ended before the menu
+    /// consumed it; the next input or command pass withdraws it.
+    withdrawn: Option<HostId>,
     last: Value,
     release: Option<(HostId, Option<PointerButton>, Modifiers)>,
     /// The framework retains raw input over logic-only callbacks. Remove this exact owned
@@ -117,6 +139,9 @@ pub(super) struct Automation {
     /// a gesture before the same pass can recreate it from its pending button press.
     cancel_after_paint: Option<&'static str>,
     resizes: BTreeMap<HostId, window::Resize>,
+    /// `ui.screenshot` requests waiting for, or holding, their window's frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    shots: screenshot::Shots,
 }
 
 #[derive(Deserialize)]
@@ -246,7 +271,10 @@ impl Snapshot {
             Point::Position(p) => egui::pos2(p.x, p.y),
             Point::Named(name) => {
                 let mut matches = self.targets.iter().filter(|target| target.name == name.handle);
-                let target = matches.next().ok_or_else(|| format!("No visible UI handle `{}` in this window", name.handle))?;
+                let target = matches.next().ok_or_else(|| match self.folded.iter().find(|folded| folded.name == name.handle) {
+                    Some(folded) => format!("UI handle `{}` is folded; open `{}` or ui.click it to reveal and click it", name.handle, folded.reveal),
+                    None => format!("No visible UI handle `{}` in this window", name.handle),
+                })?;
                 if matches.next().is_some() {
                     return Err(format!("UI handle `{}` is ambiguous", name.handle));
                 }
@@ -286,6 +314,9 @@ impl Automation {
     fn cancel(&mut self, reason: &str) {
         self.cancel_after_paint = None;
         if let Some(job) = self.job.take() {
+            if job.reveal.is_some() {
+                self.withdrawn = Some(job.host);
+            }
             self.release = Some((job.host, job.held.map(|(button, _)| button), job.restore));
             self.last = json!({"ticket":job.ticket,"state":"cancelled","reason":reason});
         }
@@ -317,9 +348,14 @@ impl PcbApp {
 
     /// The camera that paints `view`: its own for schematic and PCB panes, or its definition
     /// presentation's. Library browsing panes and unavailable-document placeholders, which keep
-    /// their last camera, have no model canvas.
+    /// their last camera, have no model canvas. Neither do 3D render and manufacturing panes:
+    /// they draw with cameras of their own and never paint the 2D one, so a screenshot or model
+    /// point addressed to them is refused at once instead of waiting for a paint (#815).
     fn automation_camera(&self, view: ViewId) -> Option<&crate::canvas_camera::Camera> {
-        let pane = self.views.view(view).filter(|pane| pane.library.is_none() && !pane.unavailable())?;
+        let pane = self
+            .views
+            .view(view)
+            .filter(|pane| pane.library.is_none() && pane.render.is_none() && pane.manufacturing.is_none() && !pane.unavailable())?;
         match pane.definition {
             Some(definition) => self.library_editors.view_camera(definition, view),
             None => Some(&pane.camera),
@@ -389,6 +425,10 @@ impl PcbApp {
         if pane.unavailable() {
             return Err("The addressed view's document is unavailable, so it has no model canvas".into());
         }
+        // These panes never paint a 2D canvas, so waiting for one would never succeed (#815).
+        if pane.render.is_some() || pane.manufacturing.is_some() {
+            return Err("The addressed view is a 3D render or Manufacturing pane, which has no model canvas".into());
+        }
         let (&host, _) =
             self.views.hosts.iter().find(|(_, host)| host.layout.visible_views().contains(&view)).ok_or("The addressed view is not visible")?;
         if self.home && host == self.views.main {
@@ -417,8 +457,9 @@ impl PcbApp {
 
     /// Snapshot each native host separately after its accepted UI pass, including definition views.
     /// Logical coordinates belong to this window; another window can publish identical names.
-    /// Retire injected button ownership only after its release frame has been accepted.
-    pub(super) fn automation_painted(&mut self, ctx: &egui::Context) {
+    /// Retire injected button ownership only after its release frame has been accepted. Queued
+    /// screenshots of this window that have settled ask it for this pass's frame.
+    pub(super) fn automation_painted(&mut self, ctx: &egui::Context, painted_dialog: std::mem::Discriminant<crate::Dialog>) {
         if !self.automation.observing || ctx.will_discard() {
             return;
         }
@@ -440,7 +481,13 @@ impl PcbApp {
             self.automation.release = None;
         }
         let Some(authority) = self.automation_authority(host) else { return };
+        // Targets and overlays on this pass were painted under `painted_dialog`. If a dialog
+        // opened, closed, or switched mid-frame, keep the painted discriminant on the snapshot
+        // so `automation_current` treats it as stale until the settling pass paints.
+        let mut snapshot_authority = authority.clone();
+        snapshot_authority.dialog = painted_dialog;
         let targets = pcbcraft_chrome::automation::targets(ctx);
+        let folded = pcbcraft_chrome::automation::folded(ctx, &targets);
         let rect = ctx.content_rect();
         let canvases = self.automation_canvases(host);
         let overlays: Vec<Rect> = ctx.memory(|memory| {
@@ -451,10 +498,14 @@ impl PcbApp {
                 .collect()
         });
         let window = self.automation_measure(ctx, host);
-        let changed =
-            self.automation.snapshots.get(&host).is_none_or(|s| {
-                s.rect != rect || s.targets != targets || s.authority != authority || s.canvases != canvases || s.overlays != overlays
-            });
+        let changed = self.automation.snapshots.get(&host).is_none_or(|s| {
+            s.rect != rect
+                || s.targets != targets
+                || s.folded != folded
+                || s.authority != snapshot_authority
+                || s.canvases != canvases
+                || s.overlays != overlays
+        });
         if changed {
             self.automation.next_layout = self.automation.next_layout.saturating_add(1);
         }
@@ -466,14 +517,22 @@ impl PcbApp {
                 rect,
                 focused: ctx.input(|i| i.focused),
                 modifiers: ctx.input(|i| i.modifiers),
+                pointer_down: ctx.input(|i| i.pointer.any_down()),
                 scale: ctx.pixels_per_point(),
                 targets,
-                authority: authority.clone(),
+                folded,
+                authority: snapshot_authority,
                 canvases,
                 overlays,
                 window,
             },
         );
+        if painted_dialog != authority.dialog {
+            self.repaint_editors(ctx);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.automation_issue_screenshots(ctx, host);
+        self.automation_revealed(ctx, host);
         if let Some(job) = &mut self.automation.job
             && job.host == host
             && job.issued
@@ -495,12 +554,50 @@ impl PcbApp {
             } else {
                 ctx.request_repaint_after(Duration::from_millis(16));
             }
+        } else if self.automation.job.as_ref().is_some_and(|job| job.host == host && job.frames.front().is_some_and(|events| presses(events))) {
+            // A button frame held back for this settling paint is checked against it on the next pass.
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
         self.automation.snapshots.retain(|host, _| self.views.hosts.contains_key(host));
+        // A closed window cannot receive its off-window release; its gestures were already cancelled.
+        if self.automation.release.is_some_and(|(host, _, _)| !self.views.hosts.contains_key(&host)) {
+            self.automation.release = None;
+        }
+    }
+
+    /// Turn a pending folded click into ordinary click frames once this host's latest paint shows
+    /// its target (the menu that holds it is open), so the click then proceeds, and is guarded,
+    /// like any named click. A target that appears disabled or ambiguous cancels the job; one
+    /// that has not appeared yet is waited for, within the job's deadline.
+    fn automation_revealed(&mut self, ctx: &egui::Context, host: HostId) {
+        let Some(job) = self.automation.job.as_mut().filter(|job| job.host == host && !job.issued) else { return };
+        let Some(reveal) = &job.reveal else { return };
+        let Some(snapshot) = self.automation.snapshots.get(&host) else { return };
+        let failure = match snapshot.point(Point::Named(Named { handle: reveal.handle.clone() })) {
+            Ok(pos) => {
+                let press = |pressed| Event::PointerButton { pos, button: reveal.button, pressed, modifiers: reveal.keys };
+                let mut frames = VecDeque::from([vec![Event::PointerMoved(pos)], vec![press(true), press(false)]]);
+                if reveal.keys != job.restore {
+                    frames.push_back(vec![Event::ModifiersChanged(job.restore)]);
+                }
+                job.guards = vec![(reveal.handle.clone(), pos)];
+                job.frames = frames;
+                job.reveal = None;
+                None
+            }
+            Err(error) if snapshot.targets.iter().any(|target| target.name == reveal.handle) => Some(error),
+            Err(_) => None,
+        };
+        ctx.request_repaint_after(Duration::from_millis(16));
+        if let Some(error) = failure {
+            self.automation_stop(&error);
+        }
     }
 
     /// Dispatch live-only UI commands. Querying opts into target collection on subsequent paints.
     /// Input acknowledges queue acceptance; ui.inspect reports actual accepted-frame completion.
+    /// `ui.screenshot` answers `pending` with a `screenshot` token: the live host holds the
+    /// request and answers it with the picture, or why there is none, from `automation_screenshots`.
     pub(super) fn automation_command(&mut self, ctx: &egui::Context, id: &str, params: &Value) -> Result<Value, String> {
         self.automation.observing = true;
         if matches!(id, "ui.inspect" | "ui.cancel") {
@@ -509,6 +606,7 @@ impl PcbApp {
             }
             if id == "ui.cancel" {
                 self.automation_cancel("Cancelled by client");
+                self.automation_withdraw(ctx);
             }
             self.repaint_editors(ctx);
             return Ok(
@@ -520,6 +618,12 @@ impl PcbApp {
         }
         if matches!(id, "ui.window" | "ui.resize") {
             return self.automation_window(ctx, id, params);
+        }
+        if id == "ui.screenshot" {
+            #[cfg(not(target_arch = "wasm32"))]
+            return self.automation_screenshot(ctx, params);
+            #[cfg(target_arch = "wasm32")]
+            return Err("ui.screenshot needs the desktop editor".into());
         }
         if matches!(id, "ui.handles" | "ui.at") {
             let allowed: &[&str] = if id == "ui.at" { &["window", "handle"] } else { &["window", "prefix"] };
@@ -552,13 +656,21 @@ impl PcbApp {
                 "x":t.rect.center().x,"y":t.rect.center().y,"rect":[t.rect.min.x,t.rect.min.y,t.rect.width(),t.rect.height()]})
                 })
                 .collect::<Vec<_>>();
-            return Ok(json!({"schema":SCHEMA,"window":host.0,"layout":snapshot.layout,"focused":snapshot.focused,"handles":targets}));
+            let folded = snapshot
+                .folded
+                .iter()
+                .filter(|f| f.name.starts_with(&query.prefix))
+                .map(|f| json!({"name":f.name,"enabled":f.enabled,"reveal":f.reveal}))
+                .collect::<Vec<_>>();
+            return Ok(
+                json!({"schema":SCHEMA,"window":host.0,"layout":snapshot.layout,"focused":snapshot.focused,"handles":targets,"folded":folded}),
+            );
         }
         let name = id.strip_prefix("ui.").ok_or("Unknown UI command")?;
         let mut object = params.as_object().ok_or("UI input takes an object")?.clone();
         let host = HostId(object.remove("window").and_then(|v| v.as_u64()).ok_or("UI input needs an integer window ID")?);
-        if host != HostId::ROOT {
-            return Err("UI input currently supports the original native window (window 0), including split panes; detached windows support named lookup only".into());
+        if host != HostId::ROOT && ctx.embed_viewports() {
+            return Err("Detached editors are embedded in the main window on this platform; send input to window 0".into());
         }
         let layout = object.remove("layout").map(|v| v.as_u64().ok_or("layout must be an integer")).transpose()?;
         if object.contains_key("action") {
@@ -569,21 +681,45 @@ impl PcbApp {
         if self.automation.job.is_some() || self.automation.release.is_some() {
             return Err("UI input is busy; wait for ui.inspect or cancel the pending operation".into());
         }
-        let snapshot = self.automation.snapshots.get(&host).ok_or("UI geometry is unavailable; call ui.handles and wait for a paint")?;
         if !self.views.hosts.contains_key(&host) {
             return Err("Unknown editor window".into());
         }
+        let snapshot = self.automation.snapshots.get(&host).ok_or("UI geometry is unavailable; call ui.handles and wait for a paint")?;
         if !self.automation_current(host, snapshot) || layout.is_some_and(|layout| layout != snapshot.layout) {
             return Err("UI geometry is stale; inspect handles again".into());
         }
         if !snapshot.focused {
             return Err("Focus the addressed editor window before sending UI input".into());
         }
-        if ctx.input(|input| input.pointer.any_down()) {
+        if snapshot.pointer_down || ctx.input(|input| input.pointer.any_down()) {
             return Err("Release held pointer buttons before sending UI input".into());
         }
         if self.files.busy() {
             return Err("Wait for the current file operation before sending UI input".into());
+        }
+        if let Some(reveal) = action.folded_click(snapshot)? {
+            self.automation.next_ticket = self.automation.next_ticket.checked_add(1).ok_or("UI ticket limit reached")?;
+            let ticket = self.automation.next_ticket;
+            pcbcraft_chrome::automation::request_reveal(ctx, viewport(host), &reveal.handle);
+            self.automation.job = Some(Job {
+                ticket,
+                host,
+                owner: None,
+                authority: snapshot.authority.clone(),
+                deadline: Instant::now() + Duration::from_secs(5),
+                frames: VecDeque::new(),
+                modifiers: reveal.keys,
+                issued: false,
+                held: None,
+                rect: snapshot.rect,
+                scale: snapshot.scale,
+                restore: snapshot.modifiers,
+                guards: Vec::new(),
+                coordinates: None,
+                reveal: Some(reveal),
+            });
+            ctx.request_repaint_of(viewport(host));
+            return Ok(json!({"schema":SCHEMA,"ticket":ticket,"state":"queued"}));
         }
         let guards = action.guards(snapshot)?;
         let coordinates =
@@ -606,6 +742,7 @@ impl PcbApp {
             restore: snapshot.modifiers,
             guards,
             coordinates,
+            reveal: None,
         });
         ctx.request_repaint_of(viewport(host));
         Ok(json!({"schema":SCHEMA,"ticket":ticket,"state":"queued"}))
@@ -613,6 +750,7 @@ impl PcbApp {
 
     /// Inject one bounded frame before egui processes input. Keep it across logic-only callbacks;
     /// only an accepted host paint advances the queue. Physical input always takes precedence.
+    /// This is eframe's hook for window 0; detached windows use the plugin in `detached`.
     pub(super) fn automation_input(&mut self, ctx: &egui::Context, input: &mut RawInput) {
         pcbcraft_chrome::automation::mark_synthetic_input(ctx, false);
         if let Some((id, events, _)) = &self.automation.injected
@@ -623,101 +761,182 @@ impl PcbApp {
             }
             self.automation.injected = None;
         }
-        if let Some(job) = &self.automation.job {
-            let owner_valid = job.owner.as_ref().is_some_and(|owner| {
-                if owner.stopped.load(std::sync::atomic::Ordering::Acquire) {
-                    return false;
-                }
-                if owner.chat {
-                    self.assistant.turn_open() && self.assistant.generation() == Some(owner.generation)
-                } else {
-                    self.live_control.as_ref().is_some_and(|live| live.port() == owner.port && live.current() == owner.generation)
-                }
-            });
-            let invalid = if !owner_valid {
-                Some("Automation connection or Assistant turn ended")
-            } else if Instant::now() >= job.deadline {
-                Some("UI input timed out before completion")
-            } else if self.automation_authority(job.host).as_ref() != Some(&job.authority) {
-                Some("Project or input destination changed")
-            } else if self.files.busy() {
-                Some("A file operation owns the editor")
-            } else if input.viewport_id == viewport(job.host)
-                && (!input.focused || input.viewport().minimized == Some(true) || input.viewport().occluded == Some(true))
-            {
-                Some("Editor window lost focus or visibility")
-            } else if input.viewport_id == viewport(job.host)
-                && (input.screen_rect.is_some_and(|rect| rect != job.rect) || ctx.pixels_per_point() != job.scale)
-            {
-                Some("Window size or scale changed")
-            } else if job.frames.front().is_some_and(|events| events.iter().any(|e| matches!(e, Event::PointerButton { .. })))
-                && self.automation.snapshots.get(&job.host).is_none_or(|snapshot| {
-                    job.guards.iter().any(|(name, point)| snapshot.point(Point::Named(Named { handle: name.clone() })).ok() != Some(*point))
-                })
-            {
-                Some("Named input target moved, became disabled or was covered")
-            } else if let Some(guard) = &job.coordinates
-                && let Some(at) = job.frames.front().and_then(|events| {
-                    events.iter().find_map(|event| match event {
-                        Event::PointerButton { pos, pressed: true, .. } => Some(*pos),
-                        _ => None,
-                    })
-                })
-                && (guard.canvases != self.automation_canvases(job.host)
-                    || self.automation.snapshots.get(&job.host).is_none_or(|snapshot| guard.overlay_changed_at(snapshot, at)))
-            {
-                Some("Canvas mapping or overlay changed under a coordinate target")
-            } else if input.viewport_id == viewport(job.host) && input.events.iter().any(physical_input) {
-                Some("Physical input interrupted automation")
-            } else if input.viewport_id == viewport(job.host) && job.held.is_none() && ctx.input(|input| input.pointer.any_down()) {
-                Some("A held physical pointer button interrupted automation")
+        let checks = self.automation.job.as_ref().filter(|job| input.viewport_id == viewport(job.host)).map(|job| Checks {
+            rect: job.rect,
+            scale: job.scale,
+            held: job.held.is_some(),
+            pointer_down: ctx.input(|input| input.pointer.any_down()),
+        });
+        if let Some(reason) = self.automation_invalid().or_else(|| checks.and_then(|checks| interrupted(input, ctx.pixels_per_point(), checks))) {
+            self.automation_stop(reason);
+        }
+        self.automation_withdraw(ctx);
+        let (release, frame) = self.automation_events(input.viewport_id);
+        if release.is_empty() && frame.is_empty() {
+            return;
+        }
+        pcbcraft_chrome::automation::mark_synthetic_input(ctx, true);
+        input.events.splice(0..0, release.iter().cloned());
+        input.events.extend_from_slice(&frame);
+        self.automation_issued(ctx, input.viewport_id, release, frame);
+    }
+
+    /// Application-state reasons that end the queued job before its next frame, in any window:
+    /// a revoked connection, the deadline, a changed destination, a file job, or a moved target.
+    fn automation_invalid(&self) -> Option<&'static str> {
+        let job = self.automation.job.as_ref()?;
+        let owner_valid = job.owner.as_ref().is_some_and(|owner| {
+            if owner.stopped.load(std::sync::atomic::Ordering::Acquire) {
+                return false;
+            }
+            if owner.chat {
+                self.assistant.turn_open() && self.assistant.generation() == Some(owner.generation)
             } else {
-                None
-            };
-            if let Some(reason) = invalid {
-                let owned = self.automation.owns_pointer_gesture();
-                self.automation.cancel(reason);
-                if owned {
-                    self.views.cancel_gestures();
-                }
+                self.live_control.as_ref().is_some_and(|live| live.port() == owner.port && live.current() == owner.generation)
             }
-        }
-        if let Some((host, button, modifiers)) = self.automation.release
-            && input.viewport_id == viewport(host)
+        });
+        let press = job.frames.front().and_then(|events| {
+            events.iter().find_map(|event| match event {
+                Event::PointerButton { pos, pressed: true, .. } => Some(*pos),
+                _ => None,
+            })
+        });
+        if !owner_valid {
+            Some("Automation connection or Assistant turn ended")
+        } else if Instant::now() >= job.deadline {
+            Some("UI input timed out before completion")
+        } else if self.automation_authority(job.host).as_ref() != Some(&job.authority) {
+            Some("Project or input destination changed")
+        } else if self.files.busy() {
+            Some("A file operation owns the editor")
+        } else if job.frames.front().is_some_and(|events| presses(events))
+            && self.automation.snapshots.get(&job.host).is_none_or(|snapshot| {
+                job.guards.iter().any(|(name, point)| snapshot.point(Point::Named(Named { handle: name.clone() })).ok() != Some(*point))
+            })
         {
-            let pos = egui::pos2(-1000.0, -1000.0);
-            let mut release = vec![Event::ModifiersChanged(modifiers)];
-            if let Some(button) = button {
-                release.extend([Event::PointerMoved(pos), Event::PointerButton { pos, button, pressed: false, modifiers }, Event::PointerGone]);
-            }
-            self.automation.injected = Some((input.viewport_id, release.clone(), true));
-            pcbcraft_chrome::automation::mark_synthetic_input(ctx, true);
-            release.append(&mut input.events);
-            input.events = release;
-            ctx.request_repaint_of(viewport(host));
+            Some("Named input target moved, became disabled or was covered")
+        } else if let Some(guard) = &job.coordinates
+            && let Some(at) = press
+            && (guard.canvases != self.automation_canvases(job.host)
+                || self.automation.snapshots.get(&job.host).is_none_or(|snapshot| guard.overlay_changed_at(snapshot, at)))
+        {
+            Some("Canvas mapping or overlay changed under a coordinate target")
+        } else {
+            None
         }
-        if let Some(job) = &mut self.automation.job
-            && input.viewport_id == viewport(job.host)
+    }
+
+    /// Cancel the queued job now, ending any gesture its injected press started.
+    /// Withdraw the menu reveal of a job that ended before the menu consumed it (cancelled,
+    /// timed out, revoked or interrupted), before any later pass can open that menu.
+    fn automation_withdraw(&mut self, ctx: &egui::Context) {
+        if let Some(host) = self.automation.withdrawn.take() {
+            pcbcraft_chrome::automation::withdraw_reveal(ctx, viewport(host));
+        }
+    }
+
+    fn automation_stop(&mut self, reason: &str) {
+        let owned = self.automation.owns_pointer_gesture();
+        self.automation.cancel(reason);
+        if owned {
+            self.views.cancel_gestures();
+        }
+    }
+
+    /// The events one pass of `viewport` receives: an off-window release ahead of physical
+    /// input after a cancellation, or the queued job's next frame after it.
+    ///
+    /// A button frame needs targets painted under the job's current authority. After a pass in
+    /// which a dialog opened, closed or switched, the host's snapshot keeps the dialog it was
+    /// painted under, so the frame waits for the settling paint; the next pass then checks the
+    /// job's targets against that paint and cancels through the release path if they moved.
+    fn automation_events(&self, viewport_id: egui::ViewportId) -> (Vec<Event>, Vec<Event>) {
+        let release = match self.automation.release {
+            Some((host, button, modifiers)) if viewport_id == viewport(host) => off_window_release(button, modifiers),
+            _ => Vec::new(),
+        };
+        let mut frame = Vec::new();
+        if let Some(job) = &self.automation.job
+            && viewport_id == viewport(job.host)
             && let Some(events) = job.frames.front()
+            && (!presses(events) || self.automation.snapshots.get(&job.host).is_some_and(|snapshot| snapshot.authority == job.authority))
         {
-            let start = input.events.len();
-            input.events.push(Event::ModifiersChanged(job.modifiers));
-            input.events.extend_from_slice(events);
-            self.automation.injected = Some((input.viewport_id, input.events[start..].to_vec(), false));
-            pcbcraft_chrome::automation::mark_synthetic_input(ctx, true);
-            for event in events {
+            frame.push(Event::ModifiersChanged(job.modifiers));
+            frame.extend_from_slice(events);
+        }
+        (release, frame)
+    }
+
+    /// Record events that entered `viewport`'s pass: the accepted paint retires a release or
+    /// advances the job, and a press keeps its button owned until that paint.
+    fn automation_issued(&mut self, ctx: &egui::Context, viewport_id: egui::ViewportId, release: Vec<Event>, frame: Vec<Event>) {
+        if !release.is_empty() {
+            self.automation.injected = Some((viewport_id, release, true));
+            ctx.request_repaint_of(viewport_id);
+        }
+        if let Some(job) = self.automation.job.as_mut().filter(|_| !frame.is_empty()) {
+            for event in &frame {
                 if let Event::PointerButton { pos, button, pressed: true, .. } = event {
                     // Retain ownership across an unconsumed release; the accepted paint clears it.
                     job.held = Some((*button, *pos));
                 }
             }
             job.issued = true;
+            self.automation.injected = Some((viewport_id, frame, false));
         }
     }
 }
 
+/// Whether a queued frame presses or releases a pointer button.
+fn presses(events: &[Event]) -> bool {
+    events.iter().any(|event| matches!(event, Event::PointerButton { .. }))
+}
+
+/// The events that end an injected gesture: restore the person's modifiers and, when a
+/// button is held, release it off-window so the release cannot activate a control.
+fn off_window_release(button: Option<PointerButton>, modifiers: Modifiers) -> Vec<Event> {
+    let pos = egui::pos2(-1000.0, -1000.0);
+    let mut release = vec![Event::ModifiersChanged(modifiers)];
+    if let Some(button) = button {
+        release.extend([Event::PointerMoved(pos), Event::PointerButton { pos, button, pressed: false, modifiers }, Event::PointerGone]);
+    }
+    release
+}
+
+/// Facts about a queued job that its own window's raw input is checked against.
+#[derive(Clone, Copy, Debug)]
+struct Checks {
+    rect: Rect,
+    scale: f32,
+    held: bool,
+    /// A physical button is down in that window.
+    pointer_down: bool,
+}
+
+/// Raw-input reasons that end a queued job in its own window's pass: lost focus or
+/// visibility, a size or scale change, physical input, or a physically held button.
+fn interrupted(input: &RawInput, scale: f32, checks: Checks) -> Option<&'static str> {
+    if !input.focused || input.viewport().minimized == Some(true) || input.viewport().occluded == Some(true) {
+        Some("Editor window lost focus or visibility")
+    } else if input.screen_rect.is_some_and(|rect| rect != checks.rect) || scale != checks.scale {
+        Some("Window size or scale changed")
+    } else if input.events.iter().any(physical_input) {
+        Some("Physical input interrupted automation")
+    } else if !checks.held && checks.pointer_down {
+        Some("A held physical pointer button interrupted automation")
+    } else {
+        None
+    }
+}
+
 /// Events produced by a person cancel a queued synthetic gesture instead of mixing owners.
+/// Input-method state changes are not a person's input: the window system reports the IME
+/// opening or closing (an empty preedit) whenever a text field gains or loses focus, including
+/// focus that automation itself moved, so only composed text, a commit or a deletion counts.
 fn physical_input(event: &Event) -> bool {
+    if let Event::Ime(ime) = event {
+        return person_composed(ime);
+    }
     matches!(
         event,
         Event::PointerMoved(_)
@@ -728,12 +947,22 @@ fn physical_input(event: &Event) -> bool {
             | Event::ModifiersChanged(_)
             | Event::Text(_)
             | Event::Paste(_)
-            | Event::Ime(_)
             | Event::MouseWheel { .. }
             | Event::Touch { .. }
             | Event::Zoom(_)
             | Event::Rotate(_)
     )
+}
+
+/// Whether an IME event carries text a person composed. An empty preedit only reports that
+/// the IME opened or closed, as do the legacy enabled and disabled notices.
+#[allow(deprecated)]
+fn person_composed(ime: &egui::ImeEvent) -> bool {
+    match ime {
+        egui::ImeEvent::Preedit { text, .. } => !text.is_empty(),
+        egui::ImeEvent::Commit(_) | egui::ImeEvent::DeleteSurrounding { .. } => true,
+        egui::ImeEvent::Enabled | egui::ImeEvent::Disabled => false,
+    }
 }
 
 impl Action {
@@ -744,6 +973,24 @@ impl Action {
             Self::Drag { from, to, .. } => matches!(from, Point::Position(_)) || matches!(to, Point::Position(_)),
             _ => false,
         }
+    }
+
+    /// A named click whose target is not visible but folded into a menu: the click to queue
+    /// once that menu is revealed. Disabled folded targets are refused as visible ones are.
+    fn folded_click(&self, snapshot: &Snapshot) -> Result<Option<Reveal>, String> {
+        let Self::Click { target: Point::Named(name), button, modifiers } = self else { return Ok(None) };
+        if snapshot.targets.iter().any(|target| target.name == name.handle) {
+            return Ok(None);
+        }
+        let mut matches = snapshot.folded.iter().filter(|folded| folded.name == name.handle);
+        let Some(folded) = matches.next() else { return Ok(None) };
+        if matches.next().is_some() {
+            return Err(format!("UI handle `{}` is ambiguous", name.handle));
+        }
+        if !folded.enabled {
+            return Err(format!("UI handle `{}` is disabled", name.handle));
+        }
+        Ok(Some(Reveal { handle: name.handle.clone(), button: button.egui(), keys: modifiers.egui() }))
     }
 
     /// Preserve named destinations across hover/layout transitions before a button event.
@@ -856,6 +1103,11 @@ pub(super) fn check_command(id: &str, params: &Value) -> Result<(), pcbcraft_mcp
     Ok(())
 }
 
+/// The smallest and largest `max_side` a `ui.screenshot` request may give, in pixels.
+const SCREENSHOT_SIDES: (u32, u32) = (64, 4096);
+/// The longest side of a `ui.screenshot` picture when the request gives none, in pixels.
+const SCREENSHOT_DEFAULT_SIDE: u32 = 2048;
+
 /// Discover the live automation contract beside the existing project/window command catalog.
 pub(super) fn catalog() -> Vec<Value> {
     let point = json!({"oneOf":[{"type":"object","properties":{"handle":{"type":"string"}},"required":["handle"],"additionalProperties":false},
@@ -867,10 +1119,12 @@ pub(super) fn catalog() -> Vec<Value> {
     [
         ("inspect","Inspect queued UI input",json!({}),vec![]),
         ("cancel","Cancel queued UI input",json!({}),vec![]),
-        ("handles","List visible named controls in one window",json!({"window":{"type":"integer"},"prefix":{"type":"string"}}),vec!["window"]),
+        ("handles","List visible and folded named controls in one window",json!({"window":{"type":"integer"},"prefix":{"type":"string"}}),vec!["window"]),
         ("at","Locate one unique enabled control",json!({"window":{"type":"integer"},"handle":{"type":"string"}}),vec!["window","handle"]),
         ("window","Measure one native window",json!({"window":{"type":"integer"}}),vec!["window"]),
         ("resize","Request a native window's client size",json!({"window":{"type":"integer"},"width":{"type":"number"},"height":{"type":"number"}}),vec!["window","width","height"]),
+        ("screenshot","Capture the main window or one of its views as a PNG",json!({"window":{"type":"integer"},"view":{"type":"integer"},
+            "max_side":{"type":"integer","minimum":SCREENSHOT_SIDES.0,"maximum":SCREENSHOT_SIDES.1,"default":SCREENSHOT_DEFAULT_SIDE}}),vec!["window"]),
         ("project","Project a model point in a view to window coordinates",json!({"view":{"type":"integer"},"at":{"type":"object","properties":{"x_nm":coordinate,"y_nm":coordinate},"required":["x_nm","y_nm"],"additionalProperties":false}}),vec!["view","at"]),
         ("move","Move the pointer through ordinary UI input",json!({"target":point}),vec!["target"]),
         ("click","Click through ordinary UI input",json!({"target":point,"button":button,"modifiers":keys}),vec!["target"]),
@@ -880,7 +1134,12 @@ pub(super) fn catalog() -> Vec<Value> {
         ("scroll","Scroll at a named target or logical point",json!({"target":point,"delta_x":{"type":"number"},"delta_y":{"type":"number"},"modifiers":keys}),vec!["target","delta_x","delta_y"]),
     ].into_iter().map(|(name,title,mut properties,mut required)| {
         if matches!(name,"move"|"click"|"drag"|"key"|"text"|"scroll") { properties["window"]=json!({"type":"integer"});properties["layout"]=json!({"type":"integer"});required.push("window"); }
-        json!({"id":format!("ui.{name}"),"title":title,"summary":format!("{title}. Native live editor only. Input returns a ticket; poll ui.inspect until completed before sending more input. Coordinates are window-local logical points."),
+        let summary = if name == "screenshot" {
+            format!("{title}. Native live editor only; read-only. Window 0 only: detached editor windows are refused. Answers once the window has painted, with the PNG (longest side at most max_side pixels) and what it shows: the window rectangle in logical points, the display scale and, for a view, where model (0, 0) lies in the picture and its nm per pixel. MCP execute returns it as image content.")
+        } else {
+            format!("{title}. Native live editor only. Input returns a ticket; poll ui.inspect until completed before sending more input. Coordinates are window-local logical points.")
+        };
+        json!({"id":format!("ui.{name}"),"title":title,"summary":summary,
             "scope":"window","params":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
     }).collect()
 }

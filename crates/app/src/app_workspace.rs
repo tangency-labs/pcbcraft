@@ -6,6 +6,9 @@ use pcbcraft_engine::authoring::Kind;
 impl PcbApp {
     /// Identify the visible workspace in the bound host, including definition authoring.
     pub(super) fn workspace_key(&self) -> &'static str {
+        if self.views.active.is_simulation() {
+            return "simulate";
+        }
         if self.views.active.render.is_some() {
             return "render";
         }
@@ -44,8 +47,8 @@ impl PcbApp {
     }
 
     /// GUI and live MCP switch through this boundary. Entering an authoring workspace resumes
-    /// its last document, creating one only on first entry. Rejected navigation retains focus.
-    /// Both document kinds use the same view/window lifecycle without sharing edit histories.
+    /// its last document, creating one only on first entry. Successful navigation clears an old
+    /// library notice. Refused navigation retains the notice and focus.
     pub(super) fn enter_workspace(&mut self, ctx: &egui::Context, key: &str, placement: Placement) -> Result<(), String> {
         if !matches!(self.dialog, Dialog::None) || self.files.busy() || self.project_action_pending() {
             return Err("Finish the current project operation before switching workspaces.".into());
@@ -55,6 +58,8 @@ impl PcbApp {
             "manufacturing" => self.place_manufacturing(ctx, placement)?,
             #[cfg(not(target_arch = "wasm32"))]
             "render" => self.place_render(ctx, placement)?,
+            #[cfg(not(target_arch = "wasm32"))]
+            "simulate" => self.place_simulation(ctx, placement)?,
             "symbol_editor" | "footprint_editor" => {
                 if placement == Placement::Window && crate::IN_BROWSER {
                     return Err("Native windows are unavailable in the browser.".into());
@@ -77,6 +82,7 @@ impl PcbApp {
             }
             _ => return Err("Unknown workspace.".into()),
         }
+        self.library_editors.notice = None;
         ctx.request_repaint();
         Ok(())
     }

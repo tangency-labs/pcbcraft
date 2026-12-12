@@ -1,5 +1,7 @@
 # Parts Library workspace scope (#315)
 
+[![Parts Library with the built-in source selected, search filtered to resistor 0603, and its footprint preview.](../book/images/parts-library.png)](../book/images/parts-library.png)
+
 The implementation follows the browse and orderable-parts renders supplied by
 @travle1 in [#315](https://github.com/tangency-labs/pcbcraft/issues/315). Their
 composition is the reference; the running application's pinned Craft controls,
@@ -8,8 +10,8 @@ type, colors, spacing and interaction states define the visual treatment.
 | Region | Delivery in #315 |
 | --- | --- |
 | Shell | Fifth available workspace, shared workspace picker and ribbon, Browser, Preview, pane headers and native window actions. It opens without a project and supports mixed splits with definition editors. |
-| Sources ribbon | Add library, Refresh, Relocate, Remove and Delete, with availability derived from the selected source and platform. Existing Sources and Manage libraries actions navigate here. The old management modal is removed. |
-| Browser | Built-in and Libraries groups; source icon, name, count, read-only mark and exceptional status; four child rows: Symbols, Footprints, Generic parts and Orderable parts. Missing and failed registrations remain visible with diagnostics. |
+| Sources ribbon | Add library, Refresh, Relocate, Remove and Delete, with availability derived from the selected source and platform. A disabled source action names its reason in its tooltip. A folder that did not load cannot be deleted; Remove takes it off the list, and a remembered folder can also be relocated. Existing Sources and Manage libraries actions navigate here. The old management modal is removed. |
+| Browser | Built-in and Libraries groups, each listing its sources by shown name (case-insensitive); source icon, name, count, read-only mark and exceptional status; four child rows: Symbols, Footprints, Generic parts and Orderable parts. The Browser header menu expands or collapses all branches. Missing and failed registrations remain visible with diagnostics. |
 | Library list | Search and Type choice, selected source name/location/license, count, selectable rows, Type, Category, Packages, Orderable and revision columns. Generic parts expand to show their orderable parts and counts. Category records remain dependency metadata rather than a fifth tree row. |
 | Orderable list | Flat view of the same manufacturer records, with Manufacturer, Part number, Generic part, Package, Value, Datasheet and Rev columns. Search includes manufacturer and part number. |
 | Preview | Actual native symbol/footprint geometry or a record summary, identity and revision, license and provenance, category/units, packages and pin mappings, orderable parts/specifications, the authored description, keywords and labeled links of generic parts, available revisions and exact dependencies. Missing dependencies and quarantined conflicts remain explicit. |
@@ -17,6 +19,48 @@ type, colors, spacing and interaction states define the visual treatment.
 | Desktop lifecycle | Remember folders, reload at startup, refresh/relocate, validate and install bundles into unused folders, reject fully redundant bundles before writing, forget registrations on Remove, and confirmed system-trash deletion of writable folders with no unpublished editor changes. |
 | Browser lifecycle | One-time folder or bundle reads under native limits; remember names without disk handles or contents; reload shows Needs reopening and supplies no items until reopened. Remove forgets the entry; Delete is unavailable. |
 | Shared state | Per-pane browsing state and existing view placement/lifecycle. Live MCP can choose and inspect Library. Browsing and source changes preserve project bytes, revision, dirty state and undo history. |
+
+### How to import a 3D model
+
+1. Open **Parts Library** and make sure a writable folder library is listed
+   (**New › Library** creates one). Without one, the tool is disabled.
+2. Click **New › 3D model** ("Import 3D model…") and pick a `.step` or `.stp`
+   file of at most 64 MiB.
+3. In **Import 3D model**, choose the **Library**, check the **Name** (it starts
+   as the file name), enter the **License**, choose **Redistribution**
+   (Allowed, Not allowed or Unknown; there is no default) and say where the file
+   came from in **Source**. Only the file name is recorded, never its folder.
+4. Click **Import**. The file is read and checked off the editor loop; the
+   library notice says "Saved <name> to the library." or why it was refused.
+   A refusal before the read starts stays in the form.
+5. The model is listed in the library with the type **3D model**, under the
+   library's **3D models** branch in the Browser, and with **Type › 3D model**.
+
+If a picked filename contains non-UTF-8 bytes, the form shows escaped bytes
+(such as `\xff`) and asks you to rename the file and pick it again on Import.
+
+Selecting a saved model on desktop displays its geometry in **Preview**, fitted
+to the pane. Drag with the left button to orbit, drag with the middle button to
+pan, and use the wheel or **− / +** to zoom. **Fit** frames the model again.
+Each pane keeps its own camera. The selected revision, license and provenance
+remain available alongside the preview.
+
+![Saved STEP box in the desktop Parts Library Preview.](../book/images/parts-library-step-preview.png)
+
+The preview reads the library's saved asset, verifies its recorded size and hash,
+and applies its source-frame correction. Moving the original import file does
+not break it. Missing, changed or unsupported geometry shows a reason in Preview;
+metadata and library navigation remain available. **Retry** reloads the selected
+asset after it has been restored. Geometry loads off the editor loop, with one
+load running at a time; obsolete selections cannot replace the current picture.
+Browser builds show a desktop-renderer notice instead of a STEP viewport.
+
+Package bindings are authored by the part model control described in the
+[3D model records contract](../design/3d-model-records.md#delivery-order).
+This library preview does not yet render placed component models in the board
+3D view or implement project Link/Embed asset resolution.
+The form runs the same `app.library_import_model` command an agent uses; see
+[importing a 3D model](native-library-sources.md#importing-a-3d-model).
 
 The mockups also illustrate later work. New library, New symbol, New footprint,
 New generic part, Edit, Edit copy and the part form belong to #308/#309. Category/Package/Manufacturer/Value filtering and Compare to
@@ -75,11 +119,9 @@ never a library record or project document. The pinned kit's workspace card supp
 Free positioning, independent height and full-host expansion are composed in the
 existing shared `Panel` adapter using the kit's accessible sash controls.
 
-An interactive 3D view is a later extension of this Preview host, contingent on
-[#86](https://github.com/tangency-labs/pcbcraft/issues/86)'s model records,
-package bindings and renderer. That future view should retain the same source
-and revision ownership while using its own 3D camera. The current work renders
-native 2D symbol and footprint geometry only.
+Desktop Preview renders saved STEP models with a separate 3D camera, alongside
+the existing 2D symbol and footprint previews. Placed-component rendering in
+the board 3D view remains tracked by [#86](https://github.com/tangency-labs/pcbcraft/issues/86).
 
 
 Live clients use `app.library_browse` with `preview: "symbol"` or `"footprint"`
@@ -133,7 +175,13 @@ supports ordering and close protection. Selecting a draft returns compact hosts
 to Items; Browse and source-tree navigation retain the open session document.
 The part form keeps its primary Publish action in a fixed footer outside the
 scrolling fields. A single footprint needs no package selector; package naming
-and the reserved model slot are in Package details.
+and the package's 3D model are in Package details. **Browse…** on the 3D model
+row chooses an exact [model record](../design/3d-model-records.md), **No body**
+marks a package that has no body on purpose, and **Clear** leaves it unbound.
+A bound model shows its alignment: offsets in millimetres and rotations in
+degrees, which stay pending until **Apply alignment**, like supply ranges.
+Pending alignment stays with its package while another package is shown, and
+is dropped only when that package is removed or loses its model.
 
 The docked Preview width is limited by the available workspace rather than a
 fixed 640-point cap. Its sash leaves at least 360 logical points for Items and
@@ -143,7 +191,11 @@ preferred width from 240 through 65535 logical points, clamped to the current
 viewport during rendering. Browser width and project contents are unaffected.
 
 **Item › Delete part** removes the selected generic/orderable identity's revisions
-from a writable external folder, after review and dependency checks. **Delete
+from a writable external folder, after review and dependency checks.
+**Item › Delete symbol** does the same for a selected symbol, and **Item › Delete
+footprint** for a selected footprint; parts in loaded libraries that use the
+symbol, or have a package using the footprint, block removal (#707). When a
+delete tool is disabled, its tooltip names the reason. **Delete
 library** remains a separate source action. See the [source guide](native-library-sources.md)
 for trash recovery and platform limits.
 

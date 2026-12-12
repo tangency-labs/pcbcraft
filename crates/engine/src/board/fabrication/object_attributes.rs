@@ -1,6 +1,6 @@
 //! Copper object metadata. Net identity comes from board intent; names are only presentation.
 
-use super::BoardView;
+use super::{BoardView, field};
 use crate::{
     Project,
     board::{
@@ -9,10 +9,7 @@ use crate::{
         via_nets::{Memberships, node_membership},
     },
 };
-use std::{
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    fmt::Write as _,
-};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use uuid::Uuid;
 
 /// Attributes captured by a single pad, track or via's drawing operations.
@@ -63,18 +60,6 @@ impl Object<'_> {
     }
 }
 
-/// Escape Gerber delimiters, the escape character and line/control characters without
-/// losing the original text (Ucamco Gerber 2026.05 §§3.4.3–4).
-fn field(text: &mut String, value: &str) {
-    for c in value.chars() {
-        if matches!(c, ',' | '%' | '*' | '\\') || c.is_control() {
-            let _ = write!(text, "\\u{:04X}", u32::from(c));
-        } else {
-            text.push(c);
-        }
-    }
-}
-
 #[derive(Clone, Copy, Default)]
 enum Intent {
     #[default]
@@ -96,9 +81,12 @@ impl Intent {
 }
 
 /// Export-local island intent. Keep one name per intended net, not a name or a set per member.
+#[derive(Default)]
 pub(super) struct RoutedNets {
     objects: BTreeMap<Uuid, Intent>,
     pads: BTreeMap<String, BTreeMap<String, usize>>,
+    /// Each zone's persistent net mapped to the same intended membership as its pads.
+    zones: BTreeMap<Uuid, usize>,
     names: BTreeMap<usize, String>,
 }
 
@@ -164,13 +152,16 @@ impl RoutedNets {
         let lands = lands(view);
         let project = view.project();
         let mut memberships = project.board_intent_memberships();
-        let mut intrinsic = node_membership(project, &lands, tracks.len(), vias, &memberships);
+        let mut intrinsic = node_membership(project, &lands, tracks, vias, &memberships);
         if project.board.baseline.is_none() {
             add_unaccepted_pad_groups(project, &lands, &mut intrinsic, &mut memberships);
         }
         let land_count = lands.len();
         let mut names = BTreeMap::new();
-        let objects = if tracks.is_empty() && vias.is_empty() {
+        let objects = if tracks.is_empty() && vias.is_empty() || !view.arc_tracks().is_empty() {
+            // RoutedNets' fabrication traversal still uses straight-only IslandBuilder roots;
+            // fail closed and omit .N on every routed object rather than asserting incomplete
+            // or shorted net membership.
             BTreeMap::new()
         } else {
             let roots = IslandBuilder::new(&lands, tracks, vias).fabrication_roots();
@@ -200,7 +191,24 @@ impl RoutedNets {
         for id in intrinsic.into_iter().flatten() {
             names.entry(id).or_insert_with(|| memberships.names.get(&id).filter(|name| !name.is_empty()).cloned().unwrap_or_else(|| "Net".into()));
         }
-        Self { objects, pads, names: distinct_names(names) }
+        let mut zones = BTreeMap::new();
+        if !view.zones().is_empty() {
+            // A zone names a persistent net. Resolve it to the membership its pads use, so a
+            // pour and the pads it connects carry one Gerber net name.
+            let accepted = project.accepted_net_memberships();
+            for zone in view.zones() {
+                let Some(&id) = accepted.ids.get(&zone.net) else { continue };
+                names.entry(id).or_insert_with(|| accepted.names.get(&id).filter(|name| !name.is_empty()).cloned().unwrap_or_else(|| "Net".into()));
+                zones.insert(zone.net, id);
+            }
+        }
+        Self { objects, pads, zones, names: distinct_names(names) }
+    }
+
+    /// Attributes of a pour of the zone net `net`. A net without a current membership gets no
+    /// .N, like unresolved routed copper, rather than a guessed name.
+    pub(super) fn zone(&self, net: Uuid) -> Object<'_> {
+        Object { net: self.zones.get(&net).and_then(|id| self.names.get(id)).map(String::as_str), component: None }
     }
 
     /// Resolve pad intent independently of physical contacts, including on a board without routes.

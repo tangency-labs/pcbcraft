@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::{
-    ADD_DRAWING, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR,
+    ADD_DRAWING, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, SET_COPPER_LOCKED,
     board::{
         assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT},
         definition,
@@ -11,6 +11,7 @@ use crate::{
         update::INITIALIZE_BASELINE,
     },
     fresh_id,
+    persistence::{decode_documents, encode_documents},
 };
 use serde_json::json;
 
@@ -29,6 +30,12 @@ struct BoardFixture {
 /// Build a synthetic two-footprint board with a closed outline and one connected two-pad net
 /// strictly through shared engine commands.
 fn routing_fixture() -> BoardFixture {
+    build_routing_fixture(false)
+}
+
+/// Build a synthetic two-footprint board with a closed outline and one or two connected two-pad
+/// nets strictly through shared engine commands.
+fn build_routing_fixture(connect_second_net: bool) -> BoardFixture {
     let mut session = Session::default();
     session.apply("project.new", &json!({"name":"Proposal fixture","create_board":true})).unwrap();
     for index in 0..2 {
@@ -72,6 +79,18 @@ fn routing_fixture() -> BoardFixture {
             }),
         )
         .unwrap();
+    if connect_second_net {
+        session
+            .apply(
+                CONNECT_PINS,
+                &json!({
+                    "from": {"symbol": symbols[0].0, "terminal": "2"},
+                    "to": {"symbol": symbols[1].0, "terminal": "2"},
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+    }
     session
         .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
         .unwrap();
@@ -143,6 +162,8 @@ fn build_five_track_proposal(fixture: &BoardFixture, query: &ClearanceQuery) -> 
                     id: fresh_id().unwrap(),
                     net_assignment: None,
                     locked: false,
+                    stitch_group: None,
+                    protection: None,
                     at,
                     diameter_nm: DEFAULT_VIA_DIAMETER_NM,
                     drill_nm: DEFAULT_VIA_DRILL_NM,
@@ -208,6 +229,114 @@ fn proposal_of_five_tracks_renders_in_overlay_passes_drc_and_applies_as_one_undo
     fixture.session.apply("edit.redo", &json!({})).unwrap();
     assert_eq!(fixture.session.project().unwrap().board.tracks, applied_tracks);
     assert_eq!(fixture.session.project().unwrap().board.vias, applied_vias);
+
+    // Save and reopen preserves the accepted result identically, and invalidates old authority.
+    let saved = encode_documents(fixture.session.snapshot().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(reopened.project().unwrap().board.tracks, applied_tracks);
+    assert_eq!(reopened.project().unwrap().board.vias, applied_vias);
+    assert_eq!(encode_documents(reopened.snapshot().unwrap()).unwrap(), saved);
+    assert!(!proposal.is_current(&reopened));
+    assert_eq!(reopened.apply_routing_proposal(&proposal), Err(CommandError::StaleRevision { current: reopened.revision() }));
+}
+
+/// Preserving locked copper and rejecting net shorts across retries without partial edits.
+#[test]
+fn apply_preserves_locked_routes_and_refuses_net_shorts_without_partial_edits() {
+    let mut fixture = build_routing_fixture(true);
+    // Add and lock an existing protected track stub from pad_a_other (net 2).
+    let locked_end = Point { x_nm: fixture.pad_a_other.x_nm, y_nm: -4_000_000 };
+    fixture
+        .session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "board": fixture.board,
+                "layer": fixture.front,
+                "width_nm": DEFAULT_WIDTH_NM,
+                "points": [fixture.pad_a_other, locked_end],
+                "expected_revision": fixture.session.revision(),
+            }),
+        )
+        .unwrap();
+    let locked_id = fixture.session.project().unwrap().board.tracks[0].id;
+    fixture
+        .session
+        .apply(
+            SET_COPPER_LOCKED,
+            &json!({
+                "board": fixture.board,
+                "tracks": [locked_id],
+                "locked": true,
+                "expected_revision": fixture.session.revision(),
+            }),
+        )
+        .unwrap();
+    let locked_track = fixture.session.project().unwrap().board.tracks[0].clone();
+    assert!(locked_track.locked);
+
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let before_rev = fixture.session.revision();
+    let before_bytes = encode_documents(fixture.session.snapshot().unwrap()).unwrap();
+
+    // Failed attempt: a proposal that shorts net 1 (pad_a) to net 2 (pad_a_other) is refused
+    // with zero live edits, leaving the board, revision, and locked track intact.
+    let mut shorting = RoutingProposal::new(&query);
+    shorting
+        .add_track(
+            Track {
+                id: fresh_id().unwrap(),
+                locked: false,
+                layer: fixture.front,
+                width_nm: DEFAULT_WIDTH_NM,
+                start: fixture.pad_a,
+                end: fixture.pad_a_other,
+            },
+            RoutingProposal::source_index_at(&query, fixture.front, fixture.pad_a),
+            Some(fixture.net_name.clone()),
+        )
+        .unwrap();
+    let err = fixture.session.apply_routing_proposal(&shorting).unwrap_err();
+    assert!(matches!(err, CommandError::JoinsNets { .. }), "expected JoinsNets refusal, got {err:?}");
+    assert_eq!(fixture.session.revision(), before_rev);
+    assert_eq!(encode_documents(fixture.session.snapshot().unwrap()).unwrap(), before_bytes);
+
+    // Retry with a clean proposal: succeeds in one undo step and preserves the locked track.
+    let clean = build_five_track_proposal(&fixture, &query);
+    assert_eq!(fixture.session.apply_routing_proposal(&clean).unwrap(), before_rev + 1);
+    let tracks = &fixture.session.project().unwrap().board.tracks;
+    assert_eq!(tracks.len(), 6);
+    assert!(tracks.contains(&locked_track), "locked track must be preserved identically");
+}
+
+/// Out-of-range source indices and mismatched overlay query rules are refused cleanly.
+#[test]
+fn proposal_refuses_invalid_source_index_and_mismatched_query_rules() {
+    let fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let different_rules = fixture.session.clearance_query(target, 300_000).unwrap();
+
+    let mut proposal = RoutingProposal::new(&query);
+    let bad_index = proposal.add_track(
+        Track {
+            id: fresh_id().unwrap(),
+            locked: false,
+            layer: fixture.front,
+            width_nm: DEFAULT_WIDTH_NM,
+            start: fixture.pad_a,
+            end: Point { x_nm: fixture.pad_a.x_nm, y_nm: 2_000_000 },
+        },
+        Some(usize::MAX),
+        None,
+    );
+    assert!(matches!(bad_index, Err(CommandError::NotFound(_))));
+    assert!(proposal.is_empty());
+
+    let err = proposal.check_overlay(&different_rules).err().expect("different rules must be rejected");
+    assert!(matches!(err, CommandError::InvalidParams(_)), "expected InvalidParams for mismatched rules, got {err:?}");
 }
 
 /// Editing the board after capture invalidates proposal authority and apply is refused with no

@@ -3,10 +3,13 @@ use crate::board_net_choice::{NetChoice, net_choices};
 use crate::{
     Dialog, PcbApp,
     board_drawing::Tool,
-    editor_view::{ViewInput, Workspace},
+    editor_view::{ViewId, ViewInput, Workspace},
 };
-use pcbcraft_chrome::{controls, properties, shell};
-use pcbcraft_engine::board::{view::BoardView, zones::Connection};
+use pcbcraft_chrome::{automation, controls, properties, shell};
+use pcbcraft_engine::board::{
+    view::BoardView,
+    zones::{Connection, Options, Zone},
+};
 use serde_json::{Value, json};
 
 /// A creation chooser retains its exact view/revision and typed net targets until armed or cancelled.
@@ -38,21 +41,22 @@ impl PcbApp {
             return;
         }
         self.views.active.cancel_gesture();
-        self.dialog = Dialog::Zone(Box::new(Edit { source, choices, selected: "0".into(), rectangle: false }));
+        let selected = choices[0].key().to_owned();
+        self.dialog = Dialog::Zone(Box::new(Edit { source, choices, selected, rectangle: false }));
     }
     /// Arm one existing polygon/rectangle gesture after a valid captured net selection.
     pub(super) fn zone_dialog(&mut self, ctx: &egui::Context, mut edit: Edit) {
         let (mut submit, mut cancel) = (false, false);
         let closing = shell::dialog(ctx, "zone_setup", "New Zone", |ui| {
-            let choices: Vec<_> = edit.choices.iter().enumerate().map(|(i, choice)| (i.to_string(), choice.label.clone())).collect();
-            let refs: Vec<_> = choices.iter().map(|(key, label)| (key.as_str(), label.clone())).collect();
-            properties::choice(ui, "Net", egui::Id::unique("zone_net"), &mut edit.selected, &refs);
+            let refs: Vec<_> = edit.choices.iter().map(|choice| (choice.key(), choice.label.clone())).collect();
+            properties::named_choice(ui, "Net", egui::Id::unique("zone_net"), &mut edit.selected, &refs, "new_zone:net");
             ui.horizontal(|ui| {
-                controls::checkbox(ui, &mut edit.rectangle, "Rectangle");
+                let rectangle = controls::checkbox(ui, &mut edit.rectangle, "Rectangle");
+                automation::publish(ui, &rectangle, "new_zone:rectangle");
             });
             ui.horizontal(|ui| {
                 submit = controls::button(ui, "Draw").clicked();
-                cancel = controls::button(ui, "Cancel").clicked();
+                cancel = controls::named_button(ui, true, "Cancel", crate::dialog_target!("zone", "cancel")).clicked();
             });
         });
         if closing || cancel {
@@ -63,7 +67,7 @@ impl PcbApp {
                 self.message = Some("The board changed; choose the zone net again.".into());
                 return;
             }
-            if let Some(choice) = edit.selected.parse::<usize>().ok().and_then(|i| edit.choices.get(i)) {
+            if let Some(choice) = edit.choices.iter().find(|choice| choice.key() == edit.selected) {
                 let state = &mut self.views.active.board;
                 state.tracks.cancel();
                 state.drawing.cancel();
@@ -85,10 +89,12 @@ pub(super) fn properties(
     ui: &mut egui::Ui,
     view: BoardView<'_>,
     state: &mut crate::board_drawing::State,
+    view_id: ViewId,
     unit: pcbcraft_chrome::units::Unit,
     revision: u64,
 ) -> Option<(&'static str, Value)> {
     let zone = view.zones().iter().find(|z| state.selected.as_ref() == Some(&z.id.to_string()))?;
+    let handle = format!("zone_properties:{}:{}", view_id.0, zone.id);
     if state.zone_choices.as_ref().is_none_or(|(target, rev, _)| *target != view.target || *rev != revision) {
         let choices = view.inspect_zone_nets().map(|rows| net_choices(&rows)).unwrap_or_default();
         state.zone_choices = Some((view.target, revision, choices));
@@ -109,10 +115,9 @@ pub(super) fn properties(
     let status = view.zone_net_state(zone.net);
     let current = choices.iter().find(|c| c.id == Some(zone.net)).map_or_else(|| zone.net.to_string(), |c| c.label.clone());
     let mut net = "current".to_owned();
-    let mut net_refs = vec![("current".to_owned(), format!("{current} ({status})"))];
-    net_refs.extend(choices.iter().enumerate().filter(|(_, c)| c.id != Some(zone.net)).map(|(i, c)| (i.to_string(), c.label.clone())));
-    let refs: Vec<_> = net_refs.iter().map(|(id, label)| (id.as_str(), label.clone())).collect();
-    properties::choice(ui, "Net", egui::Id::unique(("zone_net_edit", zone.id)), &mut net, &refs);
+    let mut refs = vec![("current", format!("{current} ({status})"))];
+    refs.extend(choices.iter().filter(|c| c.id != Some(zone.net)).map(|c| (c.key(), c.label.clone())));
+    properties::named_choice(ui, "Net", egui::Id::unique(("zone_net_edit", zone.id)), &mut net, &refs, &format!("{handle}:net"));
     let net_changed = net != "current";
     if status != "active" {
         ui.label(shell::error(match status {
@@ -122,84 +127,179 @@ pub(super) fn properties(
         }));
     }
     let mut changed = net_changed;
-    let mut layer = zone.layer.to_string();
-    let layers: Vec<_> = view
-        .layers()
-        .into_iter()
-        .filter(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
-        .map(|l| (l.id.to_string(), l.name))
-        .collect();
-    let refs: Vec<_> = layers.iter().map(|(id, label)| (id.as_str(), label.clone())).collect();
-    properties::choice(ui, "Layer", egui::Id::unique(("zone_layer", zone.id)), &mut layer, &refs);
-    changed |= layer != zone.layer.to_string();
+    let (layers, layers_changed) = layer_choice(ui, view, zone, &handle);
+    changed |= layers_changed;
     let mut options = zone.options.clone();
-    let mut priority = i64::from(options.priority);
+    edit_options(ui, &mut options, &handle, unit, (revision, false));
+    changed |= options != zone.options;
+    changed.then(|| {
+        let mut params = json!({"zone":zone.id,"layers":layers,"options":options});
+        if let Some(choice) = choices.iter().find(|choice| choice.key() == net) {
+            params["target"] = json!(choice.target);
+        }
+        (pcbcraft_engine::board::zones::SET_ZONE, params)
+    })
+}
+
+/// Offer every copper layer of the board in stack order as a multi-select, published as
+/// `{handle}:layers` with one `{handle}:layers:{layer UUID}` choice per layer. Returns the
+/// chosen layers and whether they differ from the zone's. Clearing the last layer is not a
+/// change: a zone keeps at least one layer, and the next commit sends the current set.
+fn layer_choice(ui: &mut egui::Ui, view: BoardView<'_>, zone: &Zone, handle: &str) -> (Vec<String>, bool) {
+    // The layer catalog is in UUID order; list the copper layers in stack order instead.
+    let stack: Vec<uuid::Uuid> = view.setup().map(|setup| setup.copper_stack().map(|copper| copper.layer).collect()).unwrap_or_default();
+    let mut copper: Vec<_> = view.layers().into_iter().filter(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper).collect();
+    copper.sort_by_key(|l| stack.iter().position(|layer| *layer == l.id).unwrap_or(usize::MAX));
+    let copper: Vec<_> = copper.into_iter().map(|l| (l.id.to_string(), l.name)).collect();
+    let refs: Vec<_> = copper.iter().map(|(id, label)| (id.as_str(), label.clone())).collect();
+    let current: Vec<String> =
+        copper.iter().filter(|(id, _)| zone.layers.iter().any(|layer| layer.to_string() == *id)).map(|(id, _)| id.clone()).collect();
+    let mut chosen = current.clone();
+    properties::named_multi_choice(ui, "Layers", egui::Id::unique(("zone_layers", zone.id)), &mut chosen, &refs, &format!("{handle}:layers"));
+    if chosen.is_empty() {
+        return (current, false);
+    }
+    let changed = chosen != current;
+    (chosen, changed)
+}
+
+/// Edit ordinary zone options without issuing a command. Explicit forms keep hidden text and
+/// use the returned pending/invalid status to prevent review of settings not yet committed by the fields.
+/// Turning on Remove unconnected islands clears `min_unconnected_island_area_nm2` and hides its
+/// field, since every unconnected island is then removed.
+pub(super) fn edit_options(ui: &mut egui::Ui, options: &mut Options, handle: &str, unit: pcbcraft_chrome::units::Unit, source: (u64, bool)) -> bool {
+    use crate::board_panels::properties::{discard_zone_length, zone_length};
     ui.label("Priority");
-    if let Some(value) = scalar(ui, "Priority", zone.id, priority as u64, 1, 1000, revision) {
-        priority = value as i64;
-        changed = true;
+    let (priority, mut pending) = scalar(
+        ui,
+        ("Priority", &format!("{handle}:priority")),
+        u64::from(options.priority),
+        (0, 1000, "Enter a whole priority from 0 to 1000."),
+        source,
+    );
+    if let Some(priority) = priority {
+        options.priority = priority as u16;
     }
-    options.priority = priority as u16;
     let mut clearance = options.clearance_nm.is_some();
-    changed |= controls::checkbox(ui, &mut clearance, "Clearance override").changed();
+    let override_clearance = controls::checkbox(ui, &mut clearance, "Clearance override");
+    automation::publish(ui, &override_clearance, format!("{handle}:clearance_override"));
+    let key = format!("{handle}:clearance");
     if clearance {
-        let current = options.clearance_nm.unwrap_or(250_000);
+        let value = options.clearance_nm.unwrap_or(250_000);
         ui.label("Clearance");
-        if let Some(value) = crate::board_panels::properties::zone_length(ui, ("Clearance", zone.id), current, unit, revision) {
-            options.clearance_nm = Some(value);
-            changed = true;
-        } else {
-            options.clearance_nm = Some(current);
-        }
-    } else {
-        options.clearance_nm = None;
+        let (next, waiting) = zone_length(ui, ("Clearance", &key), value, unit, source);
+        options.clearance_nm = Some(next.unwrap_or(value));
+        pending |= waiting;
+    } else if options.clearance_nm.take().is_some() {
+        discard_zone_length(ui, ("Clearance", &key));
     }
-    for (label, value) in [("Thermal gap", &mut options.thermal_gap_nm), ("Spoke width", &mut options.spoke_width_nm)] {
+    for (label, field, value) in
+        [("Thermal gap", "thermal_gap", &mut options.thermal_gap_nm), ("Spoke width", "spoke_width", &mut options.spoke_width_nm)]
+    {
         ui.label(label);
-        if let Some(next) = crate::board_panels::properties::zone_length(ui, (label, zone.id), *value, unit, revision) {
+        let (next, waiting) = zone_length(ui, (label, &format!("{handle}:{field}")), *value, unit, source);
+        if let Some(next) = next {
             *value = next;
-            changed = true;
         }
+        pending |= waiting;
     }
-    let original_connection = match options.connection {
+    let mut connection = match options.connection {
         Connection::Thermal => "thermal",
         Connection::Solid => "solid",
         Connection::None => "none",
-    };
-    let mut connection = original_connection.to_owned();
-    properties::choice(
+    }
+    .to_owned();
+    properties::named_choice(
         ui,
         "Connection",
-        egui::Id::unique(("zone_connection", zone.id)),
+        ui.make_persistent_id((handle, "connection")),
         &mut connection,
         &[("thermal", "Thermal".into()), ("solid", "Solid".into()), ("none", "None".into())],
+        &format!("{handle}:connection"),
     );
-    changed |= connection != original_connection;
     options.connection = match connection.as_str() {
         "solid" => Connection::Solid,
         "none" => Connection::None,
         _ => Connection::Thermal,
     };
     ui.label("Minimum island area (mm²)");
-    if let Some(value) = scalar(
+    let (area, waiting) = scalar(
         ui,
-        "Minimum island area",
-        zone.id,
+        ("Minimum island area", &format!("{handle}:minimum_island_area")),
         options.min_island_area_nm2,
-        1_000_000_000_000,
-        pcbcraft_engine::board::zones::MAX_ISLAND_AREA_NM2,
-        revision,
-    ) {
-        options.min_island_area_nm2 = value;
-        changed = true;
+        (12, pcbcraft_engine::board::zones::MAX_ISLAND_AREA_NM2, "Enter an area from 0 to 1000000 mm² in whole square nanometres."),
+        source,
+    );
+    if let Some(area) = area {
+        options.min_island_area_nm2 = area;
     }
-    changed.then(|| {
-        let mut params = json!({"zone":zone.id,"layer":layer,"options":options});
-        if let Some(choice) = net.parse::<usize>().ok().and_then(|index| choices.get(index)) {
-            params["target"] = json!(choice.target);
+    let remove = controls::checkbox(ui, &mut options.remove_unconnected_islands, "Remove unconnected islands");
+    automation::publish(ui, &remove, format!("{handle}:remove_unconnected_islands"));
+    if options.remove_unconnected_islands {
+        // Every unconnected island is removed, so the area limit has nothing left to decide.
+        options.min_unconnected_island_area_nm2 = 0;
+    } else {
+        ui.label("Unconnected island area limit (mm²)");
+        let (limit, waiting) = scalar(
+            ui,
+            ("Unconnected island area limit", &format!("{handle}:unconnected_island_area_limit")),
+            options.min_unconnected_island_area_nm2,
+            (12, pcbcraft_engine::board::zones::MAX_ISLAND_AREA_NM2, "Enter an area from 0 to 1000000 mm² in whole square nanometres."),
+            source,
+        );
+        if let Some(limit) = limit {
+            options.min_unconnected_island_area_nm2 = limit;
         }
-        (pcbcraft_engine::board::zones::SET_ZONE, params)
-    })
+        pending |= waiting;
+    }
+    pending |= minimum_width(ui, handle, &mut options.min_width_nm, unit, source);
+    // Valid but probably unintended settings, such as a width that removes every spoke.
+    for warning in options.warnings() {
+        controls::warning(ui, &format!("{handle}:minimum_width_warning"), warning.message());
+    }
+    pending || waiting
+}
+
+/// Clear transient input when the generator first opens or chooses a different layer.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn discard_options_input(ui: &egui::Ui, handle: &str) {
+    use crate::board_panels::properties::discard_zone_length;
+    for (label, suffix) in [("Priority", "priority"), ("Minimum island area", "minimum_island_area")] {
+        ui.data_mut(|data| data.remove::<Scalar>(ui.scope_id().with((label, format!("{handle}:{suffix}").as_str()))));
+    }
+    for (label, suffix) in [
+        ("Clearance", "clearance"),
+        ("Thermal gap", "thermal_gap"),
+        ("Spoke width", "spoke_width"),
+        ("Unconnected island area limit", "unconnected_island_area_limit"),
+        ("Minimum width", "minimum_width"),
+    ] {
+        discard_zone_length(ui, (label, &format!("{handle}:{suffix}")));
+    }
+}
+
+/// The optional fill minimum width: a checkbox enables it with a 0.1 mm starting value, and
+/// the length field then edits it within the shared dimension bounds. Clearing the checkbox
+/// stores 0, which turns the option off and discards any draft text. Returns whether the
+/// length field holds text that is not yet committed.
+fn minimum_width(ui: &mut egui::Ui, handle: &str, width_nm: &mut i64, unit: pcbcraft_chrome::units::Unit, source: (u64, bool)) -> bool {
+    use crate::board_panels::properties::{discard_zone_length, zone_length};
+    let key = format!("{handle}:minimum_width");
+    let mut enabled = *width_nm != 0;
+    let toggle = controls::checkbox(ui, &mut enabled, "Minimum width");
+    automation::publish(ui, &toggle, format!("{handle}:minimum_width_enabled"));
+    if !enabled {
+        if *width_nm != 0 {
+            discard_zone_length(ui, ("Minimum width", &key));
+        }
+        *width_nm = 0;
+        return false;
+    }
+    let current = if *width_nm == 0 { 100_000 } else { *width_nm };
+    ui.label("Minimum width");
+    let (next, waiting) = zone_length(ui, ("Minimum width", &key), current, unit, source);
+    *width_nm = next.unwrap_or(current);
+    waiting
 }
 
 /// Scalars commit on focus loss; stale revisions and Escape discard text without a transaction.
@@ -214,16 +314,34 @@ struct Scalar {
 }
 /// Reuse the shared text control for priority and mm² area, preserving exact untouched model values.
 /// Focus-lock Escape belongs to the field so cancellation cannot commit or clear canvas selection.
-fn scalar(ui: &mut egui::Ui, label: &str, zone: uuid::Uuid, model: u64, scale: u64, max: u64, revision: u64) -> Option<u64> {
-    let id = ui.scope_id().with((label, zone));
+fn scalar(
+    ui: &mut egui::Ui,
+    field: (&str, &str),
+    model: u64,
+    (places, max, invalid_message): (u32, u64, &str),
+    (revision, retain_hidden): (u64, bool),
+) -> (Option<u64>, bool) {
+    use pcbcraft_chrome::units::{format_fixed_u64, parse_fixed_u64};
+    let (label, handle) = field;
+    let id = ui.scope_id().with(field);
     let pass = ui.ctx().cumulative_pass_nr();
-    let shown = if scale == 1 { model.to_string() } else { format!("{}", model as f64 / scale as f64) };
+    let Some(shown) = format_fixed_u64(model, places) else {
+        ui.label(shell::error("This field's decimal scale is unsupported."));
+        return (None, true);
+    };
     let fresh = || Scalar { text: shown.clone(), revision, model, error: false, edited: false, pass };
-    let mut draft =
-        ui.data(|d| d.get_temp::<Scalar>(id)).filter(|d| d.revision == revision && d.model == model && d.pass + 1 >= pass).unwrap_or_else(fresh);
+    let mut draft = ui
+        .data(|d| d.get_temp::<Scalar>(id))
+        .filter(|d| d.revision == revision && d.model == model && (retain_hidden || d.pass + 1 >= pass))
+        .unwrap_or_else(fresh);
     draft.pass = pass;
-    let response = controls::text(ui, &mut draft.text).accessible_name(label);
-    draft.edited |= response.changed();
+    let response =
+        ui.scope_builder(egui::UiBuilder::new().scope_id(id.with("input")), |ui| controls::text(ui, &mut draft.text).accessible_name(label)).inner;
+    automation::publish(ui, &response, handle);
+    if response.changed() {
+        draft.edited = true;
+        draft.error = false;
+    }
     let mut result = None;
     let escaped = response.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     if response.has_focus() && !escaped {
@@ -233,15 +351,8 @@ fn scalar(ui: &mut egui::Ui, label: &str, zone: uuid::Uuid, model: u64, scale: u
     if escaped {
         response.surrender_focus();
         draft = fresh();
-    } else if response.lost_focus() && draft.edited && draft.text != shown {
-        let value = draft
-            .text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|n| n.is_finite() && *n >= 0. && *n <= max as f64 / scale as f64 && (scale != 1 || n.fract() == 0.))
-            .map(|n| (n * scale as f64).round() as u64)
-            .filter(|n| *n <= max);
+    } else if (response.lost_focus() || (retain_hidden && !draft.error && !response.has_focus())) && draft.edited && draft.text != shown {
+        let value = parse_fixed_u64(&draft.text, places).filter(|n| *n <= max);
         if let Some(value) = value {
             result = (value != model).then_some(value);
             draft = fresh();
@@ -250,8 +361,16 @@ fn scalar(ui: &mut egui::Ui, label: &str, zone: uuid::Uuid, model: u64, scale: u
         }
     }
     if draft.error {
-        ui.label(shell::error("Value is outside the supported range."));
+        ui.label(shell::error(invalid_message));
     }
-    ui.data_mut(|d| d.insert_temp(id, draft));
-    result
+    let pending = draft.edited && draft.text != shown;
+    let keep = pending || response.has_focus();
+    ui.data_mut(|d| {
+        if keep {
+            d.insert_temp(id, draft);
+        } else {
+            d.remove::<Scalar>(id);
+        }
+    });
+    (result, pending)
 }

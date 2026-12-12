@@ -508,7 +508,7 @@ fn panels_stay_put_and_tabs_name_the_sheet_in_both_views() {
     click(&mut h, "Toggle Browser");
     click(&mut h, "Open Parts Catalog");
     click(&mut h, "Cancel");
-    click(&mut h, "Toggle Net Inspector");
+    toggle_net_inspector(&mut h);
     let panel_rects = (h.state().browser.rect(), h.state().parts.rect(), h.state().net_inspector.rect);
     let canvases = [canvas(&h, 0), canvas(&h, 1)];
     let origin = Point { x_nm: 0, y_nm: 0 };
@@ -710,7 +710,7 @@ fn delayed_selection_reveals_are_discarded_when_their_context_changes() {
                 app.session.apply(MOVE_SYMBOL, &json!({"symbol":"symbol-2","x_nm":2_540_000,"y_nm":0,"expected_revision":revision})).unwrap();
             }
             1 => app.session.open_snapshot(app.session.snapshot().unwrap()),
-            2 => app.dialog = Dialog::Preferences(preferences::PreferencesWindow::new(app.preferences)),
+            2 => app.dialog = Dialog::Preferences(preferences::PreferencesWindow::new(app.preferences.clone())),
             3 => app.preferences.selection_follow = preferences::SelectionFollow::Off,
             4 => app.select(Selection::default()),
             5 => {
@@ -737,13 +737,13 @@ fn delayed_selection_reveals_are_discarded_when_their_context_changes() {
 fn view_settings_support_cancel_apply_defaults_and_search() {
     use preferences::SelectionFollow;
     let mut h = split_harness();
-    click(&mut h, "View settings");
+    click(&mut h, "Open Preferences at the view options");
     click(&mut h, "Follow selection mode");
     click(&mut h, "Other views follow primary");
     assert_eq!(h.state().preferences.selection_follow, SelectionFollow::SecondaryFollowsPrimary);
     click(&mut h, "Cancel");
     assert_eq!(h.state().preferences.selection_follow, SelectionFollow::Off);
-    click(&mut h, "View settings");
+    click(&mut h, "Open Preferences at the view options");
     click(&mut h, "Follow selection mode");
     click(&mut h, "All views");
     click(&mut h, "Apply");
@@ -752,15 +752,38 @@ fn view_settings_support_cancel_apply_defaults_and_search() {
     click(&mut h, "Cancel");
     assert_eq!(h.state().preferences.selection_follow, SelectionFollow::Both);
     click(&mut h, "Preferences");
-    h.get_by_role(egui::accesskit::Role::TextInput).click();
+    h.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().click();
     h.run();
-    h.get_by_role(egui::accesskit::Role::TextInput).type_text("follow");
+    h.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().type_text("follow");
     h.run();
     h.get_by_label("Follow selection mode");
     h.key_press(Key::Enter);
     h.run();
     assert_eq!(h.state().arrangements.tabs().len(), 1);
     assert!(h.query_by_label("Arrangement Views").is_none());
+}
+
+#[test]
+fn a_reopened_preferences_dropdown_takes_the_new_pick() {
+    use crate::tests::same_frame_click;
+    use preferences::SelectionFollow;
+
+    let mut h = split_harness();
+    click(&mut h, "Open Preferences at the view options");
+    let dropdown = |h: &Harness<'_, PcbApp>| h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Follow selection mode").rect().center();
+    let at = dropdown(&h);
+    same_frame_click(&mut h, at);
+    let option = h.query_all_by_label("Other views follow primary").last().unwrap().rect().center();
+    same_frame_click(&mut h, option);
+    assert_eq!(h.state().preferences.selection_follow, SelectionFollow::SecondaryFollowsPrimary);
+    let search = h.get_by_label("Search settings").rect().center();
+    same_frame_click(&mut h, search);
+    let at = dropdown(&h);
+    same_frame_click(&mut h, at);
+    let option = h.query_all_by_label("All views").last().unwrap().rect().center();
+    same_frame_click(&mut h, option);
+    assert!(matches!(h.state().dialog, Dialog::Preferences(_)));
+    assert_eq!(h.state().preferences.selection_follow, SelectionFollow::Both, "the reopened preferences list missed the pick");
 }
 
 /// Browser picks reveal complete wire paths in a stacked layout, inside the region left clear

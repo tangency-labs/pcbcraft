@@ -27,6 +27,8 @@
 //! ordinary save path and never through this module.
 
 use crate::open_lock_file;
+pub mod offer;
+
 use pcbcraft_engine::{
     Project,
     edits::{CommittedEdit, EditObserver},
@@ -307,11 +309,14 @@ fn read_frame_bounded(reader: &mut impl Read, max_bytes: usize) -> Result<Option
 fn encode_record(edit: &CommittedEdit, before: &Documents, before_sha256: &str, after: &Documents, after_sha256: &str) -> Result<Vec<u8>, String> {
     let changed: Vec<(&String, &Vec<u8>)> = after.iter().filter(|(path, bytes)| before.get(*path) != Some(*bytes)).collect();
     let mut params = edit.params.clone();
-    // Setup review authority is session-local and already spent. Recovery replays the documents, not this capability.
-    if edit.command == pcbcraft_engine::SET_BOARD_SETUP
-        && let Some(params) = params.as_object_mut()
-    {
-        params.remove("plan_token");
+    // Review authority is session-local and already spent. Recovery replays documents, not commands.
+    let spent_token = match edit.command.as_str() {
+        pcbcraft_engine::SET_BOARD_SETUP => Some("plan_token"),
+        pcbcraft_engine::annotation::APPLY => Some("token"),
+        _ => None,
+    };
+    if let (Some(field), Some(params)) = (spent_token, params.as_object_mut()) {
+        params.remove(field);
     }
     let record = Record {
         command: edit.command.clone(),
@@ -382,7 +387,11 @@ fn publish_staged(dir: &Path, path: &Path, staged: tempfile::NamedTempFile) -> R
         return Err(before("The recovery file could not be staged.".to_owned()));
     }
     staged.as_file().sync_all().map_err(|e| before(e.to_string()))?;
+    #[cfg(test)]
+    tests::snapshot_kills::checkpoint(path, false);
     let file = staged.persist(path).map_err(|e| before(e.error.to_string()))?;
+    #[cfg(test)]
+    tests::snapshot_kills::checkpoint(path, true);
     sync_after_rename(dir).map_err(|message| PublishError { replaced: true, message })?;
     Ok(file)
 }

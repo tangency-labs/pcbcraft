@@ -63,7 +63,7 @@ fn ten_vias_report_two_clearance_blocks() {
         assert!(retained.is_empty());
         assert!(accepted.iter().all(|prior| prior.intent.id < addition.intent.id));
         seen.push(addition.intent.id);
-        let quad = Contour { core: addition.copper.vertices, radius: 0. };
+        let quad = Contour::quadrilateral(addition.copper.vertices);
         let block = obstacles.iter().find_map(|(id, obstacle)| {
             let actual_nm = quad.gap(obstacle);
             // Fixture policy only: the flank leaves 32 µm while the original via and track clear 35 µm.
@@ -172,11 +172,26 @@ fn command_adds_eight_reports_two_and_round_trips_intent() {
     wrong_version.insert(path, serde_json::to_vec(&board_json).unwrap());
     assert!(matches!(decode_documents(&wrong_version), Err(error) if error.contains("teardrops require board format 37")));
     assert_eq!(view(&session).require_linear_copper().unwrap_err(), crate::board::teardrop::UNSUPPORTED);
+    let query = session.query_board_objects(target, "true").unwrap_err();
+    assert_eq!(query, crate::board::query::Error::UnsupportedTeardrops);
+    assert_eq!(query.to_string(), crate::board::teardrop::UNSUPPORTED);
+    assert_eq!(session.revision(), applied_revision);
     let groups = view(&session).setup().unwrap().layer_groups();
     assert_eq!(
         session.execute(crate::INSPECT_LAYER_GROUPS, &json!({"board":target.board})).unwrap(),
         json!({"revision":applied_revision,"layer_groups":groups})
     );
+    let findings = view(&session).orientation_findings();
+    assert_eq!(
+        session.execute(crate::CHECK_ASSEMBLY, &json!({"board":target.board})).unwrap(),
+        json!({"revision":applied_revision,"assembly_check":{"board":target,"findings":findings}})
+    );
+    assert_eq!(session.apply(crate::CHECK_ASSEMBLY, &json!({"board":target.board})).unwrap(), applied_revision);
+    assert_eq!(
+        session.execute(crate::CHECK_ASSEMBLY, &json!({"board":uuid::Uuid::from_u128(9)})).unwrap_err().code(),
+        crate::error_codes::ErrorCode::NotFound
+    );
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
     session.execute("edit.undo", &serde_json::Value::Null).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_docs);
     session.execute("edit.redo", &serde_json::Value::Null).unwrap();
@@ -190,6 +205,64 @@ fn command_adds_eight_reports_two_and_round_trips_intent() {
         .unwrap();
     assert_eq!(removed["teardrops"]["removed"], json!(expected));
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_docs);
+}
+
+/// A stitch group keeps straight-via teardrops in board format 86. Like other via edits,
+/// stitch commands are unavailable once teardrops are stored.
+#[test]
+fn stitch_format_keeps_teardrops() {
+    use crate::{
+        ADD_DRAWING, CommandError, SET_RULES,
+        board::{
+            rules::Values,
+            setup::LayerPurpose,
+            stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP},
+            teardrop::{EDIT_TEARDROPS, Record},
+        },
+        persistence::{CURRENT_BOARD_FORMAT, STITCH_GROUP_BOARD_FORMAT, decode_documents},
+    };
+
+    let (mut session, intents, _) = fixture(10, true);
+    let target = view(&session).target;
+    let outline = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let corners = [(-5_000_000, -5_000_000), (25_000_000, -5_000_000), (25_000_000, 45_000_000), (-5_000_000, 45_000_000)]
+        .map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    session
+        .apply(ADD_DRAWING, &json!({"board":target.board,"layer":outline,"points":corners,"closed":true,"expected_revision":session.revision()}))
+        .unwrap();
+    let values = Values { clearance_nm: 35_000, ..Values::default() };
+    session.apply(SET_RULES, &json!({"board":target.board,"rules":values,"expected_revision":session.revision()})).unwrap();
+    let group = Uuid::from_u128(0x5717);
+    let stitch = |session: &mut Session, choice: serde_json::Value| {
+        let mut params = json!({"board":target.board,"vias":[intents[0].via],"expected_revision":session.revision()});
+        params.as_object_mut().unwrap().extend(choice.as_object().unwrap().clone());
+        session.apply(SET_VIA_STITCH_GROUP, &params)
+    };
+    stitch(&mut session, json!({"group":group})).unwrap();
+    let add: Vec<_> = intents.iter().rev().copied().map(Record::from).collect();
+    let params = json!({"board":target.board,"expected_revision":session.revision(),"edits":{"add":add,"remove":[]},"dry_run":false});
+    let applied = session.execute(EDIT_TEARDROPS, &params).unwrap();
+    assert_eq!(applied["teardrops"]["added"].as_array().unwrap().len(), 8);
+
+    let current = session.snapshot().unwrap();
+    let path = current.board_document_path().unwrap();
+    let saved = encode_documents(current).unwrap();
+    let mut board_json: serde_json::Value = serde_json::from_slice(saved.get(&path).unwrap()).unwrap();
+    assert_eq!(board_json["format"], STITCH_GROUP_BOARD_FORMAT);
+    assert_eq!(board_json["teardrops"], applied["teardrops"]["added"]);
+    assert!(board_json["vias"].as_array().unwrap().iter().any(|via| via["stitch_group"] == json!(group)));
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    for older in ["pcbcraft-board/37", CURRENT_BOARD_FORMAT] {
+        board_json["format"] = json!(older);
+        let mut relabeled = saved.clone();
+        relabeled.insert(path.clone(), serde_json::to_vec(&board_json).unwrap());
+        assert!(matches!(decode_documents(&relabeled), Err(error) if error.contains("via stitch groups require board format")), "{older}");
+    }
+    assert!(matches!(stitch(&mut session, json!({"clear":true})), Err(CommandError::Unavailable(_))));
+    assert!(matches!(
+        session.apply(REMOVE_STITCH_GROUP, &json!({"board":target.board,"group":group,"expected_revision":session.revision()})),
+        Err(CommandError::Unavailable(_))
+    ));
 }
 
 /// Multiple outline paths must identify the actual crossing, spacing or enclosure drawing.
