@@ -1023,6 +1023,19 @@ pub(super) fn show(
     if !collision_pads.is_empty() {
         p.extend(collision_pads);
     }
+    // Dimensions follow a moved footprint's shown pose, as its airwires do.
+    let moved = shown.and_then(|draft| Some((draft, footprints.iter().find(|footprint| footprint.id == draft.footprint)?)));
+    let pose =
+        |point| moved.map_or(point, |(draft, footprint)| preview_point(point, footprint.position, footprint.rotation, footprint.bottom, draft));
+    crate::board_dimensions::paint(
+        &p,
+        rect,
+        camera,
+        project,
+        state,
+        unit,
+        moved.map(|(draft, _)| (draft.footprint.as_str(), &pose as &dyn Fn(Point) -> Point)),
+    );
     crate::board_measure::paint(ui, rect, camera, project, &state.measure, unit);
     if footprints.is_empty()
         && project.zones().is_empty()

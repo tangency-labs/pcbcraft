@@ -162,7 +162,7 @@ fn a_slanted_edge_witness_saves_as_its_own_board_format() {
     let text = String::from_utf8(axis_only[&path].clone()).unwrap().replacen(plain.as_str().unwrap(), "pcbcraft-board/87", 1);
     axis_only.insert(path.clone(), text.into_bytes());
     let error = decode_documents(&axis_only).err().unwrap();
-    assert!(error.contains("that format requires"), "{error}");
+    assert!(error.contains("pcbcraft-board/87 requires one"), "{error}");
     assert!(row(&mut s, &square)["measure"]["kind"] == "projection");
 }
 
@@ -400,7 +400,8 @@ fn a_curved_outline_and_a_slanted_edge_save_under_a_newer_header() {
 /// A board with a via stitch group and a slanted edge saves under the slanted-edge header with
 /// both records and reopens byte for byte. That header is numbered above the stitch-group format
 /// 86, so a reader whose newest format is 86 refuses the file as newer, and format 86 itself
-/// refuses the slanted witness. Removing the slanted dimension returns the board to 86.
+/// refuses the slanted witness. A solder mask rule moves the board to format 88 with both records
+/// kept, and clearing it returns the board to 87. Removing the slanted dimension returns it to 86.
 #[test]
 fn a_stitch_group_and_a_slanted_edge_save_under_a_newer_header() {
     let mut s = fixture(false);
@@ -435,6 +436,38 @@ fn a_stitch_group_and_a_slanted_edge_save_under_a_newer_header() {
     let error = decode_documents(&as_86).err().unwrap();
     assert!(error.contains("slanted"), "{error}");
 
+    let values = json!(crate::board::rules::Values::default());
+    run(&mut s, crate::SET_RULES, json!({"board":board,"rules":values,"solder_mask":{"min_mask_sliver_nm":100_000}})).unwrap();
+    assert_eq!(board_format(&s), "pcbcraft-board/88");
+    let ruled = bytes(&s);
+    let reopened = decode_documents(&ruled).unwrap();
+    assert!(reopened.board.relations.as_deref().is_some_and(super::Relations::has_slanted));
+    assert_eq!(reopened.board.vias.iter().filter(|via| via.stitch_group.is_some()).count(), 2);
+    assert_eq!(encode_documents(reopened).unwrap(), ruled);
+    run(&mut s, crate::SET_RULES, json!({"board":board,"rules":null})).unwrap();
+    assert_eq!(bytes(&s), saved);
+
     run(&mut s, DELETE, json!({"ids":[id]})).unwrap();
     assert_eq!(board_format(&s), "pcbcraft-board/86");
+}
+
+/// On the canvas a dimension to a slanted edge runs along the edge normal: its far end lies on
+/// the edge's line, one measured value from the first pick.
+#[test]
+fn a_slanted_dimension_is_drawn_along_the_edge_normal() {
+    let mut s = fixture(false);
+    let point = pick(&mut s, 0, "fp.origin", None);
+    turn(&mut s, 1, 30);
+    let edge = pad_edge(&mut s, 1, "right");
+    let id = add(&mut s, "point_edge", point, edge);
+    let listed = row(&mut s, &id);
+    let p = s.project().unwrap();
+    let drawn = p.board_view(p.board_target().unwrap()).unwrap().placement_dimensions();
+    let [first, foot] = drawn[0].ends;
+    let value = drawn[0].value_nm.unwrap();
+    assert_eq!(value, listed["measure"]["signed_nm"].as_i64().unwrap().abs());
+    let length = ((foot.x_nm - first.x_nm) as f64).hypot((foot.y_nm - first.y_nm) as f64);
+    assert!((length - value as f64).abs() <= 2., "{length} against {value}");
+    let on_line = from_line((foot.x_nm as f64, foot.y_nm as f64), &listed["measure"]["witnesses"][1]);
+    assert!(on_line.abs() <= 2., "the foot is {on_line} nm off the edge line");
 }

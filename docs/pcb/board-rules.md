@@ -157,9 +157,11 @@ unknown field rather than dropping it.
 
 The minimum solder mask sliver is written the same way, as an optional
 `solder_mask` object (`{"min_mask_sliver_nm": 100000}`) after `hole_spacing`, only when
-it is set. It adds no format number either; an empty, null or out-of-range `solder_mask`
-is refused on load, a board that leaves it unset keeps its exact bytes, and builds older
-than this field refuse a record that sets it.
+it is set. A board that sets it saves as
+[`pcbcraft-board/88`](../formats/native-project-storage.md#solder-mask-rules), so builds
+that only read earlier formats report a newer board file. An empty, null or out-of-range
+`solder_mask` is refused on load. A board that leaves it unset keeps its format and exact
+bytes, and clearing it restores them.
 
 An unchanged canonical board without authored rules round-trips byte-for-byte
 through the codec. Clearing authored rules rewrites the board document and can

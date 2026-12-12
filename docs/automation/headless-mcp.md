@@ -386,6 +386,11 @@ hides the others and cancels unfinished drawing in that view.
 `view.set_dim_inactive_layers` takes `view` and `dim` and uses the same handler as
 **Layers → Dim inactive layers**. It fades copper off the active layer in that view
 only, without changing project revision or undo; `inspect_editor` reports the choice in `board.dim_inactive_layers`.
+`view.set_relation_visibility` takes `view` and `dimensions`, `relations` or both, and
+uses the same handler as **View → Display → Show dimensions / Show relations**. It shows
+or hides the board's [placement dimensions](../pcb/placement-dimensions.md#on-the-canvas)
+in that view only, without changing project revision or undo; `inspect_editor` reports
+`board.dimensions_visible` and `board.relations_visible`.
 `view.set_layer_color` takes `view`, `layer` (a layer UUID) and `color`
 (`#RRGGBB`, or null to reset). It uses the swatch form's handler and shares the
 personal board/layer palette across all views. `inspect_editor` reports effective
@@ -620,7 +625,9 @@ counterclockwise degrees, defaulting to 0.
 edits as the editor. Both accept `items: {"symbols": ["symbol-2"], "wires": []}`
 and `expected_revision`; moving also takes `dx_nm` and `dy_nm`. Obtain IDs from
 inspection. Missing IDs, stale revisions and invalid geometry reject the complete
-operation. Selecting a group and the live rectangle remain window state.
+operation. Selecting a group and the live rectangle remain window state. Moves
+report the nets they split, join or rename; see
+[net changes from schematic moves](#net-changes-from-schematic-moves).
 
 `schematic.align_symbols` and `schematic.distribute_symbols` move `symbols` along one
 `axis` so their origins line up or are evenly spaced, with attached wiring kept
@@ -647,6 +654,62 @@ use integer-nanometre `Point` objects; copies allocate unused terminal/pad
 numbers. `app.library_view` can set a distinct `selected_objects` ID array instead
 of scalar `selected`; per-pane inspection reports `selection`. These are live
 editor contracts; headless project sessions do not host authoring documents.
+
+### Net changes from schematic moves
+
+`schematic.move_items`, `schematic.mirror_items`, `schematic.move_symbol`,
+`schematic.rotate_symbol` and `schematic.mirror_symbol` add `net_changes` to their
+result, also with `inspect: false`. A move keeps its connections by default, but
+some edits still change nets: `disconnect: true` leaves unselected wiring behind, so a
+label moved that way leaves its net, and a symbol moved onto another pin joins that
+net. A connected grab that would pull a selected label off an unselected wire is
+refused (select the wire too), and so is its dry run. The report compares the
+project before and after the edit:
+
+```json
+{"net_changes": {
+  "connectivity": {"count": 1, "truncated": false, "changes": [
+    {"change": "split", "net": "VCC", "into": ["VCC", "C1 pin 1"], "into_count": 2}
+  ]},
+  "net_ids": {"count": 1, "truncated": false, "changes": [
+    {"id": "<net UUID>", "name": "Net-0003", "change": "added"}
+  ]}
+}}
+```
+
+`connectivity` lists the pins and named anchors of the addressed sheet that were
+`joined` (`net` and `from`), `split` (`net` and `into`) or kept together under
+another name (`renamed`, `from` and `to`), as `schematic.align_symbols` reports in
+`connectivity_changes`. `from_count` and `into_count` give the number of nets in the
+join or split. An unnamed group is named after its first pin. `net_ids` lists persistent net IDs that stopped being
+active, as `retired` (with `reason`, `successors` and `successors_count`),
+`ambiguous` (with `branches` and `branches_count`) or `removed`, then IDs that
+became active, as `added`. Each row carries the net `name` it had, or `null`. Both
+lists are empty when the move changes no connection.
+
+The whole report is bounded, so an `inspect: false` reply stays small however many
+nets an edit touches:
+
+- each list holds at most 256 rows, and `count` is the full number of changes;
+- `from`, `into`, `successors` and `branches` hold at most 32 entries, and the
+  matching `_count` field is the full number;
+- both lists together take at most 64 KiB of compact JSON. `connectivity` takes at
+  most half, and `net_ids` uses what is left.
+
+Rows and entries are kept in order and the rest is left out. `truncated` is `true`
+on a list when any of its rows or nested entries were left out; compare `count` with
+the number of `changes`, and each `_count` with its list, to see which.
+
+With `dry_run: true` these commands plan and validate the move exactly as the edit
+would, refuse what it would refuse, and answer `revision`, `"dry_run": true` and
+`net_changes` without the project inspection. The project, revision and Undo/Redo
+stay unchanged. A dry run allocates IDs only for its plan, so an `added` ID (and a
+`successors` entry naming it) differs from the one the edit later allocates. The
+live editor answers the same report.
+
+In `items` for `schematic.move_items` and `schematic.mirror_items`, every list is
+optional and defaults to empty, so `{"net_labels": ["net-label-4"]}` moves one label.
+Other commands that take `items` still require `symbols` and `wires`.
 
 ### Placing an accepted footprint group
 

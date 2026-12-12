@@ -203,8 +203,8 @@ fn check_design_command_reports_mask_slivers() {
     assert!(s.execute(CHECK_DESIGN, &json!({"board":board,"min_mask_sliver_nm":-1})).is_err());
 }
 
-/// Unset rules keep saved bytes. Setting the rule saves a `solder_mask` object that
-/// round-trips and applies with a board source; a request cannot weaken it, a rules edit
+/// Unset rules keep saved bytes. Setting the rule saves a `solder_mask` object under board format
+/// 88, which older builds report as newer. It round-trips and applies with a board source; a request cannot weaken it, a rules edit
 /// without `solder_mask` keeps it, and clearing it restores the earlier bytes. Malformed
 /// saved records are refused on load.
 #[test]
@@ -247,6 +247,16 @@ fn saved_mask_rule_round_trips_and_unset_keeps_bytes() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), plain);
 
     let text = String::from_utf8(saved[&path].clone()).unwrap();
+    let plain_text = String::from_utf8(plain[&path].clone()).unwrap();
+    let header = "\"format\": \"pcbcraft-board/88\"";
+    assert!(text.contains(header) && !plain_text.contains(header));
+    let mut relabelled = saved.clone();
+    relabelled.insert(path.clone(), text.replacen(header, "\"format\": \"pcbcraft-board/87\"", 1).into_bytes());
+    assert!(decode_documents(&relabelled).unwrap_err().contains("solder mask rules require board format pcbcraft-board/88"));
+    let start = plain_text.find("pcbcraft-board/").unwrap();
+    let end = start + plain_text[start..].find('"').unwrap();
+    relabelled.insert(path.clone(), format!("{}pcbcraft-board/88{}", &plain_text[..start], &plain_text[end..]).into_bytes());
+    assert!(decode_documents(&relabelled).unwrap_err().contains("that format requires one"));
     for mask in ["\"solder_mask\":{}", "\"solder_mask\":null", "\"solder_mask\":{\"min_mask_sliver_nm\":-5}"] {
         let mut documents = saved.clone();
         documents.insert(path.clone(), text.replace(authored, mask).into_bytes());

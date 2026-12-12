@@ -85,6 +85,7 @@ my-board/
   library/footprints/<library>/<footprint>.r<revision>.json
   library/models/<library>/<model>.r<revision>.json  # pinned 3D model records
   assets/                       # project-owned binary payloads, named by SHA-256
+  assets/<sha256>.step          # embedded 3D model bytes (Embed only)
 ```
 
 Opening `project.json` opens the entire project. Copy the folder or export its
@@ -106,8 +107,9 @@ Folder saves and packed exports write `pcbcraft-project/68` for `project.json`
 (`pcbcraft-project/69` while the project has
 [assembly variants](#assembly-variants) without pinned 3D model records, and
 `pcbcraft-project/70` while any placed part pins a 3D model record, with
-assembly variants optional, or `pcbcraft-project/71` when a placed component
-has simulation source settings), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/17 for the
+assembly variants optional, `pcbcraft-project/71` when a placed component
+has simulation source settings, and `pcbcraft-project/72` while the
+[3D model storage](#3d-model-storage) setting is not all Link), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/17 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
 `pcbcraft-board/59` for `board.json` unless its authored records require one of the
 [other current board write formats](#current-board-records). The instance document uses `pcbcraft-instances/12`.
@@ -339,6 +341,56 @@ already in current formats reuses the stored documents and keeps the file, also
 when it adds a missing `.pc` manifest. A `.pc` manifest still refuses a listed
 entry that is missing or whose digest changed. Folders and packed projects carry
 the same bytes.
+
+### 3D model storage
+
+`project.set_model_storage` chooses how the project keeps the geometry of its
+pinned model records, as one undo step through the same command in the editor
+and over MCP. **Link** (the default) saves only the record. **Embed** also saves
+the exact bytes once per hash as `assets/<sha256>.step`, so the project reopens
+offline with them. The project default and a mode for single models are saved in
+`project.json` under `pcbcraft-project/72`:
+
+```json
+"model_storage": {"default":"embed","models":[{"library":"parts-demo","id":"resistor-tall","revision":1,"mode":"link"}]},
+```
+
+- **Canonical form.** `default` is omitted when it is Link, `models` is omitted
+  when empty, and a model's mode is stored only when it differs from the default.
+  Entries are sorted by exact identity (library, id, revision), each listed once,
+  at most 4,096. A project whose setting is all Link writes no field and keeps
+  `pcbcraft-project/68` to `/71` with unchanged bytes. Project/72 requires
+  the field; earlier formats refuse it and refuse `assets/<sha256>.step` files.
+- **What Embed copies.** A pinned record is embedded when its mode is Embed, its
+  record says `redistribution: allowed`, and its bytes match the record's size and
+  SHA-256. The bytes come from the project itself or an installed library folder's
+  `models/assets/`, found by hash. Bytes that differ are refused, never substituted.
+- **Explicit choice.** When a model left in Embed cannot be embedded (redistribution
+  `not_allowed` or `unknown`, bytes unavailable or changed, or the 256 MiB total
+  reached), the command is refused and names each such model with its reason. To
+  keep one linked, choose `link` for it in the same edit; with an Embed default
+  that choice is saved.
+- **Switching.** Link removes the bytes from the project unless another model
+  still in Embed uses the same bytes; the record, the binding and its alignment do
+  not change, so returning to Link gives the bytes the project had before Embed.
+- **New parts.** An edit that pins a new model whose mode is Embed embeds its bytes
+  in the same edit. When that model cannot be embedded, the edit is not refused,
+  because a model never blocks electrical editing. The model keeps its Embed
+  setting without bytes, and the edit reports it: the MCP reply has a
+  `model_not_embedded` warning that names the model and the reason, with or
+  without inspection, and the editor shows the same message. A `link` choice, or
+  `project.set_model_storage` with Embed after the bytes are available, resolves it.
+- **Opening.** A model asset is used only when an embedded record verifies it.
+  An asset that is empty, whose bytes differ from its name, or that no embedded
+  record uses, never blocks the open and is left out of the next save. Its model
+  keeps its Embed setting without bytes until `project.set_model_storage` embeds it
+  again. An asset over 64 MiB, or files over the folder or archive totals, still
+  fail the open.
+- **Limits.** One model asset is at most 64 MiB, the model record's own limit, and
+  all model assets of a project at most 256 MiB. They count apart from the 48 MiB
+  document set and the 24 MiB of other project assets.
+- **Not yet.** The editor has no control for the mode yet, and missing or
+  mismatched model states are not reported yet.
 
 Board format `pcbcraft-board/17` extends the physical vocabulary through board/16
 with multi-pad terminal maps and explicitly `unconnected_pads`. Accepted input
@@ -603,7 +655,7 @@ least one named group in `setup.stackup.layer_groups`. It retains every earlier 
 circular copper and footprint locks. Within `setup.stackup`, `layer_groups` stores
 only authored named groups (group UUID, name and copper-layer UUIDs); derived
 groups are computed and never stored. Earlier headers reject `layer_groups`, even
-when empty. In formats 42, 43, 59–73, 75 and 79–87 the field is optional and disappears when the last
+when empty. In formats 42, 43, 59–73, 75 and 79–88 the field is optional and disappears when the last
 group is removed. Formats 27–33, 36 and 38–40 remain unsupported.
 
 ### Via stitch groups
@@ -618,7 +670,8 @@ entries, driving relations, unconnected-island area limits,
 [reference intent](#reference-intent), exact reviewed lineage and
 [circular-arc drawing edges](#curved-board-drawings) each optional, and it
 requires at least one grouped via. Format 87 also accepts the member, without
-requiring it, when a dimension stores a slanted edge. Every other header,
+requiring it, when a dimension stores a slanted edge, and so does
+[format 88](#solder-mask-rules). Every other header,
 including formats 80, 82, 83, 84 and 85, refuses the member, so a release whose
 newest board format is 85 or lower reports a grouped board as saved by a newer
 release. Boards without a
@@ -629,6 +682,18 @@ still has circular-arc edges, which stay in the file. Clipboard
 text never carries or accepts the member, and Cut refuses grouped vias rather
 than drop it.
 
+### Solder mask rules
+
+Boards whose rules set a [minimum solder mask sliver](../pcb/board-rules.md) use
+`pcbcraft-board/88`, with the value in the rules' `solder_mask` object. Format 88
+accepts every format 87 record, each optional, slanted relation witnesses, via
+stitch groups and drawing arcs included, and requires the rule. Every other header
+refuses it. The writer checks for this rule first, so it takes precedence over the
+format any other record selects. Builds whose newest board format is 87 or lower
+report such a board as saved by a newer release. Boards without the rule keep their
+format and bytes, and clearing it returns the board to the format its other records
+need.
+
 ### Straight-via teardrop intents
 
 Board format `pcbcraft-board/37` requires a copper board setup and a nonempty
@@ -638,7 +703,7 @@ parameters. Vertices, net membership and rule reports are never written to the
 board. Encoding orders the records by UUID; decoding rejects duplicate
 identities/sites, dangling attachments and unrepresentable parameters or shapes.
 Older board formats reject the new array. Format 37 does not permit circular
-tracks. Formats 42, 43, 59–73, 75 and 79–87 store teardrops as an optional array.
+tracks. Formats 42, 43, 59–73, 75 and 79–88 store teardrops as an optional array.
 See [straight via teardrops](../pcb/teardrop-records.md) for the command and current limits.
 
 ### Curved board drawings
@@ -657,8 +722,8 @@ exact review lineage optional. A board that also has
 [via stitch groups](#via-stitch-groups) saves the arcs under format 86 instead,
 and returns to format 85 with the arcs unchanged when its last stitch group is
 removed. A board where a dimension stores a slanted edge saves the arcs under
-format 87 and keeps format 87 when its arcs or its last stitch group are removed. Empty `arcs` arrays and drawing arcs under headers other than 85, 86
-and 87 are refused.
+format 87 and keeps format 87 when its arcs or its last stitch group are removed. Empty `arcs` arrays and drawing arcs under headers other than 85 to 88
+are refused.
 Without a slanted edge, removing
 all drawing arcs restores format 84 (with exact reference review lineage), 83 (with
 reference intent), 82 (with an unconnected-island area limit and a zone minimum width
@@ -681,14 +746,14 @@ Repeated `locked` members, null and nonboolean `locked` values are refused.
 Format 34 works with or without setup when the other records allow it. For example,
 material reports, via assignments, stack fields, assembly profile adoptions,
 origin, rules, zones, silkscreen and copper retain their existing validation.
-Formats 34, 35, 37, 41, 42, 43, 59–73, 75 and 79–87 accept active locks. Readers of other formats
+Formats 34, 35, 37, 41, 42, 43, 59–73, 75 and 79–88 accept active locks. Readers of other formats
 accept an explicit `false` on an otherwise valid placement. Fresh canonical
 encoding omits false. Native Save can retain an unchanged current board
 document verbatim, including explicit false.
 
 Historical format 26 requires [circular copper records](../pcb/circular-copper-records.md)
 and rejects active footprint locks. Format 34 requires an active footprint lock
-and rejects arcs. Format 35 requires both features. Formats 42, 43, 59–73, 75 and 79–87 allow them
+and rejects arcs. Format 35 requires both features. Formats 42, 43, 59–73, 75 and 79–88 allow them
 to be added or removed independently.
 
 The codecs store the flag alongside the existing placement ID, pose and pinned
@@ -799,7 +864,7 @@ content. It supports optional origin, rules, zones and earlier fields. Extended
 stack fields, explicit via assignments, material reports, circular copper arcs
 and footprint locks require at least formats 23, 24, 25, 26 and 34, respectively.
 These higher formats accept adoptions, and headers before 22 reject them.
-Adoptions are optional in formats 42, 43, 59–73, 75 and 79–87.
+Adoptions are optional in formats 42, 43, 59–73, 75 and 79–88.
 
 The project retains at most 64 identities (including retired watermarks), 128
 content revisions and 4096 corrections across retained revisions. An edit retires
@@ -818,7 +883,7 @@ Board format `pcbcraft-board/23` adds the stack fields: copper-stratum roles, ba
 copper and the tolerance and basis of finished copper thickness, and the stackup's
 declared finished board thickness, tolerance and minimum. It accepts a placement
 origin, assembly profile adoptions, board rules and every earlier physical field, and requires at least one of
-the new fields. Older headers, including 21, reject them. Formats 42, 43, 59–73, 75 and 79–87 support
+the new fields. Older headers, including 21, reject them. Formats 42, 43, 59–73, 75 and 79–88 support
 these fields when present. The [current setup profile format](../pcb/board-materials.md#silkscreen-and-portable-setup-profiles)
 also supports them as optional records. Historical profile versions 2, 3 and 5
 retain their original validation rules.
@@ -827,7 +892,7 @@ Board format `pcbcraft-board/24` adds optional scoped `net_assignment` objects t
 vias and requires at least one assignment. It accepts optional assembly profile
 adoptions, extended stack fields and earlier board fields; no derived membership
 is saved. Earlier headers, including assembly-profile board/22 and stack board/23,
-reject via intent. Formats 42, 43, 59–73, 75 and 79–87 omit the assignment in Automatic mode.
+reject via intent. Formats 42, 43, 59–73, 75 and 79–88 omit the assignment in Automatic mode.
 Null and nil addresses are refused. Historical unresolved
 targets remain readable. See [via net assignments](../pcb/via-net-assignments.md).
 
@@ -835,7 +900,7 @@ Board format `pcbcraft-board/25` adds thermal conductivity, thermal expansion,
 dielectric strength and CTI reports to embedded materials. It supports every earlier
 field, including stack fields, assigned via intent, assembly profiles, a placement origin and board rules, and
 requires at least one such report. Older headers reject them. Formats 26, 34 and
-35 can retain reports. Reports are optional in formats 42, 43, 59–73, 75 and 79–87.
+35 can retain reports. Reports are optional in formats 42, 43, 59–73, 75 and 79–88.
 Historical setup profile version 3 requires at least one report. Current
 setup profiles make them optional. See [thermal and insulation reports](../pcb/board-materials.md#thermal-and-insulation-reports).
 
@@ -845,7 +910,7 @@ Board format `pcbcraft-board/20` adds a required nonempty `zones` array and acce
 all board/19 fields, with board rules optional. A zone board with a placement
 origin uses at least format 21; assembly profiles, extended stack fields, assigned
 vias, material reports, circular copper arcs and footprint locks require at least
-historical formats 22, 23, 24, 25, 26 and 34, respectively. Formats 42, 43, 59–73, 75 and 79–87 preserve
+historical formats 22, 23, 24, 25, 26 and 34, respectively. Formats 42, 43, 59–73, 75 and 79–88 preserve
 all of these records when present. An absent array in board/20, an empty or
 null zone array in any supported format,
 or zones in a format below 20, is refused. Zones are
@@ -857,9 +922,9 @@ and retired identities. Inspection reports their state without retargeting them.
 The [zone guide](../pcb/copper-zone-outlines.md#storage-and-limits) defines the integer
 geometry and settings bounds. Options require priority, thermal gap, spoke width,
 connection style and minimum island area; omitted clearance inherits the board's
-rules. Formats 59–73, 75 and 79–87 also require the island-removal boolean, even when false.
+rules. Formats 59–73, 75 and 79–88 also require the island-removal boolean, even when false.
 Formats 73, 81 and 82 require a nonzero `min_unconnected_island_area_nm2` limit.
-Formats 83–87 accept it optionally.
+Formats 83–88 accept it optionally.
 Format 43 and earlier formats do not accept that field and load with
 connection-based island removal off. Explicit stored null and unknown fields
 are refused. Diagnostic single-file encoding refuses zone intent; folders,
@@ -901,13 +966,14 @@ optional (via stitch groups, drawing arcs, reference intent and exact review
 lineage included), and
 adds segments on slanted edges: both ends differ in x and in y. It is written
 only when a stored witness is slanted, in any row state, and it requires one.
+[Format 88](#solder-mask-rules) accepts slanted witnesses without requiring one.
 Every other header refuses a slanted witness. A board whose dimensions use only
 axis edges keeps its earlier header and bytes.
 
 ### Test-point records
 
 Board format `pcbcraft-board/43` introduced an optional `test_points` array
-to the format 42 vocabulary. Formats 59–73, 75 and 79–87 retain it unchanged. It is written only when at least one placed
+to the format 42 vocabulary. Formats 59–73, 75 and 79–88 retain it unchanged. It is written only when at least one placed
 pad or via carries a test-point mark, and is never stored empty. Each record has
 a `target` of the form
 `{"kind":"pad","footprint":"footprint-7","pad":"1"}` or
@@ -950,7 +1016,7 @@ multi-layer zone, or to `pcbcraft-board/82` with a zone minimum width or a
 driving relation. Format 71 also accepts the format 68 records, including via
 protection. Earlier headers, including formats 69 and 70, refuse
 `matching_groups`, and format 71 requires at least one group; formats 72, 73,
-75 and 79–87 accept groups without requiring them. Builds that predate format 71
+75 and 79–88 accept groups without requiring them. Builds that predate format 71
 identify a grouped board as a newer board format. A board that also has a
 [via stitch group](#via-stitch-groups) uses `pcbcraft-board/86`, which accepts
 matching groups without requiring them.
@@ -980,7 +1046,7 @@ A board that also has [via stitch groups](#via-stitch-groups) saves under
 without requiring them. A board where a dimension stores a slanted relation
 witness uses `pcbcraft-board/87`, which accepts every format 86 record, via
 stitch groups and drawing arcs included, each optional. The writer picks by
-feature precedence: a slanted witness first, then via stitch groups, then
+feature precedence: a [solder mask rule](#solder-mask-rules) first, then a slanted witness, then via stitch groups, then
 drawing arcs, then exact lineage, then reference intent. Clearing the intent
 restores the canonical bytes for the remaining features.
 
@@ -994,13 +1060,14 @@ so saving a project does not advance the format of an existing pinned footprint.
 
 | File | Format | Contents |
 |---|---|---|
-| `project.json` | `pcbcraft-project/68` (`/69` with assembly variants; `/70` with pinned 3D model records and optional assembly variants) | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
+| `project.json` | `pcbcraft-project/68` (`/69` with assembly variants; `/70` with pinned 3D model records and optional assembly variants; `/71` with simulation source settings; `/72` with a [3D model storage](#3d-model-storage) setting) | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
 | `variants/<variant-uuid>.json` | `pcbcraft-variant/1` | One named assembly variant of the project and its fitted choices. See [assembly variants](#assembly-variants). |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/12` | Board UUID, one circuit use and one occurrence per sheet, optional net registry and either membership representation. See [board instance records](#board-instance-records). |
 | `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59`–`/73`, `/75` or `/79`–`/87` (`/73` with an unconnected island area limit; `/81` when it also has multilayer zones but no zone minimum width or driving dimension; `/82` when it also has a zone minimum width or a driving dimension; `/83` with reference intent; `/84` with exact reviewed lineage; `/85` whenever a board drawing has circular-arc edges; `/86` with via stitch groups; `/87` when a dimension stores a slanted edge; also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy; version 60 adds board-local footprint pad overrides; version 61 adds board-only footprints; version 62 adds filled silkscreen polygons; version 63 adds zone holes; version 64 adds copper-pour keepouts; version 65 adds standalone silkscreen text; version 66 adds local nets; version 67 adds windowed paste openings in pad overrides; version 68 adds via protection; version 69 adds the zone fill minimum width; version 70 adds copper zones on several layers; version 71 adds length-matching groups; version 72 versions solder mask stackup entries; version 73 adds a zone's unconnected-island area limit; version 75 adds zone fill minimum widths to version 79, for boards that also have multi-layer zones, length-matching groups or solder mask entries; version 79 carries multi-layer zones with length-matching groups or solder mask entries; version 80 adds driving board relations with the version 75 and 79 records optional; version 81 carries that island area limit with multi-layer zones; version 82 carries island area limits together with zone fill minimum widths or driving relations; version 83 adds reference intent (plane defaults, profiles and reviewed net lineage) carrying the whole ladder below; version 84 records exact branch fingerprints in reviewed lineage; version 85 adds circular-arc edges on non-copper board drawings; version 86 adds via stitch groups with every version 85 record optional; version 87 adds relation witnesses on slanted edges with every version 86 record optional |
 | `library/symbols/<library>/<symbol>.r<revision>.json` | `pcbcraft-symbol/1` | One full pinned symbol copy, including its library ID |
 | `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance, and any authored assembly orientation statement or assembly label settings |
-| `library/models/<library>/<model>.r<revision>.json` | `pcbcraft-model/1` (accepted only with `project.json` format `pcbcraft-project/70`) | One pinned 3D model record bound by a pinned part's package; never its geometry bytes |
+| `library/models/<library>/<model>.r<revision>.json` | `pcbcraft-model/1` (accepted only with `project.json` format `pcbcraft-project/70`, `/71` or `/72`) | One pinned 3D model record bound by a pinned part's package; never its geometry bytes |
+| `assets/<sha256>.step` | Exact STEP bytes (accepted only with `project.json` format `pcbcraft-project/72`) | The geometry of an embedded model record; see [3D model storage](#3d-model-storage) |
 | `library/lifecycle.json` | No own `format` field; optional, and accepted only with `project.json` format `pcbcraft-project/68` | Adopted publisher lifecycle assertions (full content) and project lifecycle policies; see the [lifecycle schema](../schemas/lifecycle-v1.schema.json) |
 
 A sheet-list entry contains `id`, `name` and `file`. The file and the document's
@@ -1669,7 +1736,7 @@ format instead of dropping retained physical state.
 
 Board format 11 retains that baseline while allowing desired assignments to differ
 from accepted placements. Format 11 requires pending package intent.
-Formats 42, 43, 59–73, 75 and 79–87 support both states. Apply or resetting intent removes the difference. Desired
+Formats 42, 43, 59–73, 75 and 79–88 support both states. Apply or resetting intent removes the difference. Desired
 mappings validate against live logical terminals and pinned package pads, while
 accepted footprint mappings validate independently against historical terminals.
 `pcb.apply_footprint_revision` replaces one matching desired and accepted package
@@ -1702,7 +1769,7 @@ The radius is derived from center/start, not stored. Each arc occupies one line
 in UUID order, at most 4,096 per board. End radial error is at most 1 nm inclusive;
 zero radius, zero sweep, full circles, invalid dimensions/layers and duplicate
 copper IDs are rejected with exact integer predicates. Formats 26 and 35 require
-nonempty `arcs`. Formats 41, 42, 43, 59–73, 75 and 79–87 support arcs as an optional array.
+nonempty `arcs`. Formats 41, 42, 43, 59–73, 75 and 79–88 support arcs as an optional array.
 Native documents and archives round-trip the exact records; the diagnostic
 single-file writer refuses them. Copper connectivity, ratsnest, via inspection,
 engine short detection, shared clearance queries, DRC and zone refill evaluate
@@ -1927,14 +1994,27 @@ A `.pc` contains the same relative document paths and a root `manifest.json`:
 ```
 
 The abbreviated example has no binary assets. `parts` lists the project documents, and
-`assets` lists the binary payloads under `assets/<lowercase SHA-256>`. Each list is
+`assets` lists the binary payloads under `assets/<lowercase SHA-256>` and the embedded
+model assets under `assets/<lowercase SHA-256>.step`. Each list is
 sorted by path and records the exact size and SHA-256 digest. A packaged footprint
 asset must name a payload whose path and digest agree. Working folders carry no
 manifest, and their asset filenames still authenticate the payload bytes.
 
 A present manifest is authoritative. Missing parts, unlisted files, duplicate
 claims, malformed manifests, unknown versions and size/digest mismatches fail
-the open. A broken manifest never falls back to manifest-less loading.
+the open.
+
+An archive that holds a pinned model record or an embedded model asset is
+written as `pcbcraft-container/4`; every other archive stays
+`pcbcraft-container/3`, and an unchanged save keeps its bytes. Container/4 has
+the same rules with one exception: a listed model record
+(`library/models/...`) or model asset (`assets/<sha256>.step`) whose file is
+missing or differs from its entry is left out, and the project opens, as long as
+the entry stays within the size limits. Its binding stays, and the next save
+rewrites the archive without it. An unlisted
+file still fails the open, as does any other entry that is missing or changed.
+Container/3 refuses model assets. Earlier releases refuse container/4 as saved
+by a newer PCBCraft. A broken manifest never falls back to manifest-less loading.
 A ZIP whose manifest names no PCBCraft container format, such as a fabrication
 output ZIP, or that has no `project.json` at its top level or in one top-level
 folder, is refused with a message that starts "This ZIP is not a PCBCraft
@@ -1969,10 +2049,12 @@ comments. A first save of a manifest-less archive intentionally adds the manifes
 | Legacy single JSON document | 4 MiB |
 | Each split JSON document | 16 MiB |
 | Each binary asset payload | 8 MiB |
-| All split documents and assets combined | 48 MiB |
+| All split documents and assets combined, apart from model assets | 48 MiB |
+| Each embedded model asset | 64 MiB |
+| All embedded model assets | 256 MiB |
 | Project documents and assets | 4,096 |
-| Container v3 manifest | 1 MiB |
-| Packed file | 64 MiB |
+| Container v3 or v4 manifest | 1 MiB |
+| Packed file | 512 MiB |
 
 These bounds supplement existing symbol, wire, geometry and library-definition
 limits; separating files does not remove those model constraints.
@@ -2304,7 +2386,7 @@ this build reads, Open reports `<path>: saved by a newer PCBCraft in format
 Retired or skipped older numbers keep their own refusal.
 
 The fixed `project.json` filename identifies the new unpacked layout, and packed
-projects use `pcbcraft-container/3`. Existing split document schema versions
+projects use `pcbcraft-container/3` (`/4` with model entries). Existing split document schema versions
 remain supported under the new entry-point path; sheet, board and library
 schemas are unchanged. New hand-zipped folders use `project.json`; previous
 `project.pc` split ZIPs are also accepted for upgrade. Desktop Save or browser
