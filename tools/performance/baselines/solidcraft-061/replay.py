@@ -3,11 +3,31 @@
 import argparse
 import hashlib
 import json
-import os
 import platform
 from pathlib import Path
 import subprocess
 import time
+
+
+def project_compiler(root, output):
+    """Ask Cargo to select the compiler using the project's cwd and configuration.
+
+    A fresh, dependency-free crate prevents Cargo from caching away the version
+    query. Keep its sources and diagnostics outside the measured oracle build.
+    """
+    probe = output / "compiler-probe"
+    probe.mkdir()
+    (probe / "Cargo.toml").write_text('[package]\nname = "pcbcraft-compiler-probe"\nversion = "0.0.0"\nedition = "2021"\n[workspace]\n')
+    (probe / "src").mkdir()
+    (probe / "src/main.rs").write_text("fn main() {}\n")
+    command = ["cargo", "rustc", "--offline", "--manifest-path", str(probe / "Cargo.toml"), "--target-dir", str(probe / "target"), "--bin", "pcbcraft-compiler-probe", "--", "--version"]
+    result = subprocess.run(command, cwd=root, capture_output=True, text=True)
+    (output / "compiler.log").write_text(result.stdout + result.stderr)
+    result.check_returncode()
+    compiler = result.stdout.strip()
+    if not compiler:
+        raise RuntimeError("Cargo compiler probe returned no version; see compiler.log")
+    return compiler
 
 
 def main():
@@ -18,6 +38,7 @@ def main():
     args = parser.parse_args()
     root, output = args.project.resolve(), args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
+    compiler = project_compiler(root, output)
     build = ["cargo", "test", "--locked", "--profile", "ci", "-j", "5", "-p", "pcbcraft-geometry", "--test", "step_fixtures", "--no-run", "--message-format=json"]
     result = subprocess.run(build, cwd=root, capture_output=True, text=True)
     (output / "build.jsonl").write_text(result.stdout)
@@ -40,7 +61,7 @@ def main():
     report = {
         "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
         "platform": platform.platform(),
-        "compiler": subprocess.check_output([os.environ.get("RUSTC", "rustc"), "--version"], cwd=root, text=True).strip(),
+        "compiler": compiler,
         "profile": "ci",
         "command": command,
         "fixture_sha256": {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted((root / "crates/geometry/tests/fixtures/step").iterdir())},

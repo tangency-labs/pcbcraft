@@ -41,6 +41,11 @@ Use the same compiler/profile, shared cache configuration and available job
 budget for both. Compare the saved fixture hashes before interpreting samples.
 The output directories must not already exist; the runner preserves all samples
 and requires exactly one passing oracle in each process.
+Before building the oracle, it asks Cargo to run a fresh, dependency-free
+compiler-version probe from the project directory. This honors Cargo's compiler
+configuration and environment overrides without parsing them in the runner.
+The probe sources and `compiler.log` are retained with the output; its work is
+outside the measurements.
 
 ## Renderer and menus
 
