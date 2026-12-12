@@ -653,6 +653,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                 diameter_nm: via_diameter_nm,
                 drill_nm: via_drill_nm,
                 test_points: Default::default(),
+                stitch_group: None,
             });
         }
     }
