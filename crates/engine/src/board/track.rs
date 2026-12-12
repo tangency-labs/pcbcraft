@@ -2573,11 +2573,7 @@ fn retarget_replacement_teardrops(board: &mut crate::board::Board, origins: &BTr
             continue;
         }
         if let Some(&leg) = fragments.iter().find(|&&id| {
-            board
-                .tracks
-                .binary_search_by_key(&id, |track| track.id)
-                .ok()
-                .is_some_and(|i| board.tracks[i].start == at || board.tracks[i].end == at)
+            board.tracks.binary_search_by_key(&id, |track| track.id).ok().is_some_and(|i| board.tracks[i].start == at || board.tracks[i].end == at)
         }) {
             td.track = leg;
         }

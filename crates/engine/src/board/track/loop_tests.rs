@@ -4034,8 +4034,7 @@ fn wide_via_loop_reports_width_blocker_when_remove_vias_false_and_preserves_lock
     {
         let (mut s, front, a, b, old_tracks, _) = build_wide_via_loop();
         let locked_id = old_tracks[0];
-        s.apply(SET_COPPER_LOCKED, &json!({"board": board(&s), "tracks": [locked_id], "locked": true, "expected_revision": s.revision()}))
-            .unwrap();
+        s.apply(SET_COPPER_LOCKED, &json!({"board": board(&s), "tracks": [locked_id], "locked": true, "expected_revision": s.revision()})).unwrap();
         let params = json!({
             "board": board(&s),
             "layer": front,

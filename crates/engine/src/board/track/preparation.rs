@@ -1103,7 +1103,9 @@ impl CopperEditJob {
         let needs_revalidation = !candidate.board.teardrops.is_empty()
             || (report.changed() && (has_placed_net_ties(&candidate) || self.needs_relation_islands(&candidate)));
         let needs_via_inspection = self.inspect_vias && self.via_inspection.is_none();
-        if (needs_revalidation || needs_via_inspection) && let Some(lands) = &self.lands {
+        if (needs_revalidation || needs_via_inspection)
+            && let Some(lands) = &self.lands
+        {
             // Rebuild copper contacts and run teardrop regeneration, net-tie validation,
             // relation island checks, or routed via inspection against the post-loop-removal
             // board before finalizing.
