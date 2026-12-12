@@ -111,8 +111,8 @@ impl Editor for LiveEditor<'_> {
     fn zone_unfill(&mut self, params: &Value) -> Option<Result<Value, pcbcraft_engine::CommandError>> {
         Some(self.app.queue_zone_unfill(self.ctx, params))
     }
-    /// Refill returns source-qualified pending state while the existing bounded worker runs.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Refill returns source-qualified pending state while the existing bounded worker runs, in
+    /// the browser too, so a cold pour never blocks the page as the engine's one-call refill would.
     fn zone_refill(&mut self, params: &Value) -> Option<Result<Value, pcbcraft_engine::CommandError>> {
         Some(self.app.queue_zone_refill(self.ctx, params))
     }

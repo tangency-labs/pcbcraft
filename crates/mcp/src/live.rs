@@ -418,6 +418,9 @@ fn timing_member_bytes(value: &Value, has_other_members: bool) -> usize {
     b"\"_timing\":".len().saturating_add(value_bytes).saturating_add(usize::from(has_other_members))
 }
 
+/// Read a credential file as UTF-8 text for the native credential loaders. At most
+/// [`MAX_CREDENTIAL_FILE`] bytes are read before parsing: a larger file is refused as too large,
+/// and an unreadable or non-UTF-8 file is refused with the I/O error and its path.
 #[cfg(not(target_arch = "wasm32"))]
 fn read_credential_file(path: &Path, kind: &str) -> Result<String, String> {
     use std::io::Read;
