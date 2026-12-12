@@ -221,13 +221,6 @@ impl HoleCheck {
         self.open(index, true, geometry).candidates
     }
 
-    /// The hole-to-hole findings [`Self::step`] reports for hole `index`, in the same order:
-    /// each pair with a later hole, by that hole's index.
-    pub(super) fn pairs_after(&self, index: usize, geometry: &BoardGeometry) -> Vec<(usize, Violation)> {
-        let candidates = self.pair_candidates(index, geometry);
-        candidates.into_iter().filter_map(|other| Some((other, self.measure_pair(index, other)?))).collect()
-    }
-
     /// The hole-to-copper findings [`Self::step`] reports for hole `index`, in the same order:
     /// one per copper object, by name.
     pub(super) fn copper_findings(&self, index: usize, geometry: &BoardGeometry) -> Vec<Violation> {

@@ -391,7 +391,7 @@ fn changed_copper<'a>(before: &'a ClearanceQuery, after: &'a ClearanceQuery) -> 
     let (old, new) = (group(before), group(after));
     let mut seeds = BTreeSet::new();
     for (name, items) in &old {
-        if new.get(name).is_none_or(|others| others.len() != items.len() || !items.iter().zip(others).all(|(a, b)| same(*a, *b))) {
+        if new.get(name).is_none_or(|others| others.len() != items.len() || !items.iter().zip(others).all(|(a, b)| same(a, b))) {
             seeds.insert(*name);
         }
     }
