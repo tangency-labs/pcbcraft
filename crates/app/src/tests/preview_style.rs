@@ -665,7 +665,19 @@ fn footprint_editor_pad_placement_and_trailing_preview_three_states() {
     };
     let paint_pad = |state: PreviewState| {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            board::footprint_with_state(ui.painter(), &[pad.clone()], &[], "", pad.center, copper, false, false, false, egui::Vec2::ZERO, state);
+            board::footprint_with_state(
+                ui.painter(),
+                std::slice::from_ref(&pad),
+                &[],
+                "",
+                pad.center,
+                copper,
+                false,
+                false,
+                false,
+                egui::Vec2::ZERO,
+                state,
+            );
         });
         output.textures_delta.clear();
         let hatches = output
