@@ -151,6 +151,8 @@ fn path_handle_sides(points: &[Pos2], closed: bool) -> Vec<Option<f32>> {
         .collect()
 }
 
+/// Draw one white square handle with sides of `side` points, bordered inside in `color`. A handle
+/// smaller than [`HANDLE_SIDE`] gets a thinner border, so its white centre still shows.
 fn handle(p: &Painter, center: Pos2, side: f32, color: Color32) {
     let border = Stroke::new(if side < HANDLE_SIDE { 1. } else { 1.5 }, color);
     p.rect(Rect::from_center_size(center, vec2(side, side)), 0, Color32::WHITE, border, egui::StrokeKind::Inside);
