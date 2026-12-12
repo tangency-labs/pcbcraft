@@ -67,6 +67,7 @@ mod home;
 mod inline_text;
 mod inspection_selection;
 mod issue_report;
+mod junction_detach;
 pub mod keymap;
 #[cfg(not(target_arch = "wasm32"))]
 mod kicad_import_ui;
@@ -347,6 +348,8 @@ enum Dialog {
     Variants(Box<assembly_variants::Table>),
     /// The BOM table with its build, row mode and export format.
     Bom(Box<assembly_export::Table>),
+    /// Lists a junction's branches and previews detaching the chosen one, for its opening view and revision.
+    DetachBranch(Box<junction_detach::Edit>),
     AddLibrary(Option<String>),
     DeleteLibrary(native_sources::lifecycle::DeleteDraft),
     #[cfg(not(target_arch = "wasm32"))]
@@ -1265,6 +1268,10 @@ impl PcbApp {
                 None => return,
             },
             WireAction::Break => (pcbcraft_engine::BREAK_WIRE, Some(leg.inside())),
+            WireAction::DetachBranch => {
+                self.begin_detach_branch(leg);
+                return;
+            }
             WireAction::DeleteSegment => (pcbcraft_engine::DELETE_WIRE_SEGMENT, Some(leg.inside())),
             WireAction::Delete => (pcbcraft_engine::DELETE_WIRE, None),
         };
@@ -3272,6 +3279,7 @@ impl PcbApp {
             Dialog::ComponentTable(table) => self.component_table_dialog(ctx, table),
             Dialog::Variants(table) => self.variants_dialog(ctx, table),
             Dialog::Bom(table) => self.bom_dialog(ctx, table),
+            Dialog::DetachBranch(edit) => self.detach_branch_dialog(ctx, *edit),
             Dialog::NativePart(edit) => self.native_part_properties_dialog(ctx, *edit),
             Dialog::AddLibrary(source) => self.add_library_dialog(ctx, source),
             Dialog::DeleteLibrary(draft) => self.delete_library_dialog(ctx, draft),

@@ -1972,6 +1972,10 @@ pub const HEAL_WIRES: &str = "schematic.heal_wires";
 pub const BREAK_WIRE: &str = "schematic.break_wire";
 /// Remove one straight leg of a wire, leaving the rest of its route with free ends.
 pub const DELETE_WIRE_SEGMENT: &str = "schematic.delete_wire_segment";
+/// List the wire branches at a junction and preview detaching one. Read-only.
+pub const INSPECT_JUNCTION: &str = "schematic.inspect_junction";
+/// Detach one wire branch from a junction, keeping its far end and the other branches.
+pub const DETACH_JUNCTION_BRANCH: &str = "schematic.detach_junction_branch";
 /// Move and optionally orient a symbol, retaining connections or preserving its old wire paths.
 pub const MOVE_SYMBOL: &str = "schematic.move_symbol";
 /// Turn a symbol a quarter turn counterclockwise.
@@ -2912,6 +2916,26 @@ const CATALOG: &[Command] = &[
         params: &[
             WIRE,
             Param { required: true, name: "at", summary: "Point inside one leg of the wire's drawn route, not on a corner", kind: ParamKind::Point },
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
+        id: INSPECT_JUNCTION,
+        title: "Inspect Junction",
+        summary: "List the wire branches meeting at a junction. Each branch shows its heading and far end. With a wire, preview what stays connected and what separates if that branch is detached. Read-only.",
+        params: &[
+            Param { required: true, name: "junction", summary: "Junction ID from inspection", kind: ParamKind::JunctionId },
+            Param { required: false, name: "wire", summary: "Wire ID of the branch to preview detaching", kind: ParamKind::WireId },
+            Param { required: false, ..EXPECTED_REVISION },
+        ],
+    },
+    Command {
+        id: DETACH_JUNCTION_BRANCH,
+        title: "Detach Junction Branch",
+        summary: "Detach one wire end from a schematic junction. The chosen end gets its own free endpoint at the same point. The wire keeps its far end, the junction keeps its other branches, and nothing moves. Needs two or more wire ends at the junction. Undoable.",
+        params: &[
+            Param { required: true, name: "junction", summary: "Junction ID from inspection", kind: ParamKind::JunctionId },
+            Param { required: true, name: "wire", summary: "Wire ID of the branch to detach; it must end at the junction", kind: ParamKind::WireId },
             EXPECTED_REVISION,
         ],
     },
@@ -6667,6 +6691,8 @@ impl Session {
             | JOIN_WIRES
             | BREAK_WIRE
             | DELETE_WIRE_SEGMENT
+            | INSPECT_JUNCTION
+            | DETACH_JUNCTION_BRANCH
             | MOVE_WIRE_SEGMENT
             | MOVE_WIRE_CORNER
             | MOVE_JUNCTION
@@ -6932,6 +6958,9 @@ impl Session {
         if id == wire::cleanup::PREVIEW {
             self.validate_project_command(id, params)?;
             return self.preview_wire_cleanup(params);
+        }
+        if id == INSPECT_JUNCTION {
+            return self.inspect_junction(params).map(|inspection| inspection.inspect());
         }
         if id == sheets::page::LIST_TEMPLATES {
             check_params(command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?, params)?;
@@ -7932,6 +7961,8 @@ impl Session {
                 | JOIN_WIRES
                 | BREAK_WIRE
                 | DELETE_WIRE_SEGMENT
+                | INSPECT_JUNCTION
+                | DETACH_JUNCTION_BRANCH
                 | MOVE_WIRE_SEGMENT
                 | MOVE_WIRE_CORNER
                 | MOVE_JUNCTION
@@ -8147,6 +8178,10 @@ impl Session {
             HEAL_WIRES => self.heal_wires(params)?,
             BREAK_WIRE => self.break_wire(params)?,
             DELETE_WIRE_SEGMENT => self.delete_wire_segment(params)?,
+            INSPECT_JUNCTION => {
+                self.junction_inspection(params)?;
+            }
+            DETACH_JUNCTION_BRANCH => self.detach_junction_branch(params)?,
             MOVE_SYMBOL => self.move_symbol(params)?,
             clipboard_text::LABELS | clipboard_text::OUTLINE => {
                 self.prepare_text_clipboard(id, params)?;

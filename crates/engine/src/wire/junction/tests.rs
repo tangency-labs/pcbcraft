@@ -1,0 +1,547 @@
+use super::*;
+use crate::{DETACH_JUNCTION_BRANCH, DRAW_WIRE, HEAL_WIRES, PLACE_SYMBOL, net_labels, persistence};
+use serde_json::json;
+
+/// Build a model point in schematic grid units.
+fn p(x: i64, y: i64) -> Point {
+    Point { x_nm: x * crate::schematic::GRID_NM, y_nm: y * crate::schematic::GRID_NM }
+}
+
+/// Execute a fixture edit against the session's current revision.
+fn run(s: &mut Session, command: &str, mut params: Value) {
+    params["expected_revision"] = json!(s.revision());
+    s.apply(command, &params).unwrap_or_else(|error| panic!("{command}: {error}"));
+}
+
+/// A T: a trunk (0,0)–(10,0) with a branch from (5,0) down and across to a resistor pin, beside an
+/// unrelated crossing at (20,0) that has no junction. Returns the session, the T's junction and
+/// the branch wire's ID.
+fn tee() -> (Session, u64, String) {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Branches"})).unwrap();
+    run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(15,12).x_nm,"y_nm":p(15,12).y_nm}));
+    run(&mut s, DRAW_WIRE, json!({"from":p(0,0),"to":p(10,0),"bends":[]}));
+    let trunk = s.project().unwrap().wires()[0].id();
+    // The upper (or left) pin, so the route reaches it without passing the other pin.
+    let pins = s.project().unwrap().symbols()[0].terminals();
+    let pin = *pins.iter().min_by_key(|pin| s.project().unwrap().terminal_position(**pin).map(|at| (at.y_nm, at.x_nm))).unwrap();
+    let at = s.project().unwrap().terminal_position(pin).unwrap();
+    // Down from the trunk, then across to the pin when it is not directly below.
+    let corner = Point { x_nm: p(5, 0).x_nm, y_nm: at.y_nm };
+    let bends = if corner == at { vec![] } else { vec![corner] };
+    run(&mut s, DRAW_WIRE, json!({"from":{"wire":trunk,"at":p(5,0)},"to":WireEndpoint::Terminal(pin).inspect(),"bends":bends}));
+    run(&mut s, DRAW_WIRE, json!({"from":p(20,-5),"to":p(20,5),"bends":[]}));
+    run(&mut s, DRAW_WIRE, json!({"from":p(15,0),"to":p(25,0),"bends":[]}));
+    let project = s.project().unwrap();
+    let (junction, _) = project.junctions().find(|(id, _)| project.junction_degree(*id) == 3).unwrap();
+    let branch = project
+        .wires()
+        .iter()
+        .find(|w| w.endpoints.contains(&WireEndpoint::Junction(junction)) && w.endpoints.contains(&WireEndpoint::Terminal(pin)))
+        .unwrap()
+        .id();
+    (s, junction, branch)
+}
+
+/// The pin number of a terminal endpoint.
+fn pin_number(end: WireEndpoint) -> String {
+    match end {
+        WireEndpoint::Terminal(pin) => pin.number().to_owned(),
+        _ => panic!("not a pin"),
+    }
+}
+
+/// Every wire's ID with its endpoints and drawn route.
+fn wiring(project: &Project) -> Vec<(String, [WireEndpoint; 2], Vec<Point>)> {
+    project.wires().iter().map(|w| (w.id(), w.endpoints, project.wire_path(w))).collect()
+}
+
+/// Detaching the branch gives only its junction end a new free endpoint at the same point. The
+/// branch keeps its pin, the trunk halves keep the junction, the unrelated crossing is untouched
+/// and nothing moves; the schematic gains exactly one net.
+#[test]
+fn detaching_a_branch_keeps_its_far_end_and_the_other_branches() {
+    let (mut s, junction, branch) = tee();
+    let before = s.snapshot().unwrap();
+    let nets = before.connectivity().nets.len();
+    let inspected = s.inspect_junction(&json!({"junction":format!("junction-{junction}")})).unwrap();
+    assert_eq!(inspected.branches.len(), 3);
+    let row = inspected.branches.iter().find(|b| b.wire == branch).unwrap();
+    assert_eq!(row.heading, Some(Heading::Down));
+    assert!(matches!(row.far_end, WireEndpoint::Terminal(_)));
+    assert!(row.far_label.ends_with(&format!(" pin {}", pin_number(row.far_end))), "{}", row.far_label);
+    let mut headings: Vec<_> = inspected.branches.iter().filter_map(|b| b.heading).map(Heading::name).collect();
+    headings.sort_unstable();
+    assert_eq!(headings, ["down", "left", "right"]);
+
+    run(&mut s, DETACH_JUNCTION_BRANCH, json!({"junction":format!("junction-{junction}"),"wire":branch}));
+    let after = s.snapshot().unwrap();
+    let moved = after.wires().iter().find(|w| w.id() == branch).unwrap();
+    let old = before.wires().iter().find(|w| w.id() == branch).unwrap();
+    let end = old.endpoints.iter().position(|e| *e == WireEndpoint::Junction(junction)).unwrap();
+    let WireEndpoint::Junction(fresh) = moved.endpoints[end] else { panic!("the detached end is a free endpoint") };
+    assert_ne!(fresh, junction);
+    assert_eq!(after.endpoint_position(moved.endpoints[end]), before.endpoint_position(WireEndpoint::Junction(junction)));
+    assert_eq!(moved.endpoints[1 - end], old.endpoints[1 - end]);
+    assert_eq!(after.junction_degree(junction), 2);
+    assert_eq!(after.junction_degree(fresh), 1);
+    for ((id, ends, path), (old_id, old_ends, old_path)) in wiring(&after).into_iter().zip(wiring(&before)) {
+        assert_eq!((&id, &path), (&old_id, &old_path));
+        if id != branch {
+            assert_eq!(ends, old_ends, "{id}");
+        }
+    }
+    assert_eq!(after.connectivity().nets.len(), nets + 1);
+}
+
+/// Points where fewer than two wire ends meet, missing IDs, a wire that does not end at the
+/// junction and a stale revision are refused with the revision, history and snapshot unchanged.
+#[test]
+fn refusals_leave_the_revision_history_and_snapshot_unchanged() {
+    let (mut s, junction, branch) = tee();
+    let before = s.snapshot().unwrap();
+    let project = s.project().unwrap();
+    let (free, _) = project.junctions().find(|(id, _)| project.junction_degree(*id) == 1).unwrap();
+    let crossing = project.wires().last().unwrap().id();
+    let (revision, history) = (s.revision(), s.undo.len());
+    let junction = format!("junction-{junction}");
+    let cases = [
+        (
+            json!({"junction":format!("junction-{free}"),"wire":project.wires().iter().find(|w| w.endpoints.contains(&WireEndpoint::Junction(free))).unwrap().id()}),
+            "not a junction",
+        ),
+        (json!({"junction":"junction-999999","wire":branch}), "junction does not exist"),
+        (json!({"junction":junction,"wire":"wire-999999"}), "wire does not exist"),
+        (json!({"junction":junction,"wire":crossing}), "does not end at the junction"),
+    ];
+    for (mut params, message) in cases {
+        params["expected_revision"] = json!(revision);
+        let error = s.apply(DETACH_JUNCTION_BRANCH, &params).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+        assert_eq!(s.inspect_junction(&params).unwrap_err().to_string(), error.to_string());
+        assert_eq!((s.revision(), s.undo.len()), (revision, history));
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    }
+    let stale = json!({"junction":junction,"wire":branch,"expected_revision":revision - 1});
+    assert!(matches!(s.apply(DETACH_JUNCTION_BRANCH, &stale), Err(CommandError::StaleRevision { .. })));
+    assert!(matches!(s.inspect_junction(&stale), Err(CommandError::StaleRevision { .. })));
+    assert_eq!((s.revision(), s.undo.len()), (revision, history));
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+/// The read-only preview names the same new endpoint and the same two sides as the committed
+/// edit, and computing it changes nothing.
+#[test]
+fn the_preview_matches_the_committed_result() {
+    let (mut s, junction, branch) = tee();
+    let before = s.snapshot().unwrap();
+    let params = json!({"junction":format!("junction-{junction}"),"wire":branch,"expected_revision":s.revision()});
+    let preview = s.inspect_junction(&params).unwrap().detach.unwrap();
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(preview.separates.wires, vec![branch.clone()]);
+    assert_eq!(preview.separates.terminals.len(), 1);
+    assert_eq!(preview.stays.wires.len(), 2);
+    assert!(preview.stays.terminals.is_empty());
+    assert!(!preview.still_connected);
+    assert_eq!(s.execute(INSPECT_JUNCTION, &params).unwrap(), s.inspect_junction(&params).unwrap().inspect());
+
+    s.apply(DETACH_JUNCTION_BRANCH, &params).unwrap();
+    let after = s.project().unwrap();
+    let moved = after.wires().iter().find(|w| w.id() == branch).unwrap();
+    assert!(moved.endpoints.contains(&WireEndpoint::Junction(preview.new_end)));
+    assert_eq!(after.side_from(WireEndpoint::Junction(junction)), preview.stays);
+    assert_eq!(after.side_from(WireEndpoint::Junction(preview.new_end)), preview.separates);
+}
+
+/// A branch that also reaches the junction through another route is reported as still
+/// connected, and detaching it changes no net.
+#[test]
+fn a_branch_with_another_route_stays_connected() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Loop"})).unwrap();
+    run(&mut s, DRAW_WIRE, json!({"from":p(0,0),"to":p(10,0),"bends":[]}));
+    let trunk = s.project().unwrap().wires()[0].id();
+    run(&mut s, DRAW_WIRE, json!({"from":{"wire":trunk,"at":p(5,0)},"to":p(5,6),"bends":[]}));
+    let project = s.project().unwrap();
+    let (junction, _) = project.junctions().find(|(id, _)| project.junction_degree(*id) == 3).unwrap();
+    let (corner, _) = project.junctions().find(|(_, at)| *at == p(10, 0)).unwrap();
+    let (foot, _) = project.junctions().find(|(_, at)| *at == p(5, 6)).unwrap();
+    run(
+        &mut s,
+        DRAW_WIRE,
+        json!({"from":{"junction":format!("junction-{foot}")},"to":{"junction":format!("junction-{corner}")},"bends":[p(10,6)],"auto_heal":false}),
+    );
+    let project = s.project().unwrap();
+    let nets = project.connectivity().nets.len();
+    let branch = project
+        .wires()
+        .iter()
+        .find(|w| project.wire_path(w).contains(&p(5, 6)) && w.endpoints.contains(&WireEndpoint::Junction(junction)))
+        .unwrap()
+        .id();
+    let params = json!({"junction":format!("junction-{junction}"),"wire":branch,"expected_revision":s.revision()});
+    let preview = s.inspect_junction(&params).unwrap().detach.unwrap();
+    assert!(preview.still_connected);
+    s.apply(DETACH_JUNCTION_BRANCH, &params).unwrap();
+    assert_eq!(s.project().unwrap().connectivity().nets.len(), nets);
+}
+
+/// The detach is one undo step, and redo restores the same snapshot.
+#[test]
+fn undo_and_redo_restore_the_detach_in_one_step() {
+    let (mut s, junction, branch) = tee();
+    let before = s.snapshot().unwrap();
+    run(&mut s, DETACH_JUNCTION_BRANCH, json!({"junction":format!("junction-{junction}"),"wire":branch}));
+    let after = s.snapshot().unwrap();
+    s.apply("edit.undo", &Value::Null).unwrap();
+    crate::assert_same_content(&before, &s.snapshot().unwrap());
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&after, &s.snapshot().unwrap()));
+}
+
+/// The new free end survives save and reopen and is not merged back by healing: coincident
+/// endpoints stay separate unless joined explicitly. Healing may join the two trunk halves,
+/// which now meet straight at a two-wire joint, but the trunk still runs end to end.
+#[test]
+fn the_detached_end_survives_save_reopen_and_healing() {
+    let (mut s, junction, branch) = tee();
+    run(&mut s, DETACH_JUNCTION_BRANCH, json!({"junction":format!("junction-{junction}"),"wire":branch}));
+    let after = s.snapshot().unwrap();
+    let fresh = after
+        .wires()
+        .iter()
+        .find(|w| w.id() == branch)
+        .unwrap()
+        .endpoints
+        .into_iter()
+        .find_map(|end| match end {
+            WireEndpoint::Junction(id) => Some(id),
+            _ => None,
+        })
+        .unwrap();
+    assert_ne!(fresh, junction);
+    let saved = persistence::encode_documents(after.clone()).unwrap();
+    let reopened = persistence::decode_documents(&saved).unwrap();
+    assert_eq!(persistence::encode_documents(reopened.clone()).unwrap(), saved);
+    assert_eq!(wiring(&reopened), wiring(&after));
+    assert_eq!(reopened.connectivity().nets.len(), after.connectivity().nets.len());
+    let mut reopened_session = Session::default();
+    reopened_session.open_snapshot(reopened);
+    let wires: Vec<_> = reopened_session.project().unwrap().wires().iter().map(|w| w.id()).collect();
+    run(&mut reopened_session, HEAL_WIRES, json!({"items":{"symbols":[],"wires":wires}}));
+    let healed = reopened_session.project().unwrap();
+    let moved = healed.wires().iter().find(|w| w.id() == branch).unwrap();
+    assert!(!moved.endpoints.contains(&WireEndpoint::Junction(junction)));
+    assert!(moved.endpoints.contains(&WireEndpoint::Junction(fresh)));
+    assert!(moved.endpoints.iter().any(|end| matches!(end, WireEndpoint::Terminal(_))), "the branch keeps its pin");
+    assert_eq!(healed.endpoint_position(WireEndpoint::Junction(fresh)), Some(p(5, 0)), "the free end stays in place");
+    assert_eq!(healed.junction_degree(fresh), 1, "nothing joins the free end");
+    assert_eq!(healed.connectivity().nets.len(), after.connectivity().nets.len());
+    // The trunk is one wire from (0,0) to (10,0), or still two halves meeting at the junction.
+    let trunk: Vec<_> =
+        healed.wires().iter().filter(|w| healed.wire_path(w).iter().all(|at| at.y_nm == 0 && (0..=p(10, 0).x_nm).contains(&at.x_nm))).collect();
+    match trunk.as_slice() {
+        [whole] => {
+            let mut ends = whole.endpoints.map(|end| healed.endpoint_position(end));
+            ends.sort_by_key(|at| at.map(|at| at.x_nm));
+            assert_eq!(ends, [Some(p(0, 0)), Some(p(10, 0))]);
+        }
+        [left, right] => {
+            assert!(left.endpoints.contains(&WireEndpoint::Junction(junction)));
+            assert!(right.endpoints.contains(&WireEndpoint::Junction(junction)));
+            assert_eq!(healed.junction_degree(junction), 2);
+        }
+        other => panic!("the trunk lost its run: {} wires", other.len()),
+    }
+}
+
+/// Two wires joined end to end meet the default threshold, so the joint can be pulled apart;
+/// both ends then stay where they were as separate free ends.
+#[test]
+fn a_two_wire_joint_can_be_pulled_apart() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Joint"})).unwrap();
+    run(&mut s, DRAW_WIRE, json!({"from":p(0,0),"to":p(10,0),"bends":[]}));
+    let wire = s.project().unwrap().wires()[0].id();
+    run(&mut s, crate::SLICE_WIRE, json!({"wire":wire,"at":p(4,0)}));
+    let project = s.project().unwrap();
+    let (joint, _) = project.junctions().find(|(id, _)| project.junction_degree(*id) == MIN_DETACH_BRANCHES).unwrap();
+    let second = project.wires().iter().find(|w| w.id() != wire).unwrap().id();
+    run(&mut s, DETACH_JUNCTION_BRANCH, json!({"junction":format!("junction-{joint}"),"wire":second}));
+    let project = s.project().unwrap();
+    assert_eq!(project.junction_degree(joint), 1);
+    assert_eq!(project.junctions().filter(|(_, at)| *at == p(4, 0)).count(), 2);
+}
+
+/// Detaching one wire at an explicit two-wire join leaves the detached end in place with its far
+/// end still attached, keeps the other wire and unrelated connections intact, and stays
+/// electrically separate after Heal and save/reopen.
+#[test]
+fn detach_two_wire_join_keeps_end_in_place_and_separate_after_heal_and_reopen() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"TwoWireJoin"})).unwrap();
+    run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(0,0).x_nm,"y_nm":p(0,0).y_nm}));
+    run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(20,0).x_nm,"y_nm":p(20,0).y_nm}));
+
+    let project = s.project().unwrap();
+    let pin_key = |pin: &Terminal| project.terminal_position(*pin).map(|at| (at.y_nm, at.x_nm));
+    let r1_pins = project.symbols()[0].terminals();
+    let r2_pins = project.symbols()[1].terminals();
+    let pin_a = *r1_pins.iter().min_by_key(|pin| pin_key(pin)).unwrap();
+    let other_a = *r1_pins.iter().max_by_key(|pin| pin_key(pin)).unwrap();
+    let pin_b = *r2_pins.iter().min_by_key(|pin| pin_key(pin)).unwrap();
+    let other_b = *r2_pins.iter().max_by_key(|pin| pin_key(pin)).unwrap();
+    let at_a = project.terminal_position(pin_a).unwrap();
+    let at_b = project.terminal_position(pin_b).unwrap();
+    let other_a_at = project.terminal_position(other_a).unwrap();
+    let other_b_at = project.terminal_position(other_b).unwrap();
+    let join_y = at_a.y_nm.min(at_b.y_nm) - p(0, 6).y_nm;
+    let join_at = Point { x_nm: p(10, 0).x_nm, y_nm: join_y };
+    let other_y = other_a_at.y_nm.max(other_b_at.y_nm) + p(0, 6).y_nm;
+
+    run(
+        &mut s,
+        DRAW_WIRE,
+        json!({
+            "from":WireEndpoint::Terminal(pin_a).inspect(),
+            "to":join_at,
+            "bends":[Point { x_nm: at_a.x_nm, y_nm: join_y }],
+        }),
+    );
+    let joint = s.project().unwrap().junctions().find(|(_, at)| *at == join_at).unwrap().0;
+    run(
+        &mut s,
+        DRAW_WIRE,
+        json!({
+            "from":{"junction":format!("junction-{joint}")},
+            "to":WireEndpoint::Terminal(pin_b).inspect(),
+            "bends":[Point { x_nm: at_b.x_nm, y_nm: join_y }],
+            "auto_heal":false,
+        }),
+    );
+    run(
+        &mut s,
+        DRAW_WIRE,
+        json!({
+            "from":WireEndpoint::Terminal(other_a).inspect(),
+            "to":WireEndpoint::Terminal(other_b).inspect(),
+            "bends":[
+                Point { x_nm: other_a_at.x_nm, y_nm: other_y },
+                Point { x_nm: other_b_at.x_nm, y_nm: other_y },
+            ],
+            "auto_heal":false,
+        }),
+    );
+
+    let before = s.snapshot().unwrap();
+    assert_eq!(before.junction_degree(joint), MIN_DETACH_BRANCHES);
+    assert_eq!(before.connectivity().net_index_for(pin_a), before.connectivity().net_index_for(pin_b));
+    assert!(before.connectivity().net_index_for(pin_a).is_some());
+    assert_eq!(before.connectivity().net_index_for(other_a), before.connectivity().net_index_for(other_b));
+    assert_ne!(before.connectivity().net_index_for(pin_a), before.connectivity().net_index_for(other_a));
+    let nets_before = before.connectivity().nets.len();
+
+    let first = before
+        .wires()
+        .iter()
+        .find(|w| w.endpoints.contains(&WireEndpoint::Junction(joint)) && w.endpoints.contains(&WireEndpoint::Terminal(pin_a)))
+        .unwrap()
+        .id();
+    let second = before
+        .wires()
+        .iter()
+        .find(|w| w.endpoints.contains(&WireEndpoint::Junction(joint)) && w.endpoints.contains(&WireEndpoint::Terminal(pin_b)))
+        .unwrap()
+        .id();
+
+    run(&mut s, DETACH_JUNCTION_BRANCH, json!({"junction":format!("junction-{joint}"),"wire":second}));
+    let after = s.snapshot().unwrap();
+    let old = before.wires().iter().find(|w| w.id() == second).unwrap();
+    let moved = after.wires().iter().find(|w| w.id() == second).unwrap();
+    let end = old.endpoints.iter().position(|e| *e == WireEndpoint::Junction(joint)).unwrap();
+    let WireEndpoint::Junction(fresh) = moved.endpoints[end] else { panic!("the detached end is a free endpoint") };
+    assert_ne!(fresh, joint);
+    assert_eq!(after.endpoint_position(WireEndpoint::Junction(fresh)), Some(join_at));
+    assert_eq!(after.endpoint_position(WireEndpoint::Junction(joint)), Some(join_at));
+    assert_eq!(moved.endpoints[1 - end], WireEndpoint::Terminal(pin_b));
+    for ((id, ends, path), (old_id, old_ends, old_path)) in wiring(&after).into_iter().zip(wiring(&before)) {
+        assert_eq!((&id, &path), (&old_id, &old_path));
+        if id != second {
+            assert_eq!(ends, old_ends, "{id}");
+        }
+    }
+
+    let assert_separated = |project: &Project| {
+        let conn = project.connectivity();
+        assert_eq!(conn.nets.len(), nets_before + 1);
+        assert!(conn.net_index_for(pin_a).is_some());
+        assert!(conn.net_index_for(pin_b).is_some());
+        assert_ne!(conn.net_index_for(pin_a), conn.net_index_for(pin_b));
+        assert_eq!(conn.net_index_for(other_a), conn.net_index_for(other_b));
+        assert_ne!(conn.net_index_for(other_a), conn.net_index_for(pin_a));
+        assert_ne!(conn.net_index_for(other_a), conn.net_index_for(pin_b));
+        assert_eq!(project.junction_degree(joint), 1);
+        assert_eq!(project.junction_degree(fresh), 1);
+        assert_eq!(project.endpoint_position(WireEndpoint::Junction(fresh)), Some(join_at));
+        let wire_first = project.wires().iter().find(|w| w.id() == first).unwrap();
+        assert!(wire_first.endpoints.contains(&WireEndpoint::Junction(joint)));
+        assert!(wire_first.endpoints.contains(&WireEndpoint::Terminal(pin_a)));
+        let wire_second = project.wires().iter().find(|w| w.id() == second).unwrap();
+        assert!(wire_second.endpoints.contains(&WireEndpoint::Junction(fresh)));
+        assert!(wire_second.endpoints.contains(&WireEndpoint::Terminal(pin_b)));
+        assert!(!wire_second.endpoints.contains(&WireEndpoint::Junction(joint)));
+    };
+    assert_separated(&after);
+
+    let all_wires: Vec<_> = s.project().unwrap().wires().iter().map(|w| w.id()).collect();
+    run(&mut s, HEAL_WIRES, json!({"items":{"symbols":[],"wires":all_wires}}));
+    let healed = s.snapshot().unwrap();
+    assert_eq!(wiring(&healed), wiring(&after));
+    assert_separated(&healed);
+
+    let saved = persistence::encode_documents(healed.clone()).unwrap();
+    let reopened = persistence::decode_documents(&saved).unwrap();
+    assert_eq!(persistence::encode_documents(reopened.clone()).unwrap(), saved);
+    assert_eq!(wiring(&reopened), wiring(&healed));
+    assert_separated(&reopened);
+
+    let mut reopened_session = Session::default();
+    reopened_session.open_snapshot(reopened);
+    let reopened_wires: Vec<_> = reopened_session.project().unwrap().wires().iter().map(|w| w.id()).collect();
+    run(&mut reopened_session, HEAL_WIRES, json!({"items":{"symbols":[],"wires":reopened_wires}}));
+    let healed_after_reopen = reopened_session.snapshot().unwrap();
+    assert_eq!(wiring(&healed_after_reopen), wiring(&healed));
+    assert_separated(&healed_after_reopen);
+}
+
+/// A contact-style net label placed at a T-junction joins every wire touching that coordinate
+/// in the committed connectivity builder, so detaching one branch still leaves it connected to
+/// the trunk. The preview must report `still_connected = true` and include the label and branch
+/// on both sides, matching the committed project.
+#[test]
+fn a_contact_net_label_at_the_junction_keeps_the_branch_connected() {
+    let (mut s, junction, branch) = tee();
+    run(&mut s, net_labels::ADD, json!({"name":"SIG","style":"local","x_nm":p(5,0).x_nm,"y_nm":p(5,0).y_nm}));
+    let before = s.snapshot().unwrap();
+    let label = before.net_labels()[0].id;
+    let nets = before.connectivity().nets.len();
+    let params = json!({"junction":format!("junction-{junction}"),"wire":branch,"expected_revision":s.revision()});
+    let preview = s.inspect_junction(&params).unwrap().detach.unwrap();
+    assert!(preview.still_connected);
+    assert_eq!(preview.stays, preview.separates);
+    assert!(preview.stays.wires.contains(&branch));
+    assert!(preview.stays.interfaces.contains(&WireEndpoint::NetLabel(label)));
+    assert!(preview.stays.names.iter().any(|name| name == "net label SIG"), "{:?}", preview.stays.names);
+    assert_eq!(preview.stays.terminals.len(), 1);
+    let pin = preview.stays.terminals[0];
+
+    // Direct `with_detached_branch` must also invalidate `named_graph` so callers reading
+    // `connectivity()` on the candidate do not see stale cached nets.
+    let wire_id = parse_id(&branch, "wire-").unwrap();
+    let candidate = before.with_detached_branch(junction, wire_id, preview.new_end).unwrap();
+    let candidate_conn = candidate.connectivity();
+    assert_eq!(
+        candidate_conn.net_index_for_endpoint(WireEndpoint::Junction(junction)),
+        candidate_conn.net_index_for_endpoint(WireEndpoint::Junction(preview.new_end)),
+    );
+
+    s.apply(DETACH_JUNCTION_BRANCH, &params).unwrap();
+    let after = s.project().unwrap();
+    let conn = after.connectivity();
+    assert_eq!(conn.nets.len(), nets);
+    let trunk_net = conn.net_index_for_endpoint(WireEndpoint::Junction(junction)).unwrap();
+    assert_eq!(conn.net_index_for_endpoint(WireEndpoint::Junction(preview.new_end)), Some(trunk_net));
+    assert_eq!(conn.net_index_for_endpoint(WireEndpoint::NetLabel(label)), Some(trunk_net));
+    assert_eq!(conn.net_index_for(pin), Some(trunk_net));
+    assert_eq!(after.side_from(WireEndpoint::Junction(junction)), preview.stays);
+    assert_eq!(after.side_from(WireEndpoint::Junction(preview.new_end)), preview.separates);
+}
+
+/// A contact-style net label on an unbroken wire passing through the branch's far end bridges
+/// the detached branch back to the trunk in committed connectivity; the preview must follow
+/// that passing-wire contact, while the same layout without the label must still separate.
+#[test]
+fn a_contact_net_label_on_a_passing_wire_joins_the_preview_to_the_trunk() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"PassingLabel"})).unwrap();
+    run(&mut s, DRAW_WIRE, json!({"from":p(0,0),"to":p(10,0),"bends":[]}));
+    let trunk = s.project().unwrap().wires()[0].id();
+    run(&mut s, DRAW_WIRE, json!({"from":{"wire":trunk,"at":p(5,0)},"to":p(5,6),"bends":[],"auto_heal":false}));
+    let project = s.project().unwrap();
+    let (junction, _) = project.junctions().find(|(id, _)| project.junction_degree(*id) == 3).unwrap();
+    let (right_end, _) = project.junctions().find(|(_, at)| *at == p(10, 0)).unwrap();
+    // Run a wire from the trunk's right end down to (10, 6) and straight past (5, 6) to (0, 6),
+    // with no junction at (5, 6) so only a contact label can join the branch foot to it.
+    let pass_wire = json!({"from":{"junction":format!("junction-{right_end}")},"to":p(0,6),"bends":[p(10,6)],"auto_heal":false});
+    run(&mut s, DRAW_WIRE, pass_wire);
+    let project = s.project().unwrap();
+    let branch = project
+        .wires()
+        .iter()
+        .find(|w| w.endpoints.contains(&WireEndpoint::Junction(junction)) && project.wire_path(w).contains(&p(5, 6)))
+        .unwrap()
+        .id();
+    let passing = project
+        .wires()
+        .iter()
+        .find(|w| w.endpoints.contains(&WireEndpoint::Junction(right_end)) && project.wire_path(w).contains(&p(0, 6)))
+        .unwrap()
+        .id();
+
+    // Without a contact marker at (5, 6), the coincident branch foot and passing wire stay separate.
+    let params = json!({"junction":format!("junction-{junction}"),"wire":branch,"expected_revision":s.revision()});
+    let separate = s.inspect_junction(&params).unwrap().detach.unwrap();
+    assert!(!separate.still_connected);
+    assert_eq!(separate.separates.wires, vec![branch.clone()]);
+    assert!(!separate.separates.wires.contains(&passing));
+
+    // Adding a contact-style net label at (5, 6) links the branch foot to the passing wire.
+    run(&mut s, net_labels::ADD, json!({"name":"BRIDGE","style":"global","x_nm":p(5,6).x_nm,"y_nm":p(5,6).y_nm}));
+    let label = s.project().unwrap().net_labels()[0].id;
+    let nets = s.project().unwrap().connectivity().nets.len();
+    let params = json!({"junction":format!("junction-{junction}"),"wire":branch,"expected_revision":s.revision()});
+    let linked = s.inspect_junction(&params).unwrap().detach.unwrap();
+    assert!(linked.still_connected);
+    assert!(linked.separates.wires.contains(&passing));
+    assert!(linked.separates.interfaces.contains(&WireEndpoint::NetLabel(label)));
+    assert!(linked.separates.names.iter().any(|name| name == "net label BRIDGE"), "{:?}", linked.separates.names);
+
+    s.apply(DETACH_JUNCTION_BRANCH, &params).unwrap();
+    let after = s.project().unwrap();
+    let conn = after.connectivity();
+    assert_eq!(conn.nets.len(), nets);
+    let trunk_net = conn.net_index_for_endpoint(WireEndpoint::Junction(junction));
+    assert_eq!(trunk_net, conn.net_index_for_endpoint(WireEndpoint::Junction(linked.new_end)));
+}
+
+/// A contact-style net label mid-way along the detached branch (away from the junction) is listed
+/// on the separating side only, while a non-contact bus label at the junction does not prevent
+/// separation.
+#[test]
+fn contact_label_on_branch_separates_and_bus_label_at_junction_makes_no_contact() {
+    let (mut s, junction, branch) = tee();
+    run(&mut s, net_labels::ADD, json!({"name":"TAP","style":"local","x_nm":p(5,2).x_nm,"y_nm":p(5,2).y_nm}));
+    run(&mut s, net_labels::ADD, json!({"name":"D[0..3]","style":"bus","x_nm":p(5,0).x_nm,"y_nm":p(5,0).y_nm}));
+    let project = s.project().unwrap();
+    let tap = project.net_labels().iter().find(|l| l.name == "TAP").unwrap().id;
+    let bus = project.net_labels().iter().find(|l| l.name == "D[0..3]").unwrap().id;
+    let nets = project.connectivity().nets.len();
+
+    let params = json!({"junction":format!("junction-{junction}"),"wire":branch,"expected_revision":s.revision()});
+    let preview = s.inspect_junction(&params).unwrap().detach.unwrap();
+    assert!(!preview.still_connected);
+    assert!(preview.separates.interfaces.contains(&WireEndpoint::NetLabel(tap)));
+    assert!(preview.separates.names.iter().any(|name| name == "net label TAP"), "{:?}", preview.separates.names);
+    assert!(!preview.stays.interfaces.contains(&WireEndpoint::NetLabel(tap)));
+    assert!(!preview.stays.interfaces.contains(&WireEndpoint::NetLabel(bus)));
+    assert!(!preview.separates.interfaces.contains(&WireEndpoint::NetLabel(bus)));
+
+    s.apply(DETACH_JUNCTION_BRANCH, &params).unwrap();
+    let after = s.project().unwrap();
+    let conn = after.connectivity();
+    assert_eq!(conn.nets.len(), nets + 1);
+    let branch_net = conn.net_index_for_endpoint(WireEndpoint::Junction(preview.new_end)).unwrap();
+    let trunk_net = conn.net_index_for_endpoint(WireEndpoint::Junction(junction)).unwrap();
+    assert_ne!(branch_net, trunk_net);
+    assert_eq!(conn.net_index_for_endpoint(WireEndpoint::NetLabel(tap)), Some(branch_net));
+}

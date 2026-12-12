@@ -27757,6 +27757,35 @@
         "type": "object"
       }
     },
+    "schematic.detach_junction_branch": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "junction": {
+            "pattern": "^junction-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "wire": {
+            "pattern": "^wire-[1-9][0-9]*$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "junction",
+          "wire",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "schematic.distribute_symbols": {
       "params": {
         "additionalProperties": false,
@@ -28376,6 +28405,33 @@
           }
         },
         "required": [],
+        "type": "object"
+      }
+    },
+    "schematic.inspect_junction": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "junction": {
+            "pattern": "^junction-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "wire": {
+            "pattern": "^wire-[1-9][0-9]*$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "junction"
+        ],
         "type": "object"
       }
     },

@@ -611,6 +611,20 @@ their `route` points, so the next join can target the piece that covers its
 point without reading the project back. The first piece of a split wire usually
 keeps its ID, but healing can merge it into a neighbouring wire and drop that
 ID, so use the IDs the reply returns.
+`schematic.inspect_junction` is read-only. Given a `junction`, it returns the
+`revision`, the `junction` ID, its point `at`, and `branches`: one entry per wire
+end there with its `wire`, which `end` (`from` or `to`), the `heading` from the
+junction (`left`, `right`, `up`, `down`, or null), the wire's `far_end` reference,
+its point `far_at` and a readable `far_label`. Given a `wire` too, it adds
+`detach_preview` with that `wire`, the `new_end` junction ID that
+`schematic.detach_junction_branch` will create, `still_connected` when another
+route still joins the branch to the junction, and two sides, `stays` (what remains
+connected at the junction) and `separates` (what the branch takes with it). Each
+side lists its `wires`, part-pin `terminals`, `interfaces` (net labels,
+hierarchical labels and sheet pins, which may join further by name), the junction
+and free-end IDs in `junctions`, and short `names` of the pins and labels reached.
+The edit takes `junction`, `wire` and `expected_revision`, needs two or more wire
+ends at the junction, moves nothing and is one undo step.
 `schematic.place_symbol` also accepts an optional `rotation` of 0, 90, 180 or 270
 counterclockwise degrees, defaulting to 0.
 

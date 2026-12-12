@@ -583,6 +583,32 @@ fn schematic_cases(coverage: &mut Coverage) {
     }
 }
 
+/// Draw a T-junction so both adapters inspect and detach the same branch; the fresh free end
+/// takes the next sequential object ID in each opening of the shared snapshot.
+fn junction_cases(coverage: &mut Coverage) {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({"name":"Junction parity"})).unwrap();
+    let point = |x: i64, y: i64| json!({"x_nm":x * 1_270_000,"y_nm":y * 1_270_000});
+    let state = seed(&mut s, "schematic.draw_wire", json!({"from":point(0, 0),"to":point(10, 0),"bends":[]}));
+    let trunk = state["project"]["schematic"]["wires"][0]["id"].clone();
+    let state = seed(&mut s, "schematic.draw_wire", json!({"from":{"wire":trunk,"at":point(5, 0)},"to":point(5, 6),"bends":[]}));
+    let wires = state["project"]["schematic"]["wires"].as_array().unwrap();
+    let branch = wires.iter().find(|wire| wire["path"].as_array().unwrap().contains(&point(5, 6))).unwrap()["id"].clone();
+    let junction = wires
+        .iter()
+        .flat_map(|wire| [wire["from"].clone(), wire["to"].clone()])
+        .find(|end| wires.iter().filter(|wire| wire["from"] == *end || wire["to"] == *end).count() == 3)
+        .expect("T-junction")["junction"]
+        .clone();
+    coverage.run(
+        &s,
+        &[
+            ("schematic.detach_junction_branch", Edit, json!({"junction":junction,"wire":branch,"expected_revision":null})),
+            ("schematic.inspect_junction", Read, json!({"junction":junction,"wire":branch,"expected_revision":null})),
+        ],
+    );
+}
+
 /// Use the real command-assigned class, group and net addresses, shared by both sessions.
 fn classification_cases(coverage: &mut Coverage) {
     let mut s = Session::default();
@@ -1198,6 +1224,7 @@ fn command_parity_catalog_and_successful_cases() {
     assert!(uncovered.iter().all(|id| !is_window_command(id)), "window command in the project catalog");
     let mut coverage = Coverage::default();
     schematic_cases(&mut coverage);
+    junction_cases(&mut coverage);
     classification_cases(&mut coverage);
     hierarchy_cases(&mut coverage);
     board_cases(&mut coverage);
