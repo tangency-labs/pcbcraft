@@ -149,14 +149,22 @@ mod native {
     #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
     enum Drc {
         NotRecorded {},
-        Current {
+        Clean {
             checked_revision: u64,
+            #[serde(rename = "uses_rule_overrides")]
+            _uses_rule_overrides: bool,
+        },
+        Failed {
+            checked_revision: u64,
+            violation_count: usize,
             #[serde(rename = "uses_rule_overrides")]
             _uses_rule_overrides: bool,
         },
         Stale {
             #[serde(rename = "checked_revision")]
             _checked_revision: u64,
+            #[serde(rename = "violation_count")]
+            _violation_count: usize,
             #[serde(rename = "uses_rule_overrides")]
             _uses_rule_overrides: bool,
         },
@@ -345,7 +353,11 @@ mod native {
             || axes != "x_right_y_up"
             || !at_matches
             || !source_matches
-            || matches!(&record.drc, Drc::Current { checked_revision, .. } if *checked_revision != record.revision)
+            || match &record.drc {
+                Drc::Clean { checked_revision, .. } => *checked_revision != record.revision,
+                Drc::Failed { checked_revision, violation_count, .. } => *checked_revision != record.revision || *violation_count == 0,
+                Drc::NotRecorded {} | Drc::Stale { .. } => false,
+            }
         {
             return Err(invalid("Incomplete or invalid fabrication provenance."));
         }
