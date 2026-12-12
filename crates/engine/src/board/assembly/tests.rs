@@ -703,3 +703,17 @@ fn duplicate_reference_refusal_follows_selected_output() {
     assert!(off_board.execute(crate::EXPORT_BOM, &json!({"format":"csv"})).is_ok());
     assert!(off_board.execute(super::drawing::EXPORT_ASSEMBLY_DRAWING, &json!({})).is_ok());
 }
+
+/// Only references that more than one part of the project carries are refused: a text the
+/// output repeats without a duplicated part behind it, such as two board-only `REF**` labels,
+/// passes as it did before.
+#[test]
+fn duplicate_reference_refusal_names_only_duplicated_part_references() {
+    let duplicated: std::collections::BTreeSet<&str> = ["R5", "R10"].into_iter().collect();
+    assert!(super::refuse_duplicate_references_with(&duplicated, ["REF**", "REF**", "R1"]).is_ok());
+    let refused = super::refuse_duplicate_references_with(&duplicated, ["R10", "R1", "R5", "R10"]).unwrap_err();
+    assert!(
+        matches!(&refused, crate::CommandError::Unavailable(message) if message.starts_with("Duplicate references in the selected output: R5, R10.")),
+        "{refused:?}"
+    );
+}

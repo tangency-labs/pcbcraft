@@ -5928,16 +5928,18 @@ fn assembly_export_refuses_duplicate_references_before_repair_and_succeeds_after
     });
     let live_preview = call_editor(&mut editor, &preview_req).unwrap();
     let live_token = live_preview["token"].as_str().unwrap().to_owned();
-    let apply_req =
-        json!({"method":"engine.execute","params":{"command":pcbcraft_engine::annotation::APPLY,"params":{"token":live_token}}});
+    let apply_req = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::annotation::APPLY,"params":{"token":live_token}}});
     call_editor(&mut editor, &apply_req).unwrap();
 
     // After repair, both headless and live MCP export identical files with distinct references.
     let headless_reply = call(&mut server, "execute", json!({"command":EXPORT_ASSEMBLY,"params":{},"inspect":false}));
     assert_ne!(headless_reply["isError"], true, "{headless_reply}");
     let headless_assembly = body(&headless_reply)["assembly"].clone();
-    let live_assembly = call_editor(&mut editor, &json!({"method":"engine.execute","params":{"command":EXPORT_ASSEMBLY,"params":{},"inspect":false}}))
-        .unwrap()["assembly"]
+    let live_assembly = call_editor(
+        &mut editor,
+        &json!({"method":"engine.execute","params":{"command":EXPORT_ASSEMBLY,"params":{},"inspect":false}}),
+    )
+    .unwrap()["assembly"]
         .clone();
     assert_eq!(live_assembly, headless_assembly);
     let grouped = headless_assembly["files"][1]["contents"].as_str().unwrap();

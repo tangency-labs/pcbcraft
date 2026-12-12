@@ -460,11 +460,8 @@ fn assembly_export_refuses_duplicate_references_before_repair_and_succeeds_after
         base.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":index as i64 * 10_000_000,"y_nm":0,"expected_revision":rev})).unwrap();
         let symbol = base.project().unwrap().symbols().last().unwrap().id();
         let rev = base.revision();
-        base.apply(
-            pcbcraft_engine::SET_SYMBOL_FIELDS,
-            &json!({"symbol":symbol,"reference":reference,"value":"10k","expected_revision":rev}),
-        )
-        .unwrap();
+        base.apply(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":reference,"value":"10k","expected_revision":rev}))
+            .unwrap();
         let component = base.project().unwrap().symbols().last().unwrap().component_id();
         let rev = base.revision();
         base.apply(
@@ -477,11 +474,8 @@ fn assembly_export_refuses_duplicate_references_before_repair_and_succeeds_after
             base.execute(pcbcraft_engine::PREVIEW_UPDATE, &json!({"expected_revision":base.revision()})).unwrap()["board_update_preview"].clone();
         base.apply(pcbcraft_engine::APPLY_UPDATE, &json!({"plan_token":preview["plan_token"],"expected_revision":base.revision()})).unwrap();
         let rev = base.revision();
-        base.apply(
-            pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT,
-            &json!({"component":component,"x_nm":board_x,"y_nm":0,"expected_revision":rev}),
-        )
-        .unwrap();
+        base.apply(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":board_x,"y_nm":0,"expected_revision":rev}))
+            .unwrap();
     }
     let mut docs = encode_documents(base.snapshot().unwrap()).unwrap();
     let mut entry: Value = serde_json::from_slice(&docs[pcbcraft_engine::persistence::ENTRY_POINT]).unwrap();

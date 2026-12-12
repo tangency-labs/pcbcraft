@@ -184,19 +184,16 @@ pub(super) fn duplicated_references(project: &Project) -> BTreeSet<&str> {
     counts.into_iter().filter(|(_, count)| *count > 1).map(|(reference, _)| reference).collect()
 }
 
-/// Refuse any ambiguous reference in `selected`: a reference appearing more than once in
-/// `selected` or present in `duplicated`, naming every such reference in natural order.
+/// Refuse any ambiguous reference in `selected`: one that `duplicated` lists, because more than
+/// one physical part of the project carries it. The refusal names every such reference in
+/// natural order.
+/// A text repeated in `selected` without a duplicated part reference behind it (such as two
+/// board-only footprints both labelled `REF**`) is not a part reference to repair and passes.
 pub(super) fn refuse_duplicate_references_with<'a>(
     duplicated: &BTreeSet<&str>,
     selected: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), CommandError> {
-    let mut seen = BTreeSet::new();
-    let mut ambiguous = BTreeSet::new();
-    for reference in selected {
-        if !seen.insert(reference) || duplicated.contains(reference) {
-            ambiguous.insert(reference);
-        }
-    }
+    let ambiguous: BTreeSet<_> = selected.into_iter().filter(|reference| duplicated.contains(*reference)).collect();
     if ambiguous.is_empty() {
         return Ok(());
     }
