@@ -2558,7 +2558,7 @@ fn decode_zone(
         );
     }
     if policy.options.min_width_nm.is_some_and(|width| !supports_min_width || width == 0) {
-        return Err("board.json: a zone minimum width requires board format 69, 75, 80 or 82–86 and must be omitted when 0".into());
+        return Err("board.json: a zone minimum width requires board format 69, 75, 80 or 82–87 and must be omitted when 0".into());
     }
     serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))
 }

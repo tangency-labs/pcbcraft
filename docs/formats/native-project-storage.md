@@ -654,7 +654,9 @@ one drawing arc and carries every format 84 record, with reference intent and
 exact review lineage optional. A board that also has
 [via stitch groups](#via-stitch-groups) saves the arcs under format 86 instead,
 and returns to format 85 with the arcs unchanged when its last stitch group is
-removed. Empty `arcs` arrays and drawing arcs under other headers are refused.
+removed. A board where a dimension stores a slanted edge saves the arcs under
+format 87. Empty `arcs` arrays and drawing arcs under headers other than 85, 86
+and 87 are refused.
 Removing
 all drawing arcs restores format 84 (with exact reference review lineage), 83 (with
 reference intent), 82 (with an unconnected-island area limit and a zone minimum width
@@ -855,7 +857,7 @@ geometry and settings bounds. Options require priority, thermal gap, spoke width
 connection style and minimum island area; omitted clearance inherits the board's
 rules. Formats 59–73, 75 and 79–87 also require the island-removal boolean, even when false.
 Formats 73, 81 and 82 require a nonzero `min_unconnected_island_area_nm2` limit.
-Formats 83–86 accept it optionally.
+Formats 83–87 accept it optionally.
 Format 43 and earlier formats do not accept that field and load with
 connection-based island removal off. Explicit stored null and unknown fields
 are refused. Diagnostic single-file encoding refuses zone intent; folders,

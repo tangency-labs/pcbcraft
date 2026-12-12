@@ -1720,7 +1720,7 @@ fn minimum_width_with_an_unconnected_island_area_limit_selects_format_82() {
         assert!(error.contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86 or 87"), "{header}: {error}");
     }
     let error = with_header(&both, "pcbcraft-board/73");
-    assert!(error.contains("minimum width requires board format 69, 75, 80 or 82–86"), "{error}");
+    assert!(error.contains("minimum width requires board format 69, 75, 80 or 82–87"), "{error}");
     // Format 81 refuses this board first for lacking a multi-layer zone; it never accepts a width.
     assert!(!with_header(&both, "pcbcraft-board/81").is_empty());
     // Format 80 accepts the width but requires a driving relation and refuses the limit.
@@ -1746,7 +1746,7 @@ fn minimum_width_with_an_unconnected_island_area_limit_selects_format_82() {
     let reopened = decode_documents(&layered).unwrap();
     assert_eq!(reopened.board.zones[0].layers, layers);
     assert_eq!(encode_documents(reopened).unwrap(), layered);
-    assert!(with_header(&layered, "pcbcraft-board/81").contains("minimum width requires board format 69, 75, 80 or 82–86"));
+    assert!(with_header(&layered, "pcbcraft-board/81").contains("minimum width requires board format 69, 75, 80 or 82–87"));
     assert!(
         with_header(&layered, "pcbcraft-board/75").contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86 or 87")
     );

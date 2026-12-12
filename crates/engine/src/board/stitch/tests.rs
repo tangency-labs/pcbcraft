@@ -719,8 +719,9 @@ fn stitch_groups_coexist_with_curved_drawings() {
 /// stitch groups, so those releases report it as saved by a newer PCBCraft instead of refusing
 /// the via member. Every earlier header refuses the member (including the reference-intent
 /// headers 83 and 84; the curved-drawing header 85 is checked with a drawing arc in
-/// `stitch_groups_coexist_with_curved_drawings`), format 86 refuses a board without a group, and
-/// a header above 86 is reported as newer.
+/// `stitch_groups_coexist_with_curved_drawings`), format 86 refuses a board without a group,
+/// format 87 refuses a grouped board without a slanted dimension witness, and a header above 87
+/// is reported as newer.
 #[test]
 fn grouped_boards_use_a_header_above_format_85() {
     let mut s = routed_fixture();
