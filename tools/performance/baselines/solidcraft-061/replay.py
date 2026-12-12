@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import platform
 from pathlib import Path
 import subprocess
@@ -39,7 +40,7 @@ def main():
     report = {
         "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
         "platform": platform.platform(),
-        "compiler": subprocess.check_output(["rustc", "--version"], text=True).strip(),
+        "compiler": subprocess.check_output([os.environ.get("RUSTC", "rustc"), "--version"], cwd=root, text=True).strip(),
         "profile": "ci",
         "command": command,
         "fixture_sha256": {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted((root / "crates/geometry/tests/fixtures/step").iterdir())},
