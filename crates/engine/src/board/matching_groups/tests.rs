@@ -298,13 +298,13 @@ fn matching_groups_and_zone_minimum_width_select_their_board_formats() {
         decode_documents(&header(&both, "pcbcraft-board/75", "pcbcraft-board/71"))
             .err()
             .unwrap()
-            .contains("minimum width requires board format 69, 75, 80 or 82")
+            .contains("minimum width requires board format 69, 75, 80 or 82–87")
     );
     assert!(
         decode_documents(&header(&both, "pcbcraft-board/75", "pcbcraft-board/69"))
             .err()
             .unwrap()
-            .contains("matching_groups require board format 71, 72, 73, 75, 79, 80, 81 or 82")
+            .contains("matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86 or 87")
     );
     assert!(
         decode_documents(&header(&grouped, "pcbcraft-board/71", "pcbcraft-board/75"))
@@ -483,7 +483,7 @@ fn zone_minimum_width_with_solder_mask_entries_writes_format_75() {
     let mut earlier = saved.clone();
     let path = test_board_path(&saved);
     earlier.insert(path, board_text(&saved).replacen("pcbcraft-board/75", "pcbcraft-board/72", 1).into_bytes());
-    assert!(decode_documents(&earlier).err().unwrap().contains("minimum width requires board format 69, 75, 80 or 82"));
+    assert!(decode_documents(&earlier).err().unwrap().contains("minimum width requires board format 69, 75, 80 or 82–87"));
 
     apply(&mut session, SET_ZONE, json!({"zone":zone,"options":solid}));
     assert_eq!(save(&session), masked_only);
@@ -548,8 +548,8 @@ fn zone_minimum_width_on_a_multi_layer_zone_saves_as_format_75() {
         documents.insert(path.clone(), text.into_bytes());
         decode_documents(&documents).err().unwrap()
     };
-    assert!(header(&saved, "pcbcraft-board/75", "pcbcraft-board/69").contains("layers list requires board format 70, 75, 79, 80, 81 or 82"));
-    assert!(header(&saved, "pcbcraft-board/75", "pcbcraft-board/70").contains("minimum width requires board format 69, 75, 80 or 82"));
+    assert!(header(&saved, "pcbcraft-board/75", "pcbcraft-board/69").contains("layers list requires board format 70, 75 or 79–87"));
+    assert!(header(&saved, "pcbcraft-board/75", "pcbcraft-board/70").contains("minimum width requires board format 69, 75, 80 or 82–87"));
     assert!(
         header(&single, "pcbcraft-board/69", "pcbcraft-board/75")
             .contains("format 75 requires matching_groups, a solder mask entry or a zone on several copper layers")
@@ -570,7 +570,7 @@ fn zone_minimum_width_on_a_multi_layer_zone_saves_as_format_75() {
     assert_eq!(board["zones"][0]["options"]["min_width_nm"], 150_000);
     assert_eq!(board["matching_groups"].as_array().unwrap().len(), 1);
     assert_eq!(encode_documents(decode_documents(&grouped).unwrap()).unwrap(), grouped);
-    assert!(header(&grouped, "pcbcraft-board/75", "pcbcraft-board/79").contains("minimum width requires board format 69, 75, 80 or 82"));
+    assert!(header(&grouped, "pcbcraft-board/75", "pcbcraft-board/79").contains("minimum width requires board format 69, 75, 80 or 82–87"));
     apply(&mut session, SET_ZONE, json!({"zone":zone,"options":solid}));
     assert_eq!(format(&save(&session)), "pcbcraft-board/79");
 }
@@ -594,7 +594,7 @@ fn reader_refuses_groups_under_older_headers_and_malformed_records() {
     let grouped = save(&session);
     for header in ["pcbcraft-board/43", "pcbcraft-board/59", "pcbcraft-board/68", "pcbcraft-board/69", "pcbcraft-board/70"] {
         let error = decode_documents(&with_header(&grouped, "pcbcraft-board/71", header)).err().unwrap();
-        assert!(error.contains("matching_groups require board format 71, 72, 73, 75, 79, 80, 81 or 82"), "{header}: {error}");
+        assert!(error.contains("matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86 or 87"), "{header}: {error}");
     }
     let edit = |find: &str, replace: &str| {
         let mut documents = grouped.clone();
@@ -864,4 +864,179 @@ fn prepared_group_edits_are_bounded_and_refused_when_stale() {
     assert_eq!((reply["revision"].clone(), reply["dry_run"].clone()), (json!(revision), json!(false)));
     assert_eq!(session.execute(INSPECT, &json!({})).unwrap()["matching_groups"][0]["id"], reply["matching_group"]["id"]);
     assert_eq!(session.prepare_matching_group_edit(CREATE, &args).err(), Some(CommandError::StaleRevision { current: revision }));
+}
+
+/// A board with authored matching groups and ordinary reference intent saves under format 83,
+/// whose vocabulary carries both feature kinds, and reopens byte-identically; clearing the
+/// intent restores the exact groups-only format-71 bytes. Format 71 itself stays as #978
+/// shipped it, so a groups-only board never references the new records.
+#[test]
+fn groups_plus_reference_intent_round_trip_on_one_header() {
+    let (mut session, nets, _) = board_with_nets(2);
+    session.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4, "expected_revision":session.revision()})).unwrap();
+    let params = group(&session, &nets);
+    apply(&mut session, "matching_groups.create", params);
+    let groups_only = save(&session);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&board_text(&groups_only)).unwrap()["format"], "pcbcraft-board/71");
+
+    // Reference intent rides the same header once authored.
+    let before = session.snapshot().unwrap();
+    let setup = json!(before.board_setup().expect("setup"));
+    session
+        .apply(
+            crate::SET_BOARD_SETUP,
+            &json!({"setup":setup,"reference_intent":{"plane_defaults":[{"layer":layer(&session),"net":nets[0]}]},
+                "expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let both = save(&session);
+    let shared: serde_json::Value = serde_json::from_str(&board_text(&both)).unwrap();
+    assert_eq!(shared["format"], "pcbcraft-board/83", "one header carries groups and intent");
+    assert!(shared["matching_groups"].is_array() && shared["reference_intent"].is_object());
+    assert_eq!(encode_documents(decode_documents(&both).unwrap()).unwrap(), both, "its own output reopens and resaves byte-identically");
+
+    // Clearing only the intent restores the exact groups-only bytes.
+    let before = session.snapshot().unwrap();
+    let setup = json!(before.board_setup().expect("setup"));
+    session.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"reference_intent":{},"expected_revision":session.revision()})).unwrap();
+    assert_eq!(save(&session), groups_only, "clearing intent restores the groups-only bytes");
+}
+
+/// A board whose reference intent carries an exact lineage review and authored matching groups
+/// saves under format 84 and reopens with both records intact; format 71 still refuses the
+/// reference fields outright.
+#[test]
+fn groups_plus_exact_lineage_round_trip_on_one_header() {
+    let (mut session, nets, _) = board_with_nets(2);
+    session.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4, "expected_revision":session.revision()})).unwrap();
+    let params = group(&session, &nets);
+    apply(&mut session, "matching_groups.create", params);
+    let copper = layer(&session);
+    let before = session.snapshot().unwrap();
+    let setup = json!(before.board_setup().expect("setup"));
+    session
+        .apply(
+            crate::SET_BOARD_SETUP,
+            &json!({"setup":setup,
+                "reference_intent":{"plane_defaults":[{"layer":copper,"net":nets[0]}]},
+                "expected_revision":session.revision()}),
+        )
+        .unwrap();
+    // An exact-lineage review is written by the Board Setup confirm flow, not authored as
+    // input; stage one at the storage level the way the review flow's saved board looks.
+    let intent_board = save(&session);
+    let path = test_board_path(&intent_board);
+    let mut board: serde_json::Value = serde_json::from_slice(&intent_board[&path]).unwrap();
+    board["format"] = json!("pcbcraft-board/84");
+    board["reference_intent"]["reviewed_lineage"] = json!([{"binding":{"kind":"plane_default","layer":copper},"branch_fingerprint":"42f4f1e5d2c34b6a8907d1e3f5a9c2b4d6e8f0a1c3b5d7e9f1a3c5b7d9e0f2a4"}]);
+    let mut both = intent_board.clone();
+    both.insert(path.clone(), serde_json::to_vec(&board).unwrap());
+    let shared: serde_json::Value = serde_json::from_str(&board_text(&both)).unwrap();
+    assert_eq!(shared["format"], "pcbcraft-board/84", "one header carries groups and exact lineage");
+    assert!(shared["matching_groups"].is_array() && shared["reference_intent"].is_object());
+    let once = encode_documents(decode_documents(&both).unwrap()).unwrap();
+    // Canonical stability alone cannot show the first decode preserved both feature kinds:
+    // a decoder that dropped either record would also produce stable resaves. Compare the
+    // first resave against the staged document, then check stability separately.
+    let once_board: serde_json::Value = serde_json::from_slice(&once[&path]).unwrap();
+    assert_eq!(once_board["format"], shared["format"]);
+    assert_eq!(once_board["matching_groups"], shared["matching_groups"], "the first decode keeps the groups");
+    assert_eq!(once_board["reference_intent"], shared["reference_intent"], "the first decode keeps the intent");
+    let twice = encode_documents(decode_documents(&once).unwrap()).unwrap();
+    assert_eq!(once, twice, "the decoded board resaves to stable canonical bytes");
+
+    // A hand-written 71 with the same records is refused by name, not silently reinterpreted.
+    let path = test_board_path(&both);
+    let mut refused = both.clone();
+    let mut board: serde_json::Value = serde_json::from_slice(&both[&path]).unwrap();
+    board["format"] = json!("pcbcraft-board/71");
+    refused.insert(path.clone(), serde_json::to_vec(&board).unwrap());
+    assert!(
+        decode_documents(&refused).unwrap_err().contains("reference_intent requires board format 83, 84, 85, 86 or 87"),
+        "format 71 accepts no reference records"
+    );
+}
+
+/// The addressed board's first copper layer.
+fn layer(session: &Session) -> Uuid {
+    session
+        .project()
+        .unwrap()
+        .board_view(session.project().unwrap().board_target().unwrap())
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|l| l.purpose == crate::board::setup::LayerPurpose::Copper)
+        .unwrap()
+        .id
+}
+
+/// Matching groups with a zone's unconnected-island area limit keep the shipped headers: 73 on
+/// one layer, 82 with a zone minimum width and 81 on a multi-layer zone. Each saves and reopens
+/// byte for byte. A via stitch group on that board saves as format 86; clearing the group
+/// restores the exact format 81 bytes, and removing it leaves a board that saves as 81 again
+/// and reopens byte for byte.
+#[test]
+fn groups_with_island_area_limits_keep_formats_73_81_and_82() {
+    use crate::board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
+    use crate::board::zones::{ADD_ZONE, Connection, Options, SET_ZONE};
+    let (mut session, nets, _) = board_with_nets(2);
+    apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let layers = crate::board::track::tests::copper_layers(&session);
+    let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":5_000_000,"y_nm":0},{"x_nm":5_000_000,"y_nm":5_000_000},{"x_nm":0,"y_nm":5_000_000}]);
+    let limited = Options {
+        connection: Connection::Solid,
+        remove_unconnected_islands: false,
+        min_unconnected_island_area_nm2: 2_000_000_000_000,
+        ..Options::default()
+    };
+    apply(&mut session, ADD_ZONE, json!({"layer":layers[0],"net":nets[0],"points":points,"options":limited}));
+    let zone = session.project().unwrap().board.zones[0].id;
+    session.execute(CREATE, &group(&session, &nets)).unwrap();
+    let format = |documents: &Documents| serde_json::from_str::<Value>(&board_text(documents)).unwrap()["format"].clone();
+    let round_trips = |documents: &Documents| encode_documents(decode_documents(documents).unwrap()).unwrap() == *documents;
+
+    // One-layer zone with the limit and a group: format 73.
+    let single = save(&session);
+    assert_eq!(format(&single), "pcbcraft-board/73");
+    assert!(board_text(&single).contains("\"matching_groups\"") && board_text(&single).contains("min_unconnected_island_area_nm2"));
+    assert!(round_trips(&single));
+
+    // The limit with a zone minimum width: format 82.
+    let narrowed_limited = Options { min_width_nm: 150_000, ..limited.clone() };
+    apply(&mut session, SET_ZONE, json!({"zone":zone,"options":narrowed_limited}));
+    let narrowed = save(&session);
+    assert_eq!(format(&narrowed), "pcbcraft-board/82");
+    assert!(round_trips(&narrowed));
+
+    // The limit on a multi-layer zone: format 81.
+    apply(&mut session, SET_ZONE, json!({"zone":zone,"layers":layers,"options":limited}));
+    let layered = save(&session);
+    assert_eq!(format(&layered), "pcbcraft-board/81");
+    assert!(round_trips(&layered));
+
+    // A via stitch group on the same board saves as 86; clearing it restores the 81 bytes.
+    let board = session.project().unwrap().board_target().unwrap().board;
+    for x_nm in [-20_000_000, -18_000_000] {
+        apply(&mut session, crate::ADD_VIA, json!({"board":board,"at":{"x_nm":x_nm,"y_nm":-20_000_000}}));
+    }
+    let vias: Vec<Uuid> = session.project().unwrap().board.vias.iter().map(|via| via.id).collect();
+    assert_eq!(vias.len(), 2);
+    let ungrouped = save(&session);
+    assert_eq!(format(&ungrouped), "pcbcraft-board/81");
+    let stitch = Uuid::from_u128(0x7381_8200);
+    apply(&mut session, SET_VIA_STITCH_GROUP, json!({"board":board,"vias":vias,"group":stitch}));
+    let grouped = save(&session);
+    assert_eq!(format(&grouped), crate::persistence::STITCH_GROUP_BOARD_FORMAT);
+    assert!(round_trips(&grouped));
+    apply(&mut session, SET_VIA_STITCH_GROUP, json!({"board":board,"vias":vias,"clear":true}));
+    assert_eq!(save(&session), ungrouped);
+
+    // Removing the group deletes its vias; the rest saves as 81 and reopens byte for byte.
+    apply(&mut session, SET_VIA_STITCH_GROUP, json!({"board":board,"vias":vias,"group":stitch}));
+    apply(&mut session, REMOVE_STITCH_GROUP, json!({"board":board,"group":stitch}));
+    let removed = save(&session);
+    assert_eq!(format(&removed), "pcbcraft-board/81");
+    assert!(board_text(&removed).contains("\"matching_groups\""));
+    assert!(round_trips(&removed));
 }

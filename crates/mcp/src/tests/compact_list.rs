@@ -293,3 +293,39 @@ fn namespace_lines_fold_into_one_when_they_overflow_the_budget() {
     let tiny = compact_list_commands(&catalog, None, false, 10);
     assert_eq!(body(&tiny), json!([]), "a budget without room for one line lists nothing");
 }
+
+/// A scoped backend that admits one command its engine scope does not know, as the CLI's
+/// headless session admits its added 3D snapshot command.
+struct Admitting(Vec<Value>);
+
+impl Backend for Admitting {
+    fn call(&mut self, method: &str, _params: Value) -> Result<Value, Failure> {
+        assert_eq!(method, "engine.commands");
+        Ok(Value::Array(self.0.clone()))
+    }
+    fn scope(&self) -> Option<SessionScope> {
+        Some(SessionScope::ReadOnly)
+    }
+    fn admits_command(&self, id: &str) -> bool {
+        id == "pcb.extra_snapshot" || SessionScope::ReadOnly.admits(id)
+    }
+    fn describe(&self) -> String {
+        "a scoped catalog with an added command".to_owned()
+    }
+}
+
+/// The compact and detailed lists both use the backend's own admission check: an added command
+/// the backend admits is listed with `allowed_only` and never marked `"allowed": false`.
+#[test]
+fn lists_use_the_backend_admission_for_added_commands() {
+    assert!(!SessionScope::ReadOnly.admits("pcb.extra_snapshot"));
+    let extra = json!({"id": "pcb.extra_snapshot", "title": "Extra snapshot", "summary": "Render an extra snapshot. Read-only."});
+    let mut s = Server::new(Box::new(Admitting(vec![extra])));
+    for detail in [false, true] {
+        for allowed_only in [false, true] {
+            let listed = body(&call(&mut s, "list_commands", json!({"detail": detail, "allowed_only": allowed_only})));
+            let entry = listed.as_array().unwrap().iter().find(|entry| entry["id"] == "pcb.extra_snapshot");
+            assert!(entry.is_some_and(|entry| entry.get("allowed").is_none()), "detail {detail}, allowed_only {allowed_only}: {listed}");
+        }
+    }
+}

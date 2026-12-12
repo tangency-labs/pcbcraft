@@ -75,6 +75,15 @@ pub fn field<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     .inner
 }
 
+/// Align one focusable control with its visible label and expose the same name to assistive tools.
+pub fn labelled_field(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> egui::Response) -> egui::Response {
+    ui.horizontal(|ui| {
+        let label = label_cell(ui, label);
+        ui.with_layout(Layout::left_to_right(Align::Center), add).inner.labelled_by(label.id)
+    })
+    .inner
+}
+
 /// Shared single-line input padding and height keep table cells and labelled forms aligned.
 pub fn input(value: &mut String) -> egui::TextEdit<'_> {
     let t = Tokens::get();
