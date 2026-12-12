@@ -4,6 +4,7 @@ mod deletion;
 mod export;
 pub mod inventory;
 pub mod lifecycle;
+mod model_assets;
 mod read_symbol;
 mod reference_images;
 mod updates;
@@ -679,6 +680,8 @@ pub struct NativeSource {
     /// The original text, kept so the whole library can be exported unchanged.
     documents: Documents,
     reference_images: BTreeMap<String, Arc<[u8]>>,
+    /// Where Embed reads this library's model bytes; none for sources loaded from documents.
+    model_reader: Option<model_assets::ModelReader>,
 }
 impl NativeSource {
     /// Stable manifest identity, including for sources with no valid item documents.
@@ -725,6 +728,7 @@ impl NativeSource {
             rejected: Vec::new(),
             documents: documents.clone(),
             reference_images: BTreeMap::new(),
+            model_reader: None,
         };
         for (path, text) in documents.iter().filter(|(path, _)| path.as_str() != "library.json") {
             if path.starts_with("lifecycle-assertions/") {
@@ -1300,6 +1304,7 @@ impl Catalog {
                 rejected: Vec::new(),
                 documents: Documents::new(),
                 reference_images: BTreeMap::new(),
+                model_reader: None,
             });
             // Embedded registrations are bounded by this repository's delivery adapter.
             let source_id = format!("bundled-{id}");
