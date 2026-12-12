@@ -208,6 +208,7 @@ pub(super) struct Edit {
     rules: Option<Box<crate::board_rules::Edit>>,
     classes: Option<Box<crate::net_class_editor::Edit>>,
     silkscreen: [Length; 3],
+    text_readability: pcbcraft_engine::board::silkscreen::TextReadability,
     candidate: Candidate,
     #[cfg(not(target_arch = "wasm32"))]
     reference: reference::Draft,
@@ -234,6 +235,15 @@ impl Edit {
     /// A setup Apply cannot close over unsaved content on another rule page.
     fn pending_rule_pages(&self) -> bool {
         self.rules.as_ref().is_some_and(|edit| edit.changed()) || self.classes.as_ref().is_some_and(|edit| edit.changed())
+    }
+}
+
+/// Human-readable names for the board-wide silkscreen reference readability rule.
+pub(super) fn readability_label(mode: pcbcraft_engine::board::silkscreen::TextReadability) -> &'static str {
+    match mode {
+        pcbcraft_engine::board::silkscreen::TextReadability::Off => "Off (follow part)",
+        pcbcraft_engine::board::silkscreen::TextReadability::BottomOrRight => "Bottom or right",
+        pcbcraft_engine::board::silkscreen::TextReadability::BottomOrLeft => "Bottom or left",
     }
 }
 
@@ -310,6 +320,7 @@ impl PcbApp {
             reference: reference::Draft::new(board.map(|board| board.reference_intent().clone()).unwrap_or_default()),
             silkscreen: [silkscreen.text_height_nm, silkscreen.stroke_width_nm, silkscreen.pad_clearance_nm]
                 .map(|n| Length::new(Some(n), self.preferences.units)),
+            text_readability: silkscreen.text_readability,
             initializing,
             page: Page::Layers,
             locked: BTreeSet::new(),
@@ -589,6 +600,7 @@ impl PcbApp {
                                 edit.silkscreen =
                                     [board.silkscreen().text_height_nm, board.silkscreen().stroke_width_nm, board.silkscreen().pad_clearance_nm]
                                         .map(|value| Length::new(Some(value), edit.unit));
+                                edit.text_readability = board.silkscreen().text_readability;
                                 edit.initializing = false;
                                 edit.locked.clear();
                                 edit.target_thickness.clear();

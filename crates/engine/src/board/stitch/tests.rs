@@ -754,7 +754,11 @@ fn grouped_boards_use_a_header_above_format_85() {
     ));
     assert!(matches!(
         relabel(&grouped, "pcbcraft-board/88"),
-        Err(error) if error.contains("saved by a newer PCBCraft in format pcbcraft-board/88; this version reads formats up to pcbcraft-board/87")
+        Err(error) if error.contains("board format pcbcraft-board/88 requires a non-default silkscreen text_readability")
+    ));
+    assert!(matches!(
+        relabel(&grouped, "pcbcraft-board/89"),
+        Err(error) if error.contains("saved by a newer PCBCraft in format pcbcraft-board/89; this version reads formats up to pcbcraft-board/88")
     ));
 }
 

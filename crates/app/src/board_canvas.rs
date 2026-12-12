@@ -911,6 +911,12 @@ pub(super) fn show(
         let mut footprint = std::borrow::Cow::Borrowed(footprint);
         if let Some(draft) = pose {
             preview(footprint.to_mut(), draft, project.setup());
+            if reference.is_none() && footprint.physical_reference && !project.silkscreen().text_readability.is_default() {
+                let footprint = footprint.to_mut();
+                let reference = project.reference_preview(footprint, footprint.reference_offset);
+                footprint.graphics.retain(|graphic| !graphic.reference);
+                footprint.graphics.extend(reference);
+            }
         }
         if let Some(draft) = reference {
             let footprint = footprint.to_mut();
@@ -1255,6 +1261,11 @@ fn place_group(
             }
             footprint.position = transform(footprint.position);
             footprint.rotation = placement.rotation;
+            if footprint.physical_reference && !board.silkscreen().text_readability.is_default() {
+                let reference = board.reference_preview(&footprint, footprint.reference_offset);
+                footprint.graphics.retain(|graphic| !graphic.reference);
+                footprint.graphics.extend(reference);
+            }
             let (mut pads, graphics) = drawing(&footprint, camera, response.rect, visible, &colors);
             if state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY) {
                 for pad in &mut pads {

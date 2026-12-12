@@ -877,6 +877,10 @@ impl<'a> BoardView<'a> {
         let placements = self.project.board.footprints();
         let Ok(index) = placements.binary_search_by_key(&id, |footprint| footprint.id) else { return Vec::new() };
         let mut placement = placements[index].clone();
+        placement.x_nm = view.position.x_nm;
+        placement.y_nm = view.position.y_nm;
+        placement.rotation = view.rotation;
+        placement.bottom = view.bottom;
         placement.reference_text = view.reference_text.clone();
         reference_graphics(self.project, &placement, &view.reference, offset)
     }
@@ -1187,12 +1191,14 @@ fn reference_graphics(project: &Project, footprint: &super::Footprint, reference
     let stroke_nm = super::reference::Resolved::new(Some(definition), reference, style, footprint.reference_text.as_ref()).size.stroke_width_nm;
     let side = if footprint.bottom { super::setup::Side::Back } else { super::setup::Side::Front };
     definition
-        .reference_paths_with(
+        .reference_paths_placed(
             reference,
             style,
             offset,
             footprint.reference_text.as_ref(),
             definition.pads.iter().map(|pad| footprint.pad_overrides.get(&pad.number).unwrap_or(pad)),
+            footprint.rotation,
+            footprint.bottom,
         )
         .into_iter()
         .map(|path| GraphicView {

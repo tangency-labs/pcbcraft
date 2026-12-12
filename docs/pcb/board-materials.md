@@ -374,11 +374,17 @@ No rule-scope selector consumes these groups yet.
 ## Silkscreen and portable setup profiles
 
 Silkscreen settings define the default height and stroke of generated reference
-text and the spacing rule for ink near solder-mask openings. PCB Layout, the 3D
-workspace and Gerber export preserve the full authored artwork. Run Design Rule
-Check to find legend that overlaps or comes within the configured clearance of
-an opening on the same face. The checker uses the resolved opening geometry,
-including mask expansions, explicit aperture overrides and mask artwork.
+text, the spacing rule for ink near solder-mask openings, and the optional
+reference-designator readability rule (`Off`, `Bottom or right`, or
+`Bottom or left`). When readability is enabled, rotated reference designators
+flip 180° in place so they remain readable from the chosen reading edges
+identically across the 2D board view, 3D workspace, Gerber silkscreen export,
+DRC checks and assembly drawings, without changing any part's stored rotation.
+PCB Layout, the 3D workspace and Gerber export preserve the full authored
+artwork. Run Design Rule Check to find legend that overlaps or comes within
+the configured clearance of an opening on the same face. The checker uses the
+resolved opening geometry, including mask expansions, explicit aperture
+overrides and mask artwork.
 
 The Profiles page exports named `.pcsetup.json` snapshots as
 `pcbcraft-setup-profile/6`. Stack extensions, solder mask entries, thermal and

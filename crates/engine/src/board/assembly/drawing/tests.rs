@@ -290,3 +290,102 @@ fn a_legacy_placement_prints_its_reference_at_its_origin() {
     let matrix = reference(&s).expect("R1 is printed");
     assert!(matrix[0].abs() < 1e-6 && (matrix[1] - 1.).abs() < 1e-6, "turned 90 degrees counterclockwise: {matrix:?}");
 }
+
+/// Assembly drawing reference designators obey the board's silkscreen `text_readability` rule
+/// identically on both top and bottom pages, without mutating stored part rotations.
+#[test]
+fn assembly_drawing_obeys_silkscreen_text_readability_on_both_sides() {
+    use crate::board::silkscreen::{Settings, TextReadability};
+
+    let (mut s, _) = bare_board();
+    outline(&mut s);
+
+    // Place 4 front parts (0, 90, 180, 270) and 4 back parts (0, 90, 180, 270).
+    let cases: &[(&str, u16, bool, i64, i64)] = &[
+        ("R1", 0, false, 4_000_000, 4_000_000),
+        ("R2", 90, false, 8_000_000, 4_000_000),
+        ("R3", 180, false, 12_000_000, 4_000_000),
+        ("R4", 270, false, 16_000_000, 4_000_000),
+        ("R5", 0, true, 4_000_000, 10_000_000),
+        ("R6", 90, true, 8_000_000, 10_000_000),
+        ("R7", 180, true, 12_000_000, 10_000_000),
+        ("R8", 270, true, 16_000_000, 10_000_000),
+    ];
+    for &(_, rotation, bottom, x_nm, y_nm) in cases {
+        let side = if bottom { "back" } else { "front" };
+        add_resistor(&mut s, x_nm, Point { x_nm, y_nm }, side);
+        let footprint = view(&s).footprint_ids().last().unwrap();
+        apply(&mut s, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":footprint,"x_nm":x_nm,"y_nm":y_nm,"rotation":rotation,"side":side}));
+    }
+
+    let matrix_of = |s: &Session, reference: &str, bottom: bool| -> [f64; 6] {
+        let drawing = view(s).assembly_drawing(None).unwrap();
+        let objects = objects(&drawing.bytes);
+        let page = kids(&objects)[usize::from(bottom)];
+        text_runs(&objects, page).into_iter().find(|(text, _)| text == reference).unwrap().1
+    };
+
+    // Baseline Off: text follows each part's rotation (mirrored on the bottom page).
+    let off_expected: &[(&str, bool, f64, f64)] = &[
+        ("R1", false, 1., 0.),
+        ("R2", false, 0., 1.),
+        ("R3", false, -1., 0.),
+        ("R4", false, 0., -1.),
+        ("R5", true, 1., 0.),
+        ("R6", true, 0., -1.),
+        ("R7", true, -1., 0.),
+        ("R8", true, 0., 1.),
+    ];
+    for &(reference, bottom, cos, sin) in off_expected {
+        let m = matrix_of(&s, reference, bottom);
+        assert!((m[0] - cos).abs() < 1e-5 && (m[1] - sin).abs() < 1e-5, "Off {reference}: expected ({cos}, {sin}), got {m:?}");
+    }
+
+    // BottomOrRight: every label reads horizontally (1, 0) or vertically upward (0, 1).
+    let bor = Settings { text_readability: TextReadability::BottomOrRight, ..Settings::default() };
+    apply(&mut s, crate::SET_SILKSCREEN, json!({"settings": bor}));
+    let bor_expected: &[(&str, bool, f64, f64)] = &[
+        ("R1", false, 1., 0.),
+        ("R2", false, 0., 1.),
+        ("R3", false, 1., 0.),
+        ("R4", false, 0., 1.),
+        ("R5", true, 1., 0.),
+        ("R6", true, 0., 1.),
+        ("R7", true, 1., 0.),
+        ("R8", true, 0., 1.),
+    ];
+    for &(reference, bottom, cos, sin) in bor_expected {
+        let m = matrix_of(&s, reference, bottom);
+        assert!((m[0] - cos).abs() < 1e-5 && (m[1] - sin).abs() < 1e-5, "BottomOrRight {reference}: expected ({cos}, {sin}), got {m:?}");
+    }
+
+    // BottomOrLeft: every label reads horizontally (1, 0) or vertically downward (0, -1).
+    let bol = Settings { text_readability: TextReadability::BottomOrLeft, ..Settings::default() };
+    apply(&mut s, crate::SET_SILKSCREEN, json!({"settings": bol}));
+    let bol_expected: &[(&str, bool, f64, f64)] = &[
+        ("R1", false, 1., 0.),
+        ("R2", false, 0., -1.),
+        ("R3", false, 1., 0.),
+        ("R4", false, 0., -1.),
+        ("R5", true, 1., 0.),
+        ("R6", true, 0., -1.),
+        ("R7", true, 1., 0.),
+        ("R8", true, 0., -1.),
+    ];
+    for &(reference, bottom, cos, sin) in bol_expected {
+        let m = matrix_of(&s, reference, bottom);
+        assert!((m[0] - cos).abs() < 1e-5 && (m[1] - sin).abs() < 1e-5, "BottomOrLeft {reference}: expected ({cos}, {sin}), got {m:?}");
+    }
+
+    // Stored part rotations must remain unchanged throughout.
+    let stored: Vec<(u16, bool)> = s.project().unwrap().board.footprints().iter().map(|f| (f.rotation, f.bottom)).collect();
+    let expected_stored: Vec<(u16, bool)> = cases.iter().map(|&(_, r, b, _, _)| (r, b)).collect();
+    assert_eq!(stored, expected_stored);
+
+    // Turning back to Off restores exact original PDF orientations.
+    apply(&mut s, crate::SET_SILKSCREEN, json!({"settings": Settings::default()}));
+    for &(reference, bottom, cos, sin) in off_expected {
+        let m = matrix_of(&s, reference, bottom);
+        assert!((m[0] - cos).abs() < 1e-5 && (m[1] - sin).abs() < 1e-5, "Restored Off {reference}: expected ({cos}, {sin}), got {m:?}");
+    }
+}

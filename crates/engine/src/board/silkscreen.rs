@@ -6,6 +6,55 @@ use serde_json::Value;
 mod technical;
 pub(crate) use technical::{lettering, stroke_glyph};
 
+/// Keeps footprint designator text readable when parts are rotated, without changing stored
+/// placement rotations. Horizontal text reads from the bottom; vertical text reads from the
+/// right (`BottomOrRight`) or from the left (`BottomOrLeft`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextReadability {
+    /// Text follows the part's rotation as authored.
+    #[default]
+    Off,
+    /// Horizontal text reads from the bottom; vertical text reads from the right.
+    BottomOrRight,
+    /// Horizontal text reads from the bottom; vertical text reads from the left.
+    BottomOrLeft,
+}
+
+impl TextReadability {
+    /// Whether this setting leaves designators at their authored orientation.
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Off)
+    }
+
+    /// Whether text whose viewed counterclockwise rotation is `degrees` (`0..360`) turns 180
+    /// degrees to stay readable under this setting.
+    pub fn should_flip(self, degrees: u16) -> bool {
+        let angle = degrees % 360;
+        match self {
+            Self::Off => false,
+            Self::BottomOrRight => (91..=270).contains(&angle),
+            Self::BottomOrLeft => (90..270).contains(&angle),
+        }
+    }
+
+    /// Effective viewed counterclockwise rotation (`0..360`) of text with local rotation
+    /// `local_rotation` on a footprint with placement `footprint_rotation` and side `bottom`.
+    /// On the bottom side, viewing from below mirrors X, which reverses the footprint's turn
+    /// relative to the text's local rotation.
+    pub fn effective_rotation(footprint_rotation: u16, bottom: bool, local_rotation: u16) -> u16 {
+        let fp = footprint_rotation % 360;
+        let local = local_rotation % 360;
+        if bottom { (360 + local - fp) % 360 } else { (fp + local) % 360 }
+    }
+
+    /// Whether footprint designator text at `local_rotation` on a placement at
+    /// `(footprint_rotation, bottom)` turns 180 degrees to stay readable.
+    pub fn flips_footprint_text(self, footprint_rotation: u16, bottom: bool, local_rotation: u16) -> bool {
+        self.should_flip(Self::effective_rotation(footprint_rotation, bottom, local_rotation))
+    }
+}
+
 /// Board-local print dimensions in nanometers. Defaults follow a 1 mm / 0.15 mm text style
 /// and a 0.25 mm copper clearance; they are editable design choices, not a fabrication approval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -14,6 +63,8 @@ pub struct Settings {
     pub text_height_nm: i64,
     pub stroke_width_nm: i64,
     pub pad_clearance_nm: i64,
+    #[serde(default, skip_serializing_if = "TextReadability::is_default")]
+    pub text_readability: TextReadability,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,12 +72,21 @@ struct RawSettings {
     text_height_nm: i64,
     stroke_width_nm: i64,
     pad_clearance_nm: i64,
+    #[serde(default)]
+    text_readability: TextReadability,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { text_height_nm: 1_000_000, stroke_width_nm: 150_000, pad_clearance_nm: 250_000 }
+        Self { text_height_nm: 1_000_000, stroke_width_nm: 150_000, pad_clearance_nm: 250_000, text_readability: TextReadability::Off }
     }
 }
+impl Settings {
+    /// Validate and construct silkscreen settings from decoded fields.
+    pub(crate) fn new(text_height_nm: i64, stroke_width_nm: i64, pad_clearance_nm: i64, text_readability: TextReadability) -> Result<Self, String> {
+        Self::try_from(RawSettings { text_height_nm, stroke_width_nm, pad_clearance_nm, text_readability })
+    }
+}
+
 impl TryFrom<RawSettings> for Settings {
     type Error = String;
     /// Bound physical dimensions and prevent a stroke from swallowing the letter's interior.
@@ -39,7 +99,12 @@ impl TryFrom<RawSettings> for Settings {
                 "silkscreen requires positive text height up to 10 mm, stroke width up to half the text height, and clearance from 0 to 10 mm".into(),
             );
         }
-        Ok(Self { text_height_nm: raw.text_height_nm, stroke_width_nm: raw.stroke_width_nm, pad_clearance_nm: raw.pad_clearance_nm })
+        Ok(Self {
+            text_height_nm: raw.text_height_nm,
+            stroke_width_nm: raw.stroke_width_nm,
+            pad_clearance_nm: raw.pad_clearance_nm,
+            text_readability: raw.text_readability,
+        })
     }
 }
 /// Sample geometry shows full lettering and the pad envelopes for the clearance overlay.
@@ -57,6 +122,7 @@ pub fn preview(settings: Settings) -> Result<Preview, String> {
         text_height_nm: settings.text_height_nm,
         stroke_width_nm: settings.stroke_width_nm,
         pad_clearance_nm: settings.pad_clearance_nm,
+        text_readability: settings.text_readability,
     })?;
     let pads = [-1_500_000, 1_500_000]
         .into_iter()
