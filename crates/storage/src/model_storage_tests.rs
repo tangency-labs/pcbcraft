@@ -73,11 +73,27 @@ fn embedded_model_bytes_come_from_the_library_folder_and_reopen_offline() {
 
     let setup = pcbcraft_engine::simulation_setup::Configuration { playback_speed: 2.0, ..Default::default() };
     let target = session.project().unwrap().sheet_target();
-    session.set_simulation_setup(session.revision(), target, setup.clone()).unwrap();
+    session
+        .apply(
+            pcbcraft_engine::net_labels::ADD,
+            &json!({"sheet":target.id(),"name":"${PROJECTNAME}",
+        "style":"local","x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let expressions = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(pcbcraft_engine::persistence::document_format(&expressions["project.json"]).as_deref(), Some("pcbcraft-project/73"));
+    session
+        .apply(
+            pcbcraft_engine::simulation_setup::SET_SETUP,
+            &json!({"sheet":target.id(),"configuration":setup,"expected_revision":session.revision()}),
+        )
+        .unwrap();
     let combined = encode_documents(session.snapshot().unwrap()).unwrap();
     assert_eq!(pcbcraft_engine::persistence::document_format(&combined["project.json"]).as_deref(), Some("pcbcraft-project/74"));
     save(&folder, Some(&reopened), &combined, &mut |_| Ok(())).unwrap();
     let combined = decode_documents(&load(&folder).unwrap()).unwrap();
     assert_eq!(combined.asset_payload(&asset), Some(BODY));
     assert_eq!(combined.simulation_setup(), Some(&setup));
+    assert_eq!(combined.net_labels()[0].name, "${PROJECTNAME}");
+    assert_eq!(combined.resolved_net_name("${PROJECTNAME}"), "Embedded");
 }

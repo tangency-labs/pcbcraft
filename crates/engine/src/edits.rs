@@ -76,7 +76,10 @@ mod tests {
     /// Settings require an edit session, and recovery only sees effective changes.
     #[test]
     fn simulation_setup_changes_are_authorized_and_observed() {
-        use crate::{CommandError, SessionScope, persistence, simulation_setup::Configuration};
+        use crate::{
+            CommandError, SessionScope, persistence,
+            simulation_setup::{Configuration, SET_SETUP},
+        };
 
         let mut session = Session::default();
         session.apply("project.new", &json!({})).unwrap();
@@ -87,7 +90,8 @@ mod tests {
         let mut read_only = Session::with_scope(SessionScope::ReadOnly);
         read_only.open_snapshot(snapshot);
         let revision = read_only.revision();
-        let error = read_only.set_simulation_setup(revision, sheet, configuration.clone()).unwrap_err();
+        let params = |revision, configuration: &Configuration| json!({"sheet":sheet.id(),"expected_revision":revision,"configuration":configuration});
+        let error = read_only.apply(SET_SETUP, &params(revision, &configuration)).unwrap_err();
         assert!(matches!(error, CommandError::OutOfScope { .. }));
         assert_eq!(read_only.revision(), revision);
         assert!(read_only.project().unwrap().simulation_setup().is_none());
@@ -96,12 +100,12 @@ mod tests {
         session.observe_edits(Some(log.clone()));
         let same = session.revision();
         let invalid = Configuration { playback_speed: 0.0, ..Configuration::default() };
-        assert!(session.set_simulation_setup(same, sheet, invalid).is_err());
-        session.set_simulation_setup(same, sheet, configuration.clone()).unwrap();
-        let committed = session.revision();
-        session.set_simulation_setup(committed, sheet, configuration).unwrap();
-        assert_eq!(log.1.lock().unwrap().as_slice(), &[json!({"sheet":sheet.sheet})]);
-        assert!(log.0.lock().unwrap().iter().any(|(command, revision)| command == "simulation.set_setup" && *revision == committed));
+        assert!(session.apply(SET_SETUP, &params(same, &invalid)).is_err());
+        let committed = session.apply(SET_SETUP, &params(same, &configuration)).unwrap();
+        assert!(matches!(session.apply(SET_SETUP, &params(same, &configuration)), Err(CommandError::StaleRevision { .. })));
+        assert_eq!(session.apply(SET_SETUP, &params(committed, &configuration)).unwrap(), committed);
+        assert_eq!(log.1.lock().unwrap().as_slice(), &[params(same, &configuration)]);
+        assert!(log.0.lock().unwrap().iter().any(|(command, revision)| command == SET_SETUP && *revision == committed));
         assert!(persistence::encode(session.snapshot().unwrap()).unwrap_err().contains("Simulation setups"));
     }
 

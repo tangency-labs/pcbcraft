@@ -280,6 +280,13 @@ it; each inspected sheet reports its `page`.
 `sheet.set_template` gives a sheet a frame template (`template`
 `{library, name, revision}` from `template.list`) or a plain border (`template:
 null`); the paper stays put. `template.list` needs no open project.
+`simulation.set_setup` replaces one sheet’s saved Simulation settings in both
+desktop and headless sessions. Pass the sheet UUID, the current
+`expected_revision` and a `configuration` object containing `setup`, `probes`
+and `playback_speed` as needed. Omitted fields use defaults. For example,
+`"configuration": {"playback_speed": 2.0}` stores double-speed playback with
+the default analysis and no probes. An empty configuration clears the saved setup.
+
 `parameter.set` sets, renames or removes (`value: null`) a project or sheet
 parameter, with `scope` `project` or `sheet`; a `rename` keeps the value unless
 `value` gives a new one, and refuses `value: null`; `parameter.list` returns a list's own

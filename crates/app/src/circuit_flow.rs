@@ -18,7 +18,7 @@ use pcbcraft_chrome::{
 };
 use pcbcraft_engine::{
     Project, SheetTarget,
-    simulation_setup::{Configuration, Mode, Probe, Reading, Setup, VoltagePoint},
+    simulation_setup::{Configuration, Mode, Probe, Reading, SET_SETUP, Setup, VoltagePoint},
 };
 use pcbcraft_simulation::{
     Complex64, SourceKind, expression,
@@ -688,8 +688,11 @@ impl PcbApp {
         let Some(flow) = self.views.active.simulation.as_mut().filter(|flow| flow.active) else { return };
         let Some(configuration) = flow.edited_configuration(project) else { return };
         let revision = self.session.revision();
-        match self.session.set_simulation_setup(revision, project.sheet_target(), configuration.clone()) {
-            Ok(()) => {
+        match self
+            .session
+            .apply(SET_SETUP, &serde_json::json!({"sheet":project.sheet_target().id(),"configuration":configuration,"expected_revision":revision}))
+        {
+            Ok(_) => {
                 let saved = (configuration != Configuration::default()).then_some(configuration);
                 flow.stored_setup = Some((project.sheet_target(), saved));
                 flow.rejected_setup = None;
@@ -1547,7 +1550,9 @@ mod marker_tests {
         app.views.active.simulation = Some(flow);
         app.commit_simulation_setup(&initial);
         let second_setup = Configuration { setup: Setup { mode: Mode::Dc, ..Setup::default() }, ..Configuration::default() };
-        app.session.set_simulation_setup(app.session.revision(), second, second_setup.clone()).unwrap();
+        app.session
+            .apply(SET_SETUP, &serde_json::json!({"sheet":second.id(),"configuration":second_setup,"expected_revision":app.session.revision()}))
+            .unwrap();
 
         let snapshot = app.session.snapshot().unwrap();
         assert_eq!(snapshot.simulation_setup(), Some(&expected));

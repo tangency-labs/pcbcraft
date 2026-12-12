@@ -369,7 +369,11 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
         header.format == VARIANT_PROJECT_FORMAT
             || (matches!(
                 header.format.as_str(),
-                MODEL_PROJECT_FORMAT | SIMULATION_PROJECT_FORMAT | STORAGE_PROJECT_FORMAT | VARIABLE_NET_PROJECT_FORMAT | SIMULATION_SETUP_PROJECT_FORMAT
+                MODEL_PROJECT_FORMAT
+                    | SIMULATION_PROJECT_FORMAT
+                    | STORAGE_PROJECT_FORMAT
+                    | VARIABLE_NET_PROJECT_FORMAT
+                    | SIMULATION_SETUP_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
@@ -906,8 +910,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Project/73 adds variable electrical names. Project/74 adds sheet Simulation setups.
     let variable_format = project.format == VARIABLE_NET_PROJECT_FORMAT;
     let setup_format = project.format == SIMULATION_SETUP_PROJECT_FORMAT;
-    let storage_format = project.format == STORAGE_PROJECT_FORMAT
-        || ((variable_format || setup_format) && project.model_storage.is_some());
+    let storage_format = project.format == STORAGE_PROJECT_FORMAT || ((variable_format || setup_format) && project.model_storage.is_some());
     let simulation_format = variable_format || setup_format || storage_format || project.format == SIMULATION_PROJECT_FORMAT;
     let simulation_setups = match (setup_format, documents.contains_key(SIMULATION_SETUP_PATH)) {
         (true, true) => {
@@ -927,17 +930,16 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let model_format = simulation_format || project.format == MODEL_PROJECT_FORMAT;
     let model_storage = match (storage_format, project.model_storage.take()) {
-        (required, Some(stored)) if required || setup_format => {
+        (true, Some(stored)) => {
             crate::part_instances::model_storage::ModelStorage::read(stored).map_err(|error| format!("{ENTRY_POINT}: model_storage: {error}."))?
         }
         (false, None) => Default::default(),
         (required, _) => check_project_field(&project.format, "model_storage", required, !required).map(|_| Default::default())?,
     };
-    if !storage_format
-        && !setup_format
-        && let Some(path) = documents.keys().find(|path| super::assets::is_model_asset_path(path))
-    {
-        return Err(format!("{path}: embedded model assets require {STORAGE_PROJECT_FORMAT} or {SIMULATION_SETUP_PROJECT_FORMAT}."));
+    if !storage_format && let Some(path) = documents.keys().find(|path| super::assets::is_model_asset_path(path)) {
+        return Err(format!(
+            "{path}: embedded model assets require {STORAGE_PROJECT_FORMAT}, {VARIABLE_NET_PROJECT_FORMAT} or {SIMULATION_SETUP_PROJECT_FORMAT} with model storage."
+        ));
     }
     let variant_format = project.format == VARIANT_PROJECT_FORMAT;
     let variant_ids = match (variant_format, model_format, project.assembly_variants.take()) {

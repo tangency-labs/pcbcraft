@@ -1182,6 +1182,21 @@ mod reply_size_tests {
         assert_eq!(editor.0.revision(), revision);
     }
 
+    /// The live catalog and execute path expose the same authored setup edit as the desktop.
+    #[test]
+    fn live_editor_discovers_and_sets_simulation_setup() {
+        let mut editor = TestEditor(Session::default());
+        editor.0.apply("project.new", &json!({})).unwrap();
+        let command = pcbcraft_engine::simulation_setup::SET_SETUP;
+        let catalog = call_editor(&mut editor, &json!({"method":"engine.commands"})).unwrap();
+        assert!(catalog.as_array().unwrap().iter().any(|entry| entry["id"] == command));
+        let sheet = editor.0.project().unwrap().sheet_target().id();
+        let request = json!({"method":"engine.execute","params":{"command":command,"inspect":false,
+            "params":{"sheet":sheet,"configuration":{"playback_speed":2.0},"expected_revision":editor.0.revision()}}});
+        call_editor(&mut editor, &request).unwrap();
+        assert_eq!(editor.0.project().unwrap().simulation_setup().unwrap().playback_speed, 2.0);
+    }
+
     /// Match the actual frame reader's success-wrapper budget, accepting the last JSON byte
     /// and refusing the next. UTF-8 characters and JSON escapes count as their encoded bytes.
     #[test]

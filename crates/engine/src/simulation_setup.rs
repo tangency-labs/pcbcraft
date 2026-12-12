@@ -2,10 +2,11 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    CommandError, Project, Session, SheetTarget,
+    CommandError, Project, Session,
     schematic::{Point, source::VoltageSource},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,7 +152,23 @@ impl Default for Configuration {
     }
 }
 
+/// Replace the authored Simulation settings for one sheet.
+pub const SET_SETUP: &str = "simulation.set_setup";
 const MAX_SETUP_BYTES: usize = 64 * 1024;
+
+/// Discovery schema for the persisted configuration object. Omitted fields use the same
+/// defaults as a newly opened Simulation workspace.
+pub(super) fn configuration_schema() -> Value {
+    json!({
+        "type":"object",
+        "additionalProperties":false,
+        "properties":{
+            "setup":{"type":"object","description":"Analysis and source settings in the saved Simulation setup format"},
+            "probes":{"type":"array","items":{"type":"object"},"description":"Saved schematic probe records"},
+            "playback_speed":{"type":"number","minimum":0.01,"maximum":8.0,"default":1.0}
+        }
+    })
+}
 
 impl Configuration {
     /// Keep authored values finite and each sheet configuration within the interchange limit.
@@ -195,20 +212,14 @@ impl Project {
 }
 
 impl Session {
-    /// Commit one sheet's settings without revalidating unchanged circuit or board topology.
-    /// The same history and revision own the change as for other project edits.
-    pub fn set_simulation_setup(&mut self, revision: u64, target: SheetTarget, setup: Configuration) -> Result<(), CommandError> {
-        const EDIT: &str = "simulation.set_setup";
-        if !self.scope().admits(EDIT) {
-            return Err(CommandError::OutOfScope { command: EDIT });
-        }
-        if self.revision() != revision {
-            return Err(CommandError::StaleRevision { current: self.revision() });
-        }
-        let current = self.project().ok_or_else(|| CommandError::NotFound("No project open.".into()))?;
-        if target.project != current.id() || !current.sheets.iter().any(|sheet| sheet.sheet_id == target.sheet) {
-            return Err(CommandError::NotFound("Unknown simulation sheet.".into()));
-        }
+    /// Replace one sheet's settings through revision-checked command dispatch. Settings are
+    /// validated before publication and a default configuration clears the stored record.
+    pub(super) fn set_simulation_setup(&mut self, params: &Value) -> Result<(), CommandError> {
+        self.check_revision(params)?;
+        let current = self.open_project()?;
+        let target = current.resolve_sheet(params["sheet"].as_str())?;
+        let setup: Configuration = serde_json::from_value(params["configuration"].clone())
+            .map_err(|error| CommandError::InvalidParams(format!("Invalid Simulation configuration: {error}")))?;
         let stored = (setup != Configuration::default()).then_some(setup);
         if stored.as_ref() == current.simulation_setups.get(&target.sheet) {
             return Ok(());
@@ -222,7 +233,6 @@ impl Session {
             setups.remove(&target.sheet);
         }
         self.publish_prepared_change(next, 0);
-        self.report_committed(EDIT, &serde_json::json!({ "sheet": target.sheet }));
         Ok(())
     }
 }
