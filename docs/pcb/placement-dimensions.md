@@ -14,8 +14,9 @@ click on a part picks the feature nearest the pointer, with no snapping, from
 `pcb.feature_catalog`: the part origin, a pad centre, corner or edge, or a
 courtyard edge. A click within a few screen pixels of the board origin picks
 the origin. Two edges give an edge-to-edge (`gap`) dimension and one edge a
-point-to-edge one. Between two points the dimension is horizontal when the
-picks are further apart along x than along y, otherwise vertical, measured from
+point-to-edge one. Between two points the dimension is vertical when the picks
+are further apart along y than along x, otherwise horizontal (also when the
+offsets are equal), measured from
 where the first pick is at the second click. A first pick that an edit removed
 before the second click must be picked again.
 

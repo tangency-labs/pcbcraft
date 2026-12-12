@@ -179,3 +179,25 @@ fn add_as_reference_stays_visible_beside_a_long_refusal() {
     let (button, refusal) = (h.get_by_label("Add as reference").rect(), h.get_by_label(&message).rect());
     assert!(button.max.x <= refusal.min.x, "{button:?} after the refusal {refusal:?}");
 }
+
+/// A refusal whose message another edit has cleared is no longer offered, so one Esc leaves the
+/// tool instead of first dropping the hidden offer.
+#[test]
+fn escape_leaves_the_tool_once_the_refusal_is_no_longer_shown() {
+    let mut h = routable();
+    click_ribbon(&mut h, "Add a dimension between two features", "Place", "Dimension");
+    click_ribbon(&mut h, "Add dimensions as driving", "Place", "Driving");
+    let fp = footprints(&h)[0].clone();
+    let edge = pad_edge(&mut h, &fp);
+    let second = pads(&h)[1];
+    pick(&mut h, edge);
+    pick(&mut h, second);
+    assert!(h.query_by_label("Add as reference").is_some());
+    // A live edit from another client clears the status message.
+    h.state_mut().message = None;
+    h.run();
+    assert!(h.query_by_label("Add as reference").is_none());
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(!h.state().views.active.board.dimension.tool);
+}

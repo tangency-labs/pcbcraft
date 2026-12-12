@@ -34,11 +34,13 @@ impl Dimension {
     pub(super) fn cancel(&mut self) {
         *self = Self { driving: self.driving, ..Self::default() };
     }
-    /// Esc drops the first pick or the refused offer first, then leaves the tool. Returns false
-    /// when idle.
-    pub(super) fn escape(&mut self) -> bool {
+    /// Esc drops the first pick or the offer shown beside `message` first, then leaves the
+    /// tool. A kept refusal whose message is no longer shown is dropped without using the key.
+    /// Returns false when idle.
+    pub(super) fn escape(&mut self, message: Option<&str>) -> bool {
         let picked = self.first.take().is_some();
-        if self.refused.take().is_some() || picked {
+        let offered = message.is_some_and(|message| self.offered(message));
+        if self.refused.take().is_some() && offered || picked {
             return true;
         }
         std::mem::take(&mut self.tool)
@@ -151,7 +153,7 @@ fn is_edge(reference: &Value) -> bool {
 impl Dimension {
     /// Take a resolved pick. The first one is kept; the second one returns the
     /// `pcb.add_relation` parameters: a gap between two edges, point-to-edge with one edge, and
-    /// between two points horizontal when they are further apart in X than in Y, else vertical.
+    /// between two points vertical when they are further apart in Y than in X, else horizontal.
     pub(super) fn pick(&mut self, pick: (Value, Point)) -> Option<Value> {
         let Some((first, from)) = self.first.take() else {
             self.first = Some(pick);
