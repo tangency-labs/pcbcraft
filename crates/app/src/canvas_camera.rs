@@ -327,11 +327,14 @@ impl Camera {
         (f64::from(self.unit_step()) * self.snap_nm as f64 / GRID_NM as f64) as f32
     }
 
-    /// Reveal the selected symbols and wire paths if they extend outside the usable canvas.
-    /// Zoom remains unchanged; oversized groups are centered even when they cannot fully fit.
-    /// Empty selections, stale IDs and unavailable host geometry do not move the camera.
-    pub(crate) fn reveal_selection(&mut self, project: &Project, selection: &Selection) {
-        self.reveal_bounds(self.selection_bounds(project, selection));
+    /// Reveal the selected symbols and wire paths, and the exact `pins` positions, if they extend
+    /// outside the usable canvas. Zoom remains unchanged; oversized groups are centered even
+    /// when they cannot fully fit. Empty selections, stale IDs and unavailable host geometry do
+    /// not move the camera.
+    pub(crate) fn reveal_selection(&mut self, project: &Project, selection: &Selection, pins: &[Point]) {
+        let bounds =
+            pins.iter().fold(self.selection_bounds(project, selection), |bounds, &pin| bounds.union(Rect::from_pos(self.screen(pin, Rect::ZERO))));
+        self.reveal_bounds(bounds);
     }
 
     /// Zoom and pan so the selected board objects fill the usable canvas, including track and
@@ -832,12 +835,48 @@ impl Camera {
         self.interact(response, rect, enabled, navigation);
     }
 
-    /// Reveal selected board placements in their own coordinate space without changing zoom.
-    pub(crate) fn reveal_board(&mut self, project: pcbcraft_engine::board::view::BoardView<'_>, selected: &std::collections::BTreeSet<String>) {
-        let bounds =
-            project.footprints().filter(|footprint| selected.contains(&footprint.id)).flat_map(board_extent).fold(Rect::NOTHING, |bounds, point| {
-                bounds.union(Rect::from_pos(self.screen(point, Rect::ZERO)).expand(theme::SCHEMATIC_FIT_MARGIN))
-            });
+    /// Bounds of the counterpart lands addressed as `footprint:pad`, as a board view with the
+    /// layers in `hidden` turned off shows them: copper lands on shown copper layers and plated
+    /// openings. A pad with no land on a shown copper layer frames all of its lands, as DRC
+    /// framing does. Unknown footprints and pads are ignored.
+    pub(crate) fn counterpart_pad_bounds(
+        &self,
+        board: pcbcraft_engine::board::view::BoardView<'_>,
+        pads: &[String],
+        hidden: &std::collections::BTreeSet<String>,
+    ) -> Rect {
+        let owners: std::collections::BTreeSet<String> =
+            pads.iter().filter_map(|address| address.split_once(':')).map(|(owner, _)| owner.to_owned()).collect();
+        let mut bounds = Rect::NOTHING;
+        let mut include = |point: Point| bounds = bounds.union(Rect::from_pos(self.screen(point, Rect::ZERO)));
+        for footprint in board.footprints_for_ids(&owners) {
+            let addressed = |pad: &&pcbcraft_engine::board::view::PadView| {
+                pads.iter().any(|address| address.split_once(':') == Some((footprint.id.as_str(), pad.number.as_str())))
+            };
+            for pad in footprint.pads.iter().filter(addressed) {
+                extend_shown_pad_points(pad, hidden, &mut include);
+            }
+        }
+        bounds
+    }
+
+    /// Reveal selected board placements, and the exact lands addressed as `footprint:pad` in
+    /// `pads` on the copper layers not in `hidden`, in their own coordinate space without
+    /// changing zoom.
+    pub(crate) fn reveal_board(
+        &mut self,
+        project: pcbcraft_engine::board::view::BoardView<'_>,
+        selected: &std::collections::BTreeSet<String>,
+        pads: &[String],
+        hidden: &std::collections::BTreeSet<String>,
+    ) {
+        let lands =
+            if pads.is_empty() { Rect::NOTHING } else { self.counterpart_pad_bounds(project, pads, hidden).expand(theme::SCHEMATIC_FIT_MARGIN) };
+        let bounds = project
+            .footprints()
+            .filter(|footprint| selected.contains(&footprint.id))
+            .flat_map(board_extent)
+            .fold(lands, |bounds, point| bounds.union(Rect::from_pos(self.screen(point, Rect::ZERO)).expand(theme::SCHEMATIC_FIT_MARGIN)));
         self.reveal_bounds(bounds);
     }
 
@@ -1133,12 +1172,36 @@ fn extend_footprint_target_points(footprint: &pcbcraft_engine::board::view::Foot
 /// (omitting a fully overridden default), plated slot caps, finished drill opening, or
 /// `pad.center` when none exists.
 fn extend_pad_points(pad: &pcbcraft_engine::board::view::PadView, push: &mut impl FnMut(Point)) {
+    extend_land_points(pad, pad.copper_lands(), push);
+}
+
+/// Emit framing points for the lands of `pad` a board view shows with the layers in `hidden`
+/// off: copper lands on shown copper layers, plated slot caps and the finished drill opening.
+/// A pad without resolved copper layers, or with no land on a shown one, emits every land as
+/// [`extend_pad_points`] does.
+fn extend_shown_pad_points(pad: &pcbcraft_engine::board::view::PadView, hidden: &std::collections::BTreeSet<String>, push: &mut impl FnMut(Point)) {
+    let shown: Vec<_> = match &pad.copper_layers {
+        Some(pcbcraft_engine::board::view::CopperLayers::Resolved { layers, .. }) => {
+            layers.iter().filter(|layer| !hidden.contains(&layer.to_string())).filter_map(|&layer| pad.copper_land_on(layer)).collect()
+        }
+        _ => Vec::new(),
+    };
+    if shown.is_empty() { extend_pad_points(pad, push) } else { extend_land_points(pad, shown, push) }
+}
+
+/// Emit `lands`, the plated slot caps and the finished drill opening of `pad`, or `pad.center`
+/// when none exists.
+fn extend_land_points(
+    pad: &pcbcraft_engine::board::view::PadView,
+    lands: impl IntoIterator<Item = pcbcraft_engine::board::view::PadLand>,
+    push: &mut impl FnMut(Point),
+) {
     let mut any = false;
     let mut add = |point| {
         any = true;
         push(point);
     };
-    for land in pad.copper_lands() {
+    for land in lands {
         for point in land.bounds_points() {
             add(point);
         }
@@ -1680,5 +1743,88 @@ mod tests {
         for corner in crate::sheet_text::extent(&session.project().unwrap().texts()[0]) {
             assert!(rect.contains(camera.screen(corner, rect)), "{corner:?} stays outside {rect:?} after Fit");
         }
+    }
+
+    /// A counterpart pad frames only the copper lands its receiving view shows. The drilled pad
+    /// has a 0.5 mm land on its mounting (Top) layer and a 20 mm land on the opposite (Bottom)
+    /// layer that reaches 19.5 mm to the right. With Bottom hidden only the Top land and the
+    /// drill are framed; with every layer shown both lands are, as DRC framing does.
+    #[test]
+    fn counterpart_pad_bounds_skip_lands_on_hidden_copper_layers() {
+        use pcbcraft_engine::board::{
+            definition::{CopperBinding, PadShape},
+            padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack},
+            setup::{LayerPurpose, Side},
+        };
+        use serde_json::json;
+        use std::collections::BTreeSet;
+
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let mut definition = (*session.libraries().footprint("basic-components", "resistor-0402", 4).unwrap()).clone();
+        definition.format = "pcbcraft-footprint/21".into();
+        definition.library = "parts-demo".into();
+        definition.id = "offset-lands".into();
+        definition.revision = 1;
+        let land = |width_nm, dx_nm| LayerFeature::Shape {
+            land: OffsetLand {
+                geometry: LandGeometry { width_nm, height_nm: 1_000_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
+                offset: Point { x_nm: dx_nm, y_nm: 0 },
+            },
+        };
+        let pad = &mut definition.pads[0];
+        pad.center = Point { x_nm: -10_000_000, y_nm: 0 };
+        pad.width_nm = 1_000_000;
+        pad.height_nm = 1_000_000;
+        pad.corner_radius_nm = 0;
+        pad.shape = PadShape::Rectangle;
+        pad.copper = CopperBinding::AllCopper;
+        pad.drill_nm = Some(300_000);
+        pad.pad_stack = Some(Box::new(PadStack {
+            copper: vec![
+                CopperOverride { layer: CopperSelector::Mounting, feature: land(500_000, 0) },
+                CopperOverride { layer: CopperSelector::Opposite, feature: land(20_000_000, 9_500_000) },
+            ],
+            ..PadStack::default()
+        }));
+        definition.pads[1].center = Point { x_nm: 30_000_000, y_nm: 0 };
+        let documents = pcbcraft_engine::library::sources::Documents::from([
+            ("library.json".into(), include_str!("../../../examples/native-parts/library.json").into()),
+            ("footprints/offset-lands.json".into(), serde_json::to_string(&definition).unwrap()),
+        ]);
+        session.execute("library.load_source", &json!({"source":"offset-lands","documents":documents})).unwrap();
+        session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let component = session.project().unwrap().components().next().unwrap().id();
+        session
+            .apply(
+                pcbcraft_engine::ASSIGN_FOOTPRINT,
+                &json!({
+                    "component":component,"library":"parts-demo","definition":"offset-lands","definition_revision":1,
+                    "mapping":{"1":"1","2":"2"},"expected_revision":session.revision()
+                }),
+            )
+            .unwrap();
+        session
+            .apply(
+                pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT,
+                &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let fp = board.footprint_ids().next().unwrap();
+        let center = board.footprint(&fp).unwrap().pads.iter().find(|pad| pad.number == "1").unwrap().center;
+        let layers = board.setup().unwrap().layers();
+        let bottom = layers.iter().find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(Side::Back)).unwrap().id.to_string();
+        let camera = Camera::board();
+        let at = |dx_nm: i64| camera.screen(Point { x_nm: center.x_nm + dx_nm, y_nm: center.y_nm }, Rect::ZERO);
+        let pads = [format!("{fp}:1")];
+
+        let shown = camera.counterpart_pad_bounds(board, &pads, &BTreeSet::from([bottom]));
+        assert!(shown.contains(at(0)), "the shown Top land is framed: {shown:?}");
+        assert!(!shown.contains(at(5_000_000)), "the hidden Bottom land is not framed: {shown:?}");
+        let all = camera.counterpart_pad_bounds(board, &pads, &BTreeSet::new());
+        assert!(all.contains(at(19_000_000)), "every shown land is framed: {all:?}");
     }
 }
