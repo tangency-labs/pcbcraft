@@ -553,39 +553,33 @@ impl Generation {
                 ui.label("The saved default needs review. Choose a net above to generate anyway, or reaffirm it via the reference review commands.");
             }
             if let Some(layer) = self.layer {
-                let reset_inputs = std::mem::take(&mut self.reset_option_input);
+                let key = format!("{HANDLE}:generate:options");
                 let pullback_handle = format!("{HANDLE}:generate:pullback");
+                let before = self.options.clone();
                 let tie_before = self.tie_to_outline;
                 let pullback_before = self.pullback_nm;
-                let tie_toggle = controls::checkbox(ui, &mut self.tie_to_outline, "Tie to Board Outline");
-                automation::publish(ui, &tie_toggle, format!("{HANDLE}:generate:tie_to_outline"));
-                ui.label("Outline pullback");
-                let (next_pullback, pullback_waiting) = ui
-                    .push_id(layer, |ui| {
+                controls::named_collapsing(ui, "plane_zone_options", "Zone settings", false, None, key.clone(), |ui| {
+                    ui.push_id(layer, |ui| {
+                        let reset_inputs = std::mem::take(&mut self.reset_option_input);
                         if reset_inputs {
+                            crate::board_zones::discard_options_input(ui, &key);
                             crate::board_panels::properties::discard_zone_length(ui, ("Outline pullback", &pullback_handle));
                         }
-                        crate::board_panels::properties::pullback_length(
+                        self.option_input_pending = crate::board_zones::edit_options(ui, &mut self.options, &key, unit, (revision, true));
+                        let tie_toggle = controls::checkbox(ui, &mut self.tie_to_outline, "Tie to Board Outline");
+                        automation::publish(ui, &tie_toggle, format!("{HANDLE}:generate:tie_to_outline"));
+                        ui.label("Outline pullback");
+                        let (next_pullback, pullback_waiting) = crate::board_panels::properties::pullback_length(
                             ui,
                             ("Outline pullback", &pullback_handle),
                             self.pullback_nm,
                             unit,
                             (revision, true),
-                        )
-                    })
-                    .inner;
-                if let Some(pullback) = next_pullback {
-                    self.pullback_nm = pullback;
-                }
-                self.pullback_input_pending = pullback_waiting;
-                let key = format!("{HANDLE}:generate:options");
-                let before = self.options.clone();
-                controls::named_collapsing(ui, "plane_zone_options", "Zone settings", false, None, key.clone(), |ui| {
-                    ui.push_id(layer, |ui| {
-                        if reset_inputs {
-                            crate::board_zones::discard_options_input(ui, &key);
+                        );
+                        if let Some(pullback) = next_pullback {
+                            self.pullback_nm = pullback;
                         }
-                        self.option_input_pending = crate::board_zones::edit_options(ui, &mut self.options, &key, unit, (revision, true));
+                        self.pullback_input_pending = pullback_waiting;
                     });
                 });
                 if self.option_input_pending

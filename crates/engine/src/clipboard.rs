@@ -729,6 +729,7 @@ pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, Comman
     board.zones.clear();
     board.pour_keepouts.clear();
     board.matching_groups = Arc::default();
+    board.reference_intent = Arc::default();
     // The outer transaction validates the retained relations after reconciliation.
     board.relations = None;
     let documents = crate::persistence::encode_documents(Arc::new(geometry)).map_err(invalid)?;

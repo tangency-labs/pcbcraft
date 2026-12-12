@@ -883,7 +883,8 @@ fn tied_plane_persists_in_board_format_88_and_reverts_when_broken() {
         copy.insert(path.clone(), text.into_bytes());
         decode_documents(&copy).map(drop).unwrap_err()
     };
-    assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/87").contains("outline_tie requires board format pcbcraft-board/88"));
+    assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, &baseline_format).contains("outline_tie requires board format pcbcraft-board/88"));
+    assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/87").contains("relation witnesses on slanted edges"));
     assert!(relabel(&untied_docs, &baseline_format, TIED_PLANE_BOARD_FORMAT).contains("format 88 requires a zone tied to the Board Outline"));
     assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/89")
         .contains("saved by a newer PCBCraft in format pcbcraft-board/89; this version reads formats up to pcbcraft-board/88"));

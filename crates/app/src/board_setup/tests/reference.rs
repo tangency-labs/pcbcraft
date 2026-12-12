@@ -941,19 +941,31 @@ fn named_tied_plane_generation_and_properties_break_tie() {
     use pcbcraft_engine::{SET_DRAWING, board::zones::OutlineTie, schematic::Point};
 
     let (mut h, f) = fixture(1600.);
-    h.set_size(egui::vec2(1600., 1200.));
+    h.set_size(egui::vec2(1600., 1500.));
+    h.run();
     open(&mut h);
     named(&mut h, &format!("{REF}:tab:generate"));
     select(&mut h, &format!("{REF}:generate:layer"), f.layers[1]);
     select(&mut h, &format!("{REF}:generate:net"), f.ground);
+    let scope = format!("{REF}:generate:options");
+    named(&mut h, &scope);
+    h.get_by_label("Tie to Board Outline").scroll_to_me();
+    h.run();
     named(&mut h, &format!("{REF}:generate:tie_to_outline"));
+    h.get_by_role_and_label(egui::Role::TextInput, "Outline pullback").scroll_to_me();
+    h.run();
     named(&mut h, &format!("{REF}:generate:pullback"));
     input(&mut h, "ui.key", json!({"window":0,"key":"A","modifiers":{"command":true}}));
     input(&mut h, "ui.text", json!({"window":0,"text":"0.5 mm"}));
     input(&mut h, "ui.key", json!({"window":0,"key":"Tab"}));
+    h.get_by_label("Preview whole-board zone").scroll_to_me();
+    h.run();
     named(&mut h, &format!("{REF}:generate:preview"));
     let pullback_text = units::edit_label(500_000, h.state().preferences.units);
-    h.get_by_label(&format!("Outline pullback: {pullback_text} · Tied to Board Outline"));
+    h.get_by_label(&format!("Outline pullback: {pullback_text} · Tied to Board Outline")).scroll_to_me();
+    h.run();
+    h.get_by_label("Create plane zone").scroll_to_me();
+    h.run();
     named(&mut h, &format!("{REF}:generate:create"));
     named(&mut h, "button:Cancel");
 
