@@ -1,25 +1,29 @@
 //! Native part presentation captures immutable engine selections; validation stays in the engine.
 use super::*;
 use pcbcraft_engine::{
-    library::sources::{Catalog, Kind, ResolvedPart},
+    library::{
+        parts::ManufacturerPart,
+        sources::{Catalog, Kind, ResolvedPart},
+    },
     part_instances::Selection,
 };
 
-/// Rows keep their symbol preview and optional central part record under separate immutable identities.
+/// Rows keep their symbol preview, optional central part record and the orderable manufacturer
+/// parts that meet the active placement filters, under separate immutable identities.
 #[derive(Clone, Debug)]
-pub(super) struct Entry(pub(super) Arc<SymbolDefinition>, pub(super) Option<Arc<ResolvedPart>>, String);
+pub(super) struct Entry(pub(super) Arc<SymbolDefinition>, pub(super) Option<Arc<ResolvedPart>>, String, pub(super) Vec<Arc<ManufacturerPart>>);
 impl Entry {
     /// A symbol-only row retains existing placement defaults and key semantics.
     pub(super) fn symbol(symbol: Arc<SymbolDefinition>) -> Self {
         let value = symbol.default_value().to_owned();
-        Self(symbol, None, value)
+        Self(symbol, None, value, Vec::new())
     }
     /// A native part row derives its visible Value only from explicit primary requirements.
     fn part(part: Arc<ResolvedPart>) -> Option<Self> {
         let symbol = part.symbol.clone()?;
         let selection = initial(part.clone());
         let value = selection.display_primary_value().unwrap_or_else(|| symbol.default_value().to_owned());
-        Some(Self(symbol, Some(part), value))
+        Some(Self(symbol, Some(part), value, Vec::new()))
     }
     /// The native part identity stays distinct from its reusable symbol's identity.
     pub(super) fn key(&self) -> Key {
@@ -32,6 +36,32 @@ impl Entry {
     pub(super) fn name(&self) -> &str {
         self.1.as_ref().map_or(self.0.name.as_str(), |part| part.definition.name.as_str())
     }
+    /// The part's category name; symbol-only and uncategorized parts have none.
+    pub(super) fn category(&self) -> Option<&str> {
+        self.1.as_ref().and_then(|part| part.category.as_ref()).map(|category| category.name.as_str())
+    }
+    /// The generic selection this row starts with.
+    pub(super) fn selection(&self) -> Option<Selection> {
+        self.1.clone().map(initial)
+    }
+    /// The selection bound to one orderable option and its package, exactly as the Manufacturer
+    /// part dropdown sets them.
+    pub(super) fn option(&self, manufacturer: &Arc<ManufacturerPart>) -> Option<Selection> {
+        let mut selection = self.selection()?;
+        selection.package = Some(manufacturer.package.clone());
+        selection.manufacturer = Some(manufacturer.clone());
+        selection.manufacturer_primary_default();
+        Some(selection)
+    }
+    /// The listed (eligible) option whose MPN equals `query`, ignoring case and outer spaces.
+    fn exact_option(&self, query: &str) -> Option<&Arc<ManufacturerPart>> {
+        let query = query.trim().to_lowercase();
+        self.3.iter().find(|m| !query.is_empty() && m.mpn.to_lowercase() == query)
+    }
+    /// Whether this row has a listed option matching `query` exactly.
+    pub(super) fn has_exact_option(&self, query: &str) -> bool {
+        self.exact_option(query).is_some()
+    }
     /// Preserve the canonical primary default captured with the immutable catalog row.
     pub(super) fn default_value(&self) -> &str {
         &self.2
@@ -40,8 +70,12 @@ impl Entry {
     pub(super) fn in_collection(&self, collection: &Collection) -> bool {
         match collection {
             Collection::All => true,
-            Collection::Library(id) => id == self.1.as_ref().map_or(&self.0.library, |part| &part.definition.library),
+            Collection::Library(id) => id == self.library(),
         }
+    }
+    /// The library that owns the row's part record, else its symbol.
+    pub(super) fn library(&self) -> &str {
+        self.1.as_ref().map_or(&self.0.library, |part| &part.definition.library)
     }
 }
 /// A native selection starts generic and may remain without a physical package during schematic work.
@@ -100,13 +134,16 @@ pub(super) fn matches_filter(entry: &Entry, catalog: &Catalog, filter: &pcbcraft
 }
 impl PartsBrowser {
     /// Selecting a row discards only the previous uncommitted catalog selection, never project state.
+    /// A search that is exactly one of the row's listed MPNs starts with that orderable option
+    /// and its package chosen, as the dropdowns choose them; ineligible options are never listed.
     pub(super) fn select_entry(&mut self, entry: &Entry) {
         self.symbol_camera = Default::default();
         self.footprint_camera = Default::default();
         self.preview_footprint = None;
         self.selected = Some(entry.key());
-        self.value = entry.default_value().to_owned();
-        self.part = entry.1.clone().map(initial);
+        let option = entry.exact_option(&self.query).and_then(|m| entry.option(m));
+        self.value = option.as_ref().and_then(|part| part.display_primary_value()).unwrap_or_else(|| entry.default_value().to_owned());
+        self.part = option.or_else(|| entry.selection());
     }
     /// Package and manufacturer choices capture the same typed selection used by placement commands.
     /// Their automation aliases use package keys and complete manufacturer record addresses.
@@ -179,8 +216,9 @@ impl PartsBrowser {
                             .as_ref()
                             .and_then(|category| category.fields.get(id))
                             .map_or(id.as_str(), |field| field.name.as_str());
+                        // A long value wraps inside the panel; the label column stays aligned.
                         properties::field(ui, name, |ui| {
-                            ui.label(value.display());
+                            ui.add(egui::Label::new(value.display()).wrap());
                         });
                     }
                 }
@@ -227,7 +265,7 @@ impl PartsBrowser {
         let part = if self.selected == Some(entry.key()) {
             self.capture_part().ok()?
         } else {
-            entry.1.clone().map(initial).map(|part| part.with_primary_value(value)).transpose().ok()?
+            entry.selection().map(|part| part.with_primary_value(value)).transpose().ok()?
         };
         if part.as_ref().is_some_and(|part| part.manufacturer.is_some() && part.compatibility()["status"] != "meets_requirements") {
             return None;

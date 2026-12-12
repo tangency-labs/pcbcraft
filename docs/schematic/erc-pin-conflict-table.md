@@ -170,7 +170,6 @@ separate ERC rules:
 - **Unset pin electrical types:** `unspecified` has no pairwise warnings;
   reporting one "electrical type not set" warning per connected `unspecified`
   pin is a separate per-pin rule.
-
 - **Undriven nets:** multiple `input` pins on a net are `ok` pairwise; whether
   the net has at least one driving source is a net-level rule.
 - **Pull-up / pull-down presence:** `open_collector:open_collector` and
