@@ -106,7 +106,8 @@ Folder saves and packed exports write `pcbcraft-project/68` for `project.json`
 (`pcbcraft-project/69` while the project has
 [assembly variants](#assembly-variants) without pinned 3D model records, and
 `pcbcraft-project/70` while any placed part pins a 3D model record, with
-assembly variants optional), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/17 for the
+assembly variants optional, or `pcbcraft-project/71` when a placed component
+has simulation source settings), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/17 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
 `pcbcraft-board/59` for `board.json` unless its authored records require one of the
 [other current board write formats](#current-board-records). The instance document uses `pcbcraft-instances/12`.
@@ -2021,12 +2022,11 @@ leave an active journal with missing staging files. Leftover staging directories
 are ignored and may be removed when no save is running. Interrupted initial saves
 can be recovered by opening their folder or entry-point path.
 
-Tests simulate interruption after staging writes, journal publication, each
-replacement/deletion and completion. They verify that reopening yields the full
-old or new state. These are process-interruption tests on Linux, not hardware
-power-loss tests. Directory fsync is currently Unix-specific; other platforms
-retain the journal recovery protocol without the same directory-durability
-claim. Programs that ignore the advisory lock can still race with publication.
+The [save-interruption tests](#save-interruption-tests) check that reopening
+returns the full old or new state. Directory fsync is currently Unix-specific;
+other platforms retain the journal recovery protocol without the same
+directory-durability claim. Programs that ignore the advisory lock can still
+race with publication.
 
 An in-place folder save that fails after its commit point reports the error and
 leaves the project unsaved. The session remembers the documents that write
@@ -2061,6 +2061,25 @@ until publication completes. A parent swapped after resolution cannot redirect
 the replacement to an external symlink target. A final visible-tree check stops
 adoption and retains the journal if registered paths no longer match the completed
 document set. Restoring the original directory permits ordinary recovery.
+
+### Save-interruption tests
+
+The native tests kill a child at each checkpoint recorded during successful
+folder and archive replacements on synthetic projects. They require at least
+100 distinct checkpoint occurrences. Additional kills use seeded delays between
+checkpoints; the child can reach the next checkpoint before the parent kills it.
+For folder saves, a kill before the transaction journal is published leaves the
+old project; from publication onward, reopening completes the new project. For
+archive replacement, the commit point is the atomic rename itself. In both
+cases the test opens twice and compares the encoded documents with the expected
+complete version.
+
+Recovery-store tests kill a child on either side of both the snapshot and journal
+renames, reopen the entry through the startup reader and check that the saved
+archive is byte-identical. Separate I/O-error cases exercise the returned errors.
+These native tests use the same subprocess mechanism on Linux, Windows and
+macOS. A pass applies to the platform that ran it; killing a process preserves
+the OS cache and does not show what survives a power cut.
 
 ## Unsaved-work recovery store
 
@@ -2377,3 +2396,15 @@ terminal model to specify a new fixture.
 [codec reference](https://github.com/travle1/pcbcraft-next/blob/568cd495397a91563e563e7163efb226d84fa83a/src/persistence.rs),
 [schematic test contracts](https://github.com/travle1/pcbcraft-next/blob/568cd495397a91563e563e7163efb226d84fa83a/tests/schematic.rs),
 [project test contracts](https://github.com/travle1/pcbcraft-next/blob/568cd495397a91563e563e7163efb226d84fa83a/tests/sheets.rs).
+
+
+### Simulation source settings
+
+Project format `pcbcraft-project/71` allows a component-owned
+`simulation_source` object for a symbol with an independent voltage or current
+model binding. Earlier project formats refuse that field. The object stores
+finite DC and AC magnitudes in SI units, AC phase in degrees, and the typed
+constant, pulse or sine waveform. Its settings follow the component as it is
+moved, renamed or copied. Analysis type, sweep selection and probe placements
+are saved separately in the simulation setup. The project also supports the
+optional assembly variants and pinned 3D models from format 70.
