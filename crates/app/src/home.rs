@@ -5,7 +5,7 @@
 use egui::Ui;
 use pcbcraft_chrome::{home, menu::MenuIcon};
 
-use super::{COMMAND_COMMA, COMMAND_N, COMMAND_O, COMMAND_S, Dialog, IN_BROWSER, PcbApp, SAVE_AS};
+use super::{Dialog, IN_BROWSER, PcbApp, keymap};
 
 /// What a Home row or tile asked for, applied after the page is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +27,8 @@ enum Action {
     CheckUpdates,
     #[cfg(not(target_arch = "wasm32"))]
     OpenRecent(usize),
+    #[cfg(not(target_arch = "wasm32"))]
+    Recovery,
     #[cfg(not(target_arch = "wasm32"))]
     RemoveRecent(usize),
     #[cfg(not(target_arch = "wasm32"))]
@@ -61,26 +63,30 @@ impl PcbApp {
         if home::back_to(ui, self.session.project().map(|project| project.name.as_str())).clicked() {
             *action = Some(Action::Back);
         }
-        let key = |shortcut| if IN_BROWSER { String::new() } else { ui.ctx().format_shortcut(shortcut) };
+        let key = |id| if IN_BROWSER { String::new() } else { self.keymap.display_or_empty(id) };
         let file_ready = !self.files.busy();
         let can_save = self.can_save_project();
         let mut rows = vec![
             ("home:start", "Start", String::new(), true, None),
-            ("home:new", "New Project", key(&COMMAND_N), self.session.available("project.new"), Some(Action::New)),
-            ("home:open", "Open…", key(&COMMAND_O), file_ready, Some(Action::Open)),
+            ("home:new", "New Project", key(keymap::FILE_NEW), self.session.available("project.new"), Some(Action::New)),
+            ("home:open", "Open…", key(keymap::FILE_OPEN), file_ready, Some(Action::Open)),
         ];
         if IN_BROWSER {
             rows.push(("home:save", "Download Project…", String::new(), can_save, Some(Action::Save)));
         } else {
-            rows.push(("home:save", "Save", key(&COMMAND_S), can_save, Some(Action::Save)));
-            rows.push(("home:save_as", "Save As…", key(&SAVE_AS), can_save, Some(Action::SaveAs)));
+            rows.push(("home:save", "Save", key(keymap::FILE_SAVE), can_save, Some(Action::Save)));
+            rows.push(("home:save_as", "Save As…", key(keymap::FILE_SAVE_AS), can_save, Some(Action::SaveAs)));
         }
         #[cfg(not(target_arch = "wasm32"))]
         rows.insert(3, ("home:import_kicad", "Import…", String::new(), file_ready, Some(Action::ImportKiCad)));
         let first_save = if IN_BROWSER { 3 } else { 4 };
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.session.project().is_none() {
+            rows.push(("home:recovery", "Recover unsaved work…", String::new(), file_ready, Some(Action::Recovery)));
+        }
         rows.push(("home:close_project", "Close Project", String::new(), self.can_close_document(), Some(Action::CloseProject)));
         let first_app = rows.len();
-        rows.push(("home:preferences", "Preferences", ui.ctx().format_shortcut(&COMMAND_COMMA), true, Some(Action::Preferences)));
+        rows.push(("home:preferences", "Preferences", self.keymap.display_or_empty(keymap::FILE_PREFERENCES), true, Some(Action::Preferences)));
         rows.push(("home:about", "About PCBCraft", String::new(), true, Some(Action::About)));
         #[cfg(not(target_arch = "wasm32"))]
         rows.push(("home:check_updates", "Check for Updates…", String::new(), true, Some(Action::CheckUpdates)));
@@ -92,7 +98,7 @@ impl PcbApp {
             }
             let row = home::nav_row(ui, id, label, &shortcut, picked.is_none(), enabled);
             #[cfg(not(target_arch = "wasm32"))]
-            if picked == Some(Action::ImportKiCad) {
+            if matches!(picked, Some(Action::ImportKiCad | Action::Recovery)) {
                 pcbcraft_chrome::automation::publish_enabled(ui, &row, id, enabled);
             }
             if row.clicked() {
@@ -107,8 +113,10 @@ impl PcbApp {
         home::heading(ui, "Start", "Create a schematic or PCB, or open a saved project.");
         let open_caption = if IN_BROWSER {
             "Choose a .pc project file".to_owned()
+        } else if let Some(shortcut) = self.keymap.display_for(keymap::FILE_OPEN) {
+            format!("Choose project.json or a .pc file ({shortcut})")
         } else {
-            format!("Choose project.json or a .pc file ({})", ui.ctx().format_shortcut(&COMMAND_O))
+            "Choose project.json or a .pc file".to_owned()
         };
         let tiles = [
             (
@@ -263,6 +271,8 @@ impl PcbApp {
             Action::ClearRecent => self.files.recent.clear(),
             #[cfg(not(target_arch = "wasm32"))]
             Action::Connect => self.dialog = Dialog::LocalMcp { error: None, copied: false },
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::Recovery => self.open_recovery_offer(ctx),
         }
     }
 }

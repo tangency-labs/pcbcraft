@@ -54,6 +54,7 @@ pub(super) fn import(
             closed: true,
             filled: polygon.filled,
             stroke_nm: if thin { None } else { polygon.stroke_nm },
+            arcs: Vec::new(),
             text: None,
         };
         let before = drawings.items.len();
@@ -72,6 +73,7 @@ pub(super) fn import(
                         closed: true,
                         filled: true,
                         stroke_nm: None,
+                        arcs: Vec::new(),
                         text: None,
                     });
                 }
@@ -114,6 +116,7 @@ pub(super) fn import(
             closed: false,
             filled: false,
             stroke_nm: Some(label.thickness_nm),
+            arcs: Vec::new(),
             text: Some(Text {
                 content: label.content.clone(),
                 height_nm: label.height_nm,

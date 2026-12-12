@@ -4,10 +4,13 @@ use crate::{
     Command, CommandError, Param, ParamKind, Session,
     board::assignment::Assignment,
     library::{
-        parts::Reference,
+        parts::{
+            Reference, Requirement,
+            tolerance::{self, TOLERANCE},
+        },
         sources::{manufacturer_digest, part_digest},
     },
-    schematic,
+    schematic::{self, Point},
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -60,6 +63,19 @@ pub(crate) const COMMANDS: [Command; 2] = [
                 required: false,
                 summary: "Schematic unit ID; defaults to the definition's initial unit",
                 kind: ParamKind::LibrarySource,
+            },
+            Param {
+                name: "units",
+                required: false,
+                summary: "\"all\" or a list of unit IDs to place together, instead of unit",
+                kind: ParamKind::PartUnits,
+            },
+            Param { name: "columns", required: false, summary: "Units per row with units; default 1, a column", kind: ParamKind::UnitColumns },
+            Param {
+                name: "spacing_nm",
+                required: false,
+                summary: "Clear gap between units with units; default 4 grid steps",
+                kind: ParamKind::UnitSpacing,
             },
             Param {
                 name: "value",
@@ -129,12 +145,24 @@ fn manufacturer(session: &Session, params: &Value, selection: &mut Selection) ->
     Ok(true)
 }
 /// Apply only supplied selection fields; omission preserves existing package, MPN and requirements.
+/// When the category declares `pcbcraft:tolerance` as a ratio, a new or changed requirement on it
+/// must lie above 0% and at most 100%; an unchanged one is kept as saved, so older projects stay
+/// editable.
 fn edited(session: &Session, params: &Value, mut selection: Selection) -> Result<Selection, CommandError> {
     if let Some(value) = params.get("package") {
         selection.package = value.as_str().map(str::to_owned);
     }
     if let Some(value) = params.get("requirements") {
-        selection.requirements = serde_json::from_value(value.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+        let requirements: std::collections::BTreeMap<String, Requirement> =
+            serde_json::from_value(value.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+        let ratio = selection.resolved.category.as_ref().and_then(|category| category.fields.get(TOLERANCE)).is_some_and(tolerance::is_ratio);
+        if let Some(requirement) =
+            requirements.get(TOLERANCE).filter(|requirement| ratio && selection.requirements.get(TOLERANCE) != Some(*requirement))
+        {
+            tolerance::check_requirement(requirement)
+                .map_err(|error| CommandError::InvalidParams(format!("Invalid requirement {TOLERANCE}: {error}")))?;
+        }
+        selection.requirements = requirements;
     }
     let choosing_manufacturer = manufacturer(session, params, &mut selection)?;
     selection.validate().map_err(CommandError::InvalidParams)?;
@@ -145,6 +173,21 @@ fn edited(session: &Session, params: &Value, mut selection: Selection) -> Result
         )));
     }
     Ok(selection)
+}
+/// The units a placement adds and where each goes. Without `units` this is the single requested
+/// unit at `x_nm`/`y_nm`; with it, the listed units laid out from that point by `columns` and
+/// `spacing_nm` (see [`super::units::layout`]). Bad unit lists and off-bounds layouts are refused.
+fn requested_layout(symbol: &crate::schematic::SymbolDefinition, params: &Value) -> Result<(Vec<String>, Vec<Point>), CommandError> {
+    let units = super::units::requested(symbol, params)?;
+    let anchor = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
+    if params.get("units").is_none() {
+        return Ok((units, vec![anchor]));
+    }
+    let turns = (params["rotation"].as_u64().unwrap_or_default() / 90) as u8;
+    let columns = params["columns"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(1);
+    let spacing = params["spacing_nm"].as_i64().unwrap_or(super::units::DEFAULT_UNIT_SPACING_NM);
+    let positions = super::units::layout(symbol, &units, anchor, turns, columns, spacing)?;
+    Ok((units, positions))
 }
 impl Session {
     /// Build an isolated ordinary symbol/assignment transaction, then publish its complete result once.
@@ -169,6 +212,7 @@ impl Session {
         if selection.manufacturer.is_some() && selection.compatibility()["status"] != "meets_requirements" {
             return Err(CommandError::InvalidParams("Manufacturer specifications do not meet the initial requirements.".into()));
         }
+        let (units, positions) = requested_layout(selection.resolved.schematic_symbol().map_err(CommandError::InvalidParams)?, params)?;
         // Catalog and pinned project snapshots remain immutable; failed work never reaches the live session.
         let mut transaction = Self {
             project: self.project.clone(),
@@ -179,6 +223,7 @@ impl Session {
             ..Self::default()
         };
         let mut symbol_params = params.clone();
+        symbol_params["unit"] = json!(units[0]);
         if let Some(value) = selection.primary_value() {
             symbol_params["value"] = json!(value);
         }
@@ -199,10 +244,41 @@ impl Session {
         candidate.numeric_id_high_water = Some(candidate.allocation_high_water());
         transaction.project = Some(Arc::new(candidate));
         transaction.assign_selected_package(id)?;
-        let candidate = transaction.open_project()?.clone();
+        transaction.place_more_units(id, &units[1..], &positions[1..], params)?;
+        let mut candidate = transaction.open_project()?.clone();
+        if units.len() > 1 {
+            candidate.numeric_id_high_water = Some(candidate.allocation_high_water());
+        }
         super::storage::validate_project(&candidate).map_err(CommandError::InvalidParams)?;
         crate::persistence::encode_documents(Arc::new(candidate.clone())).map_err(CommandError::InvalidParams)?;
         self.change(candidate)?;
+        Ok(())
+    }
+    /// Inside a placement transaction, add the remaining `units` of the new part `id` at their
+    /// `positions` through the ordinary unit placement, with the request's rotation and wire
+    /// healing. Each unit shares the part's reference, value and package. The first refusal
+    /// stops the transaction, so the live session never sees a partial part.
+    fn place_more_units(&mut self, id: u64, units: &[String], positions: &[Point], params: &Value) -> Result<(), CommandError> {
+        if units.is_empty() {
+            return Ok(());
+        }
+        let definition = self
+            .open_project()?
+            .components
+            .get(&id)
+            .ok_or_else(|| CommandError::InvalidParams("Part instance disappeared.".into()))?
+            .definition
+            .clone();
+        for (unit, at) in units.iter().zip(positions) {
+            let mut unit_params =
+                json!({"component":format!("component-{id}"),"unit":unit,"x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":self.revision});
+            for key in ["rotation", "auto_heal"] {
+                if let Some(value) = params.get(key) {
+                    unit_params[key] = value.clone();
+                }
+            }
+            self.place_symbol(definition.clone(), &unit_params)?;
+        }
         Ok(())
     }
     /// Pin and assign a selected package through the ordinary assignment validator, without creating geometry.

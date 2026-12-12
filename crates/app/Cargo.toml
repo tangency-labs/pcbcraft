@@ -44,6 +44,8 @@ uuid = { version = "=1.29.0", features = ["serde"] }
 sha2 = { version = "=0.10.9", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pcbcraft-simulation = { path = "../simulation" }
+faer = { version = "=0.24.4", default-features = false, features = ["std", "sparse-linalg"] }
 semver = "=1.0.28"
 sha2 = "=0.10.9"
 pcbcraft-board-solid = { path = "../board-solid" }
@@ -76,8 +78,10 @@ pcbcraft-storage = { workspace = true }
 rustix = { version = "=1.1.6", features = ["fs"] }
 
 [dev-dependencies]
+pcbcraft-engine = { workspace = true, features = ["copper-test-diagnostics", "test-budget"] }
 winit = { version = "=0.30.13", default-features = false, features = ["wayland", "rwh_06"] }
 egui_kittest = { workspace = true, features = ["eframe"] }
+zip = { version = "=9.1.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 egui-winit = "=0.37.0"

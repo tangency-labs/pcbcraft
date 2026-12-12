@@ -165,21 +165,64 @@ actual gap between rounded opposite lands can differ from the reported
 `Gmin` equation value. Tools following the later B or C revisions of IPC-7351
 may give different values.
 
+`board::land_pattern::deviation` compares an existing footprint with a
+previously computed land pattern. It matches pads by number and reports the
+existing minus the computed centre X and Y and bounding-box extents along
+local X and Y. Comparison runs in the footprint's drawn coordinate frame
+against IPC-7351 zero orientation (`orientation.zero` is not read), so a
+footprint drawn rotated 90° reports large centre deltas and swapped extents.
+The compared land is the copper on the mounting face: a padstack override
+supplies its own offset from the pin anchor, dimensions, shape and rotation. Mask and
+paste openings do not count. A matched pad with deliberately omitted or invalid mounting
+copper is refused rather than reported as an exact match. Only centres and bounding-box
+extents of the mounting-face copper are compared; corner style is not compared separately.
+Rectangular, rounded-rectangle, circular and oval lands at 0° or 180° keep their width and
+height and swap them at 90° or 270°. Polygon, compound, chamfered-rectangle and trapezoid
+lands are measured from their actual rotated mounting-face copper bounding box (including
+polygon stroke, compound primitives, trapezoid taper and analytic offset), rounded to the
+nearest nanometer with halves away from zero. A matched through-hole pad
+or a matched land at any other angle is refused. Computed lands without a matching pad and pads without a matching
+land are listed separately. Duplicate footprint pad numbers are refused,
+whether or not they match a computed land. A signed centre or extent
+difference outside the 64-bit nanometer range is refused instead of wrapping.
+
+The shared read-only `library.check_land_pattern_deviation` command exposes
+the same calculation and deviation comparison to automation and the Footprint
+Editor. Supply either a captured footprint authoring `item` or a loaded
+`library`, `definition` and `definition_revision`, together with `input` and
+an optional non-negative `tolerance_nm`. It returns `standard_edition`,
+`footprint`, `pattern`, `report`, `largest_deviation_nm`, optional
+`within_tolerance` and `saved: false`, without requiring an open project or
+changing any document or history, including in read-only sessions and live or
+headless MCP with `inspect: false`. In the Footprint Editor, **Library → Check
+land pattern…**, the Library ribbon **Land pattern** action, and the Footprint
+Properties **Land pattern** section open the read-only dialog. It checks the
+current editor snapshot on open using the command’s item handler; saving is
+not required. The desktop uses a background thread; the browser sends the
+snapshot to an isolated worker. If that worker cannot start, the dialog shows
+an error instead of running the check on the UI thread. Changing inputs or
+editing the footprint hides the old result.
+Select **Run check** to compare again. The maximum deviation and pass/fail
+limit are shown in exact nanometers.
+
 ## Definition and placement contract
 
 The [footprint format specification](footprint-schema.md) defines field ownership,
 reference defaults and overrides, coordinate transforms and compatibility, with
 machine-readable schemas for canonical definitions and physical placements.
 
-New exports and published revisions use `pcbcraft-footprint/21`, which supports
+New exports and published revisions use `pcbcraft-footprint/22`, which supports
 all of the pad, hole and per-layer pad-stack types below, the extended geometry
 and records of the [format 14 contract](footprint-schema-v14.md), such as
-concave pads, non-plated slots and user-layer artwork, plus optional assembly
-orientation and label settings. Existing files retain their original format
+concave pads, non-plated slots and user-layer artwork, optional assembly
+orientation and label settings, and
+[courtyard heights and requirements](footprint-schema.md#courtyard-heights-and-required-courtyards).
+Existing files retain their original format
 (including historical `pcbcraft-footprint/8` for opposite-face lands,
 `pcbcraft-footprint/9` for per-layer copper or process openings,
-`pcbcraft-footprint/10` for convex polygon pads and `pcbcraft-footprint/14` for
-extended records); use the
+`pcbcraft-footprint/10` for convex polygon pads, `pcbcraft-footprint/14` for
+extended records, `pcbcraft-footprint/15` for windowed paste openings and
+`pcbcraft-footprint/21` for assembly label settings); use the
 document's `format` field to select its schema. A native footprint document has `library`, `id`, positive `revision`, `name`,
 `license`, `source`, `pads` and `graphics`. `source` records `kind: "original"`,
 `reference` and `locator`; it describes provenance and is never fetched on load.
@@ -199,16 +242,16 @@ The slot has independent finished width, full length and rotation. It remains
 on all copper layers when the footprint is rotated or moved to the back. The
 hole must fit inside the land; the design check reports the smallest copper
 margin around the opening. A [format 8 footprint](footprint-schema.md) can override the opposite-face
-copper of a circular plated pad. In formats 9, 10, 14, 15 and 21, **Pad Properties** can override
+copper of a circular plated pad. In formats 9, 10, 14, 15, 21 and 22, **Pad Properties** can override
 copper on individual layers and define separate mask and paste openings.
-A format 15 or 21 pad can carry a [windowed paste pattern](footprint-schema-v14.md#windowed-paste-openings)
+A format 15, 21 or 22 pad can carry a [windowed paste pattern](footprint-schema-v14.md#windowed-paste-openings)
 of several paste openings on one face.
 The connector's barrel still spans the board when an inner land is omitted.
 Fabrication export writes straight plated and non-plated slots in their
 respective drill files, using the finished slot width. See the
 [format 14 contract](footprint-schema-v14.md#pads-and-finished-openings) for
 non-plated slots. Footprints allow up to 1,024 distinct pads,
-and formats 4, 6, 7, 14 and 21 also support footprints made only of mechanical holes.
+and formats 4, 6, 7, 14, 21 and 22 also support footprints made only of mechanical holes.
 Each format allows up to 64 graphics. Graphics use the
 same rectangular geometry and a `purpose` of
 `fabrication`, `silkscreen` or `courtyard`. Coordinates and dimensions are bounded
@@ -218,7 +261,7 @@ In the Footprint Editor, choose **Draw → Non-plated hole**, place the center,
 then edit its center and finished diameter in Properties. The shared editor
 accepts the same `non_plated_hole` primitive through `app.library_edit`. These
 holes belong to the footprint and carry no schematic terminal mapping. An assembly
-orientation statement is supported in footprint formats 7 through 10, 14, 15 and 21, with any supported mix of holes. When
+orientation statement is supported in footprint formats 7 through 10, 14, 15, 21 and 22, with any supported mix of holes. When
 placed, holes follow rotation, side changes and movement. Board inspection lists their
 transformed centers and diameters, separately from pads. Routing and design
 checks treat the circle as a mechanical obstacle without adding a net.
@@ -235,7 +278,8 @@ legacy definitions. These fields were introduced in `pcbcraft-footprint/1`. Old 
 will reject unknown fields/shapes rather than silently dropping them. Later
 authored fields take a new format instead: `pcbcraft-footprint/7` adds the optional
 [assembly orientation](footprint-schema.md#assembly-orientation) statement, and the earlier formats refuse it.
-`pcbcraft-footprint/21` retains orientation and adds optional [assembly label settings](footprint-schema.md#assembly-label).
+`pcbcraft-footprint/21` retains orientation and adds optional [assembly label settings](footprint-schema.md#assembly-label), and
+`pcbcraft-footprint/22` adds optional [courtyard heights and requirements](footprint-schema.md#courtyard-heights-and-required-courtyards).
 
 Placement supplies the built-in definition ID and an explicit `mapping` object
 from symbol terminal ID to one pad-number string or a nonempty list of pad-number
