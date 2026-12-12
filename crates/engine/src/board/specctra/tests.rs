@@ -215,6 +215,21 @@ fn a_board_without_an_outline_is_refused() {
     assert_eq!(s.revision(), revision);
 }
 
+/// An outline with an arc edge is refused rather than written as a straight chord.
+#[test]
+fn a_curved_outline_is_refused() {
+    let mut s = two_resistors();
+    s.apply("edit.undo", &json!({})).unwrap();
+    let board = s.project().unwrap().boards().next().unwrap();
+    let layer = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let p = |x_mm: i64, y_mm: i64| json!({"x_nm": x_mm * 1_000_000, "y_nm": y_mm * 1_000_000});
+    let params = json!({"layer": layer, "points": [p(-5, -5), p(25, -5), p(25, 35), p(-5, 35)], "closed": true,
+        "arcs": [{"edge": 1, "center": p(25, 15), "direction": "clockwise"}], "expected_revision": s.revision()});
+    s.apply(crate::ADD_DRAWING, &params).unwrap();
+    let error = s.execute(EXPORT_SPECCTRA_DSN, &json!({})).unwrap_err();
+    assert!(error.to_string().contains("curved Board Outline"), "{error}");
+}
+
 /// Names become single tokens: bare when plain, quoted otherwise, never containing the string
 /// quote, and unique within their namespace.
 #[test]

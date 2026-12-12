@@ -286,7 +286,8 @@ impl BoardView<'_> {
     /// width, clearance and via, and one class per distinct set of net-class rules.
     ///
     /// The output depends only on the board, so the same board gives the same bytes. Fails
-    /// without a board setup, copper layers or a closed Board Outline. Everything else the
+    /// without a board setup, copper layers or a closed Board Outline, and for outline drawings
+    /// with arc edges, which would otherwise become straight chords. Everything else the
     /// file leaves out (routed copper, zones, holes, rule areas, further outline contours,
     /// unsupported pad shapes) or renames is reported in the findings.
     pub fn specctra_dsn(self) -> Result<Export, String> {
@@ -312,6 +313,9 @@ impl BoardView<'_> {
         }
 
         let profile = self.profile_drawings()?;
+        if profile.iter().any(|drawing| !drawing.arcs.is_empty()) {
+            return Err("Specctra export does not yet support curved Board Outline drawings.".into());
+        }
         let closed: Vec<_> = profile.iter().filter(|drawing| drawing.closed && drawing.points.len() >= 3).collect();
         let open = profile.len() - closed.len();
         let outer = closed

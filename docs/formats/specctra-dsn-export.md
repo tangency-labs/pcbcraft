@@ -98,7 +98,7 @@ the original and written names.
 
 ## Reported, not exported
 
-Nothing is dropped silently. These are listed in `findings`, with counts:
+Nothing is dropped silently. A Board Outline with arc edges is refused. These are listed in `findings`, with counts:
 
 | Kind | Content |
 | --- | --- |
