@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.tangencylabs.pcbcraft</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>PCBcraft</name>
+  <summary>Design schematics and printed circuit boards</summary>
+  <description>
+    <p>PCBcraft is an electronics design editor for drawing schematics, editing
+    PCB layouts and working alongside AI agents through shared editing commands
+    and undo history.</p>
+    <p>Create and connect symbols, assign footprints, route copper tracks,
+    inspect a board in 3D and export manufacturing files.</p>
+  </description>
+  <developer id="io.tangencylabs">
+    <name>PCBcraft contributors</name>
+  </developer>
+  <pkgname>pcbcraft</pkgname>
+  <launchable type="desktop-id">io.tangencylabs.pcbcraft.desktop</launchable>
+  <icon type="stock">io.tangencylabs.pcbcraft</icon>
+  <categories>
+    <category>Development</category>
+    <category>Electronics</category>
+  </categories>
+  <provides>
+    <binary>pcbcraft</binary>
+    <binary>pcbcraft-cli</binary>
+  </provides>
+  <url type="homepage">https://github.com/tangency-labs/pcbcraft</url>
+  <url type="bugtracker">https://github.com/tangency-labs/pcbcraft/issues</url>
+  <url type="help">https://github.com/tangency-labs/pcbcraft/blob/main/docs/README.md</url>
+</component>

@@ -12,6 +12,14 @@ base for `pkgver()`, with a Git revision suffix for development builds.
 The current [0.2.0 preparation record](releases/0.2.0.md) tracks the candidate notes
 and qualification evidence.
 
+Linux RPM and DEB packages install the desktop entry, application icons and
+AppStream metadata under `/usr/share`. The metadata associates the `pcbcraft`
+package with the PCBcraft name, description and icon for software centers.
+Validate packaging changes with `desktop-file-validate` and
+`appstreamcli validate --no-net` against the files in `packaging/linux/`.
+Software centers can retain cached package details after an update; including
+metadata does not guarantee that every local-package preview refreshes immediately.
+
 ## Workflows
 
 | Workflow | Purpose |
