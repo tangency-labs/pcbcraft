@@ -374,6 +374,51 @@ fn startup_opens_home_and_cancelled_dialogs_leave_it_visible() {
     assert!(harness.state().session().project().is_none());
 }
 
+/// Build the app as the desktop launcher does, splash included, stepping at 60 frames a second.
+/// Construction runs only a few frames, so the splash is still on its first stack.
+fn splash_harness<'a>() -> Harness<'a, PcbApp> {
+    Harness::builder().with_step_dt(1.0 / 60.0).with_max_steps(4).with_size(egui::vec2(1000.0, 700.0)).build_eframe(|cc| {
+        let mut app = PcbApp::new(cc);
+        app.set_launch_splash(true);
+        app
+    })
+}
+
+/// Step frames until the splash has gone, and return the input clock when it went.
+fn until_the_splash_leaves(harness: &mut Harness<'_, PcbApp>) -> f64 {
+    for _ in 0..600 {
+        if harness.state().launch_splash.is_none() {
+            return harness.ctx.input(|input| input.time);
+        }
+        harness.step();
+    }
+    panic!("the splash never left");
+}
+
+/// The desktop launcher's splash covers Home and is named for assistive technology; a click
+/// skips it mid-stack, and once it has faded Home is the same as a launch without it.
+#[test]
+fn the_launch_splash_covers_home_until_skipped() {
+    let mut harness = splash_harness();
+    assert!(harness.state().launch_splash.is_some());
+    harness.get_by_label("Loading PCBCraft").click();
+    let left = until_the_splash_leaves(&mut harness);
+    assert!(left < f64::from(pcbcraft_chrome::loading_mark::COMPLETE_SECONDS), "the skip did not wait for the stack: {left} s");
+    harness.run();
+    assert!(harness.query_by_label("Loading PCBCraft").is_none());
+    assert!(harness.state().home);
+    new_project_tile(&harness);
+}
+
+/// Without a skip the splash plays the stack once, holds the logo and leaves by itself.
+#[test]
+fn the_launch_splash_leaves_after_one_stack() {
+    let mut harness = splash_harness();
+    let left = until_the_splash_leaves(&mut harness);
+    let complete = f64::from(pcbcraft_chrome::loading_mark::COMPLETE_SECONDS);
+    assert!(left > complete && left < complete + 1.0, "left after {left} s");
+}
+
 /// Creating a project from the initial Home page enters an Untitled schematic through the shared
 /// command at once, with no naming dialog. Parts can be placed and undone before any save.
 #[test]

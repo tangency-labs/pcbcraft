@@ -87,6 +87,8 @@ fn main() -> eframe::Result {
             // additional full-sized temporaries on Windows' 1 MiB debug startup stack.
             let mut app = Box::new(PcbApp::new(cc));
             app.set_integrated_titlebar(true);
+            // A launch driven by an MCP client starts straight at the window it will control.
+            app.set_launch_splash(startup.connection_file.is_none());
             if let Some(path) = startup.project.take() {
                 app.set_startup_project(path);
             }

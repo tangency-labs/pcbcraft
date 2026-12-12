@@ -70,6 +70,7 @@ mod issue_report;
 pub mod keymap;
 #[cfg(not(target_arch = "wasm32"))]
 mod kicad_import_ui;
+mod launch_splash;
 mod library_editors;
 mod library_preview;
 mod library_workspace;
@@ -539,6 +540,9 @@ pub struct PcbApp {
     /// Opens started in the window (picker or recents) never set it.
     #[cfg(not(target_arch = "wasm32"))]
     startup_open_pending: bool,
+    /// The animated logo over the window while the desktop app starts; `None` once it has
+    /// faded, and for hosts that never asked for it.
+    launch_splash: Option<launch_splash::LaunchSplash>,
     /// Startup open failures printed to the launching terminal, kept for tests.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     startup_reports: Vec<String>,
@@ -779,6 +783,23 @@ impl PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_startup_project(&mut self, path: std::path::PathBuf) {
         self.startup_open = Some(path);
+    }
+
+    /// Show the animated logo over the window as this launch starts. It plays once, keeps
+    /// looping while a startup project opens, and fades into the window; a click or key skips
+    /// it. Only the desktop launcher asks for it: tests, embedded hosts and the browser, whose
+    /// page shows its own, start without it.
+    pub fn set_launch_splash(&mut self, enabled: bool) {
+        self.launch_splash = enabled.then(launch_splash::LaunchSplash::default);
+    }
+
+    /// Whether startup work the splash should wait for is still running: a command-line
+    /// project that has not finished opening.
+    fn startup_loading(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.startup_open.is_some() || self.startup_open_pending;
+        #[cfg(target_arch = "wasm32")]
+        false
     }
 
     /// Enable live MCP for this launch after the requested startup project has opened.
@@ -3847,6 +3868,12 @@ impl PcbApp {
         self.poll_route_previews();
         if self.views.hosts.contains_key(&editor_layout::HostId::ROOT) {
             self.editor_host_frame(ui, self.integrated_titlebar);
+            let loading = self.startup_loading();
+            if let Some(splash) = &mut self.launch_splash
+                && !splash.show(&ctx, loading)
+            {
+                self.launch_splash = None;
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.root_window_title(&ctx);
