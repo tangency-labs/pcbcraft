@@ -131,3 +131,43 @@ fn keep_wires_needs_ids_only_for_kept_wires() {
         }
     }
 }
+
+/// The last valid ID is usable: one free endpoint can be made with it.
+#[test]
+fn keep_wires_can_use_the_last_object_id() {
+    let (mut s, pin) = branched();
+    let mut project = s.project().unwrap().clone();
+    project.numeric_id_high_water = Some(crate::MAX_OBJECT_ID - 1);
+    s.open_snapshot(Arc::new(project));
+    let items = Selection::one_symbol("symbol-2".into());
+    s.apply(DELETE_ITEMS, &json!({"items":items,"keep_wires":true,"expected_revision":s.revision()})).unwrap();
+    let kept = s.project().unwrap();
+    assert_eq!(kept.wires().len(), 2);
+    assert!(kept.wires().iter().all(|wire| wire.endpoints()[0] == WireEndpoint::Junction(crate::MAX_OBJECT_ID)));
+    assert_eq!(kept.endpoint_position(WireEndpoint::Junction(crate::MAX_OBJECT_ID)), Some(pin));
+}
+
+/// A wire between a deleted symbol and a deleted label goes with the label, so it needs no ID.
+#[test]
+fn keep_wires_reserves_no_id_for_a_wire_its_label_removes() {
+    let (mut s, _) = branched();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":60 * GRID_NM,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let project = s.snapshot().unwrap();
+    let symbol = project.symbols().last().unwrap();
+    let at = symbol.pins()[0];
+    let terminal = symbol.terminals()[0];
+    let down = Point { y_nm: at.y_nm + 20 * GRID_NM, ..at };
+    s.apply(crate::net_labels::ADD, &json!({"name":"SIG","style":"local","x_nm":down.x_nm,"y_nm":down.y_nm,"expected_revision":s.revision()}))
+        .unwrap();
+    let label = s.project().unwrap().net_labels().last().unwrap().object_id();
+    s.apply(DRAW_WIRE, &json!({"from":terminal.inspect(),"to":{"net_label":label},"bends":[],"auto_heal":false,"expected_revision":s.revision()}))
+        .unwrap();
+    let mut project = s.project().unwrap().clone();
+    assert_eq!(project.wires().len(), 3);
+    project.numeric_id_high_water = Some(crate::MAX_OBJECT_ID);
+    let mut items = Selection::one_symbol(symbol.id());
+    items.net_labels.insert(label);
+    s.open_snapshot(Arc::new(project));
+    s.apply(DELETE_ITEMS, &json!({"items":items,"keep_wires":true,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(s.project().unwrap().wires().len(), 2);
+}

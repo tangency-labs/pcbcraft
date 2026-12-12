@@ -8693,7 +8693,7 @@ impl Session {
         let ordinal = symbol.ordinal;
         let mut project = project.clone();
         if params["keep_wires"].as_bool().unwrap_or(false) {
-            self.free_wire_ends(&mut project, &std::collections::BTreeSet::new(), |symbol| symbol == ordinal)?;
+            self.free_wire_ends(&mut project, |symbol| symbol == ordinal)?;
         }
         Arc::make_mut(&mut project.sheet_mut().symbols).remove(index);
         Arc::make_mut(&mut project.sheet_mut().wires).retain(|wire| wire.terminals().iter().all(|terminal| terminal.symbol != ordinal));

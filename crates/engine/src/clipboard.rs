@@ -90,9 +90,13 @@ fn invalid(message: impl ToString) -> CommandError {
 }
 
 /// Allocate only inside a disposable candidate. The session reserves the high water on commit.
+/// Every ID up to the maximum can be handed out; `cursor` then passes it and the next call fails.
 pub(crate) fn allocate(cursor: &mut u64) -> Result<u64, CommandError> {
     let id = *cursor;
-    *cursor = cursor.checked_add(1).filter(|next| *next <= crate::MAX_OBJECT_ID).ok_or_else(|| invalid("clipboard exhausts object IDs"))?;
+    if id > crate::MAX_OBJECT_ID {
+        return Err(invalid("clipboard exhausts object IDs"));
+    }
+    *cursor = id + 1;
     Ok(id)
 }
 
