@@ -5923,6 +5923,32 @@ fn generate_symbol_from_pin_table_drafts_units_over_mcp() {
     assert_eq!(findings["draft"], Value::Null);
     assert!(findings["findings"].as_array().is_some_and(|rows| !rows.is_empty()), "{findings}");
 
+    // Multi-unit table with composed pin numbers (A1, B1) preserves composed numbers and order.
+    let composed_tsv = concat!(
+        "Conn\tPin\tName\tType\tUnit\tSide\n",
+        "A\t1\tCLK\tinput\tbank-a\tleft\n",
+        "A\t2\tDATA\tinput\tbank-a\tleft\n",
+        "B\t1\tTX\toutput\tbank-b\tright\n",
+        "B\t2\tRX\tinput\tbank-b\tright\n",
+    );
+    let composed_params = json!({
+        "text": composed_tsv,
+        "has_header": true,
+        "mapping": {"number": [0, 1], "name": 2, "electrical_type": 3, "unit": 4, "side": 5}
+    });
+    let composed_preview = body(&call(&mut s, "execute", json!({"command": "library.preview_pin_table", "params": composed_params})));
+    assert_eq!(composed_preview["can_generate"], true, "{composed_preview}");
+    let composed_draft = body(&call(&mut s, "execute", json!({"command": "library.generate_symbol_from_pin_table", "params": composed_params})));
+    assert_eq!(composed_draft["findings"], json!([]));
+    assert_eq!(composed_draft["guessed_columns"], json!({}));
+    assert_eq!(composed_draft["draft"]["unit_order"], json!(["bank-a", "bank-b"]));
+    let bank_a = composed_draft["draft"]["units"][0]["pins"].as_array().unwrap();
+    let bank_b = composed_draft["draft"]["units"][1]["pins"].as_array().unwrap();
+    assert_eq!(bank_a.iter().map(|pin| pin["number"].as_str().unwrap()).collect::<Vec<_>>(), ["A1", "A2"]);
+    assert_eq!(bank_b.iter().map(|pin| pin["number"].as_str().unwrap()).collect::<Vec<_>>(), ["B1", "B2"]);
+    assert!(bank_a[0]["at"]["y_nm"].as_i64().unwrap() < bank_a[1]["at"]["y_nm"].as_i64().unwrap());
+    assert!(bank_b[0]["at"]["y_nm"].as_i64().unwrap() < bank_b[1]["at"]["y_nm"].as_i64().unwrap());
+
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), initial);
 }
 

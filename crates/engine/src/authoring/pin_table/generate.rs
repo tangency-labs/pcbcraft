@@ -135,6 +135,7 @@ pub fn generate_from_params(params: &Value) -> Result<Value, String> {
             "delimiter": preview.delimiter.as_str(),
             "has_header": preview.has_header,
             "mapping": preview.mapping,
+            "guessed_columns": preview.guessed_columns,
             "findings": preview.findings,
             "pin_count": pin_count,
             "unit_count": unit_count,

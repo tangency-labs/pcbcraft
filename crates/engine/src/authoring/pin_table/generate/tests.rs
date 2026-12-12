@@ -386,3 +386,89 @@ fn headless_command_returns_findings_and_no_draft() {
     assert_eq!(empty["findings"].as_array().map(Vec::len), Some(1), "{empty}");
     assert_eq!(session.inspect(), before);
 }
+
+/// Multi-unit tables with composed pin numbers like `A1` and `B1` preview, draft headlessly,
+/// keep predictable table order along each side, and round-trip through symbol generation,
+/// encode/decode, native symbol export, and one Undo step.
+#[test]
+fn composed_pin_numbers_round_trip_across_units_in_table_order() {
+    use crate::{
+        Session,
+        authoring::pin_table::{ColumnMapping, NumberMapping},
+        library::sources,
+    };
+
+    let tsv = concat!(
+        "Conn\tPin\tName\tType\tUnit\tSide\n",
+        "A\t1\tCLK\tinput\tbank-a\tleft\n",
+        "A\t2\tDATA\tbidirectional\tbank-a\tleft\n",
+        "A\t3\tVDD\tpower_in\tbank-a\ttop\n",
+        "A\t4\tGND\tpower_in\tbank-a\ttop\n",
+        "B\t1\tTX\toutput\tbank-b\tright\n",
+        "B\t2\tRX\tinput\tbank-b\tright\n",
+        "B\t3\tEN\tinput\tbank-b\tbottom\n",
+        "B\t4\tRST\tinput\tbank-b\tbottom\n",
+    );
+    let params = serde_json::json!({
+        "text": tsv,
+        "has_header": true,
+        "mapping": {"number": [0, 1], "name": 2, "electrical_type": 3, "unit": 4, "side": 5}
+    });
+
+    let mut session = Session::default();
+    let before = session.inspect();
+    let previewed = session.execute(sources::PREVIEW_PIN_TABLE, &params).unwrap();
+    assert_eq!(previewed["can_accept"], true, "{previewed}");
+    assert_eq!(previewed["can_generate"], true, "{previewed}");
+    assert_eq!(previewed["guessed_columns"], serde_json::json!({}));
+    assert_eq!(previewed["rows"][0]["number"], "A1");
+    assert_eq!(previewed["rows"][4]["number"], "B1");
+
+    let reply = session.execute(sources::GENERATE_SYMBOL_FROM_PIN_TABLE, &params).unwrap();
+    assert_eq!(session.inspect(), before);
+    assert_eq!(reply["findings"], serde_json::json!([]));
+    assert_eq!(reply["guessed_columns"], serde_json::json!({}));
+    assert_eq!(reply["mapping"]["number"], serde_json::json!([0, 1]));
+    assert_eq!((reply["pin_count"].as_u64(), reply["unit_count"].as_u64()), (Some(8), Some(2)));
+    assert_eq!((reply["created"].as_bool(), reply["saved"].as_bool()), (Some(false), Some(false)));
+    assert_eq!(reply["draft"]["unit_order"], serde_json::json!(["bank-a", "bank-b"]));
+
+    // Pins on each side keep table order: top-to-bottom on left/right, left-to-right on top/bottom.
+    let units = reply["draft"]["units"].as_array().unwrap();
+    let bank_a = units[0]["pins"].as_array().unwrap();
+    assert_eq!(bank_a.iter().map(|p| p["number"].as_str().unwrap()).collect::<Vec<_>>(), ["A1", "A2", "A3", "A4"]);
+    assert!(bank_a[0]["at"]["y_nm"].as_i64().unwrap() < bank_a[1]["at"]["y_nm"].as_i64().unwrap());
+    assert!(bank_a[2]["at"]["x_nm"].as_i64().unwrap() < bank_a[3]["at"]["x_nm"].as_i64().unwrap());
+
+    let bank_b = units[1]["pins"].as_array().unwrap();
+    assert_eq!(bank_b.iter().map(|p| p["number"].as_str().unwrap()).collect::<Vec<_>>(), ["B1", "B2", "B3", "B4"]);
+    assert!(bank_b[0]["at"]["y_nm"].as_i64().unwrap() < bank_b[1]["at"]["y_nm"].as_i64().unwrap());
+    assert!(bank_b[2]["at"]["x_nm"].as_i64().unwrap() < bank_b[3]["at"]["x_nm"].as_i64().unwrap());
+
+    // Stage through the same preview, apply as one undo step, encode/decode and export native symbol.
+    let mapping = ColumnMapping {
+        number: Some(NumberMapping::Composed(vec![0, 1])),
+        number_separator: None,
+        name: Some(2),
+        electrical_type: Some(3),
+        unit: Some(4),
+        side: Some(5),
+    };
+    let pins = preview(tsv, Delimiter::Auto, true, Some(mapping)).into_import_plan(0).unwrap().pins;
+    assert_eq!(reply["draft"]["units"], serde_json::to_value(layout_units(&pins).unwrap()).unwrap());
+
+    let original = Item::new(Kind::Symbol).unwrap();
+    let mut editor = Editor::new(original.clone(), false).unwrap();
+    let revision = editor.execute(editor.revision(), Action::GenerateFromPinTable { pins }).unwrap();
+    let item = editor.snapshot();
+    let reopened = Item::decode(&item.encode().unwrap()).unwrap();
+    assert_eq!(reopened.native().unwrap(), item.native().unwrap());
+    let symbol = reopened.symbol().unwrap();
+    assert_eq!(symbol.units.len(), 2);
+    assert_eq!(symbol.units[0].pins().iter().map(|pin| pin.number.as_str()).collect::<Vec<_>>(), ["A1", "A2", "A3", "A4"]);
+    assert_eq!(symbol.units[1].pins().iter().map(|pin| pin.number.as_str()).collect::<Vec<_>>(), ["B1", "B2", "B3", "B4"]);
+
+    editor.execute(revision, Action::Undo).unwrap();
+    assert_eq!(editor.snapshot().native().unwrap(), original.native().unwrap());
+    assert!(!editor.can_undo());
+}
