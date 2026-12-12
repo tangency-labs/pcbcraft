@@ -8,8 +8,10 @@ Projects can still use simulation sources already placed on their schematics.
 
 The desktop Simulation workspace supports independent voltage and current sources, diodes,
 NPN and PNP transistors, and the resistors and capacitors from Basic components.
-The generic diode and transistor symbols provide starter parameters. For a specific device,
-open a local copy in the Symbol Editor and choose **Library → Simulation model**.
+The generic diode and transistor symbols provide starter parameters. Both transistor
+models set the zero-bias junction capacitances to 8 pF at the base–emitter
+junction (`CJE`) and 4 pF at the base–collector junction (`CJC`). For a specific
+device, open a local copy in the Symbol Editor and choose **Library → Simulation model**.
 Edit, add or remove SPICE parameters, then choose **Apply**. Use **Publish** to
 save the edited symbol as a library revision. Placed symbols retain their pinned revision.
 
