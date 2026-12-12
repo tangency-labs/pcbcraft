@@ -4915,7 +4915,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: EXPORT_ASSEMBLY,
         title: "Generate BOM and Placement Files",
-        summary: "Generate a board's BOM and placement files. They are the per-part BOM, grouped BOM and placement CSV files from one snapshot, for Base or one assembly variant. Every part that belongs on the board is listed once, placed or not; parts the build does not fit (Base do-not-populate, or the variant's choice) are marked DNP and left out of the grouped quantities and placement file. Refused while Update PCB has removals, package or pad-map changes to apply, and for an unknown variant or one with choices for deleted parts. Returns each file's name and text without editing the project.",
+        summary: "Generate a board's BOM and placement files. They are the per-part BOM, grouped BOM and placement CSV files from one snapshot, for Base or one assembly variant. Every part that belongs on the board is listed once, placed or not; parts the build does not fit (Base do-not-populate, or the variant's choice) are marked DNP and left out of the grouped quantities and placement file. Refused while Update PCB has removals, package or pad-map changes to apply, for an unknown variant or one with choices for deleted parts, and when the selected output contains duplicate references. Returns each file's name and text without editing the project.",
         params: &[
             BOARD,
             Param {
