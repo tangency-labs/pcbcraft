@@ -291,7 +291,7 @@ fn a_part_pending_removal_is_never_a_series_part() {
     assert_eq!(found["series_selection"], "automatic");
 }
 
-/// A segment whose net awaits a board update cannot match its filled zones, so
+/// A segment whose net awaits a board update cannot match its zones, so
 /// it is `unsupported` with that reason while the other segment is measured.
 #[test]
 fn a_segment_awaiting_a_board_update_is_unsupported() {
