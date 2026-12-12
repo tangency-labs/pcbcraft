@@ -28,6 +28,60 @@ mod remap;
 mod remap_evidence;
 mod zoom;
 
+/// A semiconductor copy can be edited from the Symbol Editor ribbon and retains its model
+/// through publication serialization. Invalid input preserves both the draft and the revision.
+#[test]
+fn symbol_editor_edits_semiconductor_parameters_as_one_revision() {
+    use egui_kittest::kittest::NodeT as _;
+
+    let mut app = PcbApp::default();
+    let definition = app.session.libraries().latest_symbol("simulation", "npn").unwrap();
+    let item = Item::from_symbol(&definition).unwrap();
+    let id = app.library_editors.open(item, false).unwrap();
+    app.place_library_document(&Context::default(), id, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .with_context_setup(pcbcraft_chrome::install)
+        .build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let revision = h.state().library_editors.documents[&id].session.revision();
+    for flag in
+        ["Do not populate", "Exclude from board", "Exclude from bill of materials", "Exclude from pick-and-place files", "Exclude from simulation"]
+    {
+        h.get_by_label(flag);
+    }
+    crate::tests::click_tab(&mut h, "Library");
+    crate::tests::click(&mut h, "Edit the symbol's SPICE semiconductor parameters");
+    assert!(matches!(h.state().dialog, Dialog::LibrarySimulationModel(_)));
+    let edit_value = |h: &mut Harness<'_, PcbApp>, value: &str| {
+        h.get_by_label("Parameter 1 value").click();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.get_by_label("Parameter 1 value").type_text(value);
+        h.run();
+    };
+    let apply = |h: &mut Harness<'_, PcbApp>| {
+        h.get_all_by_label("Apply").into_iter().find(|button| !button.accesskit_node().is_disabled()).unwrap().click();
+        h.run();
+    };
+    edit_value(&mut h, "invalid");
+    apply(&mut h);
+    h.get_by_label("Simulation model parameter BF needs a finite SPICE scalar.");
+    assert_eq!(h.state().library_editors.documents[&id].session.revision(), revision);
+    edit_value(&mut h, "150");
+    apply(&mut h);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let doc = &h.state().library_editors.documents[&id];
+    assert_eq!(doc.session.revision(), revision + 1);
+    let updated = doc.session.snapshot();
+    assert_eq!(updated.native().unwrap()["simulation"]["parameters"], json!({"BF":"150","IS":"10f"}));
+    assert_eq!(updated.native().unwrap()["simulation"]["terminals"], json!(["C", "B", "E"]));
+    assert_eq!(definition.simulation.as_ref().unwrap().parameters["BF"], "100");
+    assert!(h.state().session.project().is_none());
+    h.state_mut().library_editors.edit(id, revision + 1, Action::Undo).unwrap();
+    assert_eq!(h.state().library_editors.documents[&id].session.snapshot().simulation, definition.simulation);
+}
+
 /// Explicit document close releases its captured project/report; reopening cannot reuse its token.
 /// This shared editor lifecycle also applies to the WebAssembly test target.
 #[test]
@@ -258,6 +312,90 @@ fn named_assembly_label_controls_publish_and_apply_through_ui_handles() {
     click_handle(&mut h, &format!("{base}:assembly_label:reset"));
     click_handle(&mut h, &format!("{base}:apply"));
     assert_eq!(h.state().library_editors.documents[&id].session.snapshot().assembly_label, None);
+}
+
+/// The Fill choice for closed silkscreen footprint artwork and its Unfilled and Solid options
+/// publish stable live MCP targets, and named UI input fills the artwork through Apply.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn footprint_artwork_fill_publishes_and_applies_through_ui_handles() {
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600.0, 950.0));
+    crate::tests::resistor_at_origin(&mut h);
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"footprint"})).unwrap();
+    h.run();
+
+    let command = |h: &mut Harness<'_, PcbApp>, id: &str, params: Value| -> Value {
+        let ctx = h.ctx.clone();
+        let result = pcbcraft_mcp::live::call_editor(
+            &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
+            &json!({"method":"engine.execute","params":{"command":id,"params":params}}),
+        )
+        .unwrap();
+        if let Some(live) = &h.state().live_control {
+            let owner = live.automation_owner(false, live.current());
+            h.state_mut().automation.authorize(owner);
+        }
+        result
+    };
+    let finish = |h: &mut Harness<'_, PcbApp>| {
+        for _ in 0..130 {
+            let ctx = h.ctx.clone();
+            let mut input = std::mem::take(h.input_mut());
+            h.state_mut().automation_input(&ctx, &mut input);
+            *h.input_mut() = input;
+            h.step();
+            if !h.state().automation.busy() {
+                assert_eq!(command(h, "ui.inspect", json!({}))["operation"]["state"], "completed");
+                return;
+            }
+        }
+        panic!("UI input did not finish");
+    };
+    let click_handle = |h: &mut Harness<'_, PcbApp>, handle: &str| {
+        command(h, "ui.click", json!({"window":0,"target":{"handle":handle}}));
+        finish(h);
+        h.run();
+    };
+
+    let id = h.state().library_editors.active.unwrap();
+    let revision = h.state().library_editors.documents[&id].session.revision();
+    let mark = json!({"type":"artwork","artwork":{"purpose":"silkscreen","graphic":{
+        "geometry":{"type":"polyline","closed":true,"points":[
+            {"x_nm":-1_700_000,"y_nm":-1_500_000},{"x_nm":-1_100_000,"y_nm":-1_500_000},{"x_nm":-1_700_000,"y_nm":-900_000}]},
+        "stroke_nm":120_000,"fill":"none"}}});
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .run_window_command(
+            &ctx,
+            "app.library_edit",
+            &json!({"document":id,"expected_revision":revision,"action":{"operation":"insert","primitive":mark}}),
+        )
+        .unwrap();
+    let object = *h.state().library_editors.documents[&id].session.snapshot().objects.keys().next_back().unwrap();
+    h.state_mut().run_window_command(&ctx, "app.library_view", &json!({"document":id,"selected":object})).unwrap();
+    h.run();
+
+    let view = h.state().views.active.id().0;
+    let fill = format!("definition_properties:{view}:main:{object}:field:artwork.graphic.fill");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":fill}));
+    let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
+    assert!(names.contains(&fill.as_str()), "missing the Fill handle in {names:?}");
+
+    click_handle(&mut h, &fill);
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{fill}:")}));
+    let mut names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, [format!("{fill}:none"), format!("{fill}:solid")], "Fill offers exactly None and Solid");
+    click_handle(&mut h, &format!("{fill}:solid"));
+    click_handle(&mut h, &format!("definition_properties:{view}:main:{object}:apply"));
+    let snapshot = h.state().library_editors.documents[&id].session.snapshot();
+    let pcbcraft_engine::authoring::Primitive::Artwork { artwork } = &snapshot.objects[&object] else { panic!("expected artwork") };
+    assert_eq!(artwork.graphic.fill, pcbcraft_engine::library_graphics::Fill::Solid);
+    assert_eq!(snapshot.export_native().unwrap()["format"], "pcbcraft-footprint/23");
 }
 /// Project and definition Browsers share row geometry and disclosure controls. Folding a
 /// definition retains its selected primitive and both document histories at normal/compact widths.

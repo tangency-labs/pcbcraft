@@ -87,9 +87,15 @@ impl From<&WireAppearance> for Navigation {
     }
 }
 
-/// One bounded display row uses the same stable target for navigation and removal.
+impl From<&erc::hierarchy_pairing::Appearance> for Navigation {
+    fn from(at: &erc::hierarchy_pairing::Appearance) -> Self {
+        Self { sheet: at.sheet, selection: Selection::default(), at: at.at }
+    }
+}
+
+/// One bounded display row uses an optional marker target for removal and sheet positions for navigation.
 struct Row {
-    target: Attachment,
+    target: Option<Attachment>,
     label: String,
     summary: String,
     positions: Vec<Navigation>,
@@ -271,6 +277,7 @@ fn rule_label(rule: &str) -> &'static str {
         "no_connect_incompatible_terminal" => "Terminal type changed",
         "dangling_wire" => "Unterminated wire end",
         "no_connect_not_dangling" => "Marked wire end is connected",
+        erc::hierarchy_pairing::UNMATCHED_HIERARCHICAL_LABEL => "Hierarchical label has no parent sheet placement",
         _ => "Unconnected pin",
     }
 }
@@ -285,7 +292,13 @@ impl PcbApp {
             let name = references.get(target.part.as_str()).copied().unwrap_or(target.part.as_str());
             let label = format!("{name} pin {}", target.terminal);
             let summary = row_summary(&label, issue);
-            Row { target: Attachment::Pin(target.clone()), label, summary, positions: appearances.iter().map(Navigation::from).collect(), issue }
+            Row {
+                target: Some(Attachment::Pin(target.clone())),
+                label,
+                summary,
+                positions: appearances.iter().map(Navigation::from).collect(),
+                issue,
+            }
         };
         let mut rows = Vec::with_capacity(report.findings.len() + report.markers.len() + report.wire_findings.len() + report.wire_markers.len());
         rows.extend(report.findings.iter().map(|finding| pin_row(&finding.target, &finding.appearances, Some(finding.rule))));
@@ -294,7 +307,7 @@ impl PcbApp {
             let label = "wire end".to_owned();
             let summary = row_summary(&label, Some(finding.rule));
             Row {
-                target: Attachment::WireEnd(finding.target.clone()),
+                target: Some(Attachment::WireEnd(finding.target.clone())),
                 label,
                 summary,
                 positions: vec![Navigation::from(&finding.appearance)],
@@ -305,7 +318,7 @@ impl PcbApp {
             let label = "wire end".to_owned();
             let summary = row_summary(&label, None);
             Row {
-                target: Attachment::WireEnd(marker.target.clone()),
+                target: Some(Attachment::WireEnd(marker.target.clone())),
                 label,
                 summary,
                 positions: vec![Navigation::from(&marker.appearance)],
@@ -313,6 +326,19 @@ impl PcbApp {
             }
         }));
         rows
+    }
+
+    /// Convert unmatched hierarchical label findings into navigable report rows naming the label and sheet path.
+    fn hierarchy_pairing_rows(report: &erc::hierarchy_pairing::Report) -> Vec<Row> {
+        report
+            .findings
+            .iter()
+            .map(|finding| {
+                let label = format!("{} ({})", finding.name, finding.child.sheet.path);
+                let summary = format!("{label} · {}", rule_label(finding.rule));
+                Row { target: None, label, summary, positions: vec![Navigation::from(&finding.appearance)], issue: Some(finding.rule) }
+            })
+            .collect()
     }
 
     /// Arm repeated marking at current view authority, releasing prior selection and highlights.
@@ -371,10 +397,12 @@ impl PcbApp {
         }
         let ran = self.session.erc_report();
         let current = ran.as_ref().is_some_and(|(_, status)| *status == erc::Status::Current);
-        let report = ran.as_ref().filter(|_| current).and_then(|(report, _)| report.no_connect());
+        let current_report = ran.as_ref().filter(|_| current).map(|(report, _)| report);
+        let no_connect = current_report.and_then(|report| report.no_connect());
+        let pairing = current_report.and_then(|report| report.hierarchy_pairing());
         let snapshot = self.session.snapshot();
-        let rows: &[Row] = match (ran.as_ref().filter(|_| current), report) {
-            (Some((ran_report, _)), Some(nc_report)) => {
+        let rows: &[Row] = match current_report {
+            Some(ran_report) => {
                 let hit = inspection.cached.as_ref().is_some_and(|cached| {
                     Arc::ptr_eq(&cached.report, ran_report)
                         && match (&cached.project, &snapshot) {
@@ -384,7 +412,10 @@ impl PcbApp {
                         }
                 });
                 if !hit {
-                    let built = self.no_connect_rows(nc_report);
+                    let mut built = no_connect.map(|report| self.no_connect_rows(report)).unwrap_or_default();
+                    if let Some(pairing) = pairing {
+                        built.extend(Self::hierarchy_pairing_rows(pairing));
+                    }
                     inspection.cached = Some(CachedRows { report: Arc::clone(ran_report), project: snapshot.clone(), rows: built });
                     #[cfg(test)]
                     {
@@ -393,19 +424,21 @@ impl PcbApp {
                 }
                 inspection.cached.as_ref().map_or(&[], |cached| cached.rows.as_slice())
             }
-            _ => {
+            None => {
                 inspection.cached = None;
                 &[]
             }
         };
         let (mut navigate, mut remove, mut close, mut rerun) = (None::<Navigation>, None::<Attachment>, false, false);
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
-            match (&ran, report) {
-                (Some((ran, _)), Some(report)) => {
-                    ui.label(shell::dim(format!("Revision {} · {}", ran.revision, erc::NO_CONNECT.title)));
-                    ui.label(format!("No-connect markers: {} · Findings: {}", report.total_markers, report.total_findings));
+            match (&ran, current_report) {
+                (Some((ran, _)), Some(_)) => {
+                    let rule_titles = ran.rules.iter().map(|rule| rule.title).collect::<Vec<_>>().join(" · ");
+                    ui.label(shell::dim(format!("Revision {} · {rule_titles}", ran.revision)));
+                    let total_markers = no_connect.map_or(0, |report| report.total_markers);
+                    ui.label(format!("No-connect markers: {total_markers} · Findings: {}", ran.total_findings));
                     let buses = ran.bus().filter(|buses| buses.total_findings > 0);
-                    if report.total_findings == 0 && report.total_markers == 0 && buses.is_none() {
+                    if ran.total_findings == 0 && total_markers == 0 {
                         ui.label("No problems found.");
                     }
                     if let Some(buses) = buses {
@@ -423,14 +456,14 @@ impl PcbApp {
             if input.is_none() {
                 ui.label(shell::dim("Open a schematic view to navigate."));
             }
-            if let Some(report) = report
-                && report.truncated
+            if let Some(ran) = current_report
+                && ran.rules.iter().any(|rule| rule.truncated)
             {
-                ui.label(format!(
-                    "Showing {} marker records and {} findings.",
-                    report.markers.len() + report.wire_markers.len(),
-                    report.findings.len() + report.wire_findings.len()
-                ));
+                let shown_markers = no_connect.map_or(0, |report| report.markers.len() + report.wire_markers.len());
+                let shown_findings = no_connect.map_or(0, |report| report.findings.len() + report.wire_findings.len())
+                    + ran.bus().map_or(0, |report| report.findings.len().min(BUS_ROWS))
+                    + pairing.map_or(0, |report| report.findings.len());
+                ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
             }
             let count = rows.len();
             let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
@@ -443,7 +476,8 @@ impl PcbApp {
                         if ui.add_enabled_ui(show, |ui| controls::button(ui, format!("Show {label}"))).inner.clicked() {
                             navigate = positions.first().cloned();
                         }
-                        if !matches!(issue, Some("unconnected_pin" | "dangling_wire"))
+                        if let Some(target) = target
+                            && !matches!(issue, Some("unconnected_pin" | "dangling_wire"))
                             && ui.add_enabled_ui(input.is_some(), |ui| controls::button(ui, "Remove marker")).inner.clicked()
                         {
                             remove = Some(target.clone());
