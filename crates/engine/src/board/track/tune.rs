@@ -81,8 +81,6 @@ fn approach(gap_nm: f64, what: &str) -> String {
 fn check_tunable(member: &matching_groups::Member) -> Result<(), CommandError> {
     match member {
         matching_groups::Member::Net { .. } | matching_groups::Member::Path { .. } => Ok(()),
-        // A pair member would be refused here, before its length or target is read:
-        // "pair members cannot be tuned; tune each side's net".
     }
 }
 
