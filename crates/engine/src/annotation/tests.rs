@@ -102,7 +102,7 @@ fn annotation_preview_reports_duplicates_across_scope_without_repairing_them() {
     let mut duplicate = project.components().nth(1).unwrap().clone();
     duplicate.reference = first.reference().to_owned();
     let options = Options::default();
-    let mut targets = targets(project, Some(second), &options);
+    let mut targets = targets(project, &Scope::Sheet(second), &options);
     targets[0].part = &duplicate;
     let report = serde_json::to_value(plan(&targets, [first, &duplicate].into_iter(), &options)).unwrap();
     assert_eq!(report["errors"], json!([{"code":"duplicate_reference","reference":"R1","part_instances":[first.id(),duplicate.id()]}]));
@@ -140,6 +140,8 @@ fn annotation_preview_uses_one_representative_for_a_multi_unit_part() {
         (json!({}), &second, sheet, json!({"x_nm":100_000,"y_nm":200_000})),
         (json!({"options":{}}), &second, sheet, json!({"x_nm":100_000,"y_nm":200_000})),
         (json!({"sheet":root}), &first, root, json!({"x_nm":0,"y_nm":0})),
+        // Choosing the part keeps its units together; any unit stands for the whole part.
+        (json!({"part_instances":[part]}), &second, sheet, json!({"x_nm":100_000,"y_nm":200_000})),
     ] {
         let report = session.execute(PREVIEW, &params).unwrap();
         let rows = report["annotation_preview"]["rows"].as_array().unwrap();
@@ -190,6 +192,73 @@ fn annotation_preview_resolves_every_accepted_sheet_uuid_spelling() {
         assert_eq!(reply["revision"], canonical["revision"], "{spelling}");
         assert!(reply["token"].is_string(), "{spelling}");
     }
+}
+
+/// A part-instance scope proposes names only for the listed parts, on any sheet. Unlisted
+/// parts keep and reserve their displayed references, and Apply renames exactly the reviewed
+/// parts in one undo step.
+#[test]
+fn annotation_preview_and_apply_change_only_the_selected_part_instances() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let first = session.project().unwrap().sheet_target().id();
+    let numbered = place(&mut session, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let unselected = place(&mut session, PLACE_SYMBOL, json!({"definition":"capacitor","x_nm":2_000_000,"y_nm":0}));
+    let second = second_sheet(&mut session).id();
+    let selected = place(&mut session, PLACE_RESISTOR, json!({"sheet":second,"x_nm":0,"y_nm":0}));
+    reference(&mut session, &numbered, "R1", false, first);
+    reference(&mut session, &unselected, "C?", false, first);
+    reference(&mut session, &selected, "R?", false, second);
+    let part = |session: &Session, symbol: &str| session.project().unwrap().all_symbols().find(|unit| unit.id() == symbol).unwrap().component_id();
+    let (selected_part, unselected_part) = (part(&session, &selected), part(&session, &unselected));
+    let revision = session.revision();
+    let reviewed = session.execute(PREVIEW, &json!({"part_instances":[selected_part]})).unwrap();
+    let rows = reviewed["annotation_preview"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["part_instance"], selected_part);
+    assert_eq!(rows[0]["sheet"], json!(second));
+    // R1 is kept outside the scope, so the first free name is R2.
+    assert_eq!(rows[0]["proposed"], "R2");
+    assert_eq!(session.revision(), revision);
+    assert_eq!(session.execute(APPLY, &json!({"token":reviewed["token"]})).unwrap()["revision"], revision + 1);
+    let after = session.project().unwrap();
+    let shown = |symbol: &str| after.component(after.all_symbols().find(|unit| unit.id() == symbol).unwrap()).unwrap().reference().to_owned();
+    assert_eq!((shown(&numbered), shown(&unselected), shown(&selected)), ("R1".into(), "C?".into(), "R2".into()));
+    session.apply("edit.undo", &Value::Null).unwrap();
+    let undone = session.project().unwrap();
+    assert_eq!(undone.components().map(|part| part.reference().to_owned()).collect::<Vec<_>>(), ["R1", "C?", "R?"]);
+
+    // A later edit to a part outside the selection still makes the token stale.
+    let token = session.execute(PREVIEW, &json!({"part_instances":[selected_part]})).unwrap()["token"].clone();
+    reference(&mut session, &unselected, "C7", false, first);
+    assert!(matches!(
+        session.execute(APPLY, &json!({"token":token})),
+        Err(CommandError::StaleAnnotation { part_instances, .. }) if part_instances == [unselected_part]
+    ));
+}
+
+/// An empty, repeated, malformed or unknown part list, or one combined with a sheet, is refused
+/// without a token or any change to the project.
+#[test]
+fn annotation_preview_refuses_an_invalid_part_instance_scope() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let symbol = place(&mut session, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let part = session.project().unwrap().all_symbols().find(|unit| unit.id() == symbol).unwrap().component_id();
+    let sheet = session.project().unwrap().sheet_target().id();
+    let before = session.inspect();
+    for params in [
+        json!({"part_instances":[]}),
+        json!({"part_instances":[part, part]}),
+        json!({"part_instances":[symbol]}),
+        json!({"part_instances":"component-1"}),
+        json!({"part_instances":[part],"sheet":sheet}),
+    ] {
+        assert!(matches!(session.execute(PREVIEW, &params), Err(CommandError::InvalidParams(_))), "{params}");
+    }
+    assert!(matches!(session.execute(PREVIEW, &json!({"part_instances":["component-99"]})), Err(CommandError::NotFound(_))));
+    assert!(session.annotation_preview.is_none());
+    assert_eq!(session.inspect(), before);
 }
 
 /// Counts the shared command's work without a wall-clock requirement or non-test overhead.

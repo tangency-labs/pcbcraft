@@ -1,6 +1,6 @@
 [package]
 name = "pcbcraft-cli"
-description = "PCBCraft without a window: runs the MCP server"
+description = "PCBCraft without a window: runs the MCP server and writes 3D snapshots"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+pcbcraft-app = { workspace = true }
 pcbcraft-engine = { workspace = true }
 pcbcraft-mcp = { workspace = true }
 pcbcraft-storage = { workspace = true }

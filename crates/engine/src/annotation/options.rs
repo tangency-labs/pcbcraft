@@ -43,6 +43,7 @@ pub(crate) struct Options {
     order: Order,
     origin: Origin,
     pub(super) renumber_unlocked: bool,
+    pub(super) reset_duplicates: bool,
     pub(super) sheets: BTreeMap<Uuid, Numbering>,
 }
 
@@ -53,6 +54,7 @@ pub(crate) fn schema() -> Value {
         "order":{"type":"string", "enum":["across_then_down","across_then_up","up_then_across","down_then_across"],"default":"across_then_down"},
         "origin":{"type":"string", "enum":["part_center","designator"],"default":"part_center"},
         "renumber_unlocked":{"type":"boolean","default":false},
+        "reset_duplicates":{"type":"boolean","default":false},
         "sheets":{"type":"object","maxProperties":crate::sheets::MAX_SHEETS,"propertyNames":{"format":"uuid"},"additionalProperties":{
             "type":"object","additionalProperties":false,"properties":{
                 "start":{"type":"integer","minimum":1,"maximum":MAX_REFERENCE_NUMBER},
@@ -73,7 +75,8 @@ pub(crate) fn parse(value: &Value) -> Result<Options, String> {
         }
         let mut ids = BTreeSet::new();
         for (key, numbering) in sheets {
-            let id = Uuid::parse_str(key).map_err(|error| format!("invalid annotation sheet UUID `{key}`: {error}"))?;
+            let id =
+                crate::netlist::parse_hyphenated(key).ok_or_else(|| format!("invalid annotation sheet UUID `{key}`: expected hyphenated UUID"))?;
             // Validate the original keys before deserialization can overwrite an equal UUID.
             if !ids.insert(id) {
                 return Err(format!("duplicate annotation sheet UUID `{id}`"));
@@ -84,6 +87,9 @@ pub(crate) fn parse(value: &Value) -> Result<Options, String> {
         }
     }
     let options: Options = serde_json::from_value(value.clone()).map_err(|error| format!("invalid annotation options: {error}"))?;
+    if options.renumber_unlocked && options.reset_duplicates {
+        return Err("`renumber_unlocked` and `reset_duplicates` cannot be combined".into());
+    }
     for numbering in options.sheets.values() {
         if numbering.start.is_some_and(|start| !(1..=MAX_REFERENCE_NUMBER).contains(&start)) {
             return Err(format!("annotation start must be between 1 and {MAX_REFERENCE_NUMBER}"));

@@ -27,6 +27,7 @@ while **Edit copy** authors a separate library definition.
 
 | Record | Format | Machine-readable schema |
 | --- | --- | --- |
+| Generic part definition with a package 3D model binding | `pcbcraft-part/7` | [part-v7.schema.json](../schemas/part-v7.schema.json) |
 | Current generic part definition | `pcbcraft-part/6` | [part-v6.schema.json](../schemas/part-v6.schema.json) |
 | Historical part definition with descriptive metadata, with or without device supply ranges | `pcbcraft-part/5` | [part-v5.schema.json](../schemas/part-v5.schema.json) |
 | Historical part definition with device supply ranges only | `pcbcraft-part/4` | [part-v4.schema.json](../schemas/part-v4.schema.json) |
@@ -85,7 +86,11 @@ command does not provide that path. Library validity does not imply availability
 in every placement surface.
 
 New generic part drafts and published revisions use `pcbcraft-part/6`, including
-after a symbol, rating or descriptive field is removed. Historical definitions
+after a symbol, rating or descriptive field is removed. While a package has a
+[3D model binding](../design/3d-model-records.md#binding-to-a-package-variant),
+including an explicit `no_body`, the draft uses `pcbcraft-part/7` instead;
+removing the last binding returns it to format 6. Older formats refuse a
+`model` field rather than dropping it. Historical definitions
 remain readable, and existing published and project-pinned revisions retain
 their original format and exact dependency addresses. Manufacturer parts have
 their own schema.
@@ -200,6 +205,42 @@ and alphanumeric names. Names, positions and package size codes never establish
 a map. Parts support at most 64 packages; a package maps at most 1,024
 terminals and 1,024 pads, matching the symbol and footprint limits.
 
+For large package maps, `library.review_package_map` (read-only in both the
+engine and MCP) and the part editor's package-map review collect every
+unmapped pad, duplicate pad assignment, unmapped terminal, and unknown pad or
+terminal in natural identifier order (`A2` before
+`A10`, `Y32` before `AA1`), capped at 200 findings with an explicit
+`truncated_count` and `truncated_notice` (`"and N more"`) rather than stopping at the first
+error. A pad listed twice on one terminal is reported as a repeat even when
+another terminal also claims it, a pad listed twice in `unconnected_pads` is
+reported as a repeat even when a terminal also maps it, and an empty map under a symbol without
+terminals is reported as a package-level finding. The command takes either a
+draft `record` or the exact `library`, `definition` and `definition_revision`
+of a loaded part, never both, with an optional `package`; its published
+schema states the two forms as a `oneOf`. Each package's footprint is resolved
+exactly as the package references it: an unavailable footprint revision makes
+the command fail with an invalid-parameters error before any finding is
+collected, and no other revision is substituted. The command therefore never
+reports a footprint mismatch; that finding comes only from the engine's direct
+`Package::review_definitions` call (which the part editor's review uses), when
+it is given a footprint other than the one the package references. The reply is bounded before any
+inventory is built: a draft holds at most 64 packages, as on save, and the
+selected packages together may cost at most 3,072 inventory entries (footprint
+pads, symbol terminals and assigned pad entries, where a terminal row with an
+empty pad list still costs one entry), what one package at the 1,024-pad and
+1,024-terminal limits needs. Every terminal and pad ID in a
+selected package's map may be at most 64 bytes: a longer ID than a valid 1 to
+8 character pin number is still reported as a finding up to that size, and a
+draft with a longer one is refused, so the pad and terminal rows and the
+findings that copy those IDs are bounded in size as well as in number. A review
+of every package over the budget is refused and asks for one `package`, which
+reviews it alone; `package` takes a portable package ID, so when a draft has a
+package key that is not one (such as `BGA`), the refusal asks to rename it as
+save requires first. The 64-byte ID limit and the inventory budget belong to the command: the engine's
+direct `Package::review` calls apply neither, and their findings copy IDs
+of any length. Save-time validation continues to enforce the complete mapping contract
+without changing its existing error messages.
+
 Physical assignments preserve a single-pad string or a multi-pad array per
 terminal, plus optional `unconnected_pads`. Multi-pad/NC assignments require
 board format 17 and accepted baseline format 2, or project format 15 for a
@@ -237,6 +278,34 @@ fields and satisfy their types, units, bounds and permitted choices. A unit
 error reports the category field ID when preparing a part or manufacturer
 record, applying an instance requirement, or editing an explicitly bound
 primary Value. This uses the category's existing field IDs and units.
+
+### Standard tolerance field
+
+`pcbcraft:tolerance` is the standard tolerance field for passive categories
+such as resistors, capacitors and inductors. Declare it as an optional ratio
+quantity with no default:
+
+```json
+"pcbcraft:tolerance": {
+  "name": "Tolerance",
+  "value_type": {"type": "quantity", "quantity": "ratio", "unit": "1"}
+}
+```
+
+A value is stored as a ratio, so 1% is `{"type": "quantity", "value": "0.01",
+"unit": "1"}`. A part can fix it, an orderable can state it as a specification,
+and a placed part can require it. Older categories without the field load and
+save unchanged, and their parts have no tolerance.
+
+When a placed part's category declares the field, `part.set_fields` takes
+`tolerance` as percent text and stores an at-most requirement (see
+[part commands](../automation/part-commands.md)). The
+component rows from `part.inspect_fields`, project inspection and the [BOM](../manufacturing/bom-and-placement.md#columns)
+show it as a percentage, from the instance requirement or the part's fixed
+value, else from the selected orderable's specification. A new or changed
+tolerance requirement must be above 0% and at most 100%. Percent text in the
+Value, as in `11k 1%`, is still refused; the message names
+`pcbcraft:tolerance`.
 
 ### Device supply range
 
@@ -444,6 +513,39 @@ Fields are removed before new ones are added, so a swap fits the 64-field limit
 when the net count does. A value or name that would break field validation (length, control characters, a
 duplicate name or the 64-field limit) is skipped without refusing the edit.
 Projects saved before this behaviour are not changed when opened.
+
+### Showing a part number beside a typed value
+
+A categorized part's Value holds its primary quantity, such as `3.3 V` for a
+regulator, and refuses text that isn't that quantity. To show a part number on the
+sheet, use the Manufacturer part number field instead. It doesn't need a
+manufacturer record, and the stored quantity stays unchanged.
+
+In the schematic, select the symbol, fill in **Manufacturer part number** in
+Properties and turn on the visibility checkbox beside it. Leave Value visible to
+show both, or hide Value to show only the part number.
+
+Through MCP, set the field with `part.set_fields`, then show it with
+`schematic.set_symbol_fields`, passing the `revision` from the first reply as
+`expected_revision` (42 here; if the field already had this name and number, the first edit changes
+nothing and the revision stays the same):
+
+```json
+{"edits":[{"component":"component-7","fields":{"manufacturer_part_number":{"name":"Manufacturer part number","value":"TLV75533PDBVR"}}}],"expected_revision":41}
+```
+
+```json
+{"symbol":"symbol-7","field_layout":{"value":{"offset":{"x_nm":0,"y_nm":2540000},"visible":false,"show_name":false,"rotation":0,"align":"middle","height_nm":1270000},"manufacturer_part_number":{"offset":{"x_nm":0,"y_nm":2540000},"visible":true,"show_name":false,"rotation":0,"align":"middle","height_nm":1270000}},"expected_revision":42}
+```
+
+`field_layout` replaces the unit's whole appearance map, so start from the
+symbol's current layout in `inspect_project` and change only these entries.
+This example hides Value and puts the part number in its place. To show both,
+keep the current `value` entry and give the part number an offset of its own, such
+as one grid step further from the body; labels are not moved apart automatically.
+A field newly created from a pinned manufacturer part
+([above](#library-data-in-instance-fields)) starts hidden in the same way and is
+shown with the same edit; an existing field it fills keeps its sheet appearance.
 
 ## Source organization and versioning
 

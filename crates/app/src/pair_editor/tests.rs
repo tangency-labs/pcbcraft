@@ -145,7 +145,11 @@ fn pair_editor_and_live_mcp_match_project_bytes_and_one_undo() {
     let proposed = mcp(&mut live, nets::CREATE_PAIR, preview).unwrap();
     assert_eq!(proposed["pair_change"]["after"]["id"], json!(pair));
     assert_eq!(bytes(&live).unwrap(), initial);
-    mcp(&mut live, nets::CREATE_PAIR, create).unwrap();
+    let created = mcp(&mut live, nets::CREATE_PAIR, create).unwrap();
+    assert_eq!(created["pair"]["id"], json!(pair), "the live reply names the stored record");
+    assert_eq!(created["pair"]["name"], json!("Data"));
+    assert_eq!((created["pair"]["positive"].clone(), created["pair"]["negative"].clone()), (json!(p), json!(n)));
+    assert!(created["pair"].get("state").is_none(), "an active pair omits review state");
     assert_eq!(bytes(h.state()).unwrap(), bytes(&live).unwrap());
 
     open(&mut h);

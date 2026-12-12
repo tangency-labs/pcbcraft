@@ -1,21 +1,27 @@
-//! Base assembly outputs: a per-part BOM, a grouped BOM and a placement file, generated from one
-//! project snapshot for one physical board.
+//! Assembly outputs: a per-part BOM, a grouped BOM and a placement file, generated from one
+//! project snapshot for one physical board, for Base or one named [`variants`] build.
+//! A variant's fitted choice replaces Base DNP below; it changes nothing else.
 //!
 //! The BOM counts physical part instances, so a multi-unit part is one row. It lists every part
 //! that belongs on the board (not `exclude_from_board`) and is not `exclude_from_bom`, placed or
 //! not. Do-not-populate parts stay in the per-part BOM marked `DNP` and are left out of the grouped
 //! quantities and the placement file. The placement file lists the placed parts with a schematic
 //! owner that are populated and not `exclude_from_position_files`, in the generic
-//! `viewed_from_top` frame of [`super::origin::Frame::place`]. Assembly profiles are not applied.
+//! `viewed_from_top` frame of [`super::origin::Frame::place`]. When the request names an
+//! assembly profile the board adopts, each row instead carries that revision's bottom-side
+//! convention and centroid and rotation corrections, computed by the same function as
+//! [`super::assembly_profile::PREVIEW_ASSEMBLY_PROFILE`]'s affected rows.
 //!
 //! Every file is UTF-8 CSV with CRLF line ends, RFC 4180 quoting (only cells holding a comma,
 //! a double quote or a line break are quoted) and rows in natural reference order. A cell a
 //! spreadsheet would read as a formula gets a leading single quote (see [`cell`]).
 use super::{
     Footprint,
+    assembly_profile::AssemblyProfile,
     assignment::Assignment,
     fabrication::{Archive, Manifest, Output, file_part, mm},
-    origin::{BottomSide, Resolved},
+    origin::Resolved,
+    view::BoardView,
 };
 use crate::{CommandError, Project, Session, schematic::PartInstance};
 use serde_json::{Value, json};
@@ -24,22 +30,39 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
 };
+use variants::Variant;
 
-/// Generate the Base BOM and placement files of a board without editing it.
+/// Generate the BOM and placement files of a board, for Base or one variant, without editing it.
 pub const EXPORT_ASSEMBLY: &str = "pcb.export_assembly";
 
 /// Standard fields with their own columns, after Manufacturer and MPN.
 const NAMED: [(&str, &str); 2] = [("datasheet", "Datasheet"), ("description", "Description")];
+/// The header of the column that shows each part's `pcbcraft:tolerance`.
+const TOLERANCE_HEADER: &str = "Tolerance";
+const REQUIRED_TOLERANCE_HEADER: &str = "Required Tolerance";
 /// Standard fields that are the Manufacturer and MPN columns.
 const ORDERING: [&str; 2] = ["manufacturer", "manufacturer_part_number"];
 
-/// The suggested archive name, using the same portable project-name rules as its members.
-pub fn archive_name(project: &str) -> String {
-    format!("{}-assembly.zip", file_part(project))
+/// The suggested archive name, using the same portable name rules as its members: the
+/// project name, then the variant's name when one is exported.
+pub fn archive_name(project: &str, variant: Option<&str>) -> String {
+    format!("{}-assembly.zip", stem(project, variant))
+}
+
+/// The file-name stem of one export: `<project>` for Base, `<project>-<variant>` for a variant.
+pub(crate) fn stem(project: &str, variant: Option<&str>) -> String {
+    match variant {
+        Some(variant) => format!("{}-{}", file_part(project), file_part(variant)),
+        None => file_part(project),
+    }
 }
 
 impl Session {
-    /// Generate the addressed board's Base BOM, grouped BOM and placement file without editing.
+    /// Generate the addressed board's BOM, grouped BOM and placement file without editing: for
+    /// Base when `variant` is absent or null, else for that variant of the board. An unknown
+    /// variant or one with stale choices is refused. An `assembly_profile` UUID applies that
+    /// profile's revision adopted by the board to the placement rows; a profile the board has
+    /// not adopted is refused. Without it the placement rows are the generic ones.
     pub fn export_assembly(&self, params: &Value) -> Result<Vec<Output>, CommandError> {
         self.assembly(params).map(|(_, files)| files)
     }
@@ -56,15 +79,25 @@ impl Session {
         Ok(json!({"files": files, "origin": origin, "manifest": manifest}))
     }
 
+    /// Resolve the board, its placement origin, the build and the optional adopted profile, then
+    /// generate the three files from that one snapshot. Edits nothing.
     fn assembly(&self, params: &Value) -> Result<(Resolved, Vec<Output>), CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let profile = match params.get("assembly_profile") {
+            Some(value) => {
+                let id = serde_json::from_value(value.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+                Some(view.adopted_profile(id).map_err(CommandError::InvalidParams)?)
+            }
+            None => None,
+        };
         let origin = view.placement_origin().map_err(CommandError::Unavailable)?;
         let project = view.project();
+        let variant = project.selected_variant(params)?;
         unsynchronized(project)?;
-        let stem = file_part(&project.name);
-        let files = Tables::new(project, origin)?.files(&stem);
+        let stem = stem(&project.name, variant.map(|variant| variant.name.as_str()));
+        let files = Tables::new(project, variant)?.files(&stem, origin, profile);
         Ok((origin, files))
     }
 }
@@ -148,21 +181,43 @@ struct Part<'a> {
     cells: Vec<String>,
 }
 
-/// The three tables of one snapshot, sharing one column set.
-struct Tables<'a> {
-    origin: Resolved,
+/// A BOM as raw cell text: the header, then one row per part or group.
+pub(crate) struct Grid {
+    pub(crate) header: Vec<String>,
+    pub(crate) rows: Vec<Vec<String>>,
+}
+
+impl Grid {
+    /// The CSV file of the module docs: RFC 4180 cells, formula-like cells guarded, CRLF.
+    pub(crate) fn csv(&self) -> String {
+        csv(std::iter::once(&self.header).chain(&self.rows).map(|row| row.iter().map(|text| cell(text)).collect::<Vec<_>>().join(",")))
+    }
+}
+
+/// The three tables of one snapshot, sharing one column set. The BOM needs only the schematic;
+/// the placement file also needs the board's placements and origin.
+pub(crate) struct Tables<'a> {
     /// Parts that belong on the board, in natural reference order.
     parts: Vec<&'a PartInstance>,
+    /// Whether a BOM part states a tolerance, which adds the Tolerance column after Description.
+    tolerance: bool,
+    /// Whether a BOM part with a selected manufacturer part has a tolerance requirement, which
+    /// adds the Required Tolerance column after Tolerance.
+    required: bool,
     /// Custom field columns: lower-case name to its header, the spelling first seen.
     custom: BTreeMap<String, String>,
     /// Each part's placement; board-only placements have no part.
     placed: BTreeMap<u64, &'a Footprint>,
     /// Each part's package name: its package choice's definition, else a legacy placement's.
     footprints: BTreeMap<u64, String>,
+    /// The exported variant; none exports Base.
+    variant: Option<&'a Variant>,
 }
 
 impl<'a> Tables<'a> {
-    fn new(project: &'a Project, origin: Resolved) -> Result<Self, CommandError> {
+    /// Collect the parts, columns and packages of `project` for Base or `variant`. A project
+    /// with no board has no placements, so its footprints come from the package choices alone.
+    pub(crate) fn new(project: &'a Project, variant: Option<&'a Variant>) -> Result<Self, CommandError> {
         let mut parts: Vec<_> = project.components.values().filter(|part| !part.metadata.attributes.exclude_from_board).collect();
         parts.sort_by(|a, b| reference_order(a.reference(), b.reference()).then(a.ordinal.cmp(&b.ordinal)));
         let mut custom = BTreeMap::new();
@@ -174,9 +229,19 @@ impl<'a> Tables<'a> {
             }
         }
         custom_cell_budget(parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom).count(), custom.len())?;
+        let listed = || parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom);
+        let tolerance = listed().any(|part| tolerance(part).is_some() || required_tolerance(part).is_some());
+        let required =
+            listed().any(|part| part.part.as_ref().is_some_and(|selection| selection.manufacturer.is_some()) && required_tolerance(part).is_some());
         // Mark a custom header as in the component table until no fixed or earlier header is
         // written the same, comparing the cells as written (after the formula guard).
         let mut headers: BTreeSet<_> = FIXED.iter().map(|fixed| fixed.to_lowercase()).collect();
+        if tolerance {
+            headers.insert(TOLERANCE_HEADER.to_lowercase());
+        }
+        if required {
+            headers.insert(REQUIRED_TOLERANCE_HEADER.to_lowercase());
+        }
         for header in custom.values_mut() {
             while !headers.insert(cell(header).to_lowercase()) {
                 header.push_str(" (custom field)");
@@ -199,19 +264,31 @@ impl<'a> Tables<'a> {
                 project.board.definition_for(footprint).map_or_else(|| footprint.definition.clone(), |definition| definition.name.clone())
             });
         }
-        Ok(Self { origin, parts, custom, placed, footprints })
+        Ok(Self { parts, tolerance, required, custom, placed, footprints, variant })
     }
 
-    fn files(&self, stem: &str) -> Vec<Output> {
-        let bom: Vec<_> = self.parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom).map(|part| self.bom_part(part)).collect();
+    /// Whether the exported build fits `part`: the variant's choice, else Base DNP.
+    fn fitted(&self, part: &PartInstance) -> bool {
+        self.variant.map_or(!part.metadata.attributes.do_not_populate, |variant| variant.fitted(part))
+    }
+
+    /// The per-part BOM, grouped BOM and placement file; `profile` affects only the placement.
+    fn files(&self, stem: &str, origin: Resolved, profile: Option<&AssemblyProfile>) -> Vec<Output> {
         vec![
-            Output { name: format!("{stem}-BOM.csv"), contents: self.bom(&bom) },
-            Output { name: format!("{stem}-BOM_Grouped.csv"), contents: self.grouped(&bom) },
-            Output { name: format!("{stem}-Placement.csv"), contents: self.placement() },
+            Output { name: format!("{stem}-BOM.csv"), contents: self.grid(false).csv() },
+            Output { name: format!("{stem}-BOM_Grouped.csv"), contents: self.grid(true).csv() },
+            Output { name: format!("{stem}-Placement.csv"), contents: self.placement(origin, profile) },
         ]
     }
 
-    /// Value, Footprint, Manufacturer, MPN, then the named and custom field cells.
+    /// The per-part BOM, or the grouped BOM when `grouped`.
+    pub(crate) fn grid(&self, grouped: bool) -> Grid {
+        let bom: Vec<_> = self.parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom).map(|part| self.bom_part(part)).collect();
+        if grouped { self.grouped(&bom) } else { self.bom(&bom) }
+    }
+
+    /// Value, Footprint, Manufacturer, MPN, then the named, tolerance and required tolerance
+    /// (when the BOM has those columns) and custom field cells.
     fn bom_part(&self, part: &'a PartInstance) -> Part<'a> {
         let field = |id: &str| part.metadata.fields.get(id).map_or("", |field| field.value.as_str()).to_owned();
         // Each custom name's first field, looked up once per column below.
@@ -221,6 +298,12 @@ impl<'a> Tables<'a> {
         }
         let mut cells = vec![part.display_value().into_owned(), self.footprint(part)];
         cells.extend(ORDERING.iter().chain(NAMED.iter().map(|(id, _)| id)).map(|id| field(id)));
+        if self.tolerance {
+            cells.push(tolerance(part).unwrap_or_default());
+        }
+        if self.required {
+            cells.push(required_tolerance(part).unwrap_or_default());
+        }
         cells.extend(self.custom.keys().map(|name| named.get(name).copied().unwrap_or_default().to_owned()));
         Part { part, cells }
     }
@@ -229,32 +312,34 @@ impl<'a> Tables<'a> {
         self.footprints.get(&part.ordinal).cloned().unwrap_or_default()
     }
 
+    /// The headers from Value through the custom fields; Tolerance only when a part states one,
+    /// Required Tolerance only when a part with a selected manufacturer part has a requirement.
     fn columns(&self) -> impl Iterator<Item = &str> {
         ["Value", "Footprint", "Manufacturer", "MPN"]
             .into_iter()
             .chain(NAMED.iter().map(|(_, header)| *header))
+            .chain(self.tolerance.then_some(TOLERANCE_HEADER))
+            .chain(self.required.then_some(REQUIRED_TOLERANCE_HEADER))
             .chain(self.custom.values().map(String::as_str))
     }
 
-    fn bom(&self, parts: &[Part]) -> String {
-        let header = std::iter::once("Reference").chain(self.columns()).chain(["DNP", "Component ID", "Quantity"]);
-        let rows = parts.iter().map(|Part { part, cells }| {
-            let dnp = if part.metadata.attributes.do_not_populate { "DNP" } else { "" };
-            std::iter::once(part.reference())
-                .chain(cells.iter().map(String::as_str))
-                .chain([dnp, &part.id(), "1"])
-                .map(cell)
-                .collect::<Vec<_>>()
-                .join(",")
-        });
-        csv(std::iter::once(header.map(cell).collect::<Vec<_>>().join(",")).chain(rows))
+    fn bom(&self, parts: &[Part]) -> Grid {
+        let header = std::iter::once("Reference").chain(self.columns()).chain(["DNP", "Component ID", "Quantity"]).map(str::to_owned).collect();
+        let rows = parts
+            .iter()
+            .map(|Part { part, cells }| {
+                let dnp = if self.fitted(part) { "" } else { "DNP" };
+                std::iter::once(part.reference().to_owned()).chain(cells.iter().cloned()).chain([dnp.to_owned(), part.id(), "1".to_owned()]).collect()
+            })
+            .collect();
+        Grid { header, rows }
     }
 
     /// Populated parts with equal cells share a row; references keep their natural order.
-    fn grouped(&self, parts: &[Part]) -> String {
+    fn grouped(&self, parts: &[Part]) -> Grid {
         let mut groups: Vec<(&[String], Vec<&str>)> = Vec::new();
         let mut index = BTreeMap::<&[String], usize>::new();
-        for Part { part, cells } in parts.iter().filter(|part| !part.part.metadata.attributes.do_not_populate) {
+        for Part { part, cells } in parts.iter().filter(|part| self.fitted(part.part)) {
             match index.entry(cells.as_slice()) {
                 Entry::Occupied(entry) => groups[*entry.get()].1.push(part.reference()),
                 Entry::Vacant(entry) => {
@@ -263,45 +348,54 @@ impl<'a> Tables<'a> {
                 }
             }
         }
-        let header = std::iter::once("References").chain(self.columns()).chain(["Quantity"]);
-        let rows = groups.iter().map(|(cells, references)| {
-            let quantity = references.len().to_string();
-            std::iter::once(references.join(","))
-                .chain(cells.iter().cloned())
-                .chain([quantity])
-                .map(|text| cell(&text).into_owned())
-                .collect::<Vec<_>>()
-                .join(",")
-        });
-        csv(std::iter::once(header.map(cell).collect::<Vec<_>>().join(",")).chain(rows))
+        let header = std::iter::once("References").chain(self.columns()).chain(["Quantity"]).map(str::to_owned).collect();
+        let rows = groups
+            .iter()
+            .map(|(cells, references)| {
+                std::iter::once(references.join(",")).chain(cells.iter().cloned()).chain([references.len().to_string()]).collect()
+            })
+            .collect();
+        Grid { header, rows }
     }
 
-    /// Placed, populated parts measured from the origin in millimeters, X right and Y up.
-    fn placement(&self) -> String {
-        let frame = self.origin.frame();
+    /// Placed, populated parts measured from the origin in millimeters, X right and Y up: the
+    /// generic `viewed_from_top` rows, or with `profile` its convention and corrections, exactly
+    /// as its adoption preview reports them.
+    fn placement(&self, origin: Resolved, profile: Option<&AssemblyProfile>) -> String {
+        let frame = origin.frame();
         let header = "Reference,Value,Footprint,X (mm),Y (mm),Rotation (deg),Side,Component ID".to_owned();
-        let rows = self
-            .parts
-            .iter()
-            .filter(|part| !part.metadata.attributes.do_not_populate && !part.metadata.attributes.exclude_from_position_files)
-            .filter_map(|part| {
-                let footprint = self.placed.get(&part.ordinal)?;
-                let placed = frame.place(footprint.reference_point(), footprint.rotation, footprint.bottom, BottomSide::ViewedFromTop);
-                let side = if footprint.bottom { "bottom" } else { "top" };
-                let row = [
-                    part.reference().to_owned(),
-                    part.display_value().into_owned(),
-                    self.footprint(part),
-                    mm(placed.at.x_nm, 4),
-                    mm(placed.at.y_nm, 4),
-                    placed.rotation.to_string(),
-                    side.to_owned(),
-                    part.id(),
-                ];
-                Some(row.iter().map(|text| cell(text)).collect::<Vec<_>>().join(","))
-            });
+        let rows = self.parts.iter().filter(|part| self.fitted(part) && !part.metadata.attributes.exclude_from_position_files).filter_map(|part| {
+            let footprint = self.placed.get(&part.ordinal)?;
+            let placed = BoardView::profile_row(footprint, profile, frame);
+            let side = if footprint.bottom { "bottom" } else { "top" };
+            let row = [
+                part.reference().to_owned(),
+                part.display_value().into_owned(),
+                self.footprint(part),
+                mm(placed.at.x_nm, 4),
+                mm(placed.at.y_nm, 4),
+                placed.rotation.to_string(),
+                side.to_owned(),
+                part.id(),
+            ];
+            Some(row.iter().map(|text| cell(text)).collect::<Vec<_>>().join(","))
+        });
         csv(std::iter::once(header).chain(rows))
     }
+}
+
+/// A part's `pcbcraft:tolerance` as percent text, from its library part selection.
+/// The Tolerance cell: the rating of the part to order. With a selected manufacturer part
+/// that is its specification (empty when it states none), never the requirement, so the cell
+/// beside its MPN can't claim a tolerance the part doesn't have; otherwise the requirement.
+fn tolerance(part: &PartInstance) -> Option<String> {
+    let selection = part.part.as_ref()?;
+    if selection.manufacturer.is_some() { selection.specified_tolerance() } else { selection.required_tolerance() }
+}
+
+/// The Required Tolerance cell: the effective requirement, shown beside a selected part's rating.
+fn required_tolerance(part: &PartInstance) -> Option<String> {
+    part.part.as_ref()?.required_tolerance()
 }
 
 /// Whether a field ID is a custom field rather than one with a fixed column.
@@ -322,9 +416,13 @@ fn csv(lines: impl Iterator<Item = String>) -> String {
 /// carriage return, CWE-1236) gets a leading single quote first. A plain decimal number, such
 /// as a negative coordinate, is not a formula and keeps its sign.
 fn cell(text: &str) -> Cow<'_, str> {
-    let text: Cow<'_, str> =
-        if text.starts_with(['=', '+', '-', '@', '\t', '\r']) && !is_number(text) { format!("'{text}").into() } else { text.into() };
+    let text = guard(text);
     if text.contains([',', '"', '\r', '\n']) { format!("\"{}\"", text.replace('"', "\"\"")).into() } else { text }
+}
+
+/// Give a cell a spreadsheet would read as a formula a leading single quote (see [`cell`]).
+pub(crate) fn guard(text: &str) -> Cow<'_, str> {
+    if text.starts_with(['=', '+', '-', '@', '\t', '\r']) && !is_number(text) { format!("'{text}").into() } else { text.into() }
 }
 
 /// An optionally signed decimal number: digits with at most one interior decimal point.
@@ -362,6 +460,10 @@ fn reference_order(a: &str, b: &str) -> Ordering {
         }
     }
 }
+
+pub mod bom;
+pub mod drawing;
+pub mod variants;
 
 #[cfg(test)]
 mod tests;

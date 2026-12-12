@@ -128,19 +128,109 @@ fn oriented_offset(symbol: &SymbolPlacement, point: Point) -> Point {
     Point { x_nm, y_nm }
 }
 
-/// Physical reference text anchor relative to the symbol center, independent of zoom. Explicit
-/// offsets mirror and rotate with the body. Automatic text sits above a horizontal body or to
-/// the right of a vertical body; `bounds` is evaluated only for automatic layout.
-pub fn reference_offset(symbol: &SymbolPlacement, bounds: impl FnOnce() -> [Point; 2]) -> Point {
-    if let Some(offset) = symbol.field_layout.get("reference").and_then(|layout| layout.offset) {
-        return oriented_offset(symbol, offset);
+/// How field text sits on its anchor across the reading direction, before the text's own
+/// rotation. Together with [`TextAlign`] it is the text's justification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerticalAlign {
+    /// The text hangs below the anchor.
+    Top,
+    Center,
+    /// The text sits on the anchor.
+    Bottom,
+}
+
+/// A field as it is drawn on one placed unit: the rule the schematic canvas paints with and
+/// project inspection reports, so the two cannot disagree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Drawn {
+    /// Stable field ID: `reference`, `value` or the optional field's ID.
+    pub id: String,
+    /// Drawing order before hidden fields are skipped: 0 reference, 1 value, then optional fields.
+    pub index: usize,
+    /// The shown text, with the field name in front when `show_name` is set.
+    pub text: String,
+    /// Text anchor relative to the symbol center, in sheet axes after mirror and quarter turns.
+    pub offset: Point,
+    /// The authored appearance, or the default one when the field has none.
+    pub layout: Layout,
+    pub align: TextAlign,
+    pub vertical_align: VerticalAlign,
+}
+
+impl Drawn {
+    /// The drawn field in sheet coordinates for project inspection; `center` is the symbol position.
+    pub(crate) fn inspect(&self, center: Point) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id,
+            "text": self.text,
+            "x_nm": center.x_nm + self.offset.x_nm,
+            "y_nm": center.y_nm + self.offset.y_nm,
+            "rotation": self.layout.rotation,
+            "align": self.align,
+            "vertical_align": self.vertical_align,
+            "height_nm": self.layout.height_nm,
+            "automatic": self.layout.offset.is_none(),
+        })
     }
-    let [lo, hi] = bounds();
+}
+
+/// Every field drawn on a placed unit, in drawing order: reference, value, then the component's
+/// optional fields. A hidden field or one with empty text is not drawn. `reference` and `value`
+/// are the texts shown on the sheet. An authored offset mirrors and turns with the body and keeps
+/// its own justification; a field without one is placed automatically (see [`automatic`]).
+pub fn drawn(symbol: &SymbolPlacement, reference: &str, value: &str, metadata: &Metadata) -> Vec<Drawn> {
+    let body = std::cell::LazyCell::new(|| field_body_bounds(symbol));
+    let mut content = vec![("reference", "Reference", reference), ("value", "Value", value)];
+    content.extend(metadata.fields.iter().map(|(id, f)| (id.as_str(), f.name.as_str(), f.value.as_str())));
+    content
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, (id, name, value))| {
+            let layout = symbol.field_layout.get(id).cloned().unwrap_or(Layout { visible: index < 2, ..Layout::default() });
+            if !layout.visible || value.is_empty() {
+                return None;
+            }
+            let (offset, align, vertical_align) = anchor(symbol, index, &layout, || *body);
+            let text = if layout.show_name { format!("{name}: {value}") } else { value.to_owned() };
+            Some(Drawn { id: id.to_owned(), index, text, offset, layout, align, vertical_align })
+        })
+        .collect()
+}
+
+/// Physical reference text anchor relative to the symbol center, independent of zoom and of
+/// whether the reference is shown; `bounds` is evaluated only for automatic layout.
+pub fn reference_offset(symbol: &SymbolPlacement, bounds: impl FnOnce() -> [Point; 2]) -> Point {
+    let default = Layout::default();
+    anchor(symbol, 0, symbol.field_layout.get("reference").unwrap_or(&default), bounds).0
+}
+
+/// Anchor and justification of the field at drawing `index` with `layout`. An authored offset
+/// mirrors and turns with the body and is centered across its text; otherwise the automatic
+/// placement beside the oriented drawing `bounds` applies.
+fn anchor(symbol: &SymbolPlacement, index: usize, layout: &Layout, bounds: impl FnOnce() -> [Point; 2]) -> (Point, TextAlign, VerticalAlign) {
+    match layout.offset {
+        Some(offset) => (oriented_offset(symbol, offset), layout.align, VerticalAlign::Center),
+        None => automatic(symbol.turns() % 2 == 1, index, bounds()),
+    }
+}
+
+/// Automatic anchor and justification of the field at drawing `index`, beside the oriented
+/// drawing bounds `[lo, hi]`. Over a horizontal body the reference sits above and the value and
+/// optional fields stack below, one and a half grid steps apart. A quarter-turned (`vertical`)
+/// body keeps reference and value to its right, either side of its middle, so they do not sit on
+/// the pin axis where wires continue.
+fn automatic(vertical: bool, index: usize, [lo, hi]: [Point; 2]) -> (Point, TextAlign, VerticalAlign) {
     let gap = GRID_NM * 2 / 5;
-    if symbol.turns() % 2 == 1 {
-        Point { x_nm: (hi.x_nm + gap).max(gap), y_nm: (lo.y_nm + hi.y_nm) / 2 - GRID_NM / 4 }
-    } else {
-        Point { x_nm: 0, y_nm: (lo.y_nm - gap).min(-gap) }
+    let middle = (lo.y_nm + hi.y_nm) / 2;
+    match (index, vertical) {
+        (0, true) => (Point { x_nm: (hi.x_nm + gap).max(gap), y_nm: middle - GRID_NM / 4 }, TextAlign::Start, VerticalAlign::Bottom),
+        (0, false) => (Point { x_nm: 0, y_nm: (lo.y_nm - gap).min(-gap) }, TextAlign::Middle, VerticalAlign::Bottom),
+        (1, true) => (Point { x_nm: hi.x_nm + gap, y_nm: middle }, TextAlign::Start, VerticalAlign::Top),
+        _ => {
+            let below = hi.y_nm + gap + (index as i64 - 1) * (GRID_NM * 3 / 2);
+            (Point { x_nm: 0, y_nm: below }, TextAlign::Middle, VerticalAlign::Top)
+        }
     }
 }
 

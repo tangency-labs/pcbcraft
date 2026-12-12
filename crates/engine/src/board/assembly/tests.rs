@@ -12,7 +12,7 @@ const SIX_PAD: &str = include_str!("../../../../../examples/native-parts/footpri
 const MM: i64 = 1_000_000;
 
 /// Submit authored changes through the same revision-checked path as GUI and MCP.
-fn apply(s: &mut Session, command: &str, mut params: Value) {
+pub(super) fn apply(s: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(s.revision());
     s.apply(command, &params).unwrap();
 }
@@ -23,17 +23,17 @@ fn update(s: &mut Session) {
     s.apply(APPLY_UPDATE, &json!({"plan_token":preview["plan_token"],"expected_revision":s.revision()})).unwrap();
 }
 
-struct Fixture {
-    s: Session,
+pub(super) struct Fixture {
+    pub(super) s: Session,
     /// Symbol IDs: U1 unit a, U1 unit b, R1, R2, R3.
-    symbols: [String; 5],
+    pub(super) symbols: [String; 5],
 }
 
 fn last_symbol(s: &Session) -> String {
     s.project().unwrap().symbols().last().unwrap().id()
 }
 
-fn component_of(s: &Session, symbol: &str) -> String {
+pub(super) fn component_of(s: &Session, symbol: &str) -> String {
     s.project().unwrap().symbols().iter().find(|placed| placed.id() == symbol).unwrap().component_id()
 }
 
@@ -98,7 +98,7 @@ fn fixture() -> Fixture {
 }
 
 /// Replace a symbol's component metadata: named fields by ID and the given attributes set.
-fn metadata(s: &mut Session, symbol: &str, fields: Value, attributes: &[&str]) {
+pub(super) fn metadata(s: &mut Session, symbol: &str, fields: Value, attributes: &[&str]) {
     let mut flags = json!({"do_not_populate":false,"exclude_from_bom":false,"exclude_from_board":false,
         "exclude_from_simulation":false,"exclude_from_position_files":false});
     for attribute in attributes {
@@ -112,13 +112,13 @@ fn export(s: &mut Session) -> Result<Value, crate::CommandError> {
 }
 
 /// The named file's text from an export report.
-fn file(report: &Value, suffix: &str) -> String {
+pub(super) fn file(report: &Value, suffix: &str) -> String {
     let files = report["files"].as_array().unwrap();
     let found = files.iter().find(|file| file["name"].as_str().unwrap().ends_with(suffix)).unwrap_or_else(|| panic!("no {suffix} in {files:?}"));
     found["contents"].as_str().unwrap().to_owned()
 }
 
-fn lines(text: &str) -> Vec<&str> {
+pub(super) fn lines(text: &str) -> Vec<&str> {
     assert!(text.ends_with("\r\n"), "CSV must end with CRLF: {text:?}");
     assert!(!text.replace("\r\n", "").contains('\n'), "bare LF in {text:?}");
     text.strip_suffix("\r\n").unwrap().split("\r\n").collect()
@@ -130,7 +130,7 @@ fn value(s: &mut Session, symbol: &str, value: &str) {
 }
 
 /// The fixture with every resistor valued 10k.
-fn valued() -> Fixture {
+pub(super) fn valued() -> Fixture {
     let mut f = fixture();
     for symbol in f.symbols.clone().into_iter().skip(2) {
         value(&mut f.s, &symbol, "10k");
@@ -138,11 +138,11 @@ fn valued() -> Fixture {
     f
 }
 
-const BOM_HEADER: &str = "Reference,Value,Footprint,Manufacturer,MPN,Datasheet,Description,DNP,Component ID,Quantity";
-const GROUPED_HEADER: &str = "References,Value,Footprint,Manufacturer,MPN,Datasheet,Description,Quantity";
-const PLACEMENT_HEADER: &str = "Reference,Value,Footprint,X (mm),Y (mm),Rotation (deg),Side,Component ID";
-const SIX: &str = "Illustrative six-pad package";
-const R0402: &str = "Resistor 0402 (1005 metric)";
+pub(super) const BOM_HEADER: &str = "Reference,Value,Footprint,Manufacturer,MPN,Datasheet,Description,DNP,Component ID,Quantity";
+pub(super) const GROUPED_HEADER: &str = "References,Value,Footprint,Manufacturer,MPN,Datasheet,Description,Quantity";
+pub(super) const PLACEMENT_HEADER: &str = "Reference,Value,Footprint,X (mm),Y (mm),Rotation (deg),Side,Component ID";
+pub(super) const SIX: &str = "Illustrative six-pad package";
+pub(super) const R0402: &str = "Resistor 0402 (1005 metric)";
 
 /// One BOM row per physical part: the two-unit U1 once and the unplaced R3 included, each with
 /// explicit empty cells for metadata it does not have.
@@ -463,5 +463,67 @@ fn archive_holds_the_reported_files() {
         assert_eq!(text, file["contents"].as_str().unwrap());
     }
     assert!(zip.by_name("manifest.json").is_ok());
-    assert!(super::archive_name("My board").ends_with("-assembly.zip"));
+    assert_eq!(super::archive_name("My board", None), "My_board-assembly.zip");
+    assert_eq!(super::archive_name("My board", Some("Lite build")), "My_board-Lite_build-assembly.zip");
+}
+
+/// Pin a profile that turns every 0402 resistor 90 degrees and moves its centroid +1 mm in X,
+/// then preview and adopt it on the board through the shared commands. Returns the preview.
+fn adopt_resistor_profile(s: &mut Session, profile: &str) -> Value {
+    let resistor = basic_components("resistor-0402").unwrap();
+    let content = json!({"revision":1,"name":"Assembler","provenance":{"kind":"authored"},
+        "corrections":[{"library":resistor.library,"definition":resistor.id,"rotation":90,"centroid":{"x_nm":MM,"y_nm":0}}]});
+    apply(s, crate::SET_ASSEMBLY_PROFILE, json!({"profile":profile,"content":content}));
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let mut params = json!({"board":board,"expected_revision":s.revision(),"profile":profile,"revision":1});
+    let preview = s.execute(crate::PREVIEW_ASSEMBLY_PROFILE, &params).unwrap();
+    params["acceptance"] = preview["acceptance"].clone();
+    s.apply(crate::ADOPT_ASSEMBLY_PROFILE, &params).unwrap();
+    preview
+}
+
+/// Issue #1109: naming an adopted profile writes its corrected centroid and rotation, the exact
+/// values its preview reported, on both sides; without it the placement file is unchanged, and
+/// a profile the board has not adopted is refused.
+#[test]
+fn placement_file_applies_a_named_adopted_profile() {
+    let mut f = valued();
+    let [_, _, r1, r2, _] = f.symbols.clone().map(|symbol| component_of(&f.s, &symbol));
+    let footprints = f.s.project().unwrap().board.footprints().to_vec();
+    let r2_footprint = footprints.iter().find(|footprint| footprint.definition == "resistor-0402" && !footprint.bottom).unwrap().id;
+    let r1_footprint = footprints.iter().find(|footprint| footprint.bottom).unwrap().id;
+    apply(
+        &mut f.s,
+        SET_FOOTPRINT_TRANSFORM,
+        json!({"footprint":format!("footprint-{r2_footprint}"),"x_nm":15 * MM,"y_nm":5 * MM,"rotation":0,"side":"front"}),
+    );
+    let generic = export(&mut f.s).unwrap();
+    let profile = "00000000-0000-0000-0000-000000001109";
+    let preview = adopt_resistor_profile(&mut f.s, profile);
+
+    let after = export(&mut f.s).unwrap();
+    assert_eq!(after["files"], generic["files"], "without assembly_profile the files stay generic after adoption");
+    let report = f.s.execute(super::EXPORT_ASSEMBLY, &json!({"assembly_profile":profile})).unwrap()["assembly"].clone();
+    for suffix in ["-BOM.csv", "-BOM_Grouped.csv"] {
+        assert_eq!(file(&report, suffix), file(&generic, suffix), "the profile changes only the placement file");
+    }
+    let rows = lines(&file(&report, "-Placement.csv")).into_iter().map(str::to_owned).collect::<Vec<_>>();
+    let raw = lines(&file(&generic, "-Placement.csv")).into_iter().map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(raw[2], format!("R2,10k,{R0402},15.0000,-5.0000,0,top,{r2}"));
+    assert_eq!(rows[2], format!("R2,10k,{R0402},16.0000,-5.0000,90,top,{r2}"));
+    assert_eq!(rows[3], raw[3], "U1 has no correction");
+    let previewed = |footprint: u64| {
+        let row = preview["affected_rows"].as_array().unwrap().iter().find(|row| row["footprint"] == format!("footprint-{footprint}")).unwrap();
+        let after = &row["after"];
+        let mm = |axis: &str| crate::board::fabrication::mm(after["at"][axis].as_i64().unwrap(), 4);
+        (mm("x_nm"), mm("y_nm"), after["rotation"].as_u64().unwrap().to_string())
+    };
+    for (row, footprint, reference, side, component) in [(&rows[1], r1_footprint, "R1", "bottom", &r1), (&rows[2], r2_footprint, "R2", "top", &r2)] {
+        let (x, y, rotation) = previewed(footprint);
+        assert_eq!(*row, format!("{reference},10k,{R0402},{x},{y},{rotation},{side},{component}"), "the preview's corrected row");
+    }
+
+    let unadopted = "00000000-0000-0000-0000-000000001110";
+    let refused = f.s.execute(super::EXPORT_ASSEMBLY, &json!({"assembly_profile":unadopted})).unwrap_err();
+    assert!(matches!(&refused, crate::CommandError::InvalidParams(message) if message.contains(unadopted)), "{refused:?}");
 }

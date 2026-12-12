@@ -144,7 +144,7 @@ fn zone_properties_edit_the_shared_options() {
 /// Escape belongs to each scalar field; it discards text and leaves the zone selected.
 #[test]
 fn zone_scalar_escape_discards_without_clearing_selection() {
-    for (field, value) in [("Priority", "7"), ("Minimum island area", "0.25")] {
+    for (field, value) in [("Priority", "7"), ("Minimum island area", "0.25"), ("Unconnected island area limit", "2")] {
         let mut h = fixture();
         draw(&mut h, true);
         let edge = at(&h, 5_080_000, 0);
@@ -179,9 +179,10 @@ fn zone_scalar_escape_discards_without_clearing_selection() {
 }
 
 /// Net, layer and connection choices each commit once, while Escape preserves exact bytes.
+/// Checking a second copper layer in the Layers multi-select fills the zone on both (#1062).
 #[test]
 fn zone_properties_choices_commit_and_restore_exact_history() {
-    for (field, option) in [("Connection", "Solid"), ("Layer", "Bottom"), ("Net", "Net 2")] {
+    for (field, option) in [("Connection", "Solid"), ("Layers", "Bottom"), ("Net", "Net 2")] {
         let mut h = fixture();
         if field == "Net" {
             let mut symbols = Vec::new();
@@ -209,17 +210,32 @@ fn zone_properties_choices_commit_and_restore_exact_history() {
         h.run();
         h.key_press(Key::Escape);
         h.run();
+        assert!(!egui::Popup::is_any_open(&h.ctx), "{field}: Escape closes the options");
+        assert!(!h.ctx.egui_wants_keyboard_input(), "{field}: Escape leaves editor shortcuts available");
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
         h.get_by_role_and_label(Role::ComboBox, field).click();
         h.run();
         click(&mut h, option);
         assert_eq!(h.state().session.revision(), revision + 1, "{field}");
+        if field == "Layers" {
+            // The multi-select stays open for further choices; Escape closes it without an edit.
+            h.key_press(Key::Escape);
+            h.run();
+            assert_eq!(h.state().session.revision(), revision + 1);
+            assert!(!egui::Popup::is_any_open(&h.ctx), "Escape closes the layer options");
+            // Focus returned to the trigger would hide the next Ctrl/Cmd+Z from the editor.
+            assert!(!h.ctx.egui_wants_keyboard_input(), "Escape releases keyboard focus");
+        }
         let project = h.state().session.project().unwrap();
         let zone = project.boards().next().unwrap().zones()[0].clone();
         let mut expected = original;
         match field {
             "Connection" => expected.options.connection = pcbcraft_engine::board::zones::Connection::Solid,
-            "Layer" => expected.layer = project.boards().next().unwrap().layers().into_iter().find(|l| l.name == "Bottom").unwrap().id,
+            "Layers" => {
+                expected.layers.push(project.boards().next().unwrap().layers().into_iter().find(|l| l.name == "Bottom").unwrap().id);
+                expected.layers.sort();
+                assert_eq!(expected.layers.len(), 2);
+            }
             _ => {
                 let rows = project.inspect_net_registry().unwrap();
                 let row = rows["nets"].as_array().unwrap().iter().find(|r| r["anchor"] == chosen_net).unwrap();
@@ -327,7 +343,7 @@ fn zone_reshape_cancel_and_stale_view_are_safe() {
     h.drop_at(corner);
     h.run();
     assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().zones()[0], zone);
-    let layer = zone.layer.to_string();
+    let layer = zone.layers[0].to_string();
     let before = h.state().session.snapshot().unwrap();
     h.state_mut().views.active.board.set_layer(&layer, false, Some(false));
     h.run();
@@ -620,7 +636,7 @@ fn board_group_m_moves_all_selected_categories() {
         h.run();
         if mixed {
             let board = h.state().session.project().unwrap().boards().next().unwrap();
-            let layer = board.zones()[0].layer;
+            let layer = board.zones()[0].layers[0];
             let outline = board.layers().into_iter().find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline).unwrap().id;
             run(
                 &mut h,
@@ -687,6 +703,31 @@ fn board_group_m_moves_all_selected_categories() {
         h.run();
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
     }
+}
+
+/// View overlay toggles change presentation only, so a pending group Move survives them and
+/// still places; hiding a physical layer remains a cancellation (see the test below).
+#[test]
+fn board_group_move_survives_view_overlay_toggles() {
+    let mut h = two_zones();
+    h.state_mut().select_all_board();
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let start = at(&h, -5_080_000, -5_080_000);
+    let end = at(&h, 0, -2_540_000);
+    h.hover_at(start);
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "view.set_dim_inactive_layers", &json!({"view":view,"dim":true})).unwrap();
+    h.state_mut().views.active.board.set_net_colors_visible(false);
+    h.hover_at(end);
+    h.run();
+    assert!(h.state().views.active.board.movement.active(), "overlay toggles keep the pickup");
+    click_canvas_at(&mut h, end);
+    assert_ne!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "the move still places");
 }
 
 /// Cancellation and authority changes discard the whole pickup; a fresh M at the same revision
@@ -796,5 +837,93 @@ fn zone_unconnected_island_checkbox_commits_once_and_undoes() {
     assert!(h.state().session.project().unwrap().boards().next().unwrap().zones()[0].options.remove_unconnected_islands);
     h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
     h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// The unconnected-island area limit commits in mm² through the shared field. Turning on removal
+/// of every unconnected island hides the limit and clears it in the same edit.
+#[test]
+fn zone_unconnected_island_area_limit_clears_when_every_unconnected_island_is_removed() {
+    let label = "Unconnected island area limit";
+    let mut h = fixture();
+    draw(&mut h, true);
+    let edge = at(&h, 5_080_000, 0);
+    click_canvas_at(&mut h, edge);
+    h.state_mut().views.active.board.properties_collapsed = false;
+    h.run();
+    let options = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().boards().next().unwrap().zones()[0].options.clone();
+    let revision = h.state().session.revision();
+    h.get_by_role_and_label(Role::TextInput, label).scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, label).click();
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.get_by_role_and_label(Role::TextInput, label).type_text("2");
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(options(&h).min_unconnected_island_area_nm2, 2_000_000_000_000);
+    let limited = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+
+    h.get_by_role_and_label(Role::CheckBox, "Remove unconnected islands").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(Role::CheckBox, "Remove unconnected islands").click();
+    h.run();
+    assert_eq!(h.state().session.revision(), revision + 2);
+    assert!(options(&h).remove_unconnected_islands);
+    assert_eq!(options(&h).min_unconnected_island_area_nm2, 0);
+    assert!(h.query_by_role_and_label(Role::TextInput, label).is_none());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), limited);
+}
+
+/// The minimum width checkbox enables the option at 0.1 mm and its length field edits it. A
+/// width above the spoke width shows the spoke warning beside the field, and Undo restores the
+/// exact bytes, which never carry the option while it is off.
+#[test]
+fn zone_minimum_width_enables_edits_and_undoes() {
+    let mut h = fixture();
+    draw(&mut h, true);
+    let edge = at(&h, 5_080_000, 0);
+    click_canvas_at(&mut h, edge);
+    h.state_mut().views.active.board.properties_collapsed = false;
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    let width = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().boards().next().unwrap().zones()[0].options.min_width_nm;
+    assert_eq!(width(&h), 0);
+    h.get_by_role_and_label(Role::CheckBox, "Minimum width").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(Role::CheckBox, "Minimum width").click();
+    h.run();
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(width(&h), 100_000);
+    h.get_by_role_and_label(Role::TextInput, "Minimum width").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, "Minimum width").click();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, "Minimum width").type_text("0.15 mm");
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert_eq!(width(&h), 150_000);
+    assert_eq!(h.state().session.revision(), revision + 2);
+    let warning = pcbcraft_engine::board::zones::SettingWarning::MinWidthExceedsSpokeWidth.message();
+    assert!(h.query_by_label(warning).is_none(), "0.15 mm keeps the 0.3 mm spokes");
+    h.get_by_role_and_label(Role::TextInput, "Minimum width").click();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, "Minimum width").type_text("0.4 mm");
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(width(&h), 400_000);
+    assert!(h.query_by_label(warning).is_some(), "0.4 mm removes the 0.3 mm spokes");
+    for _ in 0..3 {
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run();
+    }
+    assert_eq!(width(&h), 0);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
