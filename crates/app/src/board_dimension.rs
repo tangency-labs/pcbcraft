@@ -6,7 +6,7 @@
 //! leaves the tool. Added dimensions are not drawn on the canvas yet.
 use crate::{canvas_camera::Camera, editor_view::ViewInput};
 use egui::{Rect, Response, Ui};
-use pcbcraft_engine::{board::view::BoardView, schematic::Point};
+use pcbcraft_engine::schematic::Point;
 use serde_json::{Value, json};
 
 /// The screen distance, in points, within which a click picks the board origin.
@@ -51,6 +51,20 @@ impl Dimension {
     pub(super) fn busy(&self) -> bool {
         self.tool
     }
+    /// Move the kept first pick to where its feature is now, since a live edit may have moved
+    /// it since the pick. `catalog` lists the features of a footprint, or the board origin for
+    /// `None`. A first pick whose feature is gone is dropped; returns false then.
+    pub(super) fn refresh(&mut self, catalog: impl FnOnce(Option<&str>) -> Value) -> bool {
+        let Some((reference, at)) = &mut self.first else { return true };
+        let fp = reference["fp"].as_u64().map(|fp| format!("footprint-{fp}"));
+        let rows = catalog(fp.as_deref());
+        let current = rows["features"].as_array().into_iter().flatten().find(|row| row["reference"] == *reference);
+        match current.and_then(|row| anchor(&row["witness"])) {
+            Some(point) => *at = point,
+            None => self.first = None,
+        }
+        self.first.is_some()
+    }
 }
 
 /// One click of the armed tool: where it landed, the part under it and the origin pick radius.
@@ -63,11 +77,11 @@ pub(super) struct Click {
 }
 
 /// Turn a click while the tool is armed into a [`Click`]; right-click leaves the tool. Returns
-/// whether the tool used the input, and the click to resolve against the feature catalog.
+/// whether the tool used the input, and the click to resolve against the feature catalog. The
+/// click keeps the pointer's own place: the catalog ranks features, so no snap may move it.
 pub(super) fn interact(
     response: &Response,
     camera: &Camera,
-    view: BoardView<'_>,
     state: &mut Dimension,
     enabled: bool,
     source: Option<ViewInput>,
@@ -88,7 +102,7 @@ pub(super) fn interact(
         let millimetre = camera.screen(Point { x_nm: 1_000_000, y_nm: 0 }, rect).distance(camera.screen(Point { x_nm: 0, y_nm: 0 }, rect));
         Click {
             source,
-            at: crate::board_tracks::copper_target(pointer, camera, rect, view),
+            at: camera.unsnapped(pointer, rect),
             footprint: footprint_at(pointer),
             origin_radius_nm: f64::from(ORIGIN_PICK_PX) * 1_000_000. / f64::from(millimetre.max(f32::EPSILON)),
         }
@@ -129,16 +143,27 @@ pub(super) fn nearest(click: &Click, origin: &Value, part: &Value) -> Option<(Va
         .and_then(|(_, row)| Some((row["reference"].clone(), anchor(&row["witness"])?)))
 }
 
+/// Whether a catalog reference is a pad or courtyard edge rather than a point.
+fn is_edge(reference: &Value) -> bool {
+    reference["tag"].as_str().is_some_and(|tag| tag.ends_with(".edge"))
+}
+
 impl Dimension {
     /// Take a resolved pick. The first one is kept; the second one returns the
-    /// `pcb.add_relation` parameters, horizontal when the picks are further apart in X than in Y.
+    /// `pcb.add_relation` parameters: a gap between two edges, point-to-edge with one edge, and
+    /// between two points horizontal when they are further apart in X than in Y, else vertical.
     pub(super) fn pick(&mut self, pick: (Value, Point)) -> Option<Value> {
         let Some((first, from)) = self.first.take() else {
             self.first = Some(pick);
             return None;
         };
         let (second, to) = pick;
-        let kind = if (to.x_nm - from.x_nm).abs() >= (to.y_nm - from.y_nm).abs() { "horizontal" } else { "vertical" };
+        let kind = match (is_edge(&first), is_edge(&second)) {
+            (true, true) => "gap",
+            (true, false) | (false, true) => "point_edge",
+            _ if (to.x_nm - from.x_nm).abs() >= (to.y_nm - from.y_nm).abs() => "horizontal",
+            _ => "vertical",
+        };
         let mut params = json!({"relation":{"kind":kind,"refs":[first,second]}});
         if self.driving {
             params["driving"] = json!(true);
@@ -147,14 +172,14 @@ impl Dimension {
     }
 }
 
-/// Paint the snapped pointer and the first pick while the tool is armed.
-pub(super) fn paint(ui: &Ui, rect: Rect, camera: &Camera, view: BoardView<'_>, state: &Dimension) {
+/// Paint the pointer, where a click ranks the features, and the first pick while the tool is armed.
+pub(super) fn paint(ui: &Ui, rect: Rect, camera: &Camera, state: &Dimension) {
     if !state.tool {
         return;
     }
     let painter = ui.painter().with_clip_rect(rect);
     if let Some(pointer) = ui.input(|input| input.pointer.hover_pos()).filter(|point| rect.contains(*point)) {
-        pcbcraft_chrome::board::drawing_target(&painter, camera.screen(crate::board_tracks::copper_target(pointer, camera, rect, view), rect));
+        pcbcraft_chrome::board::drawing_target(&painter, camera.screen(camera.unsnapped(pointer, rect), rect));
     }
     if let Some((_, at)) = &state.first {
         pcbcraft_chrome::board::drawing_target(&painter, camera.screen(*at, rect));
@@ -172,5 +197,23 @@ mod tests {
         assert_eq!(distance(Point { x_nm: 3, y_nm: 20 }, &edge), Some(3f64.hypot(10.)));
         assert_eq!(distance(Point { x_nm: 3, y_nm: 4 }, &edge), Some(3.));
         assert_eq!(anchor(&edge), Some(Point { x_nm: 0, y_nm: 5 }));
+    }
+
+    /// Edge picks take the kinds their references allow: one edge gives a point-to-edge
+    /// dimension in either order, two edges a gap, and two points an axis by the larger offset.
+    #[test]
+    fn edge_picks_take_the_edge_kinds() {
+        let point = json!({"tag":"board.origin"});
+        let edge = json!({"tag":"pad.edge","fp":1});
+        let courtyard = json!({"tag":"courtyard.edge","fp":2});
+        let kind = |a: &Value, b: &Value| {
+            let mut state = Dimension::default();
+            assert_eq!(state.pick((a.clone(), Point { x_nm: 0, y_nm: 0 })), None);
+            state.pick((b.clone(), Point { x_nm: 5, y_nm: 1 })).map(|params| params["relation"]["kind"].clone())
+        };
+        assert_eq!(kind(&point, &edge), Some(json!("point_edge")));
+        assert_eq!(kind(&edge, &point), Some(json!("point_edge")));
+        assert_eq!(kind(&edge, &courtyard), Some(json!("gap")));
+        assert_eq!(kind(&point, &point), Some(json!("horizontal")));
     }
 }

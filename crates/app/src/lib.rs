@@ -2111,11 +2111,12 @@ impl PcbApp {
                     ui.label(dim("Bottom view"));
                 }
                 if let Some(message) = message {
-                    ui.label(shell::error(message.as_str()));
-                    // A driving dimension refused for a set axis can still be added as a reference.
+                    // A refused driving dimension can still be added as a reference. The button goes
+                    // first so a long refusal truncates instead of pushing it out of the row.
                     if self.views.active.board.dimension.offered(&message) {
                         add_reference = pcbcraft_chrome::controls::small_button(ui, "Add as reference").clicked();
                     }
+                    ui.label(shell::error(message.as_str()));
                 } else if self.views.active.board.clipboard.active() {
                     ui.label(dim("Paste · Click to place · R rotate · Esc cancel"));
                 } else if self.views.active.workspace == Workspace::Board && self.views.active.board.placement.is_some() {

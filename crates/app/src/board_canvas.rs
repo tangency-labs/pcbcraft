@@ -333,7 +333,7 @@ pub(super) fn show(
     };
     // The Dimension tool owns its clicks like the ruler; the workspace resolves them to features.
     let (dimensioning, dimension) =
-        crate::board_dimension::interact(&response, camera, project, &mut state.dimension, enabled && state.draft.is_none(), source, |pointer| {
+        crate::board_dimension::interact(&response, camera, &mut state.dimension, enabled && state.draft.is_none(), source, |pointer| {
             hit(pointer).map(|footprint| footprint.id.clone())
         });
     let enabled = enabled && !dimensioning;
@@ -1032,7 +1032,7 @@ pub(super) fn show(
         p.extend(collision_pads);
     }
     crate::board_measure::paint(ui, rect, camera, project, &state.measure, unit);
-    crate::board_dimension::paint(ui, rect, camera, project, &state.dimension);
+    crate::board_dimension::paint(ui, rect, camera, &state.dimension);
     if footprints.is_empty()
         && project.zones().is_empty()
         && project.drawings().is_empty()

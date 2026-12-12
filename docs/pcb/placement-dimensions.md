@@ -10,16 +10,21 @@ measures, or with `"driving": true` as a [driving dimension](#adding-a-driving-d
 
 On the PCB Layout tab, Dimension in the Place group's menu adds a dimension on the canvas. Click
 the board origin or a feature of a part, then a feature of another part. A
-click on a part picks its nearest feature from `pcb.feature_catalog`: the part
-origin, a pad centre, corner or edge, or a courtyard edge. A click within a few
-screen pixels of the board origin picks the origin. The dimension is horizontal
-when the two picks are further apart along x than along y, otherwise vertical.
+click on a part picks the feature nearest the pointer, with no snapping, from
+`pcb.feature_catalog`: the part origin, a pad centre, corner or edge, or a
+courtyard edge. A click within a few screen pixels of the board origin picks
+the origin. Two edges give an edge-to-edge (`gap`) dimension and one edge a
+point-to-edge one. Between two points the dimension is horizontal when the
+picks are further apart along x than along y, otherwise vertical, measured from
+where the first pick is at the second click. A first pick that an edit removed
+before the second click must be picked again.
 
 The tool sends `pcb.add_relation`, the command MCP clients use, and each added
 dimension is one undo step. With Driving on in the same menu, it asks
 for a driving dimension and gets the same outcomes as an MCP client. When the
-axis is already set, the status bar shows the refusal with the existing
-dimension named, and Add as reference adds the same picks as a reference. Esc
+axis is already set, or the dimension cannot place a part (an edge dimension),
+the status bar shows the refusal with its reason, and Add as reference adds the
+same picks as a reference. Esc
 drops the first pick, then leaves the tool; right-click leaves it at once.
 Added dimensions are not drawn on the canvas yet: `pcb.relations` lists them.
 

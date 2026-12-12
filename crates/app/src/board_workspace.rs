@@ -976,8 +976,9 @@ impl PcbApp {
     }
 
     /// Resolve a Dimension tool click to the nearest feature of the engine's catalog; the second
-    /// pick adds the dimension through `pcb.add_relation`. A driving add refused because the axis
-    /// is already set is kept for the status bar's Add as reference.
+    /// pick adds the dimension through `pcb.add_relation`, with the first pick where its feature is
+    /// now. A driving add refused because the axis is already set, or because the dimension
+    /// cannot place a part, is kept for the status bar's Add as reference.
     fn dimension_click(&mut self, click: crate::board_dimension::Click) {
         let Some(target) = self.views.active.board.target else { return };
         self.views.active.board.dimension.refused = None;
@@ -994,11 +995,15 @@ impl PcbApp {
             self.message = Some("Click a feature of a part, or the board origin.".into());
             return;
         };
+        if !self.views.active.board.dimension.refresh(&mut catalog) {
+            self.message = Some("The first pick is no longer on the board. Pick it again.".into());
+            return;
+        }
         self.message = None;
         let Some(mut params) = self.views.active.board.dimension.pick(pick) else { return };
         params["board"] = serde_json::json!(target.board);
         params["expected_revision"] = serde_json::json!(click.source.revision);
-        if let Some(pcbcraft_engine::CommandError::RelationRefused { reason: "axis_already_set", .. }) =
+        if let Some(pcbcraft_engine::CommandError::RelationRefused { reason: "axis_already_set" | "not_driving", .. }) =
             self.run_project_command("pcb.add_relation", &params, None)
             && let Some(object) = params.as_object_mut()
         {
