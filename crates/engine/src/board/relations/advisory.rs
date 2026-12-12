@@ -124,15 +124,37 @@ impl crate::board::view::BoardView<'_> {
     /// rows and rows whose picks no longer resolve are left out: they have no live geometry. A
     /// board without relations returns at once without building a resolver.
     pub fn placement_dimensions(self) -> Vec<PlacementDimension> {
+        self.dimensions(None)
+    }
+
+    /// [`Self::placement_dimensions`] with one footprint shown at a disposable pose, as while the
+    /// canvas moves it: the picks on `footprint` (a view id such as `footprint-7`) go through
+    /// `pose` before they are measured. Nothing is stored; an unknown id measures every row as
+    /// committed.
+    pub fn placement_dimensions_posed(self, footprint: &str, pose: &dyn Fn(Point) -> Point) -> Vec<PlacementDimension> {
+        let id = footprint.strip_prefix("footprint-").and_then(|digits| digits.parse::<u64>().ok());
+        self.dimensions(id.map(|id| (id, pose)))
+    }
+
+    /// Measure each live row, moving the witnesses of picks on the posed footprint, if any.
+    fn dimensions(self, posed: Option<(u64, &dyn Fn(Point) -> Point)>) -> Vec<PlacementDimension> {
         let project = self.project();
         let Some(relations) = project.board.relations.as_deref() else { return Vec::new() };
         let resolver = catalog::Resolver::new(project);
+        let pose = |reference: &Reference, witness: Witness| match posed {
+            Some((id, pose)) if reference.footprint().is_some_and(|(footprint, _)| footprint == id) => match witness {
+                Witness::Point { at } => Witness::Point { at: pose(at) },
+                Witness::Segment { a, b } => Witness::Segment { a: pose(a), b: pose(b) },
+            },
+            _ => witness,
+        };
         relations
             .relations
             .iter()
             .take(MAX_RELATIONS)
+            .filter(|row| matches!(row.state, State::Ok {}))
             .filter_map(|row| {
-                let measure = catalog::live_measure(&resolver, row)?;
+                let measure = catalog::measure_posed(&resolver, row.kind, &row.refs, pose)?;
                 Some(PlacementDimension { driving: row.driving, label: row.label, ..PlacementDimension::of(row.kind, measure) })
             })
             .collect()

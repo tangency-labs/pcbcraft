@@ -2274,3 +2274,29 @@ fn placement_dimensions_lay_out_live_rows_for_the_canvas() {
         ]
     );
 }
+
+/// A disposable pose moves the picks of one footprint before they are measured, as while the
+/// canvas drags it. The project is not changed, and an unknown footprint measures as committed.
+#[test]
+fn placement_dimensions_follow_a_posed_footprint() {
+    let mut s = fixture(false);
+    let f = s.project().unwrap().board.footprints()[2].id;
+    run(&mut s, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":format!("footprint-{f}"),"x_nm":23_000_000,"y_nm":6_000_000,"rotation":0}))
+        .unwrap();
+    let (a, b) = (pick(&mut s, 0, "fp.origin", None), pick(&mut s, 2, "fp.origin", None));
+    add(&mut s, "horizontal", a, b);
+    let committed = drawn(&s);
+    let pt = |x_mm: i64, y_mm: i64| Point { x_nm: x_mm * 1_000_000, y_nm: y_mm * 1_000_000 };
+    let shift = |point: Point| Point { x_nm: point.x_nm + 10_000_000, ..point };
+    let posed = |footprint: &str| {
+        let p = s.project().unwrap();
+        let view = p.board_view(p.board_target().unwrap()).unwrap();
+        view.placement_dimensions_posed(footprint, &shift)
+            .into_iter()
+            .map(|d| (d.anchors[1], d.ends[0], d.ends[1], d.value_nm, d.driving))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(posed(&format!("footprint-{f}")), vec![(pt(33, 6), pt(3, 2), pt(33, 2), Some(30_000_000), false)]);
+    assert_eq!(posed("footprint-999999"), committed);
+    assert_eq!(drawn(&s), committed);
+}

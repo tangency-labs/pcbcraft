@@ -17,6 +17,8 @@ line goes through the stored label position, or sits a little above the picks wh
 the relation has none. An alignment relation (`align_h` or `align_v`) is a thin
 dashed line between its picks. A lost dimension, or one whose picks no longer
 resolve, is not drawn; `pcb.relations` still lists it.
+While a footprint is being moved, its dimensions and relations follow the pose the
+canvas shows; the design changes only when the move is placed.
 
 **View → Display → Show dimensions** and **Show relations** turn the two kinds on or
 off in the focused view. Both are on by default. Each view keeps its own choice with

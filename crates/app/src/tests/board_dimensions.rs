@@ -85,6 +85,36 @@ fn placement_dimensions_are_drawn_with_driving_and_reference_looks() {
     assert!(painted_text(&h, &ten_mm(&h, false)).is_empty());
 }
 
+/// While a footprint is moved, its dimension is measured from the pose the canvas shows; Escape
+/// brings back the committed value, and the design never changes.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_moved_footprint_carries_its_dimension_with_the_draft() {
+    let mut h = super::board_ratsnest::board(true);
+    relate(&mut h, "horizontal");
+    let bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let position = {
+        let project = h.state().session.project().unwrap();
+        project.board_view(project.board_target().unwrap()).unwrap().footprints().nth(1).unwrap().position
+    };
+    let canvas = h.get_by_label("PCB canvas").rect();
+    let at = h.state().views.active.camera.screen(position, canvas);
+    click_canvas_at(&mut h, at);
+    h.key_press(Key::M);
+    h.run();
+    h.hover_at(at + egui::vec2(120., 0.));
+    h.run();
+    let shown = h.state().views.active.board.draft.as_ref().expect("the footprint is being moved").position;
+    assert_ne!(shown, position);
+    let label = format!("({})", pcbcraft_chrome::units::label(shown.x_nm.abs(), h.state().preferences.units));
+    assert!(painted_text(&h, &ten_mm(&h, false)).is_empty(), "the committed value is not shown during the move");
+    assert_eq!(painted_text(&h, &label).len(), 1, "the dimension shows the moved pose: {label}");
+    h.key_press(Key::Escape);
+    h.run();
+    assert_eq!(painted_text(&h, &ten_mm(&h, false)).len(), 1);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
+}
+
 /// Show Dimensions and Show Relations are view-local: the Display menu, the live window command
 /// and `inspect_editor` share them, a saved view restores them, and the design never changes.
 #[cfg(not(target_arch = "wasm32"))]
@@ -122,4 +152,45 @@ fn show_dimensions_and_relations_are_view_local_and_exposed_to_live_control() {
     assert!(command(&mut h, "view.set_relation_visibility", json!({"view":view})).is_err(), "at least one switch is required");
     assert_eq!(h.state().session.inspect(), before);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
+}
+
+/// The window command changes only the view it addresses, even when another board view is
+/// active; each pane then draws by its own switches.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn relation_visibility_changes_only_the_addressed_view() {
+    let mut h = super::board_ratsnest::board(true);
+    relate(&mut h, "horizontal");
+    click(&mut h, "View");
+    click(&mut h, "Split editor views");
+    {
+        let app = h.state_mut();
+        for pane in app.views.all_mut().filter(|pane| pane.workspace != Workspace::Board) {
+            pane.switch(Workspace::Board, &app.session);
+        }
+    }
+    h.run();
+    let panes: Vec<ViewId> = (0..8).map(ViewId).filter(|id| h.query_by_label(&format!("PCB canvas {}", id.0 + 1)).is_some()).collect();
+    assert_eq!(panes.len(), 2, "two board panes are painted: {panes:?}");
+    let (addressed, active) = (panes[0], panes[1]);
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, active);
+    command(&mut h, "view.set_relation_visibility", json!({"view":addressed.0,"dimensions":false})).unwrap();
+    h.run();
+    assert_eq!(h.state().views.active.id(), active);
+    assert!(!h.state().views.view(addressed).unwrap().board.dimensions_visible());
+    assert!(h.state().views.view(active).unwrap().board.dimensions_visible());
+    let label = ten_mm(&h, false);
+    let in_pane = |h: &Harness<'_, PcbApp>, view: ViewId| {
+        let canvas = h.get_by_label(&format!("PCB canvas {}", view.0 + 1)).rect();
+        h.output()
+            .shapes
+            .iter()
+            .filter(|shape| matches!(&shape.shape, egui::Shape::Text(text) if canvas.contains(text.pos) && text.galley.job.text == label))
+            .count()
+    };
+    assert_eq!((in_pane(&h, addressed), in_pane(&h, active)), (0, 1));
+    h.state_mut().activate_editor(&ctx, addressed);
+    h.run();
+    assert_eq!((in_pane(&h, addressed), in_pane(&h, active)), (0, 1), "activating a pane keeps each pane's switches");
 }
