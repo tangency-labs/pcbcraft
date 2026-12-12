@@ -264,14 +264,9 @@ impl Session {
         let (profile, sides) = selection(params, view, track.layer)?;
         let minimum_edge_margin_nm = match params.get("minimum_edge_margin_nm") {
             None => None,
-            Some(value) => Some(
-                value
-                    .as_i64()
-                    .filter(|n| (0..=crate::schematic::MAX_CENTER_NM).contains(n))
-                    .ok_or_else(|| {
-                        CommandError::InvalidParams("`minimum_edge_margin_nm` must be a length from 0 to the board coordinate range.".into())
-                    })?,
-            ),
+            Some(value) => Some(value.as_i64().filter(|n| (0..=crate::schematic::MAX_CENTER_NM).contains(n)).ok_or_else(|| {
+                CommandError::InvalidParams("`minimum_edge_margin_nm` must be a length from 0 to the board coordinate range.".into())
+            })?),
         };
         let mut fill = None;
         let pending: Vec<_> = sides

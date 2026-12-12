@@ -219,7 +219,8 @@ mod tests {
     /// Oblique circular voids near endpoints and diagonal segments keep exact radial witnesses.
     #[test]
     fn diagonal_and_endpoint_radial_arc_distances_are_exact() {
-        let solid = Regions::polygon(&[[-5_000_000, -5_000_000], [15_000_000, -5_000_000], [15_000_000, 15_000_000], [-5_000_000, 15_000_000]]).unwrap();
+        let solid =
+            Regions::polygon(&[[-5_000_000, -5_000_000], [15_000_000, -5_000_000], [15_000_000, 15_000_000], [-5_000_000, 15_000_000]]).unwrap();
         // Void center at (-600_000, -800_000) is 1_000_000 nm from (0, 0); diameter 1_200_000 => radius 600_000 => distance 400_000 nm.
         let void = Regions::circle([-600_000, -800_000], 1_200_000).unwrap();
         let copper = solid.boolean(&void, Operation::Difference).unwrap();

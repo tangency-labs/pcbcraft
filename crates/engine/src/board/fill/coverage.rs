@@ -54,13 +54,7 @@ pub enum FindingKind {
     NoZoneFill,
     /// Track edge (including round end caps) is closer than the requested minimum to the
     /// nearest outer or void boundary of the united expected-net zone fill.
-    InsufficientEdgeMargin {
-        measured_nm: i64,
-        minimum_nm: i64,
-        centerline_offset_nm: i64,
-        centerline_point: Point,
-        boundary_point: Point,
-    },
+    InsufficientEdgeMargin { measured_nm: i64, minimum_nm: i64, centerline_offset_nm: i64, centerline_point: Point, boundary_point: Point },
 }
 
 /// Result of an optional request-local minimum edge-margin check against united expected-net fill.
@@ -71,13 +65,7 @@ pub enum EdgeMargin {
     Pass { minimum_nm: i64 },
     /// The track edge is strictly closer than `minimum_nm` to an outer or void boundary;
     /// a matching `insufficient_edge_margin` finding carries the witness bounds.
-    BelowMinimum {
-        minimum_nm: i64,
-        measured_nm: i64,
-        centerline_offset_nm: i64,
-        centerline_point: Point,
-        boundary_point: Point,
-    },
+    BelowMinimum { minimum_nm: i64, measured_nm: i64, centerline_offset_nm: i64, centerline_point: Point, boundary_point: Point },
     /// Coverage had a deficit, so edge margin is not reported as passing.
     CoverageGap { minimum_nm: i64 },
     /// A work bound prevented completing the edge-margin measurement; coverage remains valid.
@@ -514,6 +502,9 @@ fn edge_margin_evidence<'a>(
         }
     };
     budget.sample().map_err(Stop::message)?;
+    let windowed = local_window(copper, search);
+    let copper = windowed.as_ref().unwrap_or(copper);
+    budget.sample().map_err(Stop::message)?;
     let start = [track.start.x_nm, track.start.y_nm];
     let end = [track.end.x_nm, track.end.y_nm];
     let witness = match copper.boundary_distance_to_segment_nm(start, end, MAX_EDGE_MARGIN_BOUNDARY_EDGES) {
@@ -547,6 +538,18 @@ fn edge_margin_evidence<'a>(
         report.evidence_truncated = true;
     }
     Ok(EdgeMargin::BelowMinimum { minimum_nm, measured_nm, centerline_offset_nm, centerline_point, boundary_point })
+}
+
+/// Clip expected copper to the search window so the boundary scan sees only nearby contours,
+/// not every void of a whole plane. Each side of the window lies at least the requested margin
+/// (plus one nanometre) from the track capsule, so a cut side can only measure as a pass and
+/// every below-minimum witness is a real outer or void boundary. A window outside the kernel
+/// range or a refused Boolean keeps the unclipped copper, which gives the same answer.
+fn local_window(copper: &Regions, search: [f64; 4]) -> Option<Regions> {
+    let [x0, y0, x1, y1] = search;
+    let [x0, y0, x1, y1] = [x0.floor() - 1., y0.floor() - 1., x1.ceil() + 1., y1.ceil() + 1.].map(|value| value as i64);
+    let window = Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).ok()?;
+    copper.boolean_from_profiles(&window, Operation::Intersection).ok()
 }
 
 /// Only advisory exhaustion preserves the proved verdict; cancellation and checked failures

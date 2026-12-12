@@ -360,3 +360,27 @@ fn edge_margin_union_limit_reports_incomplete_without_losing_coverage() {
     assert!(matches!(report.edge_margin, Some(EdgeMargin::Incomplete { minimum_nm: 200_000, .. })));
     assert!(report.findings.is_empty());
 }
+
+/// The boundary scan sees only copper inside the search window: a plane's far voids spend no
+/// edge budget, and the window's cut sides lie at least the minimum away so they only pass.
+#[test]
+fn edge_margin_window_drops_far_voids_and_cut_sides_only_pass() {
+    // Forty far antipad-like voids give the plane at least 44 boundary edges, none near the track.
+    let voids: Vec<_> =
+        (0..40).map(|i| Regions::circle([1_000_000 + (i % 20) * 950_000, 9_500_000 + (i / 20) * 1_300_000], 600_000).unwrap()).collect();
+    let holed = clip(&plane(), &Regions::union_all(&voids).unwrap(), Operation::Difference).unwrap();
+    let report = check_with_margin(&fill(vec![zone(10, L2, GND, holed.clone(), vec![])], &[]), 200_000);
+    assert_eq!(report.state, State::Covered);
+    assert_eq!(report.edge_margin, Some(EdgeMargin::Pass { minimum_nm: 200_000 }));
+    assert!(report.findings.is_empty());
+
+    let [x0, y0, x1, y1] = report.projected_bounds_nm;
+    let search = [x0 - 200_000., y0 - 200_000., x1 + 200_000., y1 + 200_000.];
+    let (start, end) = ([2_725_000, 6_000_000], [18_275_000, 6_000_000]);
+    assert_eq!(holed.boundary_distance_to_segment_nm(start, end, 32).unwrap(), SegmentBoundaryDistance::ExceededEdgeLimit);
+    let windowed = local_window(&holed, search).unwrap();
+    let SegmentBoundaryDistance::Measured(side) = windowed.boundary_distance_to_segment_nm(start, end, 32).unwrap() else {
+        panic!("the clipped window should keep only its own sides");
+    };
+    assert!(side.distance_nm >= 125_000. + 200_000., "{side:?}");
+}

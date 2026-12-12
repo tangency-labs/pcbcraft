@@ -557,11 +557,9 @@ fn show_reference(
     if let Some(edge_margin) = &geometry.edge_margin {
         let summary = match edge_margin {
             EdgeMargin::Pass { minimum_nm } => format!("Edge margin meets {} minimum.", units::label(*minimum_nm, unit)),
-            EdgeMargin::BelowMinimum { minimum_nm, measured_nm, .. } => format!(
-                "Edge margin {} is below {} minimum.",
-                units::label(*measured_nm, unit),
-                units::label(*minimum_nm, unit)
-            ),
+            EdgeMargin::BelowMinimum { minimum_nm, measured_nm, .. } => {
+                format!("Edge margin {} is below {} minimum.", units::label(*measured_nm, unit), units::label(*minimum_nm, unit))
+            }
             EdgeMargin::CoverageGap { minimum_nm } => {
                 format!("Edge margin ({}) not checked because coverage has a gap.", units::label(*minimum_nm, unit))
             }
@@ -590,10 +588,9 @@ fn show_reference(
                 let label = if *total == 1 { format!("Reveal {name} zone") } else { format!("Reveal {name} zone · range {position} of {total}") };
                 (label, Some(*zone))
             }
-            FindingKind::InsufficientEdgeMargin { measured_nm, minimum_nm, .. } => (
-                format!("Show edge-margin site ({} < {})", units::label(*measured_nm, unit), units::label(*minimum_nm, unit)),
-                None,
-            ),
+            FindingKind::InsufficientEdgeMargin { measured_nm, minimum_nm, .. } => {
+                (format!("Show edge-margin site ({} < {})", units::label(*measured_nm, unit), units::label(*minimum_nm, unit)), None)
+            }
         };
         let handle = format!("reference_copper:locate:{layer}:{index}");
         if controls::named_button(ui, true, label, handle).clicked() {
