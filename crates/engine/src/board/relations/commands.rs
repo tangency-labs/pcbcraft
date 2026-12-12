@@ -42,9 +42,15 @@ pub(crate) const ADD_COMMAND: Command = Command {
 };
 pub(crate) const EDIT_COMMAND: Command = Command {
     id: EDIT,
-    title: "Edit Reference Relation",
-    summary: "Re-pick, label or suppress a reference without moving the board.",
-    params: &[crate::BOARD, crate::EXPECTED_REVISION, p("id", Parameter::Id, true), p("edit", Parameter::Edit, true)],
+    title: "Edit Relation",
+    summary: "Re-pick, label or suppress a relation, or make a horizontal or vertical one driving and set its value: the second pick moves along that axis with the parts placed from it.",
+    params: &[
+        crate::BOARD,
+        crate::EXPECTED_REVISION,
+        p("id", Parameter::Id, true),
+        p("edit", Parameter::Edit, true),
+        Param { name: "dry_run", required: false, summary: "Report the parts that would move without changing the board", kind: ParamKind::Flag },
+    ],
 };
 pub(crate) const DELETE_COMMAND: Command = Command {
     id: DELETE,
@@ -75,7 +81,7 @@ pub(crate) const LIST_COMMAND: Command = Command {
 pub(crate) const FEATURES_COMMAND: Command = Command {
     id: FEATURES,
     title: "List Reference Features",
-    summary: "List currently offered native features for a placement, or the native board datum when omitted.",
+    summary: "List native features offered for a placement, or the native board datum when omitted.",
     params: &[crate::BOARD, Param { name: "fp", kind: ParamKind::FootprintId, required: false, summary: "Native placed footprint ID." }],
 };
 
@@ -111,6 +117,10 @@ struct Changes {
     suppressed: Option<bool>,
     #[serde(default, deserialize_with = "super::wire::present_nullable_object")]
     label: Option<Option<Point>>,
+    #[serde(default, deserialize_with = "crate::board::reference::present")]
+    driving: Option<bool>,
+    #[serde(default, deserialize_with = "crate::board::reference::present")]
+    value_nm: Option<i64>,
 }
 
 /// Command ID carried as a closed tag; supplied arguments are then validated against that
@@ -174,6 +184,11 @@ const SOURCES: &[Source] = &[
 ];
 
 impl Source {
+    /// Whether this preview intent supports boards containing circular copper arcs.
+    fn supports_arcs(self) -> bool {
+        matches!(self, Self::BoardCut | Self::BoardDelete | Self::Move)
+    }
+
     /// Map only enumerated commands to their native handlers; never execute arbitrary requests.
     fn id(self) -> &'static str {
         match self {
@@ -271,7 +286,8 @@ impl Parameter {
             }
             Self::Draft => draft_schema(),
             Self::Edit => object(
-                json!({"repick":draft_schema(),"suppressed":{"type":"boolean"},"label":{"anyOf":[crate::point_schema(),{"type":"null"}]}}),
+                json!({"repick":draft_schema(),"suppressed":{"type":"boolean"},"label":{"anyOf":[crate::point_schema(),{"type":"null"}]},
+                "driving":{"type":"boolean"},"value_nm":{"type":"integer","minimum":1,"maximum":2 * super::MAX_WITNESS_NM}}),
                 &[],
             ),
             Self::Intent => {
@@ -279,10 +295,13 @@ impl Parameter {
                     .iter()
                     .filter_map(|source| crate::command(source.id()))
                     .map(|native| {
-                        object(
-                            json!({"command":{"const":native.id},"params":native.parameter_schema(Some("expected_revision"))}),
-                            &["command", "params"],
-                        )
+                        // A previewed intent always publishes into the capture, so a native
+                        // `dry_run` (footprint moves) is not part of the nested contract.
+                        let mut params = native.parameter_schema(Some("expected_revision"));
+                        if let Some(properties) = params["properties"].as_object_mut() {
+                            properties.remove("dry_run");
+                        }
+                        object(json!({"command":{"const":native.id},"params":params}), &["command", "params"])
                     })
                     .collect();
                 json!({"oneOf":items})
@@ -295,7 +314,8 @@ impl Parameter {
         if matches!(self, Self::Remaps | Self::RemapIds) { 2 * super::MAX_RELATIONS } else { super::MAX_RELATIONS }
     }
 
-    /// Validate actual typed envelopes, not merely an outer object check.
+    /// Validate actual typed envelopes, not merely an outer object check. An intent may carry
+    /// neither the outer `expected_revision` nor a native `dry_run`.
     pub(crate) fn validate(self, value: &Value) -> Result<(), &'static str> {
         let valid = match self {
             Self::Id => id(value).is_ok(),
@@ -304,9 +324,12 @@ impl Parameter {
                 .is_some_and(|v| v.len() <= self.cap() && v.iter().map(id).collect::<Result<BTreeSet<_>, _>>().is_ok_and(|ids| ids.len() == v.len())),
             Self::Remaps => transaction::choices(Some(value)).is_ok(),
             Self::Draft => super::wire::object::<_, Draft>(value.clone()).is_ok_and(|draft| draft.refs.iter().all(Reference::valid)),
-            Self::Edit => super::wire::object::<_, Changes>(value.clone())
-                .is_ok_and(|edit| edit.repick.is_none_or(|draft| draft.refs.iter().all(Reference::valid))),
-            Self::Intent => super::wire::object::<_, Intent>(value.clone()).is_ok_and(|i| !i.params.contains_key("expected_revision")),
+            Self::Edit => super::wire::object::<_, Changes>(value.clone()).is_ok_and(|edit| {
+                edit.repick.is_none_or(|draft| draft.refs.iter().all(Reference::valid))
+                    && edit.value_nm.is_none_or(|v| (1..=2 * super::MAX_WITNESS_NM).contains(&v))
+            }),
+            Self::Intent => super::wire::object::<_, Intent>(value.clone())
+                .is_ok_and(|i| !i.params.contains_key("expected_revision") && !i.params.contains_key("dry_run")),
         };
         valid.then_some(()).ok_or("must be a bounded typed relation input")
     }
@@ -404,8 +427,8 @@ impl Session {
                 && match command {
                     LIST | FEATURES => true,
                     ADD | EDIT | DELETE => p.board.arcs.is_empty() && p.board.teardrops.is_empty(),
-                    PREVIEW => p.board.arcs.is_empty(),
-                    APPLY => p.board.arcs.is_empty() && self.current_relation_preview().is_some(),
+                    PREVIEW => true,
+                    APPLY => self.current_relation_preview().is_some(),
                     _ => false,
                 }
         })
@@ -482,8 +505,8 @@ impl Session {
     /// intent before resolving or defaulting addresses so required targets cannot be inferred.
     fn preview_relation(&mut self, params: &Value, limit: usize) -> Result<Value, CommandError> {
         self.check_revision(params)?;
-        let Intent { command, params: args } = super::wire::object(params["intent"].clone()).map_err(invalid)?;
-        let command = command.id();
+        let Intent { command: source, params: args } = super::wire::object(params["intent"].clone()).map_err(invalid)?;
+        let command = source.id();
         let native = crate::command(command).ok_or_else(|| CommandError::Unknown(command.into()))?;
         let mut args = Value::Object(args);
         args["expected_revision"] = json!(self.revision);
@@ -493,7 +516,7 @@ impl Session {
         args.remove("expected_revision");
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let target = snapshot.resolve_board(args.get("board").and_then(Value::as_str))?;
-        if !snapshot.board.arcs.is_empty() {
+        if !snapshot.board.arcs.is_empty() && !source.supports_arcs() {
             return Err(transaction::reason("arc_board", crate::board::arc::UNSUPPORTED, Value::Null));
         }
         if native.params.iter().any(|p| p.name == "board") && args.get("board").is_none_or(Value::is_string) {
@@ -566,7 +589,9 @@ impl Session {
         Ok(response)
     }
 
-    /// Apply bounded reference-only CRUD through the ordinary immutable prepare/publish path.
+    /// Apply bounded relation CRUD through the ordinary immutable prepare/publish path. An edit
+    /// that sets a driving value also moves the driven parts in the same undo step; its reply
+    /// names them, and `dry_run` reports the same reply without publishing.
     fn edit_relation(&mut self, command: &str, params: &Value, limit: usize) -> Result<Value, CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -578,6 +603,7 @@ impl Session {
             return Err(CommandError::Unavailable(crate::board::teardrop::UNSUPPORTED.into()));
         }
         let mut rows = project.board.relations.as_deref().map(|r| r.relations.clone()).unwrap_or_default();
+        let mut motion = None;
         let response_id = match command {
             ADD => {
                 if rows.len() == super::MAX_RELATIONS {
@@ -590,7 +616,8 @@ impl Session {
             EDIT => {
                 let edit: Changes = super::wire::object(params["edit"].clone()).map_err(invalid)?;
                 let id = self::id(&params["id"])?;
-                let row = rows.iter_mut().find(|r| r.id == id).ok_or_else(|| CommandError::NotFound("unknown relation ID".into()))?;
+                let index = rows.iter().position(|r| r.id == id).ok_or_else(|| CommandError::NotFound("unknown relation ID".into()))?;
+                let row = &mut rows[index];
                 if let Some(draft) = edit.repick {
                     *row = picked(project, id, draft)?;
                 }
@@ -599,6 +626,9 @@ impl Session {
                 }
                 if let Some(label) = edit.label {
                     row.label = label;
+                }
+                if edit.driving.is_some() || edit.value_nm.is_some() {
+                    motion = super::driving::drive(project, &mut rows, index, edit.driving, edit.value_nm)?;
                 }
                 Some(id)
             }
@@ -612,18 +642,61 @@ impl Session {
             }
             _ => return Err(CommandError::Unknown(command.into())),
         };
-        if rows.as_slice() == project.board.relations.as_ref().map_or(&[][..], |r| r.relations.as_slice()) {
-            return transaction::bounded_result(json!({"revision":self.revision,"id":response_id}), limit);
+        // Native ID order, the order of the board's placements.
+        let moved: Vec<String> = motion.as_ref().map(|m| m.moved.iter().map(|id| format!("footprint-{id}")).collect()).unwrap_or_default();
+        let reply = |revision: u64| {
+            let mut reply = json!({"revision":revision,"id":response_id});
+            if command == EDIT {
+                let driving = rows.iter().find(|r| Some(r.id) == response_id).is_some_and(|r| r.driving);
+                reply["driving"] = json!(driving);
+                reply["moved"] = json!(moved);
+            }
+            reply
+        };
+        if moved.is_empty() && rows.as_slice() == project.board.relations.as_ref().map_or(&[][..], |r| r.relations.as_slice()) {
+            return transaction::bounded_result(reply(self.revision), limit);
         }
         let mut next = project.clone();
+        if let Some(motion) = &motion {
+            place(project, &mut next, response_id, motion, &moved.iter().cloned().collect())?;
+        }
+        let reply = reply(self.revision);
         Arc::make_mut(&mut next.board).relations = (!rows.is_empty()).then(|| Arc::new(Relations { relations: rows }));
         let prepared = self.prepare_with(next, &RelationInput::default())?;
         prepared.disclosure.require_no_decisions()?;
-        let response = transaction::bounded_result(json!({"revision":(self.revision + 1).max(prepared.highest),"id":response_id}), limit)?;
+        if crate::board::transform::is_dry_run(params) {
+            return transaction::bounded_result(reply, limit);
+        }
+        let mut response = reply;
+        response["revision"] = json!((self.revision + 1).max(prepared.highest));
+        let response = transaction::bounded_result(response, limit)?;
         self.publish(prepared);
         self.report_committed(command, params);
         Ok(response)
     }
+}
+
+/// Move the driven parts of `motion` on the candidate and carry their track ends, refusing a
+/// locked part with the dimension named or a part that would leave the coordinate range.
+fn place(
+    project: &crate::Project,
+    next: &mut crate::Project,
+    id: Option<Uuid>,
+    motion: &super::driving::Motion,
+    moved: &BTreeSet<String>,
+) -> Result<(), CommandError> {
+    let name = id.map(|id| id.to_string()).unwrap_or_default();
+    crate::board::transform::require_unlocked_placements(project, motion.moved.iter().map(|&fp| catalog::footprint(&project.board, fp)))
+        .map_err(|error| CommandError::InvalidParams(format!("Dimension {name} would move a locked part. {error}")))?;
+    let board = Arc::make_mut(&mut next.board);
+    for footprint in board.footprints.iter_mut().filter(|f| motion.moved.contains(&f.id)) {
+        let coordinate = if motion.axis == catalog::Axis::X { &mut footprint.x_nm } else { &mut footprint.y_nm };
+        *coordinate = coordinate.saturating_add(motion.delta_nm);
+        if !footprint.valid() {
+            return Err(CommandError::InvalidParams(format!("Dimension {name} would move a part outside the coordinate range.")));
+        }
+    }
+    crate::board::track::carry_copper(project, next, moved).map(drop)
 }
 
 /// Route only the P1.1 engine contracts and leave unrelated dispatch untouched.

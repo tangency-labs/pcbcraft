@@ -37,14 +37,16 @@ pub(super) fn board<'a>(accept: bool) -> Harness<'a, PcbApp> {
 }
 
 /// Extract only the chrome-owned thin accepted-connection strokes from the PCB canvas.
-fn airwires(h: &Harness<'_, PcbApp>) -> Vec<[egui::Pos2; 2]> {
+pub(super) fn airwires(h: &Harness<'_, PcbApp>) -> Vec<[egui::Pos2; 2]> {
     let canvas = h.get_by_label("PCB canvas").rect();
     h.output()
         .shapes
         .iter()
         .filter_map(|shape| match &shape.shape {
             egui::Shape::LineSegment { points, stroke }
-                if shape.clip_rect == canvas && stroke.width == 1. && stroke.color == Tokens::get().board_ink.gamma_multiply(0.55) =>
+                if shape.clip_rect == canvas
+                    && stroke.width == 1.
+                    && stroke.color == pcbcraft_chrome::canvas_scheme::active().ratsnest.gamma_multiply(0.55) =>
             {
                 Some(*points)
             }
@@ -62,6 +64,50 @@ fn type_field(h: &mut Harness<'_, PcbApp>, label: &str, value: &str) {
     h.get_by_role_and_label(Role::TextInput, label).type_text(value);
     h.run();
 }
+/// Preview on the real PCB properties panel, compare live MCP, and cancel without an edit.
+#[test]
+fn board_reference_preview_uses_the_shared_command_and_never_renames() {
+    let mut h = board(true);
+    h.set_size(egui::vec2(1400., 650.));
+    h.state_mut().browser.open = false;
+    let snapshot = h.state().session.snapshot().unwrap();
+    let target = snapshot.board_target().unwrap();
+    let footprint = snapshot.board_view(target).unwrap().footprint_ids().next().unwrap();
+    let revision = h.state().session.revision();
+    {
+        let app = h.state_mut();
+        app.views.select_board_reference(footprint.clone(), &app.session, app.preferences.selection_follow);
+    }
+    h.run();
+    click(&mut h, "Rename…");
+    type_field(&mut h, "Reference", "R50");
+    click(&mut h, "Preview rename");
+    h.get_by_label("Shared reference: R1 → R50");
+    assert!(h.query_all_by_label("Rename…").next().is_none(), "opening a new draft must not reset the active proposal");
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let ctx = egui::Context::default();
+        let request = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::PREVIEW_REFERENCE_RENAME,"params":{
+            "board":target.board,"footprint":footprint,"reference":"R50","expected_revision":revision},"inspect":false}});
+        let response = pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx }, &request).unwrap();
+        let changes = response["back_annotation_preview"]["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0]["before"], "R1");
+        assert_eq!(changes[0]["after"], "R50");
+    }
+    type_field(&mut h, "Reference", "R2");
+    assert!(h.query_all_by_label("Shared reference: R1 → R50").next().is_none());
+    click(&mut h, "Preview rename");
+    h.get_by_label("another component is already R2");
+    click(&mut h, "Cancel rename");
+    click(&mut h, "Rename…");
+    assert!(h.query_all_by_label("another component is already R2").next().is_none());
+    click(&mut h, "Preview rename");
+    h.get_by_label("No reference change");
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+}
+
 /// Text selection exposes local properties and owner airwires while physical edit selection stays empty.
 #[test]
 fn reference_selection_highlights_its_owner_and_protects_footprint_geometry() {
@@ -89,7 +135,7 @@ fn reference_selection_highlights_its_owner_and_protects_footprint_geometry() {
         h.output()
             .shapes
             .iter()
-            .any(|shape| matches!(&shape.shape,egui::Shape::LineSegment {stroke,..} if stroke.width == 1.5 && stroke.color == Tokens::get().accent))
+            .any(|shape| matches!(&shape.shape,egui::Shape::LineSegment {stroke,..} if stroke.width == 1.5 && stroke.color == pcbcraft_chrome::canvas_scheme::active().selection))
     );
     assert!(h.state().views.active.board.hidden_layers.contains(crate::editor_view::RATSNEST_KEY));
     let schematic = h.state().session.inspect()["project"]["schematic"].clone();
@@ -290,9 +336,13 @@ fn ratsnest_projects_accepted_pad_centers_and_recomputes_after_move_and_undo() {
     let mut h = board(true);
     assert_eq!(airwires(&h).len(), 1);
     h.get_by_label("Board Outline · 1 airwire");
-    let wire_index = h.output().shapes.iter().position(|shape| matches!(&shape.shape, egui::Shape::LineSegment { stroke, .. } if stroke.width == 1. && stroke.color == Tokens::get().board_ink.gamma_multiply(0.55))).unwrap();
-    let pad_index =
-        h.output().shapes.iter().position(|shape| matches!(&shape.shape, egui::Shape::Path(path) if path.fill == Tokens::get().board_front)).unwrap();
+    let wire_index = h.output().shapes.iter().position(|shape| matches!(&shape.shape, egui::Shape::LineSegment { stroke, .. } if stroke.width == 1. && stroke.color == pcbcraft_chrome::canvas_scheme::active().ratsnest.gamma_multiply(0.55))).unwrap();
+    let pad_index = h
+        .output()
+        .shapes
+        .iter()
+        .position(|shape| matches!(&shape.shape, egui::Shape::Path(path) if path.fill == pcbcraft_chrome::canvas_scheme::active().copper_front))
+        .unwrap();
     assert!(wire_index < pad_index);
 
     let canvas = h.get_by_label("PCB canvas").rect();
