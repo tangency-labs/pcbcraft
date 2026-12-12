@@ -4,13 +4,13 @@ use crate::{
     board_net_choice::ReferencePicker,
 };
 use egui::{Rect, Ui};
-use pcbcraft_chrome::{MenuItem, automation, controls, properties, shell, workspace};
+use pcbcraft_chrome::{MenuItem, automation, controls, properties, shell, units, workspace};
 use pcbcraft_engine::{
     Session,
     board::{
         fill::IslandComponent,
         reference_check::nets::{ManualReferenceNet, ReferenceNetBasis},
-        reference_check::{Coverage, Evidence, FindingKind, Job, Method, Report, ResultRow, Side, State as CoverageState},
+        reference_check::{Coverage, EdgeMargin, Evidence, FindingKind, Job, Method, Report, ResultRow, Side, State as CoverageState},
         view::{BoardTarget, BoardView},
         work::Source,
     },
@@ -76,6 +76,7 @@ enum Choice {
 struct Submission {
     selection: Selection,
     choice: Choice,
+    minimum_edge_margin_nm: Option<i64>,
 }
 
 impl Submission {
@@ -89,6 +90,9 @@ impl Submission {
                 params["references"] = json!({(side.as_str()): {"layer":layer,"net":net}});
             }
         }
+        if let Some(margin) = self.minimum_edge_margin_nm {
+            params["minimum_edge_margin_nm"] = json!(margin);
+        }
         params
     }
 
@@ -96,6 +100,7 @@ impl Submission {
     /// Source currentness separately protects the physical side against stack edits.
     fn matches(self, state: &State, selection: Option<Selection>) -> bool {
         Some(self.selection) == selection
+            && state.parsed_edge_margin().ok() == Some(self.minimum_edge_margin_nm)
             && match self.choice {
                 Choice::Profile(profile) => state.profile == Some(profile),
                 // Selecting a profile retires the manual choice, so a stale manual report or
@@ -131,6 +136,8 @@ pub(super) struct State {
     profile: Option<Uuid>,
     manual_layer: Option<Uuid>,
     manual_net: Option<ManualReferenceNet>,
+    edge_margin_text: String,
+    edge_margin_unit: units::Unit,
     owner: Option<(BoardTarget, u64)>,
     nets: Option<NetLabels>,
     net_picker: ReferencePicker,
@@ -152,6 +159,8 @@ impl Default for State {
             profile: None,
             manual_layer: None,
             manual_net: None,
+            edge_margin_text: String::new(),
+            edge_margin_unit: units::Unit::Mm,
             owner: None,
             nets: None,
             net_picker: ReferencePicker::default(),
@@ -316,8 +325,22 @@ impl State {
         self.net_picker.reset();
     }
 
+    /// Parse the optional request-local minimum edge margin text. Empty leaves it omitted.
+    fn parsed_edge_margin(&self) -> Result<Option<i64>, String> {
+        let text = self.edge_margin_text.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let value = units::parse_length(text, self.edge_margin_unit).map_err(|error| error.to_string())?;
+        if !(0..=pcbcraft_engine::schematic::MAX_CENTER_NM).contains(&value) {
+            return Err("Edge margin must be from 0 to the board coordinate range.".into());
+        }
+        Ok(Some(value))
+    }
+
     /// Present only saved profiles that address the selected signal layer, or explicit manual controls.
-    fn track_controls(&mut self, ui: &mut Ui, board: BoardView<'_>, selection: Selection) -> Option<Submission> {
+    fn track_controls(&mut self, ui: &mut Ui, board: BoardView<'_>, selection: Selection, unit: units::Unit) -> Option<Submission> {
+        self.edge_margin_unit = unit;
         let Selection::Track { layer, .. } = selection;
         let applicable = board.reference_intent().profiles().iter().filter(|profile| profile.signal(layer).is_some());
         if applicable.clone().next().is_some() || self.profile.is_some() {
@@ -335,7 +358,15 @@ impl State {
         } else {
             self.manual_controls(ui, board, layer)?
         };
-        Some(Submission { selection, choice })
+        properties::named_text(ui, "Min edge margin", &mut self.edge_margin_text, "reference_copper:minimum_edge_margin");
+        let minimum_edge_margin_nm = match self.parsed_edge_margin() {
+            Ok(value) => value,
+            Err(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+                return None;
+            }
+        };
+        Some(Submission { selection, choice, minimum_edge_margin_nm })
     }
 
     /// Derive the chosen layer's physical side from the copper stack, never from role or name.
@@ -364,7 +395,15 @@ impl State {
     }
 
     /// Draw disposable controls and return only a clicked location from a current typed report.
-    pub(super) fn show(&mut self, ui: &Ui, area: Rect, session: &Session, board: BoardView<'_>, selection: Option<Selection>) -> Option<Location> {
+    pub(super) fn show(
+        &mut self,
+        ui: &Ui,
+        area: Rect,
+        session: &Session,
+        board: BoardView<'_>,
+        selection: Option<Selection>,
+        unit: units::Unit,
+    ) -> Option<Location> {
         if !self.open {
             self.rect = Rect::NOTHING;
             return None;
@@ -386,7 +425,7 @@ impl State {
             |ui| {
                 properties::inspector_body(ui);
                 let ready = if let Some(selection) = selection {
-                    self.track_controls(ui, board, selection)
+                    self.track_controls(ui, board, selection, unit)
                 } else {
                     ui.label(shell::dim("Select one straight track in Layout."));
                     None
@@ -430,7 +469,7 @@ impl State {
                 }
                 egui::ScrollArea::vertical().max_height(280.).id_salt("reference_copper_findings").show(ui, |ui| {
                     for row in &report.references {
-                        show_reference(ui, board, row, &display_net, &mut focus);
+                        show_reference(ui, board, row, unit, &display_net, &mut focus);
                     }
                 });
             },
@@ -481,7 +520,14 @@ fn shared_zone_component(rows: &[ResultRow]) -> Option<bool> {
 
 /// Render one typed evidence row. A locator reveals only the range reported by the engine;
 /// multiple ranges for one foreign net keep separate labels and actionable handles.
-fn show_reference(ui: &mut Ui, board: BoardView<'_>, row: &ResultRow, display_net: &impl Fn(Uuid) -> String, focus: &mut Option<Location>) {
+fn show_reference(
+    ui: &mut Ui,
+    board: BoardView<'_>,
+    row: &ResultRow,
+    unit: units::Unit,
+    display_net: &impl Fn(Uuid) -> String,
+    focus: &mut Option<Location>,
+) {
     let layer = row.reference.layer;
     ui.label(format!(
         "{} · {}",
@@ -508,6 +554,21 @@ fn show_reference(ui: &mut Ui, board: BoardView<'_>, row: &ResultRow, display_ne
         (CoverageState::Incomplete, _) => "Coverage work limit reached; no verdict",
     };
     ui.label(label);
+    if let Some(edge_margin) = &geometry.edge_margin {
+        let summary = match edge_margin {
+            EdgeMargin::Pass { minimum_nm } => format!("Edge margin meets {} minimum.", units::label(*minimum_nm, unit)),
+            EdgeMargin::BelowMinimum { minimum_nm, measured_nm, .. } => format!(
+                "Edge margin {} is below {} minimum.",
+                units::label(*measured_nm, unit),
+                units::label(*minimum_nm, unit)
+            ),
+            EdgeMargin::CoverageGap { minimum_nm } => {
+                format!("Edge margin ({}) not checked because coverage has a gap.", units::label(*minimum_nm, unit))
+            }
+            EdgeMargin::Incomplete { reason, .. } | EdgeMargin::Unavailable { reason, .. } => reason.clone(),
+        };
+        ui.label(summary);
+    }
     ui.label(shell::dim(match geometry.method {
         Method::ProjectedTrackCapsuleNoAuthoredZones => "No zones authored on this layer; no fill consulted",
         Method::ProjectedTrackCapsuleZoneFill => "Uses current retained zone fill",
@@ -529,6 +590,10 @@ fn show_reference(ui: &mut Ui, board: BoardView<'_>, row: &ResultRow, display_ne
                 let label = if *total == 1 { format!("Reveal {name} zone") } else { format!("Reveal {name} zone · range {position} of {total}") };
                 (label, Some(*zone))
             }
+            FindingKind::InsufficientEdgeMargin { measured_nm, minimum_nm, .. } => (
+                format!("Show edge-margin site ({} < {})", units::label(*measured_nm, unit), units::label(*minimum_nm, unit)),
+                None,
+            ),
         };
         let handle = format!("reference_copper:locate:{layer}:{index}");
         if controls::named_button(ui, true, label, handle).clicked() {

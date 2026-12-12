@@ -45,7 +45,7 @@ fn two_tracks() -> (Harness<'static, crate::PcbApp>, BoardTarget, [Selection; 2]
     card.manual_net = ManualReferenceNet::choose(app.session.project().unwrap().board_view(target).unwrap(), net);
     assert!(card.manual_net.is_some());
     h.run();
-    let submitted = Submission { selection: selections[0], choice: Choice::Manual { layer, net, side: Side::Above } };
+    let submitted = Submission { selection: selections[0], choice: Choice::Manual { layer, net, side: Side::Above }, minimum_edge_margin_nm: None };
     (h, target, selections, submitted)
 }
 
@@ -324,10 +324,11 @@ fn wrong_net_ranges_keep_exact_locator_and_zone_identity() {
                 findings: bounds.map(|bounds_nm| Finding { kind: FindingKind::WrongNet { net: zone.net, zone: zone.id }, bounds_nm }).to_vec(),
                 matching: vec![],
                 evidence_truncated: false,
+                edge_margin: None,
             },
         },
     };
-    let mut row_h = Harness::new_ui_state(|ui, focus| show_reference(ui, board, &row, &|_| "GND".into(), focus), None);
+    let mut row_h = Harness::new_ui_state(|ui, focus| show_reference(ui, board, &row, units::Unit::Mm, &|_| "GND".into(), focus), None);
     row_h.run();
     row_h.get_by_label("Reveal GND zone · range 2 of 2").click();
     row_h.run();
@@ -348,6 +349,7 @@ fn reference_component_summary_requires_complete_comparable_witnesses() {
                 findings: vec![],
                 matching: vec![MatchingComponent { zone: Uuid::from_u128(layer + 3), component, bounds_nm: [0., 0., 1., 1.] }],
                 evidence_truncated: false,
+                edge_margin: None,
             },
         },
     };
@@ -366,4 +368,49 @@ fn reference_component_summary_requires_complete_comparable_witnesses() {
     rows[1] = below(IslandComponent::Copper(1));
     rows[1].evidence = Evidence::Pending { reason: "fill pending".into() };
     assert_eq!(shared_zone_component(&rows), None);
+}
+
+/// Edge-margin findings render their measured/minimum summary and expose a clickable locator.
+#[test]
+fn edge_margin_finding_renders_summary_and_locator() {
+    let h = crate::tests::fill_harness();
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    let layer = board.zones()[0].layers[0];
+    let bounds = [2_600_000., 5_875_000., 2_850_000., 6_225_000.];
+    let row = ResultRow {
+        side: Side::Below,
+        reference: ReferenceTarget { layer, net: Uuid::from_u128(1) },
+        evidence: Evidence::Evaluated {
+            geometry: Coverage {
+                method: Method::ProjectedTrackCapsuleZoneFill,
+                state: CoverageState::Covered,
+                projected_bounds_nm: [2_600_000., 5_875_000., 18_400_000., 6_125_000.],
+                findings: vec![Finding {
+                    kind: FindingKind::InsufficientEdgeMargin {
+                        measured_nm: 100_000,
+                        minimum_nm: 200_000,
+                        centerline_offset_nm: 0,
+                        centerline_point: Point { x_nm: 2_725_000, y_nm: 6_000_000 },
+                        boundary_point: Point { x_nm: 2_725_000, y_nm: 6_225_000 },
+                    },
+                    bounds_nm: bounds,
+                }],
+                matching: vec![],
+                evidence_truncated: false,
+                edge_margin: Some(EdgeMargin::BelowMinimum {
+                    minimum_nm: 200_000,
+                    measured_nm: 100_000,
+                    centerline_offset_nm: 0,
+                    centerline_point: Point { x_nm: 2_725_000, y_nm: 6_000_000 },
+                    boundary_point: Point { x_nm: 2_725_000, y_nm: 6_225_000 },
+                }),
+            },
+        },
+    };
+    let mut row_h = Harness::new_ui_state(|ui, focus| show_reference(ui, board, &row, units::Unit::Mm, &|_| "GND".into(), focus), None);
+    row_h.run();
+    row_h.get_by_label("Edge margin 0.1 mm is below 0.2 mm minimum.");
+    row_h.get_by_label("Show edge-margin site (0.1 mm < 0.2 mm)").click();
+    row_h.run();
+    assert_eq!(*row_h.state(), Some(Location { bounds_nm: bounds, layer, zone: None, marker: Marker::Finding }));
 }

@@ -13,6 +13,7 @@ use std::sync::{Arc, OnceLock};
 use crate::{ErrorCode, GeometryError, Result, guard::guard};
 
 mod arrangement;
+mod boundary_distance;
 mod bounds;
 mod bulge;
 mod clearance;
@@ -22,6 +23,8 @@ mod land;
 mod material_offset;
 mod overlay;
 mod stroke;
+
+pub use boundary_distance::{SegmentBoundaryDistance, SegmentBoundaryWitness};
 
 /// Kernel loop/offset tolerance in nanometres. This is not a clearance allowance: consumers
 /// must account for approximation and rounding at their own output/contact boundary.

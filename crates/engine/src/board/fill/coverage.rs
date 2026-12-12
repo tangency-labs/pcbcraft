@@ -2,8 +2,11 @@
 //! This does not predict electrical return quality.
 
 use super::{Fill, IslandComponent, cuts};
-use crate::board::{geometry::Contour, track::Track};
-use pcbcraft_geometry::planar::{Operation, Regions};
+use crate::{
+    board::{geometry::Contour, track::Track},
+    schematic::Point,
+};
+use pcbcraft_geometry::planar::{Operation, Regions, SegmentBoundaryDistance};
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
@@ -12,6 +15,8 @@ use uuid::Uuid;
 const MAX_SCANNED_ISLANDS: usize = 4_096;
 const MAX_PROOF_BOOLEANS: usize = 96;
 const MAX_EVIDENCE_BOOLEANS: usize = 32;
+const MAX_EDGE_MARGIN_ISLANDS: usize = 32;
+const MAX_EDGE_MARGIN_BOUNDARY_EDGES: usize = 16_384;
 const MAX_FINDINGS: usize = 64;
 const MAX_COMPONENTS: usize = 32;
 
@@ -37,7 +42,7 @@ pub enum State {
     Incomplete,
 }
 
-/// Why a portion of the projection lacks proven matching material.
+/// Why a portion of the projection lacks proven matching material or sufficient edge margin.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FindingKind {
@@ -47,6 +52,38 @@ pub enum FindingKind {
     WrongNet { net: Uuid, zone: Uuid },
     /// Deficit with no retained zone-fill material. Other conductors are not evaluated here.
     NoZoneFill,
+    /// Track edge (including round end caps) is closer than the requested minimum to the
+    /// nearest outer or void boundary of the united expected-net zone fill.
+    InsufficientEdgeMargin {
+        measured_nm: i64,
+        minimum_nm: i64,
+        centerline_offset_nm: i64,
+        centerline_point: Point,
+        boundary_point: Point,
+    },
+}
+
+/// Result of an optional request-local minimum edge-margin check against united expected-net fill.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum EdgeMargin {
+    /// The track edge stays at least `minimum_nm` inside the united expected-net copper boundary.
+    Pass { minimum_nm: i64 },
+    /// The track edge is strictly closer than `minimum_nm` to an outer or void boundary;
+    /// a matching `insufficient_edge_margin` finding carries the witness bounds.
+    BelowMinimum {
+        minimum_nm: i64,
+        measured_nm: i64,
+        centerline_offset_nm: i64,
+        centerline_point: Point,
+        boundary_point: Point,
+    },
+    /// Coverage had a deficit, so edge margin is not reported as passing.
+    CoverageGap { minimum_nm: i64 },
+    /// A work bound prevented completing the edge-margin measurement; coverage remains valid.
+    Incomplete { minimum_nm: i64, reason: String },
+    /// A geometry refusal prevented completing the edge-margin measurement; coverage remains valid.
+    Unavailable { minimum_nm: i64, reason: String },
 }
 
 /// One connected piece of the relevant analytic difference or intersection.
@@ -78,6 +115,9 @@ pub struct Coverage {
     pub matching: Vec<MatchingComponent>,
     /// Advisory work or presentation limits omitted witnesses or components; the state describes proof completion.
     pub evidence_truncated: bool,
+    /// Present only when the request supplied `minimum_edge_margin_nm`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edge_margin: Option<EdgeMargin>,
 }
 
 /// Inspect the full straight-track capsule on a known reference layer. The caller must supply
@@ -91,9 +131,10 @@ pub(in crate::board) fn analyze_cancellable(
     track: &Track,
     reference_layer: Uuid,
     expected_net: Uuid,
+    minimum_edge_margin_nm: Option<i64>,
     canceled: Option<&AtomicBool>,
 ) -> Result<Coverage, String> {
-    analyze_islands(on_layer(fill, reference_layer), track, expected_net, canceled)
+    analyze_islands(on_layer(fill, reference_layer), track, expected_net, minimum_edge_margin_nm, canceled)
 }
 
 /// A retained native fill island with its original whole-fill graph coordinates.
@@ -128,6 +169,7 @@ fn analyze_islands<'a>(
     islands: impl Iterator<Item = ZoneIsland<'a>> + Clone,
     track: &Track,
     expected_net: Uuid,
+    minimum_edge_margin_nm: Option<i64>,
     canceled: Option<&AtomicBool>,
 ) -> Result<Coverage, String> {
     let mut budget = Budget::new(MAX_PROOF_BOOLEANS, canceled);
@@ -136,6 +178,12 @@ fn analyze_islands<'a>(
         Ok(proof) => proof,
         Err(Stop::WorkLimit) => {
             budget.sample().map_err(Stop::message)?;
+            if let Some(minimum_nm) = minimum_edge_margin_nm {
+                report.edge_margin = Some(EdgeMargin::Incomplete {
+                    minimum_nm,
+                    reason: "Coverage proof reached its work limit before edge margin could be checked.".into(),
+                });
+            }
             return Ok(report);
         }
         Err(error) => return Err(error.message()),
@@ -145,10 +193,17 @@ fn analyze_islands<'a>(
     let matching = matching_evidence(islands.clone(), expected_net, &projected, witnesses, &mut report, canceled);
     report.evidence_truncated |= advisory_truncated(matching)?;
     if !missing.is_empty() && report.findings.len() < MAX_FINDINGS {
-        let attribution = deficit_evidence(islands, expected_net, &missing, &mut report, canceled);
+        let attribution = deficit_evidence(islands.clone(), expected_net, &missing, &mut report, canceled);
         report.evidence_truncated |= advisory_truncated(attribution)?;
     } else if !missing.is_empty() {
         report.evidence_truncated = true;
+    }
+    if let Some(minimum_nm) = minimum_edge_margin_nm {
+        report.edge_margin = Some(if !missing.is_empty() {
+            EdgeMargin::CoverageGap { minimum_nm }
+        } else {
+            edge_margin_evidence(islands, expected_net, track, minimum_nm, &mut report, canceled)?
+        });
     }
     budget.sample().map_err(Stop::message)?;
     Ok(report)
@@ -156,11 +211,14 @@ fn analyze_islands<'a>(
 
 /// Classify the full projection as lacking zone fill. Only call this after the addressed
 /// snapshot proves there are no authored zones on the selected layer, not after a failed pour.
-pub(crate) fn analyze_no_authored_zones(track: &Track, canceled: &AtomicBool) -> Result<Coverage, String> {
+pub(crate) fn analyze_no_authored_zones(track: &Track, minimum_edge_margin_nm: Option<i64>, canceled: &AtomicBool) -> Result<Coverage, String> {
     let budget = Budget::new(0, Some(canceled));
     let (projected, mut report) = project(track, &budget, Method::ProjectedTrackCapsuleNoAuthoredZones)?;
     for kind in [FindingKind::MissingExpected, FindingKind::NoZoneFill] {
         append_findings(&mut report, &budget, kind, &projected).map_err(Stop::message)?;
+    }
+    if let Some(minimum_nm) = minimum_edge_margin_nm {
+        report.edge_margin = Some(EdgeMargin::CoverageGap { minimum_nm });
     }
     budget.sample().map_err(Stop::message)?;
     report.state = State::Uncovered;
@@ -176,7 +234,15 @@ fn project(track: &Track, budget: &Budget<'_>, method: Method) -> Result<(Region
     let projected_bounds_nm = bounds(&projected).map_err(Stop::message)?;
     Ok((
         projected,
-        Coverage { method, state: State::Incomplete, projected_bounds_nm, findings: Vec::new(), matching: Vec::new(), evidence_truncated: false },
+        Coverage {
+            method,
+            state: State::Incomplete,
+            projected_bounds_nm,
+            findings: Vec::new(),
+            matching: Vec::new(),
+            evidence_truncated: false,
+            edge_margin: None,
+        },
     ))
 }
 
@@ -378,6 +444,109 @@ fn deficit_evidence<'a>(
         }
     }
     append_findings(report, &budget, FindingKind::NoZoneFill, &voids)
+}
+
+/// Measure the shortest distance from the track edge (including round end caps) to the
+/// nearest outer or void boundary of united expected-net zone fill. Same-net internal seams
+/// vanish in the union. Work-limit or geometry refusals stay local to `edge_margin` so the
+/// proved coverage state is preserved; cancellation still aborts the row.
+fn edge_margin_evidence<'a>(
+    islands: impl Iterator<Item = ZoneIsland<'a>>,
+    net: Uuid,
+    track: &Track,
+    minimum_nm: i64,
+    report: &mut Coverage,
+    canceled: Option<&AtomicBool>,
+) -> Result<EdgeMargin, String> {
+    let mut budget = Budget::new(0, canceled);
+    budget.sample().map_err(Stop::message)?;
+    if minimum_nm == 0 {
+        return Ok(EdgeMargin::Pass { minimum_nm });
+    }
+    let [x0, y0, x1, y1] = report.projected_bounds_nm;
+    let margin = minimum_nm as f64;
+    let search = [x0 - margin, y0 - margin, x1 + margin, y1 + margin];
+    let mut regions = Vec::new();
+    let mut union_overflow = false;
+    for island in islands {
+        match budget.scan(island.net == net) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(Stop::WorkLimit) => {
+                return Ok(EdgeMargin::Incomplete { minimum_nm, reason: "Reference edge margin exceeded the island scan limit.".into() });
+            }
+            Err(error) => return Err(error.message()),
+        }
+        let envelope = match island.candidate(search) {
+            Ok(Some(envelope)) => envelope,
+            Ok(None) => continue,
+            Err(error) => return Err(error.message()),
+        };
+        if encloses(envelope, search) {
+            budget.sample().map_err(Stop::message)?;
+            match island.region.covers_box(search) {
+                Ok(true) => return Ok(EdgeMargin::Pass { minimum_nm }),
+                Ok(false) => {}
+                Err(error) => return Ok(EdgeMargin::Unavailable { minimum_nm, reason: error.to_string() }),
+            }
+        }
+        if regions.len() < MAX_EDGE_MARGIN_ISLANDS {
+            regions.push(island.region);
+        } else {
+            union_overflow = true;
+        }
+    }
+    if union_overflow {
+        return Ok(EdgeMargin::Incomplete { minimum_nm, reason: "Reference edge margin exceeded the local island union limit.".into() });
+    }
+    budget.sample().map_err(Stop::message)?;
+    let united;
+    let copper = match regions.as_slice() {
+        [] => return Ok(EdgeMargin::Unavailable { minimum_nm, reason: "No reference copper boundary is available.".into() }),
+        [single] => *single,
+        many => {
+            let owned: Vec<_> = many.iter().map(|region| (*region).clone()).collect();
+            united = match Regions::union_all(&owned) {
+                Ok(material) => material,
+                Err(error) => return Ok(EdgeMargin::Unavailable { minimum_nm, reason: error.to_string() }),
+            };
+            &united
+        }
+    };
+    budget.sample().map_err(Stop::message)?;
+    let start = [track.start.x_nm, track.start.y_nm];
+    let end = [track.end.x_nm, track.end.y_nm];
+    let witness = match copper.boundary_distance_to_segment_nm(start, end, MAX_EDGE_MARGIN_BOUNDARY_EDGES) {
+        Ok(SegmentBoundaryDistance::Measured(witness)) => witness,
+        Ok(SegmentBoundaryDistance::Empty) => {
+            return Ok(EdgeMargin::Unavailable { minimum_nm, reason: "No reference copper boundary is available.".into() });
+        }
+        Ok(SegmentBoundaryDistance::ExceededEdgeLimit) => {
+            return Ok(EdgeMargin::Incomplete { minimum_nm, reason: "Reference edge margin exceeded the boundary edge scan limit.".into() });
+        }
+        Err(error) => return Ok(EdgeMargin::Unavailable { minimum_nm, reason: error.to_string() }),
+    };
+    budget.sample().map_err(Stop::message)?;
+    let radius_nm = track.width_nm as f64 / 2.;
+    let measured_nm = (witness.distance_nm - radius_nm).max(0.).round() as i64;
+    if measured_nm >= minimum_nm {
+        return Ok(EdgeMargin::Pass { minimum_nm });
+    }
+    let centerline_offset_nm = witness.offset_nm.round() as i64;
+    let centerline_point = Point { x_nm: witness.segment_point_nm[0].round() as i64, y_nm: witness.segment_point_nm[1].round() as i64 };
+    let boundary_point = Point { x_nm: witness.boundary_point_nm[0].round() as i64, y_nm: witness.boundary_point_nm[1].round() as i64 };
+    let [sx, sy] = witness.segment_point_nm;
+    let [bx, by] = witness.boundary_point_nm;
+    let bounds_nm = [(sx - radius_nm).min(bx), (sy - radius_nm).min(by), (sx + radius_nm).max(bx), (sy + radius_nm).max(by)];
+    if report.findings.len() < MAX_FINDINGS {
+        report.findings.push(Finding {
+            kind: FindingKind::InsufficientEdgeMargin { measured_nm, minimum_nm, centerline_offset_nm, centerline_point, boundary_point },
+            bounds_nm,
+        });
+    } else {
+        report.evidence_truncated = true;
+    }
+    Ok(EdgeMargin::BelowMinimum { minimum_nm, measured_nm, centerline_offset_nm, centerline_point, boundary_point })
 }
 
 /// Only advisory exhaustion preserves the proved verdict; cancellation and checked failures
