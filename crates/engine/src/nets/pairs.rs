@@ -125,6 +125,47 @@ fn valid_text(text: &str) -> bool {
     !text.is_empty() && text.trim() == text && text.chars().count() <= MAX_PAIR_NAME_CHARS && !text.chars().any(char::is_control)
 }
 
+/// JSON Schema counts Unicode code points like `chars()`. List Unicode White_Space
+/// explicitly because a validator's `\s` need not agree with Rust's `trim`.
+pub(crate) fn name_schema() -> serde_json::Value {
+    const EDGE: &str = "\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000";
+    serde_json::json!({"type":"string","minLength":1,"maxLength":MAX_PAIR_NAME_CHARS,
+        "not":{"pattern":format!("[\\u0000-\\u001f\\u007f-\\u009f]|^[{EDGE}]|[{EDGE}]$")}})
+}
+
+/// Validate one stored pair at a time, keeping the canonical order and member claims
+/// across batches. The caller supplies the identities of the unmodified net rows.
+#[derive(Default)]
+pub(super) struct PairValidation {
+    members: BTreeSet<Uuid>,
+    previous: Option<Uuid>,
+}
+
+impl PairValidation {
+    /// Reject one malformed or conflicting relationship without traversing other rows.
+    pub(super) fn row(&mut self, pair: &Pair, contains_net: impl Fn(Uuid) -> bool) -> Result<(), String> {
+        if pair.id.is_nil() || self.previous.is_some_and(|id| id >= pair.id) || contains_net(pair.id) {
+            return Err("Pairs require unique non-nil UUIDs in canonical order, distinct from net identities.".into());
+        }
+        if pair.positive == pair.negative || !contains_net(pair.positive) || !contains_net(pair.negative) {
+            return Err("Pair members must be distinct persistent nets in the owning registry.".into());
+        }
+        if !self.members.insert(pair.positive) || !self.members.insert(pair.negative) {
+            return Err("A net may belong to at most one differential pair.".into());
+        }
+        if !valid_text(&pair.name) {
+            return Err("Pair names must be trimmed, nonempty, control-free and at most 200 characters.".into());
+        }
+        if let PairState::NeedsReview { reason } = &pair.state
+            && !valid_text(reason)
+        {
+            return Err("Pair review reasons must be trimmed, nonempty, control-free and at most 200 characters.".into());
+        }
+        self.previous = Some(pair.id);
+        Ok(())
+    }
+}
+
 impl Registry {
     /// Reserve both net and pair identities against UUID collisions, independently of capacity.
     pub(super) fn reserved_ids(&self) -> BTreeSet<Uuid> {
@@ -146,27 +187,9 @@ impl Registry {
             return Err("Differential pair count exceeds its limit.".into());
         }
         let nets: BTreeSet<_> = self.records.iter().map(|record| record.id).collect();
-        let mut members = BTreeSet::new();
-        let mut previous = None;
+        let mut validation = PairValidation::default();
         for pair in self.pairs.iter() {
-            if pair.id.is_nil() || previous.is_some_and(|id| id >= pair.id) || nets.contains(&pair.id) {
-                return Err("Pairs require unique non-nil UUIDs in canonical order, distinct from net identities.".into());
-            }
-            if pair.positive == pair.negative || !nets.contains(&pair.positive) || !nets.contains(&pair.negative) {
-                return Err("Pair members must be distinct persistent nets in the owning registry.".into());
-            }
-            if !members.insert(pair.positive) || !members.insert(pair.negative) {
-                return Err("A net may belong to at most one differential pair.".into());
-            }
-            if !valid_text(&pair.name) {
-                return Err("Pair names must be trimmed, nonempty, control-free and at most 200 characters.".into());
-            }
-            if let PairState::NeedsReview { reason } = &pair.state
-                && !valid_text(reason)
-            {
-                return Err("Pair review reasons must be trimmed, nonempty, control-free and at most 200 characters.".into());
-            }
-            previous = Some(pair.id);
+            validation.row(pair, |id| nets.contains(&id))?;
         }
         Ok(())
     }

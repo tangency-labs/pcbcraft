@@ -252,8 +252,46 @@ the initial development build took about 5.9 seconds. This isolates headless fil
 calculation and does not qualify physical presentation, large-board throughput,
 retained-topology memory growth or a vendor comparison.
 
+The [#873 measurements](../../tools/performance/baselines/issue873/README.md)
+compare a zone crossed by a 32 × 32 and a 33 × 33 track grid, built by the
+`zone_fill_grid_fixture` example, with 12 `ci`-profile calculation samples per
+build. The fill past 1,024 result loops fell from a 53.7 s median to 565 ms, with
+matching islands and areas. The via and segment limits named in the issue
+remain unmeasured.
+
 The [#248 measurements](../../tools/performance/baselines/issue248/README.md) record
 matched native replay of four track-only shove cases and three candidate samples
 for each new operation. The via moved with both layer contacts and the connected
 drag pushed a rail. Changed-copper clearance, Undo/Redo and native reopen passed.
 Browser, rendering and physical pointer-to-visible latency remain unmeasured.
+
+## Reference relation islands (#80)
+
+No matched CPU replay is recorded for the relation island gate of copper edits.
+None of the saved fixtures in `tools/performance/fixtures/` carries a `relations`
+record, so on every saved artifact the gate is false for both revisions and a
+replay measures only the path without relations. A board that carries relations
+cannot serve as a matched baseline against `main` either: its reader has no
+`relations` field and refuses the unknown field, so the before build cannot load
+the input that the after build measures. This applies to the lost-only case
+(every relation names a removed footprint) and to boards with a placed named
+footprint.
+
+The parent of the gate change, `9be50fa1`, already reads relations and gates the
+contact walk on `relations.is_some()`, so it is the one baseline that could
+isolate this gate. That comparison is not available with the present harness:
+no `board_perf` recipe at either revision adds a relation, and none of its
+commands deletes a track. Measuring it needs a relation-carrying recipe and a
+remote track deletion workload, built at both revisions and run on the same
+saved artifact.
+
+The engine tests count the work instead of timing it.
+`a_net_locality_lost_only_relation_skips_the_contact_walk` requires a remote
+track deletion on a lost-only board to do no final pad work and publish once,
+and requires the walk when the named footprint is still placed.
+`a_net_locality_scale_65k_copper_edit_bench` requires the editor-thread commit to
+rebuild no islands, with and without a relation. Its ignored
+`a_net_locality_scale_65k_copper_edit_timing` variant is a candidate-only release
+timing, not a before/after comparison. Wall-clock cost of the relation contact
+walk on a relation-carrying board remains **unmeasured** until that recipe and
+workload exist.
