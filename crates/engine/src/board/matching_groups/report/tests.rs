@@ -180,6 +180,40 @@ fn routed_group_within_tolerance_passes() {
     assert!(first["net_name"].is_string());
 }
 
+/// While zones are unpoured, members are judged by zone outlines from the same single board
+/// preparation: the net whose trace its own zone's outline covers is `ambiguous`, the other
+/// net is still `measured`, and the geometry is prepared once for both.
+#[test]
+fn unfilled_zone_outlines_share_one_preparation() {
+    let (mut session, nets) = two_nets();
+    route(&mut session, &nets[0], 3_000_000);
+    let length = route(&mut session, &nets[1], 3_000_000);
+    let [a, b] = nets[0].ends;
+    let (x, y) = ((a.x_nm + b.x_nm) / 2, a.y_nm.min(b.y_nm) - 3_000_000);
+    let layer = copper_layers(&session)[0];
+    session
+        .apply(
+            crate::board::zones::ADD_ZONE,
+            &json!({"layer":layer,"net":nets[0].net,"points":[
+                {"x_nm":x - 1_000_000,"y_nm":y - 1_000_000},{"x_nm":x + 1_000_000,"y_nm":y - 1_000_000},
+                {"x_nm":x + 1_000_000,"y_nm":y + 1_000_000},{"x_nm":x - 1_000_000,"y_nm":y + 1_000_000}],
+                "expected_revision":session.revision()}),
+        )
+        .unwrap();
+    assert!(view(&session).completed_zone_fill().is_none(), "the zone is unpoured");
+    create(&mut session, &[nets[0].net, nets[1].net], None, json!({"kind":"absolute","length_nm":1_000_000}));
+
+    let prepared = || crate::board::power::voltage_drop::graph::PREPARED.with(std::cell::Cell::get);
+    let start = prepared();
+    let reply = session.execute(REPORT, &json!({})).unwrap();
+    assert_eq!(prepared() - start, 1, "outline contacts reuse the request's prepared geometry");
+    let evaluated = &reply["matching_group_report"]["groups"][0];
+    let (covered, clear) = (row(evaluated, nets[0].net), row(evaluated, nets[1].net));
+    assert_eq!(covered["status"], "ambiguous", "{covered:#}");
+    assert!(covered["reasons"][0].as_str().unwrap().contains("same-net zone"), "{covered:#}");
+    assert_eq!((clear["status"].as_str(), clear["length_nm"].as_i64()), (Some("measured"), Some(length)), "{clear:#}");
+}
+
 /// A member further from the reference than the tolerance fails the group with its signed
 /// deviation; the reference itself is within at zero.
 #[test]
