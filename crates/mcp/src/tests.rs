@@ -4517,6 +4517,24 @@ fn headless_driving_relation_value_moves_the_footprint() {
     assert_eq!(x(&mut server), before + measured.signum() * 500_000);
 }
 
+/// Headless MCP adds a driving dimension in one command, as the GUI Dimension tool does; the
+/// reply says the dimension is driving.
+#[test]
+fn headless_add_relation_can_ask_for_a_driving_dimension() {
+    let (snapshot, footprint) = relation_fixture();
+    let mut server = Server::new(Box::new(Headless::with_project(snapshot)));
+    let features = lean_relation_result(&mut server, "pcb.feature_catalog", json!({"fp":footprint}));
+    let origin = &features["features"].as_array().unwrap().iter().find(|item| item["reference"]["tag"] == "fp.origin").unwrap()["reference"];
+    let added = lean_relation_result(
+        &mut server,
+        "pcb.add_relation",
+        json!({"relation":{"kind":"horizontal","refs":[{"tag":"board.origin"},origin]},"driving":true,
+        "expected_revision":features["revision"]}),
+    );
+    assert_eq!(added["driving"], true);
+    assert_eq!(lean_relation_result(&mut server, "pcb.relations", json!({}))["relations"][0]["status"], "driving");
+}
+
 /// Lean dispatch still requires exactly the disclosed loss and a current one-use capability;
 /// only the successful apply returns the captured Cut payload.
 #[test]

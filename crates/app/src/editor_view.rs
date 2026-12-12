@@ -415,6 +415,8 @@ pub(super) struct BoardState {
     pub(super) voltage_drop: crate::board_voltage_drop::Card,
     /// The view-only ruler and whether its tool is armed.
     pub(super) measure: crate::board_measure::Measure,
+    /// The Dimension tool, its Driving choice and a refused driving add offered as a reference.
+    pub(super) dimension: crate::board_dimension::Dimension,
     pub(super) draft: Option<crate::board_canvas::Draft>,
     pub(super) reference_drag: Option<crate::board_canvas::ReferenceDrag>,
     pub(super) reference: crate::board_reference::State,
@@ -1215,6 +1217,7 @@ impl EditorView {
         self.board.zones.cancel();
         self.board.tracks.cancel();
         self.board.measure.cancel();
+        self.board.dimension.cancel();
         self.board.draft = None;
         self.board.reference_drag = None;
         self.board.placement = None;

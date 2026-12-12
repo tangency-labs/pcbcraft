@@ -171,7 +171,28 @@ impl PcbApp {
                 menu_check: None,
             },
         ];
-        match workspace::ribbon_group(ui, "Place", &place) {
+        // Menu-only rows keep the Layout row's width, so no other group folds.
+        let dimension = [
+            RibbonTool {
+                icon: ToolIcon::Measure,
+                label: "Dimension",
+                description: "Add a dimension between two features",
+                shortcut: "",
+                enabled: enabled && !editing,
+                active: self.views.active.board.dimension.tool,
+                menu_check: None,
+            },
+            RibbonTool {
+                icon: ToolIcon::Move,
+                label: "Driving",
+                description: "Add dimensions as driving",
+                shortcut: "",
+                enabled,
+                active: self.views.active.board.dimension.driving,
+                menu_check: Some(pcbcraft_chrome::menu::CheckKind::Toggle),
+            },
+        ];
+        match workspace::ribbon_group_with_menu(ui, "Place", &place, &dimension) {
             Some(0) => {
                 let component = self.session.project().and_then(|p| p.board_target().and_then(|target| p.board_view(target))).and_then(|board| {
                     board.footprints().find(|f| !f.component.is_empty() && self.views.active.board.selection.contains(&f.id)).map(|f| f.component)
@@ -179,6 +200,8 @@ impl PcbApp {
                 self.begin_footprint_assignment(component);
             }
             Some(1) => self.begin_zone(),
+            Some(2) => self.start_dimension(),
+            Some(3) => self.views.active.board.dimension.driving ^= true,
             _ => {}
         }
         workspace::ribbon_separator(ui);
@@ -588,6 +611,7 @@ impl PcbApp {
             let layer = self.views.active.board.active_layer.clone();
             self.views.active.board.tracks.cancel();
             self.views.active.board.measure.cancel();
+            self.views.active.board.dimension.cancel();
             self.views.active.board.drawing.start(tool, layer);
         }
         let chamfer_target = self
@@ -610,6 +634,7 @@ impl PcbApp {
         {
             self.views.active.board.tracks.cancel();
             self.views.active.board.measure.cancel();
+            self.views.active.board.dimension.cancel();
             self.views.active.board.drawing.cancel();
             self.views.active.board.drawing.select(Some(drawing.id.to_string()));
             self.begin_outline_corners(crate::board_outline_corners::OpenRequest { source, drawing: drawing.id, corners: None });
@@ -937,7 +962,49 @@ impl PcbApp {
         self.views.active.board.drawing.cancel();
         self.views.active.board.zones.cancel();
         self.views.active.board.measure.cancel();
+        self.views.active.board.dimension.cancel();
         self.views.active.board.tracks.start_via();
+    }
+
+    /// Arm Place › Dimension in the focused board view, dropping other tools as Measure does.
+    pub(super) fn start_dimension(&mut self) {
+        if self.views.active.workspace != Workspace::Board || self.views.active.board.editing_footprint() {
+            return;
+        }
+        self.views.active.cancel_gesture();
+        self.views.active.board.dimension.start();
+    }
+
+    /// Resolve a Dimension tool click to the nearest feature of the engine's catalog; the second
+    /// pick adds the dimension through `pcb.add_relation`. A driving add refused because the axis
+    /// is already set is kept for the status bar's Add as reference.
+    fn dimension_click(&mut self, click: crate::board_dimension::Click) {
+        let Some(target) = self.views.active.board.target else { return };
+        self.views.active.board.dimension.refused = None;
+        let mut catalog = |fp: Option<&str>| {
+            let mut params = serde_json::json!({"board":target.board});
+            if let Some(fp) = fp {
+                params["fp"] = serde_json::json!(fp);
+            }
+            self.session.execute("pcb.feature_catalog", &params).unwrap_or_default()
+        };
+        let origin = catalog(None);
+        let part = click.footprint.as_deref().map(|fp| catalog(Some(fp))).unwrap_or_default();
+        let Some(pick) = crate::board_dimension::nearest(&click, &origin, &part) else {
+            self.message = Some("Click a feature of a part, or the board origin.".into());
+            return;
+        };
+        self.message = None;
+        let Some(mut params) = self.views.active.board.dimension.pick(pick) else { return };
+        params["board"] = serde_json::json!(target.board);
+        params["expected_revision"] = serde_json::json!(click.source.revision);
+        if let Some(pcbcraft_engine::CommandError::RelationRefused { reason: "axis_already_set", .. }) =
+            self.run_project_command("pcb.add_relation", &params, None)
+            && let Some(object) = params.as_object_mut()
+        {
+            object.remove("driving");
+            self.views.active.board.dimension.refused = self.message.clone().map(|message| (params, message));
+        }
     }
 
     /// Arm Inspect › Measure (Ctrl+Shift+M) in the focused board view, dropping other tools.
@@ -962,6 +1029,7 @@ impl PcbApp {
         self.views.active.board.drawing.cancel();
         self.views.active.board.zones.cancel();
         self.views.active.board.measure.cancel();
+        self.views.active.board.dimension.cancel();
         if let (Some(source), Some(target), Some(layer)) =
             (self.views.active.input(&self.session), self.views.active.board.target, self.views.active.board.active_layer.clone())
             && let Some(view) = self.session.project().and_then(|p| p.board_view(target))
@@ -995,6 +1063,7 @@ impl PcbApp {
         self.views.active.board.drawing.cancel();
         self.views.active.board.zones.cancel();
         self.views.active.board.measure.cancel();
+        self.views.active.board.dimension.cancel();
         self.views.active.board.tracks.follow_circle();
         if !self.views.active.board.tracks.radius.approaching() {
             self.views.active.board.router_settings_open = true;
@@ -1014,6 +1083,7 @@ impl PcbApp {
         board.drawing.cancel();
         board.zones.cancel();
         board.measure.cancel();
+        board.dimension.cancel();
         board.tracks.cancel();
         board.tracks.tool = false;
         board.tracks.radius.active = true;
@@ -1161,6 +1231,7 @@ impl PcbApp {
             || pick.drawing_edit.is_some()
             || pick.outline_corners.is_some()
             || pick.track_edit.is_some()
+            || pick.dimension.is_some()
             || pick.placement.is_some())
             && (enabled
                 || owner_enabled
@@ -1236,6 +1307,11 @@ impl PcbApp {
                 // Every canvas copper edit, including a contact-preserving `pcb.move_items`, is
                 // validated on the copper worker and published only if its source is still current.
                 self.prepare_canvas_copper(edit);
+            }
+            if let Some(click) = pick.dimension
+                && self.views.active.accepts(click.source, &self.session)
+            {
+                self.dimension_click(click);
             }
             if let Some(placement) = pick.placement
                 && self.views.active.accepts(placement.source, &self.session)
