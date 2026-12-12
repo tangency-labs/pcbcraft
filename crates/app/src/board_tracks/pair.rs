@@ -146,7 +146,10 @@ impl Target {
 #[derive(Clone, Debug)]
 struct Shown {
     params: Value,
+    /// Each member's whole path. Painting uses `sections`; tests compare these.
+    #[cfg_attr(not(test), allow(dead_code))]
     positive: Vec<Point>,
+    #[cfg_attr(not(test), allow(dead_code))]
     negative: Vec<Point>,
     /// Both members' `(layer, polyline)` sections, for painting each on its layer's colour.
     sections: Vec<(String, Vec<Point>)>,
