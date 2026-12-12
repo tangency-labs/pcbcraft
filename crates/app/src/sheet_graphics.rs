@@ -130,7 +130,8 @@ const FRAME_PIECES: usize = 8_192;
 /// the pieces near the window is charged first: a drawing whose bound fits is split into only
 /// those pieces, and one whose bound doesn't is drawn as its solid outline, charging nothing.
 /// Drawings are charged in sheet order, so the same view of the same sheet always patterns the
-/// same drawings and a frame never strokes more than [`FRAME_PIECES`].
+/// same drawings and a frame never strokes more than [`FRAME_PIECES`] dashes and dots; each
+/// solid drawing adds its one outline.
 fn canvas_pieces(graphic: &SheetGraphic, px_per_nm: f32, window: [Point; 2], budget: &mut usize) -> Vec<Vec<Point>> {
     if let Some(period) = graphic.pattern_period_nm()
         && period as f32 * px_per_nm >= MIN_PERIOD_PX
@@ -673,7 +674,7 @@ mod tests {
 
     /// Many overlapping patterned drawings across the whole view share one frame budget: at
     /// 2.1 screen points per dot period, 1,024 dotted lines spanning a 1,000-point canvas would
-    /// be about 480,000 pieces, but the frame strokes at most [`FRAME_PIECES`]. The first
+    /// be about 480,000 pieces, but the frame strokes at most [`FRAME_PIECES`] dots. The first
     /// drawings in sheet order keep their dots, at the PDF positions, and the rest are each one
     /// solid outline. A second frame of the same view draws exactly the same pieces.
     #[test]
@@ -700,7 +701,9 @@ mod tests {
         let first = frame();
         let total: usize = first.iter().map(Vec::len).sum();
         let patterned = first.iter().take_while(|pieces| pieces.len() > 1).count();
-        assert!(total <= FRAME_PIECES, "{total} pieces in one frame");
+        let dots: usize = first[..patterned].iter().map(Vec::len).sum();
+        assert!(dots <= FRAME_PIECES, "{dots} dots in one frame");
+        assert_eq!(total, dots + sheet.len() - patterned, "every other drawing adds one solid outline");
         assert!(patterned > 0 && patterned < sheet.len(), "{patterned} of {} drawings keep their dots", sheet.len());
         for (graphic, pieces) in sheet.iter().zip(&first) {
             if graphic.id as usize <= patterned {
