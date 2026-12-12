@@ -1746,22 +1746,12 @@ fn shape_bounds<'a>(shapes: impl Iterator<Item = &'a Shape>) -> Rect {
     })
 }
 
-/// Where an upright label sits on its anchor after the symbol turns. Half a turn swaps start
-/// and end so a label inside a body edge stays inside; a quarter turn centers it.
+/// Where an upright label sits on its anchor in the symbol's pose (see [`TextAlign::in_pose`]).
 fn text_anchor(align: TextAlign, turns: u8, mirrored: bool) -> Align2 {
-    let align = if mirrored {
-        match align {
-            TextAlign::Start => TextAlign::End,
-            TextAlign::End => TextAlign::Start,
-            TextAlign::Middle => TextAlign::Middle,
-        }
-    } else {
-        align
-    };
-    match (align, turns % 4) {
-        (TextAlign::Middle, _) | (_, 1 | 3) => Align2::CENTER_CENTER,
-        (TextAlign::Start, 0) | (TextAlign::End, 2) => Align2::LEFT_CENTER,
-        _ => Align2::RIGHT_CENTER,
+    match align.in_pose(turns, mirrored) {
+        TextAlign::Start => Align2::LEFT_CENTER,
+        TextAlign::Middle => Align2::CENTER_CENTER,
+        TextAlign::End => Align2::RIGHT_CENTER,
     }
 }
 

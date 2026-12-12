@@ -92,14 +92,55 @@ enum Kind {
     Field,
 }
 
+/// A straight piece of a drawn path, with round ends.
+#[derive(Clone, Copy)]
+struct Leg {
+    ends: [Point; 2],
+    /// Half the width of its ink; zero for wires and buses, which have no physical width.
+    half_nm: i64,
+}
+
+impl Leg {
+    /// Whether the inside of `area` meets the ink.
+    fn meets(&self, area: &Extent) -> bool {
+        let [a, b] = self.ends;
+        if crosses(area, a, b) {
+            return true;
+        }
+        // Otherwise the nearest points are an end of the leg and the box, or a corner of the box
+        // and the leg. Coordinates are wide enough for exact integer comparisons.
+        let half = i128::from(self.half_nm);
+        let outside = |at: i64, min: i64, max: i64| i128::from(at) - i128::from(at.clamp(min, max));
+        let near_box = |p: Point| {
+            let (x, y) = (outside(p.x_nm, area.min.x_nm, area.max.x_nm), outside(p.y_nm, area.min.y_nm, area.max.y_nm));
+            x * x + y * y < half * half
+        };
+        let (dx, dy) = (i128::from(b.x_nm) - i128::from(a.x_nm), i128::from(b.y_nm) - i128::from(a.y_nm));
+        let length = dx * dx + dy * dy;
+        let near_leg = |x: i64, y: i64| {
+            let (px, py) = (i128::from(x) - i128::from(a.x_nm), i128::from(y) - i128::from(a.y_nm));
+            let cross = dx * py - dy * px;
+            // A product too large to hold is far beyond any stroke.
+            (0..=length).contains(&(px * dx + py * dy)) && cross.checked_mul(cross).is_some_and(|square| square < half * half * length)
+        };
+        half > 0
+            && (near_box(a)
+                || near_box(b)
+                || near_leg(area.min.x_nm, area.min.y_nm)
+                || near_leg(area.max.x_nm, area.min.y_nm)
+                || near_leg(area.max.x_nm, area.max.y_nm)
+                || near_leg(area.min.x_nm, area.max.y_nm))
+    }
+}
+
 /// One thing drawn on the sheet that text must not cover.
 struct Obstacle {
     kind: Kind,
     /// The object's stable ID; a field or pin gives its symbol.
     id: Arc<str>,
     extent: Extent,
-    /// A straight leg of a wire, bus or drawing. Its box has no area, or covers more than the leg when slanted.
-    leg: Option<[Point; 2]>,
+    /// For a wire, bus or drawing, the leg whose ink counts instead of the whole box.
+    leg: Option<Leg>,
     /// The field ID, for field text.
     field: Option<Arc<str>>,
     /// Cleared once the field this was has moved.
@@ -110,7 +151,7 @@ impl Obstacle {
     /// Whether text filling `area` covers this. Touching edges do not count.
     fn covered_by(&self, area: &Extent) -> bool {
         match self.leg {
-            Some([a, b]) => crosses(area, a, b),
+            Some(leg) => leg.meets(area),
             None => area.overlaps(&self.extent),
         }
     }
@@ -160,7 +201,7 @@ impl Scene {
     /// Register one drawn object as a live obstacle. It is listed in every cell its box covers,
     /// or once in `large` when the box spans more than [`MAX_CELLS`], so a search of a cell must
     /// also test `large`. `leg` and `field` are as in [`Obstacle`].
-    fn add(&mut self, kind: Kind, id: &Arc<str>, extent: Extent, leg: Option<[Point; 2]>, field: Option<&str>) {
+    fn add(&mut self, kind: Kind, id: &Arc<str>, extent: Extent, leg: Option<Leg>, field: Option<&str>) {
         let index = self.obstacles.len();
         match cells(&extent) {
             Some(cells) => cells.for_each(|cell| self.cells.entry(cell).or_default().push(index)),
@@ -169,12 +210,16 @@ impl Scene {
         self.obstacles.push(Obstacle { kind, id: id.clone(), extent, leg, field: field.map(Into::into), live: true });
     }
 
-    /// Add each straight leg of a drawn path.
-    fn add_path(&mut self, kind: Kind, id: &str, path: &[Point]) {
+    /// Add each straight leg of a path drawn `width_nm` wide.
+    fn add_path(&mut self, kind: Kind, id: &str, path: &[Point], width_nm: i64) {
         let id = id.into();
+        // Rounded up, so an odd width never measures narrower than it is drawn.
+        let half_nm = width_nm / 2 + width_nm % 2;
         for leg in path.windows(2) {
-            if let Some(extent) = bound(leg.iter().copied()) {
-                self.add(kind, &id, extent, Some([leg[0], leg[1]]), None);
+            if let Some(line) = bound(leg.iter().copied()) {
+                let grow = |point: Point, by: i64| Point { x_nm: point.x_nm.saturating_add(by), y_nm: point.y_nm.saturating_add(by) };
+                let extent = Extent { min: grow(line.min, -half_nm), max: grow(line.max, half_nm) };
+                self.add(kind, &id, extent, Some(Leg { ends: [leg[0], leg[1]], half_nm }), None);
             }
         }
     }
@@ -196,7 +241,8 @@ impl Scene {
                 match shape {
                     // The body extent counts lettering only by its anchor.
                     Shape::Text(at, text, align) => {
-                        scene.add(Kind::Symbol, &id, text_box(posed(*at), text, GRID_NM, 0, *align, VerticalAlign::Center), None, None);
+                        let align = align.in_pose(symbol.turns(), symbol.is_mirrored());
+                        scene.add(Kind::Symbol, &id, text_box(posed(*at), text, GRID_NM, 0, align, VerticalAlign::Center), None, None);
                     }
                     Shape::Graphic(graphic) if matches!(graphic.geometry, Geometry::Text { .. }) => {
                         if let Some(extent) = bound(graphic.paths().into_iter().flatten().map(posed)) {
@@ -215,7 +261,7 @@ impl Scene {
                         scene.add(Kind::Pin, &id, extent, None, None);
                     }
                 } else {
-                    paths.for_each(|path| scene.add_path(Kind::Pin, &id, &path));
+                    paths.for_each(|path| scene.add_path(Kind::Pin, &id, &path, 0));
                 }
             }
             for field in drawn(sheet, symbol) {
@@ -238,10 +284,10 @@ impl Scene {
             );
         }
         for wire in sheet.wires() {
-            scene.add_path(Kind::Wire, &wire.id(), &sheet.wire_path(wire));
+            scene.add_path(Kind::Wire, &wire.id(), &sheet.wire_path(wire), 0);
         }
         for bus in sheet.buses() {
-            scene.add_path(Kind::Bus, &bus.object_id(), &bus.points);
+            scene.add_path(Kind::Bus, &bus.object_id(), &bus.points, 0);
         }
         for label in sheet.net_labels() {
             let mut shown = label.clone();
@@ -274,7 +320,7 @@ impl Scene {
                 if graphic.closed() && path.first() != path.last() {
                     path.extend(path.first().copied());
                 }
-                scene.add_path(Kind::Drawing, &drawing.object_id(), &path);
+                scene.add_path(Kind::Drawing, &drawing.object_id(), &path, drawing.stroke_width_nm);
             }
         }
         scene
