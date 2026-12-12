@@ -18,13 +18,13 @@ fn sheet() -> Session {
     let g = GRID_NM;
     run(&mut s, "schematic.place_symbol", json!({"definition": "resistor", "x_nm": 0, "y_nm": 0}));
     run(&mut s, "schematic.place_symbol", json!({"definition": "capacitor", "x_nm": 20 * g, "y_nm": 0, "rotation": 90}));
-    let pins = {
+    let (pins, part) = {
         let project = s.project().unwrap();
         let [a, b] = project.symbols() else { panic!("two symbols") };
-        [a.id(), b.id()]
+        ([a.id(), b.id()], b.component_id())
     };
     run(&mut s, "schematic.connect_pins", json!({"from": {"symbol": pins[0], "terminal": "2"}, "to": {"symbol": pins[1], "terminal": "1"}}));
-    run(&mut s, "schematic.set_no_connect", json!({"target": {"symbol": pins[1], "terminal": "2"}, "marked": true}));
+    run(&mut s, "schematic.set_no_connect", json!({"target": {"part": part, "terminal": "2"}, "marked": true}));
     run(&mut s, "schematic.place_net_label", json!({"name": "OUT", "x_nm": 30 * g, "y_nm": 10 * g, "style": "global"}));
     run(&mut s, "schematic.place_text", json!({"text": "Check this", "x_nm": -10 * g, "y_nm": 12 * g}));
     let corner = |x: i64, y: i64| json!({"x_nm": x * g, "y_nm": y * g});
