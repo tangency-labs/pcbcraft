@@ -1288,8 +1288,10 @@ fn local_footprint_cases(coverage: &mut Coverage) {
         }),
     );
     seed(&mut s, "pcb.place_assigned_footprint", json!({"component":component,"x_nm":1_000_000,"y_nm":2_000_000}));
-    let pinned = s.project().unwrap().board.definitions.values().next().unwrap().clone();
-    let mut draft = engine::authoring::Item::from_footprint(&pinned).unwrap();
+    let view = s.project().unwrap().boards().next().unwrap();
+    let footprint_id = view.footprint_ids().next().unwrap();
+    let pinned = view.footprint_definition(&footprint_id).unwrap();
+    let mut draft = engine::authoring::Item::from_footprint(pinned).unwrap();
     for primitive in draft.objects.values_mut() {
         if let engine::authoring::Primitive::Pad { pad } = primitive
             && pad.number == "1"
