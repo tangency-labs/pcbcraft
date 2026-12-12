@@ -570,8 +570,9 @@ fn footprint_editor_pad_placement_and_trailing_preview_three_states() {
     h.run();
     h.state_mut().new_library_item(Kind::Footprint);
     h.run();
-    click(&mut h, "Zoom out (Library canvas)");
-    click(&mut h, "Zoom out (Library canvas)");
+    for _ in 0..7 {
+        click(&mut h, "Zoom out (Library canvas)");
+    }
 
     let area = h.get_by_label("Library canvas").rect();
     let copper = board::copper_color(Some(true));
@@ -580,15 +581,15 @@ fn footprint_editor_pad_placement_and_trailing_preview_three_states() {
 
     // 1. Place a pad in the Footprint Editor: placed pads stay solid, next-click pad hatches.
     click(&mut h, "Pad");
-    let first = area.center() + egui::vec2(-180.0, -140.0);
-    let second = area.center() + egui::vec2(180.0, -140.0);
+    let first = area.center() + egui::vec2(-220.0, -200.0);
+    let second = area.center() + egui::vec2(220.0, -200.0);
     same_frame_click(&mut h, first);
     h.hover_at(second);
     h.run();
 
-    let initial_pads_box = egui::Rect::from_center_size(area.center(), egui::vec2(260.0, 140.0));
-    let placed_pad_box = egui::Rect::from_center_size(first, egui::vec2(140.0, 140.0));
-    let preview_pad_box = egui::Rect::from_center_size(second, egui::vec2(140.0, 140.0));
+    let initial_pads_box = egui::Rect::from_center_size(area.center(), egui::vec2(300.0, 180.0));
+    let placed_pad_box = egui::Rect::from_center_size(first, egui::vec2(150.0, 160.0));
+    let preview_pad_box = egui::Rect::from_center_size(second, egui::vec2(150.0, 160.0));
 
     // OFF (default): placed pads and preview pad render solid without hatching.
     assert!(!h.state().preferences.hatch_unconfirmed_previews);
@@ -617,9 +618,9 @@ fn footprint_editor_pad_placement_and_trailing_preview_three_states() {
     h.run();
     h.key_press(Key::C);
     h.run();
-    let p0 = area.center() + egui::vec2(-220.0, -200.0);
-    let p1 = area.center() + egui::vec2(220.0, -200.0);
-    let p2 = area.center() + egui::vec2(220.0, -60.0);
+    let p0 = area.center() + egui::vec2(-220.0, 110.0);
+    let p1 = area.center() + egui::vec2(220.0, 110.0);
+    let p2 = area.center() + egui::vec2(220.0, 230.0);
     same_frame_click(&mut h, p0);
     same_frame_click(&mut h, p1);
     h.hover_at(p2);
@@ -628,9 +629,9 @@ fn footprint_editor_pad_placement_and_trailing_preview_three_states() {
     let cy = pcbcraft_chrome::canvas_scheme::active().courtyard.front;
     let dim_cy = cy.gamma_multiply(DEFERRED_PREVIEW_OPACITY);
     let legacy_closing_cy = cy.gamma_multiply(0.55);
-    let fixed_edge_box = egui::Rect::from_center_size(p0.lerp(p1, 0.5), egui::vec2(300.0, 40.0));
-    let active_edge_box = egui::Rect::from_center_size(p1.lerp(p2, 0.5), egui::vec2(40.0, 90.0));
-    let closing_edge_box = egui::Rect::from_center_size(p2.lerp(p0, 0.5), egui::vec2(300.0, 50.0));
+    let fixed_edge_box = egui::Rect::from_center_size(p0.lerp(p1, 0.5), egui::vec2(280.0, 36.0));
+    let active_edge_box = egui::Rect::from_center_size(p1.lerp(p2, 0.5), egui::vec2(44.0, 90.0));
+    let closing_edge_box = egui::Rect::from_center_size(p2.lerp(p0, 0.5), egui::vec2(280.0, 44.0));
     let has_line_in = |h: &Harness<'_, PcbApp>, region: egui::Rect, color: egui::Color32| {
         h.output().shapes.iter().any(|shape| match &shape.shape {
             egui::Shape::LineSegment { points, stroke } => stroke.color == color && region.contains(points[0].lerp(points[1], 0.5)),
