@@ -10,9 +10,17 @@
 //! or self-intersecting polygons are unsupported. Their combined bounds keep the previous
 //! conservative comparison, and such a finding says that it is conservative. Footprints without
 //! courtyard graphics are not checked.
-use super::{Kind, Violation};
+//!
+//! Each courtyard graphic also claims a height band above the board, by default from the surface
+//! up without limit. Two outlines conflict only when their plan interiors overlap and their bands
+//! share a positive thickness, so a low part may sit under a raised one. A finding between outlines
+//! that carry a band names both bands.
+use super::{BoardView, CopperKeepouts, Findings, Kind, Restriction, Violation};
 use crate::{
-    board::{definition::GraphicPurpose, view::FootprintView},
+    board::{
+        definition::{FootprintDefinition, GraphicPurpose, HeightBand},
+        view::FootprintView,
+    },
     schematic::Point,
 };
 use std::cmp::Ordering;
@@ -30,12 +38,26 @@ const CONSERVATIVE: &str = "Footprint courtyard bounds overlap; unsupported cour
 pub(super) struct Courtyard {
     id: String,
     bottom: bool,
-    /// Bounds of every courtyard graphic: the pair candidate filter.
+    /// Bounds of every courtyard graphic: the pair candidate filter and rule-area anchor.
     bounds: Bounds,
+    /// Combined bounds of positive-thickness courtyard graphics for conservative overlap.
+    height_bounds: Option<Bounds>,
+    /// Smallest band containing every positive-thickness courtyard graphic of this footprint,
+    /// precomputed once during capture so pair checks never re-fold polygon bands. `None` when
+    /// every courtyard graphic has zero thickness.
+    height: Option<HeightBand>,
+    /// Whether any positive-thickness courtyard graphic on this footprint recorded an explicit height bound.
+    height_explicit: bool,
     /// Supported graphics as simple polygons with positive orientation.
     polygons: Vec<Polygon>,
-    /// Combined bounds of graphics that cannot be decided exactly.
+    /// Combined bounds of graphics that cannot be decided exactly (for rule areas).
     unsupported: Option<Bounds>,
+    /// Combined bounds of positive-thickness unsupported graphics for conservative overlap.
+    unsupported_height_bounds: Option<Bounds>,
+    /// The smallest band containing every positive-thickness unsupported graphic's band.
+    unsupported_height: Option<HeightBand>,
+    /// Whether any positive-thickness unsupported courtyard graphic recorded an explicit height bound.
+    unsupported_height_explicit: bool,
 }
 
 impl Courtyard {
@@ -44,14 +66,119 @@ impl Courtyard {
     pub(super) fn capture(footprint: &FootprintView) -> Option<Self> {
         let mut polygons = Vec::new();
         let mut unsupported = None;
+        let mut unsupported_height_bounds = None;
+        let mut unsupported_height: Option<HeightBand> = None;
+        let mut unsupported_height_explicit = false;
+        let mut height_bounds = None;
+        let mut height: Option<HeightBand> = None;
+        let mut height_explicit = false;
         for graphic in footprint.graphics.iter().filter(|graphic| graphic.purpose == GraphicPurpose::Courtyard) {
             match (graphic.exact && graphic.closed).then(|| Polygon::new(&graphic.points)).flatten() {
-                Some(polygon) => polygons.push(polygon),
-                None => unsupported = join(unsupported, bounds(&graphic.points)),
+                Some(polygon) => {
+                    if graphic.height.has_positive_thickness() {
+                        height_bounds = join(height_bounds, Some(polygon.bounds));
+                        height = Some(height.map_or(graphic.height, |band| band.union(graphic.height)));
+                        height_explicit |= graphic.height_explicit;
+                    }
+                    polygons.push(Polygon { height: graphic.height, height_explicit: graphic.height_explicit, ..polygon });
+                }
+                None => {
+                    if let Some(graphic_bounds) = bounds(&graphic.points) {
+                        unsupported = join(unsupported, Some(graphic_bounds));
+                        if graphic.height.has_positive_thickness() {
+                            unsupported_height_bounds = join(unsupported_height_bounds, Some(graphic_bounds));
+                            unsupported_height = Some(unsupported_height.map_or(graphic.height, |band| band.union(graphic.height)));
+                            unsupported_height_explicit |= graphic.height_explicit;
+                            height_bounds = join(height_bounds, Some(graphic_bounds));
+                            height = Some(height.map_or(graphic.height, |band| band.union(graphic.height)));
+                            height_explicit |= graphic.height_explicit;
+                        }
+                    }
+                }
             }
         }
         let all = polygons.iter().map(|polygon| polygon.bounds).fold(unsupported, |all, b| join(all, Some(b)))?;
-        Some(Self { id: footprint.id.clone(), bottom: footprint.bottom, bounds: all, polygons, unsupported })
+        Some(Self {
+            id: footprint.id.clone(),
+            bottom: footprint.bottom,
+            bounds: all,
+            height_bounds,
+            height,
+            height_explicit,
+            polygons,
+            unsupported,
+            unsupported_height_bounds,
+            unsupported_height,
+            unsupported_height_explicit,
+        })
+    }
+
+    /// Bounds of every courtyard graphic, `[min_x, min_y, max_x, max_y]` in board nanometers.
+    pub(super) fn bounds(&self) -> Bounds {
+        self.bounds
+    }
+
+    /// Whether the courtyard is on the bottom side; only same-side courtyards can overlap.
+    pub(super) fn bottom(&self) -> bool {
+        self.bottom
+    }
+
+    /// The courtyard as contours for containment tests: each supported polygon exactly, plus
+    /// the combined bounds of unsupported graphics as one conservative rectangle.
+    pub(super) fn contours(&self) -> Vec<crate::board::geometry::Contour> {
+        use crate::board::geometry::Contour;
+        let exact = self.polygons.iter().map(|polygon| Contour::polygon(polygon.points.clone().into(), 0));
+        let conservative = self
+            .unsupported
+            .map(|[x, y, x2, y2]| Contour::quadrilateral([(x, y), (x2, y), (x2, y2), (x, y2)].map(|(x_nm, y_nm)| Point { x_nm, y_nm })));
+        exact.chain(conservative).collect()
+    }
+
+    /// A placement restriction uses the courtyard on the component's mounting face.
+    /// Its owner may occupy the area itself.
+    pub(super) fn check_rule_areas(&self, view: BoardView<'_>, keepouts: &CopperKeepouts, found: &mut Findings) {
+        self.check_rule_areas_of(view, keepouts, None, found);
+    }
+
+    /// [`Self::check_rule_areas`], limited to areas owned by `only_owner` when given, so that
+    /// hits from other owners never take a place in the bounded findings.
+    pub(super) fn check_rule_areas_of(&self, view: BoardView<'_>, keepouts: &CopperKeepouts, only_owner: Option<&str>, found: &mut Findings) {
+        if !keepouts.has(Restriction::Footprints) {
+            return;
+        }
+        let Some(setup) = view.setup() else { return };
+        let mut position = setup.copper_stack();
+        let Some(layer) = (if self.bottom { position.last() } else { position.next() }) else { return };
+        use crate::board::geometry::Contour;
+        let layers = [layer.layer];
+        let mut seen = std::collections::BTreeSet::new();
+        let exact = self.polygons.iter().map(|polygon| (Contour::polygon(polygon.points.clone().into(), 0), false));
+        let conservative = self.unsupported.and_then(|[x, y, x2, y2]| {
+            (x < x2 && y < y2).then(|| {
+                let corners = [(x, y), (x2, y), (x2, y2), (x, y2)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+                (Contour::quadrilateral(corners), true)
+            })
+        });
+        for (contour, conservative) in exact.chain(conservative) {
+            for hit in keepouts.matches(&contour, &layers, Restriction::Footprints, Some(&self.id)) {
+                match hit {
+                    Ok((owner, _)) if only_owner.is_some_and(|only| only != owner) => {}
+                    Ok((owner, name)) if seen.insert((owner, name)) => found.push(Violation {
+                        kind: Kind::RuleArea,
+                        message: if conservative {
+                            format!("Courtyard bounds overlap {name}; unsupported courtyard geometry is compared conservatively.")
+                        } else {
+                            format!("Footprint courtyard overlaps {name}.")
+                        },
+                        at: Point { x_nm: (self.bounds[0] + self.bounds[2]) / 2, y_nm: (self.bounds[1] + self.bounds[3]) / 2 },
+                        items: vec![owner.into(), self.id.clone()],
+                        nets: Vec::new(),
+                    }),
+                    Err(message) => BoardView::rule_area_error(message, found),
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// Report the pair when same-side courtyards overlap. An exact interior overlap of
@@ -65,24 +192,61 @@ impl Courtyard {
             .polygons
             .iter()
             .flat_map(|a| other.polygons.iter().map(move |b| (a, b)))
-            .filter(|(a, b)| bounds_overlap(a.bounds, b.bounds))
-            .find_map(|(a, b)| a.overlap_witness(b));
-        let (message, at) = match exact {
-            Some(at) => (OVERLAP, at),
+            .filter(|(a, b)| a.height.meets(b.height) && bounds_overlap(a.bounds, b.bounds))
+            .find_map(|(a, b)| a.overlap_witness(b).map(|at| (at, a.height, b.height, a.height_explicit || b.height_explicit)));
+        let (message, at, heights, explicit) = match exact {
+            Some((at, a, b, explicit)) => (OVERLAP, at, (a, b), explicit),
             None => {
-                let pairs = [(self.unsupported, other.bounds), (other.unsupported, self.bounds)];
-                let (a, b) = pairs.into_iter().find_map(|(a, b)| a.filter(|a| bounds_overlap(*a, b)).map(|a| (a, b)))?;
-                (CONSERVATIVE, Point { x_nm: (a[0].max(b[0]) + a[2].min(b[2])) / 2, y_nm: (a[1].max(b[1]) + a[3].min(b[3])) / 2 })
+                // Each branch keeps `self`'s band first, matching the order of the reported items,
+                // reads precomputed positive-thickness height bands without re-folding polygons,
+                // and skips sides whose outlines all have zero thickness.
+                let self_unsupported = self
+                    .unsupported_height_bounds
+                    .zip(self.unsupported_height)
+                    .zip(other.height_bounds.zip(other.height))
+                    .filter(|&((a, ah), (b, bh))| ah.meets(bh) && bounds_overlap(a, b))
+                    .map(|((a, ah), (b, bh))| (a, b, (ah, bh), self.unsupported_height_explicit || other.height_explicit));
+                let other_unsupported = || {
+                    other
+                        .unsupported_height_bounds
+                        .zip(other.unsupported_height)
+                        .zip(self.height_bounds.zip(self.height))
+                        .filter(|&((b, bh), (a, ah))| bh.meets(ah) && bounds_overlap(b, a))
+                        .map(|((b, bh), (a, ah))| (b, a, (ah, bh), self.height_explicit || other.unsupported_height_explicit))
+                };
+                let (a, b, heights, explicit) = self_unsupported.or_else(other_unsupported)?;
+                let at = Point { x_nm: (a[0].max(b[0]) + a[2].min(b[2])) / 2, y_nm: (a[1].max(b[1]) + a[3].min(b[3])) / 2 };
+                (CONSERVATIVE, at, heights, explicit)
             }
         };
-        Some(Violation {
-            kind: Kind::CourtyardOverlap,
-            message: message.into(),
-            at,
-            items: vec![self.id.clone(), other.id.clone()],
-            nets: Vec::new(),
-        })
+        let message = if !explicit && heights.0.is_default() && heights.1.is_default() {
+            message.to_owned()
+        } else {
+            format!("{message} in height: {} and {}", heights.0.describe(), heights.1.describe())
+        };
+        Some(Violation { kind: Kind::CourtyardOverlap, message, at, items: vec![self.id.clone(), other.id.clone()], nets: Vec::new() })
     }
+}
+
+/// The largest distance from the footprint origin to any courtyard point of `definition`, in
+/// nanometers, rounded up with a margin for nearest-nanometer placement rounding; `None` when the
+/// definition has no courtyard graphics. Mirroring and rotation about the origin keep these
+/// distances, so every placement's courtyard lies inside the square of this half-width around
+/// its center. That square is a neighbour filter that needs no resolved placement geometry.
+pub(super) fn reach_nm(definition: &FootprintDefinition) -> Option<i64> {
+    let length = |x: i64, y: i64| (x as f64).hypot(y as f64);
+    let rectangles =
+        definition.graphics.iter().filter(|graphic| graphic.purpose == GraphicPurpose::Courtyard).map(|graphic| {
+            length(graphic.center.x_nm, graphic.center.y_nm) + length(graphic.width_nm.abs() / 2 + 1, graphic.height_nm.abs() / 2 + 1)
+        });
+    let artwork = definition
+        .artwork
+        .iter()
+        .filter(|artwork| artwork.purpose == GraphicPurpose::Courtyard)
+        .flat_map(|artwork| artwork.graphic.paths())
+        .flatten()
+        .map(|point| length(point.x_nm, point.y_nm));
+    rectangles.chain(artwork).reduce(f64::max).map(|reach| (reach.ceil() as i64).saturating_add(2))
 }
 
 /// A simple polygon whose interior lies on the positive side of each edge (`cross > 0`).
@@ -90,6 +254,10 @@ impl Courtyard {
 struct Polygon {
     points: Vec<Point>,
     bounds: Bounds,
+    /// The vertical space this outline claims.
+    height: HeightBand,
+    /// Whether this outline explicitly recorded a height bound.
+    height_explicit: bool,
 }
 
 /// Where a point lies relative to a polygon, decided exactly.
@@ -140,7 +308,7 @@ impl Polygon {
             Ordering::Less => kept.reverse(),
             Ordering::Greater => {}
         }
-        let polygon = Self { bounds: bounds(&kept)?, points: kept };
+        let polygon = Self { bounds: bounds(&kept)?, points: kept, height: HeightBand::default(), height_explicit: false };
         polygon.is_simple().then_some(polygon)
     }
 
@@ -344,7 +512,7 @@ fn join(a: Option<Bounds>, b: Option<Bounds>) -> Option<Bounds> {
 }
 
 /// Bounds whose interiors overlap; shared edges or corners do not count.
-fn bounds_overlap(a: Bounds, b: Bounds) -> bool {
+pub(super) fn bounds_overlap(a: Bounds, b: Bounds) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
 

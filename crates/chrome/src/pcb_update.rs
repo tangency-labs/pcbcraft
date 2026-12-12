@@ -1,7 +1,7 @@
 //! Update options and a filtered change report over the shared Craft dialog shell.
 use crate::{Tokens, catalog};
 use egui::{RichText, Sense, Ui, UiBuilder, vec2};
-use solidcraft_ui_kit::{self as kit, Container, Surface};
+use solidcraft_ui_kit as kit;
 
 /// Message classes describe the report rather than granting permission to apply a change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +82,7 @@ pub fn review_form(
     add: impl FnOnce(&mut Ui),
 ) -> catalog::FormAction {
     let t = Tokens::get();
+    let scope = id;
     let id = egui::Id::unique(id);
     let width = 800.0_f32.min((ctx.content_rect().width() - 2.0 * t.space_16).max(0.0));
     let changed = ctx.data_mut(|data| {
@@ -97,7 +98,7 @@ pub fn review_form(
     }
     let frame = kit::navigation_popup_frame().inner_margin(0);
     let mut closed = false;
-    let modal = Container::new(ctx, Surface::Window).modal(id).frame(frame).show(ctx, |ui| {
+    let modal = crate::movable_modal::show(ctx, id, frame, |ui| {
         ui.set_width(width);
         let field_style = ui.style().clone();
         kit::scope(ui, |ui| {
@@ -122,7 +123,13 @@ pub fn review_form(
             if ui.ctx().memory(|memory| memory.focused().is_none()) {
                 ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             }
-            kit::footer(ui, primary, "Close", enabled, kit::Footer::default())
+            let action = kit::footer(ui, primary, "Close", enabled, kit::Footer::default());
+            for (key, handle, enabled) in [("dialog:ok", "primary", enabled), ("dialog:cancel", "close", true)] {
+                if let Some(rect) = solidcraft_ui_registry::rect_of(key) {
+                    crate::automation::region(ui, format!("{scope}:{handle}"), rect, enabled);
+                }
+            }
+            action
         })
     });
     let cancelled = modal.inner == kit::Action::Cancel && !ctx.input(|input| input.key_pressed(egui::Key::Escape));
@@ -132,19 +139,37 @@ pub fn review_form(
 /// Expose the supported post-update placement choice without changing the reviewed plan.
 pub fn options(ui: &mut Ui, place: &mut bool) {
     ui.strong("Options");
-    kit::checkbox(ui, "Place new footprints after updating", place);
+    let response = kit::checkbox(ui, "Place new footprints after updating", place);
+    crate::automation::publish(ui, &response, "board_update:place_new");
+}
+
+/// Narrative reports retain their wrapping body inside the shared list frame. The toolkit's
+/// report_list now owns table columns; this composition keeps the log's existing live targets.
+fn message_list<R>(ui: &mut Ui, key: &str, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    kit::list_frame(ui, key, |ui| {
+        let output = egui::ScrollArea::vertical()
+            .id_salt(("report_list", key))
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+            .content_margin(egui::Margin::ZERO)
+            .auto_shrink([false, true])
+            .max_height(height)
+            .show(ui, add);
+        solidcraft_ui_registry::publish_rect(&format!("dialog:list:{key}:viewport"), output.inner_rect);
+        solidcraft_ui_registry::publish_count(&format!("dialog:list:{key}:content_width"), f64::from(output.content_size.x));
+        output.inner
+    })
 }
 
 /// Draw one scrollable log, unfiltered warning/error totals and independently selectable message
 /// categories. Stale results remain readable, filterable and copyable without enabling row actions.
-pub fn report(ui: &mut Ui, messages: &[&Message], filters: &mut Filters, trailing_actions: bool, current: bool) -> ReportAction {
+pub fn report(ui: &mut Ui, messages: &[&Message], filters: &mut Filters, trailing_actions: bool, current: bool, scope: &str) -> ReportAction {
     let t = Tokens::get();
     let mut action = ReportAction::default();
     let errors = messages.iter().filter(|m| m.kind == Kind::Error).count();
     let warnings = messages.iter().filter(|m| m.kind == Kind::Warning).count();
     ui.strong("Changes to Be Applied");
     let height = (ui.available_height() - t.control_height * (if trailing_actions { 6. } else { 3. }) - t.space_8 * 4.).max(t.control_height * 2.);
-    kit::report_list(ui, "pcb_update_report", height, |ui| {
+    message_list(ui, "pcb_update_report", height, |ui| {
         ui.set_min_height(height);
         let mut visible = false;
         for (index, message) in messages.iter().enumerate().filter(|(_, m)| filters.includes(m.kind)) {
@@ -158,16 +183,21 @@ pub fn report(ui: &mut Ui, messages: &[&Message], filters: &mut Filters, trailin
                     };
                     let text = RichText::new(&message.text).color(color);
                     if message.probe {
-                        if crate::controls::enabled_button(ui, current, text).on_hover_text("Reveal affected parts").clicked() {
+                        if crate::controls::named_button(ui, current, text, format!("{scope}:row:{index}:probe"))
+                            .on_hover_text("Reveal affected parts")
+                            .clicked()
+                        {
                             action.probe = Some(index);
                         }
                     } else {
                         ui.add(egui::Label::new(text).wrap());
                     }
-                    if let Some(label) = &message.action
-                        && ui.add_enabled_ui(current, |ui| kit::button(ui, label, kit::Button::Normal)).inner.clicked()
-                    {
-                        action.row = Some(index);
+                    if let Some(label) = &message.action {
+                        let response = ui.add_enabled_ui(current, |ui| kit::button(ui, label, kit::Button::Normal)).inner;
+                        crate::automation::publish(ui, &response, format!("{scope}:row:{index}:action"));
+                        if response.clicked() {
+                            action.row = Some(index);
+                        }
                     }
                 });
             });
@@ -181,14 +211,23 @@ pub fn report(ui: &mut Ui, messages: &[&Message], filters: &mut Filters, trailin
         ui.label("Show:");
         let mut all = filters.errors && filters.warnings && filters.actions && filters.infos;
         let mixed = !all && (filters.errors || filters.warnings || filters.actions || filters.infos);
-        if kit::checkbox_indeterminate(ui, "All", &mut all, mixed).changed() {
+        let response = kit::checkbox_indeterminate(ui, "All", &mut all, mixed);
+        crate::automation::publish(ui, &response, format!("{scope}:filter:all"));
+        if response.changed() {
             *filters = Filters { errors: all, warnings: all, actions: all, infos: all };
         }
-        kit::checkbox(ui, &format!("Errors ({errors})"), &mut filters.errors);
-        kit::checkbox(ui, &format!("Warnings ({warnings})"), &mut filters.warnings);
-        kit::checkbox(ui, "Actions", &mut filters.actions);
-        kit::checkbox(ui, "Infos", &mut filters.infos);
-        action.copy = kit::button(ui, "Copy report", kit::Button::Normal).clicked();
+        for (key, label, value) in [
+            ("errors", format!("Errors ({errors})"), &mut filters.errors),
+            ("warnings", format!("Warnings ({warnings})"), &mut filters.warnings),
+            ("actions", "Actions".into(), &mut filters.actions),
+            ("infos", "Infos".into(), &mut filters.infos),
+        ] {
+            let response = kit::checkbox(ui, &label, value);
+            crate::automation::publish(ui, &response, format!("{scope}:filter:{key}"));
+        }
+        let response = kit::button(ui, "Copy report", kit::Button::Normal);
+        crate::automation::publish(ui, &response, format!("{scope}:copy"));
+        action.copy = response.clicked();
     });
     action
 }

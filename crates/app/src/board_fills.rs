@@ -167,7 +167,8 @@ impl crate::PcbApp {
         Ok(PourDialog { view: view.id(), target, generation: view.board.fills.generation, started_at: None, completed: 0, total })
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Queue a live refill on the addressed board view, the job the ribbon's Pour Copper submits,
+    /// and return its pending fill status; a missing project or board view is refused.
     pub(crate) fn queue_zone_refill(&mut self, ctx: &egui::Context, params: &serde_json::Value) -> Result<serde_json::Value, CommandError> {
         let pour = self.submit_zone_refill(params)?;
         self.repaint_editors(ctx);
@@ -210,7 +211,7 @@ impl crate::PcbApp {
         let dismissed = pcbcraft_chrome::shell::dialog(ctx, "copper_pour", "Pouring copper", |ui| {
             ui.label(format!("{} of {} zones · {}:{:02} elapsed", pour.completed, pour.total, elapsed / 60, elapsed % 60));
             pcbcraft_chrome::controls::progress(ui, "copper_pour", fraction);
-            cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+            cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", crate::dialog_target!("copper_pour", "cancel")).clicked();
         });
         if cancel || dismissed {
             self.cancel_copper_pour(ctx, pour.target);
@@ -270,8 +271,23 @@ impl crate::PcbApp {
     }
 }
 
+/// One fill paint pass relative to the view's active layer. With `on_active` it covers only
+/// zones on `active`; otherwise only the others, which is every zone when the view has no active
+/// layer. With `dim_inactive` and an active layer, the zones off it are dimmed like other
+/// inactive copper.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Pass {
+    pub(super) active: Option<uuid::Uuid>,
+    pub(super) on_active: bool,
+    pub(super) dim_inactive: bool,
+}
+
 /// Paint only a ready fill of this exact source. Mesher triangles carry no electrical
 /// authority and hidden copper layers do not leak fill into the visible canvas.
+///
+/// The canvas calls this once per side of the active layer so active copper is painted last;
+/// see [`Pass`] for which zones each call paints and when they are dimmed.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     p: &egui::Painter,
     rect: egui::Rect,
@@ -280,15 +296,19 @@ pub(super) fn paint(
     hidden: &BTreeSet<String>,
     appearance: &crate::board_appearance::Appearance,
     palette: Option<&std::collections::BTreeMap<uuid::Uuid, egui::Color32>>,
+    pass: Pass,
 ) {
+    let Pass { active, on_active, dim_inactive } = pass;
     let Some(Ok(fill)) = view.filled_zones() else { return };
     let layers = view.layers();
     for zone in &fill.zones {
-        if hidden.contains(&zone.layer.to_string()) {
+        let on = Some(zone.layer) == active;
+        if on != on_active || hidden.contains(&zone.layer.to_string()) {
             continue;
         }
         let Some(layer) = layers.iter().find(|l| l.id == zone.layer) else { continue };
         let color = palette.and_then(|palette| palette.get(&zone.net)).copied().unwrap_or_else(|| appearance.color(view, layer)).gamma_multiply(0.32);
+        let color = pcbcraft_chrome::board::copper_emphasis(color, (dim_inactive && !on && active.is_some()).then_some(false));
         for island in &zone.islands {
             let mut mesh = egui::Mesh::default();
             mesh.vertices = island

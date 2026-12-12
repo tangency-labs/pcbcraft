@@ -31,10 +31,15 @@ pub struct Dock {
 }
 
 /// Paint the title bar launcher next to Preferences, including its active state and shortcut.
+/// On a themed app bar the glyph, ready dot and fills use the bar's inks ([`Tokens::for_ui`]).
 pub fn toolbar(ui: &mut Ui, active: bool, ready: bool, shortcut: &str) -> bool {
-    let t = Tokens::get();
+    let t = Tokens::for_ui(ui);
     let (rect, response) = icon_target(ui, "Assistant", &format!("Assistant ({shortcut})"), active);
-    paint_glyph(ui.painter(), rect.center(), t.text, icon_fill(&response, t, active));
+    let cutout = match crate::shell::app_bar_ink(ui) {
+        Some(ink) => app_bar_icon_fill(&response, t, active, ink),
+        None => icon_fill(&response, t, active),
+    };
+    paint_glyph(ui.painter(), rect.center(), t.text, cutout);
     if ready {
         ui.painter().circle_filled(rect.right_top() + vec2(-t.space_4, t.space_4), t.space_3, t.accent);
     }
@@ -255,6 +260,18 @@ fn icon_fill(response: &egui::Response, t: Tokens, active: bool) -> egui::Color3
         t.panel_header
     } else {
         t.panel
+    }
+}
+
+/// Match the glyph's cut-outs to a themed app bar under the target's translucent fill: the
+/// strong fill while `active`, the button fill while hovered or focused, else the bar itself.
+fn app_bar_icon_fill(response: &egui::Response, t: Tokens, active: bool, ink: crate::theme::AppBarInk) -> egui::Color32 {
+    if active {
+        t.app_bar.blend(ink.hover_strong)
+    } else if response.hovered() || response.has_focus() {
+        t.app_bar.blend(ink.hover_button)
+    } else {
+        t.app_bar
     }
 }
 

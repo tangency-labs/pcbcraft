@@ -10,6 +10,7 @@ use solidcore::{
     kernel::{Kernel, KernelOptions, Tolerances},
     primitive::{api_trim_ops::create_planar_faces, primitive_creation::Boolean2d},
     prism::{profile, sheet},
+    topology::{brep, face, loopuse, vertex, vertexuse},
 };
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
 
@@ -18,32 +19,83 @@ use std::sync::Mutex;
 
 /// One immutable prepared operand. Copying may populate kernel geometry memos, so concurrent
 /// readers serialize only the independent-body copy, never the Boolean or meshing work.
-pub(super) struct Prepared {
-    body: Mutex<Brep>,
+pub(super) enum Prepared {
+    /// Prepared from checked analytic profiles, including their enclosure mode.
+    Profile(Mutex<Brep>),
+    /// Original kernel output retained for ordinary fill and meshing. The checked profile may
+    /// have lost edge tolerances or point loops, so its memo is independent and allocated only
+    /// if a profile-basis kernel fallback needs it.
+    Readback { body: Mutex<Brep>, profile: std::sync::OnceLock<Box<ProfilePreparation>> },
 }
 
-/// Build material/holes once, preserving the existing operand construction and error semantics.
-fn prepare(regions: &[Region2]) -> crate::Result<Option<Prepared>> {
-    operand(&mut context(), regions).map(|body| body.map(|body| Prepared { body: Mutex::new(body) })).map_err(super::kernel_error)
+type ProfilePreparation = crate::Result<Option<Mutex<Brep>>>;
+
+impl Prepared {
+    /// Return the preferred operand for legacy operations, without preparing another body.
+    fn native_body(&self) -> &Mutex<Brep> {
+        match self {
+            Self::Profile(body) | Self::Readback { body, .. } => body,
+        }
+    }
+
+    /// Reuse only a body that was actually built from the checked profile and mode.
+    fn profile_body(&self, regions: &Regions) -> crate::Result<Option<&Mutex<Brep>>> {
+        match self {
+            Self::Profile(body) => Ok(Some(body)),
+            Self::Readback { profile, .. } => {
+                profile.get_or_init(|| Box::new(prepare_profile(regions))).as_ref().as_ref().map(Option::as_ref).map_err(Clone::clone)
+            }
+        }
+    }
 }
 
-/// Copy a prepared operand into a fresh operation context. Never reuse poisoned topology after
-/// an unwound copy, and never let an operation mutate another reader's source body.
-fn copy_operand(kernel: &mut Kernel, regions: &Regions) -> crate::Result<Option<Brep>> {
+/// Build an operand from analytic profiles, keeping the enclosed-loop recipe when it applies.
+fn prepare_profile(regions: &Regions) -> ProfilePreparation {
+    let result = if regions.assembled { enclosed_body(&regions.regions).map(Some) } else { operand(&mut context(), &regions.regions) };
+    result.map(|body| body.map(Mutex::new)).map_err(super::kernel_error)
+}
+
+/// Refuse an operand whose preferred body was interrupted, even if a legacy
+/// operation could otherwise be evaluated from its analytic profile alone.
+pub(super) fn check_operand_health(regions: &Regions) -> crate::Result<()> {
+    if let Some(Ok(Some(prepared))) = regions.prepared.get()
+        && prepared.native_body().is_poisoned()
+    {
+        return Err(interrupted_copy());
+    }
+    Ok(())
+}
+
+/// An unwound copy can leave geometry memos in an unusable state.
+fn interrupted_copy() -> crate::GeometryError {
+    crate::GeometryError::new(crate::ErrorCode::KernelInternal, "planar operand copy was interrupted")
+}
+
+/// Which operand is authoritative when analytic overlay delegates to the kernel.
+#[derive(Clone, Copy)]
+enum Basis {
+    Native,
+    Profile,
+}
+
+/// Copy an independent body into a fresh operation context, propagating preparation errors
+/// and refusing to copy a memo after an unwind while holding its body lock.
+fn copy_operand(kernel: &mut Kernel, regions: &Regions, basis: Basis) -> crate::Result<Option<Brep>> {
     if regions.is_empty() {
         return Ok(None);
     }
-    let prepared = regions
-        .prepared
-        .get_or_init(|| {
-            if regions.assembled { prepare_enclosed(&regions.regions).map(Some).map_err(super::kernel_error) } else { prepare(&regions.regions) }
-        })
-        .as_ref()
-        .map_err(Clone::clone)?;
+    let prepared =
+        regions.prepared.get_or_init(|| prepare_profile(regions).map(|body| body.map(Prepared::Profile))).as_ref().map_err(Clone::clone)?;
     let Some(prepared) = prepared else { return Ok(None) };
-    let body =
-        prepared.body.lock().map_err(|_| crate::GeometryError::new(crate::ErrorCode::KernelInternal, "planar operand copy was interrupted"))?;
-    solidcore::topology::brep::p3::brep_copy(kernel, &body).map(Some).map_err(super::kernel_error)
+    let body = match basis {
+        Basis::Native => prepared.native_body(),
+        Basis::Profile => {
+            let Some(body) = prepared.profile_body(regions)? else { return Ok(None) };
+            body
+        }
+    };
+    let body = body.lock().map_err(|_| interrupted_copy())?;
+    brep::p3::brep_copy(kernel, &body).map(Some).map_err(super::kernel_error)
 }
 
 /// PCB model units are millimetres, so configure the B-rep/intersection defaults as well as
@@ -62,6 +114,17 @@ pub(super) fn context() -> Kernel {
 
 /// Clip material using a fresh kernel and propagate every error before returning any result.
 pub(super) fn boolean(a: &Regions, b: &Regions, operation: Operation) -> crate::Result<Regions> {
+    boolean_with(a, b, operation, Basis::Native)
+}
+
+/// Use the checked analytic profile and its enclosed-loop mode as operand authority.
+pub(super) fn profile_boolean(a: &Regions, b: &Regions, operation: Operation) -> crate::Result<Regions> {
+    boolean_with(a, b, operation, Basis::Profile)
+}
+
+/// Copy both immutable sources before evaluating the same operation. Only the native path
+/// retains its raw result body; chained profile operations prepare their checked output once.
+fn boolean_with(a: &Regions, b: &Regions, operation: Operation, basis: Basis) -> crate::Result<Regions> {
     if a.is_empty() || b.is_empty() {
         return super::checked(match operation {
             Operation::Union => a.regions.iter().chain(&b.regions).cloned().collect(),
@@ -70,10 +133,10 @@ pub(super) fn boolean(a: &Regions, b: &Regions, operation: Operation) -> crate::
         });
     }
     let mut kernel = context();
-    let Some(a) = copy_operand(&mut kernel, a)? else {
+    let Some(a) = copy_operand(&mut kernel, a, basis)? else {
         return Err(super::kernel_error(refused("nonempty operand has no material")));
     };
-    let Some(b) = copy_operand(&mut kernel, b)? else {
+    let Some(b) = copy_operand(&mut kernel, b, basis)? else {
         return Err(super::kernel_error(refused("nonempty operand has no material")));
     };
     let operation = match operation {
@@ -82,26 +145,41 @@ pub(super) fn boolean(a: &Regions, b: &Regions, operation: Operation) -> crate::
         Operation::Intersection => Boolean2d::Intersection,
     };
     let body = combine(&mut kernel, a, b, operation).map_err(super::kernel_error)?;
-    finish(&kernel, body)
+    match basis {
+        Basis::Native => finish(&kernel, body),
+        Basis::Profile => checked_readback(&kernel, &body),
+    }
+}
+
+/// Read and validate the analytic output independently of whether its raw body is retained.
+fn checked_readback(kernel: &Kernel, body: &Brep) -> crate::Result<Regions> {
+    super::checked(read(kernel, body).map_err(super::kernel_error)?)
 }
 
 /// Validate analytic output before retaining its already constructed operand. The body belongs
-/// only to this new value, so subsequent queries need no profile-to-topology reconstruction.
-fn finish(kernel: &Kernel, body: Brep) -> crate::Result<Regions> {
-    let regions = super::checked(read(kernel, &body).map_err(super::kernel_error)?)?;
-    let _ = regions.prepared.set(Ok(Some(Prepared { body: Mutex::new(body) })));
+/// only to this new value. Cache the original body, including when readback used a scratch
+/// copy, so subsequent operations can copy the existing topology.
+pub(super) fn finish(kernel: &Kernel, body: Brep) -> crate::Result<Regions> {
+    let regions = checked_readback(kernel, &body)?;
+    let _ = regions.prepared.set(Ok(Some(Prepared::Readback { body: Mutex::new(body), profile: std::sync::OnceLock::new() })));
     Ok(regions)
 }
 
 /// Read analytic loops, accepting empty material only after the topology walk proves it has
-/// no faces. A generic status/error from either the Boolean or traversal is never swallowed.
+/// no faces. If signed area and turning cannot classify a loop, retry on a scratch copy
+/// after removing isolated vertex loops. Other errors propagate directly.
 pub(super) fn read(kernel: &Kernel, body: &Brep) -> Result<Vec<Region2>> {
     if solidcore::topology::brep::p1::faces(body, None)?.is_empty() {
         return Ok(Vec::new());
     }
     let frame = solidcore_convert::plane(&Plane::XY);
-    let mut regions: Vec<Region2> =
-        sheet::sheet_regions(kernel, body, &frame, TOLERANCE_MM)?.regions.iter().map(solidcore_convert::record_region2).collect();
+    let sheet = match sheet::sheet_regions(kernel, body, &frame, TOLERANCE_MM) {
+        Err(
+            error @ SolidError::Unsupported { operation: "prism::sheet::sheet_regions", reason: "a loop whose turning its area does not decide" },
+        ) => read_without_isolated_vertex_loops(body)?.ok_or(error)?,
+        result => result?,
+    };
+    let mut regions: Vec<Region2> = sheet.regions.iter().map(solidcore_convert::record_region2).collect();
     // SolidCore resolves some crossings within its fixed internal zone tolerance (1e-5 mm, not
     // the configured one): a crossing 2 nm from an arc's end joins that end vertex while the
     // arc keeps its full sweep, and the edge records the tolerance it is held to. Read back
@@ -120,6 +198,48 @@ pub(super) fn read(kernel: &Kernel, body: &Brep) -> Result<Vec<Region2>> {
         region.holes.iter_mut().for_each(|hole| close(hole, 2. * within));
     }
     Ok(regions)
+}
+
+/// The pinned reader sends single-vertex loops through its signed-area classifier.
+/// They enclose no material. Retry on an independent body after removing only
+/// isolated point loops from faces with an edge boundary.
+fn read_without_isolated_vertex_loops(body: &Brep) -> Result<Option<sheet::SheetRegions>> {
+    let mut kernel = context();
+    let mut copy = brep::p3::brep_copy(&mut kernel, body)?;
+    let mut removable = Vec::new();
+    for id in brep::p1::faces(&copy, None)? {
+        let loops = face::loops(&copy, id, false, None)?;
+        let Some((&outer, inner)) = loops.split_first() else { return Ok(None) };
+        if !loopuse::is_edge_loopuse(&copy, loopuse::loop_loopuses(&copy, outer)?.0)? {
+            return Ok(None);
+        }
+        for &inner in inner {
+            let (primary, mate) = loopuse::loop_loopuses(&copy, inner)?;
+            if !loopuse::is_vertex_loopuse(&copy, primary)? {
+                continue;
+            }
+            let Some(mate) = mate else { return Ok(None) };
+            let point = loopuse::vertices(&copy, primary, None)?;
+            let [Some(vertex)] = point.as_slice() else { return Ok(None) };
+            if !loopuse::is_vertex_loopuse(&copy, mate)? || loopuse::vertices(&copy, mate, None)? != point {
+                return Ok(None);
+            }
+            for usage in vertex::vertexuses(&copy, *vertex)? {
+                if !vertexuse::is_loop_vertexuse(&copy, usage)? {
+                    return Ok(None);
+                }
+            }
+            removable.push((id, inner));
+        }
+    }
+    if removable.is_empty() {
+        return Ok(None);
+    }
+    for (id, inner) in removable {
+        face::delete_inner_loop_with_kernel_callbacks(&mut kernel, &mut copy, id, inner)?;
+    }
+    let frame = solidcore_convert::plane(&Plane::XY);
+    sheet::sheet_regions(&kernel, &copy, &frame, TOLERANCE_MM).map(Some)
 }
 
 /// Close each junction gap the kernel holds within edge tolerance by trimming the segment left
@@ -238,6 +358,11 @@ fn unite(kernel: &mut Kernel, mut sheets: Vec<Brep>) -> Result<Option<Brep>> {
 /// holes are inside the outer contour and separated. The kernel receives the grouping
 /// directly and need not union the holes or rediscover containment.
 pub(super) fn prepare_enclosed(regions: &[Region2]) -> Result<Prepared> {
+    enclosed_body(regions).map(|body| Prepared::Profile(Mutex::new(body)))
+}
+
+/// Create the same oriented faces for eager enclosure and lazy profile preparation.
+fn enclosed_body(regions: &[Region2]) -> Result<Brep> {
     use solidcore::{
         error::EntityRef,
         geom::{tol::USE_DEFAULT, vector3d::Vec3},
@@ -293,7 +418,7 @@ pub(super) fn prepare_enclosed(regions: &[Region2]) -> Result<Prepared> {
             return Err(refused("enclosed loops did not make a planar face"));
         }
     }
-    Ok(Prepared { body: Mutex::new(body) })
+    Ok(body)
 }
 
 /// Build one sheet per simple loop using the kernel's profile conversion and face constructor.
@@ -332,7 +457,7 @@ fn operand(kernel: &mut Kernel, regions: &[Region2]) -> Result<Option<Brep>> {
 /// refusal/cap reports are checked before handing a mesh to the canvas.
 pub(super) fn display_mesh(regions: &Regions, chord_nm: i64) -> crate::Result<super::DisplayMesh> {
     let mut kernel = context();
-    let Some(mut body) = copy_operand(&mut kernel, regions)? else {
+    let Some(mut body) = copy_operand(&mut kernel, regions, Basis::Native)? else {
         return Ok(super::DisplayMesh::default());
     };
     let fail = |e: String| crate::GeometryError::new(crate::ErrorCode::OperationFailed, e);
@@ -358,23 +483,90 @@ fn refused(reason: &'static str) -> SolidError {
 mod tests {
     use super::*;
 
-    /// An interrupted copy poisons only that derived operand; an independently decoded source
-    /// still works. A caught kernel unwind must never authorize reuse of possibly changed memos.
+    /// Point loops may share an isolated vertex but cannot change a face's material.
+    #[test]
+    fn readback_ignores_only_isolated_inner_vertex_loops() {
+        use solidcore_record::brep::{Loop, Vertex};
+
+        let mut kernel = context();
+        let square = Loop2::polygon(&[Vec2::new(0., 0.), Vec2::new(2., 0.), Vec2::new(2., 2.), Vec2::new(0., 2.)]);
+        let frame = solidcore_convert::plane(&Plane::XY);
+        let curves = solidcore_convert::loop2(&square)
+            .segs
+            .iter()
+            .map(|segment| profile::curve_on_frame(&kernel, &frame, 0., segment))
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        let mut square_body = create_planar_faces(&mut kernel, &curves).unwrap();
+        let expected = read(&kernel, &square_body).unwrap();
+        let (mut record, _) = solidcore_convert::brep::to_record(&mut kernel, &mut square_body).unwrap();
+        let vertex = u32::try_from(record.vertices.len()).unwrap();
+        record.vertices.push(Vertex { point: [1., 1., 0.], tolerance: record.tolerance });
+        record.faces[0].loops.extend([Loop::Vertex { vertex }, Loop::Vertex { vertex }]);
+        let (body, _) = solidcore_convert::brep::to_kernel(&mut kernel, &record, true).unwrap();
+
+        assert_eq!(read(&kernel, &body).unwrap(), expected);
+        let faces = brep::p1::faces(&body, None).unwrap();
+        assert_eq!(face::loops(&body, faces[0], false, None).unwrap().len(), 3);
+    }
+
+    /// A cold profile and an eagerly assembled face each share one body between the two
+    /// bases, even across clones and subsequent fallback calls.
+    #[test]
+    fn profile_preparation_is_shared_when_both_bases_build_the_same_body() {
+        let stock = Regions::polygon(&[[0, 0], [3_000_000, 0], [3_000_000, 3_000_000], [0, 3_000_000]]).unwrap();
+        let hole = Regions::circle([1_500_000, 1_500_000], 500_000).unwrap();
+        let assembled = stock.subtract_enclosed(std::slice::from_ref(&hole)).unwrap().unwrap();
+        let cold_assembled = Regions { regions: assembled.regions.clone(), assembled: true, ..Regions::default() };
+        let canonical = |input: &Regions| {
+            let Prepared::Profile(body) = input.prepared.get().unwrap().as_ref().unwrap().as_ref().unwrap() else {
+                panic!("expected a shared profile body");
+            };
+            std::ptr::from_ref(body)
+        };
+        let eager = canonical(&assembled);
+        for _ in 0..2 {
+            let warm = profile_boolean(&hole, &assembled.clone(), Operation::Difference).unwrap();
+            let cold = profile_boolean(&hole, &cold_assembled, Operation::Difference).unwrap();
+            assert_eq!(warm, cold);
+            assert!(warm.prepared.get().is_none());
+            assert_eq!(eager, canonical(&assembled));
+            let ordinary = canonical(&hole);
+            let _ = boolean(&stock, &hole.clone(), Operation::Difference).unwrap();
+            assert_eq!(ordinary, canonical(&hole));
+        }
+    }
+
+    /// An interrupted copy poisons only its own body. Refuse legacy access, but let the
+    /// profile-basis fallback build once and keep independent copies off the raw body.
     #[test]
     fn poisoned_operand_is_refused_without_poisoning_an_independent_source() {
         let region = Regions::polygon(&[[0, 0], [1_000_000, 0], [1_000_000, 1_000_000], [0, 1_000_000]]).unwrap();
-        let result = region.boolean(&region, Operation::Intersection).unwrap();
-        let bytes = result.worker_bytes().unwrap();
+        let result = boolean(&region, &region, Operation::Intersection).unwrap();
         let prepared = result.prepared.get().unwrap().as_ref().unwrap().as_ref().unwrap();
+        let Prepared::Readback { body, profile } = prepared else { panic!("kernel result must retain its raw body") };
+        assert!(profile.get().is_none());
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _guard = prepared.body.lock().unwrap();
+                let _guard = body.lock().unwrap();
                 panic!("simulated interrupted operand copy");
             }))
             .is_err()
         );
         assert_eq!(result.boolean(&region, Operation::Intersection).unwrap_err().code(), crate::ErrorCode::KernelInternal);
-        let independent = Regions::from_worker_bytes(&bytes).unwrap();
-        assert!(!independent.boolean(&region, Operation::Intersection).unwrap().is_empty());
+        // The direct display mesher needs no kernel body, but it must refuse the operand too.
+        assert_eq!(result.display_mesh(5_000).unwrap_err().code(), crate::ErrorCode::KernelInternal);
+        let independent = Regions { regions: result.regions.clone(), assembled: result.assembled, ..Regions::default() };
+        let expected = profile_boolean(&independent, &region, Operation::Intersection).unwrap();
+        assert!(!expected.is_empty());
+        assert!(profile.get().is_none());
+        let first = profile_boolean(&result, &region, Operation::Intersection).unwrap();
+        assert_eq!(first, expected);
+        let memo = std::ptr::from_ref(profile.get().unwrap().as_ref());
+        let again = profile_boolean(&result.clone(), &region, Operation::Intersection).unwrap();
+        assert_eq!(again, expected);
+        assert_eq!(memo, std::ptr::from_ref(profile.get().unwrap().as_ref()));
+        assert_eq!(result.boolean(&region, Operation::Intersection).unwrap_err().code(), crate::ErrorCode::KernelInternal);
+        assert!(!independent.display_mesh(5_000).unwrap().triangles.is_empty());
     }
 }
