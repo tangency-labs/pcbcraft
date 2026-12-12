@@ -49,20 +49,24 @@ Importing the same source files again gives the same project: the IDs the
 import creates for the project, sheets, board, layers, fields and records
 without a KiCad UUID are derived from the source content, so a second import
 into a fresh destination writes the same folder names, file names and bytes.
-A change to a schematic source file changes all of those derived IDs. A change
-only to the board source file changes the board-derived IDs, including the
-library that pins the imported footprints, and leaves the project, sheet and
-schematic IDs unchanged. Some board-level IDs are kept through board edits
-when they are imported with a schematic
-([#1110](https://github.com/tangency-labs/pcbcraft/issues/1110)). The board ID,
-and so the board's folder name, comes from the project ID alone, and so does
-the board rule set's ID. Layer, stackup and material IDs come from the project
-ID and the layer stack: the copper layers, the physical stackup, the finished
-thickness and whether adhesive layers are added. A standalone board import
-derives its project ID from the whole board text, so these IDs change with
-any edit there. The board-derived IDs also cover what the importer
-resolves outside the source text: a change to the bytes of a referenced local
-3D model file (its SHA-256) changes the footprint library pin too. The guarantee covers imports into a
+A change to a schematic source file changes all of those derived IDs.
+
+A change only to the board file, imported with the same schematic, leaves the
+project, sheet and schematic IDs unchanged and keeps every board ID it doesn't
+touch, so the saved files differ only where the board does
+([#1110](https://github.com/tangency-labs/pcbcraft/issues/1110)):
+
+| ID | Changes when |
+| --- | --- |
+| Board (and its folder name), rule set | The project ID changes |
+| Layers, stackup, materials | The copper layers, physical stackup, finished thickness or use of adhesive layers change |
+| Tracks, arcs, vias and zones with a KiCad ID | That KiCad ID changes; older 8-digit IDs count too |
+| Other tracks, arcs, vias and zones; board drawings | That record's own content changes. Identical records are told apart by their order |
+| Nets saved for zones and vias | The pad that identifies the net changes |
+| Footprint library pin | Any imported footprint, or the bytes (SHA-256) of a resolved 3D model, changes. Moving a footprint or track does not change it |
+
+A standalone board import derives its project ID from the whole board text, so
+there every derived ID changes with any edit. The guarantee covers imports into a
 fresh destination: importing into an open session keeps that session's ID
 allocation watermark, so IDs are never reused after Undo. IDs created by later
 edits stay random.

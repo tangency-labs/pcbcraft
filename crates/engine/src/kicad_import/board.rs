@@ -23,6 +23,7 @@ use std::{
 mod compound;
 mod outline;
 mod process;
+mod record_ids;
 mod reference_images;
 mod routing;
 mod silkscreen;
@@ -203,13 +204,13 @@ fn resolve_models(
 /// named as not yet run. Nothing is returned unless every check passes, so a refused import
 /// never yields a partly built project; a size limit stops at once.
 ///
-/// New IDs are seeded by the incoming project's ID, the board text, the settings and the
-/// metadata `resolve_model` returns for each referenced model path, so a reproducible
-/// schematic import followed by the same board and model files gives the same project,
-/// while changed model bytes (a different SHA-256) change the imported footprint library pin.
-/// Two groups use narrower seeds so board edits keep them (#1110): the layer, stackup and
-/// material IDs follow the project ID and the layer stack ([`setup_seed`]), and the board and
-/// rule set IDs follow the project ID alone.
+/// A reproducible schematic import followed by the same board, settings and model files gives
+/// the same project. IDs are seeded narrowly so a board edit keeps those it does not touch
+/// (#1110): the board and rule set IDs follow the project ID; the layer, stackup and material
+/// IDs also follow the layer stack ([`setup_seed`]); records without a KiCad UUID follow their
+/// kind and content ([`record_ids::RecordIds`]); saved nets follow their own pad; and the
+/// footprint library pin follows the converted definitions and model bytes ([`pin_definitions`]).
+/// Any other ID falls back to a stream seeded by the whole source.
 /// `resolve_model` is called once per distinct path, in source order.
 ///
 /// A footprint's printed silkscreen reference keeps its source position on the board. A visible
@@ -306,9 +307,8 @@ fn convert(
     let mut pad_nets = BTreeMap::new();
     let mut next = project.allocation_high_water();
     let mut asset_payloads = (*project.asset_payloads).clone();
-    // Drawn under the board seed, not taken from the schematic-derived project ID, so a
-    // board-only edit that changes a saved definition also changes its library pin.
-    let library = format!("kicad-{}", crate::fresh_id()?.simple());
+    // Replaced by `pin_definitions` once every definition is final.
+    let library = "kicad-import".to_owned();
     // Filled silkscreen from board-only footprints, in board coordinates, imported with the
     // board's own silkscreen polygons.
     let mut footprint_silk = Vec::new();
@@ -835,10 +835,12 @@ fn convert(
     project.asset_payloads = Arc::new(asset_payloads);
     project.numeric_id_high_water = Some(next);
     let allow_open = project.board.definitions.values().any(|definition| !definition.outline_segments.is_empty());
-    let outlined = record(&mut refusals, outline::import(&mut project, &source.edges, allow_open, &mut imported.report))?;
+    let mut record_ids = record_ids::RecordIds::new(project.id());
+    let outlined = record(&mut refusals, outline::import(&mut project, &source.edges, allow_open, &mut record_ids, &mut imported.report))?;
     if outlined {
         record(&mut refusals, outline::classify_footprint_exteriors(&mut project))?;
     }
+    pin_definitions(Arc::make_mut(&mut project.board))?;
     if outlined
         && source.footprints.iter().any(|footprint| !footprint.edges.is_empty())
         && let Some(view) = project.boards().next()
@@ -846,7 +848,10 @@ fn convert(
     {
         imported.report.note(&error);
     }
-    record(&mut refusals, silkscreen::import(&mut project, &source.silk_polygons, &footprint_silk, &source.silk_text, &mut imported.report))?;
+    record(
+        &mut refusals,
+        silkscreen::import(&mut project, &source.silk_polygons, &footprint_silk, &source.silk_text, &mut record_ids, &mut imported.report),
+    )?;
     let routed = routing::import(
         &mut project,
         &copper,
@@ -857,6 +862,7 @@ fn convert(
         &mut imported.report,
         &mut refusals,
         source.refused_routes,
+        &mut record_ids,
     );
     record(&mut refusals, routed)?;
     let complete_keepouts = match zones::import_pour_keepouts(&mut project, &source.pour_keepouts, &copper, &mut imported.report) {
@@ -877,6 +883,7 @@ fn convert(
             &copper,
             &source_nets,
             source.zone_record_count - complete_keepouts,
+            &mut record_ids,
             &mut imported.report,
         );
         record(&mut refusals, zoned)?;
@@ -895,6 +902,19 @@ fn convert(
     imported.report.note("other board drawings left out");
     imported.project = Arc::new(project);
     Ok(imported)
+}
+
+/// Give the imported definitions their library pin: a digest of every definition, including the
+/// SHA-256 of each resolved model and image. Moving a placement, track or drawing keeps the pin;
+/// changing a footprint or its model changes it. The definitions must be final, because the
+/// pinned library name promises their content.
+fn pin_definitions(board: &mut board::Board) -> Result<(), CommandError> {
+    use sha2::{Digest, Sha256};
+    let definitions: Vec<_> = board.definitions.values().collect();
+    let content = serde_json::to_vec(&definitions).map_err(|error| CommandError::Unavailable(format!("imported footprint pin: {error}")))?;
+    let digest = format!("{:x}", Sha256::digest(content));
+    board.rename_library(&format!("kicad-{}", &digest[..32]));
+    Ok(())
 }
 
 /// Record a board stage's refusal and go on, so the stages after it are checked too. `Ok(true)`
@@ -2258,6 +2278,47 @@ mod tests {
         for ((name, id), (_, other)) in before.1.iter().zip(&restacked.1) {
             assert_ne!(id, other, "layer {name} kept its ID across a changed stack");
         }
+    }
+
+    /// #1110: an added note and track keep every other record's ID, also for tracks and drawings without
+    /// a KiCad UUID, and keep the footprint library pin.
+    #[test]
+    fn an_added_record_keeps_the_ids_of_records_without_a_kicad_uuid() {
+        let plain = r#" (gr_rect (start 0 0) (end 25 25) (stroke (width 0.05) (type default)) (layer "Edge.Cuts"))
+            (gr_text "one" (at 4 3) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+            (segment (start 20 20) (end 21 20) (width 0.25) (layer "F.Cu") (net 0))
+            (segment (start 20 21) (end 21 21) (width 0.25) (layer "F.Cu") (net 0) (tstamp 5e0a11bc)))"#;
+        let board = format!("{}{plain}", ROUTED_BOARD.strip_suffix(')').unwrap());
+        let records = |board: &str| {
+            let schematic = super::super::import(SCHEMATIC, "Repeatable").unwrap();
+            let project = import(schematic, board).unwrap().project;
+            let view = project.boards().next().unwrap();
+            let drawings: BTreeSet<_> = view.drawings().iter().map(|drawing| drawing.id).collect();
+            let tracks: BTreeSet<_> = view.tracks().iter().map(|track| track.id).collect();
+            let pins: BTreeSet<_> = project.board.footprints().iter().map(|footprint| footprint.library.clone()).collect();
+            let nets: BTreeSet<_> = project.net_registry.records.iter().map(|record| record.id).collect();
+            (drawings, tracks, pins, nets)
+        };
+        let before = records(&board);
+        // The new records come first in the file, so a shared counter would shift every later ID.
+        let edited = board
+            .replacen(
+                r#"(gr_text "one""#,
+                r#"(gr_text "zero" (at 4 6) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15)))) (gr_text "one""#,
+                1,
+            )
+            .replacen(
+                "(segment (start 20 20)",
+                r#"(segment (start 20 19) (end 21 19) (width 0.25) (layer "F.Cu") (net 0)) (segment (start 20 20)"#,
+                1,
+            )
+            // The timestamp still names this track after it moves.
+            .replacen("(start 20 21) (end 21 21)", "(start 20 22) (end 21 22)", 1);
+        let after = records(&edited);
+        assert_eq!(after.0.len(), before.0.len() + 1);
+        assert_eq!(after.1.len(), before.1.len() + 1);
+        assert!(before.0.is_subset(&after.0) && before.1.is_subset(&after.1), "{before:?} {after:?}");
+        assert_eq!((before.2, before.3), (after.2, after.3));
     }
 
     /// A board-only edit that changes a footprint's pads gives that footprint a different

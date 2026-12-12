@@ -1841,7 +1841,7 @@ fn bus_sheet_pins_and_interface_labels_are_refused() {
 /// SHA-256 of each result ("refused" for a refusal) is compared with `fixture_digests.txt`,
 /// recorded from the code before #1029, except `notes-kicad10.kicad_sch`, recorded after #897
 /// kept imported notes' line breaks, and the two `divider.kicad_sch+…kicad_pcb` lines,
-/// recorded after #1110 derived the board, layer and rule set IDs from stable seeds. After
+/// recorded after #1110 derived board IDs from narrower seeds. After
 /// blessing on pre-#1029 code, restore those lines from Git (or bless again on current code
 /// and keep only those lines). Run with `PCBCRAFT_BLESS_IMPORT_DIGESTS=1` to rewrite
 /// that record instead; do so only on the code whose output is the reference.
