@@ -39,12 +39,15 @@ const MAX_ERROR_BOUND_MILLIONTHS: u32 = 500_000;
 const MASK_RULE: &str = "recorded_mask_thickness_as_cover_over_copper";
 
 /// Request overrides of the stackup's cross-section values; each is exact and carries no
-/// tolerance.
+/// tolerance. An omitted field uses the stackup value; an explicit null is refused.
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SectionOverrides {
+    #[serde(default, deserialize_with = "crate::board::setup::present")]
     height_nm: Option<i64>,
+    #[serde(default, deserialize_with = "crate::board::setup::present")]
     dk_millionths: Option<u32>,
+    #[serde(default, deserialize_with = "crate::board::setup::present")]
     copper_thickness_nm: Option<i64>,
 }
 

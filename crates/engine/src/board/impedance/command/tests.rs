@@ -238,6 +238,9 @@ fn refuses_malformed_requests() {
         json!({"side":"front","width_nm":360_000,"cover":{"thickness_nm":0,"dk_millionths":3_800_000}}),
         json!({"side":"front","width_nm":360_000,"cover":"bare"}),
         json!({"side":"front","width_nm":360_000,"section":{}}),
+        json!({"side":"front","width_nm":360_000,"section":{"height_nm":null,"dk_millionths":4_200_000}}),
+        json!({"side":"front","width_nm":360_000,"section":{"dk_millionths":null,"height_nm":200_000}}),
+        json!({"side":"front","width_nm":360_000,"section":{"copper_thickness_nm":null,"height_nm":200_000}}),
         json!({"side":"front","width_nm":360_000,"target":{"min_milliohm":55_000,"max_milliohm":45_000}}),
         json!({"side":"front","width_nm":360_000,"error_bound_millionths":0}),
     ] {
