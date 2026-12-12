@@ -122,6 +122,108 @@ impl LocalNets {
         Some(nets)
     }
 
+    /// Cooperatively give each fresh replacement fragment the original track's authored net,
+    /// yielding every `chunk` work steps so budgeted callers stay bounded per poll.
+    pub(super) async fn with_track_fragments_async(&self, origins: &BTreeMap<Uuid, Uuid>, chunk: usize) -> Option<Self> {
+        if self.copper.is_empty() {
+            return None;
+        }
+        let chunk = chunk.max(1);
+        let mut steps = 0usize;
+        let mut assignments: Vec<(Uuid, u32)> = Vec::new();
+        for (&fragment, original) in origins {
+            steps = steps.saturating_add(1);
+            if steps.is_multiple_of(chunk) {
+                super::work::yield_unit().await;
+            }
+            if fragment != *original
+                && let Some(&net) = self.copper.get(original)
+            {
+                assignments.push((fragment, net));
+            }
+        }
+        if assignments.is_empty() {
+            return None;
+        }
+
+        let mut names = BTreeMap::new();
+        for (&id, name) in &self.names {
+            steps = steps.saturating_add(1);
+            if steps.is_multiple_of(chunk) {
+                super::work::yield_unit().await;
+            }
+            names.insert(id, name.clone());
+        }
+
+        let mut pads: BTreeMap<u64, BTreeMap<String, u32>> = BTreeMap::new();
+        for (&footprint, pad_map) in &self.pads {
+            steps = steps.saturating_add(1);
+            if steps.is_multiple_of(chunk) {
+                super::work::yield_unit().await;
+            }
+            let mut copied = BTreeMap::new();
+            for (pad, &net) in pad_map {
+                steps = steps.saturating_add(1);
+                if steps.is_multiple_of(chunk) {
+                    super::work::yield_unit().await;
+                }
+                copied.insert(pad.clone(), net);
+            }
+            pads.insert(footprint, copied);
+        }
+
+        let mut copper = BTreeMap::new();
+        for (&object, &net) in &self.copper {
+            steps = steps.saturating_add(1);
+            if steps.is_multiple_of(chunk) {
+                super::work::yield_unit().await;
+            }
+            copper.insert(object, net);
+        }
+        for &(object, net) in &assignments {
+            steps = steps.saturating_add(1);
+            if steps.is_multiple_of(chunk) {
+                super::work::yield_unit().await;
+            }
+            copper.insert(object, net);
+        }
+
+        // `self.rows` is already sorted and `assignments` comes from `origins: BTreeMap<Uuid, Uuid>`,
+        // so `Row::Copper { object, net }` is already in strictly ascending `Row` order.
+        let mut rows = Vec::with_capacity(self.rows.len().saturating_add(assignments.len()));
+        let mut existing = self.rows.iter().peekable();
+        let mut added = assignments.into_iter().map(|(object, net)| Row::Copper { object, net }).peekable();
+        loop {
+            steps = steps.saturating_add(1);
+            if steps.is_multiple_of(chunk) {
+                super::work::yield_unit().await;
+            }
+            match (existing.peek(), added.peek()) {
+                (Some(&a), Some(b)) => {
+                    if a <= b {
+                        if let Some(item) = existing.next() {
+                            rows.push(item.clone());
+                        }
+                    } else if let Some(item) = added.next() {
+                        rows.push(item);
+                    }
+                }
+                (Some(_), None) => {
+                    if let Some(item) = existing.next() {
+                        rows.push(item.clone());
+                    }
+                }
+                (None, Some(_)) => {
+                    if let Some(item) = added.next() {
+                        rows.push(item);
+                    }
+                }
+                (None, None) => break,
+            }
+        }
+        Some(Self { names, pads, copper, rows })
+    }
+
     /// Preserve the existing table unless an edit removed an assigned object.
     pub(crate) fn without_deleted_objects(&self, board: &Board) -> Option<Self> {
         let has_placement = |footprint| board.placement(footprint).is_some();

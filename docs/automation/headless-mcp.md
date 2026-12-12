@@ -263,38 +263,54 @@ which holds about 1,600 via UUIDs; a longer `vias` list fails with
 larger selection in one undo step, use headless MCP on the saved project;
 splitting the list into several live requests makes each one its own undo step.
 
-`pcb.add_tracks` also accepts optional `remove_loops` and `dry_run` booleans.
+`pcb.add_tracks` also accepts optional `remove_loops`, `remove_vias` and `dry_run` booleans.
 When `remove_loops` is true, routing a new path that closes a cycle with existing
-copper on the same island removes the redundant old segments (and redundant
-internal vias, plus any authored teardrops attached to removed copper) in the
-same undo step while keeping pad connectivity and copper outside the cycle
-unchanged. A ring that already had two old paths before the route keeps both and
+copper on the same island removes the redundant old span (and redundant
+internal vias when `remove_vias` is true or omitted, plus any authored teardrops
+attached to removed copper) in the same undo step while keeping pad connectivity
+and copper outside the cycle unchanged. When the new route starts or ends at an
+interior point on an existing straight segment, that segment is split at the
+contact point(s): only the redundant sub-span is removed and the surviving outer
+tail(s) keep their layer, width and net with fresh UUIDs; a teardrop on a split
+segment moves to the surviving tail that still ends at its via instead of being
+removed. A ring that already had two old paths before the route keeps both and
 is not listed as kept. Old paths wider than the new route are kept and listed in
 `kept_narrower`. Locked copper and vias with an explicit net assignment
 (including board-local net assignments) or a test-point mark protect the old
 path and are listed in `kept_locked`. So is an old segment whose board-local
 net assignment no pad, via or new copper on the same island also carries, so
-the island never loses its only board-local net. So is old copper that touches
+the island never loses its only board-local net; a segment that is only split
+keeps its assignment on the surviving tails and is not protected. So is old copper that touches
 the outline of a copper pour (filled or not) whose net is the island's net or
-cannot be confirmed to differ: the pour may join that copper to pads the route
-does not reach, such as a remote pad on the pour's layer. The lock takes precedence: a
+cannot be confirmed to differ, whether it would be deleted whole or only split: the pour may
+join that copper to pads the route does not reach, such as a remote pad on the pour's layer.
+The lock takes precedence: a
 wider old path that also holds locked or protected copper is kept, with only
-those IDs listed in `kept_locked` and nothing listed in `kept_narrower`. If
+those IDs listed in `kept_locked` and nothing listed in `kept_narrower`. When
+`remove_vias` is false, old loop chains that would require deleting an internal
+old via are kept and those internal via IDs are listed in `kept_vias`. If
 removing the planned paths would disconnect any surviving pad, via or
 segment (for example an old spur that touched only a removed end cap), the
-island keeps all its old copper and still lists the reasons above. Overly dense contact clusters that exceed
-the loop-removal contact or expansion bound are refused with `cap_exceeded`
-without mutating the board.
-When `remove_loops` or `dry_run` is true, the response is `revision` plus
+island keeps all its old copper and still lists the reasons above. Overly dense
+contact clusters that exceed the loop-removal contact or expansion bound are
+refused with `cap_exceeded` without mutating the board.
+When `remove_loops` is true without `dry_run`, the response is `revision`,
 `loop_removal` (`board`, `added_tracks`, `added_vias`, `removed_tracks`,
-`removed_vias`, `removed_teardrops`, `kept_narrower`, `kept_locked`, `changed`,
-`dry_run`), plus `track_ids`, `via_ids` and `replacement_track_ids` when
-published. Previewing loop removals requires both `dry_run: true` and
-`remove_loops: true` (`dry_run: true` alone reports added copper without
-planning removals); with `dry_run` true, revision and history stay unchanged and
-nothing is published. When either `remove_loops` or `dry_run` is true, callers
-must omit `replacements` and `via_moves` completely, including empty arrays,
-because loop removal would treat displaced copper as old copper.
+`removed_vias`, `removed_teardrops`, `split_tracks`, `kept_narrower`,
+`kept_locked`, `kept_vias`, `changed`, `dry_run`), and the created-copper ID
+fields (`track_ids`, `via_ids`, `replacement_track_ids`). When `dry_run` is true
+(with or without `remove_loops`), the response is `revision` plus `loop_removal`
+only (`track_ids`, `via_ids`, and `replacement_track_ids` are omitted), and
+revision and history stay unchanged. Previewing loop removals requires both
+`dry_run: true` and `remove_loops: true` (`dry_run: true` alone skips loop
+removal and reports added copper plus any teardrops dropped by regeneration). `removed_tracks` includes the original UUID
+of any split old track, while `split_tracks` lists `{original, kept_tracks}` for
+each split track and `added_tracks` / `added_vias` list only the newly routed
+copper. `remove_loops` and `dry_run` also work alongside `replacements` and
+`via_moves` (including empty arrays): displaced neighbor tracks and moved vias
+are excluded from old-loop removal and from `added_tracks` / `added_vias`. On a
+board that stores circular arcs, `pcb.add_tracks` plans no removals (its
+`loop_removal` lists only the added copper).
 
 `pcb.replace_track_path` replaces one connected run of track segments with a new
 path between the same two ends in one undo step, so a straight run can become a

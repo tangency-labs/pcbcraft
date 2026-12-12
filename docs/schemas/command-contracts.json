@@ -4960,6 +4960,9 @@
           "remove_loops": {
             "type": "boolean"
           },
+          "remove_vias": {
+            "type": "boolean"
+          },
           "replacements": {
             "items": {
               "additionalProperties": false,

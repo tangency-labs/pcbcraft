@@ -1921,10 +1921,6 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
             }
-            board::track::ADD_TRACKS => {
-                assert!(props.remove("remove_loops").is_some());
-                assert!(props.remove("dry_run").is_some());
-            }
             board::clipboard::COPY | board::clipboard::CUT | board::clipboard::DELETE | board::movement::MOVE_ITEMS => {
                 assert!(props["items"]["properties"].as_object_mut().unwrap().remove("arcs").is_some());
             }
@@ -1969,6 +1965,11 @@ fn a_eco_compat_exact_base_command_contracts() {
                 for field in ["net", "net_id", "net_status", "connected_to_pad", "geometry_error"] {
                     assert_eq!(item.remove(field), Some(json!({})), "{field}");
                 }
+            }
+            board::track::ADD_TRACKS => {
+                assert!(props.remove("remove_loops").is_some());
+                assert!(props.remove("remove_vias").is_some());
+                assert!(props.remove("dry_run").is_some());
             }
             crate::ADD_DRAWING | crate::SET_DRAWING => {
                 assert!(props.remove("arcs").is_some());

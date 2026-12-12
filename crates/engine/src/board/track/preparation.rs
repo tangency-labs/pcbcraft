@@ -252,6 +252,7 @@ pub struct CopperEditJob {
     phase: u8,
     candidate: Option<Arc<Project>>,
     added: BTreeSet<Uuid>,
+    displaced: BTreeSet<Uuid>,
     /// Where each added track and via sits on a requested route, to place a refused join.
     route: RouteIndex,
     /// The direct pad policy the island pass used, `None` when it joined no pad pairs.
@@ -463,6 +464,7 @@ impl Session {
             phase: 0,
             candidate: None,
             added: BTreeSet::new(),
+            displaced: BTreeSet::new(),
             route: RouteIndex::new(),
             pad_ties: None,
             moved_footprints: BTreeSet::new(),
@@ -958,13 +960,25 @@ impl CopperEditJob {
     /// `remove_loops` or `dry_run` was requested without running the planner), reconciling
     /// `removed_teardrops` against the final regenerated board so dry runs match applied edits.
     fn take_loop_removal_report(&mut self, candidate: Option<&Project>) -> (Option<LoopRemovalReport>, bool) {
-        let (remove_loops, dry_run) = add_tracks_loop_flags(self.command, &self.params);
+        let (remove_loops, dry_run, _) = loop_flags(self.command, &self.params);
         let mut loop_removal = self.loop_removal.take().or_else(|| {
             if remove_loops || dry_run {
                 Some(match candidate {
                     Some(project) => {
-                        let added_tracks = project.board.tracks.iter().filter(|t| self.added.contains(&t.id)).map(|t| t.id).collect();
-                        let added_vias = project.board.vias.iter().filter(|v| self.added.contains(&v.id)).map(|v| v.id).collect();
+                        let added_tracks = project
+                            .board
+                            .tracks
+                            .iter()
+                            .filter(|t| self.added.contains(&t.id) && !self.displaced.contains(&t.id))
+                            .map(|t| t.id)
+                            .collect();
+                        let added_vias = project
+                            .board
+                            .vias
+                            .iter()
+                            .filter(|v| self.added.contains(&v.id) && !self.displaced.contains(&v.id))
+                            .map(|v| v.id)
+                            .collect();
                         LoopRemovalReport { added_tracks, added_vias, ..LoopRemovalReport::default() }
                     }
                     None => LoopRemovalReport::default(),
@@ -1052,15 +1066,21 @@ impl CopperEditJob {
     /// Initialize the resumable loop-removal planner when `pcb.add_tracks` runs with
     /// `remove_loops: true`; returns `false` when no loop removal is requested.
     fn start_loop_removal(&mut self) -> bool {
-        let (remove_loops, _) = add_tracks_loop_flags(self.command, &self.params);
+        let (remove_loops, _, remove_vias) = loop_flags(self.command, &self.params);
         if !remove_loops || self.loop_removal.is_some() {
+            return false;
+        }
+        // The cleanup graph holds only pads, straight tracks and vias, so a board with circular
+        // arcs (validated by `advance_arc_route`) is left as it is rather than risk deleting
+        // copper that an arc keeps connected.
+        if self.candidate.as_ref().is_some_and(|candidate| !candidate.board.arcs.is_empty()) {
             return false;
         }
         let (Some(candidate), Some(lands)) = (self.candidate.take(), self.lands.clone()) else {
             return false;
         };
         let members = self.loop_members.take().unwrap_or_default();
-        self.loop_planner = Some(loops::Planner::new(candidate, lands, members, self.added.clone()));
+        self.loop_planner = Some(loops::Planner::new(candidate, lands, members, self.added.clone(), self.displaced.clone(), remove_vias));
         true
     }
     /// Advance loop removal in bounded units; dropping the job cancels unfinished work cleanly.
@@ -1076,12 +1096,21 @@ impl CopperEditJob {
         };
         self.loop_planner = None;
         let (candidate, report) = prepared?;
+        if report.changed() {
+            self.relation_groups = None;
+            self.via_inspection = None;
+        }
         let needs_revalidation = !candidate.board.teardrops.is_empty()
             || (report.changed() && (has_placed_net_ties(&candidate) || self.needs_relation_islands(&candidate)));
-        if needs_revalidation && let Some(lands) = &self.lands {
-            // Rebuild copper contacts and run teardrop regeneration, net-tie validation or
-            // relation island checks against the post-loop-removal board before finalizing.
+        let needs_via_inspection = self.inspect_vias && self.via_inspection.is_none();
+        if (needs_revalidation || needs_via_inspection)
+            && let Some(lands) = &self.lands
+        {
+            // Rebuild copper contacts and run teardrop regeneration, net-tie validation,
+            // relation island checks, or routed via inspection against the post-loop-removal
+            // board before finalizing.
             self.relation_groups = None;
+            self.relation_only_contacts = !needs_revalidation;
             self.builder = Some(IslandBuilder::new(lands, &candidate.board.tracks, &candidate.board.vias));
             self.via_next = 0;
             self.assigned.clear();
@@ -1090,9 +1119,6 @@ impl CopperEditJob {
             self.phase = 2;
             self.work = 0;
             return Ok(false);
-        }
-        if report.changed() {
-            self.relation_groups = None;
         }
         self.candidate = Some(candidate);
         self.loop_removal = Some(report);
@@ -1405,13 +1431,13 @@ impl CopperEditJob {
             }
             0 => {
                 if self.command == ADD_TRACKS {
-                    refuse_loop_flags_with_displacements(self.command, &self.params)?;
                     self.displacements = replacements::Changes::from_params(&self.params)?;
                 }
-                let CandidateEdit { candidate, added, route, replacements, report, first_segment_width_nm, contact_check, created } =
+                let CandidateEdit { candidate, added, displaced, route, replacements, report, first_segment_width_nm, contact_check, created } =
                     edit_candidate(&self.context.source.snapshot, self.command, &self.params, self.displacements.as_ref())?;
                 self.created = created;
                 self.added = added;
+                self.displaced = displaced;
                 self.route = route;
                 self.report = report;
                 self.contact_check = contact_check;
@@ -1574,7 +1600,7 @@ impl CopperEditJob {
                         || candidate.has_dimensional_net_classes()
                         || vias.iter().any(|v| v.net_assignment.is_some())
                         || has_placed_net_ties(candidate);
-                    let needs_loop_islands = add_tracks_loop_flags(self.command, &self.params).0 && self.loop_removal.is_none();
+                    let needs_loop_islands = loop_flags(self.command, &self.params).0 && self.loop_removal.is_none();
                     if needs_class_islands {
                         let copper = IslandBuilder::copper_from_members(lands, tracks, vias, &members);
                         let ties = direct_pad_ties(candidate, self.context.source.target);
@@ -1692,7 +1718,7 @@ impl CopperEditJob {
                 return Ok(true);
             }
             3 => {
-                let needs_loop_removal = add_tracks_loop_flags(self.command, &self.params).0 && self.loop_removal.is_none();
+                let needs_loop_removal = loop_flags(self.command, &self.params).0 && self.loop_removal.is_none();
                 // A via address is scoped to the project, not to a particular candidate track.
                 // Enumerate local identities once in cancellable batches before resolving policy.
                 if let Some(project) = &self.candidate
@@ -1752,7 +1778,7 @@ impl CopperEditJob {
                         self.relation_groups = Some(merged.clone());
                     }
                     if let Some((copper, members)) = self.class_islands.take() {
-                        if view.teardrops().is_empty() {
+                        if view.teardrops().is_empty() || (needs_loop_removal && self.replacement_origins.is_some()) {
                             if self.inspect_vias {
                                 let inspection_members = if view.vias().iter().any(|via| via.net_assignment.is_some()) { &merged } else { &members };
                                 let presentation = view.net_presentation_from_contacts(lands, inspection_members, false, None);
@@ -1874,6 +1900,11 @@ impl CopperEditJob {
                 }
                 if self.regeneration.is_some() {
                     self.phase = 5;
+                    self.work = 0;
+                    return Ok(false);
+                }
+                if loop_flags(self.command, &self.params).0 && self.loop_removal.is_none() && self.start_loop_removal() {
+                    self.phase = PHASE_LOOP_REMOVAL;
                     self.work = 0;
                     return Ok(false);
                 }
@@ -2004,25 +2035,18 @@ impl CopperEditJob {
     }
 }
 
-/// Loop removal treats every copper item the route did not add as old copper, so it would
-/// remove or report the tracks and vias this same command displaces. Refuse the combination
-/// until loop removal can tell displaced copper apart.
-fn refuse_loop_flags_with_displacements(command: &'static str, params: &Value) -> Result<(), CommandError> {
-    let (remove_loops, dry_run) = add_tracks_loop_flags(command, params);
-    if (remove_loops || dry_run) && (params.get("replacements").is_some() || params.get("via_moves").is_some()) {
-        return Err(CommandError::InvalidParams(
-            "remove_loops and dry_run cannot be combined with replacements or via_moves; the displaced copper would be treated as old copper.".into(),
-        ));
-    }
-    Ok(())
-}
-
-/// Read the optional `remove_loops` and `dry_run` flags for `pcb.add_tracks` edits.
-fn add_tracks_loop_flags(command: &'static str, params: &Value) -> (bool, bool) {
+/// Read the loop-removal flags (`remove_loops`, `dry_run`, `remove_vias`) for `pcb.add_tracks`
+/// edits. `remove_vias` defaults to `true` when omitted so loop removal removes redundant
+/// internal vias unless the caller opts out with `remove_vias: false`.
+fn loop_flags(command: &'static str, params: &Value) -> (bool, bool, bool) {
     if command != ADD_TRACKS {
-        return (false, false);
+        return (false, false, true);
     }
-    (params.get("remove_loops").and_then(Value::as_bool) == Some(true), params.get("dry_run").and_then(Value::as_bool) == Some(true))
+    (
+        params.get("remove_loops").and_then(Value::as_bool) == Some(true),
+        params.get("dry_run").and_then(Value::as_bool) == Some(true),
+        params.get("remove_vias").and_then(Value::as_bool) != Some(false),
+    )
 }
 
 #[cfg(test)]
@@ -2932,10 +2956,11 @@ mod tests {
     #[test]
     fn phase0_loop_flags_follow_add_tracks_only() {
         let both = json!({"remove_loops": true, "dry_run": true});
-        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &both), (true, true));
-        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &json!({"remove_loops": true})), (true, false));
-        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &json!({"dry_run": true})), (false, true));
-        assert_eq!(add_tracks_loop_flags(ADD_TRACKS, &json!({})), (false, false));
-        assert_eq!(add_tracks_loop_flags(MOVE_TRACKS, &both), (false, false));
+        assert_eq!(loop_flags(ADD_TRACKS, &both), (true, true, true));
+        assert_eq!(loop_flags(ADD_TRACKS, &json!({"remove_loops": true})), (true, false, true));
+        assert_eq!(loop_flags(ADD_TRACKS, &json!({"remove_loops": true, "remove_vias": false})), (true, false, false));
+        assert_eq!(loop_flags(ADD_TRACKS, &json!({"dry_run": true})), (false, true, true));
+        assert_eq!(loop_flags(ADD_TRACKS, &json!({})), (false, false, true));
+        assert_eq!(loop_flags(MOVE_TRACKS, &both), (false, false, true));
     }
 }

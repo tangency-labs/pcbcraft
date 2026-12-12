@@ -1450,21 +1450,28 @@ end where no other track ends and no via or pad touches, so junctions and
 connections stay where they are; locked segments are left alone.
 
 When re-routing an existing connection through `pcb.add_tracks`, passing
-`remove_loops: true` deletes the redundant old segments (and any now-redundant
-internal vias, reporting any removed authored teardrops in `removed_teardrops`)
-of the cycle closed by the new route in the same undo step, leaving pad
-connectivity and copper outside the cycle unchanged; a ring that already had two
-old paths keeps both. Loop removal keeps and reports old paths that are wider
-than the new route, contain locked copper, or contain an internal via with an
-explicit net assignment (including board-local net assignments) or a test-point
-mark, or a segment whose board-local net no pad, via or new copper on the same
-island also carries (every such old segment is kept, so the island never loses
-that net), or copper that touches a copper pour of the same net (or of a net
-that cannot be confirmed), since the pour may connect it to other pads. Locked
-copper is reported in place of the wider-path reason when a path has both.
-Previewing loop removals without changing the board requires both
-`remove_loops: true` and `dry_run: true`, with `replacements` and `via_moves`
-omitted.
+`remove_loops: true` deletes the redundant old span (and any now-redundant
+internal vias unless `remove_vias: false` is set, reporting any removed authored
+teardrops in `removed_teardrops`) of the cycle closed by the new route in the
+same undo step, splitting straight segments at interior contact points so
+surviving outer tails stay intact (a teardrop on a split segment moves to the
+tail that still ends at its via) while pad connectivity and copper outside the
+cycle remain unchanged; a ring that already had two old paths keeps both. Loop
+removal works alongside `replacements` and `via_moves` (excluding displaced
+copper from loop removal) and keeps and reports old paths that are wider than
+the new route, contain locked copper, contain an internal via with an explicit
+net assignment (including board-local net assignments) or a test-point mark,
+contain a segment whose board-local net no pad, via or new copper on the same
+island also carries (such a segment is kept whenever it would be deleted whole,
+so the island never loses that net; a segment that is only split keeps the
+assignment on its surviving tails), touch a copper pour of the same net (or
+of a net that cannot be confirmed), since the pour may connect them to other
+pads, or (when `remove_vias: false`) contain an internal old via. Locked copper is
+reported in place of the wider-path reason when a path has both. Previewing loop
+removals without changing the board requires both `remove_loops: true` and
+`dry_run: true`; the preview returns the same `loop_removal` diff (including
+`split_tracks` and `kept_vias`). On a board that stores circular arcs, loop
+removal plans no removals.
 
 The **Tracks** and **Vias**
 selection filters turn picking of each off, by click, drag, U or box, and drop that kind
