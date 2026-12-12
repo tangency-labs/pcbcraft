@@ -1996,6 +1996,15 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::DELETE_ITEMS | crate::DELETE_SYMBOL => {
                 assert_eq!(props.remove("keep_wires"), Some(json!({"type": "boolean", "default": false})), "{name}");
             }
+            // Schematic moves reporting net changes (#963): optional `dry_run`, and every list of
+            // the moved `items` optional. Nothing else changes.
+            crate::MOVE_ITEMS | crate::MIRROR_ITEMS | crate::MOVE_SYMBOL | crate::ROTATE_SYMBOL | crate::MIRROR_SYMBOL => {
+                assert_eq!(props.remove("dry_run"), Some(json!({"type": "boolean"})), "{name}");
+                if let Some(items) = props.get_mut("items") {
+                    let items = items.as_object_mut().unwrap();
+                    assert_eq!(items.insert("required".into(), json!(["symbols", "wires"])), None, "{name}");
+                }
+            }
             // Optional global label shape (#876): one of five strings, or null to clear it.
             crate::net_labels::ADD | crate::net_labels::SET => {
                 let shape = json!({"enum": ["input", "output", "bidirectional", "tri_state", "passive", null]});
