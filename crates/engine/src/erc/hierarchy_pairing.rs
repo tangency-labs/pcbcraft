@@ -138,6 +138,15 @@ pub fn extract_interfaces(project: &Project) -> (Vec<SheetPinEntry>, Vec<ChildLa
     extract_from_sheets(project.id(), project.sheets.iter())
 }
 
+/// Extract parent sheet pins and child hierarchical labels in two passes over `sheets`.
+///
+/// The first pass indexes every sheet by UUID and records the first parent sheet-symbol placement
+/// for each referenced child so shared hierarchical paths can be built up front. The second pass
+/// derives parent-side pins for each sheet symbol from its resolved child's labels via
+/// `pins_for_labels`, skipping symbols whose child sheet is missing from the snapshot, and records
+/// every sheet's hierarchical labels with its optional parent placement. This determines the exact
+/// pin and label sets handed to `check_interfaces` (dangling subsheet references emit no pins,
+/// while labels on unparented sheets still reach evaluation with `parent: None`).
 fn extract_from_sheets<'a>(project: Uuid, sheets: impl Iterator<Item = &'a SchematicSheet> + Clone) -> (Vec<SheetPinEntry>, Vec<ChildLabelEntry>) {
     let mut by_id = BTreeMap::new();
     let mut parents: BTreeMap<Uuid, (Uuid, u64, Point)> = BTreeMap::new();

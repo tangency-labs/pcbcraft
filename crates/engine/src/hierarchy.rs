@@ -185,6 +185,13 @@ pub struct SheetPin<'a> {
 }
 
 impl SheetSymbol {
+    /// Minimum extent required to fit `labels`, starting from `MIN_SHEET_SYMBOL_SIZE`.
+    ///
+    /// Explicit `parent_pin` offsets constrain `x_nm` for `PinEdge::Top` and `PinEdge::Bottom`,
+    /// and `y_nm` for `PinEdge::Left` and `PinEdge::Right`. Unplaced automatic slots constrain
+    /// `y_nm` to `(slot * 2 + 6) * GRID_NM`, leaving two grid units of clearance below
+    /// `automatic_offset(slot)`. Shared by `size_for_labels`, `pins_for_labels`, and
+    /// `Project::sheet_symbol_min_size` so editor layout and ERC evaluate the same bounds.
     fn min_size(labels: &[Label]) -> Point {
         let mut size = MIN_SHEET_SYMBOL_SIZE;
         for label in labels {
