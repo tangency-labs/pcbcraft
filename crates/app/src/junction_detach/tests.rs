@@ -441,3 +441,71 @@ fn long_name_lists_are_capped() {
     assert_eq!(super::describe(&side(5)), "U1 pin 1, U2 pin 1, U3 pin 1, U4 pin 1, U5 pin 1 (2 wires)");
     assert_eq!(super::describe(&Side { wires: vec!["wire-1".into()], ..Side::default() }), "1 wire");
 }
+
+/// Opening Detach Branch from a detached window binds its originating source view while the
+/// dialog runs in the main window, so switching branches updates the detached canvas's free-end
+/// mark and Cancel clears it without touching the main window's canvas.
+#[test]
+fn detached_window_branch_changes_and_cancel_update_the_source_canvas() {
+    let mut h = harness();
+    let root = h.state().views.active.id();
+    let junction = junction(&h);
+    let branch = branch(&h);
+    let revision = h.state().session.revision();
+
+    let detached_host = h.state_mut().views.open_window(root).unwrap();
+    let detached = h.state().views.hosts[&detached_host].focused;
+    let leg = {
+        let project = h.state().session.project().unwrap();
+        crate::schematic_canvas::LegTarget::at_junction(project, &branch, junction, revision).unwrap()
+    };
+    h.state_mut().views.bind(detached);
+    h.state_mut().begin_detach_branch(&leg);
+    h.state_mut().views.bind(root);
+    h.run();
+
+    assert!(matches!(h.state().dialog, Dialog::DetachBranch(_)));
+    assert_eq!(h.state().views.active.id(), root);
+    assert!(h.state().views.view(root).unwrap().schematic.selected_leg.is_none());
+    let marked = h.state().views.view(detached).unwrap().schematic.selected_leg.as_ref().unwrap();
+    assert_eq!(marked.wire, branch);
+    assert!(marked.detaching);
+
+    let other = edit(&h).branches.iter().find(|b| b.wire != branch).unwrap().clone();
+    let row = format!("Choose branch {}", super::branch_text(&other));
+    click(&mut h, &row);
+
+    assert_eq!(chosen(&h), other.wire);
+    assert_eq!(h.state().views.active.id(), root);
+    assert!(h.state().views.view(root).unwrap().schematic.selected_leg.is_none());
+    let updated = h.state().views.view(detached).unwrap().schematic.selected_leg.as_ref().unwrap();
+    assert_eq!(updated.wire, other.wire);
+    assert!(updated.detaching);
+    assert_eq!(h.state().views.view(detached).unwrap().schematic.selection.single_wire(), Some(other.wire.as_str()));
+
+    click(&mut h, "Cancel");
+
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().views.active.id(), root);
+    assert!(h.state().views.view(root).unwrap().schematic.selected_leg.is_none());
+    assert!(h.state().views.view(detached).unwrap().schematic.selected_leg.is_none(), "Cancel must clear the detached canvas's free-end mark");
+    assert_eq!(h.state().views.view(detached).unwrap().schematic.selection.single_wire(), Some(other.wire.as_str()));
+}
+
+/// A contact-style net label placed at the T-junction keeps a detached branch on the trunk net,
+/// so the dialog shows the still-connected warning rather than claiming the branch separates.
+#[test]
+fn a_contact_net_label_at_the_junction_warns_the_branch_stays_connected() {
+    let mut app = tee();
+    let at = grid(1, 0);
+    let revision = app.session.revision();
+    let params = json!({"name":"SIG","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":revision});
+    app.session.apply(pcbcraft_engine::net_labels::ADD, &params).unwrap();
+    let mut h = harness_on(app);
+    let branch = branch(&h);
+    open(&mut h);
+    assert_eq!(chosen(&h), branch);
+    assert!(edit(&h).preview.as_ref().unwrap().still_connected);
+    h.get_by_label("This branch still reaches the junction through another route.");
+}

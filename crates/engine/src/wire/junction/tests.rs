@@ -1,5 +1,5 @@
 use super::*;
-use crate::{DETACH_JUNCTION_BRANCH, DRAW_WIRE, HEAL_WIRES, PLACE_SYMBOL, persistence};
+use crate::{DETACH_JUNCTION_BRANCH, DRAW_WIRE, HEAL_WIRES, PLACE_SYMBOL, net_labels, persistence};
 use serde_json::json;
 
 /// Build a model point in schematic grid units.
@@ -412,4 +412,136 @@ fn detach_two_wire_join_keeps_end_in_place_and_separate_after_heal_and_reopen() 
     let healed_after_reopen = reopened_session.snapshot().unwrap();
     assert_eq!(wiring(&healed_after_reopen), wiring(&healed));
     assert_separated(&healed_after_reopen);
+}
+
+/// A contact-style net label placed at a T-junction joins every wire touching that coordinate
+/// in the committed connectivity builder, so detaching one branch still leaves it connected to
+/// the trunk. The preview must report `still_connected = true` and include the label and branch
+/// on both sides, matching the committed project.
+#[test]
+fn a_contact_net_label_at_the_junction_keeps_the_branch_connected() {
+    let (mut s, junction, branch) = tee();
+    run(&mut s, net_labels::ADD, json!({"name":"SIG","style":"local","x_nm":p(5,0).x_nm,"y_nm":p(5,0).y_nm}));
+    let before = s.snapshot().unwrap();
+    let label = before.net_labels()[0].id;
+    let nets = before.connectivity().nets.len();
+    let params = json!({"junction":format!("junction-{junction}"),"wire":branch,"expected_revision":s.revision()});
+    let preview = s.inspect_junction(&params).unwrap().detach.unwrap();
+    assert!(preview.still_connected);
+    assert_eq!(preview.stays, preview.separates);
+    assert!(preview.stays.wires.contains(&branch));
+    assert!(preview.stays.interfaces.contains(&WireEndpoint::NetLabel(label)));
+    assert!(preview.stays.names.iter().any(|name| name == "net label SIG"), "{:?}", preview.stays.names);
+    assert_eq!(preview.stays.terminals.len(), 1);
+    let pin = preview.stays.terminals[0];
+
+    // Direct `with_detached_branch` must also invalidate `named_graph` so callers reading
+    // `connectivity()` on the candidate do not see stale cached nets.
+    let wire_id = parse_id(&branch, "wire-").unwrap();
+    let candidate = before.with_detached_branch(junction, wire_id, preview.new_end).unwrap();
+    let candidate_conn = candidate.connectivity();
+    assert_eq!(
+        candidate_conn.net_index_for_endpoint(WireEndpoint::Junction(junction)),
+        candidate_conn.net_index_for_endpoint(WireEndpoint::Junction(preview.new_end)),
+    );
+
+    s.apply(DETACH_JUNCTION_BRANCH, &params).unwrap();
+    let after = s.project().unwrap();
+    let conn = after.connectivity();
+    assert_eq!(conn.nets.len(), nets);
+    let trunk_net = conn.net_index_for_endpoint(WireEndpoint::Junction(junction)).unwrap();
+    assert_eq!(conn.net_index_for_endpoint(WireEndpoint::Junction(preview.new_end)), Some(trunk_net));
+    assert_eq!(conn.net_index_for_endpoint(WireEndpoint::NetLabel(label)), Some(trunk_net));
+    assert_eq!(conn.net_index_for(pin), Some(trunk_net));
+    assert_eq!(after.side_from(WireEndpoint::Junction(junction)), preview.stays);
+    assert_eq!(after.side_from(WireEndpoint::Junction(preview.new_end)), preview.separates);
+}
+
+/// A contact-style net label on an unbroken wire passing through the branch's far end bridges
+/// the detached branch back to the trunk in committed connectivity; the preview must follow
+/// that passing-wire contact, while the same layout without the label must still separate.
+#[test]
+fn a_contact_net_label_on_a_passing_wire_joins_the_preview_to_the_trunk() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"PassingLabel"})).unwrap();
+    run(&mut s, DRAW_WIRE, json!({"from":p(0,0),"to":p(10,0),"bends":[]}));
+    let trunk = s.project().unwrap().wires()[0].id();
+    run(&mut s, DRAW_WIRE, json!({"from":{"wire":trunk,"at":p(5,0)},"to":p(5,6),"bends":[],"auto_heal":false}));
+    let project = s.project().unwrap();
+    let (junction, _) = project.junctions().find(|(id, _)| project.junction_degree(*id) == 3).unwrap();
+    let (right_end, _) = project.junctions().find(|(_, at)| *at == p(10, 0)).unwrap();
+    // Run a wire from the trunk's right end down to (10, 6) and straight past (5, 6) to (0, 6),
+    // with no junction at (5, 6) so only a contact label can join the branch foot to it.
+    let pass_wire = json!({"from":{"junction":format!("junction-{right_end}")},"to":p(0,6),"bends":[p(10,6)],"auto_heal":false});
+    run(&mut s, DRAW_WIRE, pass_wire);
+    let project = s.project().unwrap();
+    let branch = project
+        .wires()
+        .iter()
+        .find(|w| w.endpoints.contains(&WireEndpoint::Junction(junction)) && project.wire_path(w).contains(&p(5, 6)))
+        .unwrap()
+        .id();
+    let passing = project
+        .wires()
+        .iter()
+        .find(|w| w.endpoints.contains(&WireEndpoint::Junction(right_end)) && project.wire_path(w).contains(&p(0, 6)))
+        .unwrap()
+        .id();
+
+    // Without a contact marker at (5, 6), the coincident branch foot and passing wire stay separate.
+    let params = json!({"junction":format!("junction-{junction}"),"wire":branch,"expected_revision":s.revision()});
+    let separate = s.inspect_junction(&params).unwrap().detach.unwrap();
+    assert!(!separate.still_connected);
+    assert_eq!(separate.separates.wires, vec![branch.clone()]);
+    assert!(!separate.separates.wires.contains(&passing));
+
+    // Adding a contact-style net label at (5, 6) links the branch foot to the passing wire.
+    run(&mut s, net_labels::ADD, json!({"name":"BRIDGE","style":"global","x_nm":p(5,6).x_nm,"y_nm":p(5,6).y_nm}));
+    let label = s.project().unwrap().net_labels()[0].id;
+    let nets = s.project().unwrap().connectivity().nets.len();
+    let params = json!({"junction":format!("junction-{junction}"),"wire":branch,"expected_revision":s.revision()});
+    let linked = s.inspect_junction(&params).unwrap().detach.unwrap();
+    assert!(linked.still_connected);
+    assert!(linked.separates.wires.contains(&passing));
+    assert!(linked.separates.interfaces.contains(&WireEndpoint::NetLabel(label)));
+    assert!(linked.separates.names.iter().any(|name| name == "net label BRIDGE"), "{:?}", linked.separates.names);
+
+    s.apply(DETACH_JUNCTION_BRANCH, &params).unwrap();
+    let after = s.project().unwrap();
+    let conn = after.connectivity();
+    assert_eq!(conn.nets.len(), nets);
+    let trunk_net = conn.net_index_for_endpoint(WireEndpoint::Junction(junction));
+    assert_eq!(trunk_net, conn.net_index_for_endpoint(WireEndpoint::Junction(linked.new_end)));
+}
+
+/// A contact-style net label mid-way along the detached branch (away from the junction) is listed
+/// on the separating side only, while a non-contact bus label at the junction does not prevent
+/// separation.
+#[test]
+fn contact_label_on_branch_separates_and_bus_label_at_junction_makes_no_contact() {
+    let (mut s, junction, branch) = tee();
+    run(&mut s, net_labels::ADD, json!({"name":"TAP","style":"local","x_nm":p(5,2).x_nm,"y_nm":p(5,2).y_nm}));
+    run(&mut s, net_labels::ADD, json!({"name":"D[0..3]","style":"bus","x_nm":p(5,0).x_nm,"y_nm":p(5,0).y_nm}));
+    let project = s.project().unwrap();
+    let tap = project.net_labels().iter().find(|l| l.name == "TAP").unwrap().id;
+    let bus = project.net_labels().iter().find(|l| l.name == "D[0..3]").unwrap().id;
+    let nets = project.connectivity().nets.len();
+
+    let params = json!({"junction":format!("junction-{junction}"),"wire":branch,"expected_revision":s.revision()});
+    let preview = s.inspect_junction(&params).unwrap().detach.unwrap();
+    assert!(!preview.still_connected);
+    assert!(preview.separates.interfaces.contains(&WireEndpoint::NetLabel(tap)));
+    assert!(preview.separates.names.iter().any(|name| name == "net label TAP"), "{:?}", preview.separates.names);
+    assert!(!preview.stays.interfaces.contains(&WireEndpoint::NetLabel(tap)));
+    assert!(!preview.stays.interfaces.contains(&WireEndpoint::NetLabel(bus)));
+    assert!(!preview.separates.interfaces.contains(&WireEndpoint::NetLabel(bus)));
+
+    s.apply(DETACH_JUNCTION_BRANCH, &params).unwrap();
+    let after = s.project().unwrap();
+    let conn = after.connectivity();
+    assert_eq!(conn.nets.len(), nets + 1);
+    let branch_net = conn.net_index_for_endpoint(WireEndpoint::Junction(preview.new_end)).unwrap();
+    let trunk_net = conn.net_index_for_endpoint(WireEndpoint::Junction(junction)).unwrap();
+    assert_ne!(branch_net, trunk_net);
+    assert_eq!(conn.net_index_for_endpoint(WireEndpoint::NetLabel(tap)), Some(branch_net));
 }

@@ -203,6 +203,50 @@ impl Project {
             .chain(self.hierarchy_endpoints())
     }
 
+    /// Authored contact markers on this sheet (contact-style net labels and power terminals):
+    /// endpoint, net name, anchor coordinate and whether the marker is global.
+    pub(crate) fn contact_markers(&self) -> impl Iterator<Item = (WireEndpoint, &str, Point, bool)> + '_ {
+        self.net_labels()
+            .iter()
+            .filter(|label| label.style.contact())
+            .map(|label| (WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at, label.style.global()))
+            .chain(self.power_terminals().map(|(end, name, at)| (end, name, at, true)))
+    }
+
+    /// Append this sheet's authored point-contact edges: each contact-style net label and power
+    /// terminal joins coincident named/pin endpoints and every wire whose path contains its point.
+    /// Ordinary coincident wire ends and crossings without a contact marker are never linked.
+    pub(crate) fn push_authored_contact_links(&self, links: &mut Vec<[WireEndpoint; 2]>) {
+        let mut markers = self.contact_markers().peekable();
+        if markers.peek().is_none() {
+            return;
+        }
+        let mut contacts: BTreeMap<(i64, i64), Vec<WireEndpoint>> = BTreeMap::new();
+        for (end, at) in self.named_contact_endpoints() {
+            contacts.entry((at.x_nm, at.y_nm)).or_default().push(end);
+        }
+        let routes: Vec<_> = self.wires().iter().map(|wire| (wire.endpoints()[0], self.wire_path(wire))).collect();
+        for (end, _, at, _) in markers {
+            // A label is an explicit contact marker. Ordinary coincident endpoints and
+            // wire crossings have no electrical effect away from these authored anchors.
+            if let Some(ends) = contacts.get(&(at.x_nm, at.y_nm)) {
+                links.extend(ends.iter().copied().filter(|other| *other != end).map(|other| [end, other]));
+            }
+            for (target, path) in &routes {
+                if *target != end && wire::path_contains_point(path, at) {
+                    links.push([end, *target]);
+                }
+            }
+        }
+    }
+
+    /// This sheet's authored point-contact edges, shared by connectivity and detach preview.
+    pub(crate) fn authored_contact_links(&self) -> Vec<[WireEndpoint; 2]> {
+        let mut links = Vec::new();
+        self.push_authored_contact_links(&mut links);
+        links
+    }
+
     /// Build the full graph once per immutable snapshot. Cache pin positions and routes once
     /// per sheet rather than resolving each wire's geometry again for every label.
     fn build_named_graph(&self) -> Connectivity {
@@ -220,11 +264,6 @@ impl Project {
             let Some(project) = self.for_sheet(sheet.target) else {
                 continue;
             };
-            let mut contacts: BTreeMap<(i64, i64), Vec<WireEndpoint>> = BTreeMap::new();
-            for (end, at) in project.named_contact_endpoints() {
-                contacts.entry((at.x_nm, at.y_nm)).or_default().push(end);
-            }
-            let routes: Vec<_> = project.wires().iter().map(|wire| (wire.endpoints()[0], project.wire_path(wire))).collect();
             let mut local = BTreeMap::new();
             for label in project.hierarchical_labels() {
                 let end = WireEndpoint::Label(label.id);
@@ -237,13 +276,7 @@ impl Project {
             }
             // Bus labels make no contact of their own: their members take the nets of the
             // ordinary same-sheet anchors named here.
-            let markers = project
-                .net_labels()
-                .iter()
-                .filter(|label| label.style.contact())
-                .map(|label| (WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at, label.style.global()))
-                .chain(project.power_terminals().map(|(end, name, at)| (end, name, at, true)));
-            for (end, name, at, global) in markers {
+            for (end, name, _, global) in project.contact_markers() {
                 links.push([end, end]);
                 names.insert(end, (u8::from(!global), name.to_owned()));
                 if let Some(previous) = local.insert(name.to_owned(), end) {
@@ -252,17 +285,8 @@ impl Project {
                 if global && let Some(previous) = globals.insert(name.to_owned(), end) {
                     links.push([previous, end]);
                 }
-                // A label is an explicit contact marker. Ordinary coincident endpoints and
-                // wire crossings have no electrical effect away from these authored anchors.
-                if let Some(ends) = contacts.get(&(at.x_nm, at.y_nm)) {
-                    links.extend(ends.iter().copied().filter(|other| *other != end).map(|other| [end, other]));
-                }
-                for (target, path) in &routes {
-                    if wire::path_contains_point(path, at) {
-                        links.push([end, *target]);
-                    }
-                }
             }
+            project.push_authored_contact_links(&mut links);
         }
         let mut graph = Connectivity::build_linked(&symbols, &wires, links);
         graph.assign_names(&names);

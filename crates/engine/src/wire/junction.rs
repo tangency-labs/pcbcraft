@@ -253,24 +253,38 @@ impl Project {
             wires.get_mut(index).and_then(|w| w.endpoints.get_mut(end)).ok_or_else(|| CommandError::NotFound("wire does not exist".to_owned()))?;
         *target = WireEndpoint::Junction(fresh);
         candidate.sheet_mut().connectivity = Arc::default();
+        candidate.named_graph = Arc::default();
         Ok(candidate)
     }
 
-    /// What `start` reaches through wires on this sheet. Pins, labels and sheet pins end the
-    /// walk only in the sense that they are listed; two wires on one pin still join there.
-    fn side_from(&self, start: WireEndpoint) -> Side {
-        let mut adjacent: BTreeMap<WireEndpoint, Vec<(u64, WireEndpoint)>> = BTreeMap::new();
+    /// Adjacency on this sheet for detach preview: wire edges plus the committed builder's
+    /// authored point-contact edges (contact-style net labels and power terminals), while keeping
+    /// ordinary coincident endpoints and crossings without a contact marker separate.
+    fn sheet_adjacency(&self) -> BTreeMap<WireEndpoint, Vec<(Option<u64>, WireEndpoint)>> {
+        let mut adjacent: BTreeMap<WireEndpoint, Vec<(Option<u64>, WireEndpoint)>> = BTreeMap::new();
         for wire in self.wires.iter() {
             let [a, b] = wire.endpoints;
-            adjacent.entry(a).or_default().push((wire.ordinal, b));
-            adjacent.entry(b).or_default().push((wire.ordinal, a));
+            adjacent.entry(a).or_default().push((Some(wire.ordinal), b));
+            adjacent.entry(b).or_default().push((Some(wire.ordinal), a));
         }
+        for [a, b] in self.authored_contact_links() {
+            adjacent.entry(a).or_default().push((None, b));
+            adjacent.entry(b).or_default().push((None, a));
+        }
+        adjacent
+    }
+
+    /// What `start` reaches through wires and authored point contacts on this sheet. Pins, labels
+    /// and sheet pins are listed; labels may still join further by name.
+    fn side_from_graph(&self, adjacent: &BTreeMap<WireEndpoint, Vec<(Option<u64>, WireEndpoint)>>, start: WireEndpoint) -> Side {
         let mut seen = BTreeSet::from([start]);
         let mut wires = BTreeSet::new();
         let mut queue = VecDeque::from([start]);
         while let Some(node) = queue.pop_front() {
             for (wire, next) in adjacent.get(&node).map(Vec::as_slice).unwrap_or_default() {
-                wires.insert(*wire);
+                if let Some(wire) = wire {
+                    wires.insert(*wire);
+                }
                 if seen.insert(*next) {
                     queue.push_back(*next);
                 }
@@ -294,11 +308,19 @@ impl Project {
         side
     }
 
+    /// What `start` reaches through wires and authored point contacts on this sheet.
+    #[cfg(test)]
+    fn side_from(&self, start: WireEndpoint) -> Side {
+        let adjacent = self.sheet_adjacency();
+        self.side_from_graph(&adjacent, start)
+    }
+
     /// Describe a detach already applied in this candidate: what stays at `junction` and what
     /// the wire's new end `fresh` carries away.
     fn detach_preview(&self, junction: u64, wire: u64, fresh: u64) -> DetachPreview {
-        let stays = self.side_from(WireEndpoint::Junction(junction));
-        let separates = self.side_from(WireEndpoint::Junction(fresh));
+        let adjacent = self.sheet_adjacency();
+        let stays = self.side_from_graph(&adjacent, WireEndpoint::Junction(junction));
+        let separates = self.side_from_graph(&adjacent, WireEndpoint::Junction(fresh));
         let still_connected = separates.junctions.contains(&junction);
         DetachPreview { wire: format!("wire-{wire}"), new_end: fresh, stays, separates, still_connected }
     }

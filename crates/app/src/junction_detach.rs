@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 /// branch only re-reads the preview; only Detach changes the project.
 #[derive(Debug)]
 pub(super) struct Edit {
-    source: ViewInput,
+    pub(super) source: ViewInput,
     /// The sheet the junction is on, passed explicitly so a later change of active view cannot
     /// retarget the edit.
     sheet: Option<Value>,
@@ -138,8 +138,11 @@ impl PcbApp {
         }
     }
 
-    /// Drop the dialog's free-end mark, keeping the chosen wire selected.
-    fn unmark_branch(&mut self) {
+    /// Drop the dialog's free-end mark on its originating view, keeping the chosen wire selected.
+    fn unmark_branch(&mut self, edit: &Edit) {
+        if self.views.active.id() != edit.source.view() {
+            return;
+        }
         if self.views.active.schematic.selected_leg.as_ref().is_some_and(|leg| leg.detaching) {
             self.views.active.schematic.selected_leg = None;
         }
@@ -228,7 +231,8 @@ impl PcbApp {
             },
         );
         if action.close {
-            self.unmark_branch();
+            self.unmark_branch(&edit);
+            self.repaint_editors(ctx);
             return;
         }
         if current
@@ -237,6 +241,7 @@ impl PcbApp {
         {
             self.choose_branch(&mut edit, index);
             self.mark_branch(&edit);
+            self.repaint_editors(ctx);
         }
         if (action.primary || enter)
             && current
