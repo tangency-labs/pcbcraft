@@ -16,12 +16,15 @@ use pcbcraft_chrome::{
     Tokens, automation, controls,
     workspace::{self, Placement, RibbonTool, ToolIcon},
 };
-use pcbcraft_engine::{Project, SheetTarget};
+use pcbcraft_engine::{
+    Project, SheetTarget,
+    simulation_setup::{Configuration, Mode, Probe, Reading, Setup, VoltagePoint},
+};
 use pcbcraft_simulation::{
     Complex64, SourceKind, expression,
     spice::{Directive, Scale, VoltageSource, Wave},
 };
-use probes::{Drag, Probe, Tool, VoltagePoint};
+use probes::{Drag, PinView, ProbeView, Tool, VoltagePointView};
 
 use crate::{PcbApp, canvas_camera::Camera, editor_view::ViewId};
 
@@ -49,62 +52,17 @@ const ANALYSES: &[(Mode, &str, &str)] = &[
     (Mode::Transient, "transient", "Transient"),
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Mode {
-    Dc,
-    DcSweep,
-    Ac,
-    Transient,
+trait SetupAnalysis {
+    fn directive(&self, sweep: Option<&NamedSource>) -> Directive;
+    fn apply_directive(&mut self, directive: Directive, sweep: Option<&NamedSource>) -> Result<(), String>;
+    fn source_settings(&self, source: &NamedSource) -> VoltageSource;
+    fn source_fallback(&self, source: &NamedSource) -> VoltageSource;
+    fn sweep_source<'a>(&self, sources: &'a [NamedSource]) -> Option<&'a NamedSource>;
+    fn parse_directive<'a>(line: &str, sources: &'a [NamedSource]) -> Result<(Directive, Option<&'a NamedSource>), String>;
+    fn resolve_directive<'a>(&self, project: &Project, sources: &'a [NamedSource]) -> Result<(Directive, Option<&'a str>), String>;
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-struct Setup {
-    mode: Mode,
-    dc_start: f64,
-    dc_stop: f64,
-    dc_step: f64,
-    ac_start: f64,
-    ac_stop: f64,
-    ac_points: u16,
-    ac_scale: Scale,
-    stop_ms: f64,
-    start_ms: f64,
-    print_us: f64,
-    step_us: f64,
-    sheet_directives: bool,
-    source: VoltageSource,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    sources: BTreeMap<String, VoltageSource>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    sweep_source: Option<String>,
-}
-
-impl Default for Setup {
-    fn default() -> Self {
-        Self {
-            mode: Mode::Transient,
-            dc_start: 0.0,
-            dc_stop: 5.0,
-            dc_step: 0.1,
-            ac_start: 10.0,
-            ac_stop: 100_000.0,
-            ac_points: 24,
-            ac_scale: Scale::Decade,
-            stop_ms: 4.0,
-            start_ms: 0.0,
-            print_us: 5.0,
-            step_us: 5.0,
-            sheet_directives: false,
-            source: VoltageSource::default(),
-            sources: BTreeMap::new(),
-            sweep_source: None,
-        }
-    }
-}
-
-impl Setup {
+impl SetupAnalysis for Setup {
     /// Convert display units (ms, µs, and mA) to SI for solver cards.
     fn directive(&self, sweep: Option<&NamedSource>) -> Directive {
         match self.mode {
@@ -499,6 +457,7 @@ pub(super) struct Flow {
     file: Option<mpsc::Receiver<Result<setup_file::Outcome, String>>>,
     file_notice: Option<String>,
     setup: Setup,
+    stored_setup: Option<(SheetTarget, Option<Configuration>)>,
     playback_speed: f64,
     job: Option<Job>,
     overlay: Option<Overlay>,
@@ -526,6 +485,7 @@ impl Default for Flow {
             file: None,
             file_notice: None,
             setup: Setup::default(),
+            stored_setup: None,
             playback_speed: 1.0,
             job: None,
             overlay: None,
@@ -586,17 +546,6 @@ enum GraphPlacement {
     Detached,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-enum Reading {
-    Voltage(String),
-    Current(String),
-    PinCurrent(probes::Pin),
-    Expression(String),
-    VoltageAt(VoltagePoint),
-    Differential(VoltagePoint, VoltagePoint),
-    WireCurrent(String),
-}
-
 #[derive(Debug)]
 pub(super) struct Overlay {
     revision: u64,
@@ -653,6 +602,7 @@ impl PcbApp {
         let Some(view) = self.views.view_mut(id) else { return };
         let Some(project) = view.snapshot(&self.session) else { return };
         if let Some(flow) = &mut view.simulation {
+            flow.restore_project_setup(&project);
             flow.start(ctx, project, self.session.revision());
         }
     }
@@ -716,10 +666,37 @@ impl PcbApp {
         let view = &mut self.views.active;
         let snapshot = view.snapshot(&self.session);
         let id = view.id();
-        if let (Some(project), Some(flow)) = (snapshot, &mut view.simulation) {
-            return flow.controls(ui, area, project, id, self.session.revision());
+        let (Some(project), Some(flow)) = (snapshot, &mut view.simulation) else { return Rect::NOTHING };
+        flow.restore_project_setup(&project);
+        let rect = flow.controls(ui, area, project.clone(), id, self.session.revision());
+        self.commit_simulation_setup(&project);
+        rect
+    }
+
+    /// Publish the visible sheet's settled Simulation edits through the project session.
+    pub(super) fn commit_simulation_setup(&mut self, project: &Project) {
+        let Some(flow) = self.views.active.simulation.as_mut().filter(|flow| flow.active) else { return };
+        let Some(configuration) = flow.edited_configuration(project) else { return };
+        let revision = self.session.revision();
+        match self.session.set_simulation_setup(revision, project.sheet_target(), configuration.clone()) {
+            Ok(()) => {
+                let saved = (configuration != Configuration::default()).then_some(configuration);
+                flow.stored_setup = Some((project.sheet_target(), saved));
+                // Probe and playback edits change the project revision without changing the solve.
+                if let Some(job) = &mut flow.job
+                    && job.matches(project, revision, &flow.setup)
+                {
+                    job.revision = self.session.revision();
+                    if let Some(overlay) = &mut flow.overlay {
+                        overlay.revision = job.revision;
+                    }
+                }
+            }
+            Err(error) => {
+                flow.stored_setup = None;
+                self.message = Some(error.to_string());
+            }
         }
-        Rect::NOTHING
     }
 
     pub(super) fn simulation_waveform_split(&mut self, ui: &mut Ui) {
@@ -761,6 +738,36 @@ impl Flow {
         self.probe_drag = None;
         self.probe_hover = None;
         true
+    }
+
+    /// Restore the sheet's project-owned setup when it changes, including Undo and Redo.
+    fn restore_project_setup(&mut self, project: &Project) {
+        let sheet = project.sheet_target();
+        let saved = project.simulation_setup();
+        if self.stored_setup.as_ref().is_some_and(|(target, setup)| *target == sheet && setup.as_ref() == saved) {
+            return;
+        }
+        let Configuration { setup, probes, playback_speed } = saved.cloned().unwrap_or_default();
+        self.setup = setup;
+        self.probes = probes;
+        self.playback_speed = playback_speed;
+        self.stored_setup = Some((sheet, saved.cloned()));
+        self.cancel_probe_placement();
+        self.probe_drag = None;
+        self.plot_probe = 0;
+    }
+
+    /// Commit a probe drag at release so one gesture owns one history entry.
+    fn edited_configuration(&self, project: &Project) -> Option<Configuration> {
+        let (sheet, previous) = self.stored_setup.as_ref()?;
+        if self.probe_drag.is_some() || *sheet != project.sheet_target() || previous.as_ref() != project.simulation_setup() {
+            return None;
+        }
+        let unchanged = previous.as_ref().map_or_else(
+            || self.setup == Setup::default() && self.probes.is_empty() && self.playback_speed == 1.0,
+            |saved| self.setup == saved.setup && self.probes == saved.probes && self.playback_speed == saved.playback_speed,
+        );
+        (!unchanged).then(|| Configuration { setup: self.setup.clone(), probes: self.probes.clone(), playback_speed: self.playback_speed })
     }
 
     /// Keep one analysis in flight per view. After it finishes the controls coalesce
@@ -1186,7 +1193,14 @@ impl Flow {
     }
 }
 
-impl Reading {
+trait ReadingResult {
+    fn name(&self, run: &Run, project: Option<&Project>) -> String;
+    fn value(&self, run: &Run, project: Option<&Project>, sample: usize) -> Result<Complex64, String>;
+    fn unit(&self) -> &'static str;
+    fn scale(&self) -> f64;
+}
+
+impl ReadingResult for Reading {
     fn name(&self, run: &Run, project: Option<&Project>) -> String {
         match self {
             Self::Voltage(_) | Self::VoltageAt(_) => "Voltage".into(),
@@ -1477,6 +1491,57 @@ mod marker_tests {
     use super::*;
     use pcbcraft_engine::Session;
     use serde_json::json;
+
+    /// The normal folder and archive storage paths restore a sheet's authored Simulation setup.
+    #[test]
+    fn project_save_and_reopen_restore_simulation_settings_and_probes() {
+        use pcbcraft_engine::{
+            persistence::{encode_documents, encode_packed},
+            schematic::Point,
+            simulation_setup::Anchor,
+        };
+
+        let mut app = PcbApp::default();
+        app.session.apply("project.new", &json!({})).unwrap();
+        app.session.apply(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":app.session.revision()})).unwrap();
+        let initial = app.session.snapshot().unwrap();
+        let second = initial.sheets().nth(1).unwrap().target;
+        let mut flow = Flow { active: true, ..Flow::default() };
+        flow.restore_project_setup(&initial);
+        flow.setup.stop_ms = 4_000.0;
+        flow.setup.step_us = 100.0;
+        flow.playback_speed = 0.1;
+        let position = Point { x_nm: 2_540_000, y_nm: 5_080_000 };
+        flow.probes.push(Probe { anchor: Anchor::Point(position), reading: Reading::Expression("V(COL_A, COL_B)".into()), label_at: Some(position) });
+        let expected = flow.edited_configuration(&initial).unwrap();
+        app.views.active.simulation = Some(flow);
+        app.commit_simulation_setup(&initial);
+        let second_setup = Configuration { setup: Setup { mode: Mode::Dc, ..Setup::default() }, ..Configuration::default() };
+        app.session.set_simulation_setup(app.session.revision(), second, second_setup.clone()).unwrap();
+
+        let snapshot = app.session.snapshot().unwrap();
+        assert_eq!(snapshot.simulation_setup(), Some(&expected));
+        let documents = encode_documents(snapshot.clone()).unwrap();
+        assert!(documents.contains_key("simulation.json"));
+        assert!(!encode_documents(initial).unwrap().contains_key("simulation.json"));
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("board");
+        let archive = temp.path().join("board.pc");
+        pcbcraft_storage::save(&folder, None, &documents, &mut |_| Ok(())).unwrap();
+        std::fs::write(&archive, encode_packed(snapshot).unwrap()).unwrap();
+        for path in [folder, archive] {
+            let reopened = pcbcraft_storage::open(&path).unwrap();
+            assert_eq!(reopened.simulation_setup(), Some(&expected));
+            assert_eq!(reopened.for_sheet(second).unwrap().simulation_setup(), Some(&second_setup));
+            let mut restored = Flow::default();
+            restored.restore_project_setup(&reopened);
+            assert_eq!(restored.setup, expected.setup);
+            assert_eq!(restored.playback_speed, expected.playback_speed);
+            assert_eq!(restored.probes, expected.probes);
+            assert!(restored.job.is_none());
+            assert!(restored.edited_configuration(&reopened).is_none());
+        }
+    }
 
     /// Converted transient settings must be finite before any setup field changes.
     #[test]

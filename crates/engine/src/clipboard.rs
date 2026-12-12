@@ -191,6 +191,7 @@ impl Fragment {
         fragment.part_groups = Arc::default();
         fragment.part_group_memberships = Arc::default();
         fragment.pin_functions = Arc::default();
+        fragment.simulation_setups = Arc::default();
         fragment.sheets = Arc::new(sheets);
         fragment.sheet_index = 0;
         Arc::make_mut(&mut fragment.components).retain(|id, _| components.contains(id));

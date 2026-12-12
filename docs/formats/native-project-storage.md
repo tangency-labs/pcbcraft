@@ -106,8 +106,9 @@ Folder saves and packed exports write `pcbcraft-project/68` for `project.json`
 (`pcbcraft-project/69` while the project has
 [assembly variants](#assembly-variants) without pinned 3D model records, and
 `pcbcraft-project/70` while any placed part pins a 3D model record, with
-assembly variants optional, or `pcbcraft-project/71` when a placed component
-has simulation source settings), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/17 for the
+assembly variants optional, `pcbcraft-project/71` when a placed component has
+simulation source settings, or `pcbcraft-project/72` when a sheet has a saved
+Simulation setup), and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/17 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
 `pcbcraft-board/59` for `board.json` unless its authored records require one of the
 [other current board write formats](#current-board-records). The instance document uses `pcbcraft-instances/12`.
@@ -994,7 +995,8 @@ so saving a project does not advance the format of an existing pinned footprint.
 
 | File | Format | Contents |
 |---|---|---|
-| `project.json` | `pcbcraft-project/68` (`/69` with assembly variants; `/70` with pinned 3D model records and optional assembly variants) | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
+| `project.json` | `pcbcraft-project/68`–`/72` as selected by the native write policy | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
+| `simulation.json` | `pcbcraft-project-simulation/1`, required with `pcbcraft-project/72` | Authored analysis settings, playback speed and probe placements keyed by sheet UUID. |
 | `variants/<variant-uuid>.json` | `pcbcraft-variant/1` | One named assembly variant of the project and its fitted choices. See [assembly variants](#assembly-variants). |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/12` | Board UUID, one circuit use and one occurrence per sheet, optional net registry and either membership representation. See [board instance records](#board-instance-records). |
 | `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59`–`/73`, `/75` or `/79`–`/87` (`/73` with an unconnected island area limit; `/81` when it also has multilayer zones but no zone minimum width or driving dimension; `/82` when it also has a zone minimum width or a driving dimension; `/83` with reference intent; `/84` with exact reviewed lineage; `/85` whenever a board drawing has circular-arc edges; `/86` with via stitch groups; `/87` when a dimension stores a slanted edge; also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy; version 60 adds board-local footprint pad overrides; version 61 adds board-only footprints; version 62 adds filled silkscreen polygons; version 63 adds zone holes; version 64 adds copper-pour keepouts; version 65 adds standalone silkscreen text; version 66 adds local nets; version 67 adds windowed paste openings in pad overrides; version 68 adds via protection; version 69 adds the zone fill minimum width; version 70 adds copper zones on several layers; version 71 adds length-matching groups; version 72 versions solder mask stackup entries; version 73 adds a zone's unconnected-island area limit; version 75 adds zone fill minimum widths to version 79, for boards that also have multi-layer zones, length-matching groups or solder mask entries; version 79 carries multi-layer zones with length-matching groups or solder mask entries; version 80 adds driving board relations with the version 75 and 79 records optional; version 81 carries that island area limit with multi-layer zones; version 82 carries island area limits together with zone fill minimum widths or driving relations; version 83 adds reference intent (plane defaults, profiles and reviewed net lineage) carrying the whole ladder below; version 84 records exact branch fingerprints in reviewed lineage; version 85 adds circular-arc edges on non-copper board drawings; version 86 adds via stitch groups with every version 85 record optional; version 87 adds relation witnesses on slanted edges with every version 86 record optional |
@@ -2400,6 +2402,14 @@ Project format `pcbcraft-project/71` allows a component-owned
 model binding. Earlier project formats refuse that field. The object stores
 finite DC and AC magnitudes in SI units, AC phase in degrees, and the typed
 constant, pulse or sine waveform. Its settings follow the component as it is
-moved, renamed or copied. Analysis type, sweep selection and probe placements
-are saved separately in the simulation setup. The project also supports the
-optional assembly variants and pinned 3D models from format 70.
+moved, renamed or copied. The project also supports the optional assembly
+variants and pinned 3D models from format 70.
+
+Project format `pcbcraft-project/72` requires a root `simulation.json` document
+with format `pcbcraft-project-simulation/1`. Its `sheets` object maps existing
+sheet UUIDs to their authored analysis settings, playback speed and probe
+placements. Each setup is limited to 64 KiB and omitted when all settings and
+probes are at their defaults. Solver samples and transient UI state are discarded
+on reopen. Project format 72 retains the source settings and other records
+supported by format 71. Projects with no sheet setup use the earlier applicable
+format. Standalone `.pcsim` files remain supported for setup import and export.

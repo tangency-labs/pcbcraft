@@ -32,9 +32,9 @@ mod part_group_storage;
 pub use documents::{
     CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, DocumentsEncoder, ENTRY_POINT,
     MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, MODEL_PROJECT_FORMAT, OLDEST_READABLE_PROJECT_FORMAT, SIMULATION_PROJECT_FORMAT,
-    VARIANT_PROJECT_FORMAT, convert_legacy_documents, decode_documents, document_format, encode_documents, has_current_write_formats,
-    is_document_path, migrate_board_layout, project_board_path, project_instances_path, project_layout_root, project_owns_variants,
-    project_registered_board_id,
+    SIMULATION_SETUP_PATH, VARIANT_PROJECT_FORMAT, convert_legacy_documents, decode_documents, document_format, encode_documents,
+    has_current_write_formats, is_document_path, migrate_board_layout, project_board_path, project_instances_path, project_layout_root,
+    project_owns_simulation_setup, project_owns_variants, project_registered_board_id,
 };
 mod packed;
 mod power_migration;
@@ -1182,6 +1182,7 @@ fn validate_with_hierarchy(
         assembly_profiles: Arc::default(),
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
+        simulation_setups: Arc::default(),
         assembly_variants: Arc::default(),
         part_groups: Arc::default(),
         part_group_memberships: Arc::default(),

@@ -947,6 +947,7 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
 
         sheets.remove(plan.child_index);
     }
+    Arc::make_mut(&mut next.simulation_setups).remove(&plan.sheet);
 
     next.sheet_index = new_parent_index;
     forget_connectivity(&mut next);

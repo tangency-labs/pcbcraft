@@ -1,7 +1,8 @@
 //! Recoverable publication of the independently diffable project documents.
 
 use pcbcraft_engine::persistence::{
-    Documents, ENTRY_POINT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, decode_documents, is_document_path, project_owns_variants,
+    Documents, ENTRY_POINT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, SIMULATION_SETUP_PATH, decode_documents, is_document_path,
+    project_owns_simulation_setup, project_owns_variants,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -575,6 +576,11 @@ fn read_documents_at(root: &Path, recovering: bool, entry_point: &str) -> Result
         if let Some(bytes) = existing(&root.join(name))? {
             documents.insert(name.to_owned(), bytes);
         }
+    }
+    if documents.get(entry_point).is_some_and(|entry| project_owns_simulation_setup(entry))
+        && let Some(bytes) = existing(&root.join(SIMULATION_SETUP_PATH))?
+    {
+        documents.insert(SIMULATION_SETUP_PATH.into(), bytes);
     }
     if let Some(entry) = documents.get(entry_point)
         && let Some(path) = pcbcraft_engine::persistence::project_board_path(entry)?

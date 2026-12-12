@@ -376,6 +376,7 @@ impl Session {
                     sheet.connectivity = Arc::default();
                 }
                 let removed = Arc::make_mut(&mut project.sheets).remove(index);
+                Arc::make_mut(&mut project.simulation_setups).remove(&removed.sheet_id);
                 let retired: std::collections::BTreeSet<_> = removed
                     .symbols
                     .iter()
