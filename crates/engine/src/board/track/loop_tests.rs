@@ -4124,14 +4124,14 @@ fn replacement_split_keeps_teardrop_attached_to_via_leg_and_dry_run_matches_appl
             &json!({
                 "board": target_board,
                 "at": via_at,
-                "via_diameter_nm": 500_000,
+                "via_diameter_nm": 700_000,
                 "via_drill_nm": 300_000,
                 "expected_revision": s.revision(),
             }),
         )
         .unwrap();
         let via_id = all_vias(&s)[0];
-        add(&mut s, front, 100_000, &[p0, via_at]);
+        add(&mut s, front, DEFAULT_WIDTH_NM, &[p0, via_at]);
         let orig_track = all_tracks(&s)[0];
 
         let td_id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_7eb1);
@@ -4139,7 +4139,7 @@ fn replacement_split_keeps_teardrop_attached_to_via_leg_and_dry_run_matches_appl
             id: td_id,
             via: via_id,
             track: orig_track,
-            parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+            parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 95, max_width_nm: None },
         };
         s.execute(EDIT_TEARDROPS, &json!({"board":target_board,"edits":{"add":[record],"remove":[]},"expected_revision":s.revision()})).unwrap();
         assert_eq!(tests::view(&s).teardrops(), &[record]);
@@ -4155,7 +4155,7 @@ fn replacement_split_keeps_teardrop_attached_to_via_leg_and_dry_run_matches_appl
         let dry_params = json!({
             "board": board(&s),
             "layer": front,
-            "width_nm": 100_000,
+            "width_nm": DEFAULT_WIDTH_NM,
             "points": new_route,
             "replacements": [{"track": orig_track, "points": [p0, mid, via_at]}],
             "dry_run": true,
@@ -4170,7 +4170,7 @@ fn replacement_split_keeps_teardrop_attached_to_via_leg_and_dry_run_matches_appl
         let apply_params = json!({
             "board": board(&s),
             "layer": front,
-            "width_nm": 100_000,
+            "width_nm": DEFAULT_WIDTH_NM,
             "points": new_route,
             "replacements": [{"track": orig_track, "points": [p0, mid, via_at]}],
             "expected_revision": rev_before,
@@ -4193,13 +4193,13 @@ fn replacement_split_keeps_teardrop_attached_to_via_leg_and_dry_run_matches_appl
     //    `dry_run: true` alone reports it in `removed_teardrops`, matching the command summary.
     {
         let (mut s, front, p0, via_at, _, orig_track, record) = build();
-        let short_mid = at(via_at.x_nm - 250_000, via_at.y_nm);
+        let short_mid = at(via_at.x_nm - 400_000, via_at.y_nm);
         let new_route = [at(p0.x_nm, p0.y_nm - 4 * MM), at(via_at.x_nm, p0.y_nm - 4 * MM)];
         let rev_before = s.revision();
         let dry_params = json!({
             "board": board(&s),
             "layer": front,
-            "width_nm": 100_000,
+            "width_nm": DEFAULT_WIDTH_NM,
             "points": new_route,
             "replacements": [{"track": orig_track, "points": [p0, short_mid, via_at]}],
             "dry_run": true,
