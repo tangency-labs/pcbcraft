@@ -683,6 +683,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::placement_report::PLACEMENT_REPORT
                 | pcbcraft_engine::board::route_length::MEASURE_ROUTES
                 | pcbcraft_engine::board::route_length::MEASURE_SIGNAL_PATH
+                | pcbcraft_engine::board::impedance::ESTIMATE_IMPEDANCE
                 | pcbcraft_engine::board::route::PLAN_ROUTE
                 | pcbcraft_engine::board::route_quality::ROUTE_QUALITY
                 | pcbcraft_engine::UNROUTE_CONNECTION
@@ -706,6 +707,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::COMPLETE_PACKAGES
                 | pcbcraft_engine::part_instances::SET_FIELDS
                 | pcbcraft_engine::JOIN_WIRES
+                | pcbcraft_engine::wire::route::ROUTE_WIRE
                 | pcbcraft_engine::no_connect::CHECK
                 | pcbcraft_engine::pin_functions::SET
                 | pcbcraft_engine::CHECK_DESIGN
@@ -718,6 +720,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::arc::TRANSFORM_ARCS
                 | pcbcraft_engine::MERGE_TRACKS
                 | pcbcraft_engine::EDIT_OUTLINE_CORNERS
+                | pcbcraft_engine::SET_OUTLINE_DIMENSION
                 | pcbcraft_engine::REPLACE_TRACK_PATH
                 | pcbcraft_engine::TUNE_TRACK_LENGTH
                 | pcbcraft_engine::board::radius_route::ROUTE_RADIUS

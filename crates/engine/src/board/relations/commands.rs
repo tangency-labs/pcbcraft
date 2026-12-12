@@ -37,8 +37,13 @@ const fn p(name: &'static str, kind: Parameter, required: bool) -> Param {
 pub(crate) const ADD_COMMAND: Command = Command {
     id: ADD,
     title: "Add Reference Relation",
-    summary: "Measure two ordered native features without moving either.",
-    params: &[crate::BOARD, crate::EXPECTED_REVISION, p("relation", Parameter::Draft, true)],
+    summary: "Measure two ordered native features without moving either. With driving, a horizontal or vertical one sets that axis of the second pick at its current value; one the existing driving dimensions already imply is added as a reference, and a second setter on a set axis or a slanted one is refused naming the existing dimension, with nothing added.",
+    params: &[
+        crate::BOARD,
+        crate::EXPECTED_REVISION,
+        p("relation", Parameter::Draft, true),
+        Param { name: "driving", required: false, summary: "Add the dimension as driving", kind: ParamKind::Flag },
+    ],
 };
 pub(crate) const EDIT_COMMAND: Command = Command {
     id: EDIT,
@@ -344,11 +349,26 @@ fn id(value: &Value) -> Result<Uuid, CommandError> {
     value.as_str().and_then(|s| Uuid::parse_str(s).ok()).filter(|id| !id.is_nil()).ok_or_else(|| invalid("invalid relation or review ID"))
 }
 
+/// Why a draft pair has no measure, saying what to pick instead: the pair's own refusal, two
+/// edges that are not parallel, or a feature that is no longer available.
+fn unmeasured(resolver: &catalog::Resolver<'_>, kind: Kind, refs: &[Reference; 2]) -> &'static str {
+    if let Some(refusal) = kind.refusal(refs) {
+        return refusal;
+    }
+    match (catalog::resolve(resolver, &refs[0]), catalog::resolve(resolver, &refs[1])) {
+        (Some(first), Some(second)) if matches!(kind, Kind::Gap) && !catalog::parallel(first, second) => {
+            "The two edges are not parallel. Pick an edge parallel to the first one."
+        }
+        _ => "Pick two distinct native bodies and compatible currently available features.",
+    }
+}
+
 /// Author a reference from live geometry only; the historical witness is engine-generated.
 fn picked(project: &crate::Project, id: Uuid, draft: Draft) -> Result<Relation, CommandError> {
     use transaction::{pick_literal, reason};
-    let measure = catalog::measure(&catalog::Resolver::new(project), draft.kind, &draft.refs)
-        .ok_or_else(|| reason("lost_reference", "Pick two distinct native bodies and compatible currently available features.", Value::Null))?;
+    let resolver = catalog::Resolver::new(project);
+    let measure = catalog::measure(&resolver, draft.kind, &draft.refs)
+        .ok_or_else(|| reason("lost_reference", unmeasured(&resolver, draft.kind, &draft.refs), Value::Null))?;
     let (value, side) = pick_literal(draft.kind, measure)?;
     Ok(Relation {
         id,
@@ -591,7 +611,8 @@ impl Session {
 
     /// Apply bounded relation CRUD through the ordinary immutable prepare/publish path. An edit
     /// that sets a driving value also moves the driven parts in the same undo step; its reply
-    /// names them, and `dry_run` reports the same reply without publishing.
+    /// names them, and `dry_run` reports the same reply without publishing. An add asked to be
+    /// driving takes the same driving outcome as an edit, and a refusal adds nothing.
     fn edit_relation(&mut self, command: &str, params: &Value, limit: usize) -> Result<Value, CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -611,6 +632,11 @@ impl Session {
                 }
                 let new = crate::fresh_id()?;
                 rows.push(picked(project, new, super::wire::object(params["relation"].clone()).map_err(invalid)?)?);
+                if params.get("driving").and_then(Value::as_bool) == Some(true) {
+                    // The current value is kept, so nothing moves; an implied row stays a reference.
+                    let index = rows.len() - 1;
+                    super::driving::drive(project, &mut rows, index, Some(true), None)?;
+                }
                 Some(new)
             }
             EDIT => {
@@ -646,9 +672,10 @@ impl Session {
         let moved: Vec<String> = motion.as_ref().map(|m| m.moved.iter().map(|id| format!("footprint-{id}")).collect()).unwrap_or_default();
         let reply = |revision: u64| {
             let mut reply = json!({"revision":revision,"id":response_id});
+            if command != DELETE {
+                reply["driving"] = json!(rows.iter().find(|r| Some(r.id) == response_id).is_some_and(|r| r.driving));
+            }
             if command == EDIT {
-                let driving = rows.iter().find(|r| Some(r.id) == response_id).is_some_and(|r| r.driving);
-                reply["driving"] = json!(driving);
                 reply["moved"] = json!(moved);
             }
             reply

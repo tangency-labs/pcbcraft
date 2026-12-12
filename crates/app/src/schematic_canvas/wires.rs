@@ -369,11 +369,19 @@ fn emphasis_strokes(color: Color32, width: f32) -> [(f32, Color32); 2] {
     [(width + 2.0 * EMPHASIS_HALO, outline), (width, color)]
 }
 
-/// Whether `color` equals either surface a schematic wire can be drawn on. A route may cross the
-/// canvas/paper boundary, so checking both the canvas and the paper fill covers every portion; with
-/// a uniform paper [`Appearance::fill`] is the canvas, making this a single comparison.
+/// Whether `color` equals any surface a schematic wire can be drawn on: the canvas, the paper
+/// fill, or the surround outside a sheet's page. A route may cross the page edge, so checking all
+/// three covers every portion. Under a shared theme the surround differs from the canvas even on a
+/// uniform page, so a wire matching only the surround still needs its underlay.
 fn matches_any_surface(color: Color32, paper: pcbcraft_chrome::paper::Appearance) -> bool {
-    color == paper.canvas || color == paper.fill()
+    color == paper.canvas || color == paper.fill() || color == paper.surround
+}
+
+/// The wider stroke to paint under unselected `ink` that matches a surface it may cross, by the
+/// rule for wires ([`matches_any_surface`]), or `None` when the ink needs no cue.
+pub(crate) fn surface_underlay(ink: Stroke, paper: pcbcraft_chrome::paper::Appearance) -> Option<Stroke> {
+    let [(width, outline), _] = emphasis_strokes(ink.color, ink.width);
+    matches_any_surface(ink.color, paper).then(|| Stroke::new(width, outline))
 }
 
 /// Paint a model-space polyline with the emphasis underlay and ink from [`emphasis_strokes`].
@@ -426,9 +434,9 @@ pub(super) fn junction_ends(project: &Project) -> std::collections::BTreeMap<u64
 /// junction dot.
 /// Local selection takes precedence over a counterpart highlight for the thin outline color;
 /// neither changes connectivity or replaces the wire's saved ink and thickness.
-/// Ink matching either resolved surface gets a contrasting underlay, including when its route crosses
-/// the canvas/paper boundary (see [`matches_any_surface`]), so no portion disappears into the
-/// background in any paper mode.
+/// Ink matching any resolved surface (canvas, paper or surround) gets a contrasting underlay,
+/// including when its route crosses the page edge (see [`matches_any_surface`]), so no portion
+/// disappears into the background in any paper mode.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     painter: &Painter,
@@ -465,8 +473,8 @@ pub(super) fn paint(
         let color = wire_color(override_);
         let width = wire_width(camera, override_);
         let route = pcbcraft_engine::wire::wire_path(wire, from, to);
-        // A routed wire can cross the canvas/paper boundary; match against both resolved surfaces
-        // so no portion can vanish into a same-coloured background.
+        // A routed wire can cross the page edge; match against every resolved surface so no
+        // portion can vanish into a same-coloured background.
         let matches_surface = matches_any_surface(color, paper);
         if is_selected || is_highlighted {
             paint_active(

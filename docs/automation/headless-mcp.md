@@ -134,7 +134,9 @@ maximums downward. The report includes per-property `sources`. Kinds are `short`
 `hole_to_copper` (only when the optional [drill-spacing rules](../pcb/board-rules.md#drill-spacing)
 are set), `unconnected`,
 `no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap`,
-`zone_fabrication` and `silkscreen_clearance`. A `silkscreen_unavailable` finding indicates that an opening could
+`zone_fabrication`, `silkscreen_clearance` and `mask_sliver` (only when the optional
+[minimum solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) is set). A
+`silkscreen_unavailable` or `mask_sliver_unavailable` finding indicates that an opening could
 not be resolved or measured. An `unconnected_unavailable` finding indicates that unrouted
 connections were not checked; its message gives the reason, such as a board with footprints
 but no [accepted connectivity](../pcb/board-ratsnest.md) yet (a board imported from KiCad,
@@ -384,6 +386,11 @@ hides the others and cancels unfinished drawing in that view.
 `view.set_dim_inactive_layers` takes `view` and `dim` and uses the same handler as
 **Layers → Dim inactive layers**. It fades copper off the active layer in that view
 only, without changing project revision or undo; `inspect_editor` reports the choice in `board.dim_inactive_layers`.
+`view.set_relation_visibility` takes `view` and `dimensions`, `relations` or both, and
+uses the same handler as **View → Display → Show dimensions / Show relations**. It shows
+or hides the board's [placement dimensions](../pcb/placement-dimensions.md#on-the-canvas)
+in that view only, without changing project revision or undo; `inspect_editor` reports
+`board.dimensions_visible` and `board.relations_visible`.
 `view.set_layer_color` takes `view`, `layer` (a layer UUID) and `color`
 (`#RRGGBB`, or null to reset). It uses the swatch form's handler and shares the
 personal board/layer palette across all views. `inspect_editor` reports effective
@@ -589,7 +596,25 @@ sheet, a symbol is on more than one sheet (pass `sheet`), or the two symbols are
 different sheets; a given `sheet` must hold both. The wire never touches a pin, label or
 wire of another net: when the direct route would, it takes the shortest clear
 route with one or two bends on the grid, and when none exists the command is
-refused with `unavailable`; draw that wire with `bends` instead. Project inspection returns the wires,
+refused with `unavailable`; draw that wire with `bends` instead. That route can
+still pass through a symbol body.
+
+`schematic.route_wire` takes the same `from`, `to`, `sheet` and
+`expected_revision` and searches the grid for a route with as many bends as it
+needs. The route stays out of symbol bodies, sheet symbols and label text, never
+passes over another pin, label anchor or bus entry end, and never touches or runs
+along another wire, so it adds no junction and joins no other net. It may cross
+a wire at right angles; crossings stay unconnected and cost more than a short
+detour. The search covers the box around both pins plus 24 grid steps on each
+side and has a fixed work limit. When no clear route exists within it the command
+is refused with `unavailable` and nothing changes; pins too far apart for one
+search are refused with `cap_exceeded`. The reply's `route` gives the `path`,
+`bends` and `length_nm`, each crossing as the crossed `wire`, the point `at` and
+its `net`, both terminals' `nets` with their authored names, `already_connected`,
+and `joins_named_nets`, which is true when the wire would join two nets with
+different authored names. `dry_run: true` returns the same report without
+editing; otherwise the reply adds the new `wire` ID and the edit is one undo step.
+Project inspection returns the wires,
 connected terminal groups and unconnected pins. `schematic.draw_wire` accepts
 terminal references, `{"junction":"junction-N"}` references from inspection, or
 new free points as `{"x_nm":0,"y_nm":0}`, plus an ordered `bends` array and
