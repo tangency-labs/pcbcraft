@@ -447,6 +447,30 @@ fn path_members_save_under_their_own_board_format() {
     assert_eq!(bytes(&session), plain);
 }
 
+/// A board whose pad overrides were all reset keeps format 60 once its path members, saved and
+/// reopened in between, are removed.
+#[test]
+fn path_members_keep_the_pad_override_marker_across_a_reopen() {
+    use crate::{
+        board::matching_groups::REMOVE,
+        persistence::{decode_documents, encode_documents},
+    };
+    let (mut session, ends, _) = two_paths(0);
+    let mut project = (*session.snapshot().unwrap()).clone();
+    std::sync::Arc::make_mut(&mut project.board).pad_override_format = true;
+    session.open_snapshot(std::sync::Arc::new(project));
+    let flagged = encode_documents(session.snapshot().unwrap()).unwrap();
+    let params = json!({"expected_revision":session.revision(),"name":"TX","members":[path(&ends[0]),path(&ends[1])],
+        "reference":null,"tolerance":{"kind":"absolute","length_nm":1_000_000}});
+    let created = session.execute(CREATE, &params).unwrap();
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut session = Session::default();
+    session.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+    session.execute(REMOVE, &json!({"group":created["matching_group"]["id"],"expected_revision":session.revision()})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), flagged);
+}
+
 /// A path member is checked when an edit adds it: the pads must differ, be placed and be on
 /// nets, and one chain of two-pad series parts must join them. Malformed pad addresses are
 /// shape errors. Every refusal leaves the revision unchanged.

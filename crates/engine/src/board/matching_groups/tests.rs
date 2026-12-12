@@ -1201,6 +1201,16 @@ fn pair_matching_saves_under_its_own_board_format() {
     };
     let (mut session, nets, _) = board_with_nets(4);
     let pair = make_pair(&mut session, nets[0], nets[1]);
+    // A board whose pad overrides were all reset keeps that marker through a pair member's save.
+    let mut project = (*session.snapshot().unwrap()).clone();
+    Arc::make_mut(&mut project.board).pad_override_format = true;
+    let mut marked = Session::default();
+    marked.open_snapshot(Arc::new(project));
+    let mut paired = group(&marked, &nets[2..]);
+    paired["members"] = json!([pair_member(pair), member(nets[2]), member(nets[3])]);
+    marked.execute(CREATE, &paired).unwrap();
+    assert!(decode_documents(&save(&marked)).unwrap().board.pad_override_format);
+
     let mut args = group(&session, &nets[2..]);
     let id = session.execute(CREATE, &args).unwrap()["matching_group"]["id"].clone();
     let plain = save(&session);
