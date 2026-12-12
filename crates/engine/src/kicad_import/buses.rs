@@ -45,7 +45,7 @@ impl Plan {
 /// so a vector beyond the native member limit (`D[0..127]`) is still a bus name and refused
 /// rather than imported as a scalar label. Formatting and variable braces do not introduce
 /// group buses: `~{RESET}`, `V_{out}` and `${NET}` are scalar text syntax.
-fn bus_name(name: &str) -> bool {
+pub(super) fn bus_name(name: &str) -> bool {
     bus::members(name).is_ok() || vector_syntax(name) || group_syntax(name)
 }
 

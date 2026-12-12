@@ -26,7 +26,13 @@ implemented. Imported parameter names must fit the native 64-byte ASCII identifi
 rule and values its 1,000-byte limit; unsupported entries are reported. A KiCad
 variable list with names differing only in case, or a spelling that collides with
 a differently cased native standard parameter, is refused rather than merged.
-Context aliases use native metadata; KiCad title-block metadata is not transferred
+For imported electrical names, only explicitly declared custom project variables
+on flat labels without local fields are accepted, and their source-only expansion
+must match native resolution. Select the `.kicad_pro` file to supply those values.
+Missing variables, system variables, power-symbol variables and hierarchical or
+label-field contexts refuse the import rather than guessing electrical identity.
+Native-authored expressions retain the literal fallback described below.
+Context aliases in ordinary document text use native metadata; KiCad title-block metadata is not transferred
 by this change.
 
 Scalar net labels substitute variables before electrical name matching, while
