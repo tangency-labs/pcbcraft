@@ -382,6 +382,8 @@ enum ParamKind {
     PhysicalPadId,
     TestPointPurpose,
     TestPointSides,
+    /// A design check's request-local test-point requirement object.
+    TestPointRequirement,
     /// A via protection name, or null to follow the board default.
     ViaProtection,
     /// An assembly profile UUID from inspection.
@@ -729,6 +731,7 @@ impl ParamKind {
             Self::PhysicalPadId => json!({"type":"string","pattern":"^[A-Za-z0-9_+\\-]{1,8}$"}),
             Self::TestPointPurpose => json!({"type":"string","enum":["assembly","fabrication"]}),
             Self::TestPointSides => json!({"enum":["top","bottom","both",null]}),
+            Self::TestPointRequirement => board::drc::test_points::schema(),
             Self::ViaProtection => board::via_protection::schema(),
             Self::AssemblyProfileId => json!({"type":"string","format":"uuid"}),
             Self::OutputRecipeId => non_nil_uuid_schema(),
@@ -1429,6 +1432,8 @@ impl ParamKind {
             Self::TestPointPurpose => Err("must be assembly or fabrication"),
             Self::TestPointSides if serde_json::from_value::<Option<board::test_points::Sides>>(value.clone()).is_ok() => Ok(()),
             Self::TestPointSides => Err("must be top, bottom, both or null"),
+            Self::TestPointRequirement if board::drc::test_points::Requirement::parse(value).is_ok() => Ok(()),
+            Self::TestPointRequirement => Err("must be an object with a purpose (assembly or fabrication), an optional default and optional per-net counts from 0 to 1000"),
             Self::ViaProtection if value.is_null() || value.as_str().and_then(board::via_protection::ViaProtection::parse).is_some() => Ok(()),
             Self::ViaProtection => Err("must be open, tented_top, tented_bottom, tented, plugged, filled, filled_capped or null"),
             Self::OutputRecipeId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
@@ -4847,7 +4852,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: CHECK_DESIGN,
         title: "Check Design Rules",
-        summary: "Check PCB design rules. Checks include clearance, track width, annular ring, optional hole spacing, unrouted connections, outline, and courtyards. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
+        summary: "Check PCB design rules. Checks include clearance, track width, annular ring, optional hole spacing, unrouted connections, outline, courtyards, and optional required test points per net. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
         params: &[
             BOARD,
             Param {
@@ -4928,6 +4933,12 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Request-local minimum drill edge to other-net copper distance on every copper layer; unchecked unless given here or saved, and cannot weaken a saved value",
                 kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "test_points",
+                required: false,
+                summary: "Request-local required test points: purpose (assembly or fabrication), default count per net (1 when omitted) and per-net counts by name, 0 to exempt. Lists each net with placed pads below its count; unchecked unless given",
+                kind: ParamKind::TestPointRequirement,
             },
         ],
     },

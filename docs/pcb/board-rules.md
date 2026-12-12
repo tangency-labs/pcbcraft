@@ -55,6 +55,33 @@ fill keeps its clearance to pads and vias, and copper clearance checks the fill.
 classes, per-hole-type or inner/outer values, router and via-placement enforcement are
 not part of this slice (#906).
 
+## Required test points
+
+`pcb.check_design` and the resumable DRC job can check that each net has enough
+[test-point marks](../automation/board-commands.md#test-point-marks). The check is
+off unless the request gives a `test_points` object, so reports without it are
+unchanged. The object holds a `purpose` (`assembly` or `fabrication`), an optional
+`default` count per net (1 when omitted) and optional `nets` counts by net name;
+a count of 0 exempts a net. Counts run from 0 to 1000. A name that matches no net on
+a placed pad, an unknown field or a missing purpose is refused. The report echoes the
+requirement it used under `test_points` and lists `test_points` with a `request`
+source, so a captured fabrication run records that the check used a request override.
+
+Each net with at least one placed pad is checked. A pad or via counts when it is
+marked for the requested purpose and at least one marked face is open in the solder
+mask, as the fabrication package plots it: a pad with a mask opening on that face, or
+a via whose [protection](via-protection.md) opens that face. A via with no protection
+and no board default plots no opening, so it counts as covered. A marked via belongs
+to the net of a pad in its copper island; a marked via with no pad on its island is
+not counted. A net below its count gives one `test_point_coverage` finding with the
+message "Net *name* has *n* of *m* required *purpose* test points", followed by the
+reason: no pad or via is marked, some marked ones are covered by solder mask, or more
+marks are needed. The finding lists the net's pads and marked vias and names the net,
+so locating it selects the net's pads.
+
+Saved per-net or per-class counts and a Board setup control are not part of this
+slice (#1275).
+
 ## Resolution and commands
 
 Each property resolves from an authored board default when present, otherwise

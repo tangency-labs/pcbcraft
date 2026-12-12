@@ -326,6 +326,7 @@ impl CheckJob {
                     BoardView::add_zone_problems(problems, &mut self.found);
                     let members = self.zone_fill.as_ref().map_or(&g.members, |fill| &fill.members);
                     view.check_shorts(&g.lands, members, &g.items, &mut self.found);
+                    view.check_test_points(&g.lands, members, self.source.effective.test_points.as_ref(), &mut self.found);
                 }
             }
             5 => {

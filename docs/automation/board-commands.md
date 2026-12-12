@@ -132,8 +132,9 @@ revision. A marked pad must be a real land, not a legacy placeholder. Like other
 `pcb.*` edits, `pcb.set_test_point` is currently refused on boards with stored
 circular copper (`arcs`) or stored straight via teardrops (`teardrops`). Inspection
 includes `test_point` on marked pads and vias, and native save/reopen preserves
-it. To relocate a marked object, use Move, not Cut. This records intent only: it does not check probe access
-or generate a fixture report. On a board with relations, changing test-point marks
+it. To relocate a marked object, use Move, not Cut. Marking records intent only and
+does not generate a fixture report; `pcb.check_design` can count the marks per net
+against a request-local requirement (see [required test points](../pcb/board-rules.md#required-test-points)). On a board with relations, changing test-point marks
 is a metadata-only edit and is never refused as `affected_short`.
 [Native storage](../formats/native-project-storage.md#test-point-records)
 describes the saved records and compatibility.

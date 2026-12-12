@@ -97,6 +97,9 @@
   clearance to resolved pad contours, width, annular ring, optional hole-to-hole and
   hole-to-copper spacing (see [Board rules](../pcb/board-rules.md#drill-spacing)), unrouted
   connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
+- `pcb.check_design` with a request-local `test_points` requirement lists each net with fewer
+  usable assembly or fabrication test points than required, and says whether marks are missing or
+  covered by solder mask (see [Board rules](../pcb/board-rules.md#required-test-points)).
 - `pcb.placement_report` reports total airwire length, crossings between airwires and
   per-net and per-footprint airwire lengths, and capacitor-to-IC distances on supply
   nets, from the accepted ratsnest, read-only, so

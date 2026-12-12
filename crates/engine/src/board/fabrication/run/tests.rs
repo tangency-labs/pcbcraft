@@ -131,6 +131,19 @@ fn captured_fabrication_run_records_clean_drc_and_turns_stale_after_edit() {
     assert_eq!(after_undo.record.drc, DrcFreshness::Stale { checked_revision: revision, violation_count: 0, uses_rule_overrides: false });
 }
 
+/// A check run with a request-local test-point requirement is recorded as using request
+/// overrides, even when the requirement adds no finding.
+#[test]
+fn captured_fabrication_run_flags_a_request_local_test_point_requirement() {
+    let (mut session, content) = clean_fixture();
+    set_recipe(&mut session, &content);
+    let revision = session.revision();
+    let completed = completed_check(&session, &json!({"board":content["board"],"test_points":{"purpose":"assembly"}}));
+    assert_eq!(completed.violation_count(), 0);
+    let captured = session.capture_fabrication_run(RECIPE, revision, Some(&completed)).unwrap();
+    assert_eq!(captured.drc(), DrcFreshness::Clean { checked_revision: revision, uses_rule_overrides: true });
+}
+
 /// Generation after a live edit uses the pre-edit geometry, recipe and check status. A new
 /// capture records the old check revision as stale, without rerunning DRC or editing the board.
 #[test]
