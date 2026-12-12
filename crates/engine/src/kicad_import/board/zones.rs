@@ -21,6 +21,7 @@ use uuid::Uuid;
 /// Transfer eligible zones as native outlines. Promote their net identities in a single graph
 /// pass. An unsupported record leaves no partial layer expansion or persistent net. `record_ids` names
 /// zones without a KiCad UUID and every layer after a zone's first.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn import(
     project: &mut Project,
     source: &[SourceZone],
