@@ -486,7 +486,8 @@ pub struct ImpedanceResult {
 }
 
 /// What a solver returns. The interface keeps numbers only for `calculated`, `qualified` and
-/// `external`, and turns a number state without a usable number for the mode into `unsupported`.
+/// `external`, and turns a number state without a usable number for the mode, or one the solver
+/// marks outside its validity range (`in_range: Some(false)`), into `unsupported`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SolverOutput {
     pub status: Option<CalculationStatus>,
@@ -505,7 +506,8 @@ pub trait ImpedanceSolver {
     fn method(&self) -> MethodBlock;
 
     /// Evaluate one trial on a validated cross-section of a supported topology. Out of the method's
-    /// range it must return `unsupported` with a reason and no number.
+    /// range it should return `unsupported` with a reason and no number; any answer with
+    /// `in_range: Some(false)` is reported as `unsupported` with no number regardless of its status.
     fn solve(&self, section: &CrossSection, trial: &Trial) -> SolverOutput;
 }
 
@@ -1104,7 +1106,8 @@ fn topology_name(topology: Topology) -> String {
 }
 
 /// Run one trial on a complete cross-section and wrap the solver's answer in the result envelope.
-/// A topology outside the method's supported structures never reaches the solver.
+/// A topology outside the method's supported structures never reaches the solver, and an answer
+/// outside the method's validity range never carries a number.
 fn evaluate(
     section: CrossSection,
     trial: Trial,
@@ -1135,6 +1138,9 @@ fn evaluate(
         CalculationMode::InverseGap => gap_nm.is_some(),
     };
     let (status, reason) = match status {
+        Some(CalculationStatus::Calculated | CalculationStatus::Qualified | CalculationStatus::External) if in_range == Some(false) => {
+            (CalculationStatus::Unsupported, Some("the method reported the section outside its validity range".to_owned()))
+        }
         Some(status @ (CalculationStatus::Calculated | CalculationStatus::Qualified | CalculationStatus::External)) => {
             if usable {
                 (status, None)

@@ -124,7 +124,8 @@
   `qualified` (field-solved for this cross-section), `external` (an imported value), `unresolved` or
   `unsupported`; only the first three carry a number. Its `method` block lists the method's name,
   sources, assumptions, numeric error limits, supported structures, validity range, accuracy and the
-  laminate-to-cover rule; a structure the method does not list is `unsupported` without running it.
+  laminate-to-cover rule; a structure the method does not list is `unsupported` without running it,
+  and a section the method reports outside its validity range is `unsupported` with no number.
   An optional `model` input is returned separately as `requested_model`; it does not select a method.
 - `pcb.placement_report` reports total airwire length, crossings between airwires and
   per-net and per-footprint airwire lengths, and capacitor-to-IC distances on supply

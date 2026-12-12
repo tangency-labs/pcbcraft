@@ -1071,13 +1071,14 @@ fn command_round_trips_the_cross_section_read_only() {
 struct FixedSolver {
     status: Option<CalculationStatus>,
     z0_ohm: Option<f64>,
+    in_range: Option<bool>,
     supported: Vec<Topology>,
     calls: RefCell<usize>,
 }
 
 impl FixedSolver {
     fn new(status: Option<CalculationStatus>) -> Self {
-        Self { status, z0_ohm: Some(50.0), supported: Topology::ALL.to_vec(), calls: RefCell::new(0) }
+        Self { status, z0_ohm: Some(50.0), in_range: None, supported: Topology::ALL.to_vec(), calls: RefCell::new(0) }
     }
 }
 
@@ -1088,13 +1089,13 @@ impl ImpedanceSolver for FixedSolver {
 
     fn solve(&self, _section: &CrossSection, trial: &Trial) -> SolverOutput {
         *self.calls.borrow_mut() += 1;
-        SolverOutput { status: self.status, z0_ohm: self.z0_ohm, width_nm: trial.width_nm, ..SolverOutput::default() }
+        SolverOutput { status: self.status, in_range: self.in_range, z0_ohm: self.z0_ohm, width_nm: trial.width_nm, ..SolverOutput::default() }
     }
 }
 
 /// Calculated, qualified and external results are distinct states with their own labels; any
-/// other answer, a number state without a number, or a structure outside the method's supported
-/// structures is `unsupported` with no number.
+/// other answer, a number state without a number or outside the method's validity range, or a
+/// structure outside the method's supported structures is `unsupported` with no number.
 #[test]
 fn result_states_are_distinct_and_unsupported_structures_never_reach_the_solver() {
     let section = hand_section();
@@ -1109,6 +1110,20 @@ fn result_states_are_distinct_and_unsupported_structures_never_reach_the_solver(
         let wire = serde_json::to_value(&result).unwrap();
         assert_eq!(wire["status"], serde_json::to_value(status).unwrap());
         assert!(wire.get("trust").is_none() && wire.get("model").is_none());
+        let in_range = calculate_cross_section(&section, &trial, &FixedSolver { in_range: Some(true), ..FixedSolver::new(Some(status)) }).unwrap();
+        assert_eq!((in_range.status, in_range.z0_ohm, in_range.method.validity.in_range), (status, Some(50.0), Some(true)));
+
+        // A number state the solver marks outside its validity range never carries a number.
+        let outside = FixedSolver { in_range: Some(false), ..FixedSolver::new(Some(status)) };
+        let result = calculate_cross_section(&section, &trial, &outside).unwrap();
+        assert_eq!(result.status, CalculationStatus::Unsupported);
+        assert_eq!((result.z0_ohm, result.zdiff_ohm, result.width_nm, result.gap_nm), (None, None, None, None));
+        assert_eq!(result.method.validity.in_range, Some(false));
+        assert!(result.unverified);
+        assert!(result.unsupported_reason.as_deref().is_some_and(|text| text.contains("outside its validity range")), "{result:?}");
+        assert_eq!(*outside.calls.borrow(), 1);
+        let wire = serde_json::to_value(&result).unwrap();
+        assert!(wire.get("z0_ohm").is_none() && wire.get("width_nm").is_none(), "{wire}");
     }
     for (solver, reason) in [
         (FixedSolver::new(Some(CalculationStatus::Unsupported)), "the method gave no reason"),
