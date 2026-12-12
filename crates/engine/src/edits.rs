@@ -125,7 +125,7 @@ mod tests {
 
         let mut reader = Session::with_scope(crate::SessionScope::ReadOnly);
         reader.open_snapshot(session.snapshot().unwrap());
-        let state = reader.execute("project.inspect", &json!({})).unwrap();
+        let state = reader.inspect_with(Default::default(), false);
         let setups = &state["project"]["simulation_setups"];
         assert!(setups.get(&first).is_none());
         let mut configuration = setups[&second].clone();
