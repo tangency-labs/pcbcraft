@@ -636,10 +636,21 @@ pub(super) fn show(
                 None
             };
             // Dragging a member of a larger selection keeps it and moves the whole group, as Move does.
+            // A drag also carries every part that placement dimensions tie to a dragged part, and
+            // selects it, so the group moves as one body.
             let group = if let Some(press) = drag_origin
-                && picked.is_some_and(|footprint| state.selection.contains(&footprint.id))
+                && let Some(footprint) = picked
             {
-                let items = crate::board_clipboard::selection_with_vias(state, project.vias().iter().map(|v| v.id));
+                let mut items = if state.selection.contains(&footprint.id) {
+                    crate::board_clipboard::selection_with_vias(state, project.vias().iter().map(|v| v.id))
+                } else {
+                    pcbcraft_engine::board::clipboard::BoardSelection { footprints: BTreeSet::from([footprint.id.clone()]), ..Default::default() }
+                };
+                let tied = project.dimension_group(&items.footprints);
+                if tied != items.footprints {
+                    items.footprints = tied;
+                    out.items = Some(items.clone());
+                }
                 (items.len() > 1).then_some((press, items))
             } else {
                 None

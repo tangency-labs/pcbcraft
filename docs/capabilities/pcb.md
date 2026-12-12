@@ -86,7 +86,8 @@
   rotations, flips and alignments carry attached track ends and refuse new shorts.
 - On a board with placement dimensions, footprint moves, turns and alignments keep the driving
   and edge-to-edge dimensions: the [connected parts follow](../pcb/placement-dimensions.md#turn-and-move-that-keep-dimensions),
-  and a part held to the board origin refuses the edit with that dimension named.
+  and a part held to the board origin refuses the edit with that dimension named. Dragging a
+  part on the canvas [moves its whole dimension-connected group](../pcb/placement-dimensions.md#drag-that-moves-the-whole-group).
 - Modify › Merge Tracks and `pcb.merge_tracks` merge collinear and stacked duplicate segments with
   free shared ends in one undo step.
 - `pcb.replace_track_path` replaces one connected run of segments with a new path between the

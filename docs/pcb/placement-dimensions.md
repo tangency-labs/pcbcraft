@@ -137,8 +137,8 @@ closed form, with no solver (Least movement):
   An end follows the part it sat on before the edit; an end the selection
   already moved is not moved again. With `preserve_contacts`, a follower's
   tracks are checked for lost contacts like the selection's own.
-- Dragging parts on the canvas shows the followers and their track ends
-  where the move will place them, before release.
+- Moving a selection of several items with Move shows the followers and
+  their track ends where the move will place them, before release.
 - A part cannot follow when a dimension holds it to the board origin: the edit
   is refused with that dimension named (`held_by_origin`) and nothing changes.
   A part placed from the origin by its own origin can still turn, and can move
@@ -150,6 +150,23 @@ closed form, with no solver (Least movement):
   the locked part named.
 
 Reference dimensions only measure: they move nothing and refuse nothing.
+
+## Drag that moves the whole group
+
+Dragging a part on the PCB Layout canvas moves its whole dimension-connected
+group as one body: the part, every part tied to it by a driving or
+edge-to-edge (`gap`) dimension, and the parts tied to those in turn. The
+group is selected and dragged as one selection, with its track ends, and
+every dimension inside it keeps its value. The drag is one `pcb.move_items`
+of the whole group, so a client gets the same edit by moving the same parts.
+
+- The preview shows the whole group where the drop will place it.
+- A drag that would change a dimension from the board origin to the group is
+  refused with that dimension named (`held_by_origin`) and nothing moves. A
+  drag along the other axis is free.
+- A locked part in the group refuses the drag.
+- A part without driving or edge-to-edge dimensions to other parts drags
+  alone, as on a board without dimensions.
 
 ## Storage
 
