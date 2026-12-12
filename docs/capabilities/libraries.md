@@ -138,6 +138,10 @@ package dimension limits and report per-land deviations in the footprint's drawn
 tolerance pass/fail). Both routes share the same validation, work without an open
 project and in read-only sessions (including live and headless MCP with
 `inspect: false`), and never alter footprint geometry or undo history.
+Read-only `library.generate_land_pattern_footprint` builds a new chip or gull-wing
+footprint draft from the same inputs (pads, fabrication outline, courtyard and
+silkscreen with a pin 1 mark) and returns it unsaved for `library.prepare_publication`;
+see [the footprint library guide](../libraries/footprint-library.md#footprints-generated-from-a-land-pattern).
 Symbol **Library → Remap pins…** and live `app.library_pin_remap` preview explicit
 pin renumbering with separate draft names and pinned-before-number names/nets/native
 package-pad evidence before an effective
