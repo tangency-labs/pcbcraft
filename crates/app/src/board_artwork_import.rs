@@ -16,7 +16,7 @@ use pcbcraft_chrome::{
 use pcbcraft_engine::{
     board::{
         artwork_import::{self, Anchor, Fill, Format, IMPORT_ARTWORK, MAX_TEXT_BYTES},
-        setup::LayerPurpose,
+        setup::{LayerPurpose, Side},
         view::BoardTarget,
     },
     schematic::{MAX_CENTER_NM, Point},
@@ -301,19 +301,28 @@ fn coordinate(text: &str, unit: Unit, axis: &str) -> Result<i64, String> {
     Ok(value)
 }
 
-/// The non-copper layers of `board`, Board Outline first, in the board's layer order otherwise.
+/// The non-copper layers of `board`: Board Outline, then silkscreen, then the other purposes,
+/// each front before back and otherwise in the board's layer order.
 fn layer_choices(app: &PcbApp, board: BoardTarget) -> Vec<LayerChoice> {
     let Some(view) = app.session.project().and_then(|project| project.board_view(board)) else {
         return Vec::new();
     };
-    let mut layers: Vec<LayerChoice> = view
+    let mut layers: Vec<((u8, bool), LayerChoice)> = view
         .layers()
         .into_iter()
         .filter(|layer| layer.purpose != LayerPurpose::Copper)
-        .map(|layer| LayerChoice { id: layer.id, name: layer.name.clone(), purpose: layer.purpose })
+        .map(|layer| {
+            let purpose = match layer.purpose {
+                LayerPurpose::Outline => 0,
+                LayerPurpose::Silkscreen => 1,
+                other => 2 + other as u8,
+            };
+            let choice = LayerChoice { id: layer.id, name: layer.name.clone(), purpose: layer.purpose };
+            ((purpose, layer.side != Some(Side::Front)), choice)
+        })
         .collect();
-    layers.sort_by_key(|layer| layer.purpose != LayerPurpose::Outline);
-    layers
+    layers.sort_by_key(|(order, _)| *order);
+    layers.into_iter().map(|(_, choice)| choice).collect()
 }
 
 /// Read the report's preview drawings and summary; fields the dialog doesn't show are ignored.
@@ -332,8 +341,11 @@ fn preview_from(reply: &Value, revision: u64) -> Preview {
         })
         .collect();
     let point = |value: &Value| serde_json::from_value::<Point>(value.clone()).unwrap_or(Point { x_nm: 0, y_nm: 0 });
-    let units = match report["units"].as_str() {
-        Some(unit) => format!("{unit} ({})", report["units_source"].as_str().unwrap_or("")),
+    let units = match report["mm_per_unit"].as_f64() {
+        Some(mm) => {
+            let source = report["units_source"].as_str().filter(|source| *source != "parameter").unwrap_or("chosen under Units");
+            format!("{} mm ({source})", (mm * 1e6).round() / 1e6)
+        }
         None => String::new(),
     };
     let skipped = report["skipped"]
@@ -713,7 +725,7 @@ fn artwork_fields(ui: &mut Ui, edit: &mut Edit, layers: &[LayerChoice], chosen: 
             let width = units::label(preview.max.x_nm - preview.min.x_nm, edit.unit);
             let height = units::label(preview.max.y_nm - preview.min.y_nm, edit.unit);
             let word = if count == 1 { "drawing" } else { "drawings" };
-            ui.label(shell::dim(format!("Preview: {count} {word}, {width} × {height}, file units {}.", preview.units)));
+            ui.label(shell::dim(format!("Preview: {count} {word}, {width} × {height}. One file unit is {}.", preview.units)));
             for line in preview.notes.iter() {
                 ui.label(shell::dim(format!("Note: {line}")));
             }

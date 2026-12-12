@@ -94,7 +94,7 @@ fn home_import_previews_then_replaces_the_outline_in_one_undo_step() {
     ] {
         assert_handle(&mut h, &format!("{scope}:{control}"));
     }
-    assert!(h.query_by_label_contains("Preview: 1 drawing, 20 mm × 10 mm").is_some());
+    assert!(h.query_by_label_contains("Preview: 1 drawing, 20 mm × 10 mm. One file unit is 1 mm (").is_some());
     assert_eq!(h.state().session.revision(), revision, "the preview is a dry run");
 
     click_handle(&mut h, &format!("{scope}:anchor"));

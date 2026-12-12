@@ -22,7 +22,7 @@ DXF first.
 
 | Field | What it does |
 | --- | --- |
-| Layer | The board layer to draw on. Board Outline is listed first. |
+| Layer | The board layer to draw on. Board Outline is listed first, then the silkscreen layers. |
 | Units | What one file unit measures. **From file** uses the SVG's absolute `width` against its `viewBox`, or CSS pixels (1/96 inch) when the size isn't absolute; for DXF it uses `$INSUNITS`, or millimetres when that is missing or unitless. |
 | Scale | A factor from 0.001 to 1000 applied after the units. |
 | Anchor | The point of the artwork placed at X and Y: the file's own origin, the centre, or a corner of its bounding box. |
