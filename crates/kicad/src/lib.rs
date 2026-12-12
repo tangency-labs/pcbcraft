@@ -10,6 +10,7 @@
 //! Every file is treated as hostile: sizes, nesting and counts are bounded, nothing panics, and
 //! what a reader can't use is counted in its [`Notes`] instead of being guessed at.
 
+pub mod board;
 pub mod schematic;
 mod sexp;
 
@@ -25,6 +26,8 @@ pub enum Error {
     Syntax { line: usize, message: String },
     /// The text is well-formed but is another kind of file; names the kind expected.
     WrongFormat(&'static str),
+    /// A recognized record has missing, contradictory or invalid fields.
+    InvalidRecord(String),
     /// The file is larger than a reader accepts.
     TooLarge(String),
 }
@@ -34,6 +37,7 @@ impl fmt::Display for Error {
         match self {
             Error::Syntax { line, message } => write!(f, "line {line}: {message}"),
             Error::WrongFormat(expected) => write!(f, "this is not {expected}"),
+            Error::InvalidRecord(message) => f.write_str(message),
             Error::TooLarge(what) => write!(f, "{what}"),
         }
     }

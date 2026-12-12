@@ -426,7 +426,7 @@ fn class_spacing_uses_exact_contours_and_strict_boundaries() {
     for shape in [PadShape::Circle, PadShape::Oval, PadShape::RoundedRectangle, PadShape::Rectangle] {
         for (rotation, bottom) in [(0, false), (90, false), (0, true), (90, true)] {
             let (width, height) = if shape == PadShape::Circle { (800000, 800000) } else { (1000000, 600000) };
-            let mut session = drc::contour_tests::fixture(shape, width, height, Point { x_nm: 10000000, y_nm: 0 }, 200000);
+            let mut session = drc::contour_tests::fixture(shape.clone(), width, height, Point { x_nm: 10000000, y_nm: 0 }, 200000);
             let terminal = session.project().unwrap().symbols()[0].terminals()[0];
             let at = session.project().unwrap().terminal_position(terminal).unwrap();
             apply(&mut session, crate::net_labels::ADD, json!({"name":"Shape","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));

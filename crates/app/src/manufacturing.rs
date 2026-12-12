@@ -31,12 +31,19 @@ impl State {
         Self { opened: self.opened.clone(), visible: self.visible.clone(), camera: self.camera.fork_navigation(), tab: self.tab, ..Self::default() }
     }
 
+    /// The canvas zoom, for the native-only tests of its navigation.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn zoom(&self) -> f32 {
+        self.camera.zoom()
+    }
+
     /// Fit the current package on the next paint using the shared editor camera.
     pub(super) fn fit(&mut self) {
         self.camera.request_fit();
     }
 
-    /// Replace the package atomically after validation and seed the top-side overlay.
+    /// Replace the package atomically after validation and seed the top-side overlay, with any
+    /// top assembly layer over it.
     fn install(&mut self, opened: Arc<Opened>) {
         self.visible = opened
             .package
@@ -45,7 +52,12 @@ impl State {
             .map(|layer| {
                 matches!(
                     layer.role,
-                    LayerRole::TopCopper | LayerRole::TopSilkscreen | LayerRole::Profile | LayerRole::PlatedDrill | LayerRole::NonPlatedDrill
+                    LayerRole::TopCopper
+                        | LayerRole::TopSilkscreen
+                        | LayerRole::TopAssembly
+                        | LayerRole::Profile
+                        | LayerRole::PlatedDrill
+                        | LayerRole::NonPlatedDrill
                 )
             })
             .collect();
@@ -74,6 +86,7 @@ impl State {
             serde_json::json!({
                 "filename": opened.name,
                 "generator_version": opened.package.generator_version,
+                "selected_outputs": opened.package.selected_outputs,
                 "layers": opened.package.layers.iter().zip(&self.visible).map(|(layer, visible)| serde_json::json!({
                     "filename": layer.name, "role": layer.role, "visible": visible, "drill_tools": layer.tools,
                 })).collect::<Vec<_>>(),
@@ -141,36 +154,58 @@ impl PcbApp {
     }
 
     /// Paint the focused review with the standard shell and pane host, without project edit keys.
-    pub(super) fn manufacturing_frame(&mut self, ui: &mut egui::Ui, integrated: bool) {
+    /// The bottom status bar names the project and shows the error, else the latest notice.
+    pub(super) fn manufacturing_frame(&mut self, ui: &mut egui::Ui, integrated: bool) -> egui::Rect {
         let ctx = ui.ctx().clone();
         let enabled = matches!(self.dialog, Dialog::None) && !self.files.busy() && !self.project_action_pending();
         let previous = std::mem::replace(&mut self.integrated_titlebar, integrated);
         self.app_bar(ui, enabled);
         self.integrated_titlebar = previous;
-        ui.add_enabled_ui(enabled, |ui| {
-            if self.home && self.views.host == self.views.main {
-                self.status(ui);
-                self.home_page(ui);
-                return;
-            }
-            self.manufacturing_ribbon(ui);
-            let area = ui.available_rect_before_wrap();
-            self.editor_workspace(ui, area);
-            #[cfg(not(target_arch = "wasm32"))]
-            if self.views.host == self.views.main {
-                self.host_assistant(&ctx, Some(area), enabled, self.session.project().is_some());
-            }
-        });
-        let dialog_host = self.arrangement_dialog_host().or_else(|| self.rule_dialog_host()).unwrap_or(self.views.main);
+        let area = ui
+            .add_enabled_ui(enabled, |ui| {
+                if self.home && self.views.host == self.views.main {
+                    self.status(ui);
+                    let area = ui.available_rect_before_wrap();
+                    self.home_page(ui);
+                    return area;
+                }
+                self.manufacturing_ribbon(ui);
+                // Messages live in the painted status bar, as in the schematic and board.
+                let name = self.session.project().map_or("No project open", |project| project.name.as_str());
+                pcbcraft_chrome::shell::status_bar(
+                    ui,
+                    |ui| {
+                        // A long name truncates first, so the message keeps room.
+                        ui.scope(|ui| {
+                            ui.set_max_width(ui.available_width() * 0.4);
+                            ui.label(pcbcraft_chrome::shell::dim(name));
+                        });
+                        pcbcraft_chrome::shell::status_message(ui, self.message.as_deref(), self.file_notice.as_deref());
+                    },
+                    |_| {},
+                );
+                let area = ui.available_rect_before_wrap();
+                self.editor_workspace(ui, area);
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.views.host == self.views.main {
+                    self.host_assistant(&ctx, Some(area), enabled, self.session.project().is_some());
+                }
+                area
+            })
+            .inner;
+        let dialog_host = self.dialog_host();
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);
         }
+        area
     }
 
     /// Use the standard picker and layout tools in the read-only workspace ribbon.
     fn manufacturing_ribbon(&mut self, ui: &mut egui::Ui) {
         let entries = self.workspace_entries();
+        let search = self.command_search_shortcut();
         let id = self.views.active.id();
+        let setup = self.output_setup_tool();
         let Some(state) = self.views.active.manufacturing.as_mut() else { return };
         let loaded = state.opened.is_some();
         let mirrored = state.camera.mirrored();
@@ -178,7 +213,7 @@ impl PcbApp {
         let docked = self.views.host == self.views.main;
         let ready = !self.manufacturing_files.busy();
         let latest = self.fabrication_exports.latest(&self.session).map(std::path::Path::to_owned);
-        let mut open = vec![tool(ToolIcon::Shared("folder"), "Open ZIP", "Open a PCBcraft fabrication ZIP", ready)];
+        let mut open = vec![setup, tool(ToolIcon::Shared("folder"), "Open ZIP", "Open a PCBcraft fabrication ZIP", ready)];
         if latest.is_some() {
             open.push(tool(ToolIcon::Outputs, "Last export", "Open the last saved fabrication ZIP", ready));
         }
@@ -201,7 +236,7 @@ impl PcbApp {
             "Manufacturing",
             &["Review", "View"],
             &mut tab,
-            workspace::Workspaces { entries: &entries, ..crate::WORKSPACES },
+            workspace::Workspaces { entries: &entries, search: search.as_deref(), ..crate::WORKSPACES },
             &[],
             |ui, shown| {
                 if shown == 0 {
@@ -223,14 +258,24 @@ impl PcbApp {
             match action {
                 0 => self.split_editors(ui.ctx(), !self.views.is_split()),
                 1 => self.toggle_editor_window(ui.ctx()),
-                _ => self.open_editor_window(ui.ctx()),
+                // One Manufacturing view, not a copy of the window's layout.
+                _ => self.queue_view_action(ui.ctx(), self.views.active.id(), crate::editor_windows::ViewAction::OpenWindow),
             }
         }
-        if let Some(action) = package_action
-            && let Err(error) = self.open_fabrication_package(ui.ctx(), id, if action == 0 { None } else { latest })
-            && let Some(state) = self.views.active.manufacturing.as_mut()
-        {
-            state.failure = Some(error);
+        match package_action {
+            Some(0) => self.begin_output_setup(),
+            Some(action) => {
+                if let Err(error) = self.open_fabrication_package(ui.ctx(), id, if action == 1 { None } else { latest })
+                    && let Some(state) = self.views.active.manufacturing.as_mut()
+                {
+                    state.failure = Some(error);
+                }
+            }
+            None => {}
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if response.search {
+            self.open_command_search(ui.ctx());
         }
         if let Some(pick) = response.workspace {
             self.pick_workspace(ui.ctx(), pick);

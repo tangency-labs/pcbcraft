@@ -35,6 +35,13 @@ fn lands(h: &Harness<'_, PcbApp>, color: egui::Color32) -> usize {
         .filter(|shape| shape.clip_rect == canvas && matches!(&shape.shape,egui::Shape::Path(path) if path.fill==color && path.points.len()>=4))
         .count()
 }
+fn silkscreen_segments<'a>(h: &'a Harness<'_, PcbApp>, color: egui::Color32) -> impl Iterator<Item = [egui::Pos2; 2]> + 'a {
+    let canvas = h.get_by_label("PCB canvas").rect();
+    h.output().shapes.iter().filter(move |shape| shape.clip_rect == canvas).filter_map(move |shape| match &shape.shape {
+        egui::Shape::LineSegment { points, stroke } if stroke.color == color && stroke.width > 0.0 => Some(*points),
+        _ => None,
+    })
+}
 fn hex_field(h: &mut Harness<'_, PcbApp>, value: &str) {
     h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Hex").click();
     h.run();
@@ -53,17 +60,17 @@ fn swatch(h: &mut Harness<'_, PcbApp>, name: &str) {
 fn copper_uses_membership_visibility_and_per_layer_colors() {
     let mut h = board();
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
-    assert_eq!(lands(&h, Tokens::get().board_front), 4);
+    assert_eq!(lands(&h, pcbcraft_chrome::canvas_scheme::active().copper_front), 4);
     click(&mut h, "Activate layer Bottom");
-    assert_eq!(lands(&h, Tokens::get().board_front), 2);
-    assert_eq!(lands(&h, Tokens::get().board_back), 2);
+    assert_eq!(lands(&h, pcbcraft_chrome::canvas_scheme::active().copper_front), 2);
+    assert_eq!(lands(&h, pcbcraft_chrome::canvas_scheme::active().copper_back), 2);
     click(&mut h, "Show layer Bottom");
-    assert_eq!(lands(&h, Tokens::get().board_back), 0);
-    assert_eq!(lands(&h, Tokens::get().board_front), 4);
+    assert_eq!(lands(&h, pcbcraft_chrome::canvas_scheme::active().copper_back), 0);
+    assert_eq!(lands(&h, pcbcraft_chrome::canvas_scheme::active().copper_front), 4);
     click(&mut h, "Show layer Bottom");
     click(&mut h, "Isolate active");
-    assert_eq!(lands(&h, Tokens::get().board_front), 0);
-    assert_eq!(lands(&h, Tokens::get().board_back), 2);
+    assert_eq!(lands(&h, pcbcraft_chrome::canvas_scheme::active().copper_front), 0);
+    assert_eq!(lands(&h, pcbcraft_chrome::canvas_scheme::active().copper_back), 2);
     click(&mut h, "Show all");
     let inner: Vec<_> = h
         .state()
@@ -93,7 +100,9 @@ fn copper_uses_membership_visibility_and_per_layer_colors() {
                 .map(|record| record.id.to_string())
         })
         .collect();
-    for (id, color) in inner.iter().zip([Tokens::get().board_inner, Tokens::get().board_inner_alt]) {
+    for (id, color) in
+        inner.iter().zip([pcbcraft_chrome::canvas_scheme::active().copper_inner[0], pcbcraft_chrome::canvas_scheme::active().copper_inner[1]])
+    {
         h.state_mut().views.active.board.set_layer(id, true, None);
         h.run();
         click(&mut h, "Isolate active");
@@ -126,7 +135,7 @@ fn plated_pad_labels_keep_contrast_when_top_is_hidden() {
                     })
                     && shapes.iter().any(|shape| {
                         matches!(shape, egui::Shape::Text(text)
-                    if text.galley.job.text == number && text.override_text_color == Some(Tokens::get().board_canvas))
+                    if text.galley.job.text == number && text.override_text_color == Some(pcbcraft_chrome::canvas_scheme::active().background))
                     })
             }),
             "plated pad {number} should have bright text with a contrasting outline"
@@ -145,7 +154,7 @@ fn swatches_apply_cancel_reset_and_persist_locally() {
     hex_field(&mut h, "#29B6C8");
     click(&mut h, "Cancel");
     assert_eq!(h.state().views.active.board.active_layer, active);
-    assert_eq!(lands(&h, Tokens::get().board_front), 4);
+    assert_eq!(lands(&h, pcbcraft_chrome::canvas_scheme::active().copper_front), 4);
     swatch(&mut h, "Top");
     hex_field(&mut h, "#29B6C8");
     click(&mut h, "Apply color");
@@ -162,7 +171,7 @@ fn swatches_apply_cancel_reset_and_persist_locally() {
     click(&mut h, "Cancel");
     swatch(&mut h, "Top");
     click(&mut h, "Reset to default");
-    assert_eq!(lands(&h, Tokens::get().board_front), 4);
+    assert_eq!(lands(&h, pcbcraft_chrome::canvas_scheme::active().copper_front), 4);
     assert_eq!(h.state().session.inspect(), before);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
 }
@@ -235,7 +244,7 @@ fn zone_net_color_follows_copper_and_restores_layer_colors() {
     assert_eq!(mesh_count(&h, chosen), 2);
     assert_eq!(outlines(&h, chosen), 2);
     assert_eq!(lands(&h, chosen), 2);
-    assert_eq!(lands(&h, Tokens::get().board_front), 2);
+    assert_eq!(lands(&h, pcbcraft_chrome::canvas_scheme::active().copper_front), 2);
     assert!(track_has_color(&h, chosen));
 
     let saved = h.state().board_appearance.storage_text();
@@ -259,9 +268,9 @@ fn zone_net_color_follows_copper_and_restores_layer_colors() {
     }
     click(&mut h, "Net colors");
     assert_eq!(mesh_count(&h, chosen), 0);
-    assert_eq!(mesh_count(&h, Tokens::get().board_front), 1);
-    assert_eq!(mesh_count(&h, Tokens::get().board_back), 1);
-    assert!(track_has_color(&h, Tokens::get().board_front));
+    assert_eq!(mesh_count(&h, pcbcraft_chrome::canvas_scheme::active().copper_front), 1);
+    assert_eq!(mesh_count(&h, pcbcraft_chrome::canvas_scheme::active().copper_back), 1);
+    assert!(track_has_color(&h, pcbcraft_chrome::canvas_scheme::active().copper_front));
     assert_eq!(h.state().board_appearance.storage_text(), saved);
     click(&mut h, "Net colors");
     assert_eq!(mesh_count(&h, chosen), 2);
@@ -387,10 +396,10 @@ fn live_color_changes_share_palette_and_refuse_bad_addresses() {
     h.state_mut().run_window_command(&ctx, "view.set_layer_color", &json!({"view":view,"layer":top,"color":"#F4F4F4"})).unwrap();
     h.run();
     let canvas = h.get_by_label("PCB canvas").rect();
-    assert!(h.output().shapes.iter().any(|shape|shape.clip_rect==canvas && matches!(&shape.shape,egui::Shape::Text(text) if text.galley.job.text.lines().next()==Some("1") && text.fallback_color==Tokens::get().board_canvas)),"bright copper must retain legible pad labels");
+    assert!(h.output().shapes.iter().any(|shape|shape.clip_rect==canvas && matches!(&shape.shape,egui::Shape::Text(text) if text.galley.job.text.lines().next()==Some("1") && text.fallback_color==pcbcraft_chrome::canvas_scheme::active().background)),"bright copper must retain legible pad labels");
     h.state_mut().run_window_command(&ctx, "view.set_layer_color", &json!({"view":view,"layer":top,"color":null})).unwrap();
     h.run();
-    assert_eq!(lands(&h, Tokens::get().board_front), 4);
+    assert_eq!(lands(&h, pcbcraft_chrome::canvas_scheme::active().copper_front), 4);
     assert_eq!(h.state().session.inspect(), before);
 }
 
@@ -518,13 +527,17 @@ fn footprint_selection_preserves_custom_copper_and_silkscreen_colors() {
         h.run();
         assert_eq!(lands(&h, copper.lerp_to_gamma(egui::Color32::WHITE, 0.35)), 2);
         let expected = silk.lerp_to_gamma(egui::Color32::WHITE, 0.35);
-        let paths = h
-            .output()
-            .shapes
-            .iter()
-            .filter(|shape| matches!(&shape.shape,egui::Shape::Path(path) if path.stroke.color==egui::epaint::ColorMode::Solid(expected)))
-            .count();
-        assert!(paths > 2, "Fixed silk and generated reference paths keep the silk hue");
+        let canvas = h.get_by_label("PCB canvas").rect();
+        let camera = &h.state().views.active.camera;
+        for (reference, label) in [(false, "fixed artwork"), (true, "generated reference")] {
+            let graphic = footprint
+                .graphics
+                .iter()
+                .find(|graphic| graphic.purpose == pcbcraft_engine::board::definition::GraphicPurpose::Silkscreen && graphic.reference == reference)
+                .expect("fixture includes both kinds of silkscreen artwork");
+            let points = [graphic.points[0], graphic.points[1]].map(|point| camera.screen(point, canvas));
+            assert!(silkscreen_segments(&h, expected).any(|segment| segment == points), "Selected {label} keeps the silk hue");
+        }
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
     }
 }
@@ -554,7 +567,7 @@ fn technical_layer_colors_reach_edges_silkscreen_and_ribbon_patches() {
             .any(|shape| matches!(&shape.shape,egui::Shape::Path(path) if path.stroke.color==egui::epaint::ColorMode::Solid(color)))
     };
     assert!(path_color(&h, egui::Color32::from_rgb(0xAE, 0x63, 0xD1)));
-    assert!(path_color(&h, egui::Color32::from_rgb(0x40, 0xC8, 0xD0)));
+    assert!(silkscreen_segments(&h, egui::Color32::from_rgb(0x40, 0xC8, 0xD0)).next().is_some());
     click(&mut h, "Layout");
     click(&mut h, "Active layer");
     click(&mut h, "Board Outline");
@@ -581,4 +594,61 @@ fn technical_layer_colors_reach_edges_silkscreen_and_ribbon_patches() {
         view["board"]["layer_colors"].as_array().is_some_and(|colors| colors.iter().any(|item| item["layer"] == mask && item["color"] == "#904030"))
     }));
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// The PCB ribbon opens the active mask's picker and resets that face independently.
+#[test]
+fn ribbon_layer_color_edits_the_active_mask_and_resets_to_green() {
+    let mut h = board();
+    let front = layer(&h, "Front mask");
+    let back = layer(&h, "Back mask");
+    let appearance = |h: &Harness<'_, PcbApp>, id: &str| {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        let layer = board.layers().into_iter().find(|layer| layer.id.to_string() == id).unwrap();
+        h.state().board_appearance.color(board, &layer)
+    };
+    let green = pcbcraft_chrome::board::SOLDER_MASK_GREEN;
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    assert_eq!(appearance(&h, &front), green);
+    assert_eq!(appearance(&h, &back), green);
+
+    // Tall enough that the expanded Manufacturing rows sit below the dimming row unscrolled.
+    h.set_size(egui::vec2(1000., 800.));
+    h.run();
+    click(&mut h, "Expand Manufacturing");
+    click(&mut h, "Activate layer Front mask");
+    assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(front.as_str()));
+    click(&mut h, "Color…");
+    hex_field(&mut h, "#51293C");
+    click(&mut h, "Apply color");
+    assert_eq!(appearance(&h, &front), egui::Color32::from_rgb(0x51, 0x29, 0x3C));
+    assert_eq!(appearance(&h, &back), green);
+    assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(front.as_str()));
+
+    h.set_size(egui::vec2(700., 900.));
+    h.run();
+    let field = h.get_by_label("Active layer").rect();
+    let picker = h.get_by_label("Color…").rect();
+    assert!(field.right() <= picker.left(), "the compact ribbon keeps the picker beside the field");
+    click(&mut h, "Color…");
+    click(&mut h, "Reset to default");
+    assert_eq!(appearance(&h, &front), green);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Choosing another canvas colour scheme repaints the copper lands on every layer at once, and
+/// following the interface again puts the classic colours back.
+#[test]
+fn canvas_schemes_repaint_copper_lands() {
+    use pcbcraft_chrome::canvas_scheme;
+    let mut h = board();
+    let (classic, realistic) = (canvas_scheme::classic().clone(), canvas_scheme::find("realistic", &[]).unwrap().clone());
+    assert_ne!(classic.copper_front, realistic.copper_front);
+    assert_eq!((lands(&h, classic.copper_front), lands(&h, realistic.copper_front)), (4, 0));
+    h.state_mut().preferences.select_canvas_scheme("realistic").unwrap();
+    h.run();
+    assert_eq!((lands(&h, classic.copper_front), lands(&h, realistic.copper_front)), (0, 4));
+    h.state_mut().preferences.select_canvas_scheme(canvas_scheme::FOLLOW).unwrap();
+    h.run();
+    assert_eq!((lands(&h, classic.copper_front), lands(&h, realistic.copper_front)), (4, 0));
 }

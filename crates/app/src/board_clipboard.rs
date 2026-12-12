@@ -1,10 +1,17 @@
 //! Physical clipboard presentation owns no schematic widgets or camera; the engine owns linkage.
-use crate::{Dialog, PcbApp, ViewId, ViewInput, Workspace, editor_view::BoardState};
+use crate::{
+    Dialog, PcbApp, ViewId, ViewInput, Workspace,
+    editor_view::{BoardState, EditorView},
+};
 use egui::{Context, Event, Key, Modifiers, Ui};
 use pcbcraft_chrome::{properties, shell, units};
 use pcbcraft_engine::{
     Project,
-    board::clipboard::{self as engine, BoardFragment, BoardPasteOptions, BoardPastePreview, BoardSelection, SchematicDestination},
+    board::{
+        clipboard::{self as engine, BoardFragment, BoardPasteOptions, BoardPastePreview, BoardSelection, SchematicDestination},
+        track::Track,
+        view::{BoardTarget, BoardView},
+    },
     schematic::{GRID_NM, Point},
 };
 use serde_json::json;
@@ -77,8 +84,59 @@ pub(super) fn selection_with_vias(state: &BoardState, vias: impl IntoIterator<It
         zones: state.zones.selection(),
         tracks: state.tracks.selected.difference(&vias).copied().collect(),
         vias: state.tracks.selected.intersection(&vias).copied().collect(),
+        arcs: BTreeSet::new(),
     }
 }
+/// Whether any footprint, graphic, zone, track or via is selected for editing. Reads the view
+/// state in place, so it is cheap enough to ask on every frame.
+pub(super) fn any_selected(state: &BoardState) -> bool {
+    !state.selection.is_empty() || !state.tracks.selected.is_empty() || state.drawing.any_selected() || state.zones.any_selected()
+}
+/// A single actionable straight track for width editing. Its lock is not a read-only constraint.
+pub(super) fn selected_straight_track(view: &EditorView, board: BoardView<'_>) -> Option<Uuid> {
+    selected_visible_track(view, board).filter(|track| !track.locked).map(|track| track.id)
+}
+
+/// One visible, enabled straight track, not a via, mixed editing selection, or pad inspection.
+pub(super) fn selected_visible_track<'a>(view: &EditorView, board: BoardView<'a>) -> Option<&'a Track> {
+    let state = &view.board;
+    if view.workspace != Workspace::Board
+        || state.target != Some(board.target)
+        || state.tracks.selected.len() != 1
+        || !state.selection.is_empty()
+        || state.reference.selected.is_some()
+        || state.drawing.any_selected()
+        || state.zones.any_selected()
+        || !view.inspection.is_empty()
+    {
+        return None;
+    }
+    let id = *state.tracks.selected.first()?;
+    let index = board.tracks().binary_search_by_key(&id, |track| track.id).ok()?;
+    let track = &board.tracks()[index];
+    (view.filters.tracks && !state.hidden_layers.contains(&track.layer.to_string())).then_some(track)
+}
+
+/// Resolve one editable straight track from the immutable sorted records, without geometry work.
+/// Drawing controls and dispatch use the same view filters; a refusal changes no selection.
+pub(super) fn editable_straight_track<'a>(
+    board: BoardView<'a>,
+    hidden_layers: &BTreeSet<String>,
+    tracks_enabled: bool,
+    id: Uuid,
+) -> Result<&'a Track, &'static str> {
+    let tracks = board.tracks();
+    let index = tracks.binary_search_by_key(&id, |track| track.id).map_err(|_| "That straight track is not on this board.")?;
+    let track = &tracks[index];
+    if track.locked {
+        return Err("That track is locked. Unlock it before editing its width.");
+    }
+    if !tracks_enabled || hidden_layers.contains(&track.layer.to_string()) {
+        return Err("Show its copper layer and enable Tracks in Selection Filters before locating it.");
+    }
+    Ok(track)
+}
+
 /// A canvas tool or preview retains exclusive ownership of input and its source selection.
 pub(super) fn busy(state: &BoardState) -> bool {
     state.clipboard.active() || authored_tool(state)
@@ -115,6 +173,21 @@ impl PcbApp {
         }
     }
 
+    /// Refuse unsupported teardrop intents without blocking edits to ordinary objects beside arcs.
+    fn require_canvas_clipboard_board(&self) -> Result<(), String> {
+        let board = self.views.active.board.target.and_then(|target| self.session.project()?.board_view(target)).ok_or("No board is open.")?;
+        board.require_no_teardrops()
+    }
+
+    /// Reject canvas paste if the board or clipboard fragment contains unsupported copper geometry.
+    fn require_canvas_paste(&self, fragment: &BoardFragment) -> Result<(), String> {
+        self.require_canvas_clipboard_board()?;
+        if fragment.arc_count() != 0 {
+            return Err(pcbcraft_engine::board::arc::UNSUPPORTED.into());
+        }
+        Ok(())
+    }
+
     /// Export only a valid physical selection, publishing OS text after successful atomic Cut.
     pub(super) fn copy_board_clipboard(&mut self, ctx: &Context, cut: bool) {
         if self.views.active.workspace != Workspace::Board
@@ -130,6 +203,10 @@ impl PcbApp {
         let Some(source) = self.views.active.input(&self.session) else { return };
         let Some(project) = self.session.project() else { return };
         let Some(target) = self.views.active.board.target else { return };
+        if let Err(error) = self.require_canvas_clipboard_board() {
+            self.message = Some(error);
+            return;
+        }
         let items = selection(&self.views.active.board, project);
         if items.is_empty() {
             return;
@@ -161,6 +238,10 @@ impl PcbApp {
         {
             return;
         }
+        if let Err(error) = self.require_canvas_clipboard_board() {
+            self.message = Some(error);
+            return;
+        }
         let result = self.session.project().ok_or_else(|| "No board is open.".to_owned()).and_then(|p| {
             BoardFragment::capture(p, &selection(&self.views.active.board, p), false).and_then(|f| f.to_text()).map_err(|e| e.to_string())
         });
@@ -172,8 +253,7 @@ impl PcbApp {
     /// External coordinate conversion uses the same native placement path. Keeping coordinates
     /// commits only a successfully prepared preview; failures retain correction state.
     pub(super) fn receive_prepared_board_clipboard(&mut self, text: String, original: bool) {
-        self.receive_board_clipboard(text, false);
-        if original {
+        if self.accept_board_clipboard(text, false) && original {
             if let Some(placement) = self.views.active.board.clipboard.paste.clone() {
                 if let Err(error) = self.commit_board_clipboard(&placement, placement.fragment.anchor()) {
                     self.message = Some(error);
@@ -187,15 +267,24 @@ impl PcbApp {
     /// Decode once before addressing the destination. Duplication always exposes schematic
     /// ownership; a same-project Cut can default to component reuse without creating symbols.
     pub(super) fn receive_board_clipboard(&mut self, text: String, special: bool) {
-        let Some(source) = self.views.active.input(&self.session) else { return };
-        let Some(project) = self.session.snapshot() else { return };
+        self.accept_board_clipboard(text, special);
+    }
+
+    /// Report acceptance so original-position paste cannot reuse an earlier ghost on refusal.
+    fn accept_board_clipboard(&mut self, text: String, special: bool) -> bool {
+        let Some(source) = self.views.active.input(&self.session) else { return false };
+        let Some(project) = self.session.snapshot() else { return false };
         let fragment = match BoardFragment::from_text(&text) {
             Ok(fragment) => fragment,
             Err(error) => {
                 self.message = Some(error.to_string());
-                return;
+                return false;
             }
         };
+        if let Err(error) = self.require_canvas_paste(&fragment) {
+            self.message = Some(error);
+            return false;
+        }
         let reuse = !fragment.circuits().is_empty() && fragment.can_reuse_in(&project);
         let options = BoardPasteOptions { reuse_components: reuse, ..Default::default() };
         let show_options = special || !fragment.circuits().is_empty() && !reuse || fragment.layer_mapping(&project, &options.layers).is_err();
@@ -214,9 +303,13 @@ impl PcbApp {
                     draft.error = Some(error);
                     self.dialog = Dialog::BoardPasteOptions(Box::new(draft));
                 }
-                Err(error) => self.message = Some(error),
+                Err(error) => {
+                    self.message = Some(error);
+                    return false;
+                }
             }
         }
+        true
     }
 
     /// Cache schematic remapping and package acceptance once; mouse motion transforms only the
@@ -231,6 +324,7 @@ impl PcbApp {
         if !self.views.active.accepts(source, &self.session) {
             return Err("The destination changed. Paste again.".into());
         }
+        self.require_canvas_paste(&fragment)?;
         let project = self.session.project().ok_or("No board is open.")?;
         let preview = fragment.preview(project, self.session.revision().saturating_add(1), &options).map_err(|e| e.to_string())?;
         Ok(Placement { source, text, fragment, options, preview })
@@ -285,7 +379,14 @@ impl PcbApp {
                     let mut choices = vec![("".to_owned(), "Choose layer…".to_owned())];
                     choices.extend(destination_layers.iter().filter(|l| l.purpose == layer.purpose).map(|l| (l.id.to_string(), l.name.clone())));
                     let choices: Vec<_> = choices.iter().map(|(id, name)| (id.as_str(), name.clone())).collect();
-                    properties::mapping_choice(ui, &layer.name, ui.scope_id().with(layer.id), draft.layers.entry(layer.id).or_default(), &choices);
+                    properties::mapping_choice(
+                        ui,
+                        &layer.name,
+                        ui.scope_id().with(layer.id),
+                        draft.layers.entry(layer.id).or_default(),
+                        &choices,
+                        &format!("board_paste:layer:{}", layer.id),
+                    );
                 }
             }
             pcbcraft_chrome::controls::checkbox(ui, &mut draft.original, "Paste at original board position");
@@ -294,7 +395,8 @@ impl PcbApp {
             }
             ui.horizontal(|ui| {
                 apply = pcbcraft_chrome::controls::button(ui, "Paste").clicked();
-                cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+                cancel =
+                    pcbcraft_chrome::controls::named_button(ui, true, "Cancel", crate::dialog_target!("board_paste_options", "cancel")).clicked();
             });
         });
         if apply {
@@ -329,7 +431,7 @@ impl PcbApp {
         let valid = enabled
             && !authored_tool(&view.board)
             && view.accepts(placement.source, &self.session)
-            && !ctx.egui_wants_keyboard_input()
+            && !crate::clipboard::clipboard_keyboard_blocked(ctx)
             && !ctx.input(|i| i.events.iter().any(|event| matches!(event, Event::WindowFocused(false))));
         if !valid || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             view.board.clipboard = State::default();
@@ -347,9 +449,9 @@ impl PcbApp {
         let Some(project) = self.session.snapshot() else { return };
         let Some(view) = self.views.view_mut(id) else { return };
         let Some(mut placement) = view.board.clipboard.paste.clone() else { return };
-        let rotation = if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::R)) {
+        let rotation = if self.keymap.consume(ui.ctx(), crate::keymap::BOARD_ROTATE_CW) {
             270
-        } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::R)) {
+        } else if self.keymap.consume(ui.ctx(), crate::keymap::BOARD_ROTATE_CCW) {
             90
         } else {
             0
@@ -360,7 +462,7 @@ impl PcbApp {
             view.board.clipboard.paste = Some(placement.clone());
         }
         let rect = ui.available_rect_before_wrap();
-        let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
+        let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|_| ui.rect_contains_pointer(rect));
         let at = pointer.map(|p| view.camera.snap(p, rect)).unwrap_or_else(|| placement.fragment.anchor());
         let candidate = placement.preview.at(at, placement.options.items.quarter_turns);
         let error = candidate.as_ref().err().map(ToString::to_string);
@@ -371,6 +473,8 @@ impl PcbApp {
             target: view.board.target,
             active_layer: view.board.active_layer.clone(),
             hidden_layers: view.board.hidden_layers.clone(),
+            // Previews draw the same airwires the view does, per-net filter included.
+            ratsnest_nets: view.board.ratsnest_nets.clone(),
             selection: selected.footprints.clone(),
             ..Default::default()
         };
@@ -391,6 +495,7 @@ impl PcbApp {
             &mut state,
             None,
             &Default::default(),
+            None,
             view.filters,
             &self.board_appearance,
             true,
@@ -400,8 +505,10 @@ impl PcbApp {
             self.preferences.board_grid_style,
             label,
             &[],
-            &[],
+            Default::default(),
             self.preferences.units,
+            &self.keymap,
+            None,
         );
         if pointer.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
@@ -418,6 +525,7 @@ impl PcbApp {
         if !self.views.active.accepts(placement.source, &self.session) {
             return Err("The destination changed. Paste again.".into());
         }
+        self.require_canvas_paste(&placement.fragment)?;
         let target = self.views.active.board.target.ok_or("Create a board before pasting.")?;
         let before = self.session.project().and_then(|p| p.board_view(target)).ok_or("Board unavailable.")?;
         let footprints: BTreeSet<_> = before.footprints().map(|f| f.id).collect();
@@ -439,8 +547,10 @@ impl PcbApp {
             ..Default::default()
         };
         if let Ok(mapping) = placement.fragment.layer_mapping(self.session.project().ok_or("Project unavailable.")?, &o.layers) {
+            // Reveal through the ordinary handler, so a pasted layer also leaves any side record
+            // and a pending side offer is withdrawn.
             for layer in mapping.values() {
-                self.views.active.board.hidden_layers.remove(&layer.to_string());
+                self.views.active.board.set_layer(&layer.to_string(), false, Some(true));
             }
         }
         self.select_board_items(selected);
@@ -461,11 +571,61 @@ impl PcbApp {
             view.filters.retain_unlocked_copper(board, &mut view.board.tracks.selected);
         }
     }
-    /// Ctrl/Command+A selects visible supported geometry, respecting this view's filters.
+    /// Only an idle, visible Layout pane may open analysis or replace its copper selection.
+    pub(super) fn straight_track_view_idle(&self, id: ViewId) -> bool {
+        self.views.owner(id).is_some_and(|host| {
+            !self.home
+                && matches!(self.dialog, Dialog::None)
+                && !self.files.busy()
+                && !self.project_action_pending()
+                && !self.host_catalog_is_modal(host)
+                && self.views.hosts[&host].layout.visible_views().contains(&id)
+                && self.views.view(id).is_some_and(|view| view.workspace == Workspace::Board && !view.auxiliary() && !busy(&view.board))
+        })
+    }
+
+    /// Replace selection with one editable straight track and center it. The pane, explicit board,
+    /// opening, and revision must still match; a refusal leaves both selection and camera alone.
+    pub(super) fn locate_straight_track(&mut self, id: ViewId, target: BoardTarget, track: Uuid, opening: u64, revision: u64) -> Result<(), String> {
+        if revision != self.session.revision() || opening != self.session.history_root_revision() {
+            return Err("The project changed. Refresh the result before locating a track.".into());
+        }
+        if !self.straight_track_view_idle(id) {
+            return Err("Return to an idle PCB Layout pane before locating a track.".into());
+        }
+        let view = self.views.view(id).filter(|view| view.board.target == Some(target)).ok_or("This pane does not show the addressed board.")?;
+        let board = self.session.project().and_then(|project| project.board_view(target)).ok_or("The addressed board is unavailable.")?;
+        let item = editable_straight_track(board, &view.board.hidden_layers, view.filters.tracks, track)?;
+        let at = Point { x_nm: item.start.x_nm.midpoint(item.end.x_nm), y_nm: item.start.y_nm.midpoint(item.end.y_nm) };
+        let host = self.views.owner(id).ok_or("The addressed pane closed.")?;
+        let previous_host = self.views.host;
+        let previous_view = self.views.active.id();
+        if host != previous_host {
+            self.bind_editor_host(host);
+        }
+        self.views.bind(id);
+        self.select_board_items(BoardSelection { tracks: [track].into(), ..Default::default() });
+        self.views.active.camera.center_on(at);
+        self.views.active.board.properties_collapsed = false;
+        self.properties_open = true;
+        if host != previous_host {
+            self.bind_editor_host(previous_host);
+        }
+        self.views.bind(previous_view);
+        Ok(())
+    }
+
+    /// Ctrl/Command+A selects visible supported geometry, respecting this view's filters, and
+    /// replaces the hint of an earlier click or box that selected nothing.
     pub(super) fn select_all_board(&mut self) {
         let Some(project) = self.session.project() else { return };
         let Some(board) = self.views.active.board.target.and_then(|t| project.board_view(t)) else { return };
+        if let Err(error) = board.require_no_teardrops() {
+            self.message = Some(error);
+            return;
+        }
         let selected = crate::board_canvas::all_visible(board, &self.views.active.board, self.views.active.filters, &self.board_appearance);
+        self.views.active.board.filter_hint = None;
         self.select_board_items(selected);
     }
 
@@ -479,6 +639,10 @@ impl PcbApp {
             || self.files.busy()
             || busy(&self.views.active.board)
         {
+            return;
+        }
+        if let Err(error) = self.require_canvas_clipboard_board() {
+            self.message = Some(error);
             return;
         }
         if self.hide_selected_reference() {

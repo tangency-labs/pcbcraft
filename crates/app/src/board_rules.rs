@@ -1,7 +1,10 @@
 //! A disposable rule draft uses the shared settings modal and engine transaction.
 use crate::{Dialog, PcbApp, ViewInput};
-use pcbcraft_chrome::{controls, rule_form as form, shell, units};
-use pcbcraft_engine::board::{rules::Values, view::BoardTarget};
+use pcbcraft_chrome::{automation, controls, rule_form as form, shell, units};
+use pcbcraft_engine::board::{
+    rules::{HoleSpacing, Values},
+    view::BoardTarget,
+};
 use pcbcraft_engine::net_classes::Property;
 use serde_json::json;
 
@@ -14,6 +17,7 @@ pub(super) struct Edit {
     builtin: bool,
     original_builtin: bool,
     fields: Vec<Field>,
+    holes: Vec<HoleField>,
     error: Option<String>,
 }
 
@@ -28,6 +32,37 @@ struct Field {
     text: String,
 }
 
+/// One optional drill-spacing minimum. Empty text leaves the rule unchecked.
+#[derive(Debug)]
+struct HoleField {
+    /// Stable schema field name, also the live MCP handle suffix.
+    key: &'static str,
+    label: &'static str,
+    original: Option<i64>,
+    captured: Option<i64>,
+    initial: String,
+    text: String,
+}
+
+impl HoleField {
+    /// Capture one optional value with its exact display text, or empty text when unset.
+    fn new(key: &'static str, value: Option<i64>, unit: units::Unit) -> Self {
+        let text = value.map_or_else(String::new, |value| units::edit_label(value, unit));
+        Self { key, label: crate::rule_diagram::hole_label(key).0, original: value, captured: value, initial: text.clone(), text }
+    }
+
+    /// Parse the edited text: empty means unchecked, untouched text keeps exact nanometres.
+    fn parse(&self, unit: units::Unit) -> Result<Option<i64>, String> {
+        if self.text.trim().is_empty() {
+            Ok(None)
+        } else if self.initial == self.text {
+            Ok(self.original)
+        } else {
+            units::parse_length(&self.text, unit).map(Some).map_err(|e| e.to_string())
+        }
+    }
+}
+
 impl Edit {
     /// Capture immutable board values for either a standalone modal or an embedded setup page.
     pub(super) fn capture(source: ViewInput, board: pcbcraft_engine::board::view::BoardView<'_>, unit: units::Unit) -> Self {
@@ -40,6 +75,8 @@ impl Edit {
                 Field { property, label: crate::rule_diagram::label(property), original, captured: original, initial: text.clone(), text }
             })
             .collect();
+        let spacing = board.effective_rules().hole_spacing;
+        let holes = pcbcraft_engine::board::rules::HOLE_FIELDS.iter().map(|key| HoleField::new(key, spacing.get(key), unit)).collect();
         Self {
             source,
             board: board.target,
@@ -47,6 +84,7 @@ impl Edit {
             builtin: board.authored_rules().is_none(),
             original_builtin: board.authored_rules().is_none(),
             fields,
+            holes,
             error: None,
         }
     }
@@ -60,33 +98,45 @@ impl Edit {
     }
     /// Whether this page can publish; the containing host separately validates authority.
     pub(super) fn can_apply(&self) -> bool {
-        self.builtin || self.values().is_ok()
+        self.builtin || (self.values().is_ok() && self.hole_spacing().is_ok())
     }
-    /// Produce shared command values without publishing or changing history.
+    /// Produce the shared command's `rules` and, unless resetting to built-ins, its
+    /// `hole_spacing`, without publishing or changing history.
     pub(super) fn rules(&self) -> Result<serde_json::Value, String> {
-        if self.builtin { Ok(serde_json::Value::Null) } else { self.values().map(|values| json!(values)) }
+        if self.builtin { Ok(json!({"rules":null})) } else { Ok(json!({"rules":self.values()?,"hole_spacing":self.hole_spacing()?})) }
     }
     /// Detect edits in this page without losing exact original text at display-unit boundaries.
     pub(super) fn changed(&self) -> bool {
         self.builtin != self.original_builtin
             || self.values().map_or(true, |values| self.fields.iter().any(|field| field.property.value(&values) != field.captured))
+            || self.hole_spacing().map_or(true, |spacing| self.holes.iter().any(|field| spacing.get(field.key) != field.captured))
     }
     /// Paint editor content only; the host supplies navigation, scrolling and actions.
     pub(super) fn show(&mut self, ui: &mut egui::Ui, current: bool) {
         let edit = self;
-        let value = edit.values();
+        let value = edit.values().and_then(|_| edit.hole_spacing());
+        let handle = format!("board_rules:{}:{}", edit.source.view().0, edit.board.board);
         ui.horizontal(|ui| {
-            if controls::checkbox(ui, &mut edit.builtin, "Use built-in defaults").changed() && edit.builtin {
+            let builtin = controls::checkbox(ui, &mut edit.builtin, "Use built-in defaults");
+            automation::publish(ui, &builtin, format!("{handle}:builtin"));
+            if builtin.changed() && edit.builtin {
                 edit.reset_values();
             }
-            if edit.changed() && controls::button(ui, "Revert changes").clicked() {
-                edit.builtin = edit.original_builtin;
-                for field in &mut edit.fields {
-                    field.original = field.captured;
-                    field.initial = units::edit_label(field.captured, edit.unit);
-                    field.text = field.initial.clone();
+            if edit.changed() {
+                let revert = controls::button(ui, "Revert changes");
+                automation::publish(ui, &revert, format!("{handle}:revert"));
+                if revert.clicked() {
+                    edit.builtin = edit.original_builtin;
+                    for field in &mut edit.fields {
+                        field.original = field.captured;
+                        field.initial = units::edit_label(field.captured, edit.unit);
+                        field.text = field.initial.clone();
+                    }
+                    for field in &mut edit.holes {
+                        *field = HoleField::new(field.key, field.captured, edit.unit);
+                    }
+                    edit.error = None;
                 }
-                edit.error = None;
             }
         });
         for preferred in [false, true] {
@@ -103,7 +153,8 @@ impl Edit {
                     }
                     form::Cell::Diagram => crate::rule_diagram::show(ui, field.property),
                     form::Cell::Value => {
-                        form::length_field(ui, &mut field.text, !edit.builtin, field.label);
+                        let value = form::length_field(ui, &mut field.text, !edit.builtin, field.label);
+                        automation::publish(ui, &value, format!("{handle}:{}", field.property.as_str()));
                     }
                     form::Cell::Source => {
                         ui.label(shell::dim(if preferred {
@@ -117,6 +168,26 @@ impl Edit {
                 },
             );
         }
+        form::rows(
+            ui,
+            "board_holes",
+            "Drill spacing",
+            [if edit.builtin { "Built-in value" } else { "Board value" }, "Constraint"],
+            &mut edit.holes,
+            |ui, field, cell| match cell {
+                form::Cell::Rule => {
+                    ui.label(field.label);
+                }
+                form::Cell::Diagram => crate::rule_diagram::show_hole(ui, field.key),
+                form::Cell::Value => {
+                    let value = form::length_field(ui, &mut field.text, !edit.builtin, field.label);
+                    automation::publish(ui, &value, format!("{handle}:{}", field.key));
+                }
+                form::Cell::Source => {
+                    ui.label(shell::dim(if field.text.trim().is_empty() { "Not checked" } else { "Lower limit" }));
+                }
+            },
+        );
         if !current {
             ui.label(shell::error("The project changed. Close and reopen Rules to continue."));
         }
@@ -133,7 +204,20 @@ impl Edit {
             field.initial = units::edit_label(field.original, self.unit);
             field.text = field.initial.clone();
         }
+        for field in &mut self.holes {
+            *field = HoleField { captured: field.captured, ..HoleField::new(field.key, None, self.unit) };
+        }
         self.error = None;
+    }
+
+    /// Parse the drill-spacing fields; empty ones stay unset.
+    fn hole_spacing(&self) -> Result<HoleSpacing, String> {
+        let mut spacing = HoleSpacing::default();
+        for field in &self.holes {
+            spacing.set(field.key, field.parse(self.unit)?);
+        }
+        spacing.validate()?;
+        Ok(spacing)
     }
 
     /// Preserve untouched integers while parsing edited fields in the captured display unit.
@@ -172,12 +256,16 @@ impl PcbApp {
     }
 
     /// Submit board-default values for an explicitly addressed source through the shared command.
+    /// `request` holds `rules` and optionally `hole_spacing`, as [`Edit::rules`] produces them.
     /// Both containing hosts receive errors without losing their drafts or refreshing stale input.
-    pub(super) fn apply_board_rule_values(&mut self, source: ViewInput, board: BoardTarget, rules: serde_json::Value) -> Result<(), String> {
+    pub(super) fn apply_board_rule_values(&mut self, source: ViewInput, board: BoardTarget, request: serde_json::Value) -> Result<(), String> {
         if !self.views.view(source.view()).is_some_and(|view| view.accepts(source, &self.session)) {
             return Err("The project or view changed. Close and reopen Rules to continue.".into());
         }
-        self.run(pcbcraft_engine::SET_RULES, &json!({"board":board.board,"expected_revision":source.revision,"rules":rules}));
+        let mut params = request;
+        params["board"] = json!(board.board);
+        params["expected_revision"] = json!(source.revision);
+        self.run(pcbcraft_engine::SET_RULES, &params);
         self.message.take().map_or(Ok(()), Err)
     }
 
@@ -188,16 +276,23 @@ impl PcbApp {
             return;
         }
         let current = self.views.view(edit.source.view()).is_some_and(|v| v.accepts(edit.source, &self.session));
-        let value = edit.values();
-        let valid = edit.builtin || value.is_ok();
-        let action = pcbcraft_chrome::catalog::settings_form_width(ctx, "Board Rules", 800., "Apply", current && valid, |ui| {
-            egui::ScrollArea::vertical().id_salt("board_rules_fields").auto_shrink([false, false]).show(ui, |ui| {
-                pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
-                form::body(ui, |ui| {
-                    edit.show(ui, current);
+        let valid = edit.can_apply();
+        let action = pcbcraft_chrome::catalog::settings_form_width(
+            ctx,
+            crate::dialog_target!("board_rules"),
+            "Board Rules",
+            800.,
+            "Apply",
+            current && valid,
+            |ui| {
+                egui::ScrollArea::vertical().id_salt("board_rules_fields").auto_shrink([false, false]).show(ui, |ui| {
+                    pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
+                    form::body(ui, |ui| {
+                        edit.show(ui, current);
+                    });
                 });
-            });
-        });
+            },
+        );
         if action.close {
             return;
         }
@@ -224,7 +319,7 @@ impl PcbApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::click;
+    use crate::tests::{click, click_ribbon};
     use egui_kittest::{
         Harness,
         kittest::{NodeT, Queryable},
@@ -263,7 +358,7 @@ mod tests {
             h.state_mut().preferences.units = units::Unit::Mil;
             let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
             click(&mut h, "Analyze");
-            click(&mut h, "Edit net classes, assignments and board defaults.");
+            click_ribbon(&mut h, "Edit net classes, assignments and board defaults.", "Checks", "Rules");
             click(&mut h, "Board defaults…");
             click(&mut h, "Cancel");
             assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());

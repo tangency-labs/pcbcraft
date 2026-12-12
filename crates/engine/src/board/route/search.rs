@@ -37,10 +37,12 @@ pub(super) async fn walk(
         Err(walkaround::Stop::Exhausted) => Ok(Plan {
             adjusted_target: None,
             start_blocked: false,
+            start_blocker: None,
             via_moves: Vec::new(),
             replacements: Vec::new(),
             shove: None,
             points: vec![request.head],
+            narrowed: None,
             outcome: Outcome::Incomplete,
             blocker: None,
             collisions: Default::default(),
@@ -69,10 +71,12 @@ pub(super) fn complete(query: &ClearanceQuery, request: &Request, budget: usize,
             return Ok(Plan {
                 adjusted_target: None,
                 start_blocked: false,
+                start_blocker: None,
                 via_moves: Vec::new(),
                 replacements: Vec::new(),
                 shove: None,
                 points: vec![request.head],
+                narrowed: None,
                 outcome: Outcome::Canceled,
                 blocker: None,
                 collisions: Default::default(),
@@ -101,11 +105,12 @@ impl Search {
         });
         Self { future, progress }
     }
-    /// Own the drag input across cooperative host steps, just like a route gesture.
-    pub(in crate::board) fn drag(query: Arc<ClearanceQuery>, ends: Vec<crate::board::track::Ends>, mode: Mode) -> Self {
+    /// Own the drag input across cooperative steps. Cursor drags also check
+    /// that their motion did not pass across a stationary trace.
+    pub(in crate::board) fn drag(query: Arc<ClearanceQuery>, ends: Vec<crate::board::track::Ends>, mode: Mode, cursor_drag: bool) -> Self {
         let progress = Arc::new(AtomicUsize::new(0));
         let counter = progress.clone();
-        let future = Box::pin(async move { shove::drag(&query, ends, mode, mode.default_probe_budget(), counter).await });
+        let future = Box::pin(async move { shove::drag(&query, ends, mode, cursor_drag, mode.default_probe_budget(), counter).await });
         Self { future, progress }
     }
     /// Exact probes completed so far, independent of host scheduling frequency.
