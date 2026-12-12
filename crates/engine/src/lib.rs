@@ -383,6 +383,9 @@ enum ParamKind {
     ImpedanceReferenceLayers,
     ImpedanceLength,
     ImpedanceTarget,
+    ImpedanceCrossSection,
+    ImpedanceCoverHeight,
+    ImpedanceCoverDk,
     HoleSpacing,
     PlacementOrigin,
     TestPointTarget,
@@ -738,6 +741,9 @@ impl ParamKind {
             }
             Self::ImpedanceLength => json!({"type":"integer","minimum":1,"maximum":MAX_CENTER_NM}),
             Self::ImpedanceTarget => json!({"type":"integer","minimum":1,"maximum":u64::MAX}),
+            Self::ImpedanceCrossSection => board::impedance::cross_section_schema(),
+            Self::ImpedanceCoverHeight => json!({"type":"integer","minimum":1,"maximum":100_000_000}),
+            Self::ImpedanceCoverDk => json!({"type":"integer","exclusiveMinimum":1_000_000,"maximum":1_000_000_000}),
             Self::ImpedanceSelector => json!({
                 "type":"object",
                 "properties":{
@@ -1469,6 +1475,11 @@ impl ParamKind {
             Self::ImpedanceLength if value.as_i64().is_some_and(|n| (1..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::ImpedanceLength => Err("must be a positive length within the board coordinate range"),
             Self::ImpedanceTarget => value.as_u64().filter(|target| *target > 0).map(|_| ()).ok_or("must be a positive integer in milliohms"),
+            Self::ImpedanceCrossSection => board::impedance::check_cross_section_param(value),
+            Self::ImpedanceCoverHeight if value.as_i64().is_some_and(|n| (1..=100_000_000).contains(&n)) => Ok(()),
+            Self::ImpedanceCoverHeight => Err("must be a positive whole number of nanometers, at most 100 mm"),
+            Self::ImpedanceCoverDk if value.as_u64().is_some_and(|dk| dk > 1_000_000 && dk <= 1_000_000_000) => Ok(()),
+            Self::ImpedanceCoverDk => Err("must be above 1 and at most 1000, in whole millionths"),
             Self::ImpedanceSelector => serde_json::from_value::<board::impedance::DielectricSelector>(value.clone())
                 .map(|_| ())
                 .map_err(|_| "must be a dielectric report selector object"),
@@ -3661,22 +3672,28 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::impedance::CALCULATE_IMPEDANCE,
         title: "Calculate Track Impedance",
-        summary: "Evaluate stackup impedance inputs without editing. Returns explicit status, provenance and unverified disclaimer.",
+        summary: "Evaluate stackup impedance inputs without editing. Resolves a typed cross_section once (or takes one back) and \
+evaluates one width or gap trial; returns one status, the method block, the cover used and its sources.",
         params: &[
             BOARD,
             Param {
                 name: "signal_layer",
-                required: true,
-                summary: "Signal copper layer UUID from board setup",
+                required: false,
+                summary: "Signal copper layer UUID from board setup; required unless cross_section is given",
                 kind: ParamKind::ImpedanceSignalLayer,
             },
             Param {
                 name: "reference_layers",
-                required: true,
-                summary: "One reference copper layer UUID for microstrip or two for stripline",
+                required: false,
+                summary: "One reference copper layer UUID for microstrip or two for stripline; required unless cross_section is given",
                 kind: ParamKind::ImpedanceReferenceLayers,
             },
-            Param { name: "topology", required: true, summary: "Transmission-line topology identifier", kind: ParamKind::ImpedanceTopology },
+            Param {
+                name: "topology",
+                required: false,
+                summary: "Transmission-line topology identifier; required unless cross_section is given",
+                kind: ParamKind::ImpedanceTopology,
+            },
             Param { name: "mode", required: true, summary: "forward, inverse_width or inverse_gap", kind: ParamKind::ImpedanceMode },
             Param { name: "width_nm", required: false, summary: "Positive trace width in integer nanometers", kind: ParamKind::ImpedanceLength },
             Param {
@@ -3708,6 +3725,30 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Optional caller model preference; reported as requested_model without selecting a solver",
                 kind: ParamKind::Text,
+            },
+            Param {
+                name: "cross_section",
+                required: false,
+                summary: "A cross_section returned by an earlier result, passed back to vary only the trial width or gap",
+                kind: ParamKind::ImpedanceCrossSection,
+            },
+            Param {
+                name: "cover_height_nm",
+                required: false,
+                summary: "Cover height over a surface signal; replaces the stackup solder mask thickness",
+                kind: ParamKind::ImpedanceCoverHeight,
+            },
+            Param {
+                name: "cover_dk_millionths",
+                required: false,
+                summary: "Cover Dk over a surface signal in millionths; replaces the stackup solder mask Dk",
+                kind: ParamKind::ImpedanceCoverDk,
+            },
+            Param {
+                name: "uncoated",
+                required: false,
+                summary: "Declare a surface signal uncoated; excludes the cover values",
+                kind: ParamKind::Flag,
             },
         ],
     },

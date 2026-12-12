@@ -157,8 +157,10 @@ supports retaining the conditions alongside each value instead of storing one
 unqualified constant. The tests use original synthetic data, not that product's
 values. The material record does not select reports, interpolate frequencies or combine
 plies. An impedance request must select a report explicitly (by index or matching conditions);
-it does not interpolate or combine mixed plies into an effective Dk. A caller's model
-preference is recorded separately from the solver's name and does not select a solver.
+it does not interpolate or combine mixed plies into an effective Dk. Over a surface signal it
+reads the cover height and Dk from that side's recorded solder mask, unless the request gives them,
+and reports the source of each value. A caller's model preference is recorded separately from the
+method's name and does not select a method.
 
 ### Thermal and insulation reports
 

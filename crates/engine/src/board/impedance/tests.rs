@@ -239,6 +239,7 @@ fn ambiguous_dk_reports_require_explicit_selector_and_explicit_match_populates_p
     setup_json["stackup"]["strata"][0]["thickness_nm"] = json!(35_000);
     setup_json["stackup"]["strata"][1]["thickness_nm"] = json!(180_000);
     setup_json["stackup"]["strata"][1]["construction"] = json!(Construction::Core { material: Some(mat_ref), glass_construction: None });
+    setup_json["stackup"]["front_solder_mask"] = json!({"thickness_nm": 20_000, "dk_millionths": 3_800_000});
     apply_setup(&mut fixture.session, setup_json);
 
     // Without a frequency selector, two reports match -> ambiguous unresolved with no number.
@@ -285,74 +286,66 @@ fn ambiguous_dk_reports_require_explicit_selector_and_explicit_match_populates_p
     assert_eq!(imp["inputs"]["dk_millionths"], 4_050_000);
     assert_eq!(imp["inputs"]["dielectric_gaps"][0]["frequency_hz"], 10_000_000_000u64);
     assert_eq!(imp["inputs"]["dielectric_gaps"][0]["material_refs"], json!([mat_ref]));
+    assert_eq!(imp["section_source"], "board_stackup");
+    assert_eq!(
+        imp["cross_section"]["cover"],
+        json!({"coated": {"height_nm": 20_000, "height_source": "stackup_mask_965", "dk_millionths": 3_800_000, "dk_source": "stackup_mask_965"}})
+    );
+    assert_eq!(imp["method"]["cover_rule"], LAMINATE_TO_COVER_RULE);
+}
+
+/// The stub method block: every topology, a synthetic range, error limit and accuracy statement.
+fn stub_method() -> MethodBlock {
+    MethodBlock {
+        name: "stub-microstrip (test only)".to_owned(),
+        sources: vec!["unit test fixture".to_owned()],
+        assumptions: vec!["synthetic constant result".to_owned()],
+        error_limits: Some(ErrorLimits { max_relative_error_ppm: 50_000, reference: "unit test fixture".to_owned() }),
+        supported_structures: Topology::ALL.to_vec(),
+        validity: ValidityRange { description: "0.5 <= w/h <= 5.0".to_owned(), checked: true, in_range: None },
+        accuracy: Some(AccuracyClaim {
+            statement: "synthetic test stub only".to_owned(),
+            source: "unit test fixture".to_owned(),
+            page: Some("n/a".to_owned()),
+        }),
+        cover_rule: String::new(),
+        not_checked: Vec::new(),
+    }
 }
 
 struct StubRangeSolver;
 
 impl ImpedanceSolver for StubRangeSolver {
-    fn name(&self) -> &'static str {
-        "stub-microstrip (test only)"
+    fn method(&self) -> MethodBlock {
+        stub_method()
     }
 
-    fn validity_range(&self) -> ValidityRange {
-        ValidityRange { description: "0.5 <= w/h <= 5.0".to_owned(), checked: true, in_range: None }
-    }
-
-    fn accuracy_claim(&self) -> Option<AccuracyClaim> {
-        Some(AccuracyClaim { statement: "synthetic test stub only".to_owned(), source: "unit test fixture".to_owned(), page: Some("n/a".to_owned()) })
-    }
-
-    fn solve(&self, inputs: &ResolvedStackInputs) -> ImpedanceResult {
-        let width = inputs.width_nm.unwrap_or(0);
-        let height = inputs.reference_spans.first().map_or(0, |span| span.dielectric_thickness_nm);
-        let in_range = height > 0 && width * 2 >= height && width <= height * 5;
-        if !in_range {
-            return ImpedanceResult {
-                status: CalculationStatus::Unsupported,
-                trust: ResultTrust::TargetOnly,
-                unverified: true,
-                label: UNVERIFIED_LABEL.to_owned(),
-                topology: inputs.topology,
-                mode: inputs.mode,
-                model: self.name().to_owned(),
-                requested_model: None,
-                range: ValidityRange { description: "0.5 <= w/h <= 5.0".to_owned(), checked: true, in_range: Some(false) },
-                accuracy_stated: self.accuracy_claim(),
-                z0_ohm: None,
-                zdiff_ohm: None,
-                width_nm: None,
-                gap_nm: None,
-                inputs: inputs.provenance.clone(),
-                unresolved: Vec::new(),
+    fn solve(&self, section: &CrossSection, trial: &Trial) -> SolverOutput {
+        let width = trial.width_nm.unwrap_or(0);
+        let height = section.reference_spans.first().map_or(0, |span| span.dielectric_thickness_nm);
+        if !(height > 0 && width * 2 >= height && width <= height * 5) {
+            return SolverOutput {
+                status: Some(CalculationStatus::Unsupported),
+                in_range: Some(false),
                 unsupported_reason: Some("w/h outside model validity range 0.5..=5.0".to_owned()),
+                ..SolverOutput::default()
             };
         }
-        ImpedanceResult {
-            status: CalculationStatus::Ok,
-            trust: ResultTrust::Estimated,
-            unverified: true,
-            label: UNVERIFIED_LABEL.to_owned(),
-            topology: inputs.topology,
-            mode: inputs.mode,
-            model: self.name().to_owned(),
-            requested_model: None,
-            range: ValidityRange { description: "0.5 <= w/h <= 5.0".to_owned(), checked: true, in_range: Some(true) },
-            accuracy_stated: self.accuracy_claim(),
+        SolverOutput {
+            status: Some(CalculationStatus::Calculated),
+            in_range: Some(true),
             z0_ohm: Some(50.0),
-            zdiff_ohm: None,
-            width_nm: inputs.width_nm,
-            gap_nm: None,
-            inputs: inputs.provenance.clone(),
-            unresolved: Vec::new(),
-            unsupported_reason: None,
+            width_nm: trial.width_nm,
+            ..SolverOutput::default()
         }
     }
 }
 
-/// Pluggable solver implementations receive resolved stack inputs, carry full provenance and
-/// disclaimers on `ok`, and return `unsupported` with no number when out of range.
+/// Pluggable solver implementations receive the resolved cross-section, carry full provenance,
+/// the method block and disclaimers on `calculated`, and return `unsupported` with no number when
+/// out of range. The returned cross-section is reused with only the width changed.
 #[test]
-fn pluggable_solver_interface_supports_ok_and_out_of_range_unsupported() {
+fn pluggable_solver_interface_supports_calculated_and_out_of_range_unsupported() {
     let mut fixture = base_stack_fixture();
     let mat = material_with_reports("FR4-Single", vec![dielectric_report(Some(4_200_000), Some(15_000), Some(1_000_000_000))]);
     let mat_ref = mat.reference();
@@ -361,6 +354,7 @@ fn pluggable_solver_interface_supports_ok_and_out_of_range_unsupported() {
     setup_json["stackup"]["strata"][0]["thickness_nm"] = json!(35_000);
     setup_json["stackup"]["strata"][1]["thickness_nm"] = json!(200_000);
     setup_json["stackup"]["strata"][1]["construction"] = json!(Construction::Core { material: Some(mat_ref), glass_construction: None });
+    setup_json["stackup"]["front_solder_mask"] = json!({"thickness_nm": 20_000, "dk_millionths": 3_800_000});
     apply_setup(&mut fixture.session, setup_json);
 
     let setup = fixture.session.project().unwrap().board_setup();
@@ -375,51 +369,69 @@ fn pluggable_solver_interface_supports_ok_and_out_of_range_unsupported() {
         target_zdiff_milliohm: None,
         selector: DielectricSelector { frequency_hz: Some(1_000_000_000), ..Default::default() },
         model: Some("caller preference".to_owned()),
+        cover_height_nm: None,
+        cover_dk_millionths: None,
+        uncoated: false,
     };
     let ok = calculate_impedance(setup, &in_range_req, &StubRangeSolver).unwrap();
-    assert_eq!(ok.status, CalculationStatus::Ok);
-    assert_eq!(ok.model, StubRangeSolver.name());
+    assert_eq!(ok.status, CalculationStatus::Calculated);
+    assert_eq!(ok.version, REPORT_VERSION);
+    assert_eq!(ok.method.name, "stub-microstrip (test only)");
+    assert_eq!(ok.method.supported_structures, Topology::ALL.to_vec());
+    assert_eq!(ok.method.cover_rule, LAMINATE_TO_COVER_RULE);
     assert_eq!(ok.requested_model.as_deref(), Some("caller preference"));
-    assert_eq!(ok.trust, ResultTrust::Estimated);
     assert!(ok.unverified);
     assert_eq!(ok.label, UNVERIFIED_LABEL);
     assert_eq!(ok.z0_ohm, Some(50.0));
-    assert_eq!(ok.range.in_range, Some(true));
-    assert_eq!(ok.inputs.dk_millionths, Some(4_200_000));
+    assert_eq!(ok.method.validity.in_range, Some(true));
+    assert_eq!(ok.inputs.as_ref().unwrap().dk_millionths, Some(4_200_000));
+    assert_eq!(ok.section_source, SectionSource::BoardStackup);
+    assert_eq!(ok.trial, in_range_req.trial());
+    let (lower, upper) = ok.method.error_limits.as_ref().unwrap().interval(50.0).unwrap().endpoints();
+    assert!((lower - 50.0 / 1.05).abs() < 1e-9 && (upper - 50.0 / 0.95).abs() < 1e-9, "{lower} {upper}");
 
-    let out_of_range_req = ImpedanceRequest { width_nm: Some(2_000_000), ..in_range_req };
+    let out_of_range_req = ImpedanceRequest { width_nm: Some(2_000_000), ..in_range_req.clone() };
     let unsupported = calculate_impedance(setup, &out_of_range_req, &StubRangeSolver).unwrap();
     assert_eq!(unsupported.status, CalculationStatus::Unsupported);
     assert_eq!(unsupported.z0_ohm, None);
-    assert_eq!(unsupported.range.in_range, Some(false));
+    assert_eq!(unsupported.method.validity.in_range, Some(false));
     assert!(unsupported.unsupported_reason.is_some());
+
+    // Confirm once, then vary one input: the returned cross-section with only the width changed
+    // gives the same answer as resolving the stackup again.
+    let section = ok.cross_section.clone().unwrap();
+    let varied = calculate_cross_section(&section, &out_of_range_req.trial(), &StubRangeSolver).unwrap();
+    assert_eq!(varied.status, CalculationStatus::Unsupported);
+    assert_eq!(varied.cross_section.as_ref(), Some(&section));
+    assert_eq!(varied.section_source, SectionSource::Request);
+    assert!(varied.inputs.is_none());
+    let again = calculate_cross_section(&section, &in_range_req.trial(), &StubRangeSolver).unwrap();
+    assert_eq!((again.status, again.z0_ohm, again.width_nm), (ok.status, ok.z0_ohm, ok.width_nm));
 }
 
 /// Record exactly what the numerically capable stub sees, including any unexpected dispatch.
 #[derive(Default)]
-struct RecordingSolver(RefCell<Vec<Vec<ResolvedReferenceSpan>>>);
+struct RecordingSolver(RefCell<Vec<Vec<CrossSectionSpan>>>);
 
 impl ImpedanceSolver for RecordingSolver {
-    fn name(&self) -> &'static str {
-        StubRangeSolver.name()
+    fn method(&self) -> MethodBlock {
+        stub_method()
     }
 
-    fn validity_range(&self) -> ValidityRange {
-        StubRangeSolver.validity_range()
-    }
-
-    fn accuracy_claim(&self) -> Option<AccuracyClaim> {
-        StubRangeSolver.accuracy_claim()
-    }
-
-    fn solve(&self, inputs: &ResolvedStackInputs) -> ImpedanceResult {
-        self.0.borrow_mut().push(inputs.reference_spans.clone());
-        StubRangeSolver.solve(inputs)
+    fn solve(&self, section: &CrossSection, trial: &Trial) -> SolverOutput {
+        self.0.borrow_mut().push(section.reference_spans.clone());
+        StubRangeSolver.solve(section, trial)
     }
 }
 
-/// Give each gap a different finished height and one pinned synthetic Dk report.
+/// Give each gap a different finished height and one pinned synthetic Dk report, and record a
+/// front (20 um, Dk 3.8) and back (25 um, Dk 3.5) solder mask.
 fn complete_stack(copper_layers: u64) -> Session {
+    stack_with_masks(copper_layers, true)
+}
+
+/// [`complete_stack`], with or without the recorded solder masks.
+fn stack_with_masks(copper_layers: u64, masks: bool) -> Session {
     let mut session = initialized_stack(copper_layers);
     let material = material_with_reports("Synthetic laminate", vec![dielectric_report(Some(4_200_000), None, Some(1_000_000_000))]);
     let reference = material.reference();
@@ -432,6 +444,10 @@ fn complete_stack(copper_layers: u64) -> Session {
             stratum["thickness_nm"] = json!(120_000 + index / 2 * 80_000);
             stratum["construction"] = json!(Construction::Core { material: Some(reference), glass_construction: None });
         }
+    }
+    if masks {
+        setup["stackup"]["front_solder_mask"] = json!({"thickness_nm": 20_000, "dk_millionths": 3_800_000});
+        setup["stackup"]["back_solder_mask"] = json!({"thickness_nm": 25_000, "dk_millionths": 3_500_000});
     }
     apply_setup(&mut session, setup);
     session
@@ -463,6 +479,9 @@ fn forward_request(signal_layer: Uuid, reference_layers: Vec<Uuid>, topology: To
         target_zdiff_milliohm: None,
         selector: DielectricSelector { report_index: Some(0), ..Default::default() },
         model: None,
+        cover_height_nm: None,
+        cover_dk_millionths: None,
+        uncoated: false,
     }
 }
 
@@ -479,10 +498,11 @@ fn requested_model_is_separate_on_unresolved_and_unsupported_results() {
         let reply = session.execute(CALCULATE_IMPEDANCE, &params).unwrap();
         let result = &reply["impedance"];
         assert_eq!(result["status"], status);
-        assert_eq!(result["model"], UnimplementedModelSolver.name());
+        assert_eq!(result["method"]["name"], UNREGISTERED_METHOD);
         assert_eq!(result["requested_model"], "Hammerstad-Jensen 1980");
-        assert_eq!(result["range"]["checked"], false);
-        for output in ["z0_ohm", "zdiff_ohm", "width_nm", "gap_nm", "accuracy_stated"] {
+        assert_eq!(result["method"]["validity"]["checked"], false);
+        assert!(result["method"].get("accuracy").is_none(), "{status}: unexpected accuracy");
+        for output in ["z0_ohm", "zdiff_ohm", "width_nm", "gap_nm"] {
             assert!(result.get(output).is_none(), "{status}: unexpected {output}");
         }
     }
@@ -510,6 +530,16 @@ fn impedance_catalog_validates_topology_mode_reference_bounds_and_targets() {
     stripline["target_zdiff_milliohm"] = json!(1_000_000_000_u64);
     stripline["selector"] = json!({"report_index": u32::MAX});
     assert!(crate::check_params(command, &stripline).is_ok());
+    let mut covered = params.clone();
+    covered["cover_height_nm"] = json!(100_000_000);
+    covered["cover_dk_millionths"] = json!(1_000_001);
+    assert!(crate::check_params(command, &covered).is_ok());
+    let mut uncoated = params.clone();
+    uncoated["uncoated"] = json!(true);
+    assert!(crate::check_params(command, &uncoated).is_ok());
+    // A cross_section replaces the stack inputs, which are then optional at the catalog.
+    let section_only = json!({"mode": "forward", "width_nm": 1, "cross_section": {"topology": "symmetric_stripline"}});
+    assert!(crate::check_params(command, &section_only).is_ok());
     for (field, value) in [
         ("signal_layer", json!(Uuid::nil())),
         ("topology", json!("unknown")),
@@ -530,6 +560,12 @@ fn impedance_catalog_validates_topology_mode_reference_bounds_and_targets() {
         ("target_zdiff_milliohm", json!(-1)),
         ("selector", json!({"report_index": -1})),
         ("selector", json!({"report_index": u64::from(u32::MAX) + 1})),
+        ("cover_height_nm", json!(0)),
+        ("cover_height_nm", json!(100_000_001)),
+        ("cover_dk_millionths", json!(1_000_000)),
+        ("cover_dk_millionths", json!(1_000_000_001)),
+        ("uncoated", json!("yes")),
+        ("cross_section", json!("section")),
     ] {
         let mut invalid = params.clone();
         invalid[field] = value;
@@ -558,6 +594,9 @@ fn differential_inverse_width_positive_dimensions_and_u32_report_index_bounds() 
         target_zdiff_milliohm: Some(100_000),
         selector: selector.clone(),
         model: None,
+        cover_height_nm: None,
+        cover_dk_millionths: None,
+        uncoated: false,
     };
     let solver = RecordingSolver::default();
     let microstrip_reply = calculate_impedance(Some(&setup), &valid_diff_inv_width, &solver).unwrap();
@@ -585,6 +624,9 @@ fn differential_inverse_width_positive_dimensions_and_u32_report_index_bounds() 
         target_zdiff_milliohm: None,
         selector: selector.clone(),
         model: None,
+        cover_height_nm: None,
+        cover_dk_millionths: None,
+        uncoated: false,
     };
     assert!(calculate_impedance(Some(&setup), &valid_se_inv_width, &solver).is_ok());
     assert_eq!(solver.0.borrow().len(), 3);
@@ -600,6 +642,9 @@ fn differential_inverse_width_positive_dimensions_and_u32_report_index_bounds() 
         target_zdiff_milliohm: Some(100_000),
         selector: selector.clone(),
         model: None,
+        cover_height_nm: None,
+        cover_dk_millionths: None,
+        uncoated: false,
     };
     assert!(calculate_impedance(Some(&setup), &valid_inv_gap, &solver).is_ok());
     assert_eq!(solver.0.borrow().len(), 4);
@@ -629,6 +674,12 @@ fn differential_inverse_width_positive_dimensions_and_u32_report_index_bounds() 
         ImpedanceRequest { gap_nm: Some(-1), ..valid_inv_gap },
         ImpedanceRequest { gap_nm: Some(0), ..valid_diff_inv_width.clone() },
         ImpedanceRequest { width_nm: Some(0), ..valid_diff_inv_width.clone() },
+        // Cover inputs: only on surface topologies, never with uncoated, within the mask bounds
+        ImpedanceRequest { uncoated: true, ..valid_stripline_inv_width.clone() },
+        ImpedanceRequest { cover_height_nm: Some(20_000), ..valid_stripline_inv_width.clone() },
+        ImpedanceRequest { cover_height_nm: Some(20_000), uncoated: true, ..valid_se_inv_width.clone() },
+        ImpedanceRequest { cover_height_nm: Some(0), ..valid_se_inv_width.clone() },
+        ImpedanceRequest { cover_dk_millionths: Some(1_000_000), ..valid_se_inv_width.clone() },
     ];
 
     let before_inspect = session.inspect();
@@ -712,25 +763,17 @@ fn stripline_keeps_the_height_and_gap_for_each_physical_side() {
     let request = forward_request(layers[1], vec![layers[2], layers[0]], Topology::AsymmetricStripline);
     let solver = RecordingSolver::default();
     let result = calculate_impedance(Some(setup), &request, &solver).unwrap();
-    assert_eq!(result.status, CalculationStatus::Ok);
+    assert_eq!(result.status, CalculationStatus::Calculated);
     assert_eq!(
         solver.0.into_inner(),
         vec![vec![
-            ResolvedReferenceSpan {
-                reference_layer: layers[0],
-                side: ReferenceSide::Front,
-                dielectric_stratum: *front_gap,
-                dielectric_thickness_nm: 120_000
-            },
-            ResolvedReferenceSpan {
-                reference_layer: layers[2],
-                side: ReferenceSide::Back,
-                dielectric_stratum: *back_gap,
-                dielectric_thickness_nm: 200_000
-            },
+            CrossSectionSpan { side: ReferenceSide::Front, dielectric_thickness_nm: 120_000 },
+            CrossSectionSpan { side: ReferenceSide::Back, dielectric_thickness_nm: 200_000 },
         ]]
     );
-    let gaps = &result.inputs.dielectric_gaps;
+    let section = result.cross_section.as_ref().unwrap();
+    assert_eq!((section.signal_copper_thickness_nm, section.dk_millionths, section.cover.as_ref()), (35_000, 4_200_000, None));
+    let gaps = &result.inputs.as_ref().unwrap().dielectric_gaps;
     assert_eq!((gaps[0].side, gaps[0].reference_layer, gaps[0].stratum_id), (ReferenceSide::Front, layers[0], *front_gap));
     assert_eq!((gaps[1].side, gaps[1].reference_layer, gaps[1].stratum_id), (ReferenceSide::Back, layers[2], *back_gap));
 }
@@ -758,8 +801,9 @@ fn one_dk_report_still_requires_an_explicit_selector() {
         request.selector = selector;
         let explicit = calculate_impedance(Some(setup), &request, &solver).unwrap();
         assert_eq!(explicit.z0_ohm, Some(50.0));
-        assert_eq!(explicit.inputs.dielectric_gaps[0].report_index, Some(0));
-        assert_eq!(explicit.inputs.dk_millionths, Some(4_200_000));
+        let inputs = explicit.inputs.as_ref().unwrap();
+        assert_eq!(inputs.dielectric_gaps[0].report_index, Some(0));
+        assert_eq!(inputs.dk_millionths, Some(4_200_000));
     }
     assert_eq!(solver.0.borrow().len(), 2);
     let mut params = serde_json::to_value(request).unwrap();
@@ -804,4 +848,290 @@ fn selector_rejects_zero_frequency_and_explicit_null_members() {
     params["selector"]["frequency_hz"] = json!(1_000_000_000);
     let reply = session.execute(CALCULATE_IMPEDANCE, &params).unwrap();
     assert_eq!(reply["impedance"]["status"], "unsupported");
+}
+
+/// A surface microstrip cross-section built by hand, with a cover given in the request.
+fn hand_section() -> CrossSection {
+    CrossSection {
+        topology: Topology::SurfaceMicrostrip,
+        signal_copper_thickness_nm: 35_000,
+        dk_millionths: 4_200_000,
+        reference_spans: vec![CrossSectionSpan { side: ReferenceSide::Back, dielectric_thickness_nm: 200_000 }],
+        cover: Some(CoverState::Coated(Cover {
+            height_nm: 20_000,
+            height_source: CoverSource::Request,
+            dk_millionths: 3_800_000,
+            dk_source: CoverSource::Request,
+        })),
+    }
+}
+
+/// A forward single-ended trial at one width.
+fn width_trial(width_nm: i64) -> Trial {
+    Trial { mode: CalculationMode::Forward, width_nm: Some(width_nm), gap_nm: None, target_z0_milliohm: None, target_zdiff_milliohm: None }
+}
+
+/// Project independence: a cross-section built by hand is evaluated with no project, session or
+/// stackup; only the trial width varies between calls, and an incomplete cross-section is refused
+/// naming the missing or invalid field instead of being defaulted.
+#[test]
+fn hand_built_cross_section_needs_no_project_and_refuses_missing_fields_by_name() {
+    let section = hand_section();
+    let solver = RecordingSolver::default();
+    let first = calculate_cross_section(&section, &width_trial(300_000), &solver).unwrap();
+    assert_eq!(first.status, CalculationStatus::Calculated);
+    assert_eq!((first.z0_ohm, first.width_nm), (Some(50.0), Some(300_000)));
+    assert_eq!(first.section_source, SectionSource::Request);
+    assert_eq!(first.cross_section.as_ref(), Some(&section));
+    assert!(first.inputs.is_none());
+    let second = calculate_cross_section(&section, &width_trial(2_000_000), &solver).unwrap();
+    assert_eq!(second.status, CalculationStatus::Unsupported);
+    assert_eq!(second.z0_ohm, None);
+    assert_eq!(second.trial, width_trial(2_000_000));
+    assert_eq!(second.cross_section.as_ref(), Some(&section));
+    assert_eq!(solver.0.borrow().as_slice(), [section.reference_spans.clone(), section.reference_spans.clone()]);
+
+    // The wire form round-trips, and a decoded cross-section missing a field names it.
+    let wire = serde_json::to_value(&section).unwrap();
+    assert_eq!(wire["cover"]["coated"]["height_source"], "request");
+    assert_eq!(serde_json::from_value::<CrossSection>(wire.clone()).unwrap(), section);
+    for field in ["topology", "signal_copper_thickness_nm", "dk_millionths", "reference_spans"] {
+        let mut missing = wire.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        let error = serde_json::from_value::<CrossSection>(missing).unwrap_err().to_string();
+        assert!(error.contains(&format!("missing field `{field}`")), "{error}");
+    }
+    let mut missing_cover_dk = wire.clone();
+    missing_cover_dk["cover"]["coated"].as_object_mut().unwrap().remove("dk_source");
+    let error = serde_json::from_value::<CrossSection>(missing_cover_dk).unwrap_err().to_string();
+    assert!(error.contains("missing field `dk_source`"), "{error}");
+
+    // Typed values that are incomplete or inconsistent are refused by field name, never defaulted.
+    let stripline_span = vec![
+        CrossSectionSpan { side: ReferenceSide::Front, dielectric_thickness_nm: 120_000 },
+        CrossSectionSpan { side: ReferenceSide::Back, dielectric_thickness_nm: 200_000 },
+    ];
+    for (bad, field) in [
+        (CrossSection { cover: None, ..section.clone() }, "cross_section.cover"),
+        (CrossSection { dk_millionths: 0, ..section.clone() }, "cross_section.dk_millionths"),
+        (CrossSection { signal_copper_thickness_nm: 0, ..section.clone() }, "cross_section.signal_copper_thickness_nm"),
+        (CrossSection { reference_spans: Vec::new(), ..section.clone() }, "cross_section.reference_spans"),
+        (
+            CrossSection { reference_spans: stripline_span[..1].to_vec(), topology: Topology::AsymmetricStripline, cover: None, ..section.clone() },
+            "cross_section.reference_spans",
+        ),
+        (CrossSection { reference_spans: stripline_span.clone(), topology: Topology::AsymmetricStripline, ..section.clone() }, "cross_section.cover"),
+        (
+            CrossSection { reference_spans: stripline_span.clone(), topology: Topology::SymmetricStripline, cover: None, ..section.clone() },
+            "symmetric_stripline",
+        ),
+        (CrossSection { topology: Topology::EmbeddedMicrostrip, ..section.clone() }, "embedded_microstrip"),
+        (
+            CrossSection {
+                cover: Some(CoverState::Coated(Cover {
+                    height_nm: 0,
+                    height_source: CoverSource::Request,
+                    dk_millionths: 3_800_000,
+                    dk_source: CoverSource::Request,
+                })),
+                ..section.clone()
+            },
+            "cross_section.cover.height_nm",
+        ),
+    ] {
+        let refused = calculate_cross_section(&bad, &width_trial(300_000), &solver);
+        assert!(matches!(&refused, Err(CommandError::InvalidParams(message)) if message.contains(field)), "{field}: {refused:?}");
+    }
+    assert!(matches!(calculate_cross_section(&section, &width_trial(0), &solver), Err(CommandError::InvalidParams(_))));
+    assert_eq!(solver.0.borrow().len(), 2);
+
+    // A declared uncoated surface is a complete cover assumption.
+    let uncoated = CrossSection { cover: Some(CoverState::Uncoated), ..section };
+    assert_eq!(serde_json::to_value(&uncoated).unwrap()["cover"], "uncoated");
+    assert_eq!(calculate_cross_section(&uncoated, &width_trial(300_000), &solver).unwrap().status, CalculationStatus::Calculated);
+}
+
+/// The cover used lands in the result with the source of each value: the stackup mask through the
+/// laminate-to-cover rule, or the request per value. A missing mask names each missing value.
+#[test]
+fn cover_height_and_dk_report_their_source_and_missing_values_are_named() {
+    let session = complete_stack(2);
+    let setup = session.project().unwrap().board_setup().unwrap();
+    let layers = copper_layers(setup);
+    let front = forward_request(layers[0], vec![layers[1]], Topology::SurfaceMicrostrip);
+    let cover_of = |result: &ImpedanceResult| result.cross_section.as_ref().and_then(|section| section.cover.clone());
+    let coated =
+        |height_nm, height_source, dk_millionths, dk_source| Some(CoverState::Coated(Cover { height_nm, height_source, dk_millionths, dk_source }));
+    let (mask, request) = (CoverSource::StackupMask965, CoverSource::Request);
+
+    let from_mask = calculate_impedance(Some(setup), &front, &StubRangeSolver).unwrap();
+    assert_eq!(from_mask.status, CalculationStatus::Calculated);
+    assert_eq!(cover_of(&from_mask), coated(20_000, mask, 3_800_000, mask));
+    assert_eq!(from_mask.method.cover_rule, LAMINATE_TO_COVER_RULE);
+
+    let back = forward_request(layers[1], vec![layers[0]], Topology::SurfaceMicrostrip);
+    assert_eq!(cover_of(&calculate_impedance(Some(setup), &back, &StubRangeSolver).unwrap()), coated(25_000, mask, 3_500_000, mask));
+
+    let height_override = ImpedanceRequest { cover_height_nm: Some(15_000), ..front.clone() };
+    assert_eq!(cover_of(&calculate_impedance(Some(setup), &height_override, &StubRangeSolver).unwrap()), coated(15_000, request, 3_800_000, mask));
+    let both = ImpedanceRequest { cover_height_nm: Some(15_000), cover_dk_millionths: Some(3_300_000), ..front.clone() };
+    assert_eq!(cover_of(&calculate_impedance(Some(setup), &both, &StubRangeSolver).unwrap()), coated(15_000, request, 3_300_000, request));
+    let uncoated = ImpedanceRequest { uncoated: true, ..front.clone() };
+    assert_eq!(cover_of(&calculate_impedance(Some(setup), &uncoated, &StubRangeSolver).unwrap()), Some(CoverState::Uncoated));
+
+    // The pair topology on the same surface reads the same mask.
+    let pair = forward_request(layers[0], vec![layers[1]], Topology::EdgeCoupledMicrostrip);
+    assert_eq!(cover_of(&calculate_impedance(Some(setup), &pair, &StubRangeSolver).unwrap()), coated(20_000, mask, 3_800_000, mask));
+
+    // With no mask recorded, each missing cover value is named and no number is produced.
+    let unmasked_session = stack_with_masks(2, false);
+    let unmasked = unmasked_session.project().unwrap().board_setup().unwrap();
+    let layers = copper_layers(unmasked);
+    let front = forward_request(layers[0], vec![layers[1]], Topology::SurfaceMicrostrip);
+    let solver = RecordingSolver::default();
+    let missing = calculate_impedance(Some(unmasked), &front, &solver).unwrap();
+    assert_eq!(missing.status, CalculationStatus::Unresolved);
+    assert_eq!(missing.z0_ohm, None);
+    assert!(missing.cross_section.is_none());
+    let kinds: Vec<_> = missing.unresolved.iter().map(|entry| entry.kind).collect();
+    assert_eq!(kinds, [UnresolvedReason::MissingCoverHeight, UnresolvedReason::MissingCoverDk]);
+    assert!(missing.unresolved.iter().all(|entry| entry.stratum_id == Some(layers[0])));
+    let half = calculate_impedance(Some(unmasked), &ImpedanceRequest { cover_height_nm: Some(15_000), ..front.clone() }, &solver).unwrap();
+    assert_eq!(half.unresolved.iter().map(|entry| entry.kind).collect::<Vec<_>>(), [UnresolvedReason::MissingCoverDk]);
+    assert!(solver.0.borrow().is_empty());
+    let given = ImpedanceRequest { cover_height_nm: Some(15_000), cover_dk_millionths: Some(3_300_000), ..front.clone() };
+    assert_eq!(cover_of(&calculate_impedance(Some(unmasked), &given, &solver).unwrap()), coated(15_000, request, 3_300_000, request));
+    let declared = calculate_impedance(Some(unmasked), &ImpedanceRequest { uncoated: true, ..front }, &solver).unwrap();
+    assert_eq!(declared.status, CalculationStatus::Calculated);
+    assert_eq!(solver.0.borrow().len(), 2);
+}
+
+/// The command returns the confirmed cross-section and accepts it back with only the trial changed,
+/// without editing the project or history; mixed inputs and missing fields are refused by name.
+#[test]
+fn command_round_trips_the_cross_section_read_only() {
+    let mut session = complete_stack(2);
+    let layers = copper_layers(session.project().unwrap().board_setup().unwrap());
+    let before_inspect = session.inspect();
+    let before_snapshot = session.snapshot().unwrap();
+    let (before_revision, before_root) = (session.revision(), session.history_root_revision());
+    let params = serde_json::to_value(forward_request(layers[0], vec![layers[1]], Topology::SurfaceMicrostrip)).unwrap();
+    let first = session.execute(CALCULATE_IMPEDANCE, &params).unwrap();
+    let section = first["impedance"]["cross_section"].clone();
+    assert_eq!(first["impedance"]["status"], "unsupported");
+    assert_eq!(first["impedance"]["section_source"], "board_stackup");
+    assert_eq!(section["cover"]["coated"]["height_source"], "stackup_mask_965");
+
+    let trial = json!({"cross_section": section, "mode": "forward", "width_nm": 250_000, "model": "caller preference"});
+    let again = session.execute(CALCULATE_IMPEDANCE, &trial).unwrap();
+    let result = &again["impedance"];
+    assert_eq!(result["status"], "unsupported");
+    assert_eq!(result["section_source"], "request");
+    assert_eq!(result["cross_section"], section);
+    assert_eq!(result["trial"], json!({"mode": "forward", "width_nm": 250_000}));
+    assert_eq!(result["requested_model"], "caller preference");
+    assert_eq!(result["method"]["name"], UNREGISTERED_METHOD);
+    assert!(result.get("inputs").is_none());
+
+    for (field, value) in [
+        ("signal_layer", json!(layers[0])),
+        ("reference_layers", json!([layers[1]])),
+        ("topology", json!("surface_microstrip")),
+        ("selector", json!({"report_index": 0})),
+        ("cover_height_nm", json!(15_000)),
+        ("cover_dk_millionths", json!(3_300_000)),
+        ("uncoated", json!(true)),
+    ] {
+        let mut mixed = trial.clone();
+        mixed[field] = value;
+        let refused = session.execute(CALCULATE_IMPEDANCE, &mixed);
+        assert!(matches!(&refused, Err(CommandError::InvalidParams(message)) if message.contains(field)), "{field}: {refused:?}");
+    }
+    let mut missing = trial.clone();
+    missing["cross_section"].as_object_mut().unwrap().remove("dk_millionths");
+    let refused = session.execute(CALCULATE_IMPEDANCE, &missing);
+    assert!(matches!(&refused, Err(CommandError::InvalidParams(message)) if message.contains("dk_millionths")), "{refused:?}");
+    let mut no_cover = trial.clone();
+    no_cover["cross_section"].as_object_mut().unwrap().remove("cover");
+    let refused = session.execute(CALCULATE_IMPEDANCE, &no_cover);
+    assert!(matches!(&refused, Err(CommandError::InvalidParams(message)) if message.contains("cross_section.cover")), "{refused:?}");
+    for field in ["signal_layer", "reference_layers", "topology"] {
+        let mut stack = params.clone();
+        stack.as_object_mut().unwrap().remove(field);
+        let refused = session.execute(CALCULATE_IMPEDANCE, &stack);
+        assert!(matches!(&refused, Err(CommandError::InvalidParams(message)) if message.contains(field)), "{field}: {refused:?}");
+    }
+
+    assert_eq!(session.inspect(), before_inspect);
+    assert_eq!((session.revision(), session.history_root_revision()), (before_revision, before_root));
+    assert!(Arc::ptr_eq(&before_snapshot, &session.snapshot().unwrap()));
+}
+
+/// A solver that returns one fixed state with a number, for the listed structures only.
+struct FixedSolver {
+    status: Option<CalculationStatus>,
+    z0_ohm: Option<f64>,
+    supported: Vec<Topology>,
+    calls: RefCell<usize>,
+}
+
+impl FixedSolver {
+    fn new(status: Option<CalculationStatus>) -> Self {
+        Self { status, z0_ohm: Some(50.0), supported: Topology::ALL.to_vec(), calls: RefCell::new(0) }
+    }
+}
+
+impl ImpedanceSolver for FixedSolver {
+    fn method(&self) -> MethodBlock {
+        MethodBlock { supported_structures: self.supported.clone(), ..stub_method() }
+    }
+
+    fn solve(&self, _section: &CrossSection, trial: &Trial) -> SolverOutput {
+        *self.calls.borrow_mut() += 1;
+        SolverOutput { status: self.status, z0_ohm: self.z0_ohm, width_nm: trial.width_nm, ..SolverOutput::default() }
+    }
+}
+
+/// Calculated, qualified and external results are distinct states with their own labels; any
+/// other answer, a number state without a number, or a structure outside the method's supported
+/// structures is `unsupported` with no number.
+#[test]
+fn result_states_are_distinct_and_unsupported_structures_never_reach_the_solver() {
+    let section = hand_section();
+    let trial = width_trial(300_000);
+    for (status, unverified, label) in [
+        (CalculationStatus::Calculated, true, UNVERIFIED_LABEL),
+        (CalculationStatus::Qualified, false, QUALIFIED_LABEL),
+        (CalculationStatus::External, false, EXTERNAL_LABEL),
+    ] {
+        let result = calculate_cross_section(&section, &trial, &FixedSolver::new(Some(status))).unwrap();
+        assert_eq!((result.status, result.unverified, result.label.as_str(), result.z0_ohm), (status, unverified, label, Some(50.0)));
+        let wire = serde_json::to_value(&result).unwrap();
+        assert_eq!(wire["status"], serde_json::to_value(status).unwrap());
+        assert!(wire.get("trust").is_none() && wire.get("model").is_none());
+    }
+    for (solver, reason) in [
+        (FixedSolver::new(Some(CalculationStatus::Unsupported)), "the method gave no reason"),
+        (FixedSolver::new(Some(CalculationStatus::Unresolved)), "no result state"),
+        (FixedSolver::new(None), "no result state"),
+        (FixedSolver { z0_ohm: None, ..FixedSolver::new(Some(CalculationStatus::Qualified)) }, "no finite positive result"),
+        (FixedSolver { z0_ohm: Some(f64::NAN), ..FixedSolver::new(Some(CalculationStatus::External)) }, "no finite positive result"),
+    ] {
+        let result = calculate_cross_section(&section, &trial, &solver).unwrap();
+        assert_eq!(result.status, CalculationStatus::Unsupported);
+        assert_eq!((result.z0_ohm, result.width_nm), (None, None));
+        assert!(result.unverified);
+        assert!(result.unsupported_reason.as_deref().is_some_and(|text| text.contains(reason)), "{result:?}");
+        assert_eq!(*solver.calls.borrow(), 1);
+    }
+    let stripline_only = FixedSolver { supported: vec![Topology::SymmetricStripline], ..FixedSolver::new(Some(CalculationStatus::Qualified)) };
+    let result = calculate_cross_section(&section, &trial, &stripline_only).unwrap();
+    assert_eq!((result.status, result.z0_ohm), (CalculationStatus::Unsupported, None));
+    assert!(result.unsupported_reason.as_deref().is_some_and(|text| text.contains("does not support surface_microstrip")), "{result:?}");
+    assert_eq!(*stripline_only.calls.borrow(), 0);
+
+    // The base interface registers no method: every structure is unsupported and nothing is computed.
+    let base = calculate_cross_section(&section, &trial, &UnimplementedModelSolver).unwrap();
+    assert_eq!((base.status, base.z0_ohm, base.method.name.as_str()), (CalculationStatus::Unsupported, None, UNREGISTERED_METHOD));
+    assert!(base.method.supported_structures.is_empty());
 }

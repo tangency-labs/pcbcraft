@@ -112,9 +112,20 @@
   symmetric stripline requires equal heights. Crossed spans and embedded microstrip (which needs
   the other side's dielectric model) do not reach a solver. Even with complete supported inputs,
   the command currently returns `unsupported`: this interface does not yet ship a numeric solver.
-  The result's `model` identifies the solver assigned to the evaluation, even when missing inputs
-  prevent it from running. An optional `model` input is returned separately as `requested_model`;
-  it does not select a solver or change the reported range or accuracy.
+  A complete result returns the typed `cross_section` it used: signal copper thickness, Dk, one
+  dielectric span per reference side, and for surface topologies the cover. Pass that
+  `cross_section` back with a new `width_nm` or `gap_nm` to try another trial without resolving the
+  stackup again; it replaces `signal_layer`, `reference_layers`, `topology`, `selector` and the cover
+  inputs, and a missing or invalid field is refused by name. Over a surface signal the cover height
+  and Dk come from `cover_height_nm` and `cover_dk_millionths` when given (source `request`),
+  otherwise from that side's recorded [solder mask](../pcb/board-materials.md#solder-mask-entries)
+  (source `stackup_mask_965`); an unrecorded mask is `unresolved`, never zero. Set `uncoated` to
+  declare a bare surface. Each result has one `status`: `calculated` (a built-in estimate),
+  `qualified` (field-solved for this cross-section), `external` (an imported value), `unresolved` or
+  `unsupported`; only the first three carry a number. Its `method` block lists the method's name,
+  sources, assumptions, numeric error limits, supported structures, validity range, accuracy and the
+  laminate-to-cover rule; a structure the method does not list is `unsupported` without running it.
+  An optional `model` input is returned separately as `requested_model`; it does not select a method.
 - `pcb.placement_report` reports total airwire length, crossings between airwires and
   per-net and per-footprint airwire lengths, and capacitor-to-IC distances on supply
   nets, from the accepted ratsnest, read-only, so

@@ -9552,6 +9552,131 @@
             "format": "uuid",
             "type": "string"
           },
+          "cover_dk_millionths": {
+            "exclusiveMinimum": 1000000,
+            "maximum": 1000000000,
+            "type": "integer"
+          },
+          "cover_height_nm": {
+            "maximum": 100000000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "cross_section": {
+            "additionalProperties": false,
+            "properties": {
+              "cover": {
+                "oneOf": [
+                  {
+                    "enum": [
+                      "uncoated"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "coated": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "dk_millionths": {
+                            "exclusiveMinimum": 1000000,
+                            "maximum": 1000000000,
+                            "type": "integer"
+                          },
+                          "dk_source": {
+                            "enum": [
+                              "request",
+                              "stackup_mask_965"
+                            ],
+                            "type": "string"
+                          },
+                          "height_nm": {
+                            "maximum": 100000000,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "height_source": {
+                            "enum": [
+                              "request",
+                              "stackup_mask_965"
+                            ],
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "height_nm",
+                          "height_source",
+                          "dk_millionths",
+                          "dk_source"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "coated"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              },
+              "dk_millionths": {
+                "maximum": 1000000000,
+                "minimum": 1000000,
+                "type": "integer"
+              },
+              "reference_spans": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "dielectric_thickness_nm": {
+                      "maximum": 100000000,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "side": {
+                      "enum": [
+                        "front",
+                        "back"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "side",
+                    "dielectric_thickness_nm"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 2,
+                "minItems": 1,
+                "type": "array"
+              },
+              "signal_copper_thickness_nm": {
+                "maximum": 100000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "topology": {
+                "enum": [
+                  "surface_microstrip",
+                  "embedded_microstrip",
+                  "symmetric_stripline",
+                  "asymmetric_stripline",
+                  "edge_coupled_microstrip",
+                  "edge_coupled_stripline"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "topology",
+              "signal_copper_thickness_nm",
+              "dk_millionths",
+              "reference_spans"
+            ],
+            "type": "object"
+          },
           "gap_nm": {
             "maximum": 987300000,
             "minimum": 1,
@@ -9653,6 +9778,9 @@
             ],
             "type": "string"
           },
+          "uncoated": {
+            "type": "boolean"
+          },
           "width_nm": {
             "maximum": 987300000,
             "minimum": 1,
@@ -9660,9 +9788,6 @@
           }
         },
         "required": [
-          "signal_layer",
-          "reference_layers",
-          "topology",
           "mode"
         ],
         "type": "object"
