@@ -61,13 +61,6 @@ fn a_default_picture_shows_what_a_new_view_shows() {
     let background = at(&shown, false, 30.0, 5.0);
     assert_ne!(at(&shown, false, 17.0, 10.0), background, "the top track");
     assert_ne!(at(&shown, false, 30.0, 17.0), background, "the bottom track");
-    if let Ok(dir) = std::env::var("PCBCRAFT_SHEET_PNG") {
-        let dark = LayoutView { dark: true, bottom: true, ..Default::default() };
-        for (name, view_of) in [("layout-top", LayoutView::default()), ("layout-bottom", dark)] {
-            let shown = render_layout(view(&session), &view_of, [800, 600]).unwrap();
-            std::fs::write(format!("{dir}/{name}.png"), shown.image.to_png().unwrap()).unwrap();
-        }
-    }
 }
 
 /// Only the chosen layers are drawn, and the nearest chosen copper becomes the active layer.
@@ -125,7 +118,7 @@ fn a_picture_paints_what_the_editor_paints() {
         pcbcraft_chrome::theme::apply_theme(&ctx, false, None);
         ctx.begin_pass(egui::RawInput { screen_rect: Some(canvas), ..Default::default() });
         let layer = egui::UiBuilder::new().layer_id(egui::LayerId::background()).max_rect(canvas);
-        let mut ui = Ui::new(ctx.clone(), egui::Id::new("canvas"), layer);
+        let mut ui = Ui::new(ctx.clone(), egui::Id::unique("canvas"), layer);
         let (mut camera, mut state) = (Camera::board(), state(view(&session), &LayoutView::default()).unwrap());
         camera.request_fit();
         if source.is_some() {
@@ -165,23 +158,44 @@ fn a_picture_paints_what_the_editor_paints() {
     assert!(picture == editor);
 }
 
-/// A zone is filled for its picture, and the saved project stays the same.
+/// A zone is filled for its picture, and the project's documents and revision stay the same.
 #[test]
 fn zones_are_filled_without_changing_the_project() {
-    let mut session = board();
-    let back = layer(view(&session), LayerPurpose::Copper, Some(Side::Back));
-    let nets = session.project().unwrap().inspect_net_registry().unwrap();
-    let corner = |x: i64, y: i64| serde_json::json!({"x_nm": x * MM, "y_nm": y * MM});
-    let points = [corner(22, 2), corner(38, 2), corner(38, 14), corner(22, 14)];
-    let zone = serde_json::json!({
-        "layer": back, "points": points, "target": {"kind": "derived", "anchor": nets["nets"][0]["anchor"]}, "expected_revision": session.revision()
-    });
-    session.execute("pcb.add_zone", &zone).unwrap_or_else(|error| panic!("{error}"));
-    let before = pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
-    let revision = session.revision();
+    use serde_json::json;
+    let mut session = Session::default();
+    let mut run = |command: &str, mut params: serde_json::Value| {
+        params["expected_revision"] = json!(session.revision());
+        session.execute(command, &params).unwrap_or_else(|error| panic!("{command}: {error}"));
+        session.snapshot().unwrap()
+    };
+    let project = run("project.new", json!({"create_board": true}));
+    let package = project.footprint_catalog().into_iter().find(|package| package.id == "resistor-0402").unwrap();
+    for index in 0..2 {
+        let project = run(pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm": index * 20 * MM, "y_nm": 0}));
+        let symbol = project.symbols().last().unwrap();
+        let (component, at) = (symbol.component_id(), project.terminal_position(symbol.terminals()[1]).unwrap());
+        let assignment = json!({"component": component, "library": package.library, "definition": package.id,
+            "definition_revision": package.revision, "mapping": {"1": "1", "2": "2"}});
+        run(pcbcraft_engine::ASSIGN_FOOTPRINT, assignment);
+        run(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, json!({"component": component, "x_nm": index * 4 * MM, "y_nm": 0}));
+        run(pcbcraft_engine::net_labels::ADD, json!({"name": "GND", "style": "global", "x_nm": at.x_nm, "y_nm": at.y_nm}));
+    }
+    run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, json!({"copper_layers": 2, "resolve_existing_footprints": true}));
+    let project = run(pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, json!({}));
+    let layers = project.board_view(project.board_target().unwrap()).unwrap().layers();
+    let find = |purpose, side| layers.iter().find(|layer| layer.purpose == purpose && layer.side == side).unwrap().id;
+    let square =
+        |half: i64| json!([[-half, -half], [half, -half], [half, half], [-half, half]].map(|[x, y]| json!({"x_nm": x * MM, "y_nm": y * MM})));
+    run(pcbcraft_engine::ADD_DRAWING, json!({"layer": find(LayerPurpose::Outline, None), "points": square(10), "closed": true}));
+    let registry = project.inspect_net_registry().unwrap();
+    let net = registry["nets"].as_array().unwrap().iter().find(|net| net["name"] == "GND").unwrap();
+    let target = json!({"kind": "derived", "anchor": net["anchor"]});
+    run("pcb.add_zone", json!({"layer": find(LayerPurpose::Copper, Some(Side::Front)), "target": target, "points": square(8)}));
+
+    let documents = |session: &Session| pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+    let before = (session.revision(), documents(&session));
     let shown = render_layout(view(&session), &LayoutView::default(), [400, 300]).unwrap();
     assert_eq!(shown.pours, Pours::Filled);
-    assert_ne!(at(&shown, false, 30.0, 8.0), at(&shown, false, 30.0, 1.0), "the fill");
-    assert_eq!(session.revision(), revision);
-    assert_eq!(pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    assert_ne!(at(&shown, false, 4.0, 5.0), at(&shown, false, 9.0, 5.0), "the fill ends inside the board");
+    assert_eq!((session.revision(), documents(&session)), before);
 }

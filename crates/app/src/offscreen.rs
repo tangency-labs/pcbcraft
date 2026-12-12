@@ -27,7 +27,11 @@ pub(crate) fn render(size: [u32; 2], dark: bool, paint: impl FnOnce(&mut egui::U
     theme::apply_theme(&ctx, dark, None);
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(size[0] as f32, size[1] as f32));
     ctx.begin_pass(egui::RawInput { screen_rect: Some(rect), ..Default::default() });
-    paint(&mut egui::Ui::new(ctx.clone(), egui::Id::new("offscreen"), egui::UiBuilder::new().layer_id(egui::LayerId::background()).max_rect(rect)));
+    paint(&mut egui::Ui::new(
+        ctx.clone(),
+        egui::Id::unique("offscreen"),
+        egui::UiBuilder::new().layer_id(egui::LayerId::background()).max_rect(rect),
+    ));
     let output = ctx.end_pass();
     let textures = textures(output.textures_delta)?;
     let mut pixels = Pixels::new(size, pcbcraft_chrome::Tokens::get().backdrop);

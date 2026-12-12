@@ -306,7 +306,7 @@ impl CliHeadless {
         let size = picture_size(&params, SNAPSHOT_SIZE)?;
 
         let project = self.inner.project().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "no project is open"))?;
-        let target = picture_board(project, &params)?;
+        let target = picture_board(&project, &params)?;
         let board = project.board_view(target).ok_or_else(|| Failure::new(ErrorCode::NotFound, "the addressed board is unavailable"))?;
         let snapshot = render_board(board, view, size).map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
         let png_base64 = snapshot.image.to_png_base64().map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
@@ -376,7 +376,7 @@ impl CliHeadless {
         };
         let view = LayoutView { region: picture_region(&params)?, layers, bottom, dark: picture_dark(&params)? };
         let project = self.inner.project().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "no project is open"))?;
-        let target = picture_board(project, &params)?;
+        let target = picture_board(&project, &params)?;
         let board = project.board_view(target).ok_or_else(|| Failure::new(ErrorCode::NotFound, "the addressed board is unavailable"))?;
         let snapshot = render_layout(board, &view, size).map_err(invalid)?;
         let png_base64 = snapshot.image.to_png_base64().map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
