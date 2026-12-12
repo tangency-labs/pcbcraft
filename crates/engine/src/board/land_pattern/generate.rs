@@ -12,7 +12,7 @@
 //!   by the courtyard excess of the IPC-7351 table the calculator selected.
 //! - Silkscreen lines run along the two body edges that cross the gap between the land rows,
 //!   just outside the maximum body. They stop short of the lands by the board's default silkscreen
-//!   pad clearance plus half the default legend stroke, so the ink edge keeps that clearance from
+//!   pad clearance plus half the board's default silkscreen stroke, so the ink edge keeps that clearance from
 //!   copper; a gap too narrow for that leaves the line out. A gull-wing footprint also gets a pin 1
 //!   bar the width of land 1, the same clearance outside its outer end along the row.
 //!
@@ -24,9 +24,9 @@ use serde_json::{Value, json};
 use super::{Land, LandPattern, LandPatternInput, Limits, PackageFamily, STANDARD_EDITION, calculate, deviation::validate_input_value};
 use crate::{
     authoring::{GeneratedIdentity, Item, Primitive},
+    board::assembly_profile::normalize_number,
     board::{
         definition::{CopperBinding, GraphicPurpose, GraphicRect, PadShape, RectPad, SilkPath},
-        fabrication::DEFAULT_SILK_NM,
         silkscreen,
     },
     schematic::Point,
@@ -34,6 +34,10 @@ use crate::{
 
 /// Reference prefix of a generated footprint when the request names none, as for a new footprint.
 const DEFAULT_REFERENCE_PREFIX: &str = "U";
+
+/// Native library limits on the UTF-8 length of a reference prefix and a default value.
+const MAX_PREFIX_BYTES: usize = 4;
+const MAX_VALUE_BYTES: usize = 256;
 
 /// Identity and package data a generated footprint needs beyond the land pattern input.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,12 +125,34 @@ pub(crate) fn request_schema() -> Value {
 }
 
 /// Parse the `footprint` parameter. Optional fields must be omitted rather than set to `null`.
+/// Integer-valued JSON numbers such as `4800000.0` are accepted for the `body_length` bounds, as
+/// in the land pattern input; fractional nanometers are refused. `reference_prefix` and
+/// `default_value` are refused by name when their UTF-8 encoding exceeds the native library
+/// limits of 4 and 256 bytes, which the schema's character counts cannot express.
 pub(crate) fn validate_request_value(value: &Value) -> Result<FootprintRequest, String> {
     let object = value.as_object().ok_or("footprint must be an object")?;
     if let Some((key, _)) = object.iter().find(|(_, member)| member.is_null()) {
         return Err(format!("{key} must not be null; omit optional fields instead"));
     }
-    serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+    let mut normalized = object.clone();
+    if let Some(body_length) = normalized.get_mut("body_length") {
+        let limits = body_length.as_object_mut().ok_or("body_length must be an object")?;
+        for bound in ["min_nm", "max_nm"] {
+            if let Some(number) = limits.get_mut(bound) {
+                normalize_number(number);
+            }
+        }
+    }
+    let request: FootprintRequest = serde_json::from_value(Value::Object(normalized)).map_err(|error| error.to_string())?;
+    for (field, text, max_bytes) in [
+        ("reference_prefix", request.reference_prefix.as_deref(), MAX_PREFIX_BYTES),
+        ("default_value", request.default_value.as_deref(), MAX_VALUE_BYTES),
+    ] {
+        if let Some(text) = text.filter(|text| text.len() > max_bytes) {
+            return Err(format!("{field} is {} bytes in UTF-8; the native limit is {max_bytes}", text.len()));
+        }
+    }
+    Ok(request)
 }
 
 /// The body limits across (X) and along (Y) the land rows, refusing fields of the wrong family.
@@ -207,13 +233,17 @@ fn courtyard_half_extents(pattern: &LandPattern, body_x: Limits, body_y: Limits)
 
 /// Body edge lines between the land rows and, for gull-wing packages, the pin 1 bar.
 fn silkscreen(family: PackageFamily, lands: &[Land], body_x: Limits, body_y: Limits) -> Vec<Primitive> {
-    let clearance = silkscreen::Settings::default().pad_clearance_nm + DEFAULT_SILK_NM / 2;
+    // Footprint silkscreen paths are drawn with the board's silkscreen stroke, so keep the ink
+    // edge of the default stroke the default pad clearance from copper.
+    let style = silkscreen::Settings::default();
+    let half_stroke = style.stroke_width_nm / 2;
+    let clearance = style.pad_clearance_nm + half_stroke;
     let line = |from: Point, to: Point| Primitive::Silkscreen { path: SilkPath { points: vec![from, to], closed: false } };
     let point = |x_nm, y_nm| Point { x_nm, y_nm };
     // Every land lies at or beyond this distance from the Y axis.
     let inner_edge = lands.iter().map(|land| land.center.x_nm.abs() - (land.width_nm + 1) / 2).min().unwrap_or(0);
     let half_length = (inner_edge - clearance).min(body_x.max_nm / 2);
-    let edge_y = (body_y.max_nm + 1) / 2 + DEFAULT_SILK_NM / 2;
+    let edge_y = (body_y.max_nm + 1) / 2 + half_stroke;
     let mut paths = Vec::new();
     if half_length > 0 {
         paths.push(line(point(-half_length, -edge_y), point(half_length, -edge_y)));

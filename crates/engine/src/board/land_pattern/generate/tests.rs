@@ -42,6 +42,7 @@ fn rects(item: &Item, purpose: GraphicPurpose) -> Vec<GraphicRect> {
         .collect()
 }
 
+/// The item's silkscreen paths only; pads and technical rectangles are left out.
 fn silk_paths(item: &Item) -> Vec<SilkPath> {
     item.objects
         .values()
@@ -117,7 +118,7 @@ fn outlines_follow_the_body_and_the_courtyard_excess() {
 #[test]
 fn silkscreen_clears_the_lands_and_marks_pin_1() {
     let clearance = silkscreen::Settings::default().pad_clearance_nm;
-    let half_stroke = DEFAULT_SILK_NM / 2;
+    let half_stroke = silkscreen::Settings::default().stroke_width_nm / 2;
     for (input, request) in [(soic8(), soic8_request()), (LandPatternInput { pin_count: Some(14), ..soic8() }, soic8_request())] {
         let generated = generate(&input, &request).unwrap();
         let paths = silk_paths(&generated.item);
@@ -192,4 +193,29 @@ fn request_values_refuse_nulls_and_unknown_fields() {
     assert!(validate_request_value(&json!({"id":"a"})).is_err());
     let request = validate_request_value(&json!({"id":"a","name":"A"})).unwrap();
     assert_eq!(request, FootprintRequest { id: "a".into(), name: "A".into(), body_length: None, reference_prefix: None, default_value: None });
+}
+
+/// Integer-valued float bounds are accepted like integers; fractional nanometers are not.
+#[test]
+fn request_body_length_accepts_integral_floats_only() {
+    let request = validate_request_value(&json!({"id":"a","name":"A","body_length":{"min_nm":4800000.0,"max_nm":5000000.0}})).unwrap();
+    assert_eq!(request.body_length, Some(limits(4_800_000, 5_000_000)));
+    assert!(validate_request_value(&json!({"id":"a","name":"A","body_length":{"min_nm":4800000.5,"max_nm":5000000}})).is_err());
+    assert_eq!(validate_request_value(&json!({"id":"a","name":"A","body_length":4})).unwrap_err(), "body_length must be an object");
+}
+
+/// The native limits count UTF-8 bytes, so a short string of multibyte characters is refused
+/// by field name; one that fits in the bytes is accepted.
+#[test]
+fn request_text_fields_respect_native_byte_limits() {
+    assert_eq!(
+        validate_request_value(&json!({"id":"a","name":"A","reference_prefix":"ΩΩΩ"})).unwrap_err(),
+        "reference_prefix is 6 bytes in UTF-8; the native limit is 4"
+    );
+    assert_eq!(
+        validate_request_value(&json!({"id":"a","name":"A","default_value":"é".repeat(200)})).unwrap_err(),
+        "default_value is 400 bytes in UTF-8; the native limit is 256"
+    );
+    let fits = validate_request_value(&json!({"id":"a","name":"A","reference_prefix":"ΩΩ"})).unwrap();
+    assert!(generate(&chip_0603(), &FootprintRequest { body_length: None, ..fits }).is_ok());
 }

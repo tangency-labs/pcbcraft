@@ -212,7 +212,8 @@ footprint draft from the same `input` (`board::land_pattern::generate`). The
 `footprint` parameter names it: an explicit `id` and display `name`, never
 derived from each other; `body_length` limits along the lead rows, required for
 `gull_wing` and refused for `chip`; and optional `reference_prefix` (default
-`U`) and `default_value` (default the name). A gull-wing `input` must include
+`U`, at most 4 bytes in UTF-8) and `default_value` (default the name, at most 256
+bytes). A gull-wing `input` must include
 `body_width`. The reply has `standard_edition`, `pattern`, the authoring
 `item` and `saved: false`; no library, document, project or history changes,
 including in read-only sessions and live or headless MCP with `inspect: false`.
@@ -232,7 +233,7 @@ values before round-off:
   courtyard excess of the selected IPC-7351 table;
 - silkscreen lines along the two body edges that cross the gap between the land
   rows, just outside the maximum body, stopping the default silkscreen pad
-  clearance (0.25 mm) plus half the default 0.12 mm legend stroke short of the
+  clearance (0.25 mm) plus half the default 0.15 mm silkscreen stroke short of the
   lands. When the gap is too narrow, as on small chips, the lines are left out.
   Gull-wing drafts also get a pin 1 bar, the width of land 1 and the same
   distance beyond its outer end along the row.
