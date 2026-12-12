@@ -630,6 +630,18 @@ fn explicit_conversion_preserves_old_split_packages_and_validates_integrity() {
     assert!(decode_legacy_packed(&encode_packed_documents(expected).unwrap()).is_err());
 }
 
+/// Every sheet format that carries drawings is above sheet/17, the newest sheet format of the
+/// releases before drawings, so their reader (which checks the tag against that newest format
+/// before naming the unknown `graphics` field) refuses such a sheet as saved by a newer build.
+#[test]
+fn drawing_sheet_formats_are_newer_than_releases_without_drawings() {
+    use super::documents::{DRAWING_BUS_SHEET_FORMAT, DRAWING_LOCK_SHEET_FORMAT, DRAWING_SHEET_FORMAT, refuse_newer_format};
+    for format in [DRAWING_SHEET_FORMAT, DRAWING_BUS_SHEET_FORMAT, DRAWING_LOCK_SHEET_FORMAT] {
+        let refused = refuse_newer_format("sheets/s.json", format, "pcbcraft-sheet/17").unwrap_err();
+        assert!(refused.contains("saved by a newer PCBCraft"), "{format}: {refused}");
+    }
+}
+
 /// The refusal for a document written by a newer release, naming the found and newest formats.
 fn newer(path: &str, found: &str, newest: &str) -> String {
     format!("{path}: saved by a newer PCBCraft in format {found}; this version reads formats up to {newest}.")
@@ -649,10 +661,10 @@ fn newer_document_formats_are_refused_as_newer() {
     apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
     let saved = documents(&s);
     let newest = |path: &str| match path {
-        ENTRY_POINT => super::documents::SIMULATION_PROJECT_FORMAT,
+        ENTRY_POINT => "pcbcraft-project/73",
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => super::documents::SLANTED_RELATION_BOARD_FORMAT,
-        path if path.starts_with("sheets/") => super::documents::LOCKED_BUS_SHEET_FORMAT,
+        path if path.ends_with("/board.json") => super::documents::MASK_RULE_BOARD_FORMAT,
+        path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V11,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
         path => panic!("unexpected versioned document {path}"),
@@ -686,12 +698,18 @@ fn newer_document_formats_are_refused_as_newer() {
         value["format"] = json!("pcbcraft-board/99");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::SLANTED_RELATION_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::MASK_RULE_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();
     edit(&mut skipped, &board, |value| value["format"] = json!("pcbcraft-board/30"));
     assert!(!decode_documents(&skipped).unwrap_err().contains("newer"));
+    // Sheet format 13 was reserved for drawings but never written; it is refused by name.
+    let sheet = saved.keys().find(|path| path.starts_with("sheets/")).unwrap().clone();
+    let mut unassigned = saved.clone();
+    edit(&mut unassigned, &sheet, |value| value["format"] = json!("pcbcraft-sheet/13"));
+    let refused = decode_documents(&unassigned).unwrap_err();
+    assert!(refused.contains("sheet format 13 is not a PCBCraft sheet format") && !refused.contains("newer"), "{refused}");
 
     // A packed project from a newer release names its container format the same way, whether
     // its files sit at the archive root or under one top-level folder, and when the newer
@@ -712,7 +730,7 @@ fn newer_document_formats_are_refused_as_newer() {
             let mut raised = saved.clone();
             raised.insert("manifest.json".to_owned(), serde_json::to_vec(&manifest).unwrap());
             packed_refusals.0.push(decode_packed(&zip_files(&raised, prefix, false)).err().unwrap_or_default());
-            packed_refusals.1.push(newer("manifest.json", "pcbcraft-container/99", "pcbcraft-container/3"));
+            packed_refusals.1.push(newer("manifest.json", "pcbcraft-container/99", "pcbcraft-container/4"));
         }
     }
     assert_eq!(packed_refusals.0, packed_refusals.1);
@@ -2107,3 +2125,24 @@ fn curved_board_76_coexists_with_63_through_67_and_downgrades_cleanly() {
 }
 
 mod solder_mask_format;
+
+/// Model assets have their own bounds, 64 MiB each and 256 MiB together, and the 48 MiB
+/// document-set total does not count them.
+#[test]
+fn model_asset_bounds_are_counted_apart_from_documents() {
+    let path = |n: u8| format!("assets/{}.step", format!("{n:02x}").repeat(32));
+    let mib = 1024 * 1024;
+    let mut documents = Documents::new();
+    documents.insert(path(1), vec![0; 64 * mib]);
+    assert_eq!(super::documents::check_documents(&documents), Ok(()));
+    documents.insert(path(1), vec![0; 64 * mib + 1]);
+    let error = super::documents::check_documents(&documents).unwrap_err();
+    assert!(error.contains(&path(1)) && error.contains("size limit"), "{error}");
+    for n in 1..=4 {
+        documents.insert(path(n), vec![0; 64 * mib]);
+    }
+    assert_eq!(super::documents::check_documents(&documents), Ok(()));
+    documents.insert(path(5), vec![0; 1]);
+    let error = super::documents::check_documents(&documents).unwrap_err();
+    assert!(error.contains("model asset"), "{error}");
+}

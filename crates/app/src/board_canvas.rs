@@ -1023,6 +1023,19 @@ pub(super) fn show(
     if !collision_pads.is_empty() {
         p.extend(collision_pads);
     }
+    // Dimensions follow a moved footprint's shown pose, as its airwires do.
+    let moved = shown.and_then(|draft| Some((draft, footprints.iter().find(|footprint| footprint.id == draft.footprint)?)));
+    let pose =
+        |point| moved.map_or(point, |(draft, footprint)| preview_point(point, footprint.position, footprint.rotation, footprint.bottom, draft));
+    crate::board_dimensions::paint(
+        &p,
+        rect,
+        camera,
+        project,
+        state,
+        unit,
+        moved.map(|(draft, _)| (draft.footprint.as_str(), &pose as &dyn Fn(Point) -> Point)),
+    );
     crate::board_measure::paint(ui, rect, camera, project, &state.measure, unit);
     if footprints.is_empty()
         && project.zones().is_empty()
@@ -1073,7 +1086,7 @@ pub(super) fn show(
         let mut ratsnest_change = None;
         pcbcraft_chrome::menu::named_context_with_click(&response, format!("canvas_menu:{}:board", source.view().0), routed, |ui| {
             use crate::board_clipboard::Action;
-            use pcbcraft_chrome::menu::MenuItem;
+            use pcbcraft_chrome::{menu::MenuItem, workspace::ToolIcon};
             if let Some(menu) = &state.vertex_menu {
                 let (outline, selectable, edit) = if menu.zone() {
                     (&state.zones, filters.zones, &mut out.zone_edit)
@@ -1094,7 +1107,7 @@ pub(super) fn show(
             if let Some((owner, target)) = &state.properties_menu
                 && *owner == source
             {
-                if MenuItem::new(target.menu_label()).show(ui) {
+                if MenuItem::new(target.menu_label()).tool_icon(ToolIcon::Settings).show(ui) {
                     out.properties = Some(target.clone());
                     return;
                 }
@@ -1117,17 +1130,21 @@ pub(super) fn show(
             let paste_options_key = keymap.display_or_empty(crate::keymap::EDIT_PASTE_OPTIONS);
             let duplicate_key = keymap.display_or_empty(crate::keymap::EDIT_DUPLICATE);
             let select_all_key = keymap.display_or_empty(crate::keymap::EDIT_SELECT_ALL);
+            // Clipboard rows share the schematic ribbon's sheet glyph; Delete matches the ribbon's.
             out.clipboard = [
-                ("Copy", copy_key.as_str(), Action::Copy, portable),
-                ("Cut", cut_key.as_str(), Action::Cut, portable),
-                ("Paste", paste_key.as_str(), Action::Paste, true),
-                ("Paste Options…", paste_options_key.as_str(), Action::Options, true),
-                ("Duplicate", duplicate_key.as_str(), Action::Duplicate, portable),
-                ("Delete", "Del", Action::Delete, portable || zones),
-                ("Select all", select_all_key.as_str(), Action::SelectAll, true),
+                ("Copy", ToolIcon::Sheet, copy_key.as_str(), Action::Copy, portable),
+                ("Cut", ToolIcon::Sheet, cut_key.as_str(), Action::Cut, portable),
+                ("Paste", ToolIcon::Sheet, paste_key.as_str(), Action::Paste, true),
+                ("Paste Options…", ToolIcon::Sheet, paste_options_key.as_str(), Action::Options, true),
+                ("Duplicate", ToolIcon::Sheet, duplicate_key.as_str(), Action::Duplicate, portable),
+                ("Delete", ToolIcon::Delete, "Del", Action::Delete, portable || zones),
+                ("Select all", ToolIcon::Select, select_all_key.as_str(), Action::SelectAll, true),
             ]
             .into_iter()
-            .find_map(|(label, key, action, available)| MenuItem::new(label).shortcut(key).enabled(available).show(ui).then_some(action));
+            .find_map(|(label, icon, key, action, available)| {
+                let row = MenuItem::new(label).tool_icon(icon).shortcut(key).enabled(available);
+                if matches!(action, Action::Delete) { row.danger() } else { row }.show(ui).then_some(action)
+            });
         });
         // The same view-local handler as the Net Inspector and `view.set_ratsnest_net`.
         if let Some(change) = ratsnest_change {
@@ -2242,7 +2259,7 @@ fn drawing(
                 GraphicPurpose::Courtyard => (LayerPurpose::Courtyard, board::GraphicStyle::Courtyard),
             };
             colors.technical(purpose, graphic.side).map(|color| board::GraphicDrawing {
-                triangles: Vec::new(),
+                triangles: graphic.triangles.clone(),
                 points: graphic.points.iter().map(|p| camera.screen(*p, rect)).collect(),
                 style,
                 color: Some(color),
@@ -2322,7 +2339,7 @@ fn geometry_for_box(
         .filter(|d| {
             let width = d.stroke_nm.map_or(0., radius);
             if d.text.is_some() {
-                let paths = d.text_paths();
+                let paths = project.drawing_text_paths(d);
                 let mut hits = paths.iter().map(|points| stroke(points.iter().map(|p| camera.screen(*p, rect)).collect(), points.len() == 1, width));
                 return !paths.is_empty() && if crossing { hits.any(|hit| hit) } else { hits.all(|hit| hit) };
             }

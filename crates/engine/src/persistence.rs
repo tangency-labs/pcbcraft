@@ -18,6 +18,7 @@ use crate::{
 mod archive;
 pub(crate) mod assets;
 pub use archive::ArchiveEncoder;
+pub use assets::{MAX_MODEL_ASSET_BYTES, MAX_MODEL_ASSETS_BYTES, is_model_asset_path};
 mod documents;
 #[cfg(test)]
 pub(crate) use documents::{
@@ -31,10 +32,10 @@ pub mod layout;
 mod part_group_storage;
 pub use documents::{
     CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, DocumentsEncoder, ENTRY_POINT,
-    MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, MODEL_PROJECT_FORMAT, OLDEST_READABLE_PROJECT_FORMAT, SIMULATION_PROJECT_FORMAT,
-    VARIANT_PROJECT_FORMAT, convert_legacy_documents, decode_documents, document_format, encode_documents, has_current_write_formats,
-    is_document_path, migrate_board_layout, project_board_path, project_instances_path, project_layout_root, project_owns_variants,
-    project_registered_board_id,
+    MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, MAX_STORED_BYTES, MODEL_PROJECT_FORMAT, OLDEST_READABLE_PROJECT_FORMAT,
+    SIMULATION_PROJECT_FORMAT, STORAGE_PROJECT_FORMAT, VARIANT_PROJECT_FORMAT, convert_legacy_documents, decode_documents, document_format,
+    document_limit, encode_documents, has_current_write_formats, is_document_path, migrate_board_layout, project_board_path, project_instances_path,
+    project_layout_root, project_owns_variants, project_registered_board_id,
 };
 mod packed;
 mod power_migration;
@@ -75,7 +76,7 @@ mod split_tests;
 pub const UNSUPPORTED_PROJECT_LAYOUT: &str = "Unsupported project layout. Open a split project folder, its project.json or project.pc entry point, or a packed project ZIP. Legacy standalone JSON and container-v1 projects remain unsupported.";
 
 /// Maximum number of bytes in a supported project ZIP.
-pub const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_ARCHIVE_BYTES: usize = 512 * 1024 * 1024;
 
 /// JSON document or ZIP package encoding, detected independently of the filename.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -462,7 +463,7 @@ struct Connection<'a> {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     bends: Option<Vec<Point>>,
     /// Written only when true, so unlocked wires keep their earlier bytes. Valid only in
-    /// sheet/12, sheet/16 and sheet/17, which the writer selects while a sheet has a locked wire; other sheet formats
+    /// sheet/12, sheet/16, sheet/17 and sheet/20, which the writer selects while a sheet has a locked wire; other sheet formats
     /// and the legacy single document refuse it. An explicit `false` is refused in every format,
     /// so the member's presence alone marks a lock.
     #[serde(default, deserialize_with = "only_true", skip_serializing_if = "std::ops::Not::not")]
@@ -502,7 +503,7 @@ impl From<WireEndpoint> for Endpoint<'static> {
 
 /// Encode deterministic single-document JSON for migration fixtures and diagnostic tools.
 /// Legacy snapshots retain format 4; adopted allocation metadata requires format 8.
-/// Configured boards, adopted occurrence IDs and sheet paper are refused. Normal saves use
+/// Configured boards, adopted occurrence IDs, sheet paper and sheet drawings are refused. Normal saves use
 /// [`encode_documents`] or [`encode_packed`].
 pub fn encode(project: Arc<Project>) -> Result<Vec<u8>, String> {
     let mut encoder = Encoder::new(project)?;
@@ -537,8 +538,8 @@ impl Encoder {
     /// Begin incremental single-document encoding after rejecting unsupported document features.
     /// Metadata, text appearance, setup, physical definitions, silkscreen, outlines, layer
     /// drawings, rotation, active footprint and designator locks, test-point marks, board relations,
-    /// occurrence IDs, sheet paper, net classes, part groups, buses and bus entries require split
-    /// documents or an archive; refuse loss.
+    /// occurrence IDs, sheet paper, sheet drawings, net classes, part groups, buses and bus
+    /// entries require split documents or an archive; refuse loss.
     pub fn new(project: Arc<Project>) -> Result<Self, String> {
         if project.sheets.iter().any(|sheet| !sheet.buses.is_empty() || !sheet.bus_entries.is_empty()) {
             return Err("legacy single-file encoding cannot represent buses or bus entries; use split documents or a packed archive".into());
@@ -643,6 +644,9 @@ impl Encoder {
         }
         if project.sheets.iter().any(|sheet| sheet.page.is_some()) {
             return Err("legacy diagnostic encoding cannot represent sheet paper; use split documents or a packed archive".into());
+        }
+        if project.sheets.iter().any(|sheet| !sheet.graphics.is_empty()) {
+            return Err("legacy diagnostic encoding cannot represent sheet drawings; use split documents or a packed archive".into());
         }
         let mut bytes = Vec::new();
         let registrations = project.board.ownership.records();
@@ -856,7 +860,7 @@ pub fn decode(bytes: &[u8]) -> Result<Arc<Project>, String> {
         return Err("mirrored symbol placements require split sheet format 6".into());
     }
     if document.sheet.wires.iter().any(|wire| wire.locked) {
-        return Err("wire locks require split sheet format 12 or 16".into());
+        return Err("wire locks require split sheet format 12, 16, 17 or 20".into());
     }
     if document.board.as_ref().is_some_and(|b| b.footprints.iter().any(|f| f.locked)) {
         return Err("footprint locks require split board format 34".into());
@@ -1157,6 +1161,7 @@ fn validate_with_hierarchy(
             page: None,
             parameters: Arc::default(),
             texts: Arc::default(),
+            graphics: Arc::default(),
             buses: Arc::default(),
             bus_entries: Arc::default(),
         }]),
@@ -1169,6 +1174,7 @@ fn validate_with_hierarchy(
         board: Arc::new(layout),
         named_graph: Arc::default(),
         asset_payloads: Arc::default(),
+        model_storage: Arc::default(),
         board_graphics: Arc::default(),
         board_fill: Arc::default(),
         via_contacts: Arc::default(),

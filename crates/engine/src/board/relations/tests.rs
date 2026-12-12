@@ -1319,7 +1319,8 @@ fn a_preview_edge_quarter_turn_repick_repairs_ordered_gap() {
     let observer: Arc<Observe> = Arc::default();
     s.observe_edits(Some(observer.clone()));
     let moved = &original[1];
-    let native = json!({"footprint":format!("footprint-{}",moved.id),"x_nm":moved.x_nm,"y_nm":moved.y_nm,"rotation":90});
+    // A flip turns no edge-to-edge partner, so the quarter turn takes the gap out of parallel.
+    let native = json!({"footprint":format!("footprint-{}",moved.id),"x_nm":moved.x_nm,"y_nm":moved.y_nm,"rotation":90,"side":"back"});
     let loss = reviewed(&mut s, crate::SET_FOOTPRINT_TRANSFORM, native.clone());
     let lost = s.checked_generic_candidate().unwrap().clone();
     let history = loss["disclosure"]["losses"][0]["last_resolved"].clone();
@@ -1364,7 +1365,7 @@ fn a_preview_edge_quarter_turn_repick_repairs_ordered_gap() {
     assert_eq!(remap["after"], json!(measured.witnesses()[1]));
     assert_eq!(lost.board.footprints(), candidate.board.footprints());
     let mut expected_poses = original;
-    expected_poses[1].rotation = 90;
+    (expected_poses[1].rotation, expected_poses[1].bottom) = (90, true);
     assert_eq!(candidate.board.footprints(), expected_poses.as_slice());
     let expected_disclosed: Vec<_> =
         expected_poses[..2].iter().map(|f| json!({"fp":f.id,"x_nm":f.x_nm,"y_nm":f.y_nm,"rotation":f.rotation,"bottom":f.bottom})).collect();
@@ -1507,10 +1508,10 @@ fn a_drc_relation_advisory_matches_sync_resumable_and_captured_history() {
     let live = add(&mut s, "aligned", origin(), first);
     let suppressed = add(&mut s, "horizontal", origin(), second.clone());
     run(&mut s, EDIT, json!({"id":suppressed,"edit":{"suppressed":true}})).unwrap();
-    // Turning one edge out of parallel loses the gap.
+    // Flipping one edge out of parallel loses the gap (a flip turns no partner).
     let lost = add(&mut s, "gap", parallel, edge);
     let f = &s.project().unwrap().board.footprints()[2];
-    let transform = json!({"footprint":format!("footprint-{}",f.id),"x_nm":f.x_nm,"y_nm":f.y_nm,"rotation":37});
+    let transform = json!({"footprint":format!("footprint-{}",f.id),"x_nm":f.x_nm,"y_nm":f.y_nm,"rotation":37,"side":"back"});
     let review = reviewed(&mut s, crate::SET_FOOTPRINT_TRANSFORM, transform);
     let witness = &review["disclosure"]["losses"][0]["last_resolved"];
     run(&mut s, APPLY, decision(&review)).unwrap();
@@ -1888,6 +1889,7 @@ fn a_eco_compat_exact_base_command_contracts() {
     assert_eq!((base["command_api_version"].as_u64(), current["command_api_version"].as_u64()), (Some(2), Some(4)));
     for (name, prior) in base["commands"].as_object().unwrap() {
         let mut now = current["commands"][name].clone();
+        without_graphics(&mut now);
         if name.as_str() == crate::ADD_TRACKS {
             let params = now["params"].as_object_mut().unwrap();
             assert!(params["properties"].as_object_mut().unwrap().remove("segment_widths_nm").is_some());
@@ -1931,15 +1933,16 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::board::transform::ALIGN_FOOTPRINTS | crate::SET_FOOTPRINT_TRANSFORM => {
                 assert!(props.remove("dry_run").is_some());
             }
-            // Optional report paging (#276) and drill-spacing (#906) inputs; every other check
-            // field is unchanged.
+            // Optional report paging (#276), drill-spacing (#906) and solder mask sliver (#1217)
+            // inputs; every other check field is unchanged.
             crate::board::drc::CHECK_DESIGN => {
-                for field in ["offset", "after", "limit", "fingerprint", "hole_to_hole_nm", "hole_to_copper_nm"] {
+                for field in ["offset", "after", "limit", "fingerprint", "hole_to_hole_nm", "hole_to_copper_nm", "min_mask_sliver_nm"] {
                     assert!(props.remove(field).is_some(), "{field}");
                 }
             }
             crate::board::rules::SET_RULES => {
                 assert!(props.remove("hole_spacing").is_some());
+                assert!(props.remove("solder_mask").is_some());
             }
             board::fabrication::EXPORT_FABRICATION => {
                 assert!(props.remove("recipe").is_some());
@@ -1991,6 +1994,15 @@ fn a_eco_compat_exact_base_command_contracts() {
                 let required = now["params"]["required"].as_array_mut().unwrap();
                 assert!(!required.contains(&json!("target")));
                 required.insert(1, json!("target"));
+            }
+            // Schematic moves reporting net changes (#963): optional `dry_run`, and every list of
+            // the moved `items` optional. Nothing else changes.
+            crate::MOVE_ITEMS | crate::MIRROR_ITEMS | crate::MOVE_SYMBOL | crate::ROTATE_SYMBOL | crate::MIRROR_SYMBOL => {
+                assert_eq!(props.remove("dry_run"), Some(json!({"type": "boolean"})), "{name}");
+                if let Some(items) = props.get_mut("items") {
+                    let items = items.as_object_mut().unwrap();
+                    assert_eq!(items.insert("required".into(), json!(["symbols", "wires"])), None, "{name}");
+                }
             }
             // Optional global label shape (#876): one of five strings, or null to clear it.
             crate::net_labels::ADD | crate::net_labels::SET => {
@@ -2051,6 +2063,24 @@ fn a_eco_compat_exact_base_command_contracts() {
             _ => {}
         }
         assert_eq!(prior, &now, "native command contract drift: {name}");
+    }
+}
+
+/// Drop the optional `graphics` list (#46) from every schematic selection schema in a contract,
+/// so selecting drawings shows as no drift while any other selection change still does.
+fn without_graphics(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if let Some(selection) = map.get_mut("items").and_then(|items| items.get_mut("properties")).and_then(Value::as_object_mut)
+                && selection.contains_key("symbols")
+                && selection.contains_key("wires")
+            {
+                selection.remove("graphics");
+            }
+            map.values_mut().for_each(without_graphics);
+        }
+        Value::Array(values) => values.iter_mut().for_each(without_graphics),
+        _ => {}
     }
 }
 
@@ -2249,4 +2279,68 @@ fn gap_parallel_saved_witness_remains_readable_when_original_features_are_missin
     horizontal_doc.insert(path, serde_json::to_vec(&board).unwrap());
     let reopened_horizontal = decode_documents(&horizontal_doc).unwrap();
     assert_eq!(reopened_horizontal.board.relations.as_ref().unwrap().relations.len(), 1);
+}
+
+/// The canvas projection of each live row, in board nanometres: anchors, value line and value.
+fn drawn(s: &Session) -> Vec<(Point, Point, Point, Option<i64>, bool)> {
+    let p = s.project().unwrap();
+    let view = p.board_view(p.board_target().unwrap()).unwrap();
+    view.placement_dimensions().into_iter().map(|d| (d.anchors[1], d.ends[0], d.ends[1], d.value_nm, d.driving)).collect()
+}
+
+/// An axis dimension runs along its axis from the first pick to the second pick's foot, an
+/// aligned distance and an alignment relation join the picks, only dimensions carry a value,
+/// and driving rows are marked. A board without relations draws nothing.
+#[test]
+fn placement_dimensions_lay_out_live_rows_for_the_canvas() {
+    let mut s = fixture(false);
+    assert!(drawn(&s).is_empty());
+    let f = s.project().unwrap().board.footprints()[2].id;
+    run(&mut s, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":format!("footprint-{f}"),"x_nm":23_000_000,"y_nm":6_000_000,"rotation":0}))
+        .unwrap();
+    let (a, b) = (pick(&mut s, 0, "fp.origin", None), pick(&mut s, 2, "fp.origin", None));
+    let horizontal = add(&mut s, "horizontal", a.clone(), b.clone());
+    for kind in ["vertical", "aligned"] {
+        add(&mut s, kind, a.clone(), b.clone());
+    }
+    let level = pick(&mut s, 1, "fp.origin", None);
+    add(&mut s, "align_h", a.clone(), level);
+    run(&mut s, EDIT, json!({"id":horizontal,"edit":{"driving":true}})).unwrap();
+    let pt = |x_mm: i64, y_mm: i64| Point { x_nm: x_mm * 1_000_000, y_nm: y_mm * 1_000_000 };
+    let (first, second) = (pt(3, 2), pt(23, 6));
+    assert_eq!(
+        drawn(&s),
+        vec![
+            (second, first, pt(23, 2), Some(20_000_000), true),
+            (second, first, pt(3, 6), Some(4_000_000), false),
+            (second, first, second, Some(20_396_078), false),
+            (pt(13, 2), first, pt(13, 2), None, false),
+        ]
+    );
+}
+
+/// A disposable pose moves the picks of one footprint before they are measured, as while the
+/// canvas drags it. The project is not changed, and an unknown footprint measures as committed.
+#[test]
+fn placement_dimensions_follow_a_posed_footprint() {
+    let mut s = fixture(false);
+    let f = s.project().unwrap().board.footprints()[2].id;
+    run(&mut s, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":format!("footprint-{f}"),"x_nm":23_000_000,"y_nm":6_000_000,"rotation":0}))
+        .unwrap();
+    let (a, b) = (pick(&mut s, 0, "fp.origin", None), pick(&mut s, 2, "fp.origin", None));
+    add(&mut s, "horizontal", a, b);
+    let committed = drawn(&s);
+    let pt = |x_mm: i64, y_mm: i64| Point { x_nm: x_mm * 1_000_000, y_nm: y_mm * 1_000_000 };
+    let shift = |point: Point| Point { x_nm: point.x_nm + 10_000_000, ..point };
+    let posed = |footprint: &str| {
+        let p = s.project().unwrap();
+        let view = p.board_view(p.board_target().unwrap()).unwrap();
+        view.placement_dimensions_posed(footprint, &shift)
+            .into_iter()
+            .map(|d| (d.anchors[1], d.ends[0], d.ends[1], d.value_nm, d.driving))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(posed(&format!("footprint-{f}")), vec![(pt(33, 6), pt(3, 2), pt(33, 2), Some(30_000_000), false)]);
+    assert_eq!(posed("footprint-999999"), committed);
+    assert_eq!(drawn(&s), committed);
 }
