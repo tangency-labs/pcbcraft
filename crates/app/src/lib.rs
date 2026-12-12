@@ -2498,6 +2498,8 @@ impl PcbApp {
                             flow.paint(ui, project, &self.views.active.camera, flow_rect, self.session.revision());
                         }
                         self.show_inline_text(ui, project);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        self.commit_simulation_setup(project);
                         return click;
                     }
                     let t = Tokens::get();

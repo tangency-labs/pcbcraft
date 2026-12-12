@@ -49,6 +49,7 @@ mod session_scope;
 pub mod sheet_split;
 pub mod sheet_text;
 pub mod sheets;
+pub mod simulation_setup;
 pub mod wire;
 pub use board::assembly::EXPORT_ASSEMBLY;
 pub use board::assembly::bom::{BOM, EXPORT_BOM};
@@ -5791,6 +5792,8 @@ pub struct Project {
     lifecycle: Arc<library::sources::lifecycle::Assessments>,
     /// Authored fabrication selections, sorted by stable recipe ID and shared by Undo.
     output_recipes: Arc<Vec<board::output_recipe::Recipe>>,
+    /// Sheet-owned analysis settings and probes. Solver output is transient.
+    simulation_setups: Arc<simulation_setup::Configurations>,
     /// Authored assembly variants of the board, sorted by stable variant ID and shared by Undo.
     assembly_variants: Arc<Vec<board::assembly::variants::Variant>>,
     /// Authored part groups, independent of membership.
@@ -7991,6 +7994,7 @@ impl Session {
                     assembly_profiles: Arc::default(),
                     lifecycle: Arc::default(),
                     output_recipes: Arc::default(),
+                    simulation_setups: Arc::default(),
                     assembly_variants: Arc::default(),
                     part_groups: Arc::default(),
                     part_group_memberships: Arc::default(),

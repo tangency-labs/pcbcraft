@@ -54,6 +54,11 @@ pub const VARIANT_PROJECT_FORMAT: &str = "pcbcraft-project/69";
 pub const MODEL_PROJECT_FORMAT: &str = "pcbcraft-project/70";
 /// The project vocabulary with optional variants/models plus instance-owned simulation source settings.
 pub const SIMULATION_PROJECT_FORMAT: &str = "pcbcraft-project/71";
+/// Adds the optional authored Simulation setup document to the native project.
+pub(super) const SIMULATION_SETUP_PROJECT_FORMAT: &str = "pcbcraft-project/72";
+/// Project-relative file owned by an entry point with authored Simulation settings.
+pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
+const SIMULATION_SETUP_FORMAT: &str = "pcbcraft-project-simulation/1";
 const PRE_INTENT_PROJECT_FORMAT: &str = "pcbcraft-project/63";
 const PRE_RECIPE_PROJECT_FORMAT: &str = "pcbcraft-project/61";
 const PRE_APPEARANCE_PROJECT_FORMAT: &str = "pcbcraft-project/62";
@@ -293,6 +298,7 @@ pub fn document_format(bytes: &[u8]) -> Option<String> {
 pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> bool {
     let has_format = |path: &str, expected: &str| documents.get(path).and_then(|bytes| document_format(bytes)).as_deref() == Some(expected);
     has_format(ENTRY_POINT, project_write_format(snapshot))
+        && (snapshot.simulation_setups.is_empty() || has_format(SIMULATION_SETUP_PATH, SIMULATION_SETUP_FORMAT))
         && snapshot.board_document_path().is_none_or(|path| has_format(&path, snapshot.board_write_format()))
         && snapshot.instances_document_path().is_none_or(|path| has_format(&path, CURRENT_INSTANCES_FORMAT))
         && snapshot.sheets.iter().all(|sheet| {
@@ -307,7 +313,7 @@ pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> b
 }
 
 /// Whether a native project entry point owns the top-level `variants` folder:
-/// `pcbcraft-project/69` always does, and versions 70 and 71 do when they carry a non-null
+/// `pcbcraft-project/69` always does, and versions 70–72 do when they carry a non-null
 /// `assembly_variants` field.
 pub fn project_owns_variants(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -318,8 +324,14 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
     }
     serde_json::from_slice::<Header>(entry).ok().is_some_and(|header| {
         header.format == VARIANT_PROJECT_FORMAT
-            || (matches!(header.format.as_str(), MODEL_PROJECT_FORMAT | SIMULATION_PROJECT_FORMAT) && header.assembly_variants.is_some())
+            || (matches!(header.format.as_str(), MODEL_PROJECT_FORMAT | SIMULATION_PROJECT_FORMAT | SIMULATION_SETUP_PROJECT_FORMAT)
+                && header.assembly_variants.is_some())
     })
+}
+
+/// Whether this entry point claims the Simulation setup member of its folder or archive.
+pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
+    document_format(entry).as_deref() == Some(SIMULATION_SETUP_PROJECT_FORMAT)
 }
 
 /// Whether any placed part in the project pins a 3D model record.
@@ -328,8 +340,10 @@ fn has_pinned_models(project: &Project) -> bool {
 }
 
 /// Select the oldest current envelope that represents all authored data.
-fn project_write_format_for(has_variants: bool, has_pinned_models: bool, has_source_settings: bool) -> &'static str {
-    if has_source_settings {
+fn project_write_format_for(has_variants: bool, has_pinned_models: bool, has_source_settings: bool, has_simulation_setup: bool) -> &'static str {
+    if has_simulation_setup {
+        SIMULATION_SETUP_PROJECT_FORMAT
+    } else if has_source_settings {
         SIMULATION_PROJECT_FORMAT
     } else if has_pinned_models {
         MODEL_PROJECT_FORMAT
@@ -346,6 +360,7 @@ fn project_write_format(project: &Project) -> &'static str {
         !project.assembly_variants().is_empty(),
         has_pinned_models(project),
         project.components.values().any(|part| part.simulation_source.is_some()),
+        !project.simulation_setups.is_empty(),
     )
 }
 
@@ -428,6 +443,20 @@ struct ProjectDocument {
     components: Vec<ComponentRecord<'static>>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SimulationSetupDocument {
+    format: String,
+    sheets: crate::simulation_setup::Configurations,
+}
+
+impl Versioned for SimulationSetupDocument {
+    const NEWEST: &'static str = SIMULATION_SETUP_FORMAT;
+    fn format(&self) -> &str {
+        &self.format
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InstancesDocument {
@@ -472,7 +501,8 @@ impl ProjectDocument {
             | CURRENT_PROJECT_FORMAT
             | VARIANT_PROJECT_FORMAT
             | MODEL_PROJECT_FORMAT
-            | SIMULATION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | SIMULATION_PROJECT_FORMAT
+            | SIMULATION_SETUP_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -700,7 +730,7 @@ struct BoardDocument {
 
 /// Accept only paths owned by this format. Pinned item identities must match their files on decode.
 pub fn is_document_path(path: &str) -> bool {
-    if matches!(path, ENTRY_POINT | "board.json" | LIFECYCLE_PATH)
+    if matches!(path, ENTRY_POINT | "board.json" | LIFECYCLE_PATH | SIMULATION_SETUP_PATH)
         || layout::is_board_path(path)
         || layout::is_instances_path(path)
         || layout::is_variant_path(path)
@@ -784,7 +814,21 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
     // Project/70 is the current vocabulary with pinned 3D model records and optional assembly
     // variants; project/69 requires a nonempty variant registry and forbids pinned model records.
-    let simulation_format = project.format == SIMULATION_PROJECT_FORMAT;
+    let setup_format = project.format == SIMULATION_SETUP_PROJECT_FORMAT;
+    let simulation_format = setup_format || project.format == SIMULATION_PROJECT_FORMAT;
+    let simulation_setups = match (setup_format, documents.contains_key(SIMULATION_SETUP_PATH)) {
+        (true, true) => {
+            let doc: SimulationSetupDocument = parse_versioned(documents, SIMULATION_SETUP_PATH)?;
+            let bytes = std::str::from_utf8(&documents[SIMULATION_SETUP_PATH]).map_err(|error| format!("{SIMULATION_SETUP_PATH}: {error}"))?;
+            super::reject_duplicate_json_keys(bytes).map_err(|error| format!("{SIMULATION_SETUP_PATH}: {error}"))?;
+            if doc.format != SIMULATION_SETUP_FORMAT || doc.sheets.is_empty() || doc.sheets.len() > crate::sheets::MAX_SHEETS {
+                return Err(format!("{SIMULATION_SETUP_PATH}: invalid simulation setup document."));
+            }
+            doc.sheets
+        }
+        (true, false) | (false, true) => return Err(format!("{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT} require each other.")),
+        (false, false) => Default::default(),
+    };
     if !simulation_format && project.components.iter().any(|part| part.simulation_source.is_some()) {
         return Err(format!("{ENTRY_POINT}: simulation source settings require {SIMULATION_PROJECT_FORMAT}."));
     }
@@ -1076,6 +1120,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut sheet_ids = BTreeSet::from([project.id]);
     let mut sheet_names = BTreeSet::new();
     let mut used = BTreeSet::from([ENTRY_POINT.to_owned()]);
+    if setup_format {
+        used.insert(SIMULATION_SETUP_PATH.to_owned());
+    }
     if !lifecycle.is_empty() {
         used.insert(LIFECYCLE_PATH.to_owned());
     }
@@ -1427,6 +1474,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         assembly_profiles: Arc::default(),
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
+        simulation_setups: Arc::default(),
         assembly_variants: Arc::default(),
         part_groups: Arc::default(),
         part_group_memberships: Arc::default(),
@@ -2322,6 +2370,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     project_data.asset_payloads = Arc::new(payloads);
     project_data.lifecycle = Arc::new(lifecycle);
+    project_data.simulation_setups = Arc::new(simulation_setups);
     project_data.layout = storage_layout;
     project_data.prefer_compact_part_groups = compact_part_groups;
     let wires_by_id: BTreeMap<u64, &Wire> = if layouts.iter().any(|(_, _, _, _, generated, _)| !generated.is_empty()) {
@@ -2372,6 +2421,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         })
         .collect::<Result<Vec<_>, String>>()?;
     project_data.sheets = Arc::new(sheets);
+    project_data.validate_simulation_setups().map_err(|error| format!("{SIMULATION_SETUP_PATH}: {error}"))?;
     for (id, records) in pin_functions {
         let part = project_data.components.get(&id).ok_or("Missing alternate pin function owner.")?;
         let choices = crate::pin_functions::read_choices(records, part)?;
@@ -2660,7 +2710,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = SIMULATION_PROJECT_FORMAT;
+    const NEWEST: &'static str = SIMULATION_SETUP_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3176,8 +3226,23 @@ impl DocumentsEncoder {
                     for variant in p.assembly_variants() {
                         self.documents.insert(variant_path(variant.id), variant.encode()?);
                     }
-                    let format =
-                        project_write_format_for(!p.assembly_variants().is_empty(), self.header.has_pinned_models, self.header.has_source_settings);
+                    if !p.simulation_setups.is_empty() {
+                        p.validate_simulation_setups()?;
+                        self.documents.insert(
+                            SIMULATION_SETUP_PATH.into(),
+                            serde_json::to_vec_pretty(&SimulationSetupDocument {
+                                format: SIMULATION_SETUP_FORMAT.into(),
+                                sheets: p.simulation_setups.as_ref().clone(),
+                            })
+                            .map_err(|error| error.to_string())?,
+                        );
+                    }
+                    let format = project_write_format_for(
+                        !p.assembly_variants().is_empty(),
+                        self.header.has_pinned_models,
+                        self.header.has_source_settings,
+                        !p.simulation_setups.is_empty(),
+                    );
                     write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
                     let high_water = p.numeric_id_high_water.ok_or("missing numeric ID watermark")?;

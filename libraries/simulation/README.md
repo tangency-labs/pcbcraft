@@ -8,8 +8,10 @@ Projects can still use simulation sources already placed on their schematics.
 
 The desktop Simulation workspace supports independent voltage and current sources, diodes,
 NPN and PNP transistors, and the resistors and capacitors from Basic components.
-The generic diode and transistor symbols provide starter parameters. For a specific device,
-open a local copy in the Symbol Editor and choose **Library → Simulation model**.
+The generic diode and transistor symbols provide starter parameters. Both transistor
+models set the zero-bias junction capacitances to 8 pF at the base–emitter
+junction (`CJE`) and 4 pF at the base–collector junction (`CJC`). For a specific
+device, open a local copy in the Symbol Editor and choose **Library → Simulation model**.
 Edit, add or remove SPICE parameters, then choose **Apply**. Use **Publish** to
 save the edited symbol as a library revision. Placed symbols retain their pinned revision.
 
@@ -21,8 +23,15 @@ multi-source circuit, connect a **Ground** symbol to the reference node, or name
 the reference net `GND` or `0`. Single-source circuits can use the source’s
 return terminal as the reference. For DC Sweep, select the source to sweep.
 The controls use volts for voltage sources and milliamps for current sources.
+Wire current probes and flow markers follow power symbols and net labels when
+the current in the drawn branch can be determined from the solved terminals.
 With **Exclude from simulation** set on a component, its model is omitted
 while its schematic wires still define their nets.
+
+**Save Project** stores the analysis settings, playback speed and probes for each
+sheet in the project folder or `.pc` archive. Reopen the project and enter
+Simulation to restore them and rerun the analysis. **Open setup** and **Save setup**
+can still import and export a separate `.pcsim` file.
 
 Expression probes accept `V(net)`, `V(positive, negative)`, and `I(reference)`.
 Use `I(reference, pin)` to specify a terminal explicitly, including when the

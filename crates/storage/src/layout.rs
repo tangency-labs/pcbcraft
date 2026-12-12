@@ -2,7 +2,10 @@
 
 use pcbcraft_engine::{
     Project,
-    persistence::{Documents, ENTRY_POINT, MAX_DOCUMENTS, is_document_path, layout, project_board_path, project_layout_root, project_owns_variants},
+    persistence::{
+        Documents, ENTRY_POINT, MAX_DOCUMENTS, SIMULATION_SETUP_PATH, is_document_path, layout, project_board_path, project_layout_root,
+        project_owns_variants,
+    },
 };
 use std::{collections::BTreeSet, fs, io::ErrorKind, path::Path, sync::Arc};
 
@@ -62,6 +65,9 @@ pub fn prepare(snapshot: Arc<Project>, root: Option<&Path>, original: Option<&Do
 /// Recheck a new namespace before staging and immediately before journal publication. Existing
 /// registered storage stays authoritative; foreign folders and instance files cannot become owned.
 pub(super) fn preflight_ownership(root: &Path, before: &Documents, after: &Documents) -> Result<(), String> {
+    if after.contains_key(SIMULATION_SETUP_PATH) && !before.contains_key(SIMULATION_SETUP_PATH) && contains(&names(root)?, SIMULATION_SETUP_PATH) {
+        return Err("The simulation.json path contains unregistered user data. Move that file or use Save As.".into());
+    }
     let owns_variants = |documents: &Documents| documents.get(ENTRY_POINT).is_some_and(|entry| project_owns_variants(entry));
     if owns_variants(after) && !owns_variants(before) {
         let occupied = names(&root.join("variants")).map_err(|error| format!("Cannot save assembly variants: {error}"))?;
