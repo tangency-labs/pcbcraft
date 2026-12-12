@@ -1623,13 +1623,7 @@ mod substitution {
             let mut footprint = crate::board::definition::read_saved(&saved[unselected]).unwrap();
             let mutable = std::sync::Arc::make_mut(&mut footprint);
             mutable.format = crate::board::definition::USER_ARTWORK_FORMAT.into();
-            mutable.assets.push(Asset {
-                id: "drawing".into(),
-                sha256: digest.clone(),
-                media_type: MediaType::Png,
-                storage: Storage::Packaged,
-                path,
-            });
+            mutable.assets.push(Asset { id: "drawing".into(), sha256: digest.clone(), media_type: MediaType::Png, storage: Storage::Packaged, path });
             crate::board::definition::write_saved(&footprint).unwrap()
         };
 
