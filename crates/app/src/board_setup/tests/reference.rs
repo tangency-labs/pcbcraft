@@ -952,7 +952,8 @@ fn named_tied_plane_generation_and_properties_break_tie() {
     input(&mut h, "ui.text", json!({"window":0,"text":"0.5 mm"}));
     input(&mut h, "ui.key", json!({"window":0,"key":"Tab"}));
     named(&mut h, &format!("{REF}:generate:preview"));
-    h.get_by_label("Outline pullback: 0.5 mm · Tied to Board Outline");
+    let pullback_text = units::edit_label(500_000, h.state().preferences.units);
+    h.get_by_label(&format!("Outline pullback: {pullback_text} · Tied to Board Outline"));
     named(&mut h, &format!("{REF}:generate:create"));
     named(&mut h, "button:Cancel");
 

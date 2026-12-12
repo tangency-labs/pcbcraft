@@ -689,13 +689,15 @@ fn tied_plane_with_pullback_tracks_outline_edits_in_same_undo_step_until_broken(
 
     // Direct outline/hole edits and independent moves are refused while tied.
     let custom_points = STOCK.map(|[x_nm, y_nm]| Point { x_nm, y_nm });
-    assert!(refuses(&mut s, SET_ZONE, &json!({"board":board,"expected_revision":s.revision(),"zone":zone_id,"points":custom_points}))
+    let rev = s.revision();
+    assert!(refuses(&mut s, SET_ZONE, &json!({"board":board,"expected_revision":rev,"zone":zone_id,"points":custom_points}))
         .to_string()
         .contains("Break the outline tie"));
+    let rev = s.revision();
     assert!(refuses(
         &mut s,
         MOVE_ITEMS,
-        &json!({"board":board,"expected_revision":s.revision(),"items":{"zones":[zone_id]},"dx_nm":1_000_000,"dy_nm":0})
+        &json!({"board":board,"expected_revision":rev,"items":{"zones":[zone_id]},"dx_nm":1_000_000,"dy_nm":0})
     )
     .to_string()
     .contains("Break the outline tie"));
@@ -770,18 +772,21 @@ fn tied_plane_with_pullback_tracks_outline_edits_in_same_undo_step_until_broken(
     s.apply("edit.undo", &Value::Null).unwrap();
     let outline_layer = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
     let open_pts: Vec<_> = CUTOUT[..3].iter().map(|&[x_nm, y_nm]| Point { x_nm, y_nm }).collect();
-    assert!(refuses(&mut s, ADD_DRAWING, &json!({"board":board,"expected_revision":s.revision(),"layer":outline_layer,"points":open_pts,"closed":false}))
+    let rev = s.revision();
+    assert!(refuses(&mut s, ADD_DRAWING, &json!({"board":board,"expected_revision":rev,"layer":outline_layer,"points":open_pts,"closed":false}))
         .to_string()
         .contains("open paths"));
 
     // 5. Deleting the Board Outline alone refuses while the tied zone exists; deleting both together succeeds.
-    assert!(refuses(&mut s, DELETE_DRAWING, &json!({"board":board,"expected_revision":s.revision(),"drawing":outline_id}))
+    let rev = s.revision();
+    assert!(refuses(&mut s, DELETE_DRAWING, &json!({"board":board,"expected_revision":rev,"drawing":outline_id}))
         .to_string()
         .contains("closed Board Outline"));
+    let rev = s.revision();
     assert!(refuses(
         &mut s,
         DELETE,
-        &json!({"board":board,"expected_revision":s.revision(),"items":{"drawings":[outline_id]}})
+        &json!({"board":board,"expected_revision":rev,"items":{"drawings":[outline_id]}})
     )
     .to_string()
     .contains("closed Board Outline"));
@@ -799,10 +804,11 @@ fn tied_plane_with_pullback_tracks_outline_edits_in_same_undo_step_until_broken(
     let copied = s
         .execute(COPY, &json!({"board":board,"expected_revision":s.revision(),"items":{"drawings":[outline_id]}}))
         .unwrap();
+    let rev = s.revision();
     assert!(refuses(
         &mut s,
         PASTE,
-        &json!({"board":board,"expected_revision":s.revision(),"text":copied["clipboard"]["text"],"x_nm":60_000_000,"y_nm":0})
+        &json!({"board":board,"expected_revision":rev,"text":copied["clipboard"]["text"],"x_nm":60_000_000,"y_nm":0})
     )
     .to_string()
     .contains("multiple separate exteriors"));
@@ -929,7 +935,8 @@ fn pullback_inset_handles_concave_collapsed_edge_and_refusals() {
 
     // Shrinking the outline so the 1 mm pullback collapses a leg refuses atomically.
     let thin = [[0, 0], [1_500_000, 0], [1_500_000, 10_000_000], [0, 10_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
-    let error = refuses(&mut s, SET_DRAWING, &json!({"board":board,"expected_revision":s.revision(),"drawing":outline_id,"points":thin,"closed":true}));
+    let rev = s.revision();
+    let error = refuses(&mut s, SET_DRAWING, &json!({"board":board,"expected_revision":rev,"drawing":outline_id,"points":thin,"closed":true}));
     assert!(error.to_string().contains("Pullback"), "{error}");
 
     // A short 0.5 mm chamfer on a 20x20 mm square collapses under 1 mm pullback -> planar fallback

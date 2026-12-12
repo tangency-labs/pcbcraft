@@ -500,10 +500,9 @@ pub(super) fn inset_exterior_polygon(exterior: &[Point], pullback_nm: i64) -> Re
         return Err("Pullback collapses the Board Outline; choose a smaller pullback.".into());
     }
     let boundaries = eroded.boundaries().map_err(|error| format!("Could not read pulled-back outline: {error}"))?;
-    if boundaries.len() != 1 {
+    let [boundary] = boundaries.as_slice() else {
         return Err("Pullback splits the Board Outline into separate regions; choose a smaller pullback or draw ordinary zones.".into());
-    }
-    let [boundary] = boundaries.as_slice() else { unreachable!() };
+    };
     if !boundary.holes.is_empty() {
         return Err("Pullback produces an outline with interior voids; choose a smaller pullback or draw an ordinary zone.".into());
     }

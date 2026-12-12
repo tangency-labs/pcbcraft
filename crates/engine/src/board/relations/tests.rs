@@ -2024,6 +2024,9 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert_eq!(options.remove("min_unconnected_island_area_nm2"), Some(limit), "{name}");
                 let layers = json!({"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":crate::non_nil_uuid_schema()});
                 assert_eq!(props.remove("layers"), Some(layers), "{name}");
+                if name == board::zones::SET_ZONE {
+                    assert_eq!(props.remove("outline_tie"), Some(board::zones::outline_tie_schema()), "{name}");
+                }
                 let params = now["params"].as_object_mut().unwrap();
                 if name == board::zones::ADD_ZONE {
                     assert_eq!(params.remove("oneOf"), Some(json!([{"required":["layer"]}, {"required":["layers"]}])));
@@ -2032,7 +2035,6 @@ fn a_eco_compat_exact_base_command_contracts() {
                     *required = vec![json!("expected_revision"), json!("layer"), json!("points")];
                 } else {
                     assert_eq!(params.remove("not"), Some(json!({"required":["layer","layers"]})));
-                    assert_eq!(props.remove("outline_tie"), Some(board::zones::outline_tie_schema()), "{name}");
                 }
             }
             _ => {}
