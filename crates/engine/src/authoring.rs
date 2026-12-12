@@ -261,6 +261,16 @@ impl Primitive {
     }
 }
 
+/// Identity and metadata of a generated footprint draft; see [`Item::generated_footprint`].
+pub(crate) struct GeneratedIdentity<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    /// Editable source summary recording how the geometry was produced.
+    pub source: String,
+    pub reference_prefix: &'a str,
+    pub default_value: &'a str,
+}
+
 /// An original item or explicit fork. Descriptive provenance never grants source write permission.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -729,6 +739,27 @@ impl Item {
         }
         item.allocation.object = item.objects.keys().next_back().copied().unwrap_or(0);
         item.validate()?;
+        Ok(item)
+    }
+
+    /// Build an original footprint draft from generated primitives, numbered 1, 2, … in the
+    /// given order, in the smallest footprint format that stores them.
+    ///
+    /// The draft takes the explicit `id` and `name`; nothing is derived from the display name.
+    /// Errors come from the native footprint validation, such as an invalid ID or name, a
+    /// reference prefix over four bytes, or geometry outside the footprint limits.
+    pub(crate) fn generated_footprint(identity: GeneratedIdentity<'_>, primitives: Vec<Primitive>) -> Result<Self, String> {
+        let mut item = Self::new(Kind::Footprint)?;
+        item.id = identity.id.into();
+        item.name = identity.name.into();
+        item.source = identity.source;
+        item.reference_prefix = identity.reference_prefix.into();
+        item.default_value = identity.default_value.into();
+        item.objects = (1..).zip(primitives).collect();
+        item.allocation.object = item.objects.keys().next_back().copied().unwrap_or(0);
+        item.format = item.footprint_format().into();
+        item.validate()?;
+        item.footprint()?;
         Ok(item)
     }
 

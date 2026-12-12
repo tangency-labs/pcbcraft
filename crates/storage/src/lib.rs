@@ -22,6 +22,8 @@ pub mod recovery;
 pub use folder::{load, load_with_upgrade, save, trash_archived_folder};
 #[cfg(test)]
 mod model_format_tests;
+#[cfg(test)]
+mod model_storage_tests;
 mod trash;
 
 /// Return the plain `C:\…` spelling of a Windows `\\?\C:\…` path when Windows reads that spelling
