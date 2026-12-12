@@ -268,8 +268,8 @@ assets/<sha256>.step                             # Embed only
   and names each such model with its reason. Keeping one linked is a `link` choice
   for it in the same edit; with an Embed default that choice is saved. An edit that
   places a part is not refused for its model, since a model never blocks electrical
-  editing: a new model that cannot be embedded gets that saved `link` choice, or
-  stays Embed without bytes when the project already keeps the most choices.
+  editing: a new model that cannot be embedded stays Embed without bytes, and the
+  edit warns with the model and the reason in the editor and in the MCP reply.
 - **Asset path.** A project model asset is `assets/<sha256>.step`. Existing
   project assets without an extension keep their paths.
 - **Integrity.** Bytes whose SHA-256 or size differ from the record are rejected,

@@ -239,7 +239,7 @@ impl FootprintRevisionJob {
                 .ok_or_else(|| CommandError::NotFound("The reviewed part instance is no longer present.".into()))?
                 .part = Some(selection);
             // A revision can pin another model; embed it from the captured catalog, as edits do.
-            crate::part_instances::model_storage::embed_new_pins(Some(project), &mut candidate, &self.catalog)?;
+            crate::part_instances::model_storage::embed_new_pins(Some(project), &mut candidate, &self.catalog);
         }
         Arc::make_mut(&mut candidate.board).replace_reviewed_footprint(assignment, update.candidate).map_err(CommandError::InvalidParams)?;
         if let Some(baseline) = &candidate.board.baseline {

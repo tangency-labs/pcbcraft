@@ -6102,6 +6102,12 @@ pub struct Session {
     /// Wire lineage of the latest committed `schematic.draw_wire`, taken by its reply within
     /// the same command; never part of a document or history snapshot.
     wire_lineage: Option<wire::Lineage>,
+    /// Why the latest prepared edit could not embed each model it newly pins in Embed, taken
+    /// when an edit publishes; never part of a document or history snapshot.
+    model_refusals: std::sync::Mutex<Vec<(library::parts::Reference, String)>>,
+    /// The revision an edit published and its warnings for models it newly pins in Embed
+    /// without their bytes; never part of a document or history snapshot.
+    model_notices: (u64, Vec<Value>),
 }
 
 impl Default for Session {
@@ -6130,6 +6136,8 @@ impl Default for Session {
             relocated_net_anchors: BTreeMap::new(),
             observer: None,
             wire_lineage: None,
+            model_refusals: std::sync::Mutex::new(Vec::new()),
+            model_notices: (0, Vec::new()),
         }
     }
 }
@@ -6199,6 +6207,12 @@ impl Session {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Warnings from the edit that published the current revision: one for each model it newly
+    /// pins in Embed whose bytes it could not embed, with the reason. Empty after any later change.
+    pub fn model_notices(&self) -> &[Value] {
+        if self.model_notices.0 == self.revision { &self.model_notices.1 } else { &[] }
     }
 
     /// Unload the current project, retiring its history and revision-bound work while retaining
@@ -9089,7 +9103,7 @@ impl Session {
             allow_unchanged_arcs,
             reconcile,
         )?;
-        self.embed_new_model_pins(&mut project)?;
+        self.embed_new_model_pins(&mut project);
         let previous = self.project.as_deref().filter(|p| p.same_document(&project));
         let outer = self.relation_stage == RelationStage::Outer;
         let had_relations = previous.is_some_and(|p| p.board.relations.is_some());
@@ -9297,6 +9311,13 @@ impl Session {
             self.setup_preview = setup_preview;
             return Err(error);
         }
+        let refused = std::mem::take(&mut *self.model_refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let previous = match self.undo.last() {
+            Some(HistoryEntry::Project(previous)) => previous.as_deref(),
+            _ => None,
+        };
+        let notices = part_instances::model_storage::notices(previous, self.project.as_deref(), &refused);
+        self.model_notices = (self.revision, notices);
         if self.undo.len() > MAX_HISTORY {
             self.undo.remove(0);
         }

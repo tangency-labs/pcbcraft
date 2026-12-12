@@ -202,13 +202,7 @@ impl Session {
         payloads.retain(|path, _| !assets::is_model_asset_path(path));
         let mut refused = Vec::new();
         for (reference, record) in pinned.iter().filter(|(reference, _)| storage.mode(reference) == ModelMode::Embed) {
-            let result = match record.redistribution {
-                Redistribution::Allowed => model_bytes(&self.libraries, &[&payloads, &project.asset_payloads], record)
-                    .and_then(|bytes| assets::insert_model(&mut payloads, &record.geometry.sha256, bytes)),
-                Redistribution::NotAllowed => Err("redistribution: not_allowed".into()),
-                Redistribution::Unknown => Err("redistribution: unknown".into()),
-            };
-            if let Err(reason) = result {
+            if let Err(reason) = embed(&self.libraries, &project.asset_payloads, &mut payloads, record) {
                 refused.push(format!("{} ({reason})", label(reference)));
             }
         }
@@ -227,10 +221,11 @@ impl Session {
         self.change(candidate)
     }
 
-    /// Apply the model storage to the models this edit newly pins, as [`embed_new_pins`] does,
-    /// with the installed libraries.
-    pub(crate) fn embed_new_model_pins(&self, project: &mut Project) -> Result<(), CommandError> {
-        embed_new_pins(self.project.as_deref(), project, &self.libraries)
+    /// Embed the models this edit newly pins, as [`embed_new_pins`] does, with the installed
+    /// libraries, and keep why any could not be embedded for the edit's warnings.
+    pub(crate) fn embed_new_model_pins(&self, project: &mut Project) {
+        let refused = embed_new_pins(self.project.as_deref(), project, &self.libraries);
+        *self.model_refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = refused;
     }
 }
 
@@ -243,54 +238,86 @@ fn model_bytes(catalog: &Catalog, known: &[&assets::Payloads], record: &ModelRec
     }
 }
 
-/// Keep the setting true when an edit of `previous` pins a new model. Each model the edit newly
-/// pins whose mode is Embed gets its exact bytes from `catalog` in the same edit; one that cannot
-/// be embedded (its record forbids it, no library holds its bytes, or the total is reached) gets
-/// an explicit Link choice, so a saved Embed travels with its bytes unless the project already
-/// keeps [`MAX_MODEL_CHOICES`] choices; then it stays Embed without bytes. Models pinned before
-/// keep their choices. Bytes no pinned Embed model uses are dropped first, so they never count
-/// against the total. Opening another project, edits that leave the parts unchanged and
+/// Put the record's exact bytes in `payloads` unless they are there already, taking them from
+/// `known` or else from `catalog`. The error says why the record cannot be embedded.
+fn embed(catalog: &Catalog, known: &assets::Payloads, payloads: &mut assets::Payloads, record: &ModelRecord) -> Result<(), String> {
+    match record.redistribution {
+        Redistribution::NotAllowed => Err("redistribution: not_allowed".into()),
+        Redistribution::Unknown => Err("redistribution: unknown".into()),
+        Redistribution::Allowed if held(payloads, record).is_some() => Ok(()),
+        Redistribution::Allowed => {
+            let bytes = model_bytes(catalog, &[known], record)?;
+            assets::insert_model(payloads, &record.geometry.sha256, bytes)
+        }
+    }
+}
+
+/// Embed the models an edit of `previous` newly pins in Embed, each with its exact bytes from
+/// `catalog` in the same edit. A model that cannot be embedded (its record forbids it, no library
+/// holds its bytes, or a size limit is reached) keeps its Embed setting without bytes, and the
+/// edit is not refused for it: the reason is returned for the edit's warnings. Models pinned
+/// before are left alone. Bytes that no allowed Embed record uses are dropped first, so they never
+/// count against the total. Opening another project, edits that leave the parts unchanged and
 /// all-Link projects cost nothing.
-pub(crate) fn embed_new_pins(previous: Option<&Project>, project: &mut Project, catalog: &Catalog) -> Result<(), CommandError> {
-    let Some(previous) = previous.filter(|previous| previous.same_document(project)) else { return Ok(()) };
+pub(crate) fn embed_new_pins(previous: Option<&Project>, project: &mut Project, catalog: &Catalog) -> Vec<(Reference, String)> {
+    let Some(previous) = previous.filter(|previous| previous.same_document(project)) else { return Vec::new() };
     if Arc::ptr_eq(&previous.components, &project.components) || !project.model_storage.has_embed() {
-        return Ok(());
+        return Vec::new();
     }
     let before = previous.pinned_models();
     let pinned = project.pinned_models();
-    let mut storage = (*project.model_storage).clone();
-    let used: BTreeSet<String> = pinned
-        .iter()
-        .filter(|(reference, _)| storage.mode(reference) == ModelMode::Embed)
-        .map(|(_, record)| assets::model_asset_path(&record.geometry.sha256))
-        .collect();
-    let mut payloads = (*project.asset_payloads).clone();
-    payloads.retain(|path, _| !assets::is_model_asset_path(path) || used.contains(path));
-    for (reference, record) in pinned.into_iter().filter(|(reference, _)| !before.contains_key(reference)) {
-        if storage.mode(&reference) != ModelMode::Embed {
-            continue;
+    let storage = project.model_storage.clone();
+    let known = project.asset_payloads.clone();
+    // Bytes stay only for an allowed Embed record of their size, as an open verifies them.
+    let used = embedded_assets(&storage, pinned.values());
+    let mut payloads = (*known).clone();
+    payloads.retain(|path, bytes| !assets::is_model_asset_path(path) || used.contains(&(path.clone(), bytes.len())));
+    let mut refused = Vec::new();
+    for (reference, record) in pinned.iter().filter(|(reference, _)| !before.contains_key(*reference) && storage.mode(reference) == ModelMode::Embed)
+    {
+        if let Err(reason) = embed(catalog, &known, &mut payloads, record) {
+            refused.push((reference.clone(), reason));
         }
-        // The record's own permission decides; bytes shared with another record never do.
-        let embedded = record.redistribution == Redistribution::Allowed
-            && (held(&payloads, &record).is_some()
-                || model_bytes(catalog, &[&payloads], &record)
-                    .and_then(|bytes| assets::insert_model(&mut payloads, &record.geometry.sha256, bytes))
-                    .is_ok());
-        // At the choice limit the model stays Embed without bytes, as after an open: a model never
-        // refuses an electrical edit.
-        if !embedded && (storage.models.contains_key(&reference) || storage.models.len() < MAX_MODEL_CHOICES) {
-            storage.models.insert(reference, ModelMode::Link);
-        }
-    }
-    let default = storage.default;
-    storage.models.retain(|_, mode| *mode != default);
-    if storage != *project.model_storage {
-        project.model_storage = Arc::new(storage);
     }
     if !payloads.keys().eq(project.asset_payloads.keys()) {
         project.asset_payloads = Arc::new(payloads);
     }
-    Ok(())
+    refused
+}
+
+/// The warnings of an edit from `previous` to `project`: one for each model the edit newly pins
+/// in Embed whose bytes the project does not carry for it, with the reason `refused` gives, else
+/// the record's own.
+pub(crate) fn notices(previous: Option<&Project>, project: Option<&Project>, refused: &[(Reference, String)]) -> Vec<Value> {
+    let (Some(previous), Some(project)) = (previous, project) else { return Vec::new() };
+    if !previous.same_document(project) || Arc::ptr_eq(&previous.components, &project.components) || !project.model_storage.has_embed() {
+        return Vec::new();
+    }
+    let before = previous.pinned_models();
+    project
+        .pinned_models()
+        .into_iter()
+        .filter(|(reference, record)| {
+            !before.contains_key(reference)
+                && project.model_storage.mode(reference) == ModelMode::Embed
+                && (record.redistribution != Redistribution::Allowed || held(&project.asset_payloads, record).is_none())
+        })
+        .map(|(reference, record)| {
+            let reason = refused.iter().find(|(model, _)| *model == reference).map_or_else(
+                || match record.redistribution {
+                    Redistribution::NotAllowed => "redistribution: not_allowed".to_owned(),
+                    Redistribution::Unknown => "redistribution: unknown".to_owned(),
+                    Redistribution::Allowed => "bytes are unavailable".to_owned(),
+                },
+                |(_, reason)| reason.clone(),
+            );
+            let message = format!(
+                "{} stays in Embed without its bytes ({reason}). Choose link for it, or make its bytes available and set embed again.",
+                label(&reference)
+            );
+            serde_json::json!({"code": "model_not_embedded", "model": reference, "reason": reason, "message": message})
+        })
+        .collect()
 }
 
 /// The record's exact bytes when `payloads` holds them at its asset path with its size.

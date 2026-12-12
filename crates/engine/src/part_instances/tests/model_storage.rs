@@ -279,24 +279,30 @@ fn a_model_pinned_under_an_embed_default_is_embedded() {
 }
 
 /// A model pinned under an Embed default that cannot be embedded (its record forbids it, or no
-/// library holds its bytes) gets an explicit Link choice, so the saved setting never claims the
-/// model travels with the project.
+/// library holds its bytes) keeps its Embed setting without bytes. The placement is not refused:
+/// it reports the model and the reason, and the next change no longer does.
 #[test]
-fn a_model_pinned_under_an_embed_default_that_cannot_be_embedded_is_linked_by_choice() {
-    for (redistribution, held) in [("not_allowed", library(&[BODY, TALL])), ("allowed", library(&[BODY]))] {
+fn a_model_pinned_under_an_embed_default_that_cannot_be_embedded_is_reported() {
+    for (redistribution, held, reason) in
+        [("not_allowed", library(&[BODY, TALL]), "redistribution: not_allowed"), ("allowed", library(&[BODY]), "bytes are unavailable")]
+    {
         let models: &[(&str, &[u8], &str)] = &[("resistor-body", BODY, "allowed"), ("resistor-tall", TALL, redistribution)];
         let mut session = unplaced(models, held, Arc::default());
         place(&mut session, models, 0);
         try_set(&mut session, json!({"default":"embed"})).unwrap();
         place(&mut session, models, 1);
-        assert_eq!(
-            session.inspect()["project"]["model_storage"],
-            json!({"default":"embed","models":[{"library":"parts-demo","id":"resistor-tall","revision":1,"mode":"link"}]}),
-            "{redistribution}"
-        );
+        assert_eq!(session.inspect()["project"]["model_storage"], json!({"default":"embed"}), "{redistribution}");
+        let notices = session.model_notices();
+        assert_eq!(notices.len(), 1, "{redistribution}");
+        assert_eq!(notices[0]["code"], "model_not_embedded");
+        assert_eq!(notices[0]["model"], json!({"library":"parts-demo","id":"resistor-tall","revision":1}));
+        assert!(notices[0]["reason"].as_str().unwrap().starts_with(reason), "{}", notices[0]);
         let native = encode_documents(session.snapshot().unwrap()).unwrap();
         assert!(!native.contains_key(&asset(TALL)));
         assert_eq!(encode_documents(decode_documents(&native).unwrap()).unwrap(), native);
+        let symbol = session.snapshot().unwrap().sheets[0].symbols[0].id();
+        apply(&mut session, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R99"}));
+        assert!(session.model_notices().is_empty(), "a later edit repeated the warning");
     }
 }
 
@@ -475,19 +481,18 @@ fn bytes_no_part_uses_are_dropped_before_a_new_model_is_embedded() {
     assert_eq!(snapshot.asset_payload(&asset(BODY)), Some(BODY));
 }
 
-/// A restricted model that shares its bytes with an embedded one is still linked by choice: the
-/// shared bytes never stand in for the record's own permission.
+/// A restricted model that shares its bytes with an embedded one is still reported: the shared
+/// bytes never stand in for the record's own permission.
 #[test]
-fn a_restricted_model_sharing_embedded_bytes_is_linked_by_choice() {
+fn a_restricted_model_sharing_embedded_bytes_is_reported() {
     let models: &[(&str, &[u8], &str)] = &[("resistor-body", BODY, "allowed"), ("resistor-copy", BODY, "not_allowed")];
     let mut session = unplaced(models, library(&[BODY]), Arc::default());
     place(&mut session, models, 0);
     try_set(&mut session, json!({"default":"embed"})).unwrap();
     place(&mut session, models, 1);
-    assert_eq!(
-        session.inspect()["project"]["model_storage"],
-        json!({"default":"embed","models":[{"library":"parts-demo","id":"resistor-copy","revision":1,"mode":"link"}]})
-    );
+    assert_eq!(session.inspect()["project"]["model_storage"], json!({"default":"embed"}));
+    let reported: Vec<_> = session.model_notices().iter().map(|notice| (notice["model"]["id"].clone(), notice["reason"].clone())).collect();
+    assert_eq!(reported, [(json!("resistor-copy"), json!("redistribution: not_allowed"))]);
 }
 
 /// A placement is never refused for its model, even when the project already keeps the most
@@ -511,4 +516,22 @@ fn a_placement_at_the_choice_limit_is_not_refused_for_its_model() {
     let storage = &session.inspect()["project"]["model_storage"];
     assert_eq!(storage["models"].as_array().unwrap().len(), crate::part_instances::model_storage::MAX_MODEL_CHOICES);
     assert!(storage["models"].as_array().unwrap().iter().all(|choice| choice["library"] == "stale"));
+}
+
+/// Bytes that only a restricted model in Embed uses are dropped before a new model is embedded,
+/// so they never count against the total.
+#[test]
+fn bytes_only_a_restricted_model_uses_are_dropped() {
+    let models: &[(&str, &[u8], &str)] =
+        &[("resistor-body", BODY, "allowed"), ("resistor-copy", BODY, "not_allowed"), ("resistor-tall", TALL, "allowed")];
+    let mut session = unplaced(models, library(&[BODY, TALL]), Arc::default());
+    place(&mut session, models, 0);
+    try_set(&mut session, json!({"default":"embed"})).unwrap();
+    place(&mut session, models, 1);
+    let symbol = session.snapshot().unwrap().sheets[0].symbols.iter().min_by_key(|symbol| symbol.position.x_nm).unwrap().id();
+    apply(&mut session, crate::DELETE_SYMBOL, json!({"symbol":symbol}));
+    place(&mut session, models, 2);
+    let snapshot = session.snapshot().unwrap();
+    assert_eq!(snapshot.asset_payload(&asset(BODY)), None, "bytes only a restricted model uses were kept");
+    assert_eq!(snapshot.asset_payload(&asset(TALL)), Some(TALL));
 }

@@ -537,39 +537,15 @@ impl Backend for Headless {
         self.call("engine.commands", json!({})).map(|commands| (commands, api_metadata(self.api_version)))
     }
 
+    /// Execute as [`Headless::execute_unwarned`] does; an edit adds its warnings about models it
+    /// newly pins in Embed without their bytes.
     fn execute(&mut self, request: Value) -> Result<(Value, Vec<Value>), Failure> {
-        if !self.timing_enabled {
-            let result = match self.try_file_command(&request) {
-                Some(result) => result?,
-                None => serve_session(&mut self.session, "engine.execute", &request, self.api_version)?,
-            };
-            return Ok((result, execute_warnings(&request, self.deprecations)));
+        let revision = self.session.revision();
+        let (result, mut warnings) = self.execute_unwarned(request)?;
+        if self.session.revision() != revision {
+            warnings.extend_from_slice(self.session.model_notices());
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.last_timing = None;
-            let mut details = PhaseDetails::default();
-            let result = self.call_timed("engine.execute", &request, &mut details);
-            let output = match result {
-                Ok(value) => {
-                    let warnings_start = Instant::now();
-                    let warnings = execute_warnings(&request, self.deprecations);
-                    details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(warnings_start));
-                    Ok((value, warnings))
-                }
-                Err(error) => Err(error),
-            };
-            self.last_timing = Some(details);
-            output
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let result = match self.try_file_command(&request) {
-                Some(result) => result?,
-                None => serve_session(&mut self.session, "engine.execute", &request, self.api_version)?,
-            };
-            Ok((result, execute_warnings(&request, self.deprecations)))
-        }
+        Ok((result, warnings))
     }
 
     /// Enable or disable per-phase timing on this headless backend.
@@ -973,5 +949,43 @@ fn cross_probe(session: &Session, params: &Value) -> Result<Value, Failure> {
             Ok(json!({"terminal": project.terminal_for_pad(pad).map(Terminal::inspect)}))
         }
         _ => Err(invalid("provide either a terminal or a pad")),
+    }
+}
+
+impl Headless {
+    /// Execute a command with only its deprecation warnings.
+    fn execute_unwarned(&mut self, request: Value) -> Result<(Value, Vec<Value>), Failure> {
+        if !self.timing_enabled {
+            let result = match self.try_file_command(&request) {
+                Some(result) => result?,
+                None => serve_session(&mut self.session, "engine.execute", &request, self.api_version)?,
+            };
+            return Ok((result, execute_warnings(&request, self.deprecations)));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.last_timing = None;
+            let mut details = PhaseDetails::default();
+            let result = self.call_timed("engine.execute", &request, &mut details);
+            let output = match result {
+                Ok(value) => {
+                    let warnings_start = Instant::now();
+                    let warnings = execute_warnings(&request, self.deprecations);
+                    details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(warnings_start));
+                    Ok((value, warnings))
+                }
+                Err(error) => Err(error),
+            };
+            self.last_timing = Some(details);
+            output
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let result = match self.try_file_command(&request) {
+                Some(result) => result?,
+                None => serve_session(&mut self.session, "engine.execute", &request, self.api_version)?,
+            };
+            Ok((result, execute_warnings(&request, self.deprecations)))
+        }
     }
 }

@@ -374,10 +374,11 @@ offline with them. The project default and a mode for single models are saved in
   not change, so returning to Link gives the bytes the project had before Embed.
 - **New parts.** An edit that pins a new model whose mode is Embed embeds its bytes
   in the same edit. When that model cannot be embedded, the edit is not refused,
-  because a model never blocks electrical editing: it saves an explicit `link`
-  choice for the model instead, which `project.set_model_storage` can change later.
-  When the project already keeps 4096 model choices, the model keeps its Embed
-  setting without bytes instead, as after an open.
+  because a model never blocks electrical editing. The model keeps its Embed
+  setting without bytes, and the edit reports it: the MCP reply has a
+  `model_not_embedded` warning that names the model and the reason, with or
+  without inspection, and the editor shows the same message. A `link` choice, or
+  `project.set_model_storage` with Embed after the bytes are available, resolves it.
 - **Opening.** A model asset is used only when an embedded record verifies it.
   An asset that is empty, whose bytes differ from its name, or that no embedded
   record uses, never blocks the open and is left out of the next save. Its model

@@ -240,9 +240,16 @@ pub(super) struct Request {
     generation: u64,
     authority: Arc<RequestAuthority>,
     timing: Option<Arc<Mutex<LiveRequestTiming>>>,
+    /// Warnings the editor adds to a successful answer.
+    warnings: Vec<Value>,
 }
 
 impl Request {
+    /// Add `warnings` to the successful answer.
+    pub(super) fn warn(&mut self, warnings: &[Value]) {
+        self.warnings.extend_from_slice(warnings);
+    }
+
     /// Update the request's live timing state when opt-in timing is active.
     fn with_timing(&self, update: impl FnOnce(&mut LiveRequestTiming)) {
         if let Some(timing) = &self.timing {
@@ -316,11 +323,12 @@ impl Request {
 
     /// Send the editor's answer. A failure keeps its message in `error` and adds its stable
     /// `code` and `details`. A peer that has already given up is ignored.
-    pub(super) fn answer(self, result: Result<Value, Failure>) {
+    pub(super) fn answer(mut self, result: Result<Value, Failure>) {
+        let warnings = std::mem::take(&mut self.warnings);
         let response = if self.timing.is_some() {
             let started = Instant::now();
             let response = match result {
-                Ok(result) => success_reply(&self.body, result),
+                Ok(result) => with_warnings(success_reply(&self.body, result), warnings),
                 Err(failure) => failed_reply(&failure),
             };
             self.with_timing(|timing| {
@@ -329,7 +337,7 @@ impl Request {
             response
         } else {
             match result {
-                Ok(result) => success_reply(&self.body, result),
+                Ok(result) => with_warnings(success_reply(&self.body, result), warnings),
                 Err(failure) => failed_reply(&failure),
             }
         };
@@ -345,7 +353,10 @@ impl Request {
     /// A request as an authenticated peer sends it, with the receiver its answer goes to.
     pub(super) fn local(body: Value, deadline: Instant, generation: u64) -> (Self, Receiver<Value>) {
         let (reply, response) = mpsc::sync_channel(1);
-        (Request { body, deadline, reply, generation, authority: Arc::new(RequestAuthority::default()), timing: None }, response)
+        (
+            Request { body, deadline, reply, generation, authority: Arc::new(RequestAuthority::default()), timing: None, warnings: Vec::new() },
+            response,
+        )
     }
 }
 
@@ -928,6 +939,17 @@ fn obsolete(valid: bool, message: &str, revision: u64) -> Failure {
     } else {
         Failure::new(ErrorCode::Cancelled, message)
     }
+}
+
+/// Add the editor's `warnings` to a successful reply, after any it already has.
+fn with_warnings(mut reply: Value, warnings: Vec<Value>) -> Value {
+    if !warnings.is_empty() {
+        match reply["warnings"].as_array_mut() {
+            Some(list) => list.extend(warnings),
+            None => reply["warnings"] = Value::Array(warnings),
+        }
+    }
+    reply
 }
 
 impl PcbApp {
@@ -2168,6 +2190,7 @@ fn serve_peer(
         generation: authenticated_generation,
         authority: authority.clone(),
         timing: request_timing.clone(),
+        warnings: Vec::new(),
     }) {
         drop(rejected);
         authority.finish_setup_upload();
@@ -2324,6 +2347,7 @@ mod tests {
                 generation: 0,
                 authority,
                 timing: None,
+                warnings: Vec::new(),
             };
             let result = request.dispatch(app, &ctx);
             request.answer(result);
@@ -2495,6 +2519,7 @@ impl PcbApp {
             generation: live.current(),
             authority: authority.clone(),
             timing: None,
+            warnings: Vec::new(),
         };
         self.run_live_request(ctx, request);
         (replies, move || authority.cancel())
@@ -2523,6 +2548,7 @@ mod checker_tests {
                     generation: app.live_control.as_ref().unwrap().current(),
                     authority: Arc::new(RequestAuthority::default()),
                     timing: None,
+                    warnings: Vec::new(),
                 },
                 receive,
             )
@@ -2600,6 +2626,7 @@ mod copper_tests {
                 generation: app.live_control.as_ref().unwrap().current(),
                 authority: authority.clone(),
                 timing: None,
+                warnings: Vec::new(),
             },
             receive,
             authority,
@@ -4213,6 +4240,7 @@ mod package_completion_tests {
                 generation: app.live_control.as_ref().unwrap().current(),
                 authority: authority.clone(),
                 timing: None,
+                warnings: Vec::new(),
             },
             receive,
             authority,
