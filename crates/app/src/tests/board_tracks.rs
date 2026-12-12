@@ -9102,19 +9102,15 @@ fn circular_guide_canvas_routes_around_hole_and_undoes_once() {
     assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
 }
 
-/// Optional review captures use the real test renderer in both themes; ordinary regression
-/// runs do not render or write files. Output is explicitly selected by the developer.
+/// Optional review captures are selected by the developer; ordinary regression runs do not render
+/// or write files. Rendering needs egui_kittest's wgpu test renderer, which does not build against
+/// the workspace's patched egui-wgpu, so asking for a capture fails plainly instead.
 #[cfg(feature = "performance-harness")]
-fn capture_circular_guide(h: &mut Harness<'_, PcbApp>, stage: &str) {
-    let Some(directory) = std::env::var_os("PCBCRAFT_GUIDE_CAPTURE_DIR") else { return };
-    let original_theme = h.state().preferences.theme;
-    for (theme, name) in [(crate::ThemeChoice::Dark, "dark"), (crate::ThemeChoice::Light, "light")] {
-        h.state_mut().preferences.theme = theme;
-        h.run_steps(2);
-        h.render().unwrap().save(std::path::Path::new(&directory).join(format!("guided-{stage}-{name}.png"))).unwrap();
-    }
-    h.state_mut().preferences.theme = original_theme;
-    h.run_steps(2);
+fn capture_circular_guide(_h: &mut Harness<'_, PcbApp>, stage: &str) {
+    assert!(
+        std::env::var_os("PCBCRAFT_GUIDE_CAPTURE_DIR").is_none(),
+        "guide capture {stage} needs egui_kittest's wgpu renderer, which this workspace does not build"
+    );
 }
 
 /// One real canvas project exercises both the circular perimeter and the internal hole.
