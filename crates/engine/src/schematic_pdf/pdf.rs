@@ -25,6 +25,7 @@ struct Link {
 
 struct Glyph {
     unicode: char,
+    visible: bool,
     width: f64,
     bounds: [f64; 4],
     program: String,
@@ -183,7 +184,7 @@ impl Page {
             }
         }
         let code = self.glyphs.len();
-        self.glyphs.push(Glyph { unicode: c, width, bounds, program });
+        self.glyphs.push(Glyph { unicode: c, visible, width, bounds, program });
         self.codes.insert((c, visible), code);
         Ok(code)
     }
@@ -206,7 +207,7 @@ pub(crate) struct Document {
     objects: Objects,
     pages: Vec<usize>,
     links: Vec<(usize, Vec<Link>)>,
-    regular_fonts: BTreeMap<Vec<char>, usize>,
+    regular_fonts: BTreeMap<Vec<(char, bool)>, usize>,
 }
 
 impl Document {
@@ -239,10 +240,9 @@ impl Document {
         }
     }
 
-    /// The regular bundled face is fixed. Sharing requires identical scalar order so both
-    /// the drawing program and the ToUnicode map agree with every page's one-byte codes.
+    /// Share a subset only when its scalars and visible or blank glyph forms match in order.
     fn regular_font(&mut self, glyphs: &[Glyph]) -> usize {
-        let codes: Vec<_> = glyphs.iter().map(|glyph| glyph.unicode).collect();
+        let codes: Vec<_> = glyphs.iter().map(|glyph| (glyph.unicode, glyph.visible)).collect();
         if let Some(&font) = self.regular_fonts.get(&codes) {
             return font;
         }

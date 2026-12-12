@@ -368,13 +368,9 @@ fn draw_symbol(sheet: &Project, page: &mut Drawing, symbol: &SymbolPlacement) ->
     for (i, (id, name, value)) in
         fields.into_iter().chain(part.metadata.fields.iter().map(|(id, f)| (id.as_str(), f.name.as_str(), f.value.as_str()))).enumerate()
     {
-        let resolved = sheet.resolve_symbol_text(symbol, value);
-        let value = resolved.text.as_str();
         let default = Layout { visible: i < 2, ..Layout::default() };
         let layout = symbol.field_layout.get(id).unwrap_or(&default);
-        if !layout.visible || value.is_empty() {
-            continue;
-        }
+        let Some(shown) = crate::schematic::fields::shown_text(Some(sheet), symbol, layout, name, value) else { continue };
         let (anchor, align) = match layout.offset {
             Some(offset) => (posed(symbol, offset), layout.align),
             // As on the canvas, a quarter-turned body keeps Reference and Value beside it,
@@ -394,7 +390,6 @@ fn draw_symbol(sheet: &Project, page: &mut Drawing, symbol: &SymbolPlacement) ->
                 layout.align,
             ),
         };
-        let shown = if layout.show_name { format!("{name}: {value}") } else { value.to_owned() };
         page.text(anchor, layout.height_nm, layout.rotation, align, &shown)?;
     }
     for (terminal, at) in symbol.terminals().into_iter().zip(symbol.pins()) {

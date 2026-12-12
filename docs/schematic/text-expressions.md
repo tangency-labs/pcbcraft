@@ -40,7 +40,8 @@ keeping their authored expression for editing and save/reopen. Formatting stays
 part of the electrical name: `~{RESET}` and `RESET` remain distinct. A variable
 that cannot resolve to a valid nonempty scalar name keeps its authored identity.
 Bus vector and group syntax retains its existing importer restrictions. Projects with
-variable-based scalar electrical names save with `pcbcraft-project/73`; older readers
+scalar electrical names containing the reserved `${` prefix save with
+`pcbcraft-project/73`. Older readers
 refuse that envelope instead of silently producing literal-name connectivity. The
 original files stay untouched on open. Saving an earlier native file containing this
 reserved syntax upgrades its envelope; ordinary labels keep the previous write format.

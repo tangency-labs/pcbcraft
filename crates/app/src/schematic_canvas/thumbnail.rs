@@ -10,9 +10,7 @@ const MAX_POINTS: usize = 100_000;
 #[derive(Debug)]
 struct Symbol {
     placement: SymbolPlacement,
-    reference: String,
-    value: String,
-    metadata: pcbcraft_engine::schematic::fields::Metadata,
+    fields: Vec<pcbcraft_engine::schematic::fields::Drawn>,
 }
 
 /// Disposable geometry from a saved snapshot, with no session, selection, camera or undo state.
@@ -56,25 +54,15 @@ impl Thumbnail {
             }
             bounds = bounds
                 .union(grid_bounds(symbol.unit_definition(), symbol.turns(), symbol.is_mirrored()).translate(grid_pos(symbol.position).to_vec2()));
-            let mut metadata = project.component(symbol)?.metadata.clone();
-            for field in metadata.fields.values_mut() {
-                if pcbcraft_engine::parameters::needs_resolution(&field.name) {
-                    field.name = project.resolve_symbol_text(symbol, &field.name).text;
-                }
-                if pcbcraft_engine::parameters::needs_resolution(&field.value) {
-                    field.value = project.resolve_symbol_text(symbol, &field.value).text;
-                }
-            }
-            points += metadata.fields.values().map(|f| f.name.len() + f.value.len()).sum::<usize>();
+            let component = project.component(symbol)?;
+            let reference = symbol.display_reference(component.reference());
+            let fields =
+                pcbcraft_engine::schematic::fields::drawn_resolved(project, symbol, &reference, &component.display_value(), &component.metadata);
+            points += fields.iter().map(|field| field.text.len()).sum::<usize>();
             if points > MAX_POINTS {
                 return None;
             }
-            symbols.push(Symbol {
-                placement: symbol.clone(),
-                reference: project.reference(symbol),
-                value: project.resolve_symbol_text(symbol, &project.display_value(symbol)).text,
-                metadata,
-            });
+            symbols.push(Symbol { placement: symbol.clone(), fields });
         }
         let mut wires = Vec::new();
         for wire in project.wires() {
@@ -279,14 +267,7 @@ impl Thumbnail {
                     appearance.canvas
                 },
             );
-            fields::paint_labels(
-                &painter,
-                placement,
-                fields::Content { reference: &symbol.reference, value: &symbol.value, metadata: &symbol.metadata },
-                screen(grid_pos(placement.position)),
-                step,
-                t.text,
-            );
+            fields::paint_drawn(&painter, placement, symbol.fields.clone(), screen(grid_pos(placement.position)), step, t.text);
         }
         for route in emphasized {
             painter.add(egui::Shape::line(

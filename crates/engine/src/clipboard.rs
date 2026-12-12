@@ -141,7 +141,12 @@ impl Fragment {
         if items.is_empty() || &found != items {
             return Err(invalid("copy needs existing selected objects"));
         }
-        let mut sheet = crate::sheets::SchematicSheet::empty(project.sheet_target().id(), "Clipboard".into());
+        let source_sheet = &project.sheets[project.sheet_index];
+        let mut sheet = crate::sheets::SchematicSheet::empty(source_sheet.sheet_id, source_sheet.sheet_name.clone());
+        if !source_sheet.parameters.is_empty() {
+            sheet.page = source_sheet.page;
+            sheet.parameters = source_sheet.parameters.clone();
+        }
         sheet.occurrence_id = project.sheet_occurrence(project.sheet_target()).map(|record| record.id);
         sheet.symbols = Arc::new(project.symbols().iter().filter(|s| items.symbols.contains(&s.id())).cloned().collect());
         sheet.net_labels = Arc::new(project.net_labels().iter().filter(|l| items.net_labels.contains(&l.object_id())).cloned().collect());

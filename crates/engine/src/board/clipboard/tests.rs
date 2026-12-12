@@ -691,3 +691,32 @@ fn board_paste_refuses_changed_electrical_expression_context() {
     assert!(error.to_string().contains("would change the electrical name"), "{error}");
     assert!(Arc::ptr_eq(&before, &destination.snapshot().unwrap()));
 }
+
+/// Copy captures the original sheet's parameters so pasting to that sheet keeps the same name.
+#[test]
+fn board_clipboard_keeps_the_source_sheet_expression_context() {
+    let mut s = fixture();
+    let sheet = s.project().unwrap().sheet_target().id();
+    s.apply(crate::parameters::SET, &json!({"scope":"sheet","sheet":sheet,"name":"Title","value":"Copper","expected_revision":s.revision()}))
+        .unwrap();
+    let project = s.project().unwrap();
+    let at = project.terminal_position(project.symbols()[0].terminals()[1]).unwrap();
+    s.apply(
+        crate::net_labels::ADD,
+        &json!({"name":"${SHEETNAME}-${TITLE}","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let accepted = s.execute(crate::board::update::PREVIEW_UPDATE, &json!({"expected_revision":s.revision()})).unwrap();
+    s.apply(
+        crate::board::update::APPLY_UPDATE,
+        &json!({"plan_token":accepted["board_update_preview"]["plan_token"],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let result = s.execute(COPY, &json!({"items":all(&s),"expected_revision":s.revision()})).unwrap();
+    let text = result["clipboard"].as_str().unwrap();
+    let fragment = BoardFragment::from_text(text).unwrap();
+    let captured = &fragment.circuits()[0].fragment.project;
+    let expected = format!("{}-Copper", s.project().unwrap().sheet_name());
+    assert_eq!(captured.resolved_net_name("${SHEETNAME}-${TITLE}"), expected);
+    s.apply(PASTE, &paste_params(&s, text)).unwrap();
+}

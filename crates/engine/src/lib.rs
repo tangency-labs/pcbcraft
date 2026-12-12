@@ -6275,14 +6275,16 @@ impl Project {
             value["effective_fields"] = json!(
                 self.component(symbol)
                     .map(|part| {
-                        schematic::fields::drawn(symbol, &symbol.display_reference(part.reference()), &part.display_value(), &part.metadata)
-                            .iter()
-                            .map(|field| {
-                                let mut field = field.clone();
-                                field.text = self.resolve_symbol_text(symbol, &field.text).text;
-                                field.inspect(symbol.position)
-                            })
-                            .collect::<Vec<_>>()
+                        schematic::fields::drawn_resolved(
+                            self,
+                            symbol,
+                            &symbol.display_reference(part.reference()),
+                            &part.display_value(),
+                            &part.metadata,
+                        )
+                        .iter()
+                        .map(|field| field.inspect(symbol.position))
+                        .collect::<Vec<_>>()
                     })
                     .unwrap_or_default()
             );
@@ -6298,11 +6300,12 @@ impl Project {
     /// Uses the same validation as `project.rename` and reconciles nets if electrical
     /// name substitution changes.
     pub fn renamed(&self, name: &str) -> Result<Self, CommandError> {
-        self.with_checked_name(name_param(&json!({"name": name}))?)
+        self.with_checked_name(name_param(&json!({"name": name}))?, 0)
     }
 
-    /// Change the name and keep cached connectivity only when all electrical names stay equal.
-    fn with_checked_name(&self, name: String) -> Result<Self, CommandError> {
+    /// Retain connectivity and relation caches when electrical names stay equal. A name
+    /// change that affects a net must pass the same final board checks as other edits.
+    fn with_checked_name(&self, name: String, revision: u64) -> Result<Self, CommandError> {
         let mut next = Self { name, ..self.clone() };
         if self.name != next.name && self.electrical_names_change(&next) {
             next.named_graph = Arc::default();
@@ -6310,6 +6313,8 @@ impl Project {
                 sheet.connectivity = Arc::default();
             }
             next.reconcile_nets(Some(self))?;
+            Session::finalize_relations(Some(self), &mut next, revision, &board::relations::RelationInput::default(), false)?
+                .require_no_decisions()?;
         }
         Ok(next)
     }
@@ -6621,7 +6626,7 @@ impl Session {
             let mut next = Project::clone(project);
             let occurrences_adopted = next.adopt_occurrence_metadata(saved);
             if project.name == original.name
-                && let Ok(renamed) = next.with_checked_name(saved.name.clone())
+                && let Ok(renamed) = next.with_checked_name(saved.name.clone(), self.revision)
             {
                 next = renamed;
             }
@@ -8285,7 +8290,7 @@ impl Session {
                 let name = name_param(params)?;
                 let previous = self.open_project()?;
                 if previous.name != name {
-                    let project = previous.with_checked_name(name)?;
+                    let project = previous.with_checked_name(name, self.revision + 1)?;
                     self.publish_prepared_change(project, 0);
                 }
             }
