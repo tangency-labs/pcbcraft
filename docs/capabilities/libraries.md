@@ -134,13 +134,7 @@ in memory with the open symbol, without creating pins, altering symbol history o
 with its stated electrical type. Pins stay on the 1.27 mm grid within 12.7 mm of the
 unit center, so a unit side holds at most 17 pins (21 when the neighboring sides
 are empty); a larger side is refused with the unit and side named, and the preview
-reply reports it as `generation_error` with `can_generate` false. Passing an
-existing symbol `item` to `library.preview_pin_table` (or reopening the pin-table
-dialog on an existing symbol) previews the re-import without editing the symbol.
-The diff matches pins by terminal number and reports added, removed and modified
-pins (name, electrical type, unit or side), unit additions and removals, and
-existing `(unit, object)` primitive references. `has_terminal_number_changes`
-flags additions or removals so renumbering can be reviewed separately in Remap pins.
+reply reports it as `generation_error` with `can_generate` false.
 Footprint **Library → Check land pattern…** (the Library ribbon **Land pattern** action
 and the Footprint Properties **Land pattern** section) and read-only
 `library.check_land_pattern_deviation` compute IPC-7351 (February 2005) lands from

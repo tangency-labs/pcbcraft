@@ -957,11 +957,6 @@ its finished width, overall length and independent rotation (in degrees, up to 3
 The entire opening must fit inside the copper. Corner radius is zero for
 rectangular and circular lands. Fabrication export does not yet machine slots.
 
-In Symbol Editor, reopen **Library → Preview pin table…** and paste or load a
-revised table. Once it validates, **Changes against current symbol** shows what
-would change without editing the symbol. Review any added or removed terminal
-numbers before choosing **Generate symbol**, which replaces the symbol's units.
-
 For a symbol, **Library → Remap pins…** renumbers logical terminals. To swap two
 pins, enter each other's numbers and choose **Preview current nets** before
 **Apply remap**. The table separates the draft's unchanged name from the pinned

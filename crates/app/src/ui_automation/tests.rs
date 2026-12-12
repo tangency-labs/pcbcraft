@@ -2987,6 +2987,7 @@ fn named_pin_table_row_menu_inserts_and_deletes_pins() {
         }
     }
 }
+
 /// The pin table can be edited through named input only: a name cell, a type option, an added
 /// pin, a deleted pin and OK, applied as one library edit.
 #[test]
