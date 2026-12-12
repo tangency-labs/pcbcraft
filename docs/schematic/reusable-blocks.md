@@ -22,9 +22,9 @@ are embedded. Capturing strips project asset payloads (such as pinned
 library-relative reference images or unrelated board assets), and `.pcblock`
 decoding rejects embedded `assets/<sha256>` documents. Project-level records
 (assembly variants, assembly profiles, output recipes, net classes, project
-parameters, lifecycle assessments and the net registry) stay with the source
-project: capture omits them and decoding rejects a block that carries any of
-them. A destination project can
+parameters, model storage settings, simulation setups, lifecycle assessments
+and the net registry) stay with the source project: capture omits them and
+decoding rejects a block that carries any of them. A destination project can
 insert the `.pcblock` document without having the source library loaded, and
 saving and reopening preserves the existing schematic alongside every newly
 inserted part, wire, label, free text note, no-connect marker, designator lock

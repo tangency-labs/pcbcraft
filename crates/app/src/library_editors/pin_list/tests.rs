@@ -644,3 +644,20 @@ fn pin_table_applies_a_pin_beyond_twelve_point_seven_millimetres() {
     assert_eq!(pins(&app, id).len(), 2);
     assert_eq!(format(&app), "pcbcraft-symbol/5");
 }
+
+/// The pin table uses the kit's compact rows (#766): consecutive rows are one compact row
+/// height apart, and the opened text editor fits inside its row.
+#[test]
+fn pin_table_shows_compact_rows_with_a_fitting_editor() {
+    let (mut h, _) = table_harness();
+    // The kit's compact row is exactly `control_height` tall; a regular row adds `space_8`.
+    let row = pcbcraft_chrome::Tokens::get().control_height;
+    let first = h.get_by_role_and_label(egui::Role::Button, "1").rect();
+    let second = h.get_by_role_and_label(egui::Role::Button, "2").rect();
+    assert!((second.center().y - first.center().y - row).abs() < 0.5, "row pitch {} instead of {row}", second.center().y - first.center().y);
+    h.get_by_label("IN").click();
+    h.run();
+    let editor = h.get_all_by_role(egui::Role::TextInput).find(|node| node.is_focused()).expect("the opened Name editor has focus").rect();
+    assert!(editor.height() < row, "editor {} tall in a {row} row", editor.height());
+    assert!(editor.top() >= first.center().y - row / 2.0 && editor.bottom() <= first.center().y + row / 2.0, "editor {editor:?} leaves its row");
+}

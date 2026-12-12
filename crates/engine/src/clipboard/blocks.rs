@@ -147,6 +147,8 @@ fn block_scope(fragment: &mut Fragment) -> Result<(), CommandError> {
     project.lifecycle = Arc::default();
     project.output_recipes = Arc::default();
     project.assembly_variants = Arc::default();
+    project.model_storage = Arc::default();
+    project.simulation_setups = Arc::default();
     project.prefer_compact_part_groups = false;
     project.asset_payloads = Arc::default();
     project.layout = None;
@@ -245,6 +247,8 @@ impl BlockDocument {
             || !root.lifecycle.is_empty()
             || !root.net_registry.records.is_empty()
             || !root.asset_payloads.is_empty()
+            || !root.model_storage.is_default()
+            || !root.simulation_setups.is_empty()
             || root.layout_root().is_some_and(|root| root != ".")
         {
             return Err(invalid("reusable block cannot carry board, project metadata, project assets, net registry or lifecycle state"));

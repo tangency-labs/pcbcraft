@@ -13,6 +13,7 @@
   - [Reusable schematic blocks](../schematic/reusable-blocks.md)
   - [No-connect markers](../schematic/no-connect-markers.md)
   - [Text notes](../schematic/sheet-text.md)
+  - [Lines and rectangles](../schematic/sheet-graphics.md)
 - [PCB layout workflow](../pcb-layout-workflow.md)
   - [PCB keyboard shortcuts](../pcb/board-keyboard-shortcuts.md)
   - [Board rules](../pcb/board-rules.md)

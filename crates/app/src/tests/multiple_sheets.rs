@@ -504,8 +504,11 @@ fn paper_preferences_are_optional_and_cancelable() {
         click(&mut h, "Preferences");
         assert!(h.get_by_role_and_label(egui::Role::ColorWell, "Sheet color").accesskit_node().is_disabled());
         assert!(!h.get_by_role_and_label(egui::Role::ColorWell, "Canvas color").accesskit_node().is_disabled());
+        let hint = "The page and the area around it both use the canvas color.";
+        assert!(h.query_by_label(hint).is_some(), "Uniform says what surrounds the page");
         click(&mut h, "Shaded");
         assert_eq!(h.state().preferences.schematic_paper_background, PaperBackground::Shaded);
+        assert!(h.query_by_label(hint).is_none());
         click(&mut h, "Custom");
         assert!(!h.get_by_role_and_label(egui::Role::ColorWell, "Sheet color").accesskit_node().is_disabled());
         h.get_by_role_and_label(egui::Role::ColorWell, "Canvas color").click();
