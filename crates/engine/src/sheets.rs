@@ -52,6 +52,8 @@ pub struct SchematicSheet {
     pub(crate) parameters: Arc<crate::parameters::Parameters>,
     /// Free text notes in ascending identity order; they carry no electrical meaning.
     pub(crate) texts: Arc<Vec<crate::sheet_text::Text>>,
+    /// Standalone lines and rectangles in ascending identity order; they carry no electrical meaning.
+    pub(crate) graphics: Arc<Vec<crate::sheet_graphics::SheetGraphic>>,
     /// Bus polylines in ascending identity order; they join no net.
     pub(crate) buses: Arc<Vec<crate::buses::Bus>>,
     /// Bus entries in ascending identity order; they join no net.
@@ -79,6 +81,7 @@ impl SchematicSheet {
             page: None,
             parameters: Arc::default(),
             texts: Arc::default(),
+            graphics: Arc::default(),
             buses: Arc::default(),
             bus_entries: Arc::default(),
         }
@@ -245,6 +248,7 @@ impl Project {
                     .chain(sheet.net_labels.iter().map(|l| l.id))
                     .chain(sheet.subsheets.iter().map(|s| s.id))
                     .chain(sheet.texts.last().map(|t| t.id))
+                    .chain(sheet.graphics.last().map(|g| g.id))
                     .chain(sheet.buses.last().map(|b| b.id))
                     .chain(sheet.bus_entries.last().map(|e| e.id))
                     .max()
@@ -292,8 +296,8 @@ impl Session {
     /// and carries a drawn wire's lineage back for its reply. A dry run of a net-reporting
     /// schematic move (see [`crate::schematic::net_changes::is_dry_run`]) prepares the candidate
     /// as the commit would, refusing what it would refuse, and publishes nothing.
-    /// `schematic.connect_pins` without `sheet` in a multi-sheet project targets the sheet
-    /// holding both terminals' symbols; every other command keeps [`Project::resolve_sheet`].
+    /// `schematic.connect_pins` and `schematic.route_wire` without `sheet` in a multi-sheet project
+    /// target the sheet holding both terminals' symbols; every other command keeps [`Project::resolve_sheet`].
     pub(super) fn apply_to_sheet(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
         if crate::schematic::net_changes::is_dry_run(id, params) {
             self.planned_sheet_edit(id, params)?;
@@ -318,7 +322,9 @@ impl Session {
             check_params(command, params)?;
             let project = self.open_project()?;
             let target = match params.get("sheet").and_then(Value::as_str) {
-                None if id == CONNECT_PINS && project.sheets.len() > 1 => project.sheet_for_terminals(params, ["from", "to"])?,
+                None if matches!(id, CONNECT_PINS | crate::wire::route::ROUTE_WIRE) && project.sheets.len() > 1 => {
+                    project.sheet_for_terminals(params, ["from", "to"])?
+                }
                 sheet => project.resolve_sheet(sheet)?,
             };
             project.for_sheet(target).ok_or_else(|| CommandError::NotFound("unknown sheet ID".into()))
@@ -407,6 +413,7 @@ impl Session {
                     sheet.connectivity = Arc::default();
                 }
                 let removed = Arc::make_mut(&mut project.sheets).remove(index);
+                Arc::make_mut(&mut project.simulation_setups).remove(&removed.sheet_id);
                 let retired: std::collections::BTreeSet<_> = removed
                     .symbols
                     .iter()

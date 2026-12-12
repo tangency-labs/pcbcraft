@@ -15,7 +15,12 @@ pub(super) fn validate(project: &Project, circuits: &[Circuit], components: &BTr
     let mut globals = BTreeMap::<(usize, usize), BTreeSet<String>>::new();
     for (index, circuit) in circuits.iter().enumerate() {
         let p = &circuit.fragment.project;
-        let graph = p.electrical_connectivity();
+        let source = project
+            .for_sheet(crate::SheetTarget { project: project.id, sheet: circuit.source_sheet })
+            .ok_or_else(|| invalid("copied circuit source sheet is unavailable"))?;
+        validate_names(p, &source, None, p, circuit.source_page, "")?;
+        let scoped_graph = circuit.source_page.map(|page| p.build_named_graph(Some(page)));
+        let graph = scoped_graph.as_ref().unwrap_or_else(|| p.borrowed_electrical_connectivity());
         for terminal in p.symbols().iter().flat_map(|s| s.terminals()).filter(|t| selected.contains(t)) {
             let group = graph.net_index_for(terminal);
             islands.insert(terminal, (index, group, group.is_none().then_some(terminal)));
@@ -28,7 +33,7 @@ pub(super) fn validate(project: &Project, circuits: &[Circuit], components: &BTr
             .chain(p.power_terminals().map(|(end, name, _)| (end, name)))
         {
             if let Some(group) = graph.net_index_for_endpoint(endpoint) {
-                globals.entry((index, group)).or_default().insert(name.into());
+                globals.entry((index, group)).or_default().insert(p.resolved_net_name_on_page(name, circuit.source_page).into_owned());
             }
         }
     }
@@ -77,6 +82,39 @@ pub(super) fn validate(project: &Project, circuits: &[Circuit], components: &BTr
             return Err(invalid(
                 "PCB copy would lose an internal connection. Include the connecting components or copy the complete schematic subtree first.",
             ));
+        }
+    }
+    Ok(())
+}
+
+/// Yield only the fragment's scalar electrical expressions.
+pub(super) fn expression_names(fragment: &Project) -> impl Iterator<Item = &str> {
+    fragment
+        .net_labels()
+        .iter()
+        .filter(|label| label.style.contact())
+        .map(|label| label.name.as_str())
+        .chain(fragment.power_terminals().map(|(_, name, _)| name))
+        .filter(|name| name.contains("${"))
+}
+
+/// Compare a fragment's names across the two contexts. A paste suffix belongs to both the
+/// authored and effective names. A captured page is only used where sheet flattening hid it.
+pub(super) fn validate_names(
+    fragment: &Project,
+    source: &Project,
+    source_page: Option<(usize, usize)>,
+    destination: &Project,
+    destination_page: Option<(usize, usize)>,
+    suffix: &str,
+) -> Result<(), CommandError> {
+    for name in expression_names(fragment) {
+        let authored = format!("{name}{suffix}");
+        let expected = format!("{}{suffix}", source.resolved_net_name_on_page(name, source_page));
+        if destination.resolved_net_name_on_page(&authored, destination_page) != expected {
+            return Err(invalid(format!(
+                "PCB copy or paste would change the electrical name {name:?}. Use a destination with matching text variables."
+            )));
         }
     }
     Ok(())

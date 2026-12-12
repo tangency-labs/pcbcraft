@@ -19,6 +19,7 @@ mod changes;
 pub use changes::{WireChanges, WirePiece, WireSplit};
 pub mod cleanup;
 mod heal;
+pub mod route;
 pub(crate) use heal::Lineage;
 pub mod lock;
 pub use heal::normalized_path;

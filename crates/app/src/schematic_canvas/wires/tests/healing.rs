@@ -169,7 +169,7 @@ fn auto_heal_preferences_control_same_wire_shortcuts_and_persist() {
         if !automatic {
             click(&mut h, "Preferences");
             click(&mut h, "Schematic");
-            h.get_by_role(egui::accesskit::Role::CheckBox).click();
+            h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Auto-heal wires").click();
             h.run();
             click(&mut h, "OK");
             assert!(!h.state().preferences.auto_heal_wires);
