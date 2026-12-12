@@ -331,6 +331,46 @@ fn point_limits_refuse_with_counts() {
     assert!(drawings_on(&s, silk).is_empty());
 }
 
+/// One element whose curves need too many points is refused as soon as the allowance runs out,
+/// not after all its points are held: a path, a bulged polyline and a spline each stop early.
+#[test]
+fn curves_stop_at_the_point_allowance() {
+    let layers = BTreeSet::new();
+    let options = ReadOptions { units: None, tolerance_mm: 1e-6, layers: &layers, max_points: 5_000 };
+    let curves = "q500 900 900 0".repeat(1_000);
+    let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M0 0{curves}\"/></svg>");
+    let refused = svg::read(&svg, &options).err().unwrap();
+    assert!(refused.contains("more than 5000 points"), "{refused}");
+
+    let mut polyline = vec![(0, "LWPOLYLINE"), (70, "1")];
+    for _ in 0..1_000 {
+        polyline.extend([(10, "0"), (20, "0"), (42, "1"), (10, "900"), (20, "0"), (42, "1")]);
+    }
+    let refused = dxf::read(&dxf_text(&[&polyline], Some("4")), &options).err().unwrap();
+    assert!(refused.contains("more than 5000 points"), "{refused}");
+
+    let mut detail = curves::Detail::new(1e-6, 5_000);
+    let control: Vec<P> = (0..2_000).map(|i| [f64::from(i), if i % 2 == 0 { 0. } else { 900. }]).collect();
+    let knots: Vec<f64> = (0..2_004).map(f64::from).collect();
+    let mut points = Vec::new();
+    curves::nurbs(3, &knots, &control, &[], &mut detail, &mut points).unwrap();
+    assert!(detail.spent() && points.len() <= 5_001, "{}", points.len());
+}
+
+/// A spline with repeated inner knots keeps its value across every span, the empty ones included.
+#[test]
+fn spline_spans_meet_at_repeated_knots() {
+    let mut detail = curves::Detail::new(0.001, 5_000);
+    let control = [[0., 0.], [0., 10.], [10., 10.], [10., 0.], [20., 0.]];
+    // Degree 2 with a double knot at 1: the curve passes through the middle control point.
+    let knots = [0., 0., 0., 1., 1., 2., 2., 2.];
+    let mut points = Vec::new();
+    curves::nurbs(2, &knots, &control, &[], &mut detail, &mut points).unwrap();
+    assert_eq!((points[0], points[points.len() - 1]), ([0., 0.], [20., 0.]));
+    assert!(points.contains(&[10., 10.]));
+    assert!(points.windows(2).all(|pair| (pair[0][0] - pair[1][0]).hypot(pair[0][1] - pair[1][1]) < 5.));
+}
+
 /// Long paths are stored as joined drawings within the per-drawing limit.
 #[test]
 fn long_paths_split_into_joined_drawings() {

@@ -7,7 +7,7 @@
 
 use super::{
     Contour, FillRule, Finding, Parsed, ReadOptions, Shape,
-    curves::{self, Ellipse, P, Traced},
+    curves::{self, Detail, Ellipse, P, Traced},
 };
 use std::f64::consts::TAU;
 
@@ -162,7 +162,8 @@ pub(super) fn read(text: &str, options: &ReadOptions<'_>) -> Result<Parsed, Stri
     if entities.len() > MAX_ENTITIES {
         return Err(format!("it has more than {MAX_ENTITIES} entities"));
     }
-    let mut reader = Reader { options, tolerance: options.tolerance_mm / mm, mm, parsed, contours: Vec::new(), points: 0 };
+    let mut reader =
+        Reader { options, detail: Detail::new(options.tolerance_mm / mm, options.max_points), mm, parsed, contours: Vec::new(), points: 0 };
     let mut index = 0;
     while index < entities.len() {
         let entity = &entities[index];
@@ -189,8 +190,8 @@ pub(super) fn read(text: &str, options: &ReadOptions<'_>) -> Result<Parsed, Stri
 /// Converts entities in drawing units (Y up) to contours in millimetres (Y down).
 struct Reader<'a> {
     options: &'a ReadOptions<'a>,
-    /// The chord tolerance in drawing units.
-    tolerance: f64,
+    /// The chord tolerance in drawing units and the points the file's curves may still add.
+    detail: Detail,
     mm: f64,
     parsed: Parsed,
     contours: Vec<Contour>,
@@ -217,6 +218,9 @@ impl Reader<'_> {
                 return Ok(());
             }
         };
+        if self.detail.spent() {
+            return Err(format!("it needs more than {} points at this tolerance", self.options.max_points));
+        }
         self.points += traced.iter().map(|(points, _)| points.len()).sum::<usize>();
         if self.points > self.options.max_points {
             return Err(format!("it needs more than {} points at this tolerance", self.options.max_points));
@@ -244,7 +248,7 @@ impl Reader<'_> {
         }
         let mirror = nz < 0.;
         let ocs = |points: Vec<P>| if mirror { points.into_iter().map(|[x, y]| [-x, y]).collect() } else { points };
-        let tolerance = self.tolerance;
+        let detail = &mut self.detail;
         let traced = match entity.kind {
             "LINE" => {
                 let from = [entity.real(10, None).map_err(malformed)?, entity.real(20, None).map_err(malformed)?];
@@ -265,7 +269,7 @@ impl Reader<'_> {
                     (from.to_radians(), if sweep == 0. { TAU } else { sweep.to_radians() })
                 };
                 let arc = Ellipse { center, rx: radius, ry: radius, phi: 0., start, sweep };
-                let mut points = ocs(elliptical(arc, tolerance));
+                let mut points = ocs(elliptical(arc, detail));
                 let closed = sweep_closes(sweep);
                 if closed {
                     points.pop();
@@ -285,7 +289,7 @@ impl Reader<'_> {
                 let sweep = if sweep < 1e-12 { TAU } else { sweep };
                 let ry = if mirror { -length * ratio } else { length * ratio };
                 let arc = Ellipse { center, rx: length, ry, phi: major[1].atan2(major[0]), start: from, sweep };
-                let mut points = elliptical(arc, tolerance);
+                let mut points = elliptical(arc, detail);
                 let closed = sweep_closes(sweep);
                 if closed {
                     points.pop();
@@ -316,7 +320,7 @@ impl Reader<'_> {
                         _ => {}
                     }
                 }
-                bulged(&vertices, &bulges, entity.integer(70) & 1 == 1, tolerance).map(|traced| vec![(ocs(traced.0), traced.1)]).unwrap_or_default()
+                bulged(&vertices, &bulges, entity.integer(70) & 1 == 1, detail).map(|traced| vec![(ocs(traced.0), traced.1)]).unwrap_or_default()
             }
             "POLYLINE" => {
                 let flags = entity.integer(70);
@@ -339,7 +343,7 @@ impl Reader<'_> {
                     points.push([vertex.real(10, None).map_err(malformed)?, vertex.real(20, None).map_err(malformed)?]);
                     bulges.push(vertex.real(42, Some(0.)).map_err(malformed)?);
                 }
-                let traced = bulged(&points, &bulges, flags & 1 == 1, tolerance);
+                let traced = bulged(&points, &bulges, flags & 1 == 1, detail);
                 match traced {
                     Some((points, closed)) if flags & 8 == 0 => vec![(ocs(points), closed)],
                     Some(traced) => vec![traced],
@@ -357,10 +361,10 @@ impl Reader<'_> {
                 }
                 let degree = usize::try_from(entity.integer(71)).unwrap_or(0);
                 let mut points = Vec::new();
-                curves::nurbs(degree, &entity.reals(40).map_err(malformed)?, &control, &entity.reals(41).map_err(malformed)?, tolerance, &mut points)
+                curves::nurbs(degree, &entity.reals(40).map_err(malformed)?, &control, &entity.reals(41).map_err(malformed)?, detail, &mut points)
                     .map_err(|error| format!("SPLINE that can't be evaluated: {error}"))?;
-                let ends_meet =
-                    points.len() > 2 && points.first().zip(points.last()).is_some_and(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) <= tolerance);
+                let ends_meet = points.len() > 2
+                    && points.first().zip(points.last()).is_some_and(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) <= detail.tolerance());
                 let closed = entity.integer(70) & 1 == 1 || ends_meet;
                 if ends_meet {
                     points.pop();
@@ -386,26 +390,26 @@ fn sweep_closes(sweep: f64) -> bool {
 }
 
 /// An elliptical arc's points including its start.
-fn elliptical(arc: Ellipse, tolerance: f64) -> Vec<P> {
+fn elliptical(arc: Ellipse, detail: &mut Detail) -> Vec<P> {
     let mut points = vec![arc.at(arc.start)];
-    arc.flatten(1., tolerance, &|p| p, &mut points);
+    arc.flatten(1., detail, &|p| p, &mut points);
     points
 }
 
 /// A polyline's points with each bulge traced as an arc; a closed polyline's last bulge leads
 /// back to its first vertex. `None` for fewer than two vertices.
-fn bulged(vertices: &[P], bulges: &[f64], closed: bool, tolerance: f64) -> Option<(Vec<P>, bool)> {
+fn bulged(vertices: &[P], bulges: &[f64], closed: bool, detail: &mut Detail) -> Option<(Vec<P>, bool)> {
     let (&first, rest) = vertices.split_first()?;
     if rest.is_empty() {
         return None;
     }
     let mut points = vec![first];
     for (index, &next) in rest.iter().enumerate() {
-        curves::bulge(vertices[index], next, bulges.get(index).copied().unwrap_or(0.), tolerance, &mut points);
+        curves::bulge(vertices[index], next, bulges.get(index).copied().unwrap_or(0.), detail, &mut points);
     }
     if closed {
         let last = vertices.len() - 1;
-        curves::bulge(vertices[last], first, bulges.get(last).copied().unwrap_or(0.), tolerance, &mut points);
+        curves::bulge(vertices[last], first, bulges.get(last).copied().unwrap_or(0.), detail, &mut points);
         points.pop();
     }
     Some((points, closed))

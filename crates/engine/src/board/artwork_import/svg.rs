@@ -7,7 +7,7 @@
 
 use super::{
     Contour, FillRule, Finding, Parsed, ReadOptions, Shape,
-    curves::{self, Ellipse, P, Traced},
+    curves::{self, Detail, Ellipse, P, Traced},
 };
 use std::f64::consts::TAU;
 
@@ -73,7 +73,8 @@ pub(super) fn read(text: &str, options: &ReadOptions<'_>) -> Result<Parsed, Stri
         Some(Err(error)) => return Err(format!("the root transform can't be read ({error})")),
         None => base,
     };
-    let mut walk = Walk { document: &document, options, parsed, points: 0, names: Vec::new() };
+    let mut walk =
+        Walk { document: &document, options, parsed, points: 0, detail: Detail::new(options.tolerance_mm, options.max_points), names: Vec::new() };
     walk.children(root, base, FillRule::NonZero, 0)?;
     Ok(walk.parsed)
 }
@@ -120,6 +121,8 @@ struct Walk<'a, 'input> {
     options: &'a ReadOptions<'a>,
     parsed: Parsed,
     points: usize,
+    /// The flattening tolerance in millimetres and the points the file's curves may still add.
+    detail: Detail,
     /// IDs and labels of the enclosing groups, for the source-layer filter.
     names: Vec<String>,
 }
@@ -259,16 +262,19 @@ impl Walk<'_, '_> {
             self.parsed.note("elements outside the chosen source layers left out");
             return Ok(());
         }
-        let tolerance = self.options.tolerance_mm;
+        let detail = &mut self.detail;
         let traced = match node.tag_name().name() {
-            "path" => node.attribute("d").map_or(Ok(Vec::new()), |d| path(d, ctm, tolerance)),
-            "rect" => rect(node, ctm, tolerance),
-            "circle" => circle(node, ctm, tolerance),
-            "ellipse" => ellipse(node, ctm, tolerance),
+            "path" => node.attribute("d").map_or(Ok(Vec::new()), |d| path(d, ctm, detail)),
+            "rect" => rect(node, ctm, detail),
+            "circle" => circle(node, ctm, detail),
+            "ellipse" => ellipse(node, ctm, detail),
             "line" => line(node, ctm),
             "polyline" => poly(node, ctm, false),
             _ => poly(node, ctm, true),
         };
+        if self.detail.spent() {
+            return Err(format!("it needs more than {} points at this tolerance", self.options.max_points));
+        }
         let traced = match traced {
             Ok(traced) => traced,
             Err(error) => {
@@ -505,7 +511,7 @@ fn rotation(degrees: f64) -> Affine {
 ///
 /// # Errors
 /// Returns the first syntax error; SVG would draw up to it, but a partial logo isn't wanted.
-fn path(data: &str, ctm: Affine, tolerance: f64) -> Result<Traced, String> {
+fn path(data: &str, ctm: Affine, detail: &mut Detail) -> Result<Traced, String> {
     let map = |p: P| ctm.apply(p);
     let scale = ctm.scale();
     let mut cursor = Cursor::new(data);
@@ -578,7 +584,7 @@ fn path(data: &str, ctm: Affine, tolerance: f64) -> Result<Traced, String> {
                 };
                 let second = at(cursor.pair()?);
                 let end = at(cursor.pair()?);
-                curves::cubic(map(current), map(first), map(second), map(end), tolerance, &mut points);
+                curves::cubic(map(current), map(first), map(second), map(end), detail, &mut points);
                 (control, current) = (second, end);
             }
             b'Q' | b'T' => {
@@ -590,14 +596,14 @@ fn path(data: &str, ctm: Affine, tolerance: f64) -> Result<Traced, String> {
                     current
                 };
                 let end = at(cursor.pair()?);
-                curves::quadratic(map(current), map(middle), map(end), tolerance, &mut points);
+                curves::quadratic(map(current), map(middle), map(end), detail, &mut points);
                 (control, current) = (middle, end);
             }
             _ => {
                 let (rx, ry, rotation) = (cursor.number()?, cursor.number()?, cursor.number()?);
                 let (large, sweep) = (cursor.flag()?, cursor.flag()?);
                 let end = at(cursor.pair()?);
-                arc(current, [rx, ry], rotation, large, sweep, end, &map, scale, tolerance, &mut points);
+                arc(current, [rx, ry], rotation, large, sweep, end, &map, scale, detail, &mut points);
                 current = end;
             }
         }
@@ -618,7 +624,7 @@ fn reflect(point: P, control: P) -> P {
 /// SVG's implementation notes describe, with out-of-range radii scaled up and zero radii drawn as
 /// a straight line. The last point is `to` exactly.
 #[allow(clippy::too_many_arguments)]
-fn arc(from: P, radii: P, rotation: f64, large: bool, sweep: bool, to: P, map: &dyn Fn(P) -> P, scale: f64, tolerance: f64, out: &mut Vec<P>) {
+fn arc(from: P, radii: P, rotation: f64, large: bool, sweep: bool, to: P, map: &dyn Fn(P) -> P, scale: f64, detail: &mut Detail, out: &mut Vec<P>) {
     if from == to {
         return;
     }
@@ -654,14 +660,14 @@ fn arc(from: P, radii: P, rotation: f64, large: bool, sweep: bool, to: P, map: &
     } else if sweep && delta < 0. {
         delta += TAU;
     }
-    Ellipse { center, rx, ry, phi, start, sweep: delta }.flatten(scale, tolerance, map, out);
+    Ellipse { center, rx, ry, phi, start, sweep: delta }.flatten(scale, detail, map, out);
     if let Some(last) = out.last_mut() {
         *last = map(to);
     }
 }
 
 /// A `<rect>`, with rounded corners when `rx`/`ry` are given. Zero width or height draws nothing.
-fn rect(node: roxmltree::Node<'_, '_>, ctm: Affine, tolerance: f64) -> Result<Traced, String> {
+fn rect(node: roxmltree::Node<'_, '_>, ctm: Affine, detail: &mut Detail) -> Result<Traced, String> {
     let (x, y) = (attribute_length(node, "x")?, attribute_length(node, "y")?);
     let (width, height) = (attribute_length(node, "width")?, attribute_length(node, "height")?);
     if width <= 0. || height <= 0. {
@@ -687,37 +693,37 @@ fn rect(node: roxmltree::Node<'_, '_>, ctm: Affine, tolerance: f64) -> Result<Tr
     ];
     for (line_end, center, start) in corners {
         points.push(map(line_end));
-        Ellipse { center, rx, ry, phi: 0., start, sweep: TAU / 4. }.flatten(ctm.scale(), tolerance, &map, &mut points);
+        Ellipse { center, rx, ry, phi: 0., start, sweep: TAU / 4. }.flatten(ctm.scale(), detail, &map, &mut points);
     }
     points.pop();
     Ok(vec![(points, true)])
 }
 
 /// A full ellipse as one closed contour, starting at angle zero.
-fn full_ellipse(center: P, rx: f64, ry: f64, ctm: Affine, tolerance: f64) -> Traced {
+fn full_ellipse(center: P, rx: f64, ry: f64, ctm: Affine, detail: &mut Detail) -> Traced {
     if rx <= 0. || ry <= 0. {
         return Vec::new();
     }
     let map = |p: P| ctm.apply(p);
     let mut points = vec![map([center[0] + rx, center[1]])];
-    Ellipse { center, rx, ry, phi: 0., start: 0., sweep: TAU }.flatten(ctm.scale(), tolerance, &map, &mut points);
+    Ellipse { center, rx, ry, phi: 0., start: 0., sweep: TAU }.flatten(ctm.scale(), detail, &map, &mut points);
     points.pop();
     vec![(points, true)]
 }
 
-fn circle(node: roxmltree::Node<'_, '_>, ctm: Affine, tolerance: f64) -> Result<Traced, String> {
+fn circle(node: roxmltree::Node<'_, '_>, ctm: Affine, detail: &mut Detail) -> Result<Traced, String> {
     let r = attribute_length(node, "r")?;
-    Ok(full_ellipse([attribute_length(node, "cx")?, attribute_length(node, "cy")?], r, r, ctm, tolerance))
+    Ok(full_ellipse([attribute_length(node, "cx")?, attribute_length(node, "cy")?], r, r, ctm, detail))
 }
 
-fn ellipse(node: roxmltree::Node<'_, '_>, ctm: Affine, tolerance: f64) -> Result<Traced, String> {
+fn ellipse(node: roxmltree::Node<'_, '_>, ctm: Affine, detail: &mut Detail) -> Result<Traced, String> {
     let radius = |name: &str| node.attribute(name).filter(|value| value.trim() != "auto").map(length).transpose();
     let (rx, ry) = match (radius("rx")?, radius("ry")?) {
         (Some(rx), Some(ry)) => (rx, ry),
         (Some(r), None) | (None, Some(r)) => (r, r),
         (None, None) => (0., 0.),
     };
-    Ok(full_ellipse([attribute_length(node, "cx")?, attribute_length(node, "cy")?], rx, ry, ctm, tolerance))
+    Ok(full_ellipse([attribute_length(node, "cx")?, attribute_length(node, "cy")?], rx, ry, ctm, detail))
 }
 
 fn line(node: roxmltree::Node<'_, '_>, ctm: Affine) -> Result<Traced, String> {

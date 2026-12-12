@@ -55,7 +55,7 @@ pub const MAX_SCALE: f64 = 1000.;
 const MAX_SOURCE_LAYERS: usize = 256;
 /// The most points read from a file before placement, whatever the board limits; it bounds the
 /// work spent on a file that would be refused anyway.
-const MAX_READ_POINTS: usize = 200_000;
+const MAX_READ_POINTS: usize = 4 * drawing::MAX_TOTAL_FILLED_POINTS;
 /// Endpoints of open DXF pieces closer than this, in millimetres before scaling, join.
 const JOIN_MM: f64 = 1e-4;
 /// The most reasons a refusal names; the rest are counted.

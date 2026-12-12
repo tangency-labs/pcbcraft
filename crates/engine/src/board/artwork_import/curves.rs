@@ -12,6 +12,48 @@ pub(super) type Traced = Vec<(Vec<P>, bool)>;
 /// limits refuse artwork that needs more before it reaches the board.
 pub(super) const MAX_PIECES: usize = 1024;
 
+/// How finely to flatten curves, and how many more points one file's curves may add. Every curve
+/// of a file draws on the same allowance, so a file is refused before its points are held in
+/// memory rather than after.
+pub(super) struct Detail {
+    /// The chord tolerance, in the unit the curves are flattened in.
+    tolerance: f64,
+    left: usize,
+    spent: bool,
+}
+
+impl Detail {
+    /// Flatten within `tolerance`, adding at most `points` points over all curves.
+    pub fn new(tolerance: f64, points: usize) -> Self {
+        Self { tolerance, left: points, spent: false }
+    }
+
+    /// The chord tolerance, in the unit the curves are flattened in.
+    pub fn tolerance(&self) -> f64 {
+        self.tolerance
+    }
+
+    /// Whether some curve needed more points than were left. Its result is too coarse, so the
+    /// reader refuses the file.
+    pub fn spent(&self) -> bool {
+        self.spent
+    }
+
+    /// Take `points` from the allowance, or record that it ran out.
+    fn take(&mut self, points: usize) -> bool {
+        match self.left.checked_sub(points) {
+            Some(left) => self.left = left,
+            None => self.spent = true,
+        }
+        !self.spent
+    }
+
+    /// The `wanted` pieces when the allowance covers them, otherwise one.
+    fn pieces(&mut self, wanted: usize) -> usize {
+        if self.take(wanted) { wanted } else { 1 }
+    }
+}
+
 /// The largest step a circular piece may turn, so that even a tiny circle keeps its shape.
 const MAX_STEP: f64 = std::f64::consts::FRAC_PI_4;
 
@@ -39,9 +81,9 @@ fn second_difference(a: P, b: P, c: P) -> f64 {
 }
 
 /// Flatten a cubic Bézier from `p0` (already emitted) to `p3`. The last point is `p3` exactly.
-pub(super) fn cubic(p0: P, p1: P, p2: P, p3: P, tolerance: f64, out: &mut Vec<P>) {
+pub(super) fn cubic(p0: P, p1: P, p2: P, p3: P, detail: &mut Detail, out: &mut Vec<P>) {
     let bound = 6. * second_difference(p0, p1, p2).max(second_difference(p1, p2, p3));
-    let n = polynomial_pieces(bound, tolerance);
+    let n = detail.pieces(polynomial_pieces(bound, detail.tolerance));
     for i in 1..n {
         let t = i as f64 / n as f64;
         let u = 1. - t;
@@ -52,8 +94,8 @@ pub(super) fn cubic(p0: P, p1: P, p2: P, p3: P, tolerance: f64, out: &mut Vec<P>
 }
 
 /// Flatten a quadratic Bézier from `p0` (already emitted) to `p2`. The last point is `p2` exactly.
-pub(super) fn quadratic(p0: P, p1: P, p2: P, tolerance: f64, out: &mut Vec<P>) {
-    let n = polynomial_pieces(2. * second_difference(p0, p1, p2), tolerance);
+pub(super) fn quadratic(p0: P, p1: P, p2: P, detail: &mut Detail, out: &mut Vec<P>) {
+    let n = detail.pieces(polynomial_pieces(2. * second_difference(p0, p1, p2), detail.tolerance));
     for i in 1..n {
         let t = i as f64 / n as f64;
         let u = 1. - t;
@@ -87,8 +129,8 @@ impl Ellipse {
     /// Append the arc's points after its start, mapped through `map` into the output frame.
     /// `scale` is the largest factor by which `map` stretches lengths, so the tolerance holds in
     /// the output frame.
-    pub fn flatten(&self, scale: f64, tolerance: f64, map: &dyn Fn(P) -> P, out: &mut Vec<P>) {
-        let n = arc_pieces(self.rx.abs().max(self.ry.abs()) * scale, self.sweep, tolerance);
+    pub fn flatten(&self, scale: f64, detail: &mut Detail, map: &dyn Fn(P) -> P, out: &mut Vec<P>) {
+        let n = detail.pieces(arc_pieces(self.rx.abs().max(self.ry.abs()) * scale, self.sweep, detail.tolerance));
         for i in 1..=n {
             out.push(map(self.at(self.start + self.sweep * i as f64 / n as f64)));
         }
@@ -97,7 +139,7 @@ impl Ellipse {
 
 /// Flatten a DXF bulge segment from `p0` (already emitted) to `p1` in a Y-up frame. The bulge is
 /// the tangent of a quarter of the included angle, positive counterclockwise; zero is a line.
-pub(super) fn bulge(p0: P, p1: P, bulge: f64, tolerance: f64, out: &mut Vec<P>) {
+pub(super) fn bulge(p0: P, p1: P, bulge: f64, detail: &mut Detail, out: &mut Vec<P>) {
     let chord = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
     if bulge == 0. || !bulge.is_finite() || chord == 0. {
         out.push(p1);
@@ -115,20 +157,16 @@ pub(super) fn bulge(p0: P, p1: P, bulge: f64, tolerance: f64, out: &mut Vec<P>) 
     let sweep = 4. * bulge.atan();
     let radius = radius.abs();
     let arc = Ellipse { center, rx: radius, ry: radius, phi: 0., start, sweep };
-    arc.flatten(1., tolerance, &|p| p, out);
+    arc.flatten(1., detail, &|p| p, out);
     if let Some(last) = out.last_mut() {
         *last = p1;
     }
 }
 
-/// Evaluate a (rational) B-spline at `t` with de Boor's algorithm. `control` holds homogeneous
+/// Evaluate a (rational) B-spline at `t` with de Boor's algorithm. `span` is the nonempty knot
+/// interval holding `t`, from `degree` up to the last control point. `control` holds homogeneous
 /// points `[x·w, y·w, w]`; the knot vector has `control.len() + degree + 1` entries.
-fn de_boor(degree: usize, knots: &[f64], control: &[[f64; 3]], t: f64) -> P {
-    let n = control.len();
-    let mut span = degree;
-    while span + 1 < n && knots[span + 1] <= t {
-        span += 1;
-    }
+fn de_boor(degree: usize, knots: &[f64], control: &[[f64; 3]], span: usize, t: f64) -> P {
     let mut d: Vec<[f64; 3]> = (0..=degree).map(|j| control[j + span - degree]).collect();
     for r in 1..=degree {
         for j in (r..=degree).rev() {
@@ -149,12 +187,12 @@ fn de_boor(degree: usize, knots: &[f64], control: &[[f64; 3]], t: f64) -> P {
 const MAX_DEPTH: u32 = 10;
 
 /// Flatten a NURBS curve over its whole domain, appending every point including the first.
-/// `weights` is empty for a non-rational curve.
+/// `weights` is empty for a non-rational curve. Stops early once `detail` is spent.
 ///
 /// # Errors
 /// Returns why the definition is inconsistent: too few control points for the degree, a knot
 /// vector of the wrong length or decreasing, or weights that are missing or not positive.
-pub(super) fn nurbs(degree: usize, knots: &[f64], control: &[P], weights: &[f64], tolerance: f64, out: &mut Vec<P>) -> Result<(), String> {
+pub(super) fn nurbs(degree: usize, knots: &[f64], control: &[P], weights: &[f64], detail: &mut Detail, out: &mut Vec<P>) -> Result<(), String> {
     if !(1..=11).contains(&degree) || control.len() <= degree {
         return Err(format!("degree {degree} isn't 1 to 11, or there are too few control points for it"));
     }
@@ -172,37 +210,44 @@ pub(super) fn nurbs(degree: usize, knots: &[f64], control: &[P], weights: &[f64]
             [p[0] * w, p[1] * w, w]
         })
         .collect();
-    let eval = |t: f64| de_boor(degree, knots, &homogeneous, t);
     let (first, last) = (knots[degree], knots[control.len()]);
     if last <= first {
         return Err("the knot vector has an empty domain".into());
     }
-    out.push(eval(first));
+    const START: usize = 4;
+    let mut begun = false;
     for span in degree..control.len() {
         let (a, b) = (knots[span], knots[span + 1]);
         if b <= a {
             continue;
         }
-        const START: usize = 4;
+        if !detail.take(START) {
+            return Ok(());
+        }
+        let eval = |t: f64| de_boor(degree, knots, &homogeneous, span, t);
+        if !begun {
+            out.push(eval(a));
+            begun = true;
+        }
         for i in 0..START {
             let t0 = a + (b - a) * i as f64 / START as f64;
             let t1 = a + (b - a) * (i + 1) as f64 / START as f64;
             let start = out.last().copied().unwrap_or_else(|| eval(t0));
-            refine(&eval, t0, t1, start, eval(t1), tolerance, MAX_DEPTH, out);
+            refine(&eval, t0, t1, start, eval(t1), detail, MAX_DEPTH, out);
         }
     }
     Ok(())
 }
 
-/// Append `end` after halving `t0..t1` until each midpoint is within `tolerance` of its chord or
-/// `depth` runs out, so one piece adds at most 2^`depth` points.
+/// Append `end` after halving `t0..t1` until each midpoint is within the tolerance of its
+/// chord, `depth` runs out or `detail` is spent. One piece adds at most 2^`depth` points.
 #[allow(clippy::too_many_arguments)]
-fn refine(eval: &dyn Fn(f64) -> P, t0: f64, t1: f64, start: P, end: P, tolerance: f64, depth: u32, out: &mut Vec<P>) {
+fn refine(eval: &dyn Fn(f64) -> P, t0: f64, t1: f64, start: P, end: P, detail: &mut Detail, depth: u32, out: &mut Vec<P>) {
     let tm = (t0 + t1) / 2.;
     let middle = eval(tm);
-    if depth > 0 && distance_to_chord(middle, start, end) > tolerance {
-        refine(eval, t0, tm, start, middle, tolerance, depth - 1, out);
-        refine(eval, tm, t1, middle, end, tolerance, depth - 1, out);
+    if depth > 0 && distance_to_chord(middle, start, end) > detail.tolerance && detail.take(1) {
+        refine(eval, t0, tm, start, middle, detail, depth - 1, out);
+        refine(eval, tm, t1, middle, end, detail, depth - 1, out);
     } else {
         out.push(end);
     }
