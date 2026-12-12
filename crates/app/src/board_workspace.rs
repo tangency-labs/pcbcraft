@@ -1025,6 +1025,17 @@ impl PcbApp {
         }
     }
 
+    /// Esc for the Dimension tool. Dropping the first pick also clears the status message, which
+    /// can only be about that pick (a refusal that says the pick is still active, say).
+    pub(super) fn dimension_escape(&mut self) -> bool {
+        let picked = self.views.active.board.dimension.first_name().is_some();
+        let used = self.views.active.board.dimension.escape(self.message.as_deref());
+        if picked {
+            self.message = None;
+        }
+        used
+    }
+
     /// Name a catalog reference with the designator of the footprint it names, for the status bar.
     fn dimension_feature(&self, reference: &serde_json::Value) -> String {
         let ids = reference["fp"].as_u64().map(|fp| format!("footprint-{fp}")).into_iter().collect();

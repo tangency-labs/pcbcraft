@@ -3023,7 +3023,7 @@ impl PcbApp {
                 && (!board_clipboard::busy(&self.views.active.board)
                     || (!self.views.active.board.movement.escape()
                         && !self.views.active.board.measure.escape()
-                        && !self.views.active.board.dimension.escape(self.message.as_deref())
+                        && !self.dimension_escape()
                         && !self.views.active.board.tracks.escape()
                         && !self.views.active.board.zones.escape()
                         && !self.views.active.board.drawing.escape()

@@ -251,3 +251,27 @@ fn a_refused_second_pick_keeps_the_first_pick_for_a_retry_and_a_success_is_confi
     h.run();
     assert!(h.query_by_label(&added).is_none());
 }
+
+/// Esc after a refused second pick drops the kept first pick and its refusal together, so the
+/// status bar shows the two steps again and does not claim a dropped pick is still active.
+#[test]
+fn esc_after_a_refused_second_pick_clears_the_refusal_with_the_pick() {
+    let mut h = routable();
+    click_ribbon(&mut h, "Add a dimension between two features", "Place", "Dimension");
+    let (first, same) = (pad_centres(&h, "1")[0].1, pad_centres(&h, "2")[0].1);
+    pick(&mut h, first);
+    pick(&mut h, same);
+    let refusal = h.state().message.clone().unwrap_or_default();
+    assert!(refusal.ends_with("is still active."), "{refusal}");
+
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert!(h.query_by_label(&refusal).is_none());
+    assert!(h.query_by_label(HINT).is_some());
+    assert!(h.state().views.active.board.dimension.tool);
+
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(!h.state().views.active.board.dimension.tool);
+}
