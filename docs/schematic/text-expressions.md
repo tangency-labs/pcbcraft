@@ -12,7 +12,8 @@ Supported context names include `${PROJECTNAME}`, `${TITLE}`, `${SHEETNAME}`,
 `${REVISION}`, `${ISSUE_DATE}`, `${COMPANY}`, `${#}` and `${##}`. Sheet and page
 names require a sheet context; board text does not guess one. In placed component
 fields and footprint text, `${REFERENCE}`, `${VALUE}` and custom component field
-names read the addressed component. `${R1:VALUE}` reads a uniquely matching
+names read the addressed component. Power-symbol annotations use the scalar
+net-name context, so their displayed values stay consistent with connectivity. `${R1:VALUE}` reads a uniquely matching
 component's field. These textual cross-references follow the written designator;
 renaming the target does not rewrite other expressions.
 

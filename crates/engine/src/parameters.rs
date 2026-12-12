@@ -340,6 +340,25 @@ pub struct Resolved {
     pub unknown_spans: Vec<std::ops::Range<usize>>,
 }
 
+impl Resolved {
+    /// Keep authored text literal and identify the tokens deliberately left unexpanded.
+    fn unexpanded(text: &str) -> Self {
+        let mut out = Self { text: text.into(), ..Default::default() };
+        for piece in pieces(text) {
+            let raw = match piece {
+                Piece::Reference { raw, .. } | Piece::Variable { raw, .. } => raw,
+                Piece::Text(_) => continue,
+            };
+            let start = raw.as_ptr() as usize - text.as_ptr() as usize;
+            out.unknown_spans.push(start..start + raw.len());
+            if !out.unknown.iter().any(|known| known == raw) {
+                out.unknown.push(raw.into());
+            }
+        }
+        out
+    }
+}
+
 /// Where a parameter came from, for listings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -539,10 +558,19 @@ impl Project {
 
     /// Resolve text belonging to a placed symbol on this explicitly addressed sheet. Output
     /// outside the native field's printable-text budget retains its authored references.
+    /// Power annotations share the scalar net-name namespace used for electrical matching.
     pub fn resolve_symbol_text(&self, symbol: &crate::schematic::SymbolPlacement, text: &str) -> Resolved {
+        // A power marker's annotation shares the electrical scalar-name namespace. It must
+        // not display a component-local substitution that its net name cannot interpret.
+        if symbol.definition.power_terminal().is_some() {
+            return match self.resolved_net_name(text) {
+                std::borrow::Cow::Borrowed(_) if text.contains("${") => Resolved::unexpanded(text),
+                shown => Resolved { text: shown.into_owned(), ..Default::default() },
+            };
+        }
         let resolved = self.resolve_component_text(Some(self.sheet_target()), Some(symbol.component), text);
         if resolved.text.chars().count() > text.chars().count().max(2048) || resolved.text.chars().any(char::is_control) {
-            return Self::resolve_text_with(text, &|_, _| None);
+            return Resolved::unexpanded(text);
         }
         resolved
     }

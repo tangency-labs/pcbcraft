@@ -224,15 +224,15 @@ fn placement_offset(project: &Project, parent_index: usize, child_index: usize) 
     Ok(offset)
 }
 
-type NameParticipants<'a> = BTreeMap<&'a str, (Vec<String>, BTreeSet<Option<usize>>)>;
+type NameParticipants = BTreeMap<String, (Vec<String>, BTreeSet<Option<usize>>)>;
 
 /// Collect the sheet-local namespace used by the named graph, excluding hierarchical labels
 /// on the child being removed. Power names and terminals come from the same projection as
 /// the graph, and conflict rows report their symbol IDs, not the owning part IDs.
-fn merge_name_participants<'a>(sheet: &'a Project, keep_ports: bool, graph: &Connectivity) -> NameParticipants<'a> {
+fn merge_name_participants(sheet: &Project, keep_ports: bool, graph: &Connectivity) -> NameParticipants {
     let mut by_name = NameParticipants::new();
-    let mut add = |name: &'a str, id: String, end| {
-        let (ids, nets) = by_name.entry(name).or_default();
+    let mut add = |name: &str, id: String, end| {
+        let (ids, nets) = by_name.entry(sheet.resolved_net_name(name).into_owned()).or_default();
         ids.push(id);
         nets.insert(graph.overview_net_index(end));
     };
@@ -261,12 +261,12 @@ fn local_label_conflicts(project: &Project, parent_index: usize, child_index: us
     let mut child_names = merge_name_participants(&child, false, graph);
     let mut conflicts = Vec::new();
     for (name, (parent_labels, parent_nets)) in parent_names {
-        let Some((child_labels, child_nets)) = child_names.remove(name) else {
+        let Some((child_labels, child_nets)) = child_names.remove(&name) else {
             continue;
         };
         let same_single_net = parent_nets.len() == 1 && !parent_nets.contains(&None) && parent_nets == child_nets;
         if !same_single_net {
-            conflicts.push(LocalLabelConflict { name: name.to_owned(), parent_labels, child_labels });
+            conflicts.push(LocalLabelConflict { name, parent_labels, child_labels });
         }
     }
     conflicts

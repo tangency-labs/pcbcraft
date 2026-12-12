@@ -402,6 +402,9 @@ fn scalar_variable_names_follow_parameters_without_losing_authored_text() {
     apply(&mut s, crate::parameters::SET, json!({"scope":"project","name":"SIGNAL","value":"~{RESET}"}));
     let old = s.snapshot().unwrap();
     assert_eq!(old.electrical_connectivity().net_for(a).unwrap(), &[a, b]);
+    let graph = old.electrical_connectivity();
+    let displayed = graph.net_name(graph.net_index_for(a).unwrap());
+    assert!(displayed.contains("RESET") && !displayed.contains("SIGNAL"), "{displayed}");
     assert_eq!(old.net_labels()[0].name, "${SIGNAL}");
     let docs = persistence::encode_documents(old.clone()).unwrap();
     let header: Value = serde_json::from_slice(&docs[persistence::ENTRY_POINT]).unwrap();
@@ -414,4 +417,29 @@ fn scalar_variable_names_follow_parameters_without_losing_authored_text() {
     assert_eq!(old.electrical_connectivity().net_for(a).unwrap(), &[a, b]);
     s.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(s.project().unwrap().electrical_connectivity().net_for(a).unwrap(), &[a, b]);
+}
+
+/// Power annotations and electrical names share one namespace, including unresolved locals.
+#[test]
+fn power_annotation_variables_match_electrical_names() {
+    let mut s = session();
+    let sheet = s.project().unwrap().sheet_target();
+    let definition = s.libraries().latest_symbol("power", "vcc").unwrap();
+    apply(
+        &mut s,
+        PLACE_SYMBOL,
+        json!({"sheet":sheet.id(),"library":"power","definition":"vcc","definition_revision":definition.revision(),"definition_digest":library::sources::symbol_digest(&definition).unwrap(),"x_nm":0,"y_nm":0}),
+    );
+    let symbol = s.project().unwrap().symbols()[0].id();
+    let reference = s.project().unwrap().reference(&s.project().unwrap().symbols()[0]);
+    apply(&mut s, crate::parameters::SET, json!({"scope":"project","name":"SIGNAL","value":"VDD"}));
+    for (expression, expected) in [("${SIGNAL}", "VDD"), ("${REFERENCE}", "${REFERENCE}")] {
+        apply(&mut s, crate::SET_SYMBOL_FIELDS, json!({"sheet":sheet.id(),"symbol":symbol,"reference":reference,"value":expression}));
+        let project = s.project().unwrap();
+        let symbol = &project.symbols()[0];
+        let terminal = symbol.terminals()[0];
+        assert_eq!(project.resolve_symbol_text(symbol, expression).text, expected);
+        let graph = project.electrical_connectivity();
+        assert_eq!(graph.net_name(graph.net_index_for(terminal).unwrap()), expected);
+    }
 }

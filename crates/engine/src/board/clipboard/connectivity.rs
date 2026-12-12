@@ -28,7 +28,7 @@ pub(super) fn validate(project: &Project, circuits: &[Circuit], components: &BTr
             .chain(p.power_terminals().map(|(end, name, _)| (end, name)))
         {
             if let Some(group) = graph.net_index_for_endpoint(endpoint) {
-                globals.entry((index, group)).or_default().insert(name.into());
+                globals.entry((index, group)).or_default().insert(p.resolved_net_name(name).into_owned());
             }
         }
     }
