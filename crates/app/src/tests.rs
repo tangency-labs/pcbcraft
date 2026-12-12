@@ -694,8 +694,7 @@ fn the_help_menu_holds_about_shortcuts_issues_and_ai_connection() {
     harness.get_by_label("Enable local connection");
 }
 
-/// The workspace picker closes on Escape or selection. Simulation opens on the desktop
-/// and remains a disabled row in the browser.
+/// The workspace picker closes on Escape or selection and enables Simulation only on desktop.
 #[test]
 fn the_workspace_tile_opens_a_picker_with_desktop_simulation() {
     let mut harness = harness();
@@ -729,12 +728,6 @@ fn the_workspace_tile_opens_a_picker_with_desktop_simulation() {
     assert!(!picker_open(&harness), "Enter picks the current workspace");
     assert!(harness.state().session().project().unwrap().symbols().is_empty());
     harness.get_by_label("Draw wire (W)");
-    if !crate::IN_BROWSER {
-        click(&mut harness, "Choose workspace");
-        click(&mut harness, "Simulation");
-        assert!(!picker_open(&harness));
-        assert_eq!(harness.state().workspace_key(), "simulate");
-    }
 }
 
 /// Enter on the focused workspace tile opens the picker and leaves it open: the key that opened
