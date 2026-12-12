@@ -645,9 +645,10 @@ impl PcbApp {
         self.app_bar(ui, enabled);
         self.integrated_titlebar = previous;
         let main = self.views.host == self.views.main;
-        if main {
-            // Editor actions cannot run here, so their bindings never block the Assistant chords.
-            self.assistant_shortcuts(&ctx, &crate::keymap::inactive_outside_editors());
+        // Editor actions cannot run here, so their bindings never block the Assistant chords.
+        let assistant_keys = main && self.assistant_shortcuts(&ctx, &crate::keymap::inactive_outside_editors());
+        if enabled && !assistant_keys {
+            self.render_shortcuts(&ctx);
         }
         let area = ui
             .add_enabled_ui(enabled, |ui| {
@@ -687,7 +688,7 @@ impl PcbApp {
         };
         let tools = [
             tool(ToolIcon::Shared("folder"), "Browse…", "Choose a board in this project", self.session.project().is_some()),
-            tool(ToolIcon::Fit, "Fit", "Fit the board", state.mesh.is_some()),
+            RibbonTool { shortcut: "F", ..tool(ToolIcon::Fit, "Fit", "Fit the board", state.mesh.is_some()) },
             toggle,
         ];
         let search = self.command_search_shortcut();
@@ -869,6 +870,7 @@ impl PcbApp {
             &painter,
             canvas,
             tokens.canvas,
+            None,
             pcbcraft_chrome::canvas_scheme::classic().background.lerp_to_gamma(tokens.canvas, 0.6),
         );
         // The bar sits clear of the cards, the compass and what the window floats over the pane;
@@ -1000,6 +1002,74 @@ impl PcbApp {
             self.begin_layer_color(id, layer.to_string());
         }
         self.note_navigation_bar(bar_rect);
+    }
+}
+
+/// Unmodified keyboard shortcuts for the focused 3D render pane, matching [`StandardView`].
+const VIEW_SHORTCUTS: [(egui::Key, StandardView); 7] = [
+    (egui::Key::Num1, StandardView::Top),
+    (egui::Key::Num2, StandardView::Bottom),
+    (egui::Key::Num3, StandardView::Front),
+    (egui::Key::Num4, StandardView::Back),
+    (egui::Key::Num5, StandardView::Left),
+    (egui::Key::Num6, StandardView::Right),
+    (egui::Key::Num0, StandardView::Iso),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenderShortcut {
+    Orient(StandardView),
+    Fit,
+}
+
+/// Consume one key press only when no modifier key is held (unlike `InputState::consume_key`,
+/// which ignores Shift on non-letter keys such as digits).
+fn consume_unmodified_key(input: &mut egui::InputState, key: egui::Key) -> bool {
+    let mut consumed = false;
+    input.events.retain(|event| {
+        if !consumed
+            && let egui::Event::Key { key: event_key, pressed: true, modifiers, .. } = event
+            && *event_key == key
+            && modifiers.matches_exact(egui::Modifiers::NONE)
+        {
+            consumed = true;
+            return false;
+        }
+        true
+    });
+    consumed
+}
+
+impl PcbApp {
+    /// Named-view and fit keyboard shortcuts for the focused 3D render pane.
+    fn render_shortcuts(&mut self, ctx: &Context) {
+        if !ctx.input(|input| input.focused) || self.navigation_blocked() || egui::Popup::is_any_open(ctx) || ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let id = self.views.active.id();
+        let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut()) else { return };
+        let action = ctx.input_mut(|input| {
+            if !input.modifiers.is_none() {
+                return None;
+            }
+            for (key, view) in VIEW_SHORTCUTS {
+                if consume_unmodified_key(input, key) {
+                    return Some(RenderShortcut::Orient(view));
+                }
+            }
+            consume_unmodified_key(input, egui::Key::F).then_some(RenderShortcut::Fit)
+        });
+        match action {
+            Some(RenderShortcut::Orient(view)) => {
+                state.orient(view);
+                self.repaint_editors(ctx);
+            }
+            Some(RenderShortcut::Fit) => {
+                state.fit();
+                self.repaint_editors(ctx);
+            }
+            None => {}
+        }
     }
 }
 
@@ -2012,5 +2082,109 @@ mod tests {
         let state = h.state().views.active.render.as_ref().unwrap();
         assert!(state.mesh.is_some());
         assert_eq!(state.camera, camera);
+    }
+
+    /// Named-view and fit keyboard shortcuts orient or fit only the focused 3D render pane
+    /// matching `StandardView`, ignore modified chords, dialogs, text fields and unfocused panes,
+    /// and never edit the project.
+    #[test]
+    fn named_view_and_fit_shortcuts_match_standard_views_and_respect_focus_gates() {
+        let mut h = harness();
+        h.set_size(egui::vec2(1280., 850.));
+        resistor_with_board_at_origin(&mut h);
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        app.session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": app.session.revision()})).unwrap();
+        outline(&mut app.session, [[-7_000_000, -5_000_000], [7_000_000, -5_000_000], [7_000_000, 5_000_000], [-7_000_000, 5_000_000]]);
+        let pcb = app.views.active.id();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+        app.place_render(&ctx, Placement::Beside).unwrap();
+        let render = app.views.active.id();
+        assert_ne!(render, pcb);
+        wait_for_preview(&mut h);
+        let project_before = h.state().session.inspect();
+
+        let cases = [
+            (egui::Key::Num1, StandardView::Top, "top"),
+            (egui::Key::Num2, StandardView::Bottom, "bottom"),
+            (egui::Key::Num3, StandardView::Front, "front"),
+            (egui::Key::Num4, StandardView::Back, "back"),
+            (egui::Key::Num5, StandardView::Left, "left"),
+            (egui::Key::Num6, StandardView::Right, "right"),
+            (egui::Key::Num0, StandardView::Iso, "isometric"),
+        ];
+        for (key, view, label) in cases {
+            h.key_press(key);
+            h.run();
+            let state = h.state().views.view(render).unwrap().render.as_ref().unwrap();
+            let mut expected = state.camera;
+            expected.set_view(view);
+            assert_eq!(state.camera, expected, "{label} camera should match StandardView::{view:?}");
+            assert_eq!(state.orientation(), Some(label));
+        }
+
+        // Fit shortcut requests a fit without changing the current orientation.
+        h.key_press(egui::Key::Num3);
+        h.run();
+        let before_fit = {
+            let state = h.state_mut().views.view_mut(render).unwrap().render.as_mut().unwrap();
+            state.fit = false;
+            state.camera
+        };
+        h.key_press(egui::Key::F);
+        h.run();
+        let state = h.state().views.view(render).unwrap().render.as_ref().unwrap();
+        assert!(state.fit, "F should request a 3D view fit");
+        assert_eq!(state.camera, before_fit, "Fit should preserve orientation");
+        assert_eq!(state.orientation(), Some("front"));
+
+        // Modified chords must not trigger named-view or fit shortcuts.
+        h.state_mut().views.view_mut(render).unwrap().render.as_mut().unwrap().fit = false;
+        for (modifiers, key) in [
+            (egui::Modifiers::COMMAND, egui::Key::Num1),
+            (egui::Modifiers::SHIFT, egui::Key::Num2),
+            (egui::Modifiers::ALT, egui::Key::Num0),
+            (egui::Modifiers::COMMAND, egui::Key::F),
+            (egui::Modifiers::SHIFT, egui::Key::F),
+        ] {
+            h.key_press_modifiers(modifiers, key);
+            h.run();
+            let state = h.state().views.view(render).unwrap().render.as_ref().unwrap();
+            assert_eq!(state.orientation(), Some("front"), "{modifiers:?}+{key:?} must not change orientation");
+            assert!(!state.fit, "{modifiers:?}+{key:?} must not trigger fit");
+        }
+
+        // Open dialogs and focused text inputs must block 3D view shortcuts.
+        click(&mut h, "Choose a board in this project");
+        assert!(matches!(h.state().dialog, Dialog::BrowseRenderBoard(_)));
+        h.key_press(egui::Key::Num1);
+        h.key_press(egui::Key::F);
+        h.run();
+        let state = h.state().views.view(render).unwrap().render.as_ref().unwrap();
+        assert_eq!(state.orientation(), Some("front"));
+        assert!(!state.fit);
+        click(&mut h, "Cancel");
+
+        click(&mut h, "Assistant");
+        h.get_by_role(egui::accesskit::Role::MultilineTextInput).click();
+        h.run();
+        h.key_press(egui::Key::Num2);
+        h.key_press(egui::Key::F);
+        h.run();
+        let state = h.state().views.view(render).unwrap().render.as_ref().unwrap();
+        assert_eq!(state.orientation(), Some("front"));
+        assert!(!state.fit);
+        click(&mut h, "Close Assistant");
+
+        // Focusing the sibling PCB pane leaves the 3D render pane untouched by 3D view keys.
+        h.state_mut().activate_editor(&ctx, pcb);
+        h.run();
+        h.key_press(egui::Key::Num1);
+        h.run();
+        let state = h.state().views.view(render).unwrap().render.as_ref().unwrap();
+        assert_eq!(state.orientation(), Some("front"));
+        assert!(!state.fit);
+
+        assert_eq!(h.state().session.inspect(), project_before);
     }
 }

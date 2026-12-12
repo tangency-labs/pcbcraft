@@ -356,6 +356,11 @@ pub struct GraphicView {
     pub exact: bool,
     /// This path belongs to the generated reference text rather than fixed footprint artwork.
     pub reference: bool,
+    /// The vertical space a courtyard claims; the default band for every other graphic.
+    pub height: super::definition::HeightBand,
+    /// Whether the authored graphic explicitly recorded a height bound, even if it matches the
+    /// default band from 0 mm up.
+    pub height_explicit: bool,
 }
 
 /// One disposable board presentation cache shared by history and sheet projections. Changing
@@ -477,8 +482,12 @@ impl Project {
         let default = self.board_target().ok_or_else(|| crate::CommandError::Unavailable("no physical board exists; create a board first".into()))?;
         match id {
             None => Ok(default),
-            Some(id) if id == default.board.to_string() => Ok(default),
-            Some(_) => Err(crate::CommandError::NotFound("unknown board ID".to_owned())),
+            // Compare the parsed value so an uppercase spelling of the same board UUID
+            // resolves; any other identity or malformed text stays a refusal.
+            Some(id) => match uuid::Uuid::parse_str(id) {
+                Ok(parsed) if parsed == default.board => Ok(default),
+                _ => Err(crate::CommandError::NotFound("unknown board ID".to_owned())),
+            },
         }
     }
 }
@@ -1102,6 +1111,14 @@ fn graphics(project: &Project, footprint: &super::Footprint, reference: &str, va
 
 /// Generate paths only for a cold placement, a changed immutable input, or a poisoned cache.
 /// Cached and uncached results use exactly the same physical silkscreen/reference geometry.
+///
+/// Each view carries the height of its source graphic: an outline rectangle or an artwork
+/// path reports its own `height_band()` (the authored minimum/maximum, or the default band
+/// from 0 mm up when none is stored) and sets `height_explicit` when either bound was
+/// authored, even if it equals the default. Silkscreen paths and the generated reference
+/// lettering from [`reference_graphics`] have no authored height, so they always get the
+/// default band with `height_explicit` false. A placement whose definition is missing
+/// yields no views.
 fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &str) -> Vec<GraphicView> {
     let Some(definition) = project.board.definition_for(footprint) else { return Vec::new() };
     let style = project.board.silkscreen.unwrap_or_default();
@@ -1117,6 +1134,8 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
             closed: true,
             exact: true,
             reference: false,
+            height: g.height_band(),
+            height_explicit: g.has_height(),
         })
         .collect();
     for artwork in &definition.artwork {
@@ -1138,6 +1157,8 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
                     crate::library_graphics::Geometry::Rectangle { .. } | crate::library_graphics::Geometry::Polyline { closed: true, .. }
                 ),
                 reference: false,
+                height: artwork.height_band(),
+                height_explicit: artwork.has_height(),
             });
         }
     }
@@ -1149,12 +1170,17 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
         closed: path.closed,
         exact: false,
         reference: false,
+        height: Default::default(),
+        height_explicit: false,
     }));
     result.extend(reference_graphics(project, footprint, reference, footprint.reference_offset.unwrap_or(super::DEFAULT_REFERENCE_OFFSET)));
     result
 }
 
 /// Place the complete generated lettering at the automatic anchor plus the library and placement offsets.
+///
+/// The lettering is generated, never authored, so every path gets the default height band
+/// with `height_explicit` false. A placement whose definition is missing yields no paths.
 fn reference_graphics(project: &Project, footprint: &super::Footprint, reference: &str, offset: Point) -> Vec<GraphicView> {
     let Some(definition) = project.board.definition_for(footprint) else { return Vec::new() };
     let style = project.board.silkscreen.unwrap_or_default();
@@ -1177,6 +1203,8 @@ fn reference_graphics(project: &Project, footprint: &super::Footprint, reference
             closed: false,
             exact: false,
             reference: true,
+            height: Default::default(),
+            height_explicit: false,
         })
         .collect()
 }

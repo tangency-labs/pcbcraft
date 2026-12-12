@@ -249,7 +249,7 @@ fn a_cat_ref_transforms_and_closed_catalog() {
                 .collect();
             assert_eq!(corners, vec![expected[3], expected[2], expected[1], expected[0]]);
             let edges = available.iter().filter(|(r, _)| matches!(r, Reference::PadEdge {pad,..} if pad == &number)).count();
-            assert_eq!(edges, if angle % 90 == 0 && pad_turn % 90 == 0 { 4 } else { 0 });
+            assert_eq!(edges, 4, "a rectangle offers its four sides at any whole-degree turn");
         }
     }
     let mut p = base.clone();
@@ -1254,7 +1254,8 @@ fn a_format_arc_relations_allow_unchanged_arc_edits_and_disclose_loss() {
     assert_eq!(err.details()["reason"], "arc_board");
 }
 
-/// Real native alignment and quarter turns remeasure only; a non-quarter turn discloses loss.
+/// Real native alignment and turns remeasure only: a quarter turn changes the projection axis,
+/// any other whole-degree turn measures across the slanted edge, and none discloses a loss.
 #[test]
 fn a_preview_edge_align_and_reference_axis_turn_without_follow() {
     let mut s = fixture(false);
@@ -1277,9 +1278,12 @@ fn a_preview_edge_align_and_reference_axis_turn_without_follow() {
     run(&mut s, APPLY, decision(&p)).unwrap();
     assert_eq!(run(&mut s, LIST, json!({})).unwrap()["relations"][0]["measure"]["axis"], "y");
     let p = reviewed(&mut s, crate::SET_FOOTPRINT_TRANSFORM, transform(0, y, 37));
+    assert_eq!(p["disclosure"]["losses"], json!([]));
     run(&mut s, APPLY, decision(&p)).unwrap();
+    assert_eq!(run(&mut s, LIST, json!({})).unwrap()["relations"][0]["measure"]["kind"], "perpendicular");
     run(&mut s, crate::SET_FOOTPRINT_TRANSFORM, transform(0, y, 0)).unwrap();
-    assert_eq!(run(&mut s, LIST, json!({})).unwrap()["relations"][0]["status"], "lost");
+    let row = run(&mut s, LIST, json!({})).unwrap()["relations"][0].clone();
+    assert_eq!((&row["status"], &row["measure"]["axis"]), (&json!("reference"), &json!("x")));
     assert_eq!(s.project().unwrap().board.footprints()[2], p0);
 }
 
@@ -1499,10 +1503,12 @@ fn a_drc_relation_advisory_matches_sync_resumable_and_captured_history() {
     let first = pick(&mut s, 0, "fp.origin", None);
     let second = pick(&mut s, 1, "fp.origin", None);
     let edge = pick(&mut s, 2, "pad.edge", Some("1"));
-    let live = add(&mut s, "aligned", origin(), first.clone());
+    let parallel = pick(&mut s, 1, "pad.edge", Some("1"));
+    let live = add(&mut s, "aligned", origin(), first);
     let suppressed = add(&mut s, "horizontal", origin(), second.clone());
     run(&mut s, EDIT, json!({"id":suppressed,"edit":{"suppressed":true}})).unwrap();
-    let lost = add(&mut s, "point_edge", first, edge);
+    // Turning one edge out of parallel loses the gap.
+    let lost = add(&mut s, "gap", parallel, edge);
     let f = &s.project().unwrap().board.footprints()[2];
     let transform = json!({"footprint":format!("footprint-{}",f.id),"x_nm":f.x_nm,"y_nm":f.y_nm,"rotation":37});
     let review = reviewed(&mut s, crate::SET_FOOTPRINT_TRANSFORM, transform);
@@ -1877,8 +1883,9 @@ fn a_eco_compat_exact_base_command_contracts() {
     }
     let changes = crate::command_api::compare_snapshots(&base, &current).unwrap();
     assert!(!changes.is_empty());
-    // The zone layer selectors (#1062) raised the API version from the retained base's 2.
-    assert_eq!((base["command_api_version"].as_u64(), current["command_api_version"].as_u64()), (Some(2), Some(3)));
+    // The zone layer selectors (#1062) raised the API version from the retained base's 2, and
+    // the check command's exclusive-selection oneOf raised it again to 4.
+    assert_eq!((base["command_api_version"].as_u64(), current["command_api_version"].as_u64()), (Some(2), Some(4)));
     for (name, prior) in base["commands"].as_object().unwrap() {
         let mut now = current["commands"][name].clone();
         if name.as_str() == crate::ADD_TRACKS {
@@ -1900,10 +1907,12 @@ fn a_eco_compat_exact_base_command_contracts() {
                 );
             }
             crate::library::check::CHECK => {
-                // The optional mixed-contact warning (#968) adds one severity override. Only that
-                // rule is removed, so any other change to the check's contract still shows as drift.
+                // The optional mixed-contact warning (#968) adds one severity override. Only the
+                // new rules are removed, so any other change to the check's contract still shows as drift.
                 let severity = props["severity"]["properties"].as_object_mut().unwrap();
                 assert!(severity.remove("symbol.contact.mixed").is_some());
+                // The optional missing-courtyard warning adds one more override the same way.
+                assert!(severity.remove("footprint.courtyard.missing").is_some());
             }
             update::PREVIEW_UPDATE => {
                 assert!(props.remove("remap_choices").is_some());
@@ -1911,6 +1920,10 @@ fn a_eco_compat_exact_base_command_contracts() {
             update::APPLY_UPDATE => {
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
+            }
+            board::track::ADD_TRACKS => {
+                assert!(props.remove("remove_loops").is_some());
+                assert!(props.remove("dry_run").is_some());
             }
             board::clipboard::COPY | board::clipboard::CUT | board::clipboard::DELETE | board::movement::MOVE_ITEMS => {
                 assert!(props["items"]["properties"].as_object_mut().unwrap().remove("arcs").is_some());
@@ -1934,8 +1947,16 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert_eq!(params.remove("if"), Some(json!({"required": ["recipe"]})));
                 assert_eq!(params.remove("then"), Some(json!({"properties": {"configuration": {"type": "null"}}})));
             }
-            // Optional solder mask entries added to the shared stackup schema (#907).
-            board::identity::CREATE_BOARD | crate::INITIALIZE_BOARD_SETUP | crate::PREVIEW_BOARD_SETUP | crate::SET_BOARD_SETUP => {
+            // Optional solder mask entries added to the shared stackup schema (#907). Reference
+            // intent ships as optional ECO inputs on the two setup commands.
+            board::identity::CREATE_BOARD | crate::INITIALIZE_BOARD_SETUP => {
+                let stackup = props["setup"]["properties"]["stackup"]["properties"].as_object_mut().unwrap();
+                assert!(stackup.remove("front_solder_mask").is_some());
+                assert!(stackup.remove("back_solder_mask").is_some());
+            }
+            crate::PREVIEW_BOARD_SETUP | crate::SET_BOARD_SETUP => {
+                assert!(props.remove("reference_intent").is_some());
+                assert!(props.remove("review_reference_bindings").is_some());
                 let stackup = props["setup"]["properties"]["stackup"]["properties"].as_object_mut().unwrap();
                 assert!(stackup.remove("front_solder_mask").is_some());
                 assert!(stackup.remove("back_solder_mask").is_some());
@@ -1948,6 +1969,9 @@ fn a_eco_compat_exact_base_command_contracts() {
                 for field in ["net", "net_id", "net_status", "connected_to_pad", "geometry_error"] {
                     assert_eq!(item.remove(field), Some(json!({})), "{field}");
                 }
+            }
+            crate::ADD_DRAWING | crate::SET_DRAWING => {
+                assert!(props.remove("arcs").is_some());
             }
             // Optional multi-unit placement (#917): which units, columns and the gap between them.
             crate::part_instances::PLACE_PART => {
@@ -1977,6 +2001,11 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::annotation::PREVIEW => {
                 let parts = json!({"type":"array","minItems":1,"maxItems":4096,"uniqueItems":true,"items":{"type":"string","pattern":"^component-[1-9][0-9]*$"}});
                 assert_eq!(props.remove("part_instances"), Some(parts), "{name}");
+            }
+            // Independent Simulation source settings are optional (#1265). Compare every
+            // pre-existing field and the original required list below.
+            crate::SET_SYMBOL_FIELDS => {
+                assert_eq!(props.remove("simulation_source"), Some(crate::schematic::source::schema()));
             }
             // Optional percent text for the standard tolerance requirement (#889).
             crate::part_instances::SET_FIELDS => {
@@ -2193,7 +2222,7 @@ fn gap_parallel_saved_witness_remains_readable_when_original_features_are_missin
     assert_eq!(relations.relations.len(), 1);
     assert_eq!(relations.relations[0].kind, Kind::Gap);
     assert!(matches!(relations.relations[0].state, State::Lost { since_revision } if since_revision > 0));
-    assert!(relations.relations[0].last_resolved[0].parallel_segments(relations.relations[0].last_resolved[1]));
+    assert!(catalog::parallel(relations.relations[0].last_resolved[0], relations.relations[0].last_resolved[1]));
 
     // Horizontal parallel saved witnesses remain equally readable when original features are absent.
     let path = test_board_path(&docs);

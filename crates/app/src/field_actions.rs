@@ -21,10 +21,10 @@ impl PcbApp {
 
     /// D opens the hovered body's/field's owner, falling back to a single selected symbol.
     /// This host action does not change selection, project revision, saved data or undo history.
-    pub(super) fn open_datasheet(&mut self, ui: &Ui, project: &Project) {
+    pub(super) fn open_datasheet(&mut self, ui: &Ui, project: &Project, sources: &crate::schematic_canvas::fields::SourceLabels) {
         let rect = ui.available_rect_before_wrap();
         let hovered = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)).and_then(|pointer| {
-            crate::schematic_canvas::fields::at(ui, project, &self.views.active.camera, rect, pointer)
+            crate::schematic_canvas::fields::at(ui, project, &self.views.active.camera, rect, pointer, sources)
                 .map(|field| field.symbol)
                 .or_else(|| crate::schematic_canvas::symbol_at(project, &self.views.active.camera, rect, pointer).map(|(symbol, _)| symbol.id()))
         });

@@ -195,6 +195,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Sheet(edit) => ("sheet", None, owned(edit.dismiss_target())),
         Dialog::Hierarchy(edit) => ("hierarchy", None, owned(edit.dismiss_target())),
         Dialog::SplitSheet(edit) => ("split_sheet", Some("Move to New Sheet"), owned(edit.dismiss_target())),
+        Dialog::MergeSheet(edit) => ("merge_sheet", Some("Merge into Parent Sheet"), owned(edit.dismiss_target())),
         Dialog::WireCleanup(edit) => ("wire_cleanup", Some("Clean Up Wires"), owned(edit.dismiss_target())),
         Dialog::NetLabel(_) => ("net_label", None, fixed("net_label_properties:cancel")),
         Dialog::Text(_) => ("text", None, fixed("sheet_text_properties:cancel")),
@@ -229,6 +230,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::LibraryPinRemap(draft) => (PIN_REMAP.0, PIN_REMAP.1, owned(draft.dismiss_target())),
         Dialog::LibraryPinTable(draft) => ("library_pin_table", Some("Pin table preview"), owned(draft.dismiss_target())),
         Dialog::LibraryPinList(_) => ("library_pin_list", Some("Pin table"), fixed("library_pin_list:cancel")),
+        Dialog::LibrarySimulationModel(_) => ("library_simulation_model", Some("Simulation model"), fixed("library_simulation_model:cancel")),
         Dialog::LibraryLandPattern(draft) => ("library_land_pattern", Some("Check land pattern deviation"), owned(draft.dismiss_target())),
         Dialog::LibraryPublish(_) => ("library_publish", None, fixed("library_publish:cancel")),
         Dialog::PartReference(_) => ("part_reference", None, fixed("part_reference_picker:cancel")),
@@ -385,6 +387,7 @@ mod tests {
             | Dialog::Arrangement(_)
             | Dialog::Hierarchy(_)
             | Dialog::SplitSheet(_)
+            | Dialog::MergeSheet(_)
             | Dialog::WireCleanup(_)
             | Dialog::Footprint(_)
             | Dialog::BoardColor(_)
@@ -401,6 +404,7 @@ mod tests {
             | Dialog::LibraryPinRemap(_)
             | Dialog::LibraryPinTable(_)
             | Dialog::LibraryPinList(_)
+            | Dialog::LibrarySimulationModel(_)
             | Dialog::LibraryLandPattern(_)
             | Dialog::LibraryPublish(_)
             | Dialog::PartReference(_) => Checked::Source,

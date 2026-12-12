@@ -25,13 +25,26 @@ pub(super) struct Edit {
 }
 
 impl PcbApp {
-    /// Resolve a visible component field or label name from its captured view, without changing selection,
-    /// appearance, geometry or history. Missing/stale targets cannot start an editor.
+    /// Edit a field or label name in its originating view. Simulation source values instead select
+    /// the source and open typed Properties. A missing or stale target cannot start an editor.
     pub(super) fn begin_inline_text(&mut self, source: ViewInput, target: Target) {
         if !self.views.active.accepts(source, &self.session) {
             return;
         }
         let Some(project) = self.views.active.snapshot(&self.session) else { return };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Target::Symbol { symbol, field } = &target
+            && field == "value"
+            && project
+                .symbol(symbol)
+                .and_then(|placement| project.component(placement))
+                .and_then(|component| component.definition.simulation.as_ref())
+                .is_some_and(|binding| binding.model.is_source())
+        {
+            self.select(pcbcraft_engine::selection::Selection::one_symbol(symbol.clone()));
+            self.edit_selected(crate::schematic_canvas::SymbolAction::EditFields);
+            return;
+        }
         let content = match &target {
             Target::Symbol { symbol, field } => {
                 project.symbols().iter().find(|s| s.id() == *symbol).and_then(|s| project.component(s)).and_then(|c| match field.as_str() {

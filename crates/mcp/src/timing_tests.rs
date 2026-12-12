@@ -772,3 +772,24 @@ fn every_listed_tool_answers_the_same_timed_and_untimed() {
         assert!(record.ok, "{record:?}");
     }
 }
+
+/// The resource list and the schematic-to-PCB guide answer the same timed and untimed.
+#[test]
+fn headless_workflow_guide_resource_answers_the_same_timed_and_untimed() {
+    let project = sample_project();
+    let transcript = vec![
+        json!({"jsonrpc":"2.0","id":1,"method":"resources/list"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"pcbcraft://guides/schematic-to-pcb"}}),
+    ];
+    let untimed = run_session(Arc::clone(&project), &transcript, None);
+    let (sink, captured) = TimingSink::memory();
+    let timed = run_session(project, &transcript, Some(sink));
+    assert_eq!(timed, untimed, "resource requests must answer byte-identically");
+
+    let replies: Vec<Value> = std::str::from_utf8(&untimed).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert!(replies[0]["result"]["resources"].as_array().unwrap().iter().any(|r| r["uri"] == "pcbcraft://guides/schematic-to-pcb"), "{}", replies[0]);
+    assert_eq!(replies[1]["result"]["contents"][0]["mimeType"], "text/markdown", "{}", replies[1]);
+    let records = captured.lock().unwrap().clone();
+    assert_eq!(records.len(), transcript.len());
+    assert!(records.iter().all(|record| record.ok), "{records:?}");
+}

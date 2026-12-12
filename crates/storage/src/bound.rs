@@ -9,11 +9,15 @@ use std::fs;
 use std::path::PathBuf;
 
 use std::{
+    ffi::OsStr,
     fs::File,
     io::{self, Read},
     path::Path,
     sync::Arc,
 };
+
+#[cfg(test)]
+type OutputCheckpoint = Box<dyn FnMut(&str) -> io::Result<()>>;
 
 #[cfg(test)]
 thread_local! {
@@ -23,6 +27,20 @@ thread_local! {
     /// Test seam: while set on this thread, [`Directory::identity`] fails as an unreadable
     /// identity would.
     pub(crate) static DENY_IDENTITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test seam for [`ExternalOutput::write_new`]: tests may interleave filesystem changes or
+    /// inject failures at `after_open_parent` (Unix only, inside `check_parent_chain`, after
+    /// `openat("..")` opens the next parent during the upward walk), `after_confirm_parent` (Unix
+    /// only, inside `check_parent_chain`, after each top-down `openat("..")` confirmation step),
+    /// `after_walk` (inside `verify_location`, after `Self::walk` returns and before the
+    /// directory-identity comparison), `before_create` (after the pre-check, before creation),
+    /// `before_write` (after creation and post-create location check, before writing), and
+    /// `after_write` (Unix only, after writing and before the final location check).
+    static OUTPUT_CHECKPOINT: std::cell::RefCell<Option<OutputCheckpoint>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn output_checkpoint(step: &str) -> io::Result<()> {
+    OUTPUT_CHECKPOINT.with(|hook| hook.borrow_mut().as_mut().map_or(Ok(()), |hook| hook(step)))
 }
 
 #[derive(Clone, Debug)]
@@ -33,11 +51,20 @@ pub(super) struct Directory {
     // Windows forbids renaming/deleting any captured ancestor while these handles live.
     #[cfg(windows)]
     ancestors: Vec<Arc<File>>,
+    #[cfg(windows)]
+    share_write: bool,
 }
 
 impl Directory {
     /// Capture a non-symlink project root. Its caller supplies the trusted host-selected prefix.
     pub(super) fn open(path: &Path) -> io::Result<Self> {
+        Self::open_with(path, true)
+    }
+
+    /// External output selection also denies concurrent Windows reparse-point changes.
+    fn open_with(path: &Path, share_write: bool) -> io::Result<Self> {
+        #[cfg(not(windows))]
+        let _ = share_write;
         #[cfg(test)]
         if DENY_OPEN.with(std::cell::Cell::get) {
             return Err(io::Error::other("Too many open files (test)"));
@@ -45,7 +72,7 @@ impl Directory {
         #[cfg(unix)]
         let file = File::from(rustix::fs::open(path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?);
         #[cfg(windows)]
-        let file = windows_directory(path)?;
+        let file = windows_directory(path, share_write)?;
         #[cfg(not(any(unix, windows)))]
         let file = File::open(path)?;
         Ok(Self {
@@ -54,6 +81,8 @@ impl Directory {
             path: path.to_owned(),
             #[cfg(windows)]
             ancestors: Vec::new(),
+            #[cfg(windows)]
+            share_write,
         })
     }
 
@@ -95,7 +124,7 @@ impl Directory {
         }
         #[cfg(windows)]
         {
-            let current = windows_directory(path)?;
+            let current = windows_directory(path, self.share_write)?;
             Ok(windows_identity(&self.file)? == windows_identity(&current)?)
         }
         #[cfg(not(any(unix, windows)))]
@@ -109,6 +138,11 @@ impl Directory {
     /// symlink: an AlreadyExists result still goes through the no-follow open and type check.
     pub(super) fn child(&self, name: &str, create: bool) -> io::Result<Option<Self>> {
         component(name)?;
+        self.child_component(OsStr::new(name), create)
+    }
+
+    /// `name` must have already been validated as one ordinary native filename.
+    fn child_component(&self, name: &OsStr, create: bool) -> io::Result<Option<Self>> {
         let open = || {
             #[cfg(unix)]
             return rustix::fs::openat(
@@ -120,7 +154,7 @@ impl Directory {
             .map(File::from)
             .map_err(io::Error::from);
             #[cfg(windows)]
-            return windows_directory(&self.path.join(name));
+            return windows_directory(&self.path.join(name), self.share_write);
             #[cfg(not(any(unix, windows)))]
             return Err(io::Error::new(io::ErrorKind::Unsupported, "Handle-bound directory traversal is unsupported on this platform"));
         };
@@ -128,7 +162,7 @@ impl Directory {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound && !create => return Ok(None),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if self.make_dir(name)? {
+                if self.make_dir_component(name)? {
                     self.sync()?;
                 }
                 open()?
@@ -141,6 +175,8 @@ impl Directory {
             path: self.path.join(name),
             #[cfg(windows)]
             ancestors: self.ancestors.iter().cloned().chain(std::iter::once(self.file.clone())).collect(),
+            #[cfg(windows)]
+            share_write: self.share_write,
         }))
     }
 
@@ -150,6 +186,11 @@ impl Directory {
     /// is opened or synced here, so the caller can record ownership before any later step fails.
     pub(super) fn make_dir(&self, name: &str) -> io::Result<bool> {
         component(name)?;
+        self.make_dir_component(OsStr::new(name))
+    }
+
+    /// `name` must have already been validated as one ordinary native filename.
+    fn make_dir_component(&self, name: &OsStr) -> io::Result<bool> {
         #[cfg(unix)]
         let created = rustix::fs::mkdirat(self.file.as_ref(), name, Mode::from_raw_mode(0o777)).map_err(io::Error::from);
         #[cfg(not(unix))]
@@ -236,6 +277,11 @@ impl Directory {
     /// Create an unused recovery temporary without following or truncating an existing leaf.
     pub(super) fn create(&self, name: &str) -> io::Result<File> {
         component(name)?;
+        self.create_component(OsStr::new(name))
+    }
+
+    /// `name` must have already been validated as one ordinary native filename.
+    fn create_component(&self, name: &OsStr) -> io::Result<File> {
         #[cfg(unix)]
         return rustix::fs::openat(
             self.file.as_ref(),
@@ -354,6 +400,238 @@ impl Directory {
     }
 }
 
+/// The directory retained by a split preview, also used to confirm its decoded payloads.
+#[derive(Debug)]
+pub struct PreviewFolder(pub(super) Directory);
+
+impl PreviewFolder {
+    /// Windows uses paths for child opens, so keep every ancestor pinned during bound reads.
+    pub(super) fn open(resolved: &Path) -> io::Result<Self> {
+        #[cfg(windows)]
+        let root = ExternalOutput::walk(resolved, None)?;
+        #[cfg(not(windows))]
+        let root = Directory::open(resolved)?;
+        Ok(Self(root))
+    }
+}
+
+/// A new output selected outside a split project. Retain the directory, not just its spelling,
+/// while the caller prepares the output bytes.
+#[derive(Debug)]
+pub struct ExternalOutput {
+    parent: Directory,
+    resolved: std::path::PathBuf,
+    name: std::ffi::OsString,
+    excluded: Directory,
+}
+
+impl ExternalOutput {
+    /// Resolve existing aliases once, walk the resolved components without following new links,
+    /// and refuse the project directory (by identity) anywhere on that walk or on the held
+    /// parent's upward Unix ancestry chain.
+    pub fn bind(output: &Path, project_folder: &PreviewFolder) -> io::Result<Self> {
+        let name = output_filename(output).ok_or_else(|| io::Error::other("snapshot output must have an ordinary filename"))?;
+        let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let resolved = std::fs::canonicalize(parent)?;
+        let excluded = project_folder.0.clone();
+        let parent = Self::walk(&resolved, Some(&excluded))?;
+        let bound = Self { parent, resolved, name: name.to_owned(), excluded };
+        #[cfg(unix)]
+        bound.check_parent_chain()?;
+        Ok(bound)
+    }
+
+    fn walk(resolved: &Path, excluded: Option<&Directory>) -> io::Result<Directory> {
+        let excluded = excluded.map(Directory::identity).transpose()?;
+        let mut chain: Vec<_> = resolved.ancestors().collect();
+        let root = chain.pop().ok_or_else(|| io::Error::other("Missing filesystem root"))?;
+        let mut directory = Directory::open_with(root, false)?;
+        loop {
+            if let Some(excluded) = &excluded
+                && &directory.identity()? == excluded
+            {
+                return Err(io::Error::other("snapshot output must be outside the input project folder"));
+            }
+            let Some(path) = chain.pop() else { return Ok(directory) };
+            let name =
+                path.file_name().filter(|name| ordinary_filename(name)).ok_or_else(|| io::Error::other("Invalid resolved directory component"))?;
+            directory = directory.child_component(name, false)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        }
+    }
+
+    /// Check upwards from the held destination, independently of the walk down its spelling.
+    /// Bound the walk by the selected path depth and fail closed if a move makes it deeper.
+    /// After reaching root, re-confirm each climbed directory's immediate `..` parent (top-down,
+    /// finishing with `self.parent`) so a concurrent move after `openat("..")` during the upward
+    /// walk fails closed instead of returning success along the stale parent chain. Because each
+    /// confirmation step is a separate `openat("..")` syscall, an ancestor renamed after its own
+    /// confirmation step is not re-checked within this same call (see [`Self::write_new`]).
+    #[cfg(unix)]
+    fn check_parent_chain(&self) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let identity = |file: &File| -> io::Result<_> {
+            let metadata = file.metadata()?;
+            Ok((metadata.dev(), metadata.ino()))
+        };
+        let excluded = identity(&self.excluded.file)?;
+        let mut directory = self.parent.file.try_clone()?;
+        let mut climbed = Vec::new();
+        for _ in self.resolved.ancestors() {
+            let here = identity(&directory)?;
+            if here == excluded {
+                return Err(io::Error::other("snapshot output must be outside the input project folder"));
+            }
+            let up = File::from(rustix::fs::openat(&directory, "..", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?);
+            #[cfg(test)]
+            output_checkpoint("after_open_parent")?;
+            let up_id = identity(&up)?;
+            if up_id == here {
+                for (child, expected_parent) in climbed.into_iter().rev() {
+                    let current_parent =
+                        File::from(rustix::fs::openat(&child, "..", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?);
+                    let current_parent_id = identity(&current_parent)?;
+                    if current_parent_id == excluded {
+                        return Err(io::Error::other("snapshot output must be outside the input project folder"));
+                    }
+                    if current_parent_id != expected_parent {
+                        return Err(io::Error::other("snapshot output ancestry changed"));
+                    }
+                    #[cfg(test)]
+                    output_checkpoint("after_confirm_parent")?;
+                }
+                return Ok(());
+            }
+            climbed.push((directory, up_id));
+            directory = up;
+        }
+        Err(io::Error::other("snapshot output ancestry changed"))
+    }
+
+    /// Verify the bound destination still sits at its selected path and outside the excluded
+    /// project folder. On Unix, check the upward `..` chain (with a post-root stability
+    /// confirmation) before the path walk, on walk errors, and again after the walk and
+    /// directory-identity comparison so a concurrent move into the project after [`Self::walk`]
+    /// returns or during the upward walk cannot pass on a stale parent chain.
+    fn verify_location(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        self.check_parent_chain()?;
+        #[cfg(unix)]
+        let current = match Self::walk(&self.resolved, Some(&self.excluded)) {
+            Ok(current) => current,
+            Err(error) => {
+                self.check_parent_chain()?;
+                return Err(error);
+            }
+        };
+        #[cfg(not(unix))]
+        let current = Self::walk(&self.resolved, Some(&self.excluded))?;
+        #[cfg(test)]
+        output_checkpoint("after_walk")?;
+        let same_directory = current.identity()? == self.parent.identity()?;
+        #[cfg(unix)]
+        self.check_parent_chain()?;
+        if !same_directory {
+            return Err(io::Error::other("snapshot output directory changed"));
+        }
+        Ok(())
+    }
+
+    /// Neither POSIX `unlinkat` nor safe `std::fs::remove_file` can conditionally remove a
+    /// directory entry only when it still refers to `file`. Close our handle without unlinking
+    /// by name so a concurrent replacement placed by another process is never deleted, and report
+    /// the cleanup limitation to the caller.
+    fn left_in_place(error: io::Error, file: File) -> io::Error {
+        drop(file);
+        io::Error::new(error.kind(), format!("{error}; created snapshot output could not be safely removed and was left in place"))
+    }
+
+    /// Verify the directory selection is still outside the excluded project folder, create the
+    /// output exclusively through the bound parent, and write `bytes`.
+    ///
+    /// # Platform concurrency contract
+    ///
+    /// - **Windows**: Open directory handles without `FILE_SHARE_DELETE` pin the entire ancestor
+    ///   chain of both the excluded project folder and the destination directory against
+    ///   concurrent renames, preventing creation inside the project folder.
+    /// - **Unix**: POSIX provides no unprivileged directory-move lock across `openat`, no atomic
+    ///   "create only outside an excluded ancestor" syscall, and no atomic conditional `unlinkat`.
+    ///   Because another process with permission on the parent directories can rename an open
+    ///   directory at any syscall boundary, Unix enforces **fail-closed detection at bounded
+    ///   verification points** rather than atomic prevention of concurrent external renames:
+    ///   1. `verify_location` runs before creation, immediately after creation (before writing
+    ///      bytes), and after writing, and each upward `check_parent_chain` re-confirms every
+    ///      climbed directory's immediate `..` parent top-down after reaching root.
+    ///   2. Moves detected before creation (steady-state paths, symlinks, and moves after `bind`,
+    ///      after `Self::walk`, or during the upward `..` walk before that ancestor's own
+    ///      confirmation step runs) fail closed without creating a file.
+    ///   3. Because each `..` confirmation step is a separate POSIX syscall, an intermediate
+    ///      ancestor moved after its own `..` parent is confirmed (and before the remaining
+    ///      descendant confirmation steps finish) is not re-observed within that same
+    ///      `check_parent_chain` call:
+    ///      - In the pre-create check (or between that check and `openat(O_CREAT | O_EXCL)`), an
+    ///        empty file can still be created in the moved directory; the immediate post-create
+    ///        `verify_location` detects the move before any PNG bytes are written and fails closed.
+    ///      - In the post-create check (or between that check and writing), bytes can be written;
+    ///        the final post-write `verify_location` detects the move and fails closed.
+    ///      - Because neither POSIX `unlinkat` nor safe `std::fs::remove_file` can conditionally
+    ///        remove a path only when it still refers to the created file, any post-create failure
+    ///        (write failure on any platform, or post-create/post-write location failure on Unix)
+    ///        leaves the created entry in place rather than unlinking by name (avoiding deletion of
+    ///        a replacement placed by another process) and reports that cleanup limitation in the
+    ///        error.
+    ///   4. In the final post-write `check_parent_chain`, once an ancestor's `..` confirmation
+    ///      syscall succeeds, creation and writing have already completed while that ancestor was
+    ///      verified outside the project. A concurrent rename of that already-confirmed ancestor
+    ///      between confirmation steps (or any rename after the final confirmation syscall) is
+    ///      unprotected and may return `Ok(())` with the output now under the moved ancestor; on
+    ///      POSIX this is indistinguishable from another process moving that directory into the
+    ///      project after `write_new` returns and is outside the supported protection boundary.
+    pub fn write_new(self, bytes: &[u8]) -> io::Result<()> {
+        self.verify_location()?;
+        #[cfg(test)]
+        output_checkpoint("before_create")?;
+        let mut file = self.parent.create_component(&self.name)?;
+        #[cfg(unix)]
+        if let Err(error) = self.verify_location() {
+            return Err(Self::left_in_place(error, file));
+        }
+        #[cfg(test)]
+        let write_result = output_checkpoint("before_write").and_then(|()| io::Write::write_all(&mut file, bytes));
+        #[cfg(not(test))]
+        let write_result = io::Write::write_all(&mut file, bytes);
+        if let Err(error) = write_result {
+            return Err(Self::left_in_place(error, file));
+        }
+        #[cfg(unix)]
+        {
+            #[cfg(test)]
+            if let Err(error) = output_checkpoint("after_write") {
+                return Err(Self::left_in_place(error, file));
+            }
+            if let Err(error) = self.verify_location() {
+                return Err(Self::left_in_place(error, file));
+            }
+        }
+        drop(file);
+        Ok(())
+    }
+}
+
+/// Accept a literal filename at the end of the supplied path. `file_name` alone normalizes
+/// directory syntax such as `image.png/` and `image.png/.` before returning a leaf.
+pub fn output_filename(output: &Path) -> Option<&OsStr> {
+    let last = output.as_os_str().as_encoded_bytes().rsplit(|&b| b == b'/' || (cfg!(windows) && b == b'\\')).next()?;
+    output.file_name().filter(|name| name.as_encoded_bytes() == last && ordinary_filename(name))
+}
+
+/// Reject an extracted filename that gains a prefix, stream, or other path syntax on its own.
+fn ordinary_filename(name: &OsStr) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!(parts.next(), Some(std::path::Component::Normal(part)) if part == name)
+        && parts.next().is_none()
+        && !(cfg!(windows) && name.as_encoded_bytes().contains(&b':'))
+}
+
 /// Identify the entry `name` inside `parent` without following it or opening it on Unix,
 /// in the same format as [`file_identity`] and [`Directory::identity`]. A missing entry is
 /// `NotFound`. Windows opens the entry briefly, allowing delete sharing, and closes it before
@@ -419,9 +697,10 @@ fn component(name: &str) -> io::Result<()> {
 /// Windows holds every verified directory without FILE_SHARE_DELETE, making subsequent relative
 /// path operations stable. OPEN_REPARSE_POINT opens the entry itself, which is then type-checked.
 #[cfg(windows)]
-fn windows_directory(path: &Path) -> io::Result<File> {
+fn windows_directory(path: &Path, share_write: bool) -> io::Result<File> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    let file = fs::OpenOptions::new().read(true).share_mode(0x1 | 0x2).custom_flags(0x02000000 | 0x00200000).open(path)?;
+    let share = if share_write { 0x1 | 0x2 } else { 0x1 };
+    let file = fs::OpenOptions::new().read(true).share_mode(share).custom_flags(0x02000000 | 0x00200000).open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_dir() || metadata.file_attributes() & 0x400 != 0 {
         return Err(io::Error::other("Not a regular directory"));
@@ -468,6 +747,391 @@ mod tests {
         directory.rename("temporary", &directory, "board.json").unwrap();
         assert_eq!(std::fs::read(&outside).unwrap(), b"private");
         assert_eq!(directory.read("board.json", 100).unwrap().unwrap(), b"replacement");
+    }
+
+    struct OutputHookGuard;
+
+    impl OutputHookGuard {
+        fn set(hook: impl FnMut(&str) -> io::Result<()> + 'static) -> Self {
+            OUTPUT_CHECKPOINT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+            Self
+        }
+    }
+
+    impl Drop for OutputHookGuard {
+        fn drop(&mut self) {
+            OUTPUT_CHECKPOINT.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    /// Moving the output directory inside the excluded project folder fails closed: a move
+    /// before creation creates nothing; a move during creation or writing does not unlink by
+    /// name (avoiding a replacement race) and reports that the created entry was left in place.
+    #[cfg(unix)]
+    #[test]
+    fn external_output_moved_into_project_fails_closed_without_racy_unlink() {
+        for phase in ["after_bind", "before_create", "after_write"] {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dir.path().join("project");
+            let export = dir.path().join("export");
+            std::fs::create_dir(&project).unwrap();
+            std::fs::create_dir(&export).unwrap();
+            let preview = PreviewFolder::open(&project).unwrap();
+            let bound = ExternalOutput::bind(&export.join("image.png"), &preview).unwrap();
+            let moved = project.join("export");
+            if phase == "after_bind" {
+                std::fs::rename(&export, &moved).unwrap();
+            }
+            let (from, to) = (export.clone(), moved.clone());
+            let _guard = OutputHookGuard::set(move |step| {
+                if step == phase {
+                    std::fs::rename(&from, &to)?;
+                }
+                Ok(())
+            });
+            let error = bound.write_new(b"png-bytes").unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("outside the input project folder"), "{phase}: {message}");
+            if phase == "after_bind" {
+                assert!(!message.contains("left in place"), "{phase}: {message}");
+                assert!(!moved.join("image.png").exists(), "{phase}: created file leaked into project");
+                assert!(std::fs::read_dir(&moved).unwrap().next().is_none(), "{phase}: moved dir must be empty");
+            } else {
+                assert!(message.contains("left in place"), "{phase}: {message}");
+                assert!(moved.join("image.png").exists(), "{phase}: entry should be left in place");
+                if phase == "before_create" {
+                    assert!(std::fs::read(moved.join("image.png")).unwrap().is_empty(), "{phase}: bytes must not be written");
+                }
+            }
+        }
+    }
+
+    /// Moving the output directory into the project after `Self::walk` returns (before the
+    /// directory-identity comparison) must still fail closed on the post-walk upward ancestry
+    /// check at every verification point (pre-create, post-create before writing, and post-write).
+    #[cfg(unix)]
+    #[test]
+    fn external_output_moved_into_project_after_walk_fails_closed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (phase, target_walk) in [("pre_create", 1usize), ("post_create", 2usize), ("post_write", 3usize)] {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dir.path().join("project");
+            let export = dir.path().join("export");
+            std::fs::create_dir(&project).unwrap();
+            std::fs::create_dir(&export).unwrap();
+            let preview = PreviewFolder::open(&project).unwrap();
+            let bound = ExternalOutput::bind(&export.join("image.png"), &preview).unwrap();
+            let moved = project.join("export");
+            let (from, to) = (export.clone(), moved.clone());
+            let walks = Arc::new(AtomicUsize::new(0));
+            let hook_walks = walks.clone();
+            let _guard = OutputHookGuard::set(move |step| {
+                if step == "after_walk" && hook_walks.fetch_add(1, Ordering::Relaxed) + 1 == target_walk {
+                    std::fs::rename(&from, &to)?;
+                }
+                Ok(())
+            });
+            let error = bound.write_new(b"png-bytes").unwrap_err();
+            assert_eq!(walks.load(Ordering::Relaxed), target_walk, "{phase}: unexpected walk count");
+            let message = error.to_string();
+            assert!(message.contains("outside the input project folder"), "{phase}: {message}");
+            if phase == "pre_create" {
+                assert!(!message.contains("left in place"), "{phase}: {message}");
+                assert!(!moved.join("image.png").exists(), "{phase}: created file leaked into project");
+                assert!(std::fs::read_dir(&moved).unwrap().next().is_none(), "{phase}: moved dir must be empty");
+            } else {
+                assert!(message.contains("left in place"), "{phase}: {message}");
+                assert!(moved.join("image.png").exists(), "{phase}: entry should be left in place");
+                if phase == "post_create" {
+                    assert!(std::fs::read(moved.join("image.png")).unwrap().is_empty(), "{phase}: bytes must not be written");
+                } else {
+                    assert_eq!(std::fs::read(moved.join("image.png")).unwrap(), b"png-bytes", "{phase}: bytes should match");
+                }
+            }
+        }
+    }
+
+    /// Moving the output directory into the project during the upward `check_parent_chain` walk
+    /// (immediately after `openat("..")` opens its old parent) must still fail closed on the
+    /// post-root stability confirmation at every verification point (pre-create, post-create
+    /// before writing, and post-write).
+    #[cfg(unix)]
+    #[test]
+    fn external_output_moved_into_project_during_upward_walk_fails_closed() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        for (phase, target_walk) in [("pre_create", 1usize), ("post_create", 2usize), ("post_write", 3usize)] {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dir.path().join("project");
+            let export = dir.path().join("export");
+            std::fs::create_dir(&project).unwrap();
+            std::fs::create_dir(&export).unwrap();
+            let preview = PreviewFolder::open(&project).unwrap();
+            let bound = ExternalOutput::bind(&export.join("image.png"), &preview).unwrap();
+            let moved = project.join("export");
+            let (from, to) = (export.clone(), moved.clone());
+            let walks = Arc::new(AtomicUsize::new(0));
+            let moved_once = Arc::new(AtomicBool::new(false));
+            let hook_walks = walks.clone();
+            let hook_moved = moved_once.clone();
+            let _guard = OutputHookGuard::set(move |step| {
+                if step == "after_walk" {
+                    hook_walks.fetch_add(1, Ordering::Relaxed);
+                } else if step == "after_open_parent"
+                    && hook_walks.load(Ordering::Relaxed) == target_walk
+                    && !hook_moved.swap(true, Ordering::Relaxed)
+                {
+                    std::fs::rename(&from, &to)?;
+                }
+                Ok(())
+            });
+            let error = bound.write_new(b"png-bytes").unwrap_err();
+            assert_eq!(walks.load(Ordering::Relaxed), target_walk, "{phase}: unexpected walk count");
+            assert!(moved_once.load(Ordering::Relaxed), "{phase}: upward-walk move hook did not fire");
+            let message = error.to_string();
+            assert!(message.contains("outside the input project folder"), "{phase}: {message}");
+            if phase == "pre_create" {
+                assert!(!message.contains("left in place"), "{phase}: {message}");
+                assert!(!moved.join("image.png").exists(), "{phase}: created file leaked into project");
+                assert!(std::fs::read_dir(&moved).unwrap().next().is_none(), "{phase}: moved dir must be empty");
+            } else {
+                assert!(message.contains("left in place"), "{phase}: {message}");
+                assert!(moved.join("image.png").exists(), "{phase}: entry should be left in place");
+                if phase == "post_create" {
+                    assert!(std::fs::read(moved.join("image.png")).unwrap().is_empty(), "{phase}: bytes must not be written");
+                } else {
+                    assert_eq!(std::fs::read(moved.join("image.png")).unwrap(), b"png-bytes", "{phase}: bytes should match");
+                }
+            }
+        }
+    }
+
+    /// During the final post-write upward walk, moving an intermediate ancestor into the project
+    /// after its `..` is opened or moving the output directory into a nested project subfolder
+    /// must both fail closed on the stability confirmation.
+    #[cfg(unix)]
+    #[test]
+    fn external_output_ancestor_or_nested_move_during_upward_walk_fails_closed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Case 1: intermediate ancestor `mid` moved into `project/mid` right after `mid/..` opens.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dir.path().join("project");
+            let mid = dir.path().join("mid");
+            let export = mid.join("export");
+            std::fs::create_dir(&project).unwrap();
+            std::fs::create_dir_all(&export).unwrap();
+            let preview = PreviewFolder::open(&project).unwrap();
+            let bound = ExternalOutput::bind(&export.join("image.png"), &preview).unwrap();
+            let moved_mid = project.join("mid");
+            let (from, to) = (mid.clone(), moved_mid.clone());
+            let walks = Arc::new(AtomicUsize::new(0));
+            let opens_after_walk = Arc::new(AtomicUsize::new(0));
+            let hook_walks = walks.clone();
+            let hook_opens = opens_after_walk.clone();
+            let _guard = OutputHookGuard::set(move |step| {
+                if step == "after_walk" {
+                    hook_walks.fetch_add(1, Ordering::Relaxed);
+                } else if step == "after_open_parent"
+                    && hook_walks.load(Ordering::Relaxed) == 3
+                    && hook_opens.fetch_add(1, Ordering::Relaxed) + 1 == 2
+                {
+                    std::fs::rename(&from, &to)?;
+                }
+                Ok(())
+            });
+            let error = bound.write_new(b"png-bytes").unwrap_err();
+            assert_eq!(walks.load(Ordering::Relaxed), 3);
+            assert!(opens_after_walk.load(Ordering::Relaxed) >= 2);
+            let message = error.to_string();
+            assert!(message.contains("outside the input project folder"), "{message}");
+            assert!(message.contains("left in place"), "{message}");
+            assert_eq!(std::fs::read(moved_mid.join("export").join("image.png")).unwrap(), b"png-bytes");
+        }
+        // Case 2: output directory moved into `project/sub/export` right after `export/..` opens.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dir.path().join("project");
+            let sub = project.join("sub");
+            let export = dir.path().join("export");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::create_dir(&export).unwrap();
+            let preview = PreviewFolder::open(&project).unwrap();
+            let bound = ExternalOutput::bind(&export.join("image.png"), &preview).unwrap();
+            let moved = sub.join("export");
+            let (from, to) = (export.clone(), moved.clone());
+            let walks = Arc::new(AtomicUsize::new(0));
+            let opens_after_walk = Arc::new(AtomicUsize::new(0));
+            let hook_walks = walks.clone();
+            let hook_opens = opens_after_walk.clone();
+            let _guard = OutputHookGuard::set(move |step| {
+                if step == "after_walk" {
+                    hook_walks.fetch_add(1, Ordering::Relaxed);
+                } else if step == "after_open_parent"
+                    && hook_walks.load(Ordering::Relaxed) == 3
+                    && hook_opens.fetch_add(1, Ordering::Relaxed) + 1 == 1
+                {
+                    std::fs::rename(&from, &to)?;
+                }
+                Ok(())
+            });
+            let error = bound.write_new(b"png-bytes").unwrap_err();
+            assert_eq!(walks.load(Ordering::Relaxed), 3);
+            assert!(opens_after_walk.load(Ordering::Relaxed) >= 1);
+            let message = error.to_string();
+            assert!(message.contains("snapshot output ancestry changed"), "{message}");
+            assert!(message.contains("left in place"), "{message}");
+            assert_eq!(std::fs::read(moved.join("image.png")).unwrap(), b"png-bytes");
+        }
+    }
+
+    /// Regression test for moving an intermediate ancestor (`mid -> project/mid`) immediately
+    /// after `mid/..` is confirmed in `check_parent_chain`'s top-down confirmation pass and before
+    /// `export/..` is confirmed. Because POSIX cannot confirm multiple ancestors atomically across
+    /// separate `openat("..")` syscalls, that inter-confirmation window is unprotected within a
+    /// single `check_parent_chain` call:
+    /// - During `pre_create`, the immediate post-create `verify_location` catches the move before
+    ///   any PNG bytes are written and leaves only the empty entry in place.
+    /// - During `post_create`, the final post-write `verify_location` catches the move and fails
+    ///   closed with the entry left in place.
+    /// - During the final `post_write` confirmation pass, creation and writing already completed
+    ///   while `mid` was verified outside `project`, so `write_new` returns `Ok(())` (outside the
+    ///   POSIX protection boundary documented on [`ExternalOutput::write_new`]).
+    #[cfg(unix)]
+    #[test]
+    fn external_output_intermediate_ancestor_move_between_confirmation_steps_matches_contract() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        for (phase, target_walk) in [("pre_create", 1usize), ("post_create", 2usize), ("post_write", 3usize)] {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dir.path().join("project");
+            let mid = dir.path().join("mid");
+            let export = mid.join("export");
+            std::fs::create_dir(&project).unwrap();
+            std::fs::create_dir_all(&export).unwrap();
+            let preview = PreviewFolder::open(&project).unwrap();
+            let bound = ExternalOutput::bind(&export.join("image.png"), &preview).unwrap();
+            // `climbed` holds every non-root ancestor from `export` up to the top directory under `/`,
+            // so top-down confirmation checks `climbed.len() == resolved.ancestors().count() - 1`
+            // entries: `mid/..` is second-to-last (`total_confirms - 1`), immediately before `export/..`.
+            let total_confirms = bound.resolved.ancestors().count() - 1;
+            let mid_confirm_index = total_confirms - 1;
+            let moved_mid = project.join("mid");
+            let (from, to) = (mid.clone(), moved_mid.clone());
+            let walks = Arc::new(AtomicUsize::new(0));
+            let confirms_after_walk = Arc::new(AtomicUsize::new(0));
+            let moved_once = Arc::new(AtomicBool::new(false));
+            let hook_walks = walks.clone();
+            let hook_confirms = confirms_after_walk.clone();
+            let hook_moved = moved_once.clone();
+            let _guard = OutputHookGuard::set(move |step| {
+                if step == "after_walk" {
+                    hook_walks.fetch_add(1, Ordering::Relaxed);
+                } else if step == "after_confirm_parent"
+                    && hook_walks.load(Ordering::Relaxed) == target_walk
+                    && hook_confirms.fetch_add(1, Ordering::Relaxed) + 1 == mid_confirm_index
+                    && !hook_moved.swap(true, Ordering::Relaxed)
+                {
+                    std::fs::rename(&from, &to)?;
+                }
+                Ok(())
+            });
+            let result = bound.write_new(b"png-bytes");
+            assert!(moved_once.load(Ordering::Relaxed), "{phase}: inter-confirmation move hook did not fire");
+            assert_eq!(confirms_after_walk.load(Ordering::Relaxed), total_confirms, "{phase}: export/.. confirmation did not finish");
+            let output_path = moved_mid.join("export").join("image.png");
+            if phase == "pre_create" {
+                let message = result.unwrap_err().to_string();
+                assert_eq!(walks.load(Ordering::Relaxed), 1, "{phase}: expected post-create pre-walk check to catch move");
+                assert!(message.contains("outside the input project folder"), "{phase}: {message}");
+                assert!(message.contains("left in place"), "{phase}: {message}");
+                assert!(std::fs::read(&output_path).unwrap().is_empty(), "{phase}: bytes must not be written");
+            } else if phase == "post_create" {
+                let message = result.unwrap_err().to_string();
+                assert_eq!(walks.load(Ordering::Relaxed), 2, "{phase}: expected post-write pre-walk check to catch move");
+                assert!(message.contains("outside the input project folder"), "{phase}: {message}");
+                assert!(message.contains("left in place"), "{phase}: {message}");
+                assert_eq!(std::fs::read(&output_path).unwrap(), b"png-bytes", "{phase}: bytes should match");
+            } else {
+                assert!(result.is_ok(), "{phase}: expected Ok(()) for post-write inter-confirmation move, got {result:?}");
+                assert_eq!(walks.load(Ordering::Relaxed), 3);
+                assert_eq!(std::fs::read(&output_path).unwrap(), b"png-bytes", "{phase}: bytes should match");
+            }
+        }
+    }
+
+    /// If another process replaces the created file before a post-create failure returns, the
+    /// replacement is never unlinked by name and the error reports the cleanup limitation.
+    #[cfg(unix)]
+    #[test]
+    fn external_output_post_create_failure_keeps_replaced_leaf() {
+        for phase in ["before_write", "after_write"] {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dir.path().join("project");
+            let export = dir.path().join("export");
+            std::fs::create_dir(&project).unwrap();
+            std::fs::create_dir(&export).unwrap();
+            let preview = PreviewFolder::open(&project).unwrap();
+            let bound = ExternalOutput::bind(&export.join("image.png"), &preview).unwrap();
+            let moved = project.join("export");
+            let (from, to) = (export.clone(), moved.clone());
+            let _guard = OutputHookGuard::set(move |step| {
+                if step == phase {
+                    if phase == "after_write" {
+                        std::fs::rename(&from, &to)?;
+                        std::fs::remove_file(to.join("image.png"))?;
+                        std::fs::write(to.join("image.png"), b"other-process")?;
+                    } else {
+                        std::fs::remove_file(from.join("image.png"))?;
+                        std::fs::write(from.join("image.png"), b"other-process")?;
+                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "simulated write failure"));
+                    }
+                }
+                Ok(())
+            });
+            let error = bound.write_new(b"png-bytes").unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("left in place"), "{phase}: {message}");
+            if phase == "after_write" {
+                assert!(message.contains("outside the input project folder"), "{phase}: {message}");
+                assert_eq!(std::fs::read(moved.join("image.png")).unwrap(), b"other-process");
+            } else {
+                assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+                assert!(message.contains("simulated write failure"), "{phase}: {message}");
+                assert_eq!(std::fs::read(export.join("image.png")).unwrap(), b"other-process");
+            }
+        }
+    }
+
+    /// On any platform, a write failure after exclusive creation leaves the created entry in
+    /// place rather than removing the path by name, reports the cleanup limitation, and a second
+    /// call still refuses the existing path via exclusive creation.
+    #[test]
+    fn external_output_write_failure_leaves_entry_and_preserves_exclusive_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let export = dir.path().join("export");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&export).unwrap();
+        let preview = PreviewFolder::open(&project).unwrap();
+        let bound = ExternalOutput::bind(&export.join("image.png"), &preview).unwrap();
+        let _guard = OutputHookGuard::set(|step| {
+            if step == "before_write" {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "simulated write failure"));
+            }
+            Ok(())
+        });
+        let error = bound.write_new(b"png-bytes").unwrap_err();
+        drop(_guard);
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        let message = error.to_string();
+        assert!(message.contains("simulated write failure"), "{message}");
+        assert!(message.contains("left in place"), "{message}");
+        assert!(export.join("image.png").exists());
+        assert!(std::fs::read(export.join("image.png")).unwrap().is_empty());
+
+        let second = ExternalOutput::bind(&export.join("image.png"), &preview).unwrap();
+        let exists = second.write_new(b"second-bytes").unwrap_err();
+        assert_eq!(exists.kind(), io::ErrorKind::AlreadyExists);
+        assert!(std::fs::read(export.join("image.png")).unwrap().is_empty());
     }
 
     /// A directory's identity is stable across opens and spellings and differs between
