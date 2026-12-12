@@ -18,6 +18,7 @@ cancelling the form changes no project data.
 | Preferred via diameter / drill | 0.6 / 0.3 mm | Initial dimensions for upcoming vias |
 | Hole to hole (optional) | Not checked | Minimum drill edge to drill edge distance |
 | Hole to copper (optional) | Not checked | Minimum drill edge to other-net copper distance |
+| Minimum mask sliver (optional) | Not checked | Narrowest strip of solder mask between two openings on one side |
 
 The broad built-in via bounds preserve the existing supported geometry range;
 they are not a fabrication qualification. Preferred dimensions must satisfy all
@@ -55,6 +56,35 @@ fill keeps its clearance to pads and vias, and copper clearance checks the fill.
 classes, per-hole-type or inner/outer values, router and via-placement enforcement are
 not part of this slice (#906).
 
+## Solder mask sliver
+
+The optional minimum solder mask sliver (`min_mask_sliver_nm`, finding `mask_sliver`) is
+unset by default, and an unset rule is not checked. On **Board defaults** it is under
+**Solder mask**; clear the field to stop checking it. When it is set, DRC and
+`pcb.check_design` report each place where two openings on the same mask face leave a
+strip of mask narrower than the limit. Fabricators commonly print 0.1 mm of green mask at
+the least, and remove a narrower dam, which joins the openings and invites solder bridges.
+
+- The openings are the ones the mask Gerber plots for that face: pad openings with their
+  solder-mask expansion, mask artwork in footprints and on the board's mask layers, mask
+  openings of mechanical slots, and vias whose [protection](via-protection.md) leaves the
+  face open. Silkscreen clearance checks legend against the same openings, open via faces
+  included.
+- Front and back are checked separately; an opening is never paired with one on the other face.
+- Openings that overlap or touch are already one opening and leave no strip. A gap whose
+  middle another opening covers is open there and is not reported either. The strips
+  between the contours of one object, such as the strokes of one mask drawing, are not compared.
+- Each finding names both objects (pads as `footprint-N:pad`, mechanical slots as
+  `footprint-N:slot:index`, vias and drawings by UUID, footprint mask artwork by the
+  footprint), gives the narrowest strip between them and the limit, and marks the middle
+  of that strip. Each pair of objects on a face is reported once. Equality passes.
+- An opening that cannot be resolved (a board without setup, or a pad whose process
+  opening cannot be derived) or a pair that cannot be measured gives a
+  `mask_sliver_unavailable` finding with the reason, so an incomplete check never looks clean.
+
+The rule does not change mask expansion or gang openings; that stays a design decision.
+Copper slivers in zone fill are covered by the zone's minimum width.
+
 ## Resolution and commands
 
 Each property resolves from an authored board default when present, otherwise
@@ -72,15 +102,18 @@ board coordinate range. A given `hole_spacing` replaces both: an omitted field (
 `{}`) leaves that rule unchecked, and explicit `null` fields are refused. Omitting the
 parameter keeps the saved drill-spacing rules, so clients that only send `rules` do
 not clear them; `rules: null` removes them with the other defaults, and refuses a
-nonempty `hole_spacing`. Inspection and DRC reports carry the set minimums in a
-separate `hole_spacing` object, omitted when neither is set. The form's **Use built-in defaults** performs that reset.
+nonempty `hole_spacing`. The optional `solder_mask` parameter holds
+`min_mask_sliver_nm` the same way: a given object replaces the saved mask rules, `{}`
+leaves the rule unchecked, omitting it keeps the saved one, and `rules: null` removes it
+and refuses a nonempty `solder_mask`. Inspection and DRC reports carry the set minimums in
+separate `hole_spacing` and `solder_mask` objects, each omitted when none is set. The form's **Use built-in defaults** performs that reset.
 Changing values retains the saved rule UUID; identical values and repeated resets
 do not create history steps. Changes are atomic and undoable.
 
 `pcb.check_design` and `Session::clearance_query_with_rules` accept request-local
-hard-limit overrides, including the two hole minimums. On a board with authored
+hard-limit overrides, including the two hole minimums and `min_mask_sliver_nm`. On a board with authored
 defaults, minimums may only increase and maximums may only decrease; contradictions
-are refused. A request may enable a hole minimum the board leaves unset. Such an
+are refused. A request may enable a hole or mask minimum the board leaves unset. Such an
 override does not change the saved values or routing preferences. Without authored
 defaults, diagnostic thresholds retain the earlier coordinate-range validation,
 even when no legal routing dimensions could satisfy them. Saved defaults still
@@ -119,6 +152,12 @@ board format; they add no format number. An empty, null or out-of-range
 `hole_spacing` is refused on load. A board whose rules leave them unset keeps its
 exact bytes. Builds older than this field refuse a record that sets them as an
 unknown field rather than dropping it.
+
+The minimum solder mask sliver is written the same way, as an optional
+`solder_mask` object (`{"min_mask_sliver_nm": 100000}`) after `hole_spacing`, only when
+it is set. It adds no format number either; an empty, null or out-of-range `solder_mask`
+is refused on load, a board that leaves it unset keeps its exact bytes, and builds older
+than this field refuse a record that sets it.
 
 An unchanged canonical board without authored rules round-trips byte-for-byte
 through the codec. Clearing authored rules rewrites the board document and can
