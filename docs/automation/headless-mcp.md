@@ -310,22 +310,7 @@ copper. `remove_loops` and `dry_run` also work alongside `replacements` and
 `via_moves` (including empty arrays): displaced neighbor tracks and moved vias
 are excluded from old-loop removal and from `added_tracks` / `added_vias`. On a
 board that stores circular arcs, `pcb.add_tracks` plans no removals (its
-`loop_removal` lists only the added copper) and `pcb.remove_loops` is refused
-with `unavailable`.
-
-`pcb.remove_loops` runs the same loop solver as a standalone post-placement
-cleanup step for an already-placed route, taking required non-empty `keep_tracks`
-(unique existing track UUIDs to preserve), required `expected_revision`, optional
-`keep_vias` (unique existing via UUIDs from that route), optional `remove_vias`
-(default true), optional `dry_run` and optional `board`. It treats
-`keep_tracks` and `keep_vias` as the protected new copper, splits straight old
-segments at interior contact points when needed, preserves pads, T-branches,
-pre-existing rings, wider old paths (`kept_narrower`), locked copper and
-explicit-net (including board-local) or test-point vias (`kept_locked`), and
-via-containing chains when `remove_vias` is false (`kept_vias`), and applies in
-one undo step returning `revision` plus `loop_removal`. Dry runs and no-ops
-leave revision and history unchanged, and stale revisions, unknown IDs or
-`cap_exceeded` are refused without changing the board.
+`loop_removal` lists only the added copper).
 
 `pcb.replace_track_path` replaces one connected run of track segments with a new
 path between the same two ends in one undo step, so a straight run can become a

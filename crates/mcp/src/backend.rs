@@ -741,7 +741,6 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::arc::SET_ARCS
                 | pcbcraft_engine::board::arc::TRANSFORM_ARCS
                 | pcbcraft_engine::MERGE_TRACKS
-                | pcbcraft_engine::REMOVE_LOOPS
                 | pcbcraft_engine::EDIT_OUTLINE_CORNERS
                 | pcbcraft_engine::REPLACE_TRACK_PATH
                 | pcbcraft_engine::TUNE_TRACK_LENGTH

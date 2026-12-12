@@ -47,8 +47,6 @@ pub(crate) use unroute::{pad_address, pad_address_schema};
 pub const SET_COPPER_LOCKED: &str = "pcb.set_copper_locked";
 /// Merge addressed collinear and stacked duplicate track segments in one undo step.
 pub const MERGE_TRACKS: &str = "pcb.merge_tracks";
-/// Remove redundant old loop spans closed by an already-placed route in one undo step.
-pub const REMOVE_LOOPS: &str = "pcb.remove_loops";
 /// Largest encoded `merge_tracks` report, checked before anything is published. It leaves
 /// 1 MiB of the 16 MiB live editor reply limit for the reply wrapper and the revision.
 pub const MERGE_REPORT_MAX_BYTES: usize = 15 << 20;
@@ -2019,38 +2017,25 @@ impl Session {
     }
 
     /// Run `pcb.add_tracks` through the shared copper-preparation pipeline and return its
-    /// loop-removal diff (and revision), plus created copper IDs when published. On a dry run,
-    /// nothing changes and undo is untouched.
+    /// loop-removal diff (and revision), plus the created track and via IDs when published.
+    /// On a dry run, nothing changes and undo is untouched.
     pub(crate) fn add_tracks_with_report(&mut self, params: &Value) -> Result<Value, CommandError> {
-        self.copper_edit_with_loop_report(ADD_TRACKS, params)
-    }
-
-    /// Run standalone `pcb.remove_loops` through the shared copper-preparation pipeline and
-    /// return its loop-removal diff (and revision). On a dry run or when no redundant loops
-    /// are removed, nothing changes and undo is untouched.
-    pub(crate) fn remove_loops_with_report(&mut self, params: &Value) -> Result<Value, CommandError> {
-        self.copper_edit_with_loop_report(REMOVE_LOOPS, params)
-    }
-
-    /// Drain a loop-removal copper edit job, commit it, and return its `loop_removal` diff
-    /// (plus any created copper IDs when published).
-    fn copper_edit_with_loop_report(&mut self, command: &str, params: &Value) -> Result<Value, CommandError> {
-        let mut job = self.prepare_copper_edit(command, params)?;
+        let mut job = self.prepare_copper_edit(ADD_TRACKS, params)?;
         while !job.step(usize::MAX) {}
-        let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("copper preparation returned no result".into()))?;
+        let mut prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("copper preparation returned no result".into()))?;
         let board = prepared.source().target().board;
         let dry_run = prepared.dry_run();
         let report = prepared.loop_removal().map(|report| report.report(board, dry_run));
-        let created = prepared.created_report();
+        let created = prepared.take_created();
         self.commit_copper_edit(prepared)?;
-        let mut reply = match report {
+        let mut result = match report {
             Some(report) => json!({"revision": self.revision(), "loop_removal": report}),
             None => json!({"revision": self.revision()}),
         };
-        if let (Some(created), Some(fields)) = (created, reply.as_object_mut()) {
-            fields.extend(created);
+        if let (Some(created), Some(fields)) = (created, result.as_object_mut()) {
+            fields.extend(created.report());
         }
-        Ok(reply)
+        Ok(result)
     }
 }
 

@@ -1,7 +1,6 @@
-//! Loop removal after re-route (`pcb.add_tracks` with `remove_loops: true`) and
-//! standalone post-placement loop cleanup (`pcb.remove_loops`).
+//! Loop removal after re-route.
 //!
-//! When a new route (or a kept route named by `pcb.remove_loops`) closes a cycle with
+//! When a new route (`pcb.add_tracks` with `remove_loops: true`) closes a cycle with
 //! existing copper on the same island, redundant old chains in that cycle are removed in
 //! the same undo step while keeping pad connectivity and copper outside the cycle intact.
 //!
