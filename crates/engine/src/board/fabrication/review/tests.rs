@@ -504,3 +504,22 @@ fn fabrication_review_reads_long_region_contours_up_to_the_drawing_limit() {
     }
     assert!(Package::read(package(&[("silk.gbr", &circle(limit + 1))]).bytes()).unwrap_err().contains("Unsupported Gerber region contour"));
 }
+
+/// A contour that crosses itself is refused at any length, with or without repeated points.
+#[test]
+fn fabrication_review_refuses_crossing_region_contours_of_any_length() {
+    let region = |points: &[(i64, i64)]| {
+        let draws: String = points[1..].iter().map(|(x, y)| format!("X{x}Y{y}D01*\n")).collect();
+        let (x, y) = points[0];
+        gerber("Legend,Top", &format!("%TA.AperFunction,Material*%\nG36*\nX{x}Y{y}D02*\n{draws}G37*\n%TD.AperFunction*%\n"))
+    };
+    let refused = |points: &[(i64, i64)]| Package::read(package(&[("silk.gbr", &region(points))]).bytes()).unwrap_err().contains("crossing edges");
+    // An uneven bow tie, so its signed area is not zero.
+    let mut padded = vec![(0, 0), (10_000_000, 10_000_000), (0, 10_000_000), (8_000_000, 0)];
+    padded.resize(70, (0, 0));
+    assert!(refused(&padded), "a short contour padded with repeated points");
+    // The same bow tie with its first leg split into 100 edges.
+    let mut long: Vec<_> = (0..=100).map(|step| (step * 100_000, step * 100_000)).collect();
+    long.extend([(0, 10_000_000), (8_000_000, 0), (0, 0)]);
+    assert!(refused(&long), "a long contour");
+}

@@ -163,8 +163,9 @@ struct SilkInk<'a> {
     chord_nm: i64,
 }
 
-/// Footprint fills narrower than this on average are left out of the 3D face. Rounding a turned
-/// placement to whole nanometres can fold an outline this thin, and no ink of that width prints.
+/// A footprint fill that cannot be clipped is left out of the 3D face when it is narrower than
+/// this on average. Rounding a turned placement to whole nanometres can fold an outline this
+/// thin, and no ink of that width prints.
 const MIN_FILL_WIDTH_NM: f64 = 1_000.;
 
 /// Who drew a filled silkscreen polygon.
@@ -188,17 +189,19 @@ impl FillOwner {
 
 /// Emit one filled silkscreen polygon. A polygon wholly on the board and clear of drills uses its
 /// display triangulation directly; any other is clipped to the board and its drills first.
-/// Repeated points are dropped. A footprint fill that placement rounding collapsed emits nothing
-/// instead of failing the whole board face; a board drawing still reports its geometry error.
+/// Repeated points are dropped. A footprint fill that placement rounding folded or flattened
+/// emits nothing instead of failing the whole board face; every other footprint fill is drawn,
+/// however narrow. A board drawing still reports its geometry error.
 fn visit_filled_silk(points: &[Point], ink: &SilkInk<'_>, owner: FillOwner, emit: &mut impl FnMut(Material, uuid::Uuid, [Vec3; 3])) -> Result<()> {
     let mut outline: Vec<_> = points.iter().copied().map(board1_xy).collect();
     outline.dedup();
     while outline.len() > 1 && outline.first() == outline.last() {
         outline.pop();
     }
-    if owner == FillOwner::Footprint && collapsed(&outline) {
+    if owner == FillOwner::Footprint && doubled_area(&outline) == 0 {
         return Ok(());
     }
+    let thin = owner == FillOwner::Footprint && thin(&outline);
     let points: Vec<_> = outline.into_iter().map(BoardPoint).collect();
     if let Some(mesh) = contained_polygon_mesh(&points, ink.stock, ink.drills, ink.max_drill)? {
         visit_mesh(mesh, ink.z, ink.side, Material::Silkscreen, ink.layer, emit);
@@ -209,27 +212,28 @@ fn visit_filled_silk(points: &[Point], ink: &SilkInk<'_>, owner: FillOwner, emit
         return Ok(());
     }
     let path = OutlinePath { points, closed: true };
-    let clipped = clip_ink(planar_outline(&[path])?, ink.stock, ink.drills, ink.max_drill)
-        .map_err(|error| explain(error, &format!("clip filled {} silkscreen", owner.label())))?;
+    let clipped = match planar_outline(&[path]).and_then(|fill| clip_ink(fill, ink.stock, ink.drills, ink.max_drill)) {
+        Ok(clipped) => clipped,
+        Err(_) if thin => return Ok(()),
+        Err(error) => return Err(explain(error, &format!("clip filled {} silkscreen", owner.label()))),
+    };
     visit_region(&clipped, ink.z, ink.side, Material::Silkscreen, ink.layer, ink.chord_nm, emit)
         .map_err(|error| explain(error, &format!("mesh filled {} silkscreen", owner.label())))
 }
 
-/// Whether an outline has no printable interior: fewer than three points, or an area below
-/// [`MIN_FILL_WIDTH_NM`] times the longer side of its bounds.
-fn collapsed(outline: &[[i64; 2]]) -> bool {
-    let [origin, _, _, ..] = outline else { return true };
-    let local = |point: &[i64; 2]| [(point[0] - origin[0]) as f64, (point[1] - origin[1]) as f64];
-    let (mut doubled, mut low, mut high) = (0_f64, [0_f64; 2], [0_f64; 2]);
-    for (a, b) in outline.iter().zip(outline.iter().cycle().skip(1)) {
-        let (a, b) = (local(a), local(b));
-        doubled += a[0] * b[1] - a[1] * b[0];
-        for axis in 0..2 {
-            low[axis] = low[axis].min(a[axis]);
-            high[axis] = high[axis].max(a[axis]);
-        }
-    }
-    doubled.abs() * 0.5 < MIN_FILL_WIDTH_NM * (high[0] - low[0]).max(high[1] - low[1])
+/// Twice an outline's signed area in square nanometres; zero for fewer than three points.
+fn doubled_area(outline: &[[i64; 2]]) -> i128 {
+    let wide = |point: &[i64; 2]| point.map(i128::from);
+    outline.iter().zip(outline.iter().cycle().skip(1)).map(|(a, b)| (wide(a), wide(b))).map(|(a, b)| a[0] * b[1] - a[1] * b[0]).sum()
+}
+
+/// Whether an outline's area is below [`MIN_FILL_WIDTH_NM`] times the longer side of its bounds.
+fn thin(outline: &[[i64; 2]]) -> bool {
+    let extent = |axis: usize| {
+        let values = outline.iter().map(|point| point[axis]);
+        values.clone().max().zip(values.min()).map_or(0, |(high, low)| high - low)
+    };
+    doubled_area(outline).unsigned_abs() as f64 * 0.5 < MIN_FILL_WIDTH_NM * extent(0).max(extent(1)) as f64
 }
 
 /// Identify which visual operation failed while preserving the geometry error code.
@@ -693,5 +697,9 @@ mod tests {
                 assert!(matches!(fill_triangles(&square, owner), Ok(count) if count >= 2), "square at {at}");
             }
         }
+        // A printable head with a 100 nm wide tail is thin on average but still drawn.
+        let tailed = [(0, 0), (50_000, 0), (50_000, 49_900), (3_000_000, 49_900), (3_000_000, 50_000), (0, 50_000)];
+        assert!(thin(&tailed.map(|(x, y)| [x, y])));
+        assert!(matches!(fill_triangles(&tailed, FillOwner::Footprint), Ok(count) if count > 0), "the head is kept");
     }
 }
