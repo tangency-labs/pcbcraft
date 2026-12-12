@@ -4,7 +4,7 @@ use pcbcraft_chrome::{Tokens, automation};
 use pcbcraft_engine::Project;
 use pcbcraft_simulation::spectrum;
 
-use super::{Mode, Probe, Reading, Replay};
+use super::{Mode, Probe, Reading, ReadingResult, Replay, VoltagePointView};
 
 #[derive(Debug)]
 pub(super) struct Series {
