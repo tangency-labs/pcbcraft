@@ -704,7 +704,7 @@ fn board_clipboard_keeps_the_source_sheet_expression_context() {
     let at = project.terminal_position(project.symbols()[0].terminals()[1]).unwrap();
     s.apply(
         crate::net_labels::ADD,
-        &json!({"name":"${SHEETNAME}-${TITLE}-${#}-${##}","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()}),
+        &json!({"sheet":sheet,"name":"${SHEETNAME}-${TITLE}-${#}-${##}","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()}),
     )
     .unwrap();
     let accepted = s.execute(crate::board::update::PREVIEW_UPDATE, &json!({"expected_revision":s.revision()})).unwrap();
