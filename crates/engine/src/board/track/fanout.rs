@@ -25,11 +25,15 @@ use std::{
 #[cfg(test)]
 mod tests;
 
+/// Test-only observer of the fan-out's own zone fill.
+#[cfg(test)]
+type FillZoneHook = Option<Box<dyn FnMut(usize)>>;
+
 #[cfg(test)]
 thread_local! {
     /// Test-only observer of the fan-out's own zone fill, called on the planning thread with the
     /// count of zones filled so far.
-    static FILL_ZONE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(usize)>>> = const { std::cell::RefCell::new(None) };
+    static FILL_ZONE_HOOK: std::cell::RefCell<FillZoneHook> = const { std::cell::RefCell::new(None) };
 }
 
 /// Zone-fill progress of [`Planner::reaches_plane`]; only tests observe it.
@@ -495,6 +499,7 @@ impl<'q> Planner<'q> {
                     diameter_nm,
                     drill_nm,
                     test_points: Default::default(),
+                    stitch_group: None,
                 };
                 let stub = Track { id: crate::fresh_id()?, locked: false, layer, width_nm, start: center, end: at };
                 self.overlay.add(via.id, via_contour, self.copper.clone(), Some(index))?;

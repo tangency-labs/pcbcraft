@@ -71,6 +71,7 @@ pub(super) fn import(
                 ZoneConnection::Thermal => Connection::Thermal,
             },
             remove_unconnected_islands: record.remove_unconnected_islands,
+            min_unconnected_island_area_nm2: record.min_unconnected_island_area_nm2,
             ..defaults
         };
         let outline = if holes.is_empty() { zones::validate_outline(&points) } else { zones::material(&points, &holes).map(|_| ()) };
