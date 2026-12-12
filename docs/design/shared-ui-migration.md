@@ -1,7 +1,7 @@
 # Shared Craft UI migration
 
-The current pin is [SolidCraft v0.61.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.61.0),
-revision `4779e45a4dc7e81bded1b43a708281fc55cd3988`. The UI kit, look, theme,
+The current pin is [SolidCraft v0.62.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.62.0),
+revision `dd93d97dabb9425838c3523bcd2a2a827ea37c09`. The UI kit, look, theme,
 registry, text, viewport/renderer, egui/winit patches and direct kernel crates
 use the same release. Local eframe and egui-winit patches remain explicit
 exceptions, with their source and behavior recorded in `vendor/*/PATCH.md`.
@@ -465,7 +465,7 @@ At sizes above the largest raster bucket, the same mesh continues scaling.
 
 ## Source and licence record
 
-At v0.61.0, the shared UI kit and theme code are MIT OR Apache-2.0.
+At v0.62.0, the shared UI kit and theme code are MIT OR Apache-2.0.
 The look bundles separately licensed interface artwork under
 `LicenseRef-SolidCraft-Brand` and fonts under OFL-1.1, alongside its MIT/Apache
 code. The local migration was explicitly authorized by @travle1 on
@@ -475,13 +475,24 @@ record remains [SolidCraft #14690](https://github.com/tangency-labs/solidcraft/i
 that unanswered request is not itself a grant.
 
 `deny.toml` limits the custom artwork licence exception to `solidcraft-look`
-0.61.0. The previous Brand and Interface licence remains retained for historical
+0.62.0. The previous Brand and Interface licence remains retained for historical
 material, and the release's root Brand Licence is retained separately. Both
 appear in About with the font notices. Git sources remain limited to the
 SolidCraft repository with explicit revisions. Exact provenance and the
 separate licences are recorded in [ATTRIBUTION.md](../../ATTRIBUTION.md).
 
 ## Validation
+
+### v0.62.0 follow-up
+
+The release update passed 143 chrome, 100 geometry, 19 STEP fixture, 2,465 app
+and eight keymap tests, plus the board STEP diagnostic and hardware rendering
+oracle. Strict workspace/all-target Clippy, browser compilation and the optional
+WebAssembly kernel check passed. File and overflow captures in both themes
+match the v0.61 control specimens byte-for-byte. The earlier consolidation
+results remain versioned below; the
+[v0.62 evidence](../../tools/performance/baselines/solidcraft-062/README.md)
+records the fresh checks and their limits.
 
 ### v0.61.0 consolidation
 

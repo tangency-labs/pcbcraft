@@ -2,11 +2,11 @@
 
 PCBCraft's own code is MIT OR Apache-2.0. This file lists what came from elsewhere. Add to it in the same PR whenever you bring something in: source, revision, license, and what changed.
 
-## SolidCraft v0.61.0 library consolidation
+## SolidCraft v0.62.0 library consolidation
 
 The shared UI, viewport/rendering, vendored egui/winit patches and six direct
-SolidCore dependencies use [SolidCraft v0.61.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.61.0),
-commit `4779e45a4dc7e81bded1b43a708281fc55cd3988`. This replaces the split
+SolidCore dependencies use [SolidCraft v0.62.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.62.0),
+commit `dd93d97dabb9425838c3523bcd2a2a827ea37c09`. This replaces the split
 `de3c68956eebed3aa0ac0ba26e91492fa6adaea8` UI and
 `f8c2d0d9db0c64e53e885526fed3247143da1c09` kernel dependency pins. Historical
 source ports and independently copied assets below retain their recorded revisions.
@@ -14,7 +14,7 @@ source ports and independently copied assets below retain their recorded revisio
 The release's Rust UI code, theme tokens and icon parser are MIT OR Apache-2.0;
 SolidCore retains its Apache-2.0 NVIDIA notices. `solidcraft-look` includes MIT/Apache
 code, interface SVG artwork under `LicenseRef-SolidCraft-Brand`, and IBM Plex fonts
-under OFL-1.1. The exact [Brand Licence](https://github.com/tangency-labs/solidcraft/blob/v0.61.0/LICENSE-BRAND)
+under OFL-1.1. The exact [Brand Licence](https://github.com/tangency-labs/solidcraft/blob/v0.62.0/LICENSE-BRAND)
 is retained in `crates/chrome/assets/shared-ui/SOLIDCRAFT-BRAND-LICENSE` and shown
 in About alongside the previous shared-UI licence and font notices. PCBcraft's
 locally authorized official Tangency Labs adoption, recorded below, continues to

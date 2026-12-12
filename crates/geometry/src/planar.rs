@@ -28,7 +28,7 @@ mod stroke;
 pub const TOLERANCE_NM: f64 = 0.1;
 const TOLERANCE_MM: f64 = TOLERANCE_NM / NM_PER_MM as f64;
 // Match the six SolidCore dependencies in the workspace Cargo.toml.
-const WORKER_KERNEL_PIN: &str = "4779e45a4dc7e81bded1b43a708281fc55cd3988";
+const WORKER_KERNEL_PIN: &str = "dd93d97dabb9425838c3523bcd2a2a827ea37c09";
 const BOX_RESERVE_MM: f64 = 0.000_050;
 /// Assembled faces retain many independently checked loops without sending that
 /// total edge count through an offset/Boolean operand's profile validator.

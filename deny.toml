@@ -31,11 +31,11 @@ allow = [
 crate = "webpki-root-certs"
 allow = ["CDLA-Permissive-2.0"]
 
-# Official Tangency Labs adoption is recorded in ATTRIBUTION.md. In v0.61.0,
+# Official Tangency Labs adoption is recorded in ATTRIBUTION.md. In v0.62.0,
 # UI code is MIT/Apache; only the look crate bundles restricted icon artwork.
 [[licenses.exceptions]]
 name = "solidcraft-look"
-version = "=0.61.0"
+version = "=0.62.0"
 allow = ["LicenseRef-SolidCraft-Brand"]
 
 [licenses.private]

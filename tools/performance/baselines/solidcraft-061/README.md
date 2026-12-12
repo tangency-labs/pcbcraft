@@ -1,5 +1,8 @@
 # SolidCraft v0.61.0 consolidation checks
 
+This directory records the intermediate v0.61 qualification. The current pin's
+[v0.62 follow-up evidence](../solidcraft-062/README.md) is retained separately.
+
 This migration replaces the UI/kernel split with SolidCraft release `v0.61.0`,
 commit `4779e45a4dc7e81bded1b43a708281fc55cd3988`. The before geometry state is
 PCBcraft `d29f70128c16e116c93d046485b9f81f670ad5d4`; the after state is the source

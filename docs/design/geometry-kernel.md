@@ -24,13 +24,21 @@ of NVIDIA's USD BRep. PCBcraft uses these crates from it:
 | `solidcore-step` | STEP read (AP203, AP214 and AP242 geometry and topology, units) and AP242 write with products, names and colours |
 
 PCBcraft's geometry adapter pins all six kernel crates to
-[SolidCraft v0.61.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.61.0),
-commit `4779e45a4dc7e81bded1b43a708281fc55cd3988`, together with the shared UI and
+[SolidCraft v0.62.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.62.0),
+commit `dd93d97dabb9425838c3523bcd2a2a827ea37c09`, together with the shared UI and
 renderer dependencies. The release includes the earlier `f8c2d0d` short-edge
 planar-face fix used during copper clearance subtraction. The former split UI
 and kernel pins are no longer needed, so viewport and geometry adapters resolve
 one set of kernel crates. SolidCore is developed in SolidCraft's `solidcore/`
 folder and mirrored to `tangency-labs/solidcore`.
+
+The v0.62.0 kernel includes the upstream
+[round-face STEP import fix](https://github.com/tangency-labs/solidcraft/pull/30063).
+It corrects seam handling when a round face starts a tiny angle off its reference
+frame, a case upstream reports could lose the curved face or require repair.
+The library model preview already calls this adapter's STEP reader, so it uses
+the updated implementation. This does not add SolidCraft's broader exchange
+application or its other import formats to PCBcraft.
 
 STEP transform composition uses the upstream correction from
 [SolidCraft #17776](https://github.com/tangency-labs/solidcraft/pull/17776), which the
@@ -181,6 +189,14 @@ Error codes are stable snake_case names that MCP and CLI replies can carry:
 | `kernel_internal` | The kernel panicked; the panic was caught |
 
 ## Qualification
+
+### v0.62.0 follow-up
+
+The release update passed the 100 geometry tests, 19 saved STEP cases,
+standalone board STEP diagnostic and optional WebAssembly kernel compilation.
+The app's 2,465 tests passed without rewriting 3D snapshots, and its hardware
+board-rendering oracle passed. See the
+[source fingerprints, raw results and replay limits](../../tools/performance/baselines/solidcraft-062/README.md).
 
 ### v0.61.0 consolidation
 
