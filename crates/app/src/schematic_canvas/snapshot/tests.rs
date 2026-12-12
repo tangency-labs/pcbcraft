@@ -144,9 +144,4 @@ fn pictures_are_repeatable_in_both_themes() {
     let brightness =
         |image: &Image| image.rgba().as_chunks::<4>().0.iter().map(|[r, g, b, _]| u64::from(*r) + u64::from(*g) + u64::from(*b)).sum::<u64>();
     assert!(brightness(&light) > brightness(&dark));
-    if let Ok(dir) = std::env::var("PCBCRAFT_SHEET_PNG") {
-        std::fs::write(format!("{dir}/light.png"), light.to_png().unwrap()).unwrap();
-        std::fs::write(format!("{dir}/dark.png"), dark.to_png().unwrap()).unwrap();
-        std::fs::write(format!("{dir}/whole.png"), render_sheet(&project, None, DEFAULT_SIZE, false).unwrap().image.to_png().unwrap()).unwrap();
-    }
 }
