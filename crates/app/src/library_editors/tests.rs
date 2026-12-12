@@ -28,6 +28,60 @@ mod remap;
 mod remap_evidence;
 mod zoom;
 
+/// A semiconductor copy can be edited from the Symbol Editor ribbon and retains its model
+/// through publication serialization. Invalid input preserves both the draft and the revision.
+#[test]
+fn symbol_editor_edits_semiconductor_parameters_as_one_revision() {
+    use egui_kittest::kittest::NodeT as _;
+
+    let mut app = PcbApp::default();
+    let definition = app.session.libraries().latest_symbol("simulation", "npn").unwrap();
+    let item = Item::from_symbol(&definition).unwrap();
+    let id = app.library_editors.open(item, false).unwrap();
+    app.place_library_document(&Context::default(), id, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .with_context_setup(pcbcraft_chrome::install)
+        .build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let revision = h.state().library_editors.documents[&id].session.revision();
+    for flag in
+        ["Do not populate", "Exclude from board", "Exclude from bill of materials", "Exclude from pick-and-place files", "Exclude from simulation"]
+    {
+        h.get_by_label(flag);
+    }
+    crate::tests::click_tab(&mut h, "Library");
+    crate::tests::click(&mut h, "Edit the symbol's SPICE semiconductor parameters");
+    assert!(matches!(h.state().dialog, Dialog::LibrarySimulationModel(_)));
+    let edit_value = |h: &mut Harness<'_, PcbApp>, value: &str| {
+        h.get_by_label("Parameter 1 value").click();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.get_by_label("Parameter 1 value").type_text(value);
+        h.run();
+    };
+    let apply = |h: &mut Harness<'_, PcbApp>| {
+        h.get_all_by_label("Apply").into_iter().find(|button| !button.accesskit_node().is_disabled()).unwrap().click();
+        h.run();
+    };
+    edit_value(&mut h, "invalid");
+    apply(&mut h);
+    h.get_by_label("Simulation model parameter BF needs a finite SPICE scalar.");
+    assert_eq!(h.state().library_editors.documents[&id].session.revision(), revision);
+    edit_value(&mut h, "150");
+    apply(&mut h);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let doc = &h.state().library_editors.documents[&id];
+    assert_eq!(doc.session.revision(), revision + 1);
+    let updated = doc.session.snapshot();
+    assert_eq!(updated.native().unwrap()["simulation"]["parameters"], json!({"BF":"150","IS":"10f"}));
+    assert_eq!(updated.native().unwrap()["simulation"]["terminals"], json!(["C", "B", "E"]));
+    assert_eq!(definition.simulation.as_ref().unwrap().parameters["BF"], "100");
+    assert!(h.state().session.project().is_none());
+    h.state_mut().library_editors.edit(id, revision + 1, Action::Undo).unwrap();
+    assert_eq!(h.state().library_editors.documents[&id].session.snapshot().simulation, definition.simulation);
+}
+
 /// Explicit document close releases its captured project/report; reopening cannot reuse its token.
 /// This shared editor lifecycle also applies to the WebAssembly test target.
 #[test]

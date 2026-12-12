@@ -66,8 +66,11 @@ collect windows-x64 'pcbcraft-*-windows-x64.zip'
 collect macos-aarch64 'pcbcraft-*-macos-aarch64.dmg'
 (cd nightly-assets && sha256sum -- * > "$prefix-SHA256SUMS.txt")
 
+verified_at="$(date -u '+%Y-%m-%d %H:%M UTC')"
+release_title="PCBcraft Nightly · ${verified_at%% *}"
+
 {
-    printf 'Desktop packages built from commit `%s` on `main`.\n\n' "$GITHUB_SHA"
+    printf 'Desktop packages verified on %s. Built from commit `%s` on `main`.\n\n' "$verified_at" "$GITHUB_SHA"
     printf '[Nightly workflow run](%s/%s/actions/runs/%s)\n\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
     for asset in nightly-assets/*; do
         name="${asset##*/}"
@@ -81,7 +84,7 @@ if [[ "$release" == '{}' ]]; then
         target=(--target "$GITHUB_SHA")
     fi
     gh release create nightly --repo "$GITHUB_REPOSITORY" "${target[@]}" --prerelease --latest=false \
-        --title "PCBcraft Nightly" --notes-file nightly-notes.md nightly-assets/*
+        --title "$release_title" --notes-file nightly-notes.md nightly-assets/*
     report_publication "Published [PCBcraft Nightly]($release_url) for \`$GITHUB_SHA\`."
     exit 0
 fi
@@ -95,7 +98,7 @@ elif [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
 fi
 
 gh release edit nightly --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false \
-    --title "PCBcraft Nightly" --notes-file nightly-notes.md
+    --title "$release_title" --notes-file nightly-notes.md
 report_publication "Published [PCBcraft Nightly]($release_url) for \`$GITHUB_SHA\`."
 # Remove only the job's older uploads after the new downloads are linked.
 stale_assets="$(jq -r --arg prefix "$prefix-" '.assets[] | select(

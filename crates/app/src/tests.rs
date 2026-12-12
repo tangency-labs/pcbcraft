@@ -69,6 +69,7 @@ mod net_labels;
 mod no_connect;
 mod optional_board;
 mod panel_docking;
+mod pin_pad_counterparts;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
 mod redo_shortcut;
@@ -372,6 +373,66 @@ fn startup_opens_home_and_cancelled_dialogs_leave_it_visible() {
     new_project_tile(&harness);
     assert!(harness.state().home);
     assert!(harness.state().session().project().is_none());
+}
+
+/// Build the app as the desktop launcher does, splash included, stepping at 60 frames a second.
+/// Construction runs only a few frames, so the splash is still on its first stack.
+fn splash_harness<'a>() -> Harness<'a, PcbApp> {
+    Harness::builder().with_step_dt(1.0 / 60.0).with_max_steps(4).with_size(egui::vec2(1000.0, 700.0)).build_eframe(|cc| {
+        let mut app = PcbApp::new(cc);
+        app.set_launch_splash(true);
+        app
+    })
+}
+
+/// Step frames until the splash has gone, and return the input clock when it went.
+fn until_the_splash_leaves(harness: &mut Harness<'_, PcbApp>) -> f64 {
+    for _ in 0..600 {
+        if harness.state().launch_splash.is_none() {
+            return harness.ctx.input(|input| input.time);
+        }
+        harness.step();
+    }
+    panic!("the splash never left");
+}
+
+/// The desktop launcher's splash covers Home and is named for assistive technology; a click
+/// skips it mid-stack, and once it has faded Home is the same as a launch without it.
+#[test]
+fn the_launch_splash_covers_home_until_skipped() {
+    let mut harness = splash_harness();
+    assert!(harness.state().launch_splash.is_some());
+    harness.get_by_label("Loading PCBCraft").click();
+    let left = until_the_splash_leaves(&mut harness);
+    assert!(left < f64::from(pcbcraft_chrome::loading_mark::COMPLETE_SECONDS), "the skip did not wait for the stack: {left} s");
+    harness.run();
+    assert!(harness.query_by_label("Loading PCBCraft").is_none());
+    assert!(harness.state().home);
+    new_project_tile(&harness);
+}
+
+/// A shortcut pressed during the splash only skips it, so nothing opens unseen behind it. The
+/// same shortcut works as usual once the splash has gone.
+#[test]
+fn a_shortcut_during_the_launch_splash_only_skips_it() {
+    let mut harness = splash_harness();
+    harness.step();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
+    let left = until_the_splash_leaves(&mut harness);
+    assert!(left < f64::from(pcbcraft_chrome::loading_mark::COMPLETE_SECONDS), "the key did not skip the splash: left after {left} s");
+    assert!(matches!(harness.state().dialog, Dialog::None), "the shortcut reached the window behind the splash");
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
+    harness.run();
+    assert!(matches!(harness.state().dialog, Dialog::Preferences(_)));
+}
+
+/// Without a skip the splash plays the stack once, holds the logo and leaves by itself.
+#[test]
+fn the_launch_splash_leaves_after_one_stack() {
+    let mut harness = splash_harness();
+    let left = until_the_splash_leaves(&mut harness);
+    let complete = f64::from(pcbcraft_chrome::loading_mark::COMPLETE_SECONDS);
+    assert!(left > complete && left < complete + 1.0, "left after {left} s");
 }
 
 /// Creating a project from the initial Home page enters an Untitled schematic through the shared
@@ -693,11 +754,9 @@ fn the_help_menu_holds_about_shortcuts_issues_and_ai_connection() {
     harness.get_by_label("Enable local connection");
 }
 
-/// The workspace tile opens a picker that lists Schematic as current and the planned
-/// simulation workspace as a disabled row. Clicking it does nothing; Escape, a click outside and
-/// choosing Schematic each close the picker. Keys pressed in the picker don't reach the canvas.
+/// The workspace picker closes on Escape or selection and enables Simulation only on desktop.
 #[test]
-fn the_workspace_tile_opens_a_picker_with_planned_workspaces() {
+fn the_workspace_tile_opens_a_picker_with_desktop_simulation() {
     let mut harness = harness();
     harness.set_size(egui::vec2(1000.0, 900.0));
     harness.run();
@@ -705,12 +764,14 @@ fn the_workspace_tile_opens_a_picker_with_planned_workspaces() {
     click(&mut harness, "Choose workspace");
     assert!(picker_open(&harness));
     harness.get_by_label("Symbol and footprint definitions keep their own histories while schematic and PCB views share the project.");
-    assert!(harness.get_by_label("Simulate").accesskit_node().is_disabled());
+    assert_eq!(harness.get_by_label("Simulation").accesskit_node().is_disabled(), crate::IN_BROWSER);
     assert!(!harness.get_by_label("Schematic").accesskit_node().is_disabled());
 
-    harness.get_by_label("Simulate").click();
-    harness.run();
-    assert!(picker_open(&harness), "a planned row doesn't close the picker");
+    if crate::IN_BROWSER {
+        harness.get_by_label("Simulation").click();
+        harness.run();
+        assert!(picker_open(&harness), "a disabled row keeps the picker open");
+    }
     harness.key_press(Key::Escape);
     harness.run();
     assert!(!picker_open(&harness));
