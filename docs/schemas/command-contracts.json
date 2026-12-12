@@ -32427,6 +32427,48 @@
         "type": "object"
       }
     },
+    "simulation.set_setup": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "configuration": {
+            "additionalProperties": false,
+            "properties": {
+              "playback_speed": {
+                "default": 1.0,
+                "maximum": 8.0,
+                "minimum": 0.01,
+                "type": "number"
+              },
+              "probes": {
+                "items": {
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "setup": {
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sheet",
+          "configuration",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "template.list": {
       "params": {
         "additionalProperties": false,

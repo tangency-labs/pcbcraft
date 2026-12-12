@@ -50,6 +50,7 @@ pub mod sheet_graphics;
 pub mod sheet_split;
 pub mod sheet_text;
 pub mod sheets;
+pub mod simulation_setup;
 pub mod wire;
 pub use board::assembly::EXPORT_ASSEMBLY;
 pub use board::assembly::bom::{BOM, EXPORT_BOM};
@@ -227,6 +228,7 @@ enum ParamKind {
     CreateBoard,
     PartMetadata,
     SimulationSource,
+    SimulationSetup,
     /// Bulk component edit rows, one per `component-N`.
     PartFieldEdits,
     OptionalNativeId,
@@ -604,6 +606,7 @@ impl ParamKind {
             Self::CreateBoard => json!({"type":"boolean"}),
             Self::PartMetadata => schematic::fields::metadata_schema(),
             Self::SimulationSource => schematic::source::schema(),
+            Self::SimulationSetup => simulation_setup::configuration_schema(),
             Self::PartFieldEdits => part_instances::fields::edits_schema(),
             Self::UnconnectedPads => {
                 json!({"type":"array","maxItems":board::definition::MAX_PADS,"uniqueItems":true,"items":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}})
@@ -1154,6 +1157,8 @@ impl ParamKind {
                 .filter(|m| m.validate().is_ok())
                 .map(|_| ())
                 .ok_or("must contain valid component fields and attributes"),
+            Self::SimulationSetup if value.is_object() => Ok(()),
+            Self::SimulationSetup => Err("must be a Simulation configuration object"),
             Self::SimulationSource => serde_json::from_value::<Option<schematic::source::SourceSettings>>(value.clone())
                 .map(|_| ())
                 .map_err(|_| "must contain valid independent source settings or null"),
@@ -2872,6 +2877,21 @@ const CATALOG: &[Command] = &[
         title: "List Sheet Templates",
         summary: "List the frame templates a sheet can use, with the library, name and revision sheet.set_template takes.",
         params: &[],
+    },
+    Command {
+        id: simulation_setup::SET_SETUP,
+        title: "Set Simulation Setup",
+        summary: "Replace a sheet’s authored analysis settings, probes and playback speed. An empty configuration restores defaults. Undoable.",
+        params: &[
+            sheets::SHEET,
+            Param {
+                name: "configuration",
+                required: true,
+                kind: ParamKind::SimulationSetup,
+                summary: "Complete Simulation configuration. Omitted fields use defaults.",
+            },
+            EXPECTED_REVISION,
+        ],
     },
     Command {
         id: parameters::SET,
@@ -6038,6 +6058,8 @@ pub struct Project {
     lifecycle: Arc<library::sources::lifecycle::Assessments>,
     /// Authored fabrication selections, sorted by stable recipe ID and shared by Undo.
     output_recipes: Arc<Vec<board::output_recipe::Recipe>>,
+    /// Sheet-owned analysis settings and probes. Solver output is transient.
+    simulation_setups: Arc<simulation_setup::Configurations>,
     /// Authored assembly variants of the board, sorted by stable variant ID and shared by Undo.
     assembly_variants: Arc<Vec<board::assembly::variants::Variant>>,
     /// Authored part groups, independent of membership.
@@ -6804,6 +6826,7 @@ impl Session {
             | sheets::RENAME_SHEET
             | sheets::page::SET_PAGE
             | sheets::page::SET_TEMPLATE
+            | simulation_setup::SET_SETUP
             | parameters::SET
             | parameters::LIST
             | parameters::RESOLVE
@@ -7099,6 +7122,7 @@ impl Session {
             if !p.model_storage.is_default() { inspected["model_storage"] = p.model_storage.inspect(); }
             if !p.part_groups.groups.is_empty() { inspected["part_groups"] = json!(p.part_groups()); }
             if !p.output_recipes().is_empty() { inspected["output_recipes"] = json!(p.output_recipes()); }
+            if !p.simulation_setups.is_empty() { inspected["simulation_setups"] = json!(p.simulation_setups.as_ref()); }
             if !p.net_registry.records.is_empty() {
                 inspected["net_registry"]=match p.inspect_net_registry() {
                     Ok(registry)=>registry,
@@ -8168,6 +8192,7 @@ impl Session {
                 | sheets::RENAME_SHEET
                 | sheets::page::SET_PAGE
                 | sheets::page::SET_TEMPLATE
+                | simulation_setup::SET_SETUP
                 | parameters::SET
                 | parameters::LIST
                 | parameters::RESOLVE
@@ -8332,6 +8357,7 @@ impl Session {
                     assembly_profiles: Arc::default(),
                     lifecycle: Arc::default(),
                     output_recipes: Arc::default(),
+                    simulation_setups: Arc::default(),
                     assembly_variants: Arc::default(),
                     part_groups: Arc::default(),
                     part_group_memberships: Arc::default(),
@@ -8403,6 +8429,7 @@ impl Session {
             sheets::CREATE_SHEET | sheets::RENAME_SHEET | sheets::DELETE_SHEET => self.edit_sheet(id, params)?,
             sheets::page::SET_PAGE => self.set_page(params)?,
             sheets::page::SET_TEMPLATE => self.set_template(params)?,
+            simulation_setup::SET_SETUP => self.set_simulation_setup(params)?,
             parameters::SET => self.set_parameter(params)?,
             parameters::LIST | parameters::RESOLVE => {
                 self.parameter_query(id, params)?;
