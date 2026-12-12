@@ -1319,7 +1319,8 @@ fn a_preview_edge_quarter_turn_repick_repairs_ordered_gap() {
     let observer: Arc<Observe> = Arc::default();
     s.observe_edits(Some(observer.clone()));
     let moved = &original[1];
-    let native = json!({"footprint":format!("footprint-{}",moved.id),"x_nm":moved.x_nm,"y_nm":moved.y_nm,"rotation":90});
+    // A flip turns no edge-to-edge partner, so the quarter turn takes the gap out of parallel.
+    let native = json!({"footprint":format!("footprint-{}",moved.id),"x_nm":moved.x_nm,"y_nm":moved.y_nm,"rotation":90,"side":"back"});
     let loss = reviewed(&mut s, crate::SET_FOOTPRINT_TRANSFORM, native.clone());
     let lost = s.checked_generic_candidate().unwrap().clone();
     let history = loss["disclosure"]["losses"][0]["last_resolved"].clone();
@@ -1364,7 +1365,7 @@ fn a_preview_edge_quarter_turn_repick_repairs_ordered_gap() {
     assert_eq!(remap["after"], json!(measured.witnesses()[1]));
     assert_eq!(lost.board.footprints(), candidate.board.footprints());
     let mut expected_poses = original;
-    expected_poses[1].rotation = 90;
+    (expected_poses[1].rotation, expected_poses[1].bottom) = (90, true);
     assert_eq!(candidate.board.footprints(), expected_poses.as_slice());
     let expected_disclosed: Vec<_> =
         expected_poses[..2].iter().map(|f| json!({"fp":f.id,"x_nm":f.x_nm,"y_nm":f.y_nm,"rotation":f.rotation,"bottom":f.bottom})).collect();
@@ -1507,10 +1508,10 @@ fn a_drc_relation_advisory_matches_sync_resumable_and_captured_history() {
     let live = add(&mut s, "aligned", origin(), first);
     let suppressed = add(&mut s, "horizontal", origin(), second.clone());
     run(&mut s, EDIT, json!({"id":suppressed,"edit":{"suppressed":true}})).unwrap();
-    // Turning one edge out of parallel loses the gap.
+    // Flipping one edge out of parallel loses the gap (a flip turns no partner).
     let lost = add(&mut s, "gap", parallel, edge);
     let f = &s.project().unwrap().board.footprints()[2];
-    let transform = json!({"footprint":format!("footprint-{}",f.id),"x_nm":f.x_nm,"y_nm":f.y_nm,"rotation":37});
+    let transform = json!({"footprint":format!("footprint-{}",f.id),"x_nm":f.x_nm,"y_nm":f.y_nm,"rotation":37,"side":"back"});
     let review = reviewed(&mut s, crate::SET_FOOTPRINT_TRANSFORM, transform);
     let witness = &review["disclosure"]["losses"][0]["last_resolved"];
     run(&mut s, APPLY, decision(&review)).unwrap();
