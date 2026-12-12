@@ -1089,6 +1089,20 @@ that meet them are listed, searched or selected by an exact MPN, so a search
 cannot bypass them. When manufacturer and MPN are required, Place stays disabled
 until an eligible orderable option is chosen.
 
+**Add to comparison**, under the details of the selected native part, picks that
+part, or its chosen manufacturer part, as a candidate. After two picks, the large
+catalog shows **Comparison** in place of the parts list: one row per category
+field with both values, the requirement and whether the values are the same,
+then each candidate's packages. This is the same comparison as
+`library.compare_parts` (see [Part definitions and categories](#part-definitions-and-categories)),
+so 0.1 µF and 100 nF are the same value and a missing value reads **Unknown**.
+When **Use placement filters** is on and its category is the candidates'
+category, its typed parameter filters are the requirements: each value shows
+whether it meets or fails them, and a **Suitability** row sums each candidate up.
+A missing value never meets a requirement. Two candidates of different
+categories show the reason instead of a table. **Close comparison** returns to the
+parts list. Comparing never changes the project.
+
 A **Categories** list above **Libraries** shows **All categories**, every loaded
 category name that has rows, with its row count, and, when some rows have no
 category, **Uncategorized**. The list, and the **Category** dropdown of compact

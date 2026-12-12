@@ -11,6 +11,7 @@ pub mod where_used;
 use super::parts::{Category, ManufacturerPart, ModelRecord, PartDefinition, Reference};
 use super::{parse_manifest, parse_symbol, saved_copy};
 use crate::{Command, CommandError, Param, ParamKind, Session, board::definition::FootprintDefinition, schematic::SymbolDefinition};
+pub use compare::compare as compare_parts;
 pub use deletion::ItemRemoval;
 pub use export::Export;
 use serde::{Deserialize, Serialize};

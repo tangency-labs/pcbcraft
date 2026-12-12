@@ -84,6 +84,7 @@ impl Key {
     }
 }
 
+mod comparison;
 mod native_parts;
 mod results;
 use native_parts::Entry;
@@ -157,6 +158,9 @@ pub(crate) struct PartsBrowser {
     symbol_camera: crate::library_preview::Camera,
     footprint_camera: crate::library_preview::Camera,
     preview_footprint: Option<pcbcraft_engine::library::parts::Reference>,
+    /// Up to two candidates picked with Add to comparison, with their shown names; two show the
+    /// comparison in place of the parts list until Close comparison.
+    compare: Vec<(library::sources::Key, String)>,
 }
 impl Default for PartsBrowser {
     /// Catalogs open explicitly and start with readable list rows and a separate large preview.
@@ -189,6 +193,7 @@ impl Default for PartsBrowser {
             symbol_camera: Default::default(),
             footprint_camera: Default::default(),
             preview_footprint: None,
+            compare: Vec::new(),
         }
     }
 }
@@ -485,6 +490,10 @@ impl PartsBrowser {
                         pcbcraft_chrome::library_sources::heading(ui, "Libraries", collections(sources).len());
                         pcbcraft_chrome::library_sources::list(ui, "catalog_libraries", |ui| self.library_rows(ui, &catalog_results, sources));
                     }
+                    chrome::Region::Results if self.compare.len() == 2 => {
+                        pcbcraft_chrome::library_sources::heading(ui, "Comparison", 2);
+                        self.comparison(ui, libraries);
+                    }
                     chrome::Region::Results => {
                         pcbcraft_chrome::library_sources::heading(ui, "Parts", entries.len());
                         if narrow {
@@ -731,6 +740,7 @@ impl PartsBrowser {
                 let field = properties::text(ui, "Value", &mut self.value);
                 self.focus_ids.push(field.id);
                 self.part_controls(ui, catalog);
+                self.compare_control(ui);
                 properties::field(ui, "Pins", |ui| {
                     ui.label(entry.0.pins().len().to_string());
                 });

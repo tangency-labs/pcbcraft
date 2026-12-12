@@ -72,7 +72,8 @@ fn suitability<'a>(findings: impl Iterator<Item = &'a str>) -> &'a str {
 /// Values are canonical base-unit decimals, so equal quantities written with different
 /// prefixes are equal here; `same` is null when either value is missing. Requirements use
 /// the typed comparisons of [`Requirement::matches`] and must name fields of that category.
-pub(super) fn compare(catalog: &Catalog, keys: &[Key], requirements: &BTreeMap<String, Requirement>) -> Result<Value, String> {
+/// The `library.compare_parts` read command and the Parts Catalog comparison both call this.
+pub fn compare(catalog: &Catalog, keys: &[Key], requirements: &BTreeMap<String, Requirement>) -> Result<Value, String> {
     let [first, second] = keys else { return Err("Compare exactly two candidates.".into()) };
     let candidates = [candidate(catalog, first)?, candidate(catalog, second)?];
     if candidates[0].category != candidates[1].category {

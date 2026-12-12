@@ -1995,3 +1995,153 @@ fn filters_menu_and_live_mcp_narrow_by_package_and_manufacturer_names() {
     assert!(format!("{refused:?}").contains("package_name"), "{refused:?}");
     assert_eq!(h.state().library_preferences.filter.manufacturer_name.as_deref(), Some("other MANUFACTURER"));
 }
+
+/// Load a synthetic capacitor library made through the shared publication command: one generic
+/// part and three orderables typed from user text, `CAP-50V` (0.1 µF, 50 V), `CAP-16V` (100 nF,
+/// 16000 mV) and `CAP-UNRATED` (100 nF, no rating). Returns the capacitor category.
+fn load_capacitors(session: &mut pcbcraft_engine::Session) -> library::parts::Category {
+    use library::{
+        parts::{CATEGORY_FORMAT, Category, CategoryBinding, Field, FieldType, Package, Quantity, Reference},
+        sources::{Documents, LOAD, PREPARE_PART_PUBLICATION},
+    };
+    use pcbcraft_engine::{authoring::publishing::new_library, part_authoring::Record as Draft};
+    use std::collections::BTreeMap;
+    const LIBRARY: &str = "compare-fixture";
+    let field = |name: &str, quantity, unit: &str| Field { name: name.into(), value_type: FieldType::Quantity { quantity, unit: unit.into() } };
+    let category = Category {
+        format: CATEGORY_FORMAT.into(),
+        library: LIBRARY.into(),
+        id: "capacitor".into(),
+        revision: 1,
+        name: "Synthetic capacitor".into(),
+        license: "MIT OR Apache-2.0".into(),
+        fields: BTreeMap::from([
+            ("fixture:capacitance".into(), field("Capacitance", Quantity::Capacitance, "F")),
+            ("fixture:voltage-rating".into(), field("Voltage rating", Quantity::Voltage, "V")),
+        ]),
+    };
+    let mut documents = Documents::from([
+        ("library.json".into(), new_library(LIBRARY, "Synthetic comparison fixture", "MIT OR Apache-2.0").unwrap()),
+        ("categories/capacitor.json".into(), category.encode().unwrap()),
+    ]);
+    session.execute(LOAD, &json!({"source":LIBRARY,"documents":documents})).unwrap();
+    let mut publish = |session: &mut pcbcraft_engine::Session, draft: &Draft| {
+        let prepared = session.execute(PREPARE_PART_PUBLICATION, &json!({"record":draft,"documents":documents})).unwrap();
+        documents.extend(serde_json::from_value::<Documents>(prepared["documents"].clone()).unwrap());
+        session.execute(LOAD, &json!({"source":LIBRARY,"documents":documents})).unwrap();
+    };
+    let mut generic = Draft::new_part(Reference { library: "basic-components".into(), id: "capacitor".into(), revision: 3 }).unwrap();
+    let Draft::Part(part) = &mut generic else { panic!("expected a generic draft") };
+    part.id = "capacitor".into();
+    part.name = "Synthetic capacitor".into();
+    part.category = Some(CategoryBinding { definition: category.reference(), primary_value: Some("fixture:capacitance".into()) });
+    part.packages.insert(
+        "test".into(),
+        Package {
+            model: None,
+            name: "Synthetic package".into(),
+            footprint: Reference { library: "basic-components".into(), id: "capacitor-0603".into(), revision: 4 },
+            mapping: BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]),
+            unconnected_pads: Vec::new(),
+        },
+    );
+    publish(session, &generic);
+    let part = Reference { library: LIBRARY.into(), id: "capacitor".into(), revision: 1 };
+    for (mpn, capacitance, voltage) in [("CAP-50V", "0.1 µF", Some("50 V")), ("CAP-16V", "100 nF", Some("16000 mV")), ("CAP-UNRATED", "100 nF", None)]
+    {
+        let mut orderable = Draft::new_orderable(session.libraries(), part.clone()).unwrap();
+        let Draft::Orderable(record) = &mut orderable else { panic!("expected a manufacturer draft") };
+        record.id = mpn.to_lowercase();
+        record.manufacturer = "Synthetic manufacturer".into();
+        record.mpn = mpn.into();
+        record.specifications.insert("fixture:capacitance".into(), category.fields["fixture:capacitance"].parse_input(capacitance).unwrap());
+        if let Some(voltage) = voltage {
+            record.specifications.insert("fixture:voltage-rating".into(), category.fields["fixture:voltage-rating"].parse_input(voltage).unwrap());
+        }
+        publish(session, &orderable);
+    }
+    category
+}
+
+/// Choose the selected part's orderable option `label` and add it to the comparison.
+fn add_to_comparison(h: &mut egui_kittest::Harness<'static, PcbApp>, label: &str) {
+    h.get_by_role_and_label(egui::Role::ComboBox, "Manufacturer part").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(egui::Role::ComboBox, "Manufacturer part").click();
+    h.run();
+    click(h, label);
+    h.get_by_label("Add to comparison").scroll_to_me();
+    h.run();
+    click(h, "Add to comparison");
+}
+
+/// Two orderable capacitors picked in the Parts Catalog show side by side through the shared
+/// comparison: 0.1 µF and 100 nF agree. Turning on the saved "at least 25 V" placement filter
+/// judges the shown pair: a 16 V rating fails and a missing rating stays Unknown. Closing the
+/// comparison returns to the parts list.
+#[test]
+fn catalog_compares_two_picked_candidates_against_the_placement_filter() {
+    use library::{
+        filter::{Filter, Parameter},
+        parts::Requirement,
+    };
+    let mut h = editor(1600.);
+    let category = load_capacitors(&mut h.state_mut().session);
+    let at_least = category.fields["fixture:voltage-rating"].parse_input("25 V").unwrap();
+    // Saved but off: an insufficient or unrated candidate stays listed and can be picked.
+    h.state_mut().library_preferences.filter = Filter {
+        enabled: false,
+        category: Some(category),
+        parameters: vec![Parameter { field: "fixture:voltage-rating".into(), requirement: Some(Requirement::AtLeast { value: at_least }) }],
+        ..Default::default()
+    };
+    h.run();
+    let before = h.state().session.inspect();
+    h.get_by_label("Search parts").type_text("Synthetic capacitor");
+    h.run();
+    add_to_comparison(&mut h, "Synthetic manufacturer · CAP-50V");
+    add_to_comparison(&mut h, "Synthetic manufacturer · CAP-16V");
+    h.get_by_label("Comparison");
+    assert!(h.query_by_label("Parts").is_none(), "the comparison takes the place of the parts list");
+    h.get_by_label("Capacitance · 100 nF · 100 nF · Same");
+    h.get_by_label("Voltage rating · 50 V · 16 V · Different");
+    h.get_by_label("Package · Synthetic package · Synthetic package");
+    assert!(h.query_by_label_contains("Suitability").is_none(), "no requirements apply while the filter is off");
+    h.state_mut().library_preferences.filter.enabled = true;
+    h.run();
+    h.get_by_label("Voltage rating · 50 V (meets) · 16 V (fails) · at least 25 V · Different");
+    h.get_by_label("Suitability · Meets · Fails");
+
+    click(&mut h, "Close comparison");
+    h.get_by_label("Parts");
+    h.state_mut().library_preferences.filter.enabled = false;
+    h.run();
+    add_to_comparison(&mut h, "Synthetic manufacturer · CAP-50V");
+    add_to_comparison(&mut h, "Synthetic manufacturer · CAP-UNRATED");
+    h.state_mut().library_preferences.filter.enabled = true;
+    h.run();
+    h.get_by_label("Voltage rating · 50 V (meets) · Unknown · at least 25 V · Unknown");
+    h.get_by_label("Suitability · Meets · Unknown");
+    assert_eq!(h.state().session.inspect(), before, "comparing leaves the project unchanged");
+}
+
+/// Generic parts of different categories cannot be compared: the catalog shows the engine's
+/// reason in place of a table and Close comparison still returns to the parts list.
+#[test]
+fn catalog_comparison_of_different_categories_shows_the_reason() {
+    let mut h = editor(1600.);
+    load_capacitors(&mut h.state_mut().session);
+    h.state_mut().session.execute(library::sources::LOAD, &json!({"source":"native-parts","documents":native_documents()})).unwrap();
+    h.run();
+    for part in ["Generic resistor", "Synthetic capacitor"] {
+        h.get_by_label(part).scroll_to_me();
+        h.run();
+        click(&mut h, part);
+        h.get_by_label("Add to comparison").scroll_to_me();
+        h.run();
+        click(&mut h, "Add to comparison");
+    }
+    h.get_by_label("Candidates must share one category.");
+    click(&mut h, "Close comparison");
+    h.get_by_label("Parts");
+}
