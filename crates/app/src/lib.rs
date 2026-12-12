@@ -2133,7 +2133,10 @@ impl PcbApp {
                         ui.label(dim("Measure · Click a start point, then an end point · Esc clears"));
                     }
                     if self.views.active.board.dimension.tool {
-                        ui.label(dim("Dimension · Click a part feature or the board origin, then a feature of another part · Esc cancels"));
+                        if let Some(added) = self.views.active.board.dimension.confirmation(self.session.revision()) {
+                            ui.label(added);
+                        }
+                        ui.label(dim(self.views.active.board.dimension.status()));
                     }
                     if self.views.active.board.tracks.tool {
                         ui.label(dim(if self.views.active.board.tracks.routing() {
@@ -2296,6 +2299,9 @@ impl PcbApp {
         }
         if add_reference && let Some((params, _)) = self.views.active.board.dimension.refused.take() {
             self.run("pcb.add_relation", &params);
+            if self.message.is_none() {
+                self.dimension_added(&params);
+            }
             self.repaint_editors(ui.ctx());
         }
         if self.views.active.board.tracks.next_section_hovered != next_section_hovered {

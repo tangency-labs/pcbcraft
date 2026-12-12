@@ -20,12 +20,23 @@ offsets are equal), measured from
 where the first pick is at the second click. A first pick that an edit removed
 before the second click must be picked again.
 
+The status bar names the first pick while it is kept, for example
+`First pick: R1 pad 1 center`, and the canvas labels it. When the engine
+refuses the pair, the status bar names the refused feature and the reason, for
+example both picks on the same part, and the first pick stays: click another
+second feature to try again. An added dimension is confirmed in the status bar
+with both features, its kind and its value, for example
+`Added reference dimension: R1 pad 1 center to R2 pad 1 center, horizontal 10.16 mm`,
+until the next edit or undo.
+
 The tool sends `pcb.add_relation`, the command MCP clients use, and each added
 dimension is one undo step. With Driving on in the same menu, it asks
 for a driving dimension and gets the same outcomes as an MCP client. When the
 axis is already set, or the dimension cannot place a part (an edge dimension),
 the status bar shows the refusal with its reason, and Add as reference adds the
-same picks as a reference. Esc
+same picks as a reference. A refused pair the engine cannot measure says what
+to pick instead: a feature of a different part, the board origin only as the
+first pick, or an edge parallel to the first one. Esc
 drops the first pick, then leaves the tool; right-click leaves it at once.
 Added dimensions are not drawn on the canvas yet: `pcb.relations` lists them.
 

@@ -2,8 +2,11 @@
 //! part, and the two picks become a placement dimension through `pcb.add_relation`, the same
 //! command MCP clients send. With Driving on, the engine decides the outcome: a free axis is set,
 //! an implied dimension is added as a reference, and a second setter is refused with the existing
-//! dimension named; the status bar then offers Add as reference. Esc drops the first pick, then
-//! leaves the tool. Added dimensions are not drawn on the canvas yet.
+//! dimension named; the status bar then offers Add as reference. The status bar names the first
+//! pick while it is kept, a second pick the engine refuses leaves the first pick in place for
+//! another try, and an added dimension is confirmed with its features and value until the next
+//! edit. Esc drops the first pick, then leaves the tool. Added dimensions are not drawn on the
+//! canvas yet.
 use crate::{canvas_camera::Camera, editor_view::ViewInput};
 use egui::{Rect, Response, Ui};
 use pcbcraft_engine::schematic::Point;
@@ -18,11 +21,13 @@ pub(super) struct Dimension {
     pub(super) tool: bool,
     /// Add the next dimension as driving.
     pub(super) driving: bool,
-    /// The first pick: its native reference and where it is.
-    first: Option<(Value, Point)>,
+    /// The first pick: its native reference, where it is and its name.
+    first: Option<(Value, Point, String)>,
     /// The parameters of a driving add the engine refused for a set axis, and the refusal text.
     /// The status bar offers them again as a reference while that text is the message shown.
     pub(super) refused: Option<(Value, String)>,
+    /// The confirmation of the last added dimension and the project revision it was added at.
+    added: Option<(u64, String)>,
 }
 
 impl Dimension {
@@ -49,6 +54,31 @@ impl Dimension {
     pub(super) fn offered(&self, message: &str) -> bool {
         self.refused.as_ref().is_some_and(|(_, refusal)| refusal == message)
     }
+    /// The status bar text while the tool is armed: the first pick while it is kept, else the
+    /// two steps.
+    pub(super) fn status(&self) -> String {
+        match &self.first {
+            Some((_, _, name)) => format!("Dimension · First pick: {name} · Click a feature of another part · Esc drops the pick"),
+            None => "Dimension · Click a part feature or the board origin, then a feature of another part · Esc cancels".into(),
+        }
+    }
+    /// The name of the kept first pick.
+    pub(super) fn first_name(&self) -> Option<&str> {
+        self.first.as_ref().map(|(_, _, name)| name.as_str())
+    }
+    /// Drop the first pick once the engine has taken the pair, added or offered as a reference.
+    pub(super) fn finish(&mut self) {
+        self.first = None;
+    }
+    /// Keep the confirmation of a dimension added at project `revision`.
+    pub(super) fn confirm(&mut self, revision: u64, text: String) {
+        self.added = Some((revision, text));
+    }
+    /// The confirmation of the last added dimension while the project is still at the revision
+    /// it was added at; any later edit or undo ends it.
+    pub(super) fn confirmation(&self, revision: u64) -> Option<&str> {
+        self.added.as_ref().filter(|(at, _)| *at == revision).map(|(_, text)| text.as_str())
+    }
     /// Whether the tool owns canvas input.
     pub(super) fn busy(&self) -> bool {
         self.tool
@@ -57,7 +87,7 @@ impl Dimension {
     /// it since the pick. `catalog` lists the features of a footprint, or the board origin for
     /// `None`. A first pick whose feature is gone is dropped; returns false then.
     pub(super) fn refresh(&mut self, catalog: impl FnOnce(Option<&str>) -> Value) -> bool {
-        let Some((reference, at)) = &mut self.first else { return true };
+        let Some((reference, at, _)) = &mut self.first else { return true };
         let fp = reference["fp"].as_u64().map(|fp| format!("footprint-{fp}"));
         let rows = catalog(fp.as_deref());
         let current = rows["features"].as_array().into_iter().flatten().find(|row| row["reference"] == *reference);
@@ -145,22 +175,46 @@ pub(super) fn nearest(click: &Click, origin: &Value, part: &Value) -> Option<(Va
         .and_then(|(_, row)| Some((row["reference"].clone(), anchor(&row["witness"])?)))
 }
 
+/// Name a catalog reference for the status bar, e.g. "R1 pad 1 center"; `part` is the designator
+/// of the footprint it names, unused for the board origin.
+pub(super) fn name(reference: &Value, part: &str) -> String {
+    let pad = reference["pad"].as_str().unwrap_or_default();
+    let corner = match reference["corner"].as_str().unwrap_or_default() {
+        "ll" => "lower-left",
+        "lr" => "lower-right",
+        "ur" => "upper-right",
+        "ul" => "upper-left",
+        other => other,
+    };
+    let side = reference["side"].as_str().unwrap_or_default();
+    match reference["tag"].as_str().unwrap_or_default() {
+        "board.origin" => "board origin".into(),
+        "fp.origin" => format!("{part} origin"),
+        "pad.center" => format!("{part} pad {pad} center"),
+        "pad.corner" => format!("{part} pad {pad} {corner} corner"),
+        "pad.edge" => format!("{part} pad {pad} {side} edge"),
+        "courtyard.edge" => format!("{part} courtyard edge"),
+        tag => format!("{part} {tag}"),
+    }
+}
+
 /// Whether a catalog reference is a pad or courtyard edge rather than a point.
 fn is_edge(reference: &Value) -> bool {
     reference["tag"].as_str().is_some_and(|tag| tag.ends_with(".edge"))
 }
 
 impl Dimension {
-    /// Take a resolved pick. The first one is kept; the second one returns the
+    /// Take a resolved pick and its name. The first one is kept; the second one returns the
     /// `pcb.add_relation` parameters: a gap between two edges, point-to-edge with one edge, and
     /// between two points vertical when they are further apart in Y than in X, else horizontal.
-    pub(super) fn pick(&mut self, pick: (Value, Point)) -> Option<Value> {
-        let Some((first, from)) = self.first.take() else {
-            self.first = Some(pick);
+    /// The first pick stays until [`Self::finish`], so a refused pair can be picked again.
+    pub(super) fn pick(&mut self, pick: (Value, Point), name: String) -> Option<Value> {
+        let Some((first, from, _)) = &self.first else {
+            self.first = Some((pick.0, pick.1, name));
             return None;
         };
         let (second, to) = pick;
-        let kind = match (is_edge(&first), is_edge(&second)) {
+        let kind = match (is_edge(first), is_edge(&second)) {
             (true, true) => "gap",
             (true, false) | (false, true) => "point_edge",
             _ if (to.x_nm - from.x_nm).abs() >= (to.y_nm - from.y_nm).abs() => "horizontal",
@@ -174,7 +228,8 @@ impl Dimension {
     }
 }
 
-/// Paint the pointer, where a click ranks the features, and the first pick while the tool is armed.
+/// Paint the pointer, where a click ranks the features, and the first pick with its name while
+/// the tool is armed.
 pub(super) fn paint(ui: &Ui, rect: Rect, camera: &Camera, state: &Dimension) {
     if !state.tool {
         return;
@@ -183,8 +238,10 @@ pub(super) fn paint(ui: &Ui, rect: Rect, camera: &Camera, state: &Dimension) {
     if let Some(pointer) = ui.input(|input| input.pointer.hover_pos()).filter(|point| rect.contains(*point)) {
         pcbcraft_chrome::board::drawing_target(&painter, camera.screen(camera.unsnapped(pointer, rect), rect));
     }
-    if let Some((_, at)) = &state.first {
-        pcbcraft_chrome::board::drawing_target(&painter, camera.screen(*at, rect));
+    if let Some((_, at, name)) = &state.first {
+        let at = camera.screen(*at, rect);
+        pcbcraft_chrome::board::drawing_target(&painter, at);
+        painter.text(at + egui::vec2(8., -8.), egui::Align2::LEFT_BOTTOM, name, egui::FontId::proportional(12.), ui.visuals().strong_text_color());
     }
 }
 
@@ -210,12 +267,39 @@ mod tests {
         let courtyard = json!({"tag":"courtyard.edge","fp":2});
         let kind = |a: &Value, b: &Value| {
             let mut state = Dimension::default();
-            assert_eq!(state.pick((a.clone(), Point { x_nm: 0, y_nm: 0 })), None);
-            state.pick((b.clone(), Point { x_nm: 5, y_nm: 1 })).map(|params| params["relation"]["kind"].clone())
+            assert_eq!(state.pick((a.clone(), Point { x_nm: 0, y_nm: 0 }), "a".into()), None);
+            state.pick((b.clone(), Point { x_nm: 5, y_nm: 1 }), "b".into()).map(|params| params["relation"]["kind"].clone())
         };
         assert_eq!(kind(&point, &edge), Some(json!("point_edge")));
         assert_eq!(kind(&edge, &point), Some(json!("point_edge")));
         assert_eq!(kind(&edge, &courtyard), Some(json!("gap")));
         assert_eq!(kind(&point, &point), Some(json!("horizontal")));
+    }
+
+    /// Each catalog tag is named with its part's designator, and the board origin without one.
+    #[test]
+    fn picks_are_named_for_the_status_bar() {
+        let named = |reference: Value| name(&reference, "R1");
+        assert_eq!(named(json!({"tag":"board.origin"})), "board origin");
+        assert_eq!(named(json!({"tag":"fp.origin","fp":1})), "R1 origin");
+        assert_eq!(named(json!({"tag":"pad.center","fp":1,"pad":"2"})), "R1 pad 2 center");
+        assert_eq!(named(json!({"tag":"pad.corner","fp":1,"pad":"1","corner":"ul"})), "R1 pad 1 upper-left corner");
+        assert_eq!(named(json!({"tag":"pad.edge","fp":1,"pad":"1","side":"top"})), "R1 pad 1 top edge");
+        assert_eq!(named(json!({"tag":"courtyard.edge","fp":1,"rect":0})), "R1 courtyard edge");
+    }
+
+    /// A second pick leaves the first one kept until the pair is finished, and a confirmation
+    /// ends with the revision it was added at.
+    #[test]
+    fn the_first_pick_stays_until_the_pair_is_finished() {
+        let mut state = Dimension::default();
+        let pad = json!({"tag":"pad.center","fp":1,"pad":"1"});
+        assert_eq!(state.pick((pad.clone(), Point { x_nm: 0, y_nm: 0 }), "R1 pad 1 center".into()), None);
+        assert!(state.pick((pad.clone(), Point { x_nm: 5, y_nm: 0 }), "R1 pad 2 center".into()).is_some());
+        assert_eq!(state.first_name(), Some("R1 pad 1 center"));
+        state.finish();
+        assert_eq!(state.first_name(), None);
+        state.confirm(7, "Added".into());
+        assert_eq!((state.confirmation(7), state.confirmation(8)), (Some("Added"), None));
     }
 }

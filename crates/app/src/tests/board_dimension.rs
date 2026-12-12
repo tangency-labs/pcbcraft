@@ -201,3 +201,53 @@ fn escape_leaves_the_tool_once_the_refusal_is_no_longer_shown() {
     h.run();
     assert!(!h.state().views.active.board.dimension.tool);
 }
+
+/// The designator and the centre of pad `number` of each placed footprint, in board order.
+fn pad_centres(h: &Harness<'_, PcbApp>, number: &str) -> Vec<(String, Point)> {
+    let project = h.state().session.project().unwrap();
+    let board = project.boards().next().unwrap();
+    board.footprints().map(|f| (f.reference.to_string(), f.pads.iter().find(|pad| pad.number == number).unwrap().center)).collect()
+}
+
+/// The status bar names the first pick. A second pick on the same part is refused with the
+/// refused feature, the reason and the kept first pick named, and nothing is added; the next
+/// second pick on another part then adds the dimension, confirmed with both features and its
+/// value until the next edit.
+#[test]
+fn a_refused_second_pick_keeps_the_first_pick_for_a_retry_and_a_success_is_confirmed() {
+    let mut h = routable();
+    click_ribbon(&mut h, "Add a dimension between two features", "Place", "Dimension");
+    let ones = pad_centres(&h, "1");
+    let twos = pad_centres(&h, "2");
+    let [(r1, first), (r2, second)] = &ones[..] else { panic!("two footprints") };
+    let (_, same) = &twos[0];
+
+    pick(&mut h, *first);
+    let first_name = format!("{r1} pad 1 center");
+    assert_eq!(h.state().message, None);
+    assert!(h.query_by_label(&format!("Dimension · First pick: {first_name} · Click a feature of another part · Esc drops the pick")).is_some());
+
+    // A second pick on the same part: refused, the first pick stays and nothing is added.
+    let revision = h.state().session.revision();
+    pick(&mut h, *same);
+    let refusal = format!(
+        "{r1} pad 2 center was not added: Both picks are on the same part. Pick a feature of a different part. The first pick, {first_name}, is still active."
+    );
+    assert_eq!(h.state().message.as_deref(), Some(refusal.as_str()));
+    assert!(h.query_by_label(&refusal).is_some());
+    assert_eq!((h.state().session.revision(), kinds(&mut h)), (revision, Vec::<String>::new()));
+
+    // The retry on the other part adds the dimension from the kept first pick.
+    pick(&mut h, *second);
+    assert_eq!(h.state().message, None);
+    assert_eq!(kinds(&mut h), ["horizontal"]);
+    let value = pcbcraft_chrome::units::label((second.x_nm - first.x_nm).abs(), h.state().preferences.units);
+    let added = format!("Added reference dimension: {first_name} to {r2} pad 1 center, horizontal {value}");
+    assert!(h.query_by_label(&added).is_some(), "{added}");
+    assert!(h.query_by_label(HINT).is_some());
+
+    // Undo ends the confirmation.
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert!(h.query_by_label(&added).is_none());
+}

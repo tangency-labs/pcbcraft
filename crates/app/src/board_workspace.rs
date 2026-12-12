@@ -977,8 +977,10 @@ impl PcbApp {
 
     /// Resolve a Dimension tool click to the nearest feature of the engine's catalog; the second
     /// pick adds the dimension through `pcb.add_relation`, with the first pick where its feature is
-    /// now. A driving add refused because the axis is already set, or because the dimension
-    /// cannot place a part, is kept for the status bar's Add as reference.
+    /// now. An added dimension is confirmed in the status bar. A driving add refused because the
+    /// axis is already set, or because the dimension cannot place a part, is kept for the status
+    /// bar's Add as reference. Any other refusal names the refused feature and keeps the first
+    /// pick, so the second pick can be tried again.
     fn dimension_click(&mut self, click: crate::board_dimension::Click) {
         let Some(target) = self.views.active.board.target else { return };
         self.views.active.board.dimension.refused = None;
@@ -1000,16 +1002,61 @@ impl PcbApp {
             return;
         }
         self.message = None;
-        let Some(mut params) = self.views.active.board.dimension.pick(pick) else { return };
+        let name = self.dimension_feature(&pick.0);
+        let Some(mut params) = self.views.active.board.dimension.pick(pick, name.clone()) else { return };
         params["board"] = serde_json::json!(target.board);
         params["expected_revision"] = serde_json::json!(click.source.revision);
-        if let Some(pcbcraft_engine::CommandError::RelationRefused { reason: "axis_already_set" | "not_driving", .. }) =
-            self.run_project_command("pcb.add_relation", &params, None)
-            && let Some(object) = params.as_object_mut()
-        {
-            object.remove("driving");
-            self.views.active.board.dimension.refused = self.message.clone().map(|message| (params, message));
+        match self.run_project_command("pcb.add_relation", &params, None) {
+            None => {
+                self.views.active.board.dimension.finish();
+                self.dimension_added(&params);
+            }
+            Some(pcbcraft_engine::CommandError::RelationRefused { reason: "axis_already_set" | "not_driving", .. }) => {
+                self.views.active.board.dimension.finish();
+                if let Some(object) = params.as_object_mut() {
+                    object.remove("driving");
+                }
+                self.views.active.board.dimension.refused = self.message.clone().map(|message| (params, message));
+            }
+            Some(_) => {
+                let first = self.views.active.board.dimension.first_name().unwrap_or_default().to_owned();
+                self.message = self.message.take().map(|error| format!("{name} was not added: {error} The first pick, {first}, is still active."));
+            }
         }
+    }
+
+    /// Name a catalog reference with the designator of the footprint it names, for the status bar.
+    fn dimension_feature(&self, reference: &serde_json::Value) -> String {
+        let ids = reference["fp"].as_u64().map(|fp| format!("footprint-{fp}")).into_iter().collect();
+        let part = self
+            .views
+            .active
+            .board
+            .target
+            .and_then(|target| self.session.project()?.board_view(target))
+            .and_then(|view| view.footprints_for_ids(&ids).next().map(|footprint| footprint.reference.into_owned()))
+            .unwrap_or_default();
+        crate::board_dimension::name(reference, &part)
+    }
+
+    /// Confirm the dimension `params` just added in the tool's status: driving or reference, both
+    /// features, the kind and the value in the display unit.
+    pub(super) fn dimension_added(&mut self, params: &serde_json::Value) {
+        let rows = self.session.execute("pcb.relations", &serde_json::json!({})).unwrap_or_default();
+        let refs = &params["relation"]["refs"];
+        let Some(row) = rows["relations"].as_array().and_then(|rows| rows.iter().rev().find(|row| &row["refs"] == refs)) else { return };
+        let measure = &row["measure"];
+        let value = measure["signed_nm"].as_i64().or_else(|| measure["distance_nm"].as_f64().map(|nm| nm.round() as i64));
+        let value = value.map(|nm| format!(" {}", pcbcraft_chrome::units::label(nm.abs(), self.preferences.units))).unwrap_or_default();
+        let kind = match row["kind"].as_str().unwrap_or_default() {
+            "point_edge" => "point-to-edge",
+            "gap" => "edge-to-edge",
+            kind => kind,
+        };
+        let (first, second) = (self.dimension_feature(&refs[0]), self.dimension_feature(&refs[1]));
+        let status = row["status"].as_str().unwrap_or("reference");
+        let text = format!("Added {status} dimension: {first} to {second}, {kind}{value}");
+        self.views.active.board.dimension.confirm(self.session.revision(), text);
     }
 
     /// Arm Inspect › Measure (Ctrl+Shift+M) in the focused board view, dropping other tools.
