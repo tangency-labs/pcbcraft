@@ -1087,6 +1087,7 @@ impl PcbApp {
                     row_menu: &ROW_MENU,
                     edited,
                     reveal: opened,
+                    compact: true,
                 },
                 &mut draft.sort,
                 &keys,

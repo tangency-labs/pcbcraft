@@ -439,6 +439,9 @@ pub struct EditTable<'a> {
     pub edited: Option<usize>,
     /// Scroll the [`Self::edited`] row into view this frame, as when its editor opens.
     pub reveal: bool,
+    /// Use the kit's compact rows for long lists: `control_height` instead of the regular
+    /// table row, with the kit's tighter cell padding, delete control and add row.
+    pub compact: bool,
 }
 
 /// One action in an [`edit_table`]'s row context menu, drawn as a shared [`crate::MenuItem`].
@@ -481,12 +484,15 @@ pub fn edit_table(
     rows: &[String],
     mut cell: impl FnMut(&mut Ui, usize, usize),
 ) -> EditTableOutput {
-    let EditTable { id, headers, height, add_label, handle, row_menu, edited, reveal } = layout;
+    let EditTable { id, headers, height, add_label, handle, row_menu, edited, reveal, compact } = layout;
     let mut columns: Vec<_> = headers.iter().map(|(label, min)| kit::Column::new(label, *min).flex().min_content_width(*min)).collect();
     columns.push(kit::Column::new("", Tokens::get().control_height).min_content_width(Tokens::get().control_height).icon_only());
     let mut output = EditTableOutput::default();
     egui::ScrollArea::vertical().id_salt((id, "vertical")).max_height(height).auto_shrink([false, true]).show(ui, |ui| {
         kit::table_custom(ui, id, &columns, "", |ui, table| {
+            if compact {
+                table.compact();
+            }
             table.headers(ui, |ui, column| {
                 let Some((label, _)) = headers.get(column) else { return false };
                 let mut order = match sort.0 {
@@ -616,12 +622,14 @@ fn lock_cell_keys(ui: &Ui, response: &egui::Response) {
     ui.memory_mut(|memory| memory.set_focus_lock_filter(response.id, CELL_KEYS));
 }
 
-/// The single-line field of the Properties panel in a cell, focused with its text selected when
-/// it opens, so typing replaces the value. Returns the field's response; the host ends the edit
-/// when it loses focus. While focused, Tab, Escape and the arrows do not move egui focus; the
-/// host reads them to move between cells. The field takes over the cell's `handle`.
+/// The kit's table cell editor, focused with its text selected when it opens, so typing replaces
+/// the value. In a compact table it takes the compact cell height and padding. Its stable ID
+/// comes from `handle`, so each cell keeps its own editor state. Returns the field's response;
+/// the host ends the edit when it loses focus. While focused, Tab, Escape and the arrows do not
+/// move egui focus; the host reads them to move between cells. The field takes over the cell's
+/// `handle`.
 pub fn cell_field(ui: &mut Ui, value: &mut String, open: bool, handle: &str) -> egui::Response {
-    let response = controls::text(ui, value);
+    let response = kit::cell_editor(ui, ui.make_persistent_id(handle), value, "", false);
     crate::automation::publish(ui, &response, handle);
     lock_cell_keys(ui, &response);
     if open {
