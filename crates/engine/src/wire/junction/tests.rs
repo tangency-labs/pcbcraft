@@ -793,3 +793,94 @@ fn unrelated_coincident_symbol_pins_stay_separate_in_preview_and_committed_resul
     assert_side_matches_committed_net(after, &preview.stays, stay_net);
     assert_side_matches_committed_net(after, &preview.separates, sep_net);
 }
+
+/// Two units of one multi-unit part on this sheet repeat the same supply terminal. The committed
+/// builder joins those appearances, so when both are wired to one junction, detaching one of
+/// the wires leaves the branch connected through the other unit. The preview must say so and
+/// list exactly the committed nets on both sides.
+#[test]
+fn a_terminal_repeated_across_units_keeps_the_branch_connected_like_the_committed_result() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"SharedSupply"})).unwrap();
+    s.execute(
+        "library.load_source",
+        &json!({"source":"junction-fixture","documents":{
+            "library.json":include_str!("../../../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json":include_str!("../../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    )
+    .unwrap();
+    let definition = s.libraries.symbol("parts-demo", "dual-amplifier", 1).unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+    run(
+        &mut s,
+        PLACE_SYMBOL,
+        json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,"definition_digest":digest,"unit":"a","x_nm":0,"y_nm":0}),
+    );
+    let part = s.project().unwrap().symbols()[0].component_id();
+    run(&mut s, crate::PLACE_UNIT, json!({"component":part,"unit":"b","x_nm":p(20,0).x_nm,"y_nm":0}));
+
+    let project = s.project().unwrap();
+    let units = project.symbols();
+    assert_eq!(units.len(), 2);
+    // The supply terminal drawn on top of each unit, so a route from above reaches it directly.
+    let top = |symbol: &crate::schematic::SymbolPlacement| {
+        symbol
+            .terminals()
+            .into_iter()
+            .filter(|t| t.number() == "3" || t.number() == "4")
+            .min_by_key(|t| project.terminal_position(*t).map(|at| at.y_nm))
+            .unwrap()
+    };
+    let (pin_a, pin_b) = (top(&units[0]), top(&units[1]));
+    assert_eq!(pin_a.number(), pin_b.number());
+    assert_ne!(pin_a, pin_b);
+    let at_a = project.terminal_position(pin_a).unwrap();
+    let at_b = project.terminal_position(pin_b).unwrap();
+    assert_eq!(at_a.y_nm, at_b.y_nm);
+
+    // A two-wire join J above the units with one wire down to each appearance of the terminal.
+    let row = at_a.y_nm - p(0, 4).y_nm;
+    let j_at = Point { x_nm: (at_a.x_nm + at_b.x_nm) / 2, y_nm: row };
+    run(
+        &mut s,
+        DRAW_WIRE,
+        json!({"from":j_at,"to":WireEndpoint::Terminal(pin_a).inspect(),"bends":[Point { x_nm: at_a.x_nm, y_nm: row }],"auto_heal":false}),
+    );
+    let junction = s.project().unwrap().junctions().find(|(_, at)| *at == j_at).unwrap().0;
+    run(
+        &mut s,
+        DRAW_WIRE,
+        json!({
+            "from":{"junction":format!("junction-{junction}")},
+            "to":WireEndpoint::Terminal(pin_b).inspect(),
+            "bends":[Point { x_nm: at_b.x_nm, y_nm: row }],
+            "auto_heal":false,
+        }),
+    );
+
+    let project = s.project().unwrap();
+    assert_eq!(project.junction_degree(junction), 2);
+    let nets_before = project.connectivity().nets.len();
+    let wire_a = project.wires().iter().find(|w| w.endpoints.contains(&WireEndpoint::Terminal(pin_a))).unwrap().id();
+    let wire_b = project.wires().iter().find(|w| w.endpoints.contains(&WireEndpoint::Terminal(pin_b))).unwrap().id();
+    let params = json!({"junction":format!("junction-{junction}"),"wire":wire_a,"expected_revision":s.revision()});
+    let preview = s.inspect_junction(&params).unwrap().detach.unwrap();
+    assert!(preview.still_connected, "the repeated terminal keeps J–unit A connected through unit B");
+    assert_eq!(preview.stays, preview.separates);
+    assert!(preview.stays.wires.contains(&wire_a));
+    assert!(preview.stays.wires.contains(&wire_b));
+    let mut both = vec![pin_a, pin_b];
+    both.sort_unstable();
+    assert_eq!(preview.stays.terminals, both);
+
+    s.apply(DETACH_JUNCTION_BRANCH, &params).unwrap();
+    let after = s.project().unwrap();
+    let conn = after.connectivity();
+    assert_eq!(conn.nets.len(), nets_before);
+    let stay_net = conn.net_index_for_endpoint(WireEndpoint::Junction(junction)).unwrap();
+    let sep_net = conn.net_index_for_endpoint(WireEndpoint::Junction(preview.new_end)).unwrap();
+    assert_eq!(stay_net, sep_net);
+    assert_side_matches_committed_net(after, &preview.stays, stay_net);
+    assert_side_matches_committed_net(after, &preview.separates, sep_net);
+}

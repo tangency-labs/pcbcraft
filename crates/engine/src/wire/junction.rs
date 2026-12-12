@@ -16,7 +16,7 @@ use crate::{
     CommandError, INSPECT_JUNCTION, MAX_OBJECT_ID, Project, Session,
     schematic::{
         Point, Terminal, WireEndpoint,
-        wiring::{parse_id, symbol_contact_links},
+        wiring::{parse_id, symbol_contact_links, terminal_alias_links},
     },
 };
 
@@ -262,8 +262,9 @@ impl Project {
 
     /// Adjacency on this sheet for detach preview: wire edges plus the committed builder's
     /// authored point-contact edges (contact-style net labels and power terminals) and
-    /// symbol-declared shared contacts, while keeping ordinary coincident endpoints and crossings
-    /// without a contact marker separate.
+    /// symbol-declared joins: shared contacts inside a unit and the aliases between repeated
+    /// appearances of one terminal across the units of a part placed on this sheet. Ordinary
+    /// coincident endpoints and crossings without a contact marker stay separate.
     fn sheet_adjacency(&self) -> BTreeMap<WireEndpoint, Vec<(Option<u64>, WireEndpoint)>> {
         let mut adjacent: BTreeMap<WireEndpoint, Vec<(Option<u64>, WireEndpoint)>> = BTreeMap::new();
         for wire in self.wires.iter() {
@@ -272,6 +273,12 @@ impl Project {
             adjacent.entry(b).or_default().push((Some(wire.ordinal), a));
         }
         for [a, b] in self.authored_contact_links().into_iter().chain(symbol_contact_links(&self.symbols)) {
+            adjacent.entry(a).or_default().push((None, b));
+            adjacent.entry(b).or_default().push((None, a));
+        }
+        // Added last, as the committed builder does, so an appearance counts as wired when any
+        // edge above reaches it.
+        for [a, b] in terminal_alias_links(&self.symbols, |end| adjacent.contains_key(&end)) {
             adjacent.entry(a).or_default().push((None, b));
             adjacent.entry(b).or_default().push((None, a));
         }

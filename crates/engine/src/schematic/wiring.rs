@@ -211,6 +211,25 @@ pub(crate) fn symbol_contact_links(symbols: &[SymbolPlacement]) -> Vec<[WireEndp
     links
 }
 
+/// Alias edges between repeated appearances of one logical terminal across the units of a
+/// multi-unit part, including shared supply pins. A terminal is joined only when `linked` says
+/// one of its appearances already has an edge: drawing a bare pin twice does not connect it.
+pub(crate) fn terminal_alias_links(symbols: &[SymbolPlacement], linked: impl Fn(WireEndpoint) -> bool) -> Vec<[WireEndpoint; 2]> {
+    let mut logical = BTreeMap::<_, Vec<Terminal>>::new();
+    for symbol in symbols.iter().filter(|symbol| symbol.definition.units.len() > 1) {
+        for terminal in symbol.terminals() {
+            logical.entry((symbol.component, terminal.number().to_owned())).or_default().push(terminal);
+        }
+    }
+    let mut links = Vec::new();
+    for terminals in logical.values() {
+        if terminals.iter().any(|pin| linked(WireEndpoint::Terminal(*pin))) {
+            links.extend(terminals.windows(2).map(|pair| [WireEndpoint::Terminal(pair[0]), WireEndpoint::Terminal(pair[1])]));
+        }
+    }
+    links
+}
+
 /// Incremental state for populating [`Connectivity::overview_interfaces`] within a frame budget.
 #[derive(Default)]
 pub(crate) struct OverviewIndexBuilder {
@@ -294,21 +313,9 @@ impl Connectivity {
         }
         // Repeated appearances of the same logical terminal are electrical aliases, including
         // shared supply pins. Unit IDs and coordinates never establish separate physical pins.
-        let mut logical = BTreeMap::<_, Vec<Terminal>>::new();
-        for symbol in symbols.iter().filter(|symbol| symbol.definition.units.len() > 1) {
-            for terminal in symbol.terminals() {
-                logical.entry((symbol.component, terminal.number().to_owned())).or_default().push(terminal);
-            }
-        }
-        for terminals in logical.values() {
-            // Multiple drawings of an otherwise bare pin do not make it connected.
-            if terminals.iter().any(|pin| adjacency.contains_key(&WireEndpoint::Terminal(*pin))) {
-                for pair in terminals.windows(2) {
-                    let (from, to) = (WireEndpoint::Terminal(pair[0]), WireEndpoint::Terminal(pair[1]));
-                    adjacency.entry(from).or_default().push(to);
-                    adjacency.entry(to).or_default().push(from);
-                }
-            }
+        for [from, to] in terminal_alias_links(symbols, |end| adjacency.contains_key(&end)) {
+            adjacency.entry(from).or_default().push(to);
+            adjacency.entry(to).or_default().push(from);
         }
         let unconnected = symbols
             .iter()
