@@ -488,7 +488,7 @@ pub(crate) const COMMANDS: [Command; 22] = [
             },
             Param {
                 name: "footprint",
-                summary: "New footprint id and display name, gull-wing body_length limits (nm), optional reference_prefix and default_value",
+                summary: "New footprint id and display name, gull-wing body_length limits (nm), optional reference_prefix (at most 4 UTF-8 bytes) and default_value (at most 256 UTF-8 bytes)",
                 required: true,
                 kind: ParamKind::LandPatternFootprint,
             },
