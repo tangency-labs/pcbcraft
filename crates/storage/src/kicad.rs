@@ -8,13 +8,13 @@ use std::{fs::File, io::Read, path::Path};
 /// Convert a root schematic and its bounded hierarchy without writing any source or destination.
 /// Child paths must resolve to regular UTF-8 files under the root schematic directory.
 pub fn import_schematic(source: &Path) -> Result<Imported, String> {
-    convert_schematic(source)?.map_err(|error| error.to_string())
+    convert_schematic(source, None)?.map_err(|error| error.to_string())
 }
 
 /// [`import_schematic`], keeping the engine's error apart: the outer error is a path problem,
 /// the inner one what loading or converting the hierarchy returned, so a refusal can be told
 /// from other failures.
-fn convert_schematic(source: &Path) -> Result<Result<Imported, pcbcraft_engine::CommandError>, String> {
+fn convert_schematic(source: &Path, settings: Option<&serde_json::Value>) -> Result<Result<Imported, pcbcraft_engine::CommandError>, String> {
     let source = source.canonicalize().map_err(|error| format!("{}: {error}", source.display()))?;
     let folder = source.parent().ok_or("the KiCad schematic has no parent directory")?;
     let root = source.file_name().and_then(|name| name.to_str()).ok_or("the KiCad schematic filename is not UTF-8")?;
@@ -28,7 +28,7 @@ fn convert_schematic(source: &Path) -> Result<Result<Imported, pcbcraft_engine::
         String::from_utf8(bytes).map_err(|_| "sheet source is not UTF-8 text".to_owned())
     });
     let name = source.file_stem().map(|stem| stem.to_string_lossy()).unwrap_or_else(|| "Imported".into());
-    Ok(loaded.and_then(|occurrences| pcbcraft_engine::kicad_import::hierarchy::import(&occurrences, &name)))
+    Ok(loaded.and_then(|occurrences| pcbcraft_engine::kicad_import::hierarchy::import_with_settings(&occurrences, &name, settings)))
 }
 
 /// Import a selected KiCad entry point into a new project. A project file supplies same-stem
@@ -92,7 +92,7 @@ pub fn is_board_file(path: &Path) -> bool {
 /// its problems follow the schematic's in the same error, led by the board path, so one attempt
 /// names both (#1029). Any other schematic failure, such as a size limit, is returned alone.
 fn import_paired(schematic: &Path, board: Option<&Path>, settings: Option<&serde_json::Value>) -> Result<Imported, String> {
-    let mut imported = match (convert_schematic(schematic)?, board) {
+    let mut imported = match (convert_schematic(schematic, settings)?, board) {
         (Ok(imported), _) => imported,
         (Err(error @ pcbcraft_engine::CommandError::InvalidParams(_)), Some(board)) => {
             let checked = load_board(board, |text, _| Ok(pcbcraft_engine::kicad_import::board::check_alone(text)));
@@ -103,7 +103,7 @@ fn import_paired(schematic: &Path, board: Option<&Path>, settings: Option<&serde
     };
     let Some(board) = board else {
         if let Some(settings) = settings {
-            pcbcraft_engine::kicad_import::project_settings::apply(&mut imported, settings).map_err(|error| error.to_string())?;
+            pcbcraft_engine::kicad_import::project_settings::apply_board_defaults(&mut imported, settings).map_err(|error| error.to_string())?;
         }
         return Ok(imported);
     };
@@ -131,6 +131,28 @@ mod tests {
     use super::*;
     use pcbcraft_engine::persistence::{decode_packed, encode_documents, encode_packed};
     use sha2::{Digest, Sha256};
+
+    /// Selecting the project supplies electrical variables before validation; selecting an
+    /// isolated schematic cannot guess them. Neither path modifies the source files.
+    #[test]
+    fn project_variables_are_available_before_schematic_validation() {
+        let source = tempfile::tempdir().unwrap();
+        let schematic = source.path().join("Variables.kicad_sch");
+        let project_file = source.path().join("Variables.kicad_pro");
+        let text = r#"(kicad_sch (version 20231120) (paper "A4") (lib_symbols)
+            (uuid "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+            (label "${SIGNAL}" (at 10 10 0))
+            (sheet_instances (path "/" (page "1"))))"#;
+        let settings = r#"{"text_variables":{"SIGNAL":"~{RESET}"}}"#;
+        std::fs::write(&schematic, text).unwrap();
+        std::fs::write(&project_file, settings).unwrap();
+        assert!(import_schematic(&schematic).unwrap_err().contains("declared project text variable"));
+        let imported = import_project(&project_file, None).unwrap();
+        assert_eq!(imported.project.net_labels()[0].name, "${SIGNAL}");
+        assert_eq!(imported.project.resolved_net_name("${SIGNAL}"), "~{RESET}");
+        assert_eq!(std::fs::read_to_string(schematic).unwrap(), text);
+        assert_eq!(std::fs::read_to_string(project_file).unwrap(), settings);
+    }
 
     #[test]
     fn import_links_local_model_identity_and_reopens_without_the_source() {
