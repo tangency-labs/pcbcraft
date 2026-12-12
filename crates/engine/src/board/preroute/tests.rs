@@ -7,7 +7,6 @@ use crate::{
         assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT},
         definition,
         setup::{LayerPurpose, Side},
-        track::DEFAULT_WIDTH_NM,
         update::INITIALIZE_BASELINE,
     },
     net_classes,
@@ -257,7 +256,7 @@ fn precheck_does_not_block_route() {
             &json!({
                 "board": fixture.board,
                 "layer": fixture.front,
-                "width_nm": DEFAULT_WIDTH_NM,
+                "width_nm": 400_000,
                 "points": [fixture.soic_pad_1, mid, {"x_nm": fixture.res_pad_1.x_nm, "y_nm": mid.y_nm}, fixture.res_pad_1],
                 "expected_revision": before_rev,
             }),
