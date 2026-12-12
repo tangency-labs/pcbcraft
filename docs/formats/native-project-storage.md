@@ -555,7 +555,7 @@ a `pcbcraft-footprint/15` definition. Format 67 also accepts every format 66
 record. A board whose overrides list no openings keeps its earlier format, an
 older board header that carries a list is refused, and format 67 without one
 is refused. Pinned footprints keep their own format, so a library footprint
-with windows is stored as `pcbcraft-footprint/15`, `pcbcraft-footprint/21` or `pcbcraft-footprint/22`
+with windows is stored as `pcbcraft-footprint/15` or `pcbcraft-footprint/21` through `/23`
 without changing the board format.
 
 Boards with board-owned copper net assignments use `pcbcraft-board/66`. The

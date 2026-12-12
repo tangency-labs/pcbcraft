@@ -362,6 +362,9 @@ pub struct GraphicView {
     /// Whether the authored graphic explicitly recorded a height bound, even if it matches the
     /// default band from 0 mm up.
     pub height_explicit: bool,
+    /// Triangles of a solid fill as indices into `points`, for filled closed silkscreen artwork;
+    /// empty for an outline. A repeated closing point at the end of `points` is never indexed.
+    pub triangles: Vec<[u32; 3]>,
 }
 
 /// One disposable board presentation cache shared by history and sheet projections. Changing
@@ -1137,10 +1140,13 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
             reference: false,
             height: g.height_band(),
             height_explicit: g.has_height(),
+            triangles: Vec::new(),
         })
         .collect();
     for artwork in &definition.artwork {
         for mut points in artwork.graphic.paths() {
+            // Triangulated in the local frame: the placement transform keeps vertex order.
+            let triangles = artwork.fill_triangles(&points);
             if artwork.graphic.closed()
                 && points.first() != points.last()
                 && let Some(first) = points.first().copied()
@@ -1160,6 +1166,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
                 reference: false,
                 height: artwork.height_band(),
                 height_explicit: artwork.has_height(),
+                triangles,
             });
         }
     }
@@ -1173,6 +1180,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
         reference: false,
         height: Default::default(),
         height_explicit: false,
+        triangles: Vec::new(),
     }));
     result.extend(reference_graphics(project, footprint, reference, footprint.reference_offset.unwrap_or(super::DEFAULT_REFERENCE_OFFSET)));
     result
@@ -1206,6 +1214,7 @@ fn reference_graphics(project: &Project, footprint: &super::Footprint, reference
             reference: true,
             height: Default::default(),
             height_explicit: false,
+            triangles: Vec::new(),
         })
         .collect()
 }
