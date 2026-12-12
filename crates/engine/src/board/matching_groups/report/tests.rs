@@ -425,7 +425,8 @@ fn path_members_save_under_their_own_board_format() {
     assert!(relabel(&plain, "pcbcraft-board/89").contains("that format requires one"));
 
     let values = json!(crate::board::rules::Values::default());
-    let rules = json!({"rules":values,"solder_mask":{"min_mask_sliver_nm":100_000},"expected_revision":session.revision()});
+    let target = view(&session).target.board;
+    let rules = json!({"board":target,"rules":values,"solder_mask":{"min_mask_sliver_nm":100_000},"expected_revision":session.revision()});
     session.apply(crate::SET_RULES, &rules).unwrap();
     let ruled = bytes(&session);
     assert!(String::from_utf8_lossy(&ruled[&board(&ruled)]).contains(header));
@@ -433,7 +434,7 @@ fn path_members_save_under_their_own_board_format() {
     assert!(reopened.board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule));
     assert_eq!(encode_documents(reopened).unwrap(), ruled);
 
-    session.apply(crate::SET_RULES, &json!({"rules":null,"expected_revision":session.revision()})).unwrap();
+    session.apply(crate::SET_RULES, &json!({"board":target,"rules":null,"expected_revision":session.revision()})).unwrap();
     assert_eq!(bytes(&session), grouped);
     session.execute(REMOVE, &json!({"group":created["matching_group"]["id"],"expected_revision":session.revision()})).unwrap();
     assert_eq!(bytes(&session), plain);
