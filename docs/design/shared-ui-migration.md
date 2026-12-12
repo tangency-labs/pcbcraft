@@ -129,16 +129,26 @@ theme** it is the scheme made for the theme in use (Nord's for Nord, for
 example, from `canvas_scheme_themes.rs`), else Classic or Light for the theme's
 dark or light base. The schematic and symbol drawing
 colours follow the interface theme (`Tokens::with_themed_drawing`): the canvas
-is the viewport colour, the optional shaded paper the field colour, and wires,
-no-connects, highlights, symbol ink and body take the theme colours with those
-roles, mixed until they read at 3:1 on the canvas and paper. Icons take the
+is the theme's opaque sheet paper for its base (`paper_white` or `paper_dark`),
+symbol and frame ink its sheet ink, and the backdrop around the sheet the
+viewport colour, moved off the paper until the page edge shows
+(`paper::stage_and_paper`, ported from SolidCraft's drawing sheet page). The
+schematic paper and the Parts Library symbol preview draw as that sheet with a
+soft shadow (`paper::card`); the symbol editor fills its canvas with it. The
+optional shaded paper is the field colour, and wires, no-connects and
+highlights take the theme colours with those roles. Each ink is mixed toward
+black or white until it reads at 3:1 on the canvas and paper; when no mix does
+on every surface, the better of plain black or white is used, so 3:1 is a
+best-effort target rather than a guarantee. The symbol body is the paper tinted
+toward the theme's warning colour, tinted further when it sits too close to the
+canvas or paper by RGB distance, with no contrast check. Icons take the
 theme's icon palette. Generic ribbon commands (Select, Line, Delete, Fit, Grid,
 Settings, Measure, Align and similar) draw the pinned look's shared masters
 through the toolkit's icon renderer (`ribbon_icons::shared_master`), so their
 faces and accents follow the palette as SolidCraft's commands do. EDA commands
 keep PCBcraft's SVG masters, recoloured by role, or native glyphs drawn in the
-palette's line and accent roles; disabled commands fade all three the same way. Stackup material colours stay PCBcraft's own for the
-theme's dark or light base. Imported
+palette's line and accent roles; disabled commands fade all three the same way.
+Stackup material colours stay PCBcraft's own for the theme's dark or light base. Imported
 files go through `theme_files::parse` and `theme_files::add` and are saved in
 their `solidcraft-theme/1` form in preferences. Per-tab surfaces keyed by
 SolidCraft tab names are left out, as the toolkit allows. Not adopted yet: the

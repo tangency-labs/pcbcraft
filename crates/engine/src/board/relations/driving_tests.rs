@@ -104,8 +104,9 @@ fn editing_a_driving_value_moves_the_second_pick_and_its_followers() {
     assert_eq!(board_format(&s), plain_format);
 }
 
-/// After a native move takes the driven part across its first pick, a new value places it on
-/// the side it is on now, not the side the dimension was authored on.
+/// A driving dimension from the board origin refuses a native move across its first pick. As a
+/// reference it lets the part move, and a new driving value then places it on the side it is
+/// on now, not the side the dimension was authored on.
 #[test]
 fn a_new_value_lands_on_the_current_side_after_a_native_move_across_the_anchor() {
     let mut s = fixture(false);
@@ -114,12 +115,16 @@ fn a_new_value_lands_on_the_current_side_after_a_native_move_across_the_anchor()
     edit(&mut s, &dimension, json!({"driving":true})).unwrap();
     let authored = measured(&mut s, &dimension);
     let items = json!({"footprints":[footprint_id(&s, 0)]});
-    let preview = reviewed(&mut s, MOVE_ITEMS, json!({"items":items,"dx_nm":-2 * authored,"dy_nm":0}));
+    let across = json!({"items":items,"dx_nm":-2 * authored,"dy_nm":0});
+    let error = unchanged(&mut s, |s| run(s, MOVE_ITEMS, across.clone()));
+    assert_eq!((&error.details()["reason"], &error.details()["rows"]["id"]), (&json!("held_by_origin"), &dimension), "{error}");
+    edit(&mut s, &dimension, json!({"driving":false})).unwrap();
+    let preview = reviewed(&mut s, MOVE_ITEMS, across);
     run(&mut s, APPLY, decision(&preview)).unwrap();
     assert_eq!(measured(&mut s, &dimension), -authored);
 
     let value = authored.abs() + 1_000_000;
-    edit(&mut s, &dimension, json!({"value_nm":value})).unwrap();
+    edit(&mut s, &dimension, json!({"driving":true,"value_nm":value})).unwrap();
     assert_eq!(measured(&mut s, &dimension), -authored.signum() * value);
     assert_eq!(row(&mut s, &dimension)["target_nm"], row(&mut s, &dimension)["measure"]["signed_nm"]);
 }

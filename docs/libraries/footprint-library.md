@@ -253,6 +253,7 @@ and records of the [format 14 contract](footprint-schema-v14.md), such as
 concave pads, non-plated slots and user-layer artwork, optional assembly
 orientation and label settings, and
 [courtyard heights and requirements](footprint-schema.md#courtyard-heights-and-required-courtyards).
+A footprint with filled silkscreen artwork uses `pcbcraft-footprint/23` instead.
 Existing files retain their original format
 (including historical `pcbcraft-footprint/8` for opposite-face lands,
 `pcbcraft-footprint/9` for per-layer copper or process openings,
@@ -316,6 +317,8 @@ authored fields take a new format instead: `pcbcraft-footprint/7` adds the optio
 [assembly orientation](footprint-schema.md#assembly-orientation) statement, and the earlier formats refuse it.
 `pcbcraft-footprint/21` retains orientation and adds optional [assembly label settings](footprint-schema.md#assembly-label), and
 `pcbcraft-footprint/22` adds optional [courtyard heights and requirements](footprint-schema.md#courtyard-heights-and-required-courtyards).
+`pcbcraft-footprint/23` is format 22 plus [filled silkscreen artwork](footprint-schema.md#filled-silkscreen-artwork), and is written only
+for a footprint that has it.
 
 Placement supplies the built-in definition ID and an explicit `mapping` object
 from symbol terminal ID to one pad-number string or a nonempty list of pad-number

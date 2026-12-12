@@ -43,7 +43,7 @@ both PCB Layout and the 3D viewer for that layer.
 | Modify | Click, box and U (connected) selection. Selection filters for tracks and vias. M and selection moves, held track drags and D with the [active router policy](pcb/route-planning.md#track-shove), width and via size in Properties, per-track/via locks, Delete | Layout › Modify, Properties |
 | Inspect | Net highlight (`), ruler (Ctrl+Shift+M), DRC with canvas markers, [DC voltage drop](pcb/voltage-drop.md#check-a-routed-net-in-pcb-layout) for a selected track's network, board summary when nothing is selected | Analyze, Properties |
 | Output | Gerber X2 copper with net and pin attributes, mask, paste, silkscreen and outline layers, plus separate [Excellon drill files](manufacturing/drill-files.md#fabrication-drill-files) in one archive | Manufacture › Fabrication › Output Setup |
-| View | Mirrored bottom view, layer visibility and colors | View › Navigate › Flip view, Layers |
+| View | Mirrored bottom view, layer visibility and colors, [placement dimensions and relations](pcb/placement-dimensions.md#on-the-canvas) | View › Navigate › Flip view, View › Display, Layers |
 
 When items overlap, hover over them and press **Shift+Space** to cycle through
 the selectable items at that point. A click on overlapping tracks starts with

@@ -412,12 +412,13 @@ fn pane(ui: &mut Ui, rect: Rect, tinted: bool, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-/// A contained geometry preview uses the schematic palette, shared rounded corners and margins.
+/// A contained geometry preview draws on the schematic's opaque sheet, with the paper's shadow,
+/// shared rounded corners and margins.
 pub fn preview(ui: &mut Ui, paint: impl FnOnce(&egui::Painter, Rect)) {
     let t = Tokens::get();
     let height = 180.0_f32.min((ui.available_height() * 0.6).max(40.));
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-    ui.painter().rect_filled(rect, t.radius_md, t.canvas);
+    ui.painter().extend(crate::paper::card(rect, t.radius_md.into(), t.canvas));
     paint(&ui.painter().with_clip_rect(rect), rect.shrink(t.space_16));
 }
 
