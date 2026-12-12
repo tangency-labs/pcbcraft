@@ -24,8 +24,24 @@ retains its own selection. Switching documents/workspaces, project replacement,
 an authored revision change (including Undo/Redo), or disabling its filter clears
 inspection. Hiding all of a selected pad's copper layers removes that pad from
 inspection. Selections never reappear from an offline reopen. Shared symbol units
-retain distinct placed terminal addresses; complete cross-view highlighting and
-Reveal remain the separate #398 presentation slice.
+retain distinct placed terminal addresses.
+
+## Counterparts in other views
+
+Inspecting pins or pads highlights their exact counterparts in every other visible
+view of the project. A board view lights each land mapped to an inspected pin,
+including every land of a pin mapped to several pads, as it lights its own
+inspected lands. A schematic view rings each placed appearance of an inspected
+pad's pin in the amber counterpart ink. Only lands on a shown copper layer and
+pins on the displayed sheet are painted. The highlight does not move a camera,
+take focus, select anything or change the project.
+
+When a target has no exact counterpart, the status bar names it with the
+[resolver's state](../formats/pin-pad-correspondence.md), for example
+`Pin R2.1 counterpart: unassigned` or `Pad R1.4 counterpart: unconnected pad`.
+No owner or other pad is painted in its place. Highlights clear with the source
+inspection, a new source selection, an authored revision or project replacement.
+Reveal and Follow selection for individual pins and pads remain a later #398 slice.
 
 ## Live commands
 

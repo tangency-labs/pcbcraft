@@ -8,7 +8,7 @@ use pcbcraft_engine::{
     Session,
     board::{
         Pad,
-        correspondence::{PadTarget, Source, TerminalTarget},
+        correspondence::{PadTarget, Source, Status, TerminalTarget},
         view::{BoardView, PadView},
     },
     schematic::Terminal,
@@ -44,13 +44,22 @@ pub(super) fn pad(board: BoardView<'_>, target: Pad) -> Option<PadView> {
 
 /// Filters, physical layer visibility and qualified ownership all apply to local inspection.
 pub(super) fn valid(view: &EditorView, session: &Session, source: Source) -> bool {
+    let filter = match source {
+        Source::Terminal(_) => view.filters.pins,
+        Source::Pad(_) => view.filters.pads,
+    };
+    filter && shown(view, session, source)
+}
+
+/// Whether the view displays the target: its sheet and terminal, or its board and a visible
+/// copper layer of the land. Selection filters only govern picking, so they are not checked.
+pub(super) fn shown(view: &EditorView, session: &Session, source: Source) -> bool {
     if view.auxiliary() {
         return false;
     }
     match source {
         Source::Terminal(target) => {
             view.workspace == Workspace::Schematic
-                && view.filters.pins
                 && view.target() == Some(DocumentTarget::Sheet(target.sheet))
                 && session
                     .project()
@@ -59,7 +68,6 @@ pub(super) fn valid(view: &EditorView, session: &Session, source: Source) -> boo
         }
         Source::Pad(target) => {
             view.workspace == Workspace::Board
-                && view.filters.pads
                 && view.target() == Some(DocumentTarget::Board(target.board))
                 && session.project().and_then(|project| project.board_view(target.board)).is_some_and(|board| {
                     pad(board, target.pad).is_some_and(|pad| crate::board_canvas::pad_visible(&pad, board, &view.board.hidden_layers))
@@ -93,28 +101,34 @@ pub(super) fn pads_at(
 }
 
 /// Paint selected pin endpoints only; owner symbols and counterpart views acquire no authority.
+/// Exact `counterparts` of another view's inspection get the same ring in the amber highlight
+/// ink that marks counterpart symbols; this view's own selection is painted over them.
 pub(super) fn paint_pins(
     painter: &Painter,
     camera: &crate::canvas_camera::Camera,
     rect: Rect,
     project: &pcbcraft_engine::Project,
     targets: &[Source],
+    counterparts: &[Source],
 ) {
-    for source in targets {
-        if let Source::Terminal(target) = source
-            && target.sheet == project.sheet_target()
-            && let Some(at) = project.terminal_position(target.terminal)
-        {
-            ring(painter, camera.screen(at, rect));
+    let tokens = pcbcraft_chrome::Tokens::drawing();
+    for (sources, ink) in [(counterparts, tokens.schematic_highlight), (targets, tokens.accent)] {
+        for source in sources {
+            if let Source::Terminal(target) = source
+                && target.sheet == project.sheet_target()
+                && let Some(at) = project.terminal_position(target.terminal)
+            {
+                ring(painter, camera.screen(at, rect), ink);
+            }
         }
     }
 }
 
 /// Group inspected lands by exact footprint/pad identity for the existing copper painter.
 /// Other boards never affect this board's presentation, and no owner becomes selected.
-pub(super) fn pad_numbers(
+pub(super) fn pad_numbers<'a>(
     board: pcbcraft_engine::board::view::BoardTarget,
-    targets: &[Source],
+    targets: impl IntoIterator<Item = &'a Source>,
 ) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
     let mut selected = std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
     for source in targets {
@@ -130,9 +144,9 @@ pub(super) fn pad_numbers(
     selected
 }
 
-/// Original electronics inspection geometry reuses the shared selection ink.
-fn ring(painter: &Painter, center: egui::Pos2) {
-    painter.circle_stroke(center, 7., Stroke::new(2., pcbcraft_chrome::Tokens::drawing().accent));
+/// Original electronics inspection geometry, in the selection or counterpart ink.
+fn ring(painter: &Painter, center: egui::Pos2, ink: egui::Color32) {
+    painter.circle_stroke(center, 7., Stroke::new(2., ink));
 }
 
 impl PcbApp {
@@ -171,6 +185,7 @@ impl PcbApp {
         }
         self.views.active.inspection = next;
         self.views.bind(previous);
+        self.views.inspection_changed(id);
         Ok(())
     }
 
@@ -267,6 +282,24 @@ pub(super) fn labels(session: &Session, targets: &[Source]) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// Name each inspected pin or pad whose exact counterparts are unavailable, with the resolver's
+/// state (for example `unassigned` or `unplaced package`), for the status bar. Resolved
+/// targets are painted in the other views instead, so they add nothing here.
+pub(super) fn counterpart_status(session: &Session, targets: &[Source]) -> Option<String> {
+    let unavailable: Vec<_> = targets
+        .iter()
+        .filter_map(|source| {
+            let status = session.resolve_counterparts(*source, session.revision()).status;
+            if status == Status::Resolved {
+                return None;
+            }
+            let state = serde_json::to_value(status).ok()?.as_str()?.replace('_', " ");
+            Some(format!("{} counterpart: {state}", labels(session, &[*source]).pop()?))
+        })
+        .collect();
+    (!unavailable.is_empty()).then(|| unavailable.join(" · "))
 }
 
 /// Inspect runtime targets through the published qualified correspondence vocabulary.

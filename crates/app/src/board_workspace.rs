@@ -1064,6 +1064,7 @@ impl PcbApp {
             return;
         }
         let highlighted = self.views.board_paint_highlight(id, &self.session);
+        let counterparts = self.views.inspection_counterparts(id, &self.session);
         let highlighted_net = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.board_membership);
         let navigation = self.group_pan_navigation();
         let label = if self.views.is_split() { format!("PCB canvas {}", id.0 + 1) } else { "PCB canvas".to_owned() };
@@ -1093,6 +1094,7 @@ impl PcbApp {
         let markers = view.board.drc.markers(view.board.target);
         let overlays = crate::board_canvas::Overlays {
             drc: &markers,
+            counterparts: &counterparts,
             #[cfg(not(target_arch = "wasm32"))]
             reference: view
                 .board

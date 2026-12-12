@@ -7,7 +7,7 @@ use pcbcraft_engine::{
 
 /// Document state is captured independently of view selection and display settings.
 #[derive(Debug, PartialEq)]
-struct DocumentState {
+pub(super) struct DocumentState {
     bytes: Vec<(String, Vec<u8>)>,
     revision: u64,
     dirty: bool,
@@ -16,7 +16,7 @@ struct DocumentState {
 }
 
 /// Snapshot bytes, history and dirty state must survive every view-only inspection gesture.
-fn document(h: &Harness<'_, PcbApp>) -> DocumentState {
+pub(super) fn document(h: &Harness<'_, PcbApp>) -> DocumentState {
     let app = h.state();
     DocumentState {
         bytes: encode_documents(app.session.snapshot().unwrap()).unwrap().into_iter().collect(),

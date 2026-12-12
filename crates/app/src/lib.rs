@@ -2044,6 +2044,9 @@ impl PcbApp {
                 if let Some(probe) = self.views.net_probe_for(self.views.active.id(), &self.session) {
                     ui.label(dim(probe.status()));
                 }
+                if let Some(status) = crate::inspection_selection::counterpart_status(&self.session, &self.views.active.inspection) {
+                    ui.label(dim(status));
+                }
                 if !self.home
                     && self.views.active.workspace == Workspace::Board
                     && self.views.active.board.target.is_some()
@@ -2384,6 +2387,7 @@ impl PcbApp {
                             return None;
                         }
                         let highlight = self.views.schematic_paint_highlight(self.views.active.id(), &self.session);
+                        let counterparts = self.views.inspection_counterparts(self.views.active.id(), &self.session);
                         let net = self.views.net_probe_for(self.views.active.id(), &self.session).and_then(|probe| probe.schematic.clone());
                         let edited = self.views.active.schematic.text_edit.as_ref().map(|edit| edit.target.clone());
                         let click = schematic_canvas::show(
@@ -2403,6 +2407,7 @@ impl PcbApp {
                             &highlight,
                             net.as_deref(),
                             &self.views.active.inspection,
+                            &counterparts,
                             self.views.active.filters,
                             input_enabled,
                             input_enabled,

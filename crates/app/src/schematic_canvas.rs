@@ -339,8 +339,9 @@ pub(crate) enum SymbolAction {
 /// the paper. It never changes where points snap. The camera's snap spacing sets both the drawn grid and every snapped point;
 /// pins and junctions are picked by distance, so they stay reachable at any spacing.
 /// `label` distinguishes simultaneously visible canvases in accessibility output.
-/// `highlighted` marks counterparts selected in another view. It affects paint only; hit
-/// testing, group moves and deletion use `selected`, which takes visual precedence on overlap.
+/// `highlighted` marks counterparts selected in another view, and `counterparts` the exact pins
+/// of another view's pin/pad inspection. They affect paint only; hit testing, group moves and
+/// deletion use `selected`, which takes visual precedence on overlap.
 /// Drawing-bound overlaps have persistent view-only markers and placement warnings; coincident
 /// bodies remain allowed. The symbol context menu clarifies selection without authoring edits.
 /// `filters` restricts item picking, boxes and context menus without disabling explicit drawing tools.
@@ -364,6 +365,7 @@ pub(crate) fn show(
     highlighted: &Selection,
     net: Option<&std::collections::BTreeSet<WireEndpoint>>,
     inspection: &[pcbcraft_engine::board::correspondence::Source],
+    counterparts: &[pcbcraft_engine::board::correspondence::Source],
     filters: crate::selection_filters::Filters,
     input_enabled: bool,
     navigation_enabled: bool,
@@ -574,7 +576,7 @@ pub(crate) fn show(
     }
 
     fields::paint(ui, project, camera, rect, selected, highlighted, tool.as_ref(), input_enabled && filters.symbols, editing);
-    crate::inspection_selection::paint_pins(&painter, camera, rect, project, inspection);
+    crate::inspection_selection::paint_pins(&painter, camera, rect, project, inspection, counterparts);
     if let Some(net) = net {
         for &end in net {
             if matches!(end, WireEndpoint::Terminal(_) | WireEndpoint::Label(_) | WireEndpoint::SheetPin(_))
