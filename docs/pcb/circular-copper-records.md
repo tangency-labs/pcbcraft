@@ -14,8 +14,8 @@ returns the full `before` and `after` lists without changing the project,
 revision or undo history. Apply is one undo step, and an equal list is a no-op.
 Caller-supplied UUIDs make replay and external parametric updates explicit;
 inspect the current revision before retrying a stale request. An empty list
-removes all arcs. The engine command is shared by live and headless MCP; there
-is no interactive curved-route tool yet.
+removes all arcs. The engine command is shared by live and headless MCP; the
+[guide and numeric-radius tools](radius-routing.md) add clearance-checked circular copper interactively.
 
 Each record has these fields:
 
@@ -76,10 +76,12 @@ on arc boards: that mode only checks contacts between pads, straight tracks and
 vias. `pcb.paste` takes the clipboard `text` and a destination, with optional quarter-turn
 `rotation`; it has no `items` argument. Board clipboard fragments with circular
 arcs use `pcbcraft-clipboard/14`, which can also carry filled silkscreen
-drawings and editable silkscreen text. Combining arcs with pinned non-plated holes, plated slots or device
-supply ranges in one fragment is refused. Fragments without arcs keep their
+drawings, editable silkscreen text and board drawings with circular-arc edges.
+Combining arcs with pinned non-plated holes, plated slots or device
+supply ranges in one fragment is refused. Fragments without arcs omit `arcs`;
+those with curved drawings still use `/14`, and the rest keep their
 existing clipboard format (including `pcbcraft-clipboard/13` for text or `/12`
-for filled silkscreen without text) and omit `arcs`.
+for filled silkscreen without text).
 
 ## Supported and unsupported consumers
 
@@ -112,19 +114,23 @@ arc contacts in the derived connectivity. It uses curved geometry and round
 end caps.
 
 The PCB Layout Track tool can route around arcs with Walkaround or Shove.
-Canvas picking and other canvas edits remain unavailable while any arc exists. Shared
+Ordinary canvas selection and supported straight-track/via edits remain available
+beside arcs. Direct arc picking and reshaping remain tracked by #779. Shared
 [clearance queries](copper-clearance-query.md) and both DRC paths check arc
-spacing on common copper layers, track width, electrical shorts and spacing
-to straight Board Outline edges. When a current zone fill cannot be computed,
+spacing on common copper layers and electrical shorts. Only the two DRC paths
+also check arc track width and arc spacing to Board Outline edges (straight
+and circular-arc); clearance queries check copper spacing, shorts and
+clearance to through-hole obstacles, including non-plated holes, but not
+track width or the outline. When a current zone fill cannot be computed,
 DRC reports the affected zones as unavailable. Route-rule contact queries
 (`pcb.route_rules`), [route planning](route-planning.md) (`pcb.plan_route`,
 walkaround and shove) and `pcb.add_tracks` treat each arc as fixed copper and
-check routes against its exact sweep. Other copper preparation commands, such as
-`pcb.move_tracks`, `pcb.add_via` and track reshaping, still refuse arc boards
-instead of omitting arcs or treating their endpoints as a straight segment.
-Board inspection exposes the exact `arcs` list and `geometry_supported: false`
-for these remaining straight-only editing operations. Logical schematic inspection remains independent of physical
-geometry.
+check routes against its exact sweep. Ordinary track/via movement, reshaping,
+size and net edits, via insertion and copper deletion use mixed-copper validation;
+unsupported commands keep their own refusal rather than omitting arcs or treating
+them as straight chords. Board inspection exposes the exact `arcs` list and retains
+`geometry_supported: false` for consumers that still require straight-only
+geometry. Logical schematic inspection remains independent of physical geometry.
 
 Saving, reopening, undo/redo and `pcb.set_arc_tracks` remain available.
 Folder and archive saves preserve authored arcs in the

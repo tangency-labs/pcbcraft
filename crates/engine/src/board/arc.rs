@@ -86,23 +86,7 @@ impl ArcTrack {
         {
             return Err("an arc needs non-nil identities, bounded points and a supported track width".into());
         }
-        if self.center == self.start || self.center == self.end || self.start == self.end {
-            return Err("an arc needs a nonzero radius and distinct ends; full circles are unsupported".into());
-        }
-        let (a, b) = (self.radius_squared_nm2()?, squared_distance(self.center, self.end));
-        let (large, small) = (a.max(b), a.min(b));
-        let delta = large - small;
-        // Bounded coordinates are below ±1 m: the squared inequality fits i128.
-        if delta > 1 && (delta - 1) * (delta - 1) > 4 * small {
-            return Err("arc endpoint is more than 1 nm off its circle".into());
-        }
-        // Distinct ends on the same radial ray still have zero angular sweep.
-        let (sx, sy) = (self.start.x_nm as i128 - self.center.x_nm as i128, self.start.y_nm as i128 - self.center.y_nm as i128);
-        let (ex, ey) = (self.end.x_nm as i128 - self.center.x_nm as i128, self.end.y_nm as i128 - self.center.y_nm as i128);
-        if sx * ey == sy * ex && sx * ex + sy * ey > 0 {
-            return Err("an arc needs a nonzero angular sweep".into());
-        }
-        Ok(())
+        validate_arc_geometry(self.center, self.start, self.end)
     }
 
     /// Shift `center`, `start` and `end` by exact integer nanometres, preserving radius and sweep.
@@ -264,8 +248,33 @@ fn mirror_point_about(point: Point, anchor: Point, axis: crate::schematic::Mirro
     }
     Ok(next)
 }
+/// Validate circular arc endpoints and center against the shared 1 nm circle contract.
+/// This is an allowance for quantizing one authored endpoint, not a tolerance for detecting
+/// contact between separate edges. Rejects invalid coordinates, endpoints and sweeps.
+pub(crate) fn validate_arc_geometry(center: Point, start: Point, end: Point) -> Result<(), String> {
+    if [center, start, end].iter().any(|p| !crate::wire::valid_point(p)) {
+        return Err("arc coordinates are out of range".into());
+    }
+    if center == start || center == end || start == end {
+        return Err("an arc needs a nonzero radius and distinct ends; full circles are unsupported".into());
+    }
+    let (a, b) = (squared_distance(center, start), squared_distance(center, end));
+    let (large, small) = (a.max(b), a.min(b));
+    let delta = large - small;
+    // Bounded coordinates are below ±1 m: the squared inequality fits i128.
+    if delta > 1 && (delta - 1) * (delta - 1) > 4 * small {
+        return Err("arc endpoint is more than 1 nm off its circle".into());
+    }
+    // Distinct ends on the same radial ray still have zero angular sweep.
+    let (sx, sy) = (start.x_nm as i128 - center.x_nm as i128, start.y_nm as i128 - center.y_nm as i128);
+    let (ex, ey) = (end.x_nm as i128 - center.x_nm as i128, end.y_nm as i128 - center.y_nm as i128);
+    if sx * ey == sy * ex && sx * ex + sy * ey > 0 {
+        return Err("an arc needs a nonzero angular sweep".into());
+    }
+    Ok(())
+}
 /// Squared distance after coordinate validation; the ±1 m bounds fit i128.
-fn squared_distance(a: Point, b: Point) -> i128 {
+pub(super) fn squared_distance(a: Point, b: Point) -> i128 {
     let (x, y) = (a.x_nm as i128 - b.x_nm as i128, a.y_nm as i128 - b.y_nm as i128);
     x * x + y * y
 }
@@ -310,7 +319,7 @@ impl<'a> BoardView<'a> {
         if self.arc_tracks().is_empty() { Ok(()) } else { Err(UNSUPPORTED.into()) }
     }
     /// Refuse incomplete conductive results while teardrop intents are present.
-    pub(super) fn require_no_teardrops(self) -> Result<(), String> {
+    pub fn require_no_teardrops(self) -> Result<(), String> {
         if self.teardrops().is_empty() { Ok(()) } else { Err(super::teardrop::UNSUPPORTED.into()) }
     }
 }
