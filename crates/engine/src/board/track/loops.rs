@@ -13,8 +13,8 @@
 //! only. A segment that is only split keeps its board-local assignment on the surviving
 //! tails, so splitting it never counts as losing the island's net. Removals that would
 //! disconnect any surviving item, create a new contact between a split tail and copper
-//! outside the original island, or delete an island's only board-local assignment whole,
-//! are cancelled for the island.
+//! outside the original island (or hit the narrow-phase pair cap during that check), or
+//! delete an island's only board-local assignment whole, are cancelled for the island.
 use super::*;
 use crate::board::{
     local_nets::LocalNets,
@@ -46,7 +46,7 @@ pub struct SplitTrack {
 
 /// Maximum touching item pairs processed on one affected island before refusing loop cleanup.
 /// Bounds contact-scan work on dense overlapping clusters without storing a contact-pair buffer.
-const MAX_CONTACT_PAIRS: usize = 262_144;
+pub(super) const MAX_CONTACT_PAIRS: usize = 262_144;
 
 /// Maximum interior contact split entries (and added-via bridge links) accumulated on one
 /// affected island before refusing loop cleanup. Bounds graph expansion in memory and time.
@@ -54,7 +54,7 @@ const MAX_INTERIOR_CONTACTS: usize = 65_536;
 
 /// Materialized split-tail count at or above which external-copper contact checks build a
 /// resumable spatial index over the split tails instead of testing every tail directly.
-const TAIL_INDEX_THRESHOLD: usize = 16;
+pub(super) const TAIL_INDEX_THRESHOLD: usize = 16;
 
 /// Result of loop removal for one `pcb.add_tracks` edit.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -292,6 +292,9 @@ async fn remove_redundant_loops_async(
             remove_vias,
         };
         let outcome = ctx.solve_async().await?;
+        // Deliberately conservative: record planned split tails before the post-loop `MAX_TRACKS`
+        // materialization check and keep earlier islands' pre-removal copper in the external scan,
+        // so later islands can never publish a short even if `MAX_TRACKS` skips an earlier split.
         if island_idx + 1 < members.len() && !outcome.planned_splits.is_empty() {
             for split in &outcome.planned_splits {
                 member_steps = member_steps.saturating_add(1);
