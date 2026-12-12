@@ -4563,10 +4563,33 @@ fn rounded_split_tail_new_contact_with_external_copper_cancels_removal() {
         assert_ne!(copper_before.tracks[&old_id], copper_before.pads[&(fp_id.clone(), pad_num.clone())]);
 
         let report = reroute(&mut s, front, w, &shifted_route, false);
-        assert_eq!(report["changed"], false, "external pad contact must cancel split: {report}");
-        assert!(all_tracks(&s).contains(&old_id));
+        // Whatever the planner decided, no surviving copper may touch the external pad.
+        let key = (fp_id.clone(), pad_num.clone());
         let copper_after = tests::view(&s).copper().unwrap();
-        assert_ne!(copper_after.tracks[&old_id], copper_after.pads[&(fp_id, pad_num)]);
+        let survivors: Vec<Uuid> = if report["changed"] == true {
+            report["split_tracks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|split| split["kept_tracks"].as_array().unwrap().iter())
+                .map(|id| serde_json::from_value(id.clone()).unwrap())
+                .collect()
+        } else {
+            vec![old_id]
+        };
+        for id in survivors {
+            assert_ne!(copper_after.tracks[&id], copper_after.pads[&key], "surviving copper {id} must not touch the external pad: {report}");
+        }
+        let pad_after = tests::view(&s)
+            .footprints()
+            .find(|fp| fp.id == fp_id)
+            .and_then(|fp| fp.pads.into_iter().find(|p| p.number == pad_num))
+            .map(|p| (p.center, p.size_nm, p.shape, p.copper_layers));
+        assert_eq!(
+            report["changed"], false,
+            "external pad contact must cancel split (pad before {pad_center:?}, after {pad_after:?}, front {front}): {report}"
+        );
+        assert!(all_tracks(&s).contains(&old_id));
     }
 
     // 4) Indexed split-tail check (>= 16 materialized tails) catches a new external-via contact
