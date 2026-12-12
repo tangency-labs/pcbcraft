@@ -1056,7 +1056,8 @@ impl PcbApp {
                         }
                     }
                     if self.library_editors.active_kind() == Some(Kind::Footprint) {
-                        if pcbcraft_chrome::MenuItem::new("Check land pattern…").named("definition_library:land_pattern").enabled(can_save).show(ui) {
+                        if pcbcraft_chrome::MenuItem::new("Check land pattern…").named("definition_library:land_pattern").enabled(can_save).show(ui)
+                        {
                             intents.borrow_mut().push(Intent::LandPattern);
                         }
                         if pcbcraft_chrome::MenuItem::new("Apply to part instance")
