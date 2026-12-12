@@ -16635,6 +16635,15 @@
                       "items": {
                         "additionalProperties": false,
                         "properties": {
+                          "graphics": {
+                            "items": {
+                              "pattern": "^graphic-[1-9][0-9]*$",
+                              "type": "string"
+                            },
+                            "maxItems": 1024,
+                            "type": "array",
+                            "uniqueItems": true
+                          },
                           "net_labels": {
                             "items": {
                               "pattern": "^net-label-[1-9][0-9]*$",
@@ -16756,6 +16765,15 @@
                       "items": {
                         "additionalProperties": false,
                         "properties": {
+                          "graphics": {
+                            "items": {
+                              "pattern": "^graphic-[1-9][0-9]*$",
+                              "type": "string"
+                            },
+                            "maxItems": 1024,
+                            "type": "array",
+                            "uniqueItems": true
+                          },
                           "net_labels": {
                             "items": {
                               "pattern": "^net-label-[1-9][0-9]*$",
@@ -27276,6 +27294,15 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "graphics": {
+                "items": {
+                  "pattern": "^graphic-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 1024,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "pattern": "^net-label-[1-9][0-9]*$",
@@ -27470,6 +27497,15 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "graphics": {
+                "items": {
+                  "pattern": "^graphic-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 1024,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "pattern": "^net-label-[1-9][0-9]*$",
@@ -27620,6 +27656,15 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "graphics": {
+                "items": {
+                  "pattern": "^graphic-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 1024,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "pattern": "^net-label-[1-9][0-9]*$",
@@ -27778,6 +27823,33 @@
         "type": "object"
       }
     },
+    "schematic.delete_graphic": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "pattern": "^graphic-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "schematic.delete_hierarchical_label": {
       "params": {
         "additionalProperties": false,
@@ -27813,6 +27885,15 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "graphics": {
+                "items": {
+                  "pattern": "^graphic-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 1024,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "pattern": "^net-label-[1-9][0-9]*$",
@@ -28547,6 +28628,15 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "graphics": {
+                "items": {
+                  "pattern": "^graphic-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 1024,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "pattern": "^net-label-[1-9][0-9]*$",
@@ -28743,10 +28833,11 @@
                 "sheet_symbols",
                 "buses",
                 "bus_entries",
-                "texts"
+                "texts",
+                "graphics"
               ]
             },
-            "maxItems": 9,
+            "maxItems": 10,
             "minItems": 1,
             "type": "array",
             "uniqueItems": true
@@ -28868,6 +28959,15 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "graphics": {
+                "items": {
+                  "pattern": "^graphic-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 1024,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "pattern": "^net-label-[1-9][0-9]*$",
@@ -29027,6 +29127,15 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "graphics": {
+                "items": {
+                  "pattern": "^graphic-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 1024,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "pattern": "^net-label-[1-9][0-9]*$",
@@ -29548,6 +29657,138 @@
           "x_nm",
           "y_nm",
           "direction",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "schematic.place_graphic": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "shape": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "line"
+                  },
+                  "points": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "x_nm": {
+                          "maximum": 987300000,
+                          "minimum": -987300000,
+                          "type": "integer"
+                        },
+                        "y_nm": {
+                          "maximum": 987300000,
+                          "minimum": -987300000,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "x_nm",
+                        "y_nm"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 64,
+                    "minItems": 2,
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "points"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "end": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "x_nm": {
+                        "maximum": 987300000,
+                        "minimum": -987300000,
+                        "type": "integer"
+                      },
+                      "y_nm": {
+                        "maximum": 987300000,
+                        "minimum": -987300000,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "x_nm",
+                      "y_nm"
+                    ],
+                    "type": "object"
+                  },
+                  "kind": {
+                    "const": "rectangle"
+                  },
+                  "start": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "x_nm": {
+                        "maximum": 987300000,
+                        "minimum": -987300000,
+                        "type": "integer"
+                      },
+                      "y_nm": {
+                        "maximum": 987300000,
+                        "minimum": -987300000,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "x_nm",
+                      "y_nm"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "start",
+                  "end"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "stroke_width_nm": {
+            "maximum": 2000000,
+            "minimum": 10000,
+            "type": "integer"
+          },
+          "style": {
+            "enum": [
+              "solid",
+              "dashed",
+              "dotted"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "shape",
           "expected_revision"
         ],
         "type": "object"
@@ -30310,6 +30551,15 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "graphics": {
+                "items": {
+                  "pattern": "^graphic-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 1024,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "pattern": "^net-label-[1-9][0-9]*$",
@@ -30419,6 +30669,15 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "graphics": {
+                "items": {
+                  "pattern": "^graphic-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 1024,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "pattern": "^net-label-[1-9][0-9]*$",
@@ -30716,6 +30975,142 @@
           "id",
           "x_nm",
           "y_nm",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "schematic.set_graphic": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "pattern": "^graphic-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "shape": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "line"
+                  },
+                  "points": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "x_nm": {
+                          "maximum": 987300000,
+                          "minimum": -987300000,
+                          "type": "integer"
+                        },
+                        "y_nm": {
+                          "maximum": 987300000,
+                          "minimum": -987300000,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "x_nm",
+                        "y_nm"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 64,
+                    "minItems": 2,
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "points"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "end": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "x_nm": {
+                        "maximum": 987300000,
+                        "minimum": -987300000,
+                        "type": "integer"
+                      },
+                      "y_nm": {
+                        "maximum": 987300000,
+                        "minimum": -987300000,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "x_nm",
+                      "y_nm"
+                    ],
+                    "type": "object"
+                  },
+                  "kind": {
+                    "const": "rectangle"
+                  },
+                  "start": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "x_nm": {
+                        "maximum": 987300000,
+                        "minimum": -987300000,
+                        "type": "integer"
+                      },
+                      "y_nm": {
+                        "maximum": 987300000,
+                        "minimum": -987300000,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "x_nm",
+                      "y_nm"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "start",
+                  "end"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "stroke_width_nm": {
+            "maximum": 2000000,
+            "minimum": 10000,
+            "type": "integer"
+          },
+          "style": {
+            "enum": [
+              "solid",
+              "dashed",
+              "dotted"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
           "expected_revision"
         ],
         "type": "object"
@@ -31364,6 +31759,15 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "graphics": {
+                "items": {
+                  "pattern": "^graphic-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 1024,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "pattern": "^net-label-[1-9][0-9]*$",
@@ -31527,6 +31931,15 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "graphics": {
+                "items": {
+                  "pattern": "^graphic-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 1024,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "pattern": "^net-label-[1-9][0-9]*$",
@@ -34604,6 +35017,14 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "graphics": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 1024,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "type": "string"

@@ -43,6 +43,12 @@
   quarter-turn rotation and alignment, edited in Properties, moved, rotated, mirrored, deleted,
   copied across sheets and exported to PDF through shared GUI/MCP commands and a Text selection
   filter. See [text notes](../schematic/sheet-text.md).
+- Standalone lines and rectangles on sheets (Capture → Line and Rectangle) with no electrical
+  meaning: solid, dashed or dotted at 0.01–2 mm, picked below electrical objects, dragged by their
+  line or handles, edited in Properties, moved, mirrored, deleted, copied across sheets, imported
+  from KiCad sheet polylines and rectangles and exported to PDF through shared GUI/MCP commands
+  and a Graphics selection filter. Circles, arcs and fills are not available. See
+  [lines and rectangles](../schematic/sheet-graphics.md).
 - M/Disconnect and Move picks a selected or hovered symbol and preserves old wiring for replacement.
 - M moves a selected whole wire or mixed group while disconnecting contacts to unselected objects
   and preserving internal connections/no-connect markers.

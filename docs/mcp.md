@@ -600,8 +600,8 @@ its result with `inspect: false`. See
 ## Sheet inspection
 
 `schematic.inspect_sheet` lists one schematic sheet's symbols, wires,
-junctions, net labels, hierarchical labels, sheet symbols, buses, bus entries
-and texts, optionally only those meeting a rectangle and of chosen kinds. Each
+junctions, net labels, hierarchical labels, sheet symbols, buses, bus entries,
+texts and drawings, optionally only those meeting a rectangle and of chosen kinds. Each
 object carries, unchanged as `record`, the record project inspection reports
 for that sheet, beside its `kind` and, with `bounds`, its `relation`. Use it to work on one sheet without reading
 every sheet's schematic. Pages and continuations follow the same rules as
