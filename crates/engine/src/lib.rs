@@ -56,7 +56,7 @@ pub use board::assembly::EXPORT_ASSEMBLY;
 pub use board::assembly::bom::{BOM, EXPORT_BOM};
 pub use board::assembly::variants::{CREATE_VARIANT, DELETE_VARIANT, INSPECT_VARIANTS, RENAME_VARIANT, SET_VARIANT_POPULATION};
 pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFILE, SET_ASSEMBLY_PROFILE};
-pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, EDIT_OUTLINE_CORNERS, SET_DRAWING};
+pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, EDIT_OUTLINE_CORNERS, SET_DRAWING, SET_OUTLINE_DIMENSION};
 pub use board::drc::CHECK_DESIGN;
 pub use board::fabrication::EXPORT_FABRICATION;
 pub use board::fill::{REFILL_ZONES, UNFILL_ZONES};
@@ -370,6 +370,14 @@ enum ParamKind {
     OutlineCornerSize,
     /// Optional non-empty list of unique 0-based corner vertex indices on a closed outline.
     OutlineCorners,
+    /// Which dimension `pcb.set_outline_dimension` sets.
+    OutlineDimension,
+    /// Which end of a length dimension stays fixed.
+    OutlineDimensionAnchor,
+    /// A positive dimension length in integer nanometres, up to the board coordinate span.
+    OutlineDimensionLength,
+    /// One 0-based edge or vertex index on a closed outline.
+    OutlineVertexIndex,
     CircularGuide,
     CircularRoutePrefix,
     TrackPath,
@@ -742,6 +750,10 @@ impl ParamKind {
                 schema
             }
             Self::OutlineCornerSize => json!({"type":"integer","minimum":1,"maximum":crate::schematic::MAX_CENTER_NM}),
+            Self::OutlineDimension => json!({"type":"string","enum":["edge_length","width","height","corner"]}),
+            Self::OutlineDimensionAnchor => json!({"type":"string","enum":["start","end"]}),
+            Self::OutlineDimensionLength => json!({"type":"integer","minimum":1,"maximum":board::drawing::dimensions::MAX_DIMENSION_NM}),
+            Self::OutlineVertexIndex => json!({"type":"integer","minimum":0,"maximum":board::drawing::MAX_FILLED_POINTS - 1}),
             Self::OutlineCorners => json!({
                 "type":"array",
                 "minItems":1,
@@ -1690,6 +1702,14 @@ impl ParamKind {
                 .map_err(|_| "must address a circular guide as {kind: drawing, drawing: non-nil UUID} or {kind: hole/artwork, footprint: ID, index: revision-local index}"),
             Self::OutlineCornerSize if value.as_i64().is_some_and(|n| (1..=crate::schematic::MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::OutlineCornerSize => Err("must be a positive integer in nanometers within board coordinate bounds"),
+            Self::OutlineDimension if value.as_str().and_then(board::drawing::dimensions::DimensionKind::parse).is_some() => Ok(()),
+            Self::OutlineDimension => Err("must be edge_length, width, height or corner"),
+            Self::OutlineDimensionAnchor if value.as_str().and_then(board::drawing::dimensions::Anchor::parse).is_some() => Ok(()),
+            Self::OutlineDimensionAnchor => Err("must be start or end"),
+            Self::OutlineDimensionLength if value.as_i64().is_some_and(|n| (1..=board::drawing::dimensions::MAX_DIMENSION_NM).contains(&n)) => Ok(()),
+            Self::OutlineDimensionLength => Err("must be a positive integer in nanometers within the board coordinate span"),
+            Self::OutlineVertexIndex if value.as_u64().is_some_and(|n| n < board::drawing::MAX_FILLED_POINTS as u64) => Ok(()),
+            Self::OutlineVertexIndex => Err("must be a 0-based edge or corner index"),
             Self::OutlineCorners => value
                 .as_array()
                 .filter(|indices| {
@@ -4008,6 +4028,49 @@ const CATALOG: &[Command] = &[
                 summary: "0-based corner vertex indices to edit; omit for every corner between two straight edges",
                 kind: ParamKind::OutlineCorners,
             },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Validate and return the preview without changing the project or undo history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
+        id: SET_OUTLINE_DIMENSION,
+        title: "Set Outline Dimension",
+        summary: "Set one dimension of a closed outline drawing by moving its vertices: an edge length (the free vertex moves along the edge), the width or height (vertices past the midline on the free side move together), or one corner position. Keeps the vertex count and order. Refuses a result that collapses an edge, crosses itself or conflicts with another board outline or cut-out. One undo step; dry_run previews without changing history.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "drawing", required: true, summary: "Drawing UUID of a closed outline chain from inspection", kind: ParamKind::DrawingId },
+            Param {
+                name: "dimension",
+                required: true,
+                summary: "edge_length (needs edge, value_nm), width or height (need value_nm), or corner (needs vertex, x_nm, y_nm)",
+                kind: ParamKind::OutlineDimension,
+            },
+            Param {
+                name: "value_nm",
+                required: false,
+                summary: "Target length in integer nanometers for edge_length, width or height",
+                kind: ParamKind::OutlineDimensionLength,
+            },
+            Param {
+                name: "anchor",
+                required: false,
+                summary: "Which end stays fixed: start (default; the edge's first vertex, or the smaller-coordinate side) or end",
+                kind: ParamKind::OutlineDimensionAnchor,
+            },
+            Param {
+                name: "edge",
+                required: false,
+                summary: "0-based edge index for edge_length; edge i runs from vertex i to the next vertex",
+                kind: ParamKind::OutlineVertexIndex,
+            },
+            Param { name: "vertex", required: false, summary: "0-based corner index for corner", kind: ParamKind::OutlineVertexIndex },
+            Param { name: "x_nm", required: false, summary: "New corner X in nanometers for corner", kind: ParamKind::Coordinate },
+            Param { name: "y_nm", required: false, summary: "New corner Y in nanometers for corner", kind: ParamKind::Coordinate },
             Param {
                 name: "dry_run",
                 required: false,
@@ -6937,6 +7000,7 @@ impl Session {
             | SET_DRAWING
             | DELETE_DRAWING
             | EDIT_OUTLINE_CORNERS
+            | SET_OUTLINE_DIMENSION
             | ALIGN_FOOTPRINTS
             | CHECK_DESIGN
             | CHECK_ASSEMBLY
@@ -7500,6 +7564,15 @@ impl Session {
                 self.report_committed(id, params);
             }
             return Ok(json!({"revision":self.revision,"pin_function_change":report}));
+        }
+        if id == SET_OUTLINE_DIMENSION {
+            self.validate_project_command(id, params)?;
+            let before = self.revision;
+            let report = self.set_outline_dimension(params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(report);
         }
         if id == EDIT_OUTLINE_CORNERS {
             self.validate_project_command(id, params)?;
@@ -8110,6 +8183,7 @@ impl Session {
                 | SET_DRAWING
                 | DELETE_DRAWING
                 | EDIT_OUTLINE_CORNERS
+                | SET_OUTLINE_DIMENSION
                 | ALIGN_FOOTPRINTS
                 | CHECK_DESIGN
                 | CHECK_ASSEMBLY
@@ -8616,6 +8690,9 @@ impl Session {
             }
             EDIT_OUTLINE_CORNERS => {
                 self.edit_outline_corners(params)?;
+            }
+            SET_OUTLINE_DIMENSION => {
+                self.set_outline_dimension(params)?;
             }
             ALIGN_FOOTPRINTS if board::track::preparation::can_prepare_copper_edit(id, params) => {
                 self.edit_tracks(id, params)?;

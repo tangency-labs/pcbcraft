@@ -11,6 +11,8 @@ use uuid::Uuid;
 
 pub mod corners;
 pub use corners::{CornerStyle, EDIT_OUTLINE_CORNERS, OutlineCornerPlan, eligible_corners};
+pub mod dimensions;
+pub use dimensions::SET_OUTLINE_DIMENSION;
 
 /// Add an open or closed graphic on a non-copper layer. Copper uses the conductive track commands.
 pub const ADD_DRAWING: &str = "pcb.add_drawing";

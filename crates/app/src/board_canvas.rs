@@ -861,8 +861,30 @@ pub(super) fn show(
         );
         crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette, fill_pass(true));
     }
-    crate::board_drawing::paint(&context, rect, camera, project, &mut state.zones, state.tracks.width_nm, &state.hidden_layers, appearance, palette);
-    crate::board_drawing::paint(&context, rect, camera, project, &mut state.drawing, state.tracks.width_nm, &state.hidden_layers, appearance, None);
+    crate::board_drawing::paint(
+        &context,
+        rect,
+        camera,
+        project,
+        &mut state.zones,
+        state.tracks.width_nm,
+        &state.hidden_layers,
+        appearance,
+        palette,
+        None,
+    );
+    crate::board_drawing::paint(
+        &context,
+        rect,
+        camera,
+        project,
+        &mut state.drawing,
+        state.tracks.width_nm,
+        &state.hidden_layers,
+        appearance,
+        None,
+        Some(unit),
+    );
     if let Some(preview) = outline_preview {
         crate::board_outline_corners::paint_canvas_preview(&p, rect, camera, preview);
     }
