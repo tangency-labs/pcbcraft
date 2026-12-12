@@ -324,7 +324,9 @@ pub(crate) enum SymbolAction {
 /// selection on empty canvas. Shift/Ctrl combine those hits with the previous selection. A secondary click selects the symbol under it and opens its menu; a row
 /// picked there returns `Click::Edit`. A secondary click on a wire selects it and opens Slice, Break, Delete Segment and Delete Wire for the leg under the click, returning `Click::WireEdit`
 /// bound to `revision`. `selected_leg` limits blue ink and Delete to one leg; `whole_wire_drag`
-/// opts out of handles and reshaping for explicit whole-route movement. G over a wire starts
+/// opts out of handles and reshaping for explicit whole-route movement. In Wire mode the canvas
+/// hides selected wire ink and net highlights while preserving selection for subsequent commands.
+/// G over a wire starts
 /// a reshape completed by the next click. Other `selected` items use the accent colour. Both mouse buttons can start a box;
 /// direction chooses containment or crossing, and Shift/Ctrl add or toggle hits. A box commits on
 /// release even over a floating panel; Escape, focus loss or disabled input cancel it. Group moves
