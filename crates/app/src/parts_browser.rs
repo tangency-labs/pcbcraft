@@ -508,6 +508,7 @@ impl PartsBrowser {
                 choices.confirm |= ui.is_enabled() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !egui::Popup::is_any_open(ui.ctx());
             })
         } else {
+            let picks = self.compare.picks.len();
             let mut action = chrome::FormAction::default();
             let mut panel = std::mem::take(&mut self.panel);
             let (rect, header) = panel.show(ui, canvas, browser, |ui, short| {
@@ -537,7 +538,8 @@ impl PartsBrowser {
             });
             self.panel = panel;
             self.rect = rect;
-            if header.expand {
+            // Compact mode has no room for the comparison, so the second pick opens the expanded catalog.
+            if header.expand || (picks < 2 && self.compare.picks.len() == 2) {
                 self.set_compact(ui.ctx(), false);
                 return None;
             }

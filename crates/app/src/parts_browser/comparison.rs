@@ -73,10 +73,17 @@ impl Comparison {
     }
 
     /// With two picks, the Results and Comparison tabs (live MCP targets `{scope}:results` and
-    /// `{scope}:comparison`). Returns whether the comparison is the tab shown.
+    /// `{scope}:comparison`). Enter on a focused tab is spent on that tab. Returns whether the
+    /// comparison is the tab shown.
     pub(crate) fn tabs(&mut self, ui: &mut Ui, scope: &str) -> bool {
         if self.picks.len() == 2 {
-            properties::named_tabs(ui, &mut self.shown, &[(false, "results", "Results"), (true, "comparison", "Comparison")], scope);
+            let tabs = ui.scope(|ui| {
+                properties::named_tabs(ui, &mut self.shown, &[(false, "results", "Results"), (true, "comparison", "Comparison")], scope);
+            });
+            let focused = ui.ctx().memory(|memory| memory.focused()).and_then(|id| ui.ctx().read_response(id));
+            if focused.is_some_and(|tab| tabs.response.rect.contains_rect(tab.rect)) {
+                ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            }
         }
         self.picks.len() == 2 && self.shown
     }

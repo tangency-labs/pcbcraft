@@ -2258,3 +2258,40 @@ fn catalog_row_menu_compares_parts_of_different_categories_in_a_tab() {
     h.get_by_label("Resistance · Unknown · —");
     assert_eq!(h.state().session.inspect(), before, "comparing leaves the project unchanged");
 }
+
+/// Two picks from compact catalog tiles open the expanded catalog, where the Comparison tab and
+/// Close comparison are shown; compact mode has no room for the comparison table.
+#[test]
+fn a_second_compact_pick_opens_the_expanded_comparison() {
+    let mut h = editor(1600.);
+    load_capacitors(&mut h.state_mut().session);
+    h.state_mut().session.execute(library::sources::LOAD, &json!({"source":"native-parts","documents":native_documents()})).unwrap();
+    h.state_mut().parts.mode = Mode::Compact;
+    h.run();
+    add_row_to_comparison(&mut h, "Generic resistor");
+    assert_eq!(h.state().parts.mode, Mode::Compact, "one pick keeps the compact catalog");
+    add_row_to_comparison(&mut h, "Synthetic capacitor");
+    assert_eq!(h.state().parts.mode, Mode::Expanded, "the second pick opens the expanded catalog");
+    h.get_by_label("Close comparison");
+    h.get_by_label("Resistance · Unknown · —");
+}
+
+/// Enter on a focused Results or Comparison tab switches the tab only: it never also confirms
+/// the catalog, so the catalog stays open and no placement tool is armed.
+#[test]
+fn enter_on_a_comparison_tab_does_not_place_the_part() {
+    let mut h = editor(1600.);
+    load_capacitors(&mut h.state_mut().session);
+    h.run();
+    h.get_by_label("Search parts").type_text("Synthetic capacitor");
+    h.run();
+    add_to_comparison(&mut h, "Synthetic manufacturer · CAP-50V");
+    add_to_comparison(&mut h, "Synthetic manufacturer · CAP-16V");
+    h.get_by_label("Results").focus();
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(h.state().parts.open, "Enter on the Results tab closed the catalog");
+    assert!(h.state().views.active.schematic.tool.is_none(), "Enter on the Results tab armed placement");
+    assert!(!h.state().parts.compare.shown, "Enter on the focused Results tab shows the results");
+}
