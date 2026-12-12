@@ -235,7 +235,7 @@ fn unsupported_consumers_refuse_curves_instead_of_using_the_chord() {
     assert!(s.clearance_query(target, 100_000).is_ok());
     assert!(s.check_design(&json!({"board":target.board})).is_ok());
     assert!(s.design_check_job(&json!({"board":target.board})).is_ok());
-    // Copper preparation captures arc boards for routes; other copper commands still refuse below.
+    // Copper preparation captures arc boards for supported track and via edits.
     assert!(s.copper_preparation(target).is_ok());
     assert_unavailable(super::super::movement::MovePlan::new(s.snapshot().unwrap(), target, selection.clone()).err().unwrap(), UNSUPPORTED);
     assert!(super::super::clipboard::BoardFragment::capture(s.project().unwrap(), &selection, false).is_ok());
@@ -255,18 +255,12 @@ fn unsupported_consumers_refuse_curves_instead_of_using_the_chord() {
         s.execute(crate::CHECK_ASSEMBLY, &json!({"board":uuid::Uuid::from_u128(9)})).unwrap_err().code(),
         crate::error_codes::ErrorCode::NotFound
     );
-    assert_unavailable(
-        s.apply(crate::ADD_VIA, &json!({"board":target.board,"at":{"x_nm":0,"y_nm":0},"expected_revision":s.revision()})).unwrap_err(),
-        UNSUPPORTED,
-    );
-    assert_unavailable(
-        s.apply(
-            crate::MOVE_TRACKS,
-            &json!({"board":target.board,"tracks":[Uuid::from_u128(1)],"dx_nm":1,"dy_nm":0,"expected_revision":s.revision()}),
-        )
-        .unwrap_err(),
-        UNSUPPORTED,
-    );
+    let via_count = view(&s).vias().len();
+    let arcs = view(&s).arc_tracks().to_vec();
+    s.apply(crate::ADD_VIA, &json!({"board":target.board,"at":{"x_nm":0,"y_nm":0},"expected_revision":s.revision()})).unwrap();
+    assert_eq!(view(&s).vias().len(), via_count + 1);
+    assert_eq!(view(&s).arc_tracks(), arcs);
+    s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), original);
     assert_eq!(s.inspect()["project"]["boards"][0]["geometry_supported"], false);
 }

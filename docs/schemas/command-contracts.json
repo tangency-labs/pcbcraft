@@ -1,5 +1,5 @@
 {
-  "command_api_version": 3,
+  "command_api_version": 4,
   "commands": {
     "annotate.apply": {
       "params": {
@@ -503,6 +503,14 @@
             "additionalProperties": false,
             "maxProperties": 64,
             "properties": {
+              "footprint.courtyard.missing": {
+                "enum": [
+                  "error",
+                  "warning",
+                  "info"
+                ],
+                "type": "string"
+              },
               "package.pad.not_in_footprint": {
                 "enum": [
                   "error",
@@ -778,6 +786,293 @@
         },
         "required": [
           "input"
+        ],
+        "type": "object"
+      }
+    },
+    "library.compare_parts": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "candidates": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "kind": {
+                  "enum": [
+                    "part",
+                    "manufacturer_part"
+                  ]
+                },
+                "library": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "revision": {
+                  "maximum": 4294967295,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "library",
+                "id",
+                "revision"
+              ],
+              "type": "object"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "present": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "requirements": {
+            "additionalProperties": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "operator": {
+                      "enum": [
+                        "exact",
+                        "at_least",
+                        "at_most"
+                      ]
+                    },
+                    "value": {
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "type": {
+                              "const": "quantity"
+                            },
+                            "unit": {
+                              "type": "string"
+                            },
+                            "value": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "value",
+                            "unit"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "type": {
+                              "enum": [
+                                "integer",
+                                "choice",
+                                "text",
+                                "boolean"
+                              ]
+                            },
+                            "value": {}
+                          },
+                          "required": [
+                            "type",
+                            "value"
+                          ],
+                          "type": "object"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "operator",
+                    "value"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "maximum": {
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "type": {
+                              "const": "quantity"
+                            },
+                            "unit": {
+                              "type": "string"
+                            },
+                            "value": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "value",
+                            "unit"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "type": {
+                              "enum": [
+                                "integer",
+                                "choice",
+                                "text",
+                                "boolean"
+                              ]
+                            },
+                            "value": {}
+                          },
+                          "required": [
+                            "type",
+                            "value"
+                          ],
+                          "type": "object"
+                        }
+                      ]
+                    },
+                    "minimum": {
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "type": {
+                              "const": "quantity"
+                            },
+                            "unit": {
+                              "type": "string"
+                            },
+                            "value": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "value",
+                            "unit"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "type": {
+                              "enum": [
+                                "integer",
+                                "choice",
+                                "text",
+                                "boolean"
+                              ]
+                            },
+                            "value": {}
+                          },
+                          "required": [
+                            "type",
+                            "value"
+                          ],
+                          "type": "object"
+                        }
+                      ]
+                    },
+                    "operator": {
+                      "const": "range"
+                    }
+                  },
+                  "required": [
+                    "operator",
+                    "minimum",
+                    "maximum"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "operator": {
+                      "const": "one_of"
+                    },
+                    "values": {
+                      "items": {
+                        "oneOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "type": {
+                                "const": "quantity"
+                              },
+                              "unit": {
+                                "type": "string"
+                              },
+                              "value": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "type",
+                              "value",
+                              "unit"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "type": {
+                                "enum": [
+                                  "integer",
+                                  "choice",
+                                  "text",
+                                  "boolean"
+                                ]
+                              },
+                              "value": {}
+                            },
+                            "required": [
+                              "type",
+                              "value"
+                            ],
+                            "type": "object"
+                          }
+                        ]
+                      },
+                      "maxItems": 64,
+                      "minItems": 1,
+                      "type": "array",
+                      "uniqueItems": true
+                    }
+                  },
+                  "required": [
+                    "operator",
+                    "values"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "maxProperties": 64,
+            "type": "object"
+          }
+        },
+        "required": [
+          "candidates"
         ],
         "type": "object"
       }
@@ -1333,6 +1628,76 @@
           "definition",
           "definition_revision"
         ],
+        "type": "object"
+      }
+    },
+    "library.review_package_map": {
+      "params": {
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "library"
+                  ]
+                },
+                {
+                  "required": [
+                    "definition"
+                  ]
+                },
+                {
+                  "required": [
+                    "definition_revision"
+                  ]
+                }
+              ]
+            },
+            "required": [
+              "record"
+            ]
+          },
+          {
+            "not": {
+              "required": [
+                "record"
+              ]
+            },
+            "required": [
+              "library",
+              "definition",
+              "definition_revision"
+            ]
+          }
+        ],
+        "properties": {
+          "definition": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "definition_revision": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "library": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "package": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "record": {
+            "type": "object"
+          }
+        },
+        "required": [],
         "type": "object"
       }
     },
@@ -3895,6 +4260,53 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "arcs": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "center": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "x_nm": {
+                      "maximum": 987300000,
+                      "minimum": -987300000,
+                      "type": "integer"
+                    },
+                    "y_nm": {
+                      "maximum": 987300000,
+                      "minimum": -987300000,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "x_nm",
+                    "y_nm"
+                  ],
+                  "type": "object"
+                },
+                "direction": {
+                  "enum": [
+                    "clockwise",
+                    "counterclockwise"
+                  ],
+                  "type": "string"
+                },
+                "edge": {
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "edge",
+                "center",
+                "direction"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
           "board": {
             "format": "uuid",
             "type": "string"
@@ -4483,6 +4895,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "dry_run": {
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
@@ -4541,6 +4956,9 @@
             "maxItems": 256,
             "minItems": 2,
             "type": "array"
+          },
+          "remove_loops": {
+            "type": "boolean"
           },
           "replacements": {
             "items": {
@@ -8863,6 +9281,105 @@
         "type": "object"
       }
     },
+    "pcb.apply_plane_zone": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "acceptance": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "layer": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "net": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "options": {
+            "additionalProperties": false,
+            "properties": {
+              "clearance_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              },
+              "connection": {
+                "enum": [
+                  "thermal",
+                  "solid",
+                  "none"
+                ]
+              },
+              "min_island_area_nm2": {
+                "maximum": 1000000000000000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min_unconnected_island_area_nm2": {
+                "maximum": 1000000000000000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min_width_nm": {
+                "anyOf": [
+                  {
+                    "const": 0
+                  },
+                  {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  }
+                ]
+              },
+              "priority": {
+                "maximum": 1000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "remove_unconnected_islands": {
+                "type": "boolean"
+              },
+              "spoke_width_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              },
+              "thermal_gap_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "priority",
+              "thermal_gap_nm",
+              "spoke_width_nm",
+              "connection",
+              "min_island_area_nm2"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "layer",
+          "acceptance"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.apply_relation_preview": {
       "params": {
         "additionalProperties": false,
@@ -9228,6 +9745,18 @@
     "pcb.check_reference_copper": {
       "params": {
         "additionalProperties": false,
+        "oneOf": [
+          {
+            "required": [
+              "profile"
+            ]
+          },
+          {
+            "required": [
+              "references"
+            ]
+          }
+        ],
         "properties": {
           "board": {
             "format": "uuid",
@@ -9242,6 +9771,13 @@
             "enum": [
               "zone_fill"
             ],
+            "type": "string"
+          },
+          "profile": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
             "type": "string"
           },
           "references": {
@@ -9321,8 +9857,22 @@
         "required": [
           "board",
           "track",
-          "expected_revision",
-          "references"
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "pcb.circular_guides": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "board"
         ],
         "type": "object"
       }
@@ -14275,8 +14825,214 @@
             "minimum": 0,
             "type": "integer"
           },
+          "reference_intent": {
+            "additionalProperties": false,
+            "properties": {
+              "plane_defaults": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "layer": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    },
+                    "net": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "layer",
+                    "net"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              "profiles": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    },
+                    "name": {
+                      "maxLength": 80,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "signals": {
+                      "items": {
+                        "additionalProperties": false,
+                        "anyOf": [
+                          {
+                            "required": [
+                              "above"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "below"
+                            ]
+                          }
+                        ],
+                        "properties": {
+                          "above": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "layer": {
+                                "format": "uuid",
+                                "not": {
+                                  "const": "00000000-0000-0000-0000-000000000000"
+                                },
+                                "type": "string"
+                              },
+                              "net": {
+                                "format": "uuid",
+                                "not": {
+                                  "const": "00000000-0000-0000-0000-000000000000"
+                                },
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "layer",
+                              "net"
+                            ],
+                            "type": "object"
+                          },
+                          "below": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "layer": {
+                                "format": "uuid",
+                                "not": {
+                                  "const": "00000000-0000-0000-0000-000000000000"
+                                },
+                                "type": "string"
+                              },
+                              "net": {
+                                "format": "uuid",
+                                "not": {
+                                  "const": "00000000-0000-0000-0000-000000000000"
+                                },
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "layer",
+                              "net"
+                            ],
+                            "type": "object"
+                          },
+                          "signal_layer": {
+                            "format": "uuid",
+                            "not": {
+                              "const": "00000000-0000-0000-0000-000000000000"
+                            },
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "signal_layer"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 64,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name",
+                    "signals"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 128,
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
           "resolve_existing_footprints": {
             "type": "boolean"
+          },
+          "review_reference_bindings": {
+            "items": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "plane_default"
+                    },
+                    "layer": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "layer"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "profile_side"
+                    },
+                    "profile": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    },
+                    "side": {
+                      "enum": [
+                        "above",
+                        "below"
+                      ]
+                    },
+                    "signal_layer": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "profile",
+                    "signal_layer",
+                    "side"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "maxItems": 16192,
+            "type": "array",
+            "uniqueItems": true
           },
           "setup": {
             "additionalProperties": false,
@@ -15293,6 +16049,100 @@
         "type": "object"
       }
     },
+    "pcb.preview_plane_zone": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "layer": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "net": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "options": {
+            "additionalProperties": false,
+            "properties": {
+              "clearance_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              },
+              "connection": {
+                "enum": [
+                  "thermal",
+                  "solid",
+                  "none"
+                ]
+              },
+              "min_island_area_nm2": {
+                "maximum": 1000000000000000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min_unconnected_island_area_nm2": {
+                "maximum": 1000000000000000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min_width_nm": {
+                "anyOf": [
+                  {
+                    "const": 0
+                  },
+                  {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  }
+                ]
+              },
+              "priority": {
+                "maximum": 1000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "remove_unconnected_islands": {
+                "type": "boolean"
+              },
+              "spoke_width_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              },
+              "thermal_gap_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "priority",
+              "thermal_gap_nm",
+              "spoke_width_nm",
+              "connection",
+              "min_island_area_nm2"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "layer"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.preview_reference_rename": {
       "params": {
         "additionalProperties": false,
@@ -16065,6 +16915,53 @@
                   "params": {
                     "additionalProperties": false,
                     "properties": {
+                      "arcs": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "center": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "x_nm": {
+                                  "maximum": 987300000,
+                                  "minimum": -987300000,
+                                  "type": "integer"
+                                },
+                                "y_nm": {
+                                  "maximum": 987300000,
+                                  "minimum": -987300000,
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "x_nm",
+                                "y_nm"
+                              ],
+                              "type": "object"
+                            },
+                            "direction": {
+                              "enum": [
+                                "clockwise",
+                                "counterclockwise"
+                              ],
+                              "type": "string"
+                            },
+                            "edge": {
+                              "maximum": 255,
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "edge",
+                            "center",
+                            "direction"
+                          ],
+                          "type": "object"
+                        },
+                        "maxItems": 256,
+                        "type": "array"
+                      },
                       "board": {
                         "format": "uuid",
                         "type": "string"
@@ -16185,6 +17082,53 @@
                   "params": {
                     "additionalProperties": false,
                     "properties": {
+                      "arcs": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "center": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "x_nm": {
+                                  "maximum": 987300000,
+                                  "minimum": -987300000,
+                                  "type": "integer"
+                                },
+                                "y_nm": {
+                                  "maximum": 987300000,
+                                  "minimum": -987300000,
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "x_nm",
+                                "y_nm"
+                              ],
+                              "type": "object"
+                            },
+                            "direction": {
+                              "enum": [
+                                "clockwise",
+                                "counterclockwise"
+                              ],
+                              "type": "string"
+                            },
+                            "edge": {
+                              "maximum": 255,
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "edge",
+                            "center",
+                            "direction"
+                          ],
+                          "type": "object"
+                        },
+                        "maxItems": 256,
+                        "type": "array"
+                      },
                       "board": {
                         "format": "uuid",
                         "type": "string"
@@ -17715,6 +18659,34 @@
         "type": "object"
       }
     },
+    "pcb.remove_stitch_group": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "group": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "group"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.replace_track_path": {
       "params": {
         "additionalProperties": false,
@@ -17960,6 +18932,3387 @@
         "type": "object"
       }
     },
+    "pcb.route_circular_guide": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "clearance_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "clockwise": {
+            "type": "boolean"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "from": {
+            "additionalProperties": false,
+            "properties": {
+              "x_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              },
+              "y_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x_nm",
+              "y_nm"
+            ],
+            "type": "object"
+          },
+          "guide": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "footprint": {
+                    "maxLength": 32,
+                    "minLength": 1,
+                    "pattern": "^footprint-[1-9][0-9]*$",
+                    "type": "string"
+                  },
+                  "index": {
+                    "maximum": 255,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "kind": {
+                    "enum": [
+                      "hole",
+                      "artwork"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "footprint",
+                  "index"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "drawing": {
+                    "format": "uuid",
+                    "not": {
+                      "const": "00000000-0000-0000-0000-000000000000"
+                    },
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "drawing"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "drawing"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "inside": {
+            "type": "boolean"
+          },
+          "layer": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "prefix": {
+            "additionalProperties": false,
+            "if": {
+              "required": [
+                "segment_widths_nm"
+              ]
+            },
+            "properties": {
+              "layer": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "layer_changes": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "at": {
+                      "maximum": 255,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "layer": {
+                      "format": "uuid",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "at",
+                    "layer"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 255,
+                "type": "array"
+              },
+              "merge_same_net": {
+                "type": "boolean"
+              },
+              "points": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "x_nm": {
+                      "maximum": 987300000,
+                      "minimum": -987300000,
+                      "type": "integer"
+                    },
+                    "y_nm": {
+                      "maximum": 987300000,
+                      "minimum": -987300000,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "x_nm",
+                    "y_nm"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 256,
+                "minItems": 2,
+                "type": "array"
+              },
+              "replacements": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "points": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "x_nm": {
+                            "maximum": 987300000,
+                            "minimum": -987300000,
+                            "type": "integer"
+                          },
+                          "y_nm": {
+                            "maximum": 987300000,
+                            "minimum": -987300000,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "x_nm",
+                          "y_nm"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 256,
+                      "minItems": 2,
+                      "type": "array"
+                    },
+                    "track": {
+                      "format": "uuid",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "track",
+                    "points"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 65536,
+                "type": "array"
+              },
+              "segment_widths_nm": {
+                "items": {
+                  "maximum": 10000000,
+                  "minimum": 10000,
+                  "type": "integer"
+                },
+                "maxItems": 255,
+                "minItems": 1,
+                "type": "array"
+              },
+              "via_diameter_nm": {
+                "maximum": 10000000,
+                "minimum": 50001,
+                "type": "integer"
+              },
+              "via_drill_nm": {
+                "maximum": 9999999,
+                "minimum": 50000,
+                "type": "integer"
+              },
+              "via_moves": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "at": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "x_nm": {
+                          "maximum": 987300000,
+                          "minimum": -987300000,
+                          "type": "integer"
+                        },
+                        "y_nm": {
+                          "maximum": 987300000,
+                          "minimum": -987300000,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "x_nm",
+                        "y_nm"
+                      ],
+                      "type": "object"
+                    },
+                    "via": {
+                      "format": "uuid",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "via",
+                    "at"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 16384,
+                "type": "array"
+              },
+              "width_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "layer",
+              "points"
+            ],
+            "then": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 2,
+                      "minItems": 2
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 1,
+                      "minItems": 1
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 3,
+                      "minItems": 3
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 2,
+                      "minItems": 2
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 4,
+                      "minItems": 4
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 3,
+                      "minItems": 3
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 5,
+                      "minItems": 5
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 4,
+                      "minItems": 4
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 6,
+                      "minItems": 6
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 5,
+                      "minItems": 5
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 7,
+                      "minItems": 7
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 6,
+                      "minItems": 6
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 8,
+                      "minItems": 8
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 7,
+                      "minItems": 7
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 9,
+                      "minItems": 9
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 8,
+                      "minItems": 8
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 10,
+                      "minItems": 10
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 9,
+                      "minItems": 9
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 11,
+                      "minItems": 11
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 10,
+                      "minItems": 10
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 12,
+                      "minItems": 12
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 11,
+                      "minItems": 11
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 13,
+                      "minItems": 13
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 12,
+                      "minItems": 12
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 14,
+                      "minItems": 14
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 13,
+                      "minItems": 13
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 15,
+                      "minItems": 15
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 14,
+                      "minItems": 14
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 16,
+                      "minItems": 16
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 15,
+                      "minItems": 15
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 17,
+                      "minItems": 17
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 16,
+                      "minItems": 16
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 18,
+                      "minItems": 18
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 17,
+                      "minItems": 17
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 19,
+                      "minItems": 19
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 18,
+                      "minItems": 18
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 20,
+                      "minItems": 20
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 19,
+                      "minItems": 19
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 21,
+                      "minItems": 21
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 20,
+                      "minItems": 20
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 22,
+                      "minItems": 22
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 21,
+                      "minItems": 21
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 23,
+                      "minItems": 23
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 22,
+                      "minItems": 22
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 24,
+                      "minItems": 24
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 23,
+                      "minItems": 23
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 25,
+                      "minItems": 25
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 24,
+                      "minItems": 24
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 26,
+                      "minItems": 26
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 25,
+                      "minItems": 25
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 27,
+                      "minItems": 27
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 26,
+                      "minItems": 26
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 28,
+                      "minItems": 28
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 27,
+                      "minItems": 27
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 29,
+                      "minItems": 29
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 28,
+                      "minItems": 28
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 30,
+                      "minItems": 30
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 29,
+                      "minItems": 29
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 31,
+                      "minItems": 31
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 30,
+                      "minItems": 30
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 32,
+                      "minItems": 32
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 31,
+                      "minItems": 31
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 33,
+                      "minItems": 33
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 32,
+                      "minItems": 32
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 34,
+                      "minItems": 34
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 33,
+                      "minItems": 33
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 35,
+                      "minItems": 35
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 34,
+                      "minItems": 34
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 36,
+                      "minItems": 36
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 35,
+                      "minItems": 35
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 37,
+                      "minItems": 37
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 36,
+                      "minItems": 36
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 38,
+                      "minItems": 38
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 37,
+                      "minItems": 37
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 39,
+                      "minItems": 39
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 38,
+                      "minItems": 38
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 40,
+                      "minItems": 40
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 39,
+                      "minItems": 39
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 41,
+                      "minItems": 41
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 40,
+                      "minItems": 40
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 42,
+                      "minItems": 42
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 41,
+                      "minItems": 41
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 43,
+                      "minItems": 43
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 42,
+                      "minItems": 42
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 44,
+                      "minItems": 44
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 43,
+                      "minItems": 43
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 45,
+                      "minItems": 45
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 44,
+                      "minItems": 44
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 46,
+                      "minItems": 46
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 45,
+                      "minItems": 45
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 47,
+                      "minItems": 47
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 46,
+                      "minItems": 46
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 48,
+                      "minItems": 48
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 47,
+                      "minItems": 47
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 49,
+                      "minItems": 49
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 48,
+                      "minItems": 48
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 50,
+                      "minItems": 50
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 49,
+                      "minItems": 49
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 51,
+                      "minItems": 51
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 50,
+                      "minItems": 50
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 52,
+                      "minItems": 52
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 51,
+                      "minItems": 51
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 53,
+                      "minItems": 53
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 52,
+                      "minItems": 52
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 54,
+                      "minItems": 54
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 53,
+                      "minItems": 53
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 55,
+                      "minItems": 55
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 54,
+                      "minItems": 54
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 56,
+                      "minItems": 56
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 55,
+                      "minItems": 55
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 57,
+                      "minItems": 57
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 56,
+                      "minItems": 56
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 58,
+                      "minItems": 58
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 57,
+                      "minItems": 57
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 59,
+                      "minItems": 59
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 58,
+                      "minItems": 58
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 60,
+                      "minItems": 60
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 59,
+                      "minItems": 59
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 61,
+                      "minItems": 61
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 60,
+                      "minItems": 60
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 62,
+                      "minItems": 62
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 61,
+                      "minItems": 61
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 63,
+                      "minItems": 63
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 62,
+                      "minItems": 62
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 64,
+                      "minItems": 64
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 63,
+                      "minItems": 63
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 65,
+                      "minItems": 65
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 64,
+                      "minItems": 64
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 66,
+                      "minItems": 66
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 65,
+                      "minItems": 65
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 67,
+                      "minItems": 67
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 66,
+                      "minItems": 66
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 68,
+                      "minItems": 68
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 67,
+                      "minItems": 67
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 69,
+                      "minItems": 69
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 68,
+                      "minItems": 68
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 70,
+                      "minItems": 70
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 69,
+                      "minItems": 69
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 71,
+                      "minItems": 71
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 70,
+                      "minItems": 70
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 72,
+                      "minItems": 72
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 71,
+                      "minItems": 71
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 73,
+                      "minItems": 73
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 72,
+                      "minItems": 72
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 74,
+                      "minItems": 74
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 73,
+                      "minItems": 73
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 75,
+                      "minItems": 75
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 74,
+                      "minItems": 74
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 76,
+                      "minItems": 76
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 75,
+                      "minItems": 75
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 77,
+                      "minItems": 77
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 76,
+                      "minItems": 76
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 78,
+                      "minItems": 78
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 77,
+                      "minItems": 77
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 79,
+                      "minItems": 79
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 78,
+                      "minItems": 78
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 80,
+                      "minItems": 80
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 79,
+                      "minItems": 79
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 81,
+                      "minItems": 81
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 80,
+                      "minItems": 80
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 82,
+                      "minItems": 82
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 81,
+                      "minItems": 81
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 83,
+                      "minItems": 83
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 82,
+                      "minItems": 82
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 84,
+                      "minItems": 84
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 83,
+                      "minItems": 83
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 85,
+                      "minItems": 85
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 84,
+                      "minItems": 84
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 86,
+                      "minItems": 86
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 85,
+                      "minItems": 85
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 87,
+                      "minItems": 87
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 86,
+                      "minItems": 86
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 88,
+                      "minItems": 88
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 87,
+                      "minItems": 87
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 89,
+                      "minItems": 89
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 88,
+                      "minItems": 88
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 90,
+                      "minItems": 90
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 89,
+                      "minItems": 89
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 91,
+                      "minItems": 91
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 90,
+                      "minItems": 90
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 92,
+                      "minItems": 92
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 91,
+                      "minItems": 91
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 93,
+                      "minItems": 93
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 92,
+                      "minItems": 92
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 94,
+                      "minItems": 94
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 93,
+                      "minItems": 93
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 95,
+                      "minItems": 95
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 94,
+                      "minItems": 94
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 96,
+                      "minItems": 96
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 95,
+                      "minItems": 95
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 97,
+                      "minItems": 97
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 96,
+                      "minItems": 96
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 98,
+                      "minItems": 98
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 97,
+                      "minItems": 97
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 99,
+                      "minItems": 99
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 98,
+                      "minItems": 98
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 100,
+                      "minItems": 100
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 99,
+                      "minItems": 99
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 101,
+                      "minItems": 101
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 100,
+                      "minItems": 100
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 102,
+                      "minItems": 102
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 101,
+                      "minItems": 101
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 103,
+                      "minItems": 103
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 102,
+                      "minItems": 102
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 104,
+                      "minItems": 104
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 103,
+                      "minItems": 103
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 105,
+                      "minItems": 105
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 104,
+                      "minItems": 104
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 106,
+                      "minItems": 106
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 105,
+                      "minItems": 105
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 107,
+                      "minItems": 107
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 106,
+                      "minItems": 106
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 108,
+                      "minItems": 108
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 107,
+                      "minItems": 107
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 109,
+                      "minItems": 109
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 108,
+                      "minItems": 108
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 110,
+                      "minItems": 110
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 109,
+                      "minItems": 109
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 111,
+                      "minItems": 111
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 110,
+                      "minItems": 110
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 112,
+                      "minItems": 112
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 111,
+                      "minItems": 111
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 113,
+                      "minItems": 113
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 112,
+                      "minItems": 112
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 114,
+                      "minItems": 114
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 113,
+                      "minItems": 113
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 115,
+                      "minItems": 115
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 114,
+                      "minItems": 114
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 116,
+                      "minItems": 116
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 115,
+                      "minItems": 115
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 117,
+                      "minItems": 117
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 116,
+                      "minItems": 116
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 118,
+                      "minItems": 118
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 117,
+                      "minItems": 117
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 119,
+                      "minItems": 119
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 118,
+                      "minItems": 118
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 120,
+                      "minItems": 120
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 119,
+                      "minItems": 119
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 121,
+                      "minItems": 121
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 120,
+                      "minItems": 120
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 122,
+                      "minItems": 122
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 121,
+                      "minItems": 121
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 123,
+                      "minItems": 123
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 122,
+                      "minItems": 122
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 124,
+                      "minItems": 124
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 123,
+                      "minItems": 123
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 125,
+                      "minItems": 125
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 124,
+                      "minItems": 124
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 126,
+                      "minItems": 126
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 125,
+                      "minItems": 125
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 127,
+                      "minItems": 127
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 126,
+                      "minItems": 126
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 128,
+                      "minItems": 128
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 127,
+                      "minItems": 127
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 129,
+                      "minItems": 129
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 128,
+                      "minItems": 128
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 130,
+                      "minItems": 130
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 129,
+                      "minItems": 129
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 131,
+                      "minItems": 131
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 130,
+                      "minItems": 130
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 132,
+                      "minItems": 132
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 131,
+                      "minItems": 131
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 133,
+                      "minItems": 133
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 132,
+                      "minItems": 132
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 134,
+                      "minItems": 134
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 133,
+                      "minItems": 133
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 135,
+                      "minItems": 135
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 134,
+                      "minItems": 134
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 136,
+                      "minItems": 136
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 135,
+                      "minItems": 135
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 137,
+                      "minItems": 137
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 136,
+                      "minItems": 136
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 138,
+                      "minItems": 138
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 137,
+                      "minItems": 137
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 139,
+                      "minItems": 139
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 138,
+                      "minItems": 138
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 140,
+                      "minItems": 140
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 139,
+                      "minItems": 139
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 141,
+                      "minItems": 141
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 140,
+                      "minItems": 140
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 142,
+                      "minItems": 142
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 141,
+                      "minItems": 141
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 143,
+                      "minItems": 143
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 142,
+                      "minItems": 142
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 144,
+                      "minItems": 144
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 143,
+                      "minItems": 143
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 145,
+                      "minItems": 145
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 144,
+                      "minItems": 144
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 146,
+                      "minItems": 146
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 145,
+                      "minItems": 145
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 147,
+                      "minItems": 147
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 146,
+                      "minItems": 146
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 148,
+                      "minItems": 148
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 147,
+                      "minItems": 147
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 149,
+                      "minItems": 149
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 148,
+                      "minItems": 148
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 150,
+                      "minItems": 150
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 149,
+                      "minItems": 149
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 151,
+                      "minItems": 151
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 150,
+                      "minItems": 150
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 152,
+                      "minItems": 152
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 151,
+                      "minItems": 151
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 153,
+                      "minItems": 153
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 152,
+                      "minItems": 152
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 154,
+                      "minItems": 154
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 153,
+                      "minItems": 153
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 155,
+                      "minItems": 155
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 154,
+                      "minItems": 154
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 156,
+                      "minItems": 156
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 155,
+                      "minItems": 155
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 157,
+                      "minItems": 157
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 156,
+                      "minItems": 156
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 158,
+                      "minItems": 158
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 157,
+                      "minItems": 157
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 159,
+                      "minItems": 159
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 158,
+                      "minItems": 158
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 160,
+                      "minItems": 160
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 159,
+                      "minItems": 159
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 161,
+                      "minItems": 161
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 160,
+                      "minItems": 160
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 162,
+                      "minItems": 162
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 161,
+                      "minItems": 161
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 163,
+                      "minItems": 163
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 162,
+                      "minItems": 162
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 164,
+                      "minItems": 164
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 163,
+                      "minItems": 163
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 165,
+                      "minItems": 165
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 164,
+                      "minItems": 164
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 166,
+                      "minItems": 166
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 165,
+                      "minItems": 165
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 167,
+                      "minItems": 167
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 166,
+                      "minItems": 166
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 168,
+                      "minItems": 168
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 167,
+                      "minItems": 167
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 169,
+                      "minItems": 169
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 168,
+                      "minItems": 168
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 170,
+                      "minItems": 170
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 169,
+                      "minItems": 169
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 171,
+                      "minItems": 171
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 170,
+                      "minItems": 170
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 172,
+                      "minItems": 172
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 171,
+                      "minItems": 171
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 173,
+                      "minItems": 173
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 172,
+                      "minItems": 172
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 174,
+                      "minItems": 174
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 173,
+                      "minItems": 173
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 175,
+                      "minItems": 175
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 174,
+                      "minItems": 174
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 176,
+                      "minItems": 176
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 175,
+                      "minItems": 175
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 177,
+                      "minItems": 177
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 176,
+                      "minItems": 176
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 178,
+                      "minItems": 178
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 177,
+                      "minItems": 177
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 179,
+                      "minItems": 179
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 178,
+                      "minItems": 178
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 180,
+                      "minItems": 180
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 179,
+                      "minItems": 179
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 181,
+                      "minItems": 181
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 180,
+                      "minItems": 180
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 182,
+                      "minItems": 182
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 181,
+                      "minItems": 181
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 183,
+                      "minItems": 183
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 182,
+                      "minItems": 182
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 184,
+                      "minItems": 184
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 183,
+                      "minItems": 183
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 185,
+                      "minItems": 185
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 184,
+                      "minItems": 184
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 186,
+                      "minItems": 186
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 185,
+                      "minItems": 185
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 187,
+                      "minItems": 187
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 186,
+                      "minItems": 186
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 188,
+                      "minItems": 188
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 187,
+                      "minItems": 187
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 189,
+                      "minItems": 189
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 188,
+                      "minItems": 188
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 190,
+                      "minItems": 190
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 189,
+                      "minItems": 189
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 191,
+                      "minItems": 191
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 190,
+                      "minItems": 190
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 192,
+                      "minItems": 192
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 191,
+                      "minItems": 191
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 193,
+                      "minItems": 193
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 192,
+                      "minItems": 192
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 194,
+                      "minItems": 194
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 193,
+                      "minItems": 193
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 195,
+                      "minItems": 195
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 194,
+                      "minItems": 194
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 196,
+                      "minItems": 196
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 195,
+                      "minItems": 195
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 197,
+                      "minItems": 197
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 196,
+                      "minItems": 196
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 198,
+                      "minItems": 198
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 197,
+                      "minItems": 197
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 199,
+                      "minItems": 199
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 198,
+                      "minItems": 198
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 200,
+                      "minItems": 200
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 199,
+                      "minItems": 199
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 201,
+                      "minItems": 201
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 200,
+                      "minItems": 200
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 202,
+                      "minItems": 202
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 201,
+                      "minItems": 201
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 203,
+                      "minItems": 203
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 202,
+                      "minItems": 202
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 204,
+                      "minItems": 204
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 203,
+                      "minItems": 203
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 205,
+                      "minItems": 205
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 204,
+                      "minItems": 204
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 206,
+                      "minItems": 206
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 205,
+                      "minItems": 205
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 207,
+                      "minItems": 207
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 206,
+                      "minItems": 206
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 208,
+                      "minItems": 208
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 207,
+                      "minItems": 207
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 209,
+                      "minItems": 209
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 208,
+                      "minItems": 208
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 210,
+                      "minItems": 210
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 209,
+                      "minItems": 209
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 211,
+                      "minItems": 211
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 210,
+                      "minItems": 210
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 212,
+                      "minItems": 212
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 211,
+                      "minItems": 211
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 213,
+                      "minItems": 213
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 212,
+                      "minItems": 212
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 214,
+                      "minItems": 214
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 213,
+                      "minItems": 213
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 215,
+                      "minItems": 215
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 214,
+                      "minItems": 214
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 216,
+                      "minItems": 216
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 215,
+                      "minItems": 215
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 217,
+                      "minItems": 217
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 216,
+                      "minItems": 216
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 218,
+                      "minItems": 218
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 217,
+                      "minItems": 217
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 219,
+                      "minItems": 219
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 218,
+                      "minItems": 218
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 220,
+                      "minItems": 220
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 219,
+                      "minItems": 219
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 221,
+                      "minItems": 221
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 220,
+                      "minItems": 220
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 222,
+                      "minItems": 222
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 221,
+                      "minItems": 221
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 223,
+                      "minItems": 223
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 222,
+                      "minItems": 222
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 224,
+                      "minItems": 224
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 223,
+                      "minItems": 223
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 225,
+                      "minItems": 225
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 224,
+                      "minItems": 224
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 226,
+                      "minItems": 226
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 225,
+                      "minItems": 225
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 227,
+                      "minItems": 227
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 226,
+                      "minItems": 226
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 228,
+                      "minItems": 228
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 227,
+                      "minItems": 227
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 229,
+                      "minItems": 229
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 228,
+                      "minItems": 228
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 230,
+                      "minItems": 230
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 229,
+                      "minItems": 229
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 231,
+                      "minItems": 231
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 230,
+                      "minItems": 230
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 232,
+                      "minItems": 232
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 231,
+                      "minItems": 231
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 233,
+                      "minItems": 233
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 232,
+                      "minItems": 232
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 234,
+                      "minItems": 234
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 233,
+                      "minItems": 233
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 235,
+                      "minItems": 235
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 234,
+                      "minItems": 234
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 236,
+                      "minItems": 236
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 235,
+                      "minItems": 235
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 237,
+                      "minItems": 237
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 236,
+                      "minItems": 236
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 238,
+                      "minItems": 238
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 237,
+                      "minItems": 237
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 239,
+                      "minItems": 239
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 238,
+                      "minItems": 238
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 240,
+                      "minItems": 240
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 239,
+                      "minItems": 239
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 241,
+                      "minItems": 241
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 240,
+                      "minItems": 240
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 242,
+                      "minItems": 242
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 241,
+                      "minItems": 241
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 243,
+                      "minItems": 243
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 242,
+                      "minItems": 242
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 244,
+                      "minItems": 244
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 243,
+                      "minItems": 243
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 245,
+                      "minItems": 245
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 244,
+                      "minItems": 244
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 246,
+                      "minItems": 246
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 245,
+                      "minItems": 245
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 247,
+                      "minItems": 247
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 246,
+                      "minItems": 246
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 248,
+                      "minItems": 248
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 247,
+                      "minItems": 247
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 249,
+                      "minItems": 249
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 248,
+                      "minItems": 248
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 250,
+                      "minItems": 250
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 249,
+                      "minItems": 249
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 251,
+                      "minItems": 251
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 250,
+                      "minItems": 250
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 252,
+                      "minItems": 252
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 251,
+                      "minItems": 251
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 253,
+                      "minItems": 253
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 252,
+                      "minItems": 252
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 254,
+                      "minItems": 254
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 253,
+                      "minItems": 253
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 255,
+                      "minItems": 255
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 254,
+                      "minItems": 254
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "points": {
+                      "maxItems": 256,
+                      "minItems": 256
+                    },
+                    "segment_widths_nm": {
+                      "maxItems": 255,
+                      "minItems": 255
+                    }
+                  }
+                }
+              ]
+            },
+            "type": "object"
+          },
+          "to": {
+            "additionalProperties": false,
+            "properties": {
+              "x_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              },
+              "y_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x_nm",
+              "y_nm"
+            ],
+            "type": "object"
+          },
+          "width_nm": {
+            "maximum": 10000000,
+            "minimum": 10000,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "guide",
+          "layer",
+          "from",
+          "to",
+          "clearance_nm",
+          "width_nm"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.route_quality_report": {
       "params": {
         "additionalProperties": false,
@@ -18127,6 +22480,112 @@
           }
         },
         "required": [],
+        "type": "object"
+      }
+    },
+    "pcb.route_radius": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "clockwise": {
+            "type": "boolean"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "layer": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "radius_nm": {
+            "maximum": 987300000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "start": {
+            "additionalProperties": false,
+            "properties": {
+              "x_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              },
+              "y_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x_nm",
+              "y_nm"
+            ],
+            "type": "object"
+          },
+          "tangent": {
+            "additionalProperties": false,
+            "properties": {
+              "x_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              },
+              "y_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x_nm",
+              "y_nm"
+            ],
+            "type": "object"
+          },
+          "toward": {
+            "additionalProperties": false,
+            "properties": {
+              "x_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              },
+              "y_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x_nm",
+              "y_nm"
+            ],
+            "type": "object"
+          },
+          "width_nm": {
+            "maximum": 10000000,
+            "minimum": 10000,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "layer",
+          "start",
+          "tangent",
+          "toward",
+          "radius_nm",
+          "width_nm"
+        ],
         "type": "object"
       }
     },
@@ -18485,8 +22944,214 @@
           "plan_token": {
             "type": "string"
           },
+          "reference_intent": {
+            "additionalProperties": false,
+            "properties": {
+              "plane_defaults": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "layer": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    },
+                    "net": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "layer",
+                    "net"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              "profiles": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    },
+                    "name": {
+                      "maxLength": 80,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "signals": {
+                      "items": {
+                        "additionalProperties": false,
+                        "anyOf": [
+                          {
+                            "required": [
+                              "above"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "below"
+                            ]
+                          }
+                        ],
+                        "properties": {
+                          "above": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "layer": {
+                                "format": "uuid",
+                                "not": {
+                                  "const": "00000000-0000-0000-0000-000000000000"
+                                },
+                                "type": "string"
+                              },
+                              "net": {
+                                "format": "uuid",
+                                "not": {
+                                  "const": "00000000-0000-0000-0000-000000000000"
+                                },
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "layer",
+                              "net"
+                            ],
+                            "type": "object"
+                          },
+                          "below": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "layer": {
+                                "format": "uuid",
+                                "not": {
+                                  "const": "00000000-0000-0000-0000-000000000000"
+                                },
+                                "type": "string"
+                              },
+                              "net": {
+                                "format": "uuid",
+                                "not": {
+                                  "const": "00000000-0000-0000-0000-000000000000"
+                                },
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "layer",
+                              "net"
+                            ],
+                            "type": "object"
+                          },
+                          "signal_layer": {
+                            "format": "uuid",
+                            "not": {
+                              "const": "00000000-0000-0000-0000-000000000000"
+                            },
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "signal_layer"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 64,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name",
+                    "signals"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 128,
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
           "resolve_existing_footprints": {
             "type": "boolean"
+          },
+          "review_reference_bindings": {
+            "items": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "plane_default"
+                    },
+                    "layer": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "layer"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "profile_side"
+                    },
+                    "profile": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    },
+                    "side": {
+                      "enum": [
+                        "above",
+                        "below"
+                      ]
+                    },
+                    "signal_layer": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "profile",
+                    "signal_layer",
+                    "side"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "maxItems": 16192,
+            "type": "array",
+            "uniqueItems": true
           },
           "setup": {
             "additionalProperties": false,
@@ -19551,6 +24216,53 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "arcs": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "center": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "x_nm": {
+                      "maximum": 987300000,
+                      "minimum": -987300000,
+                      "type": "integer"
+                    },
+                    "y_nm": {
+                      "maximum": 987300000,
+                      "minimum": -987300000,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "x_nm",
+                    "y_nm"
+                  ],
+                  "type": "object"
+                },
+                "direction": {
+                  "enum": [
+                    "clockwise",
+                    "counterclockwise"
+                  ],
+                  "type": "string"
+                },
+                "edge": {
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "edge",
+                "center",
+                "direction"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
           "board": {
             "format": "uuid",
             "type": "string"
@@ -20698,6 +25410,74 @@
           "vias",
           "via_diameter_nm",
           "via_drill_nm"
+        ],
+        "type": "object"
+      }
+    },
+    "pcb.set_via_stitch_group": {
+      "params": {
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "not": {
+              "required": [
+                "clear"
+              ]
+            },
+            "required": [
+              "group"
+            ]
+          },
+          {
+            "not": {
+              "required": [
+                "group"
+              ]
+            },
+            "properties": {
+              "clear": {
+                "const": true
+              }
+            },
+            "required": [
+              "clear"
+            ]
+          }
+        ],
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "clear": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "group": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          },
+          "vias": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 65536,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "vias"
         ],
         "type": "object"
       }
@@ -23599,6 +28379,107 @@
         "type": "object"
       }
     },
+    "schematic.inspect_sheet": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "bounds": {
+            "additionalProperties": false,
+            "properties": {
+              "max": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm"
+                ],
+                "type": "object"
+              },
+              "min": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "min",
+              "max"
+            ],
+            "type": "object"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kinds": {
+            "items": {
+              "enum": [
+                "symbols",
+                "wires",
+                "junctions",
+                "net_labels",
+                "hierarchical_labels",
+                "sheet_symbols",
+                "buses",
+                "bus_entries",
+                "texts"
+              ]
+            },
+            "maxItems": 9,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "limit": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_bytes": {
+            "maximum": 1000000,
+            "minimum": 16000,
+            "type": "integer"
+          },
+          "offset": {
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "schematic.join_wires": {
       "params": {
         "additionalProperties": false,
@@ -23646,6 +28527,26 @@
         "required": [
           "wire",
           "other",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "schematic.merge_sheet": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sheet",
           "expected_revision"
         ],
         "type": "object"
@@ -25080,6 +29981,25 @@
         "type": "object"
       }
     },
+    "schematic.preview_merge_sheet": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sheet"
+        ],
+        "type": "object"
+      }
+    },
     "schematic.preview_split_sheet": {
       "params": {
         "additionalProperties": false,
@@ -25920,6 +30840,129 @@
           "sheet": {
             "format": "uuid",
             "type": "string"
+          },
+          "simulation_source": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "ac": {
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "dc": {
+                    "type": "number"
+                  },
+                  "phase_deg": {
+                    "type": "number"
+                  },
+                  "wave": {
+                    "oneOf": [
+                      {
+                        "const": "Constant",
+                        "type": "string"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "Pulse": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "delay": {
+                                "type": "number"
+                              },
+                              "fall": {
+                                "type": "number"
+                              },
+                              "high": {
+                                "type": "number"
+                              },
+                              "low": {
+                                "type": "number"
+                              },
+                              "period": {
+                                "type": "number"
+                              },
+                              "rise": {
+                                "type": "number"
+                              },
+                              "width": {
+                                "type": "number"
+                              }
+                            },
+                            "required": [
+                              "low",
+                              "high",
+                              "delay",
+                              "rise",
+                              "fall",
+                              "width",
+                              "period"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "Pulse"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "Sine": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "amplitude": {
+                                "type": "number"
+                              },
+                              "damping": {
+                                "type": "number"
+                              },
+                              "delay": {
+                                "type": "number"
+                              },
+                              "hz": {
+                                "type": "number"
+                              },
+                              "offset": {
+                                "type": "number"
+                              },
+                              "phase_deg": {
+                                "type": "number"
+                              }
+                            },
+                            "required": [
+                              "offset",
+                              "amplitude",
+                              "hz",
+                              "delay",
+                              "damping",
+                              "phase_deg"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "Sine"
+                        ],
+                        "type": "object"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "dc",
+                  "ac",
+                  "phase_deg",
+                  "wave"
+                ],
+                "type": "object"
+              }
+            ]
           },
           "symbol": {
             "pattern": "^symbol-[1-9][0-9]*$",
@@ -26877,6 +31920,7 @@
                   "paste",
                   "array",
                   "metadata",
+                  "set_simulation_parameters",
                   "set_user_artwork",
                   "set_footprint_outline",
                   "set_footprint_fields",
@@ -27760,6 +32804,9 @@
           "builtin_power": {
             "type": "boolean"
           },
+          "builtin_simulation": {
+            "type": "boolean"
+          },
           "canvas_scheme": {
             "maxLength": 192,
             "minLength": 1,
@@ -27829,6 +32876,16 @@
               },
               "manufacturer": {
                 "type": "boolean"
+              },
+              "manufacturer_name": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "package_name": {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
               },
               "parameters": {
                 "items": {
@@ -28032,7 +33089,8 @@
               "footprint_editor",
               "library",
               "manufacturing",
-              "render"
+              "render",
+              "simulate"
             ],
             "type": "string"
           }

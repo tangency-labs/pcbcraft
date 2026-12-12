@@ -43,7 +43,7 @@ use super::{
     definition::{GraphicPurpose, PadShape},
     fill::CapturedZoneFill,
     origin::{Frame, Resolved, Source as OriginSource},
-    output_recipe::{self, Content, Units},
+    output_recipe::{self, Content, Recipe, Units},
     setup::{Layer, LayerPurpose, Side, Stratum},
     view::{BoardView, PadLand},
 };
@@ -890,11 +890,44 @@ pub(super) fn aperture_copper_faces(setup: &super::setup::BoardSetup) -> [Option
     [front, copper.last()]
 }
 
+/// Explicit selection parameters for Output Setup or a captured saved recipe.
+#[derive(Clone, Copy)]
+struct ConfiguredSelection<'a> {
+    content: &'a Content,
+    origin_source: OriginSource,
+    snapshot_header: &'a str,
+    zone_fill: Option<&'a CapturedZoneFill>,
+}
+
 /// A validated request against one board, or the legacy set of fabrication outputs.
 #[derive(Clone, Copy, Default)]
-struct Selection<'a>(Option<&'a Content>);
+struct Selection<'a>(Option<ConfiguredSelection<'a>>);
 
-impl Selection<'_> {
+impl<'a> Selection<'a> {
+    /// Ad-hoc Output Setup configuration using the live board pour state.
+    fn output_setup(content: Option<&'a Content>) -> Self {
+        Self(content.map(|content| ConfiguredSelection { content, origin_source: OriginSource::OutputSetup, snapshot_header: "", zone_fill: None }))
+    }
+
+    /// Saved recipe run with recipe-qualified origin provenance, Gerber snapshot header and
+    /// frozen pour state.
+    fn recipe(recipe: &'a Recipe, snapshot_header: &'a str, zone_fill: &'a CapturedZoneFill) -> Self {
+        Self(Some(ConfiguredSelection {
+            content: &recipe.content,
+            origin_source: OriginSource::Recipe { recipe: recipe.id },
+            snapshot_header,
+            zone_fill: Some(zone_fill),
+        }))
+    }
+
+    fn content(self) -> Option<&'a Content> {
+        self.0.map(|configured| configured.content)
+    }
+
+    fn snapshot_header(self) -> &'a str {
+        self.0.map_or("", |configured| configured.snapshot_header)
+    }
+
     /// Default exports synthesize the standard surface files even if no such layer was authored.
     fn purpose(self, layers: &[Layer], purpose: LayerPurpose, side: Option<Side>) -> bool {
         self.0.is_none() || layers.iter().any(|layer| layer.purpose == purpose && layer.side == side && self.layer(layer.id))
@@ -902,17 +935,17 @@ impl Selection<'_> {
 
     /// A configured run includes only explicitly selected layer IDs.
     fn layer(self, id: Uuid) -> bool {
-        self.0.is_none_or(|content| content.gerber_layers.contains(&id))
+        self.content().is_none_or(|content| content.gerber_layers.contains(&id))
     }
 
     /// The drill choice includes plated and applicable non-plated files.
     fn drill(self) -> bool {
-        self.0.is_none_or(|content| content.drill)
+        self.content().is_none_or(|content| content.drill)
     }
 
     /// Only a configured run can add Gerber X3 assembly layers, and only after the drill files.
     fn assembly_layers(self) -> bool {
-        self.0.is_some_and(|content| content.assembly_layers)
+        self.content().is_some_and(|content| content.assembly_layers)
     }
 }
 
@@ -934,13 +967,14 @@ impl BoardView<'_> {
     /// Outputs include an independent non-plated drill file only when the board has circular
     /// non-plated holes or non-plated slots.
     /// Returns an error if a plated or non-plated drill diameter rounds to zero at the output resolution.
+    /// Refuses boards containing curved drawings until native arc Gerber output is supported.
     /// Sanitized layer names are disambiguated against all outputs, preserving fixed file names.
     /// X2 attributes describe pad, track and via functions and intended copper membership.
     /// Ambiguous routed copper and routed copper on boards with circular tracks omit .N rather
     /// than acquiring an arbitrary or incomplete net name.
     /// Straight slots are routed in the drill file for their plating.
     pub fn fabrication(self) -> Result<Fabrication, String> {
-        self.fabrication_selection(Selection::default(), OriginSource::OutputSetup, "", None)
+        self.fabrication_selection(Selection::default())
     }
 
     /// Produce exactly the selected output kinds, with a consistent coordinate frame.
@@ -948,18 +982,14 @@ impl BoardView<'_> {
     /// A configuration or recipe that selects assembly layers appends one Gerber X3 component
     /// layer per populated side, in this frame and under the configuration's file stem. When such
     /// a layer cannot be generated the whole set is refused and no file is returned. Reading the
-    /// package back, once it is a ZIP, is [`Session::fabrication`]'s or [`CapturedRun::generate`]'s
-    /// step.
-    fn fabrication_selection(
-        self,
-        selection: Selection<'_>,
-        origin_source: OriginSource,
-        snapshot_header: &str,
-        zone_fill: Option<&CapturedZoneFill>,
-    ) -> Result<Fabrication, String> {
+    /// package back, once it is a ZIP, runs through [`review_assembly_archive`] before files are
+    /// returned.
+    /// Any curved drawing on the board refuses the whole set, including a drawing on a layer
+    /// the selection leaves out, until native arc Gerber output is supported.
+    fn fabrication_selection(self, selection: Selection<'_>) -> Result<Fabrication, String> {
         self.require_post_machining_support()?;
         let layers = self.layers();
-        if let Some(content) = selection.0 {
+        if let Some(content) = selection.content() {
             if content.units != Units::Mm {
                 return Err("Gerber and drill generation currently supports millimeters. Choose Millimeters to generate this recipe.".into());
             }
@@ -981,6 +1011,9 @@ impl BoardView<'_> {
         }
         let etched_copper = if has_copper { self.etched_footprint_copper()? } else { Vec::new() };
         let board = &self.project().board;
+        if self.drawings().iter().any(|drawing| !drawing.arcs.is_empty()) {
+            return Err("Fabrication output does not yet support curved drawings; no manufacturing files were generated.".into());
+        }
         let setup = self.setup().ok_or("Initialize the board setup before generating fabrication outputs.")?;
         let copper: Vec<_> = setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
         // Copper layers in physical stack order, top first.
@@ -1007,8 +1040,8 @@ impl BoardView<'_> {
         if profile_selected && closed_outline.is_empty() {
             return Err(OUTLINE_REQUIRED.into());
         }
-        let origin = match selection.0.and_then(|content| content.origin) {
-            Some(anchor) => self.resolve_output_origin(anchor, origin_source)?,
+        let origin = match selection.0.and_then(|configured| configured.content.origin.map(|anchor| (anchor, configured.origin_source))) {
+            Some((anchor, source)) => self.resolve_output_origin(anchor, source)?,
             None => self.placement_origin()?,
         };
         let frame = origin.frame();
@@ -1020,11 +1053,12 @@ impl BoardView<'_> {
         let (plated, non_plated) =
             if selection.drill() { (self.plated_drill_hits()?, self.non_plated_drill_hits()?) } else { (BTreeMap::new(), BTreeMap::new()) };
         let frame_id = same_coordinates_id(origin);
-        let base = selection.0.map_or_else(|| file_part(&self.project().name), |content| content.file_stem.clone());
+        let base = selection.content().map_or_else(|| file_part(&self.project().name), |content| content.file_stem.clone());
+        let snapshot_header = selection.snapshot_header();
         let routed_nets = if has_copper { RoutedNets::new(self) } else { RoutedNets::default() };
         let nets = &routed_nets;
         let pours = if has_copper {
-            let zone_fill = zone_fill.cloned().unwrap_or_else(|| self.capture_zone_fill());
+            let zone_fill = selection.0.and_then(|configured| configured.zone_fill).cloned().unwrap_or_else(|| self.capture_zone_fill());
             pours::Pours::new(self, zone_fill, frame, |net, layer| {
                 let layer = copper.iter().find(|candidate| candidate.id == layer).map_or("an unknown layer", |layer| layer.name.as_str());
                 match nets.zone(net).net.filter(|name| !name.is_empty()) {
@@ -1233,7 +1267,8 @@ impl BoardView<'_> {
             let mut profile = Gerber::new(frame);
             for drawing in closed_outline {
                 let mut points = drawing.points;
-                points.push(points[0]);
+                let Some(first) = points.first().copied() else { continue };
+                points.push(first);
                 profile.stroke(&points, drawing.stroke_nm.unwrap_or(OUTLINE_NM), Some(ApertureFunction::Profile));
             }
             files
@@ -1493,6 +1528,13 @@ fn zip_selection(outputs: &[Output], selected_outputs: bool) -> Result<Vec<u8>, 
     writer.finish().map(|cursor| cursor.into_inner()).map_err(|e| e.to_string())
 }
 
+/// Pack and verify a package that includes assembly layers through Manufacturing's reader,
+/// returning the accepted archive bytes so an archive caller compresses and checks once.
+fn review_assembly_archive(files: &[Output], selected_outputs: bool) -> Result<Archive, String> {
+    let bytes = zip_selection(files, selected_outputs)?;
+    Archive::reviewed(bytes).map_err(|error| format!("Manufacturing cannot open this package, so no files were generated: {error}"))
+}
+
 impl Session {
     /// Generate the addressed board's fabrication files without editing anything. This is the
     /// command path: in a read-only session a zone fill not yet calculated is poured in memory
@@ -1531,7 +1573,7 @@ impl Session {
         if pour_missing {
             let saved = project.output_recipes().iter().find(|saved| saved.id == recipe && saved.content.board == target.board);
             if let (Some(saved), Some(view)) = (saved, project.board_view(target)) {
-                self.pour_missing_fill(view, Selection(Some(&saved.content)))?;
+                self.pour_missing_fill(view, Selection::output_setup(Some(&saved.content)))?;
             }
         }
         let capture = self.capture_fabrication_run(recipe, self.revision(), None)?;
@@ -1558,18 +1600,13 @@ impl Session {
             return Err(CommandError::InvalidParams("The output configuration belongs to a different board.".into()));
         }
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-        let selection = Selection(content.as_ref());
+        let selection = Selection::output_setup(content.as_ref());
         if pour_missing {
             self.pour_missing_fill(view, selection)?;
         }
-        let fabrication = view.fabrication_selection(selection, OriginSource::OutputSetup, "", None).map_err(CommandError::Unavailable)?;
+        let fabrication = view.fabrication_selection(selection).map_err(CommandError::Unavailable)?;
         let archive = match content.as_ref().filter(|content| content.assembly_layers) {
-            Some(_) => {
-                let bytes = zip_selection(&fabrication.files, has_selection(params)).map_err(CommandError::Unavailable)?;
-                Some(Archive::reviewed(bytes).map_err(|error| {
-                    CommandError::Unavailable(format!("Manufacturing cannot open this package, so no files were generated: {error}"))
-                })?)
-            }
+            Some(_) => Some(review_assembly_archive(&fabrication.files, has_selection(params)).map_err(CommandError::Unavailable)?),
             None => None,
         };
         Ok(Captured { fabrication, archive })

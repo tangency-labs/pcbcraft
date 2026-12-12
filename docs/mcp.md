@@ -50,6 +50,15 @@ the same `"allowed": false` annotations and API/scope metadata, and reports
 unknown, headless-only or live-only IDs per entry (`{"id", "error"}`) without
 failing unrelated valid IDs.
 
+For a new design, the MCP resource `pcbcraft://guides/schematic-to-pcb` is a short
+Markdown guide from parts to a checked board: placing parts, wiring, footprint
+assignment, board setup, the board update, placement, routing and checks. Each step
+names its usual commands, and the guide ends with the `describe_commands` calls that
+fetch their parameters: as few calls as keep each reply within the 40,000-character
+list budget. The server instructions and the built-in Assistant instructions point
+agents to it. Its command IDs come from the engine catalog, and a test fails if one
+of them is renamed or removed.
+
 Projects from the previous split layout can be copied into the current format
 with `pcbcraft-cli convert SOURCE DESTINATION` before starting MCP. A `.pc`
 destination creates a ZIP; other destinations create a new working folder. See
@@ -583,11 +592,25 @@ revision it belongs to, so a page from an older revision is refused with
 its result with `inspect: false`. See
 [region inspection](automation/board-commands.md#region-inspection).
 
+## Sheet inspection
+
+`schematic.inspect_sheet` lists one schematic sheet's symbols, wires,
+junctions, net labels, hierarchical labels, sheet symbols, buses, bus entries
+and texts, optionally only those meeting a rectangle and of chosen kinds. Each
+object carries, unchanged as `record`, the record project inspection reports
+for that sheet, beside its `kind` and, with `bounds`, its `relation`. Use it to work on one sheet without reading
+every sheet's schematic. Pages and continuations follow the same rules as
+`pcb.inspect_region`. A symbol record's `id` can be passed to
+`library.read_symbol` for its definition. The command is read-only, works
+headless and live, and keeps its result with `inspect: false`. See
+[sheet inspection](automation/board-commands.md#sheet-inspection).
+
 ## Placement report
 
 `pcb.placement_report` sums up the airwires the ratsnest draws: total airwire
 length and count, crossings between airwires overall and per pair of nets, and
-per-net and per-footprint lengths with the longest airwires and their pads. An
+per-net and per-footprint lengths with the longest airwires and their pads, and the
+distance from each capacitor pad on a supply net to the nearest same-net pad of each IC. An
 optional `footprints` list limits it to airwires touching those parts, and
 `limit` caps the rows of every ranked list. A dense board can leave crossings as a lower bound,
 flagged by `crossings_complete: false`. It is read-only, runs headless and live, and keeps its
@@ -658,3 +681,11 @@ pcbcraft-cli timing-summary mcp-timing.jsonl
 - [Generate fabrication files and review a ZIP](manufacturing/fabrication-mcp.md)
 - [Check a fabrication package's connectivity against the schematic](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic)
 - [Generate BOM and placement files](manufacturing/bom-and-placement.md)
+
+`pcb.add_drawing` and `pcb.set_drawing` accept `arcs`, an optional array of
+exact circular-arc edges with `edge`, `center` and `direction`. MCP rejects
+repeated `arcs` arguments and repeated members of an arc or its center, in both
+single requests and JSON-RPC batches. A closed path
+without arcs needs at least three vertices; a closed curved path needs at least
+two. `pcb.export_fabrication` refuses boards containing curved drawings rather
+than exporting straight chords.

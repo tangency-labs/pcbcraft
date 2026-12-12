@@ -153,6 +153,15 @@ impl PcbApp {
     /// Runtime library panes cannot enter persisted project arrangements. Refuse layout actions
     /// until their live or parked panes return to project workspaces, preserving navigation/drafts.
     pub(super) fn arrangement_unavailable(&self) -> Option<&'static str> {
+        if self.views.hosts.values().any(|host| {
+            host.layout
+                .views()
+                .into_iter()
+                .chain(host.parked.iter().copied())
+                .any(|id| self.views.view(id).is_some_and(crate::editor_view::EditorView::is_simulation))
+        }) {
+            return Some("Return Simulation panes to schematic or PCB views before changing arrangements.");
+        }
         self.views
             .hosts
             .values()
