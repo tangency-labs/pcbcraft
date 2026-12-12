@@ -1258,7 +1258,7 @@ fn circular_guide_cases(coverage: &mut Coverage) {
 }
 
 /// Preview and apply a project-local footprint variant across both dispatchers, canonicalizing
-/// only the fresh `footprint-<uuid>` identity minted independently by each session.
+/// only the fresh `footprint-<simple-uuid>` identity minted independently by each session.
 fn local_footprint_cases(coverage: &mut Coverage) {
     fn replace_id(value: &mut Value, needle: &str, replacement: &str) -> usize {
         match value {
@@ -1310,7 +1310,9 @@ fn local_footprint_cases(coverage: &mut Coverage) {
     let normalize_local_id = |reply: &mut Value, label: &str| -> String {
         let raw = reply["local_footprint"]["id"].as_str().expect("local footprint id").to_owned();
         let uuid = raw.strip_prefix("footprint-").expect("footprint- prefix");
-        assert_uuid(uuid, label);
+        assert_eq!(uuid.len(), 32, "{label}: {raw}");
+        assert!(uuid.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)), "{label}: {raw}");
+        assert_ne!(uuid, "00000000000000000000000000000000", "{label}: {raw}");
         assert!(!before_text.contains(&raw), "{label}: reused existing identity {raw}");
         reply["local_footprint"]["id"] = json!("<allocated-local-footprint>");
         raw
