@@ -480,8 +480,9 @@ fn numeric(ui: &mut Ui, label: &str, value: &mut f64, speed: f64) -> egui::Respo
     scaled_numeric(ui, label, value, 1.0, speed)
 }
 
+/// Edit a finite scaled number using its visible property label as the accessible name.
 fn scaled_numeric(ui: &mut Ui, label: &str, value: &mut f64, scale: f64, speed: f64) -> egui::Response {
-    pcbcraft_chrome::properties::field(ui, label, |ui| {
+    pcbcraft_chrome::properties::labelled_field(ui, label, |ui| {
         let mut displayed = *value * scale;
         let response =
             ui.add_sized([ui.available_width(), Tokens::get().control_height], egui::DragValue::new(&mut displayed).speed(speed).max_decimals(9));
@@ -1021,11 +1022,8 @@ impl Flow {
                         Scale::Decade => "Points / decade",
                         Scale::Octave => "Points / octave",
                     };
-                    pcbcraft_chrome::properties::field(ui, points, |ui| {
-                        ui.add_sized(
-                            [ui.available_width(), Tokens::get().control_height],
-                            egui::DragValue::new(&mut setup.ac_points).range(1..=4096),
-                        );
+                    pcbcraft_chrome::properties::labelled_field(ui, points, |ui| {
+                        ui.add_sized([ui.available_width(), Tokens::get().control_height], egui::DragValue::new(&mut setup.ac_points).range(1..=4096))
                     });
                 }
                 Mode::Transient => {
@@ -1267,12 +1265,13 @@ impl Replay {
         self.run.data.axis.partition_point(|value| *value <= self.cursor).saturating_sub(1)
     }
 
+    /// Change playback or select a solved sample without changing the analysis results.
     fn controls(&mut self, ui: &mut Ui, mode: Mode) {
         if mode == Mode::Transient {
             let mut milliseconds = self.cursor * 1e3;
             let start = self.run.data.axis.first().copied().unwrap_or_default();
             let stop = self.run.data.axis.last().copied().unwrap_or_default();
-            let slider = pcbcraft_chrome::properties::field(ui, "Time (ms)", |ui| {
+            let slider = pcbcraft_chrome::properties::labelled_field(ui, "Time (ms)", |ui| {
                 ui.add_sized(
                     [ui.available_width(), Tokens::get().control_height],
                     egui::DragValue::new(&mut milliseconds).range(start * 1e3..=stop * 1e3).speed(0.01).fixed_decimals(3),
@@ -1285,6 +1284,7 @@ impl Replay {
                     ui.add(egui::Slider::new(&mut milliseconds, start * 1e3..=stop * 1e3).clamping(egui::SliderClamping::Edits).show_value(false))
                 })
                 .inner;
+            slider.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), milliseconds, "Playback time (ms)"));
             automation::publish(ui, &slider, "circuit-flow:time");
 
             if slider_changed || slider.changed() {
@@ -1334,6 +1334,7 @@ impl Replay {
                     ui.add(egui::Slider::new(&mut sample, 0..=self.run.data.axis.len() - 1).show_value(false))
                 })
                 .inner;
+            slider.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), sample as f64, "Analysis sample"));
             automation::publish(ui, &slider, "circuit-flow:sample");
             if slider.changed() {
                 self.cursor = self.run.data.axis[sample];

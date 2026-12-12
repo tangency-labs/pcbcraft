@@ -694,11 +694,10 @@ fn the_help_menu_holds_about_shortcuts_issues_and_ai_connection() {
     harness.get_by_label("Enable local connection");
 }
 
-/// The workspace tile opens a picker that lists Schematic as current and the planned
-/// simulation workspace as a disabled row. Clicking it does nothing; Escape, a click outside and
-/// choosing Schematic each close the picker. Keys pressed in the picker don't reach the canvas.
+/// The workspace picker closes on Escape or selection. Simulation opens on the desktop
+/// and remains a disabled row in the browser.
 #[test]
-fn the_workspace_tile_opens_a_picker_with_planned_workspaces() {
+fn the_workspace_tile_opens_a_picker_with_desktop_simulation() {
     let mut harness = harness();
     harness.set_size(egui::vec2(1000.0, 900.0));
     harness.run();
@@ -706,12 +705,14 @@ fn the_workspace_tile_opens_a_picker_with_planned_workspaces() {
     click(&mut harness, "Choose workspace");
     assert!(picker_open(&harness));
     harness.get_by_label("Symbol and footprint definitions keep their own histories while schematic and PCB views share the project.");
-    assert!(harness.get_by_label("Simulate").accesskit_node().is_disabled());
+    assert_eq!(harness.get_by_label("Simulation").accesskit_node().is_disabled(), crate::IN_BROWSER);
     assert!(!harness.get_by_label("Schematic").accesskit_node().is_disabled());
 
-    harness.get_by_label("Simulate").click();
-    harness.run();
-    assert!(picker_open(&harness), "a planned row doesn't close the picker");
+    if crate::IN_BROWSER {
+        harness.get_by_label("Simulation").click();
+        harness.run();
+        assert!(picker_open(&harness), "a disabled row keeps the picker open");
+    }
     harness.key_press(Key::Escape);
     harness.run();
     assert!(!picker_open(&harness));
@@ -728,6 +729,12 @@ fn the_workspace_tile_opens_a_picker_with_planned_workspaces() {
     assert!(!picker_open(&harness), "Enter picks the current workspace");
     assert!(harness.state().session().project().unwrap().symbols().is_empty());
     harness.get_by_label("Draw wire (W)");
+    if !crate::IN_BROWSER {
+        click(&mut harness, "Choose workspace");
+        click(&mut harness, "Simulation");
+        assert!(!picker_open(&harness));
+        assert_eq!(harness.state().workspace_key(), "simulate");
+    }
 }
 
 /// Enter on the focused workspace tile opens the picker and leaves it open: the key that opened
