@@ -302,8 +302,8 @@ fields (`track_ids`, `via_ids`, `replacement_track_ids`). When `dry_run` is true
 (with or without `remove_loops`), the response is `revision` plus `loop_removal`
 only (`track_ids`, `via_ids`, and `replacement_track_ids` are omitted), and
 revision and history stay unchanged. Previewing loop removals requires both
-`dry_run: true` and `remove_loops: true` (`dry_run: true` alone reports added
-copper without planning removals). `removed_tracks` includes the original UUID
+`dry_run: true` and `remove_loops: true` (`dry_run: true` alone skips loop
+removal and reports added copper plus any teardrops dropped by regeneration). `removed_tracks` includes the original UUID
 of any split old track, while `split_tracks` lists `{original, kept_tracks}` for
 each split track and `added_tracks` / `added_vias` list only the newly routed
 copper. `remove_loops` and `dry_run` also work alongside `replacements` and

@@ -4025,7 +4025,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "dry_run",
                 required: false,
-                summary: "Preview `pcb.add_tracks` without changing revision or history; set both `dry_run` and `remove_loops` to true to preview loop removals (`dry_run: true` alone reports only added copper)",
+                summary: "Preview `pcb.add_tracks` without changing revision or history; set both `dry_run` and `remove_loops` to true to preview loop removals (`dry_run: true` alone skips loop removal and reports added copper plus any teardrops dropped by regeneration)",
                 kind: ParamKind::Flag,
             },
         ],

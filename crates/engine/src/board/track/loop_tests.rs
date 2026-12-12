@@ -3958,3 +3958,359 @@ fn resumable_pair_index_matches_direct_build_and_yields_in_bounded_units() {
     assert!(!expected.is_empty());
     assert_eq!(pairs(&built), expected);
 }
+
+/// Regression: an unlocked wider old detour with internal vias must not hide the width blocker
+/// when `remove_vias: false`; both `kept_narrower` and `kept_vias` are reported, while locked
+/// copper keeps lock precedence (`kept_locked` only).
+#[test]
+fn wide_via_loop_reports_width_blocker_when_remove_vias_false_and_preserves_lock_precedence() {
+    let build_wide_via_loop = || {
+        let mut s = tests::routed_fixture();
+        let layers = tests::copper_layers(&s);
+        let (front, back) = (layers[0], layers[1]);
+        let pads = accepted_pads(&s);
+        let (a, b) = (pads[0], pads[1]);
+        s.apply(
+            ADD_TRACKS,
+            &json!({
+                "board": board(&s),
+                "layer": front,
+                "width_nm": 500_000,
+                "points": detour(a, b, 6 * MM),
+                "layer_changes": [{"at": 1, "layer": back}, {"at": 2, "layer": front}],
+                "via_diameter_nm": DEFAULT_VIA_DIAMETER_NM,
+                "via_drill_nm": DEFAULT_VIA_DRILL_NM,
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+        let old_tracks = all_tracks(&s);
+        let old_vias = all_vias(&s);
+        assert_eq!(old_vias.len(), 2);
+        (s, front, a, b, old_tracks, old_vias)
+    };
+
+    // 1) Unlocked wide detour + internal vias + remove_vias: false -> reports both width and vias.
+    {
+        let (mut s, front, a, b, old_tracks, old_vias) = build_wide_via_loop();
+        let params = json!({
+            "board": board(&s),
+            "layer": front,
+            "width_nm": 250_000,
+            "points": detour(a, b, -6 * MM),
+            "remove_loops": true,
+            "remove_vias": false,
+            "expected_revision": s.revision(),
+        });
+        let report = s.execute(ADD_TRACKS, &params).unwrap()["loop_removal"].clone();
+        assert_eq!(report["changed"], false, "{report}");
+        assert_eq!(report["removed_tracks"], json!([]));
+        assert_eq!(report["removed_vias"], json!([]));
+        assert_eq!(report["kept_locked"], json!([]));
+        assert_eq!(report["kept_narrower"], json!(old_tracks));
+        assert_eq!(report["kept_vias"], json!(old_vias));
+    }
+
+    // 2) Same detour with remove_vias: true -> still blocked by width alone.
+    {
+        let (mut s, front, a, b, old_tracks, _) = build_wide_via_loop();
+        let params = json!({
+            "board": board(&s),
+            "layer": front,
+            "width_nm": 250_000,
+            "points": detour(a, b, -6 * MM),
+            "remove_loops": true,
+            "remove_vias": true,
+            "expected_revision": s.revision(),
+        });
+        let report = s.execute(ADD_TRACKS, &params).unwrap()["loop_removal"].clone();
+        assert_eq!(report["changed"], false, "{report}");
+        assert_eq!(report["kept_locked"], json!([]));
+        assert_eq!(report["kept_narrower"], json!(old_tracks));
+        assert_eq!(report["kept_vias"], json!([]));
+    }
+
+    // 3) Lock precedence: locking a segment on the same wide via detour reports `kept_locked` only.
+    {
+        let (mut s, front, a, b, old_tracks, _) = build_wide_via_loop();
+        let locked_id = old_tracks[0];
+        s.apply(SET_COPPER_LOCKED, &json!({"board": board(&s), "tracks": [locked_id], "locked": true, "expected_revision": s.revision()}))
+            .unwrap();
+        let params = json!({
+            "board": board(&s),
+            "layer": front,
+            "width_nm": 250_000,
+            "points": detour(a, b, -6 * MM),
+            "remove_loops": true,
+            "remove_vias": false,
+            "expected_revision": s.revision(),
+        });
+        let report = s.execute(ADD_TRACKS, &params).unwrap()["loop_removal"].clone();
+        assert_eq!(report["changed"], false, "{report}");
+        assert_eq!(report["kept_locked"], json!([locked_id]));
+        assert_eq!(report["kept_narrower"], json!([]));
+        assert_eq!(report["kept_vias"], json!([]));
+    }
+}
+
+/// Regression: the surviving-connectivity verifier tracks each surviving tail of a split track
+/// under its own union-find node so a contact on the right tail cannot mask a rounding gap that
+/// isolates the left tail, while exact-contact splits still pass.
+#[test]
+fn mid_segment_split_checks_each_surviving_tail_connectivity_independently() {
+    let w = 250_005i64;
+
+    // 1) Grazing first leg whose rounded cut opens a sub-nm gap to the left tail while the right
+    //    tail contacts the route at its exact endpoint: must cancel cleanup and keep the old track.
+    {
+        let (mut s, front, _) = blank_two_layer_board();
+        add(&mut s, front, w, &[at(0, 0), at(12_000_000, 5_000_000)]);
+        let old_id = all_tracks(&s)[0];
+        let route = [at(1_103_840, 730_772), at(603_840, 1_930_772), at(9_100_000, 5_200_000), at(9_600_000, 4_000_000)];
+        let report = reroute(&mut s, front, w, &route, false);
+        assert_eq!(report["changed"], false, "isolated left tail must cancel split: {report}");
+        assert_eq!(report["removed_tracks"], json!([]));
+        assert_eq!(report["split_tracks"], json!([]));
+        assert!(all_tracks(&s).contains(&old_id), "original segment must remain intact");
+    }
+
+    // 2) Exact-contact split on the same sloped segment passes and keeps both connected tails.
+    {
+        let (mut s, front, _) = blank_two_layer_board();
+        add(&mut s, front, w, &[at(0, 0), at(12_000_000, 5_000_000)]);
+        let old_id = all_tracks(&s)[0];
+        let route = [at(2_400_000, 1_000_000), at(2_400_000, 4_000_000), at(9_600_000, 6_000_000), at(9_600_000, 4_000_000)];
+        let report = reroute(&mut s, front, w, &route, false);
+        assert_eq!(report["changed"], true, "exact-contact split must succeed: {report}");
+        assert_eq!(report["removed_tracks"], json!([old_id]));
+        let splits = report["split_tracks"].as_array().unwrap();
+        assert_eq!(splits.len(), 1, "{report}");
+        assert_eq!(splits[0]["original"], json!(old_id));
+        assert_eq!(splits[0]["kept_tracks"].as_array().unwrap().len(), 2, "{report}");
+    }
+}
+
+/// Regression: a `pcb.add_tracks` replacement that splits a track ending at a teardrop's via
+/// keeps the teardrop attached to the replacement leg ending at the via (on apply and dry-run),
+/// while a replacement that genuinely shortens that leg below teardrop length reports the
+/// regeneration-dropped teardrop on `dry_run: true` alone, matching the `dry_run` summary.
+#[test]
+fn replacement_split_keeps_teardrop_attached_to_via_leg_and_dry_run_matches_apply() {
+    use crate::board::{
+        setup::LayerPurpose,
+        teardrop::{EDIT_TEARDROPS, Length, Parameters, Record},
+    };
+
+    let build = || {
+        let mut s = tests::routed_fixture();
+        let layers = tests::copper_layers(&s);
+        let front = layers[0];
+        let target_board = board(&s);
+        let pads = accepted_pads(&s);
+        let (a, b) = (pads[0], pads[1]);
+        let min_x = a.x_nm.min(b.x_nm) - 30 * MM;
+        let max_x = a.x_nm.max(b.x_nm) + 30 * MM;
+        let min_y = a.y_nm.min(b.y_nm) - 30 * MM;
+        let max_y = a.y_nm.max(b.y_nm) + 30 * MM;
+        let outline = tests::view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+        let corners = [at(min_x, min_y), at(max_x, min_y), at(max_x, max_y), at(min_x, max_y)];
+        s.apply(crate::ADD_DRAWING, &json!({"board":target_board,"layer":outline,"points":corners,"closed":true,"expected_revision":s.revision()}))
+            .unwrap();
+
+        let p0 = at(a.x_nm, a.y_nm + 12 * MM);
+        let via_at = at(p0.x_nm + 10 * MM, p0.y_nm);
+        s.apply(
+            ADD_VIA,
+            &json!({
+                "board": target_board,
+                "at": via_at,
+                "via_diameter_nm": 500_000,
+                "via_drill_nm": 300_000,
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+        let via_id = all_vias(&s)[0];
+        add(&mut s, front, 100_000, &[p0, via_at]);
+        let orig_track = all_tracks(&s)[0];
+
+        let td_id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_7eb1);
+        let record = Record {
+            id: td_id,
+            via: via_id,
+            track: orig_track,
+            parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+        };
+        s.execute(EDIT_TEARDROPS, &json!({"board":target_board,"edits":{"add":[record],"remove":[]},"expected_revision":s.revision()})).unwrap();
+        assert_eq!(tests::view(&s).teardrops(), &[record]);
+        (s, front, p0, via_at, via_id, orig_track, record)
+    };
+
+    // 1) Splitting the track keeps the teardrop attached to the fresh leg ending at the via.
+    {
+        let (mut s, front, p0, via_at, via_id, orig_track, record) = build();
+        let mid = at(p0.x_nm + 4 * MM, p0.y_nm + 2 * MM);
+        let new_route = [at(p0.x_nm, p0.y_nm - 4 * MM), at(via_at.x_nm, p0.y_nm - 4 * MM)];
+        let rev_before = s.revision();
+        let dry_params = json!({
+            "board": board(&s),
+            "layer": front,
+            "width_nm": 100_000,
+            "points": new_route,
+            "replacements": [{"track": orig_track, "points": [p0, mid, via_at]}],
+            "dry_run": true,
+            "expected_revision": rev_before,
+        });
+        let preview = s.execute(ADD_TRACKS, &dry_params).unwrap()["loop_removal"].clone();
+        assert_eq!(s.revision(), rev_before);
+        assert_eq!(preview["changed"], false, "{preview}");
+        assert_eq!(preview["removed_teardrops"], json!([]));
+        assert_eq!(tests::view(&s).teardrops(), &[record]);
+
+        let apply_params = json!({
+            "board": board(&s),
+            "layer": front,
+            "width_nm": 100_000,
+            "points": new_route,
+            "replacements": [{"track": orig_track, "points": [p0, mid, via_at]}],
+            "expected_revision": rev_before,
+        });
+        let applied = s.execute(ADD_TRACKS, &apply_params).unwrap();
+        let fresh_legs: Vec<Uuid> = serde_json::from_value(applied["replacement_track_ids"].clone()).unwrap();
+        assert_eq!(fresh_legs.len(), 1);
+        let via_leg = fresh_legs[0];
+        let tds = tests::view(&s).teardrops();
+        assert_eq!(tds.len(), 1, "teardrop must survive replacement split");
+        assert_eq!(tds[0].id, record.id);
+        assert_eq!(tds[0].via, via_id);
+        assert_eq!(tds[0].track, via_leg, "teardrop must retarget to the leg ending at its via");
+
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(tests::view(&s).teardrops(), &[record]);
+    }
+
+    // 2) Shortening the via leg below teardrop length drops the teardrop during regeneration;
+    //    `dry_run: true` alone reports it in `removed_teardrops`, matching the command summary.
+    {
+        let (mut s, front, p0, via_at, _, orig_track, record) = build();
+        let short_mid = at(via_at.x_nm - 250_000, via_at.y_nm);
+        let new_route = [at(p0.x_nm, p0.y_nm - 4 * MM), at(via_at.x_nm, p0.y_nm - 4 * MM)];
+        let rev_before = s.revision();
+        let dry_params = json!({
+            "board": board(&s),
+            "layer": front,
+            "width_nm": 100_000,
+            "points": new_route,
+            "replacements": [{"track": orig_track, "points": [p0, short_mid, via_at]}],
+            "dry_run": true,
+            "expected_revision": rev_before,
+        });
+        let preview = s.execute(ADD_TRACKS, &dry_params).unwrap()["loop_removal"].clone();
+        assert_eq!(s.revision(), rev_before);
+        assert_eq!(preview["changed"], true, "{preview}");
+        assert_eq!(preview["removed_teardrops"], json!([record.id]));
+        assert_eq!(tests::view(&s).teardrops(), &[record]);
+
+        let dry_run_param = crate::command(ADD_TRACKS).unwrap().params.iter().find(|p| p.name == "dry_run").unwrap();
+        assert!(
+            dry_run_param.summary.contains("teardrops"),
+            "dry_run summary must match report contents when regeneration drops teardrops: {}",
+            dry_run_param.summary
+        );
+    }
+}
+
+/// Regression: `with_via_inspection()` must invalidate and rebuild `via_inspection` when loop
+/// removal changes the candidate (even on boards without teardrops, net ties or relations), and
+/// reuse the stored inspection when cleanup leaves the candidate unchanged.
+#[test]
+fn via_inspection_rebuilds_when_loop_removal_changes_candidate_and_reuses_when_unchanged() {
+    let build = |old_width_nm: i64| {
+        let mut s = tests::routed_fixture();
+        let front = tests::copper_layers(&s)[0];
+        let pads = accepted_pads(&s);
+        let (a, b) = (pads[0], pads[1]);
+        add(&mut s, front, old_width_nm, &detour(a, b, 6 * MM));
+        assert!(tests::view(&s).teardrops().is_empty());
+        assert!(s.project().unwrap().board.relations.is_none());
+        let old_tracks = all_tracks(&s);
+        (s, front, a, b, old_tracks)
+    };
+
+    // 1) `remove_loops: true` + `replacements: []` + `with_via_inspection()` where cleanup removes
+    //    the old detour: returned inspection must match `s.inspect()` and omit deleted tracks.
+    {
+        let (mut s, front, a, b, old_tracks) = build(DEFAULT_WIDTH_NM);
+        let params = json!({
+            "board": board(&s),
+            "layer": front,
+            "width_nm": DEFAULT_WIDTH_NM,
+            "points": detour(a, b, -6 * MM),
+            "replacements": [],
+            "remove_loops": true,
+            "expected_revision": s.revision(),
+        });
+        let mut job = s.prepare_copper_edit(ADD_TRACKS, &params).unwrap().with_via_inspection();
+        while !job.step(1) {}
+        let prepared = job.take_result().unwrap().unwrap();
+        assert_eq!(prepared.loop_removal().unwrap().removed_tracks, old_tracks);
+        let inspection = s.commit_copper_edit_with_via_inspection(prepared).unwrap();
+        assert_eq!(inspection, s.inspect());
+        let current = all_tracks(&s);
+        assert!(old_tracks.iter().all(|id| !current.contains(id)));
+    }
+
+    // 2) Same setup where cleanup leaves the candidate unchanged (wider old detour): must reuse
+    //    the stored `via_inspection` without re-entering contact building after loop removal.
+    {
+        let (mut s, front, a, b, old_tracks) = build(500_000);
+        let params = json!({
+            "board": board(&s),
+            "layer": front,
+            "width_nm": 250_000,
+            "points": detour(a, b, -6 * MM),
+            "replacements": [],
+            "remove_loops": true,
+            "expected_revision": s.revision(),
+        });
+        let mut job = s.prepare_copper_edit(ADD_TRACKS, &params).unwrap().with_via_inspection();
+        let mut saw_loop_removal = false;
+        let mut rebuilt_after_loop = false;
+        while !job.step(1) {
+            let stage = job.progress().stage;
+            if stage == "Removing redundant loops" {
+                saw_loop_removal = true;
+            } else if saw_loop_removal && stage == "Checking copper contacts" {
+                rebuilt_after_loop = true;
+            }
+        }
+        assert!(saw_loop_removal);
+        assert!(!rebuilt_after_loop, "unchanged candidate must reuse stored via_inspection");
+        let prepared = job.take_result().unwrap().unwrap();
+        assert!(!prepared.loop_removal().unwrap().changed());
+        let inspection = s.commit_copper_edit_with_via_inspection(prepared).unwrap();
+        assert_eq!(inspection, s.inspect());
+        let current = all_tracks(&s);
+        assert!(old_tracks.iter().all(|id| current.contains(id)));
+    }
+
+    // 3) Plain `remove_loops: true` (without `replacements`) + `with_via_inspection()` also
+    //    produces a matching inspection whether cleanup changed the candidate or not.
+    for (old_w, new_w, expect_changed) in [(DEFAULT_WIDTH_NM, DEFAULT_WIDTH_NM, true), (500_000, 250_000, false)] {
+        let (mut s, front, a, b, _) = build(old_w);
+        let params = json!({
+            "board": board(&s),
+            "layer": front,
+            "width_nm": new_w,
+            "points": detour(a, b, -6 * MM),
+            "remove_loops": true,
+            "expected_revision": s.revision(),
+        });
+        let mut job = s.prepare_copper_edit(ADD_TRACKS, &params).unwrap().with_via_inspection();
+        while !job.step(1) {}
+        let prepared = job.take_result().unwrap().unwrap();
+        assert_eq!(prepared.loop_removal().unwrap().changed(), expect_changed);
+        let inspection = s.commit_copper_edit_with_via_inspection(prepared).unwrap();
+        assert_eq!(inspection, s.inspect());
+    }
+}

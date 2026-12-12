@@ -1096,12 +1096,19 @@ impl CopperEditJob {
         };
         self.loop_planner = None;
         let (candidate, report) = prepared?;
+        if report.changed() {
+            self.relation_groups = None;
+            self.via_inspection = None;
+        }
         let needs_revalidation = !candidate.board.teardrops.is_empty()
             || (report.changed() && (has_placed_net_ties(&candidate) || self.needs_relation_islands(&candidate)));
-        if needs_revalidation && let Some(lands) = &self.lands {
-            // Rebuild copper contacts and run teardrop regeneration, net-tie validation or
-            // relation island checks against the post-loop-removal board before finalizing.
+        let needs_via_inspection = self.inspect_vias && self.via_inspection.is_none();
+        if (needs_revalidation || needs_via_inspection) && let Some(lands) = &self.lands {
+            // Rebuild copper contacts and run teardrop regeneration, net-tie validation,
+            // relation island checks, or routed via inspection against the post-loop-removal
+            // board before finalizing.
             self.relation_groups = None;
+            self.relation_only_contacts = !needs_revalidation;
             self.builder = Some(IslandBuilder::new(lands, &candidate.board.tracks, &candidate.board.vias));
             self.via_next = 0;
             self.assigned.clear();
@@ -1110,9 +1117,6 @@ impl CopperEditJob {
             self.phase = 2;
             self.work = 0;
             return Ok(false);
-        }
-        if report.changed() {
-            self.relation_groups = None;
         }
         self.candidate = Some(candidate);
         self.loop_removal = Some(report);

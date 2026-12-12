@@ -1901,24 +1901,27 @@ impl IslandContext<'_> {
                                 }
                                 blocked_locked.push(id);
                             }
-                        } else if !self.remove_vias && !ce.via_locals.is_empty() {
-                            for &lv in &ce.via_locals {
-                                added_block_steps = added_block_steps.saturating_add(1);
-                                if added_block_steps.is_multiple_of(WORK_CHUNK) {
-                                    yield_unit().await;
-                                }
-                                if let Some(via) = self.island_vias.get(lv).and_then(|&vi| self.vias.get(vi)) {
-                                    blocked_vias.push(via.id);
+                        } else {
+                            if self.new_width_nm < max_width_nm {
+                                for &lt in ce.track_sub_edges.keys() {
+                                    added_block_steps = added_block_steps.saturating_add(1);
+                                    if added_block_steps.is_multiple_of(WORK_CHUNK) {
+                                        yield_unit().await;
+                                    }
+                                    if let Some(track) = self.island_tracks.get(lt).and_then(|&ti| self.tracks.get(ti)) {
+                                        blocked_narrower.push(track.id);
+                                    }
                                 }
                             }
-                        } else if self.new_width_nm < max_width_nm {
-                            for &lt in ce.track_sub_edges.keys() {
-                                added_block_steps = added_block_steps.saturating_add(1);
-                                if added_block_steps.is_multiple_of(WORK_CHUNK) {
-                                    yield_unit().await;
-                                }
-                                if let Some(track) = self.island_tracks.get(lt).and_then(|&ti| self.tracks.get(ti)) {
-                                    blocked_narrower.push(track.id);
+                            if !self.remove_vias && !ce.via_locals.is_empty() {
+                                for &lv in &ce.via_locals {
+                                    added_block_steps = added_block_steps.saturating_add(1);
+                                    if added_block_steps.is_multiple_of(WORK_CHUNK) {
+                                        yield_unit().await;
+                                    }
+                                    if let Some(via) = self.island_vias.get(lv).and_then(|&vi| self.vias.get(vi)) {
+                                        blocked_vias.push(via.id);
+                                    }
                                 }
                             }
                         }
@@ -3636,42 +3639,128 @@ fn test_contact_pair(
     share_layer && bi[0] <= bj[2] && bj[0] <= bi[2] && bi[1] <= bj[3] && bj[1] <= bi[3] && ci.touches(cj)
 }
 
-/// Whether items `i` and `j`, already known to touch with their full contours, still touch
-/// once any split track among them is reduced to its kept tail capsules. Each capsule test
-/// counts as one unit of `tested`, yielding every `WORK_CHUNK` units.
-async fn split_shapes_touch_async(
+/// Connect surviving union-find nodes of items `i` and `j`. Non-split items occupy their own
+/// item index; each surviving tail of a split track occupies its own union-find node so an
+/// isolated tail cannot piggyback on another tail's contact.
+#[allow(clippy::too_many_arguments)]
+async fn connect_surviving_pair_async(
     i: usize,
     j: usize,
+    bi: [f64; 4],
+    ci: &PadContour,
+    li: &Option<Vec<Uuid>>,
+    n_pads: usize,
     contours: &[PadContour],
-    split_shapes: &BTreeMap<usize, Vec<PadContour>>,
+    bounds: &[[f64; 4]],
+    layers: &[Option<Vec<Uuid>>],
+    pad_ties: &[Option<(usize, usize)>],
+    split_tails: &BTreeMap<usize, Vec<(usize, PadContour)>>,
+    surviving_uf: &mut UnionFind,
     tested: &mut usize,
-) -> bool {
-    let (shapes_i, shapes_j) = (split_shapes.get(&i), split_shapes.get(&j));
-    if shapes_i.is_none() && shapes_j.is_none() {
-        return true;
+) {
+    let (tails_i, tails_j) = (split_tails.get(&i), split_tails.get(&j));
+    if tails_i.is_none() && tails_j.is_none() {
+        if surviving_uf.find(j) != surviving_uf.find(i)
+            && !is_direct_pad_tie_pair(j, i, n_pads, pad_ties)
+            && test_contact_pair(i, j, bi, ci, li, contours, bounds, layers)
+        {
+            surviving_uf.union(j, i);
+        }
+        return;
     }
-    let (Some(ci), Some(cj)) = (contours.get(i), contours.get(j)) else {
-        return false;
+    if is_direct_pad_tie_pair(j, i, n_pads, pad_ties) {
+        return;
+    }
+    let Some(cj) = contours.get(j) else {
+        return;
     };
-    let side_i = shapes_i.map_or(std::slice::from_ref(ci), Vec::as_slice);
-    let side_j = shapes_j.map_or(std::slice::from_ref(cj), Vec::as_slice);
-    for a in side_i {
-        for b in side_j {
+    let first_root = match tails_i {
+        Some(ts) => match ts.first() {
+            Some(&(node, _)) => surviving_uf.find(node),
+            None => return,
+        },
+        None => surviving_uf.find(i),
+    };
+    let mut all_connected = true;
+    if let Some(ts) = tails_i {
+        for &(node, _) in ts {
             *tested = tested.saturating_add(1);
             if tested.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
-            if a.touches(b) {
-                return true;
+            if surviving_uf.find(node) != first_root {
+                all_connected = false;
+                break;
             }
         }
     }
-    false
+    if all_connected {
+        match tails_j {
+            Some(ts) => {
+                for &(node, _) in ts {
+                    *tested = tested.saturating_add(1);
+                    if tested.is_multiple_of(WORK_CHUNK) {
+                        yield_unit().await;
+                    }
+                    if surviving_uf.find(node) != first_root {
+                        all_connected = false;
+                        break;
+                    }
+                }
+            }
+            None => {
+                if surviving_uf.find(j) != first_root {
+                    all_connected = false;
+                }
+            }
+        }
+    }
+    if all_connected || !test_contact_pair(i, j, bi, ci, li, contours, bounds, layers) {
+        return;
+    }
+    match (tails_i, tails_j) {
+        (Some(ti), Some(tj)) => {
+            for (na, a) in ti {
+                for (nb, b) in tj {
+                    *tested = tested.saturating_add(1);
+                    if tested.is_multiple_of(WORK_CHUNK) {
+                        yield_unit().await;
+                    }
+                    if surviving_uf.find(*na) != surviving_uf.find(*nb) && a.touches(b) {
+                        surviving_uf.union(*na, *nb);
+                    }
+                }
+            }
+        }
+        (Some(ti), None) => {
+            for (na, a) in ti {
+                *tested = tested.saturating_add(1);
+                if tested.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                if surviving_uf.find(*na) != surviving_uf.find(j) && a.touches(cj) {
+                    surviving_uf.union(*na, j);
+                }
+            }
+        }
+        (None, Some(tj)) => {
+            for (nb, b) in tj {
+                *tested = tested.saturating_add(1);
+                if tested.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                if surviving_uf.find(i) != surviving_uf.find(*nb) && ci.touches(b) {
+                    surviving_uf.union(i, *nb);
+                }
+            }
+        }
+        (None, None) => {}
+    }
 }
 
-/// Verify that every surviving item (pad, via or track, old or added) stays in one component
-/// with every other surviving item it was connected to before loop removal, through the
-/// surviving copper after applying `outcome` (a split track survives as its kept tails).
+/// Verify that every surviving item (pad, via or track, old or added — and each surviving tail
+/// of a split track independently) stays in one component with every other surviving item it
+/// was connected to before loop removal, through the surviving copper after applying `outcome`.
 #[allow(clippy::too_many_arguments)]
 async fn verify_surviving_connectivity_async(
     n_pads: usize,
@@ -3693,27 +3782,6 @@ async fn verify_surviving_connectivity_async(
 ) -> bool {
     let track_port_base = n_pads + n_vias;
     let mut surviving = vec![true; n_items];
-    // A split old track survives only as its kept tail capsules; its removed middle span no
-    // longer connects anything. Tails lie inside the original capsule, so the original bounds
-    // and spatial index still return every candidate a tail can touch.
-    let mut split_shapes: BTreeMap<usize, Vec<PadContour>> = BTreeMap::new();
-    let mut split_steps = 0usize;
-    for split in &outcome.planned_splits {
-        split_steps = split_steps.saturating_add(1);
-        if split_steps.is_multiple_of(WORK_CHUNK) {
-            yield_unit().await;
-        }
-        let radius = split.original.width_nm as f64 / 2.;
-        let mut shapes = Vec::with_capacity(split.tail_spans.len());
-        for &(start, end) in &split.tail_spans {
-            split_steps = split_steps.saturating_add(1);
-            if split_steps.is_multiple_of(WORK_CHUNK) {
-                yield_unit().await;
-            }
-            shapes.push(PadContour::capsule(start, end, radius));
-        }
-        split_shapes.insert(track_port_base + split.local_track, shapes);
-    }
     for (local_vi, &vi) in island_vias.iter().enumerate() {
         if local_vi > 0 && local_vi.is_multiple_of(WORK_CHUNK) {
             yield_unit().await;
@@ -3735,7 +3803,45 @@ async fn verify_surviving_connectivity_async(
         }
     }
 
-    let mut surviving_uf = UnionFind::new_async(n_items).await;
+    // A split old track survives only as its kept tail capsules; each tail gets its own
+    // union-find node (tail 0 reuses the original item index; tails 1.. get fresh indices)
+    // so an isolated tail cannot pass via another tail's contact. Tails lie inside the
+    // original capsule, so the original bounds and spatial index still return every candidate
+    // a tail can touch.
+    let mut split_tails: BTreeMap<usize, Vec<(usize, PadContour)>> = BTreeMap::new();
+    let mut extra_tail_owners: Vec<(usize, usize)> = Vec::new();
+    let mut total_nodes = n_items;
+    let mut split_steps = 0usize;
+    for split in &outcome.planned_splits {
+        split_steps = split_steps.saturating_add(1);
+        if split_steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        let item = track_port_base + split.local_track;
+        if !surviving.get(item).copied().unwrap_or(false) || split.tail_spans.is_empty() {
+            continue;
+        }
+        let radius = split.original.width_nm as f64 / 2.;
+        let mut tails = Vec::with_capacity(split.tail_spans.len());
+        for (tail_idx, &(start, end)) in split.tail_spans.iter().enumerate() {
+            split_steps = split_steps.saturating_add(1);
+            if split_steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            let node = if tail_idx == 0 {
+                item
+            } else {
+                let id = total_nodes;
+                total_nodes += 1;
+                extra_tail_owners.push((id, item));
+                id
+            };
+            tails.push((node, PadContour::capsule(start, end, radius)));
+        }
+        split_tails.insert(item, tails);
+    }
+
+    let mut surviving_uf = UnionFind::new_async(total_nodes).await;
     let mut pad_key_port: BTreeMap<&(String, String), usize> = BTreeMap::new();
     for (local_pi, &li) in island_lands.iter().enumerate() {
         if local_pi > 0 && local_pi.is_multiple_of(WORK_CHUNK) {
@@ -3746,6 +3852,22 @@ async fn verify_surviving_connectivity_async(
                 surviving_uf.union(first_port, local_pi);
             } else {
                 pad_key_port.insert(&land.key, local_pi);
+            }
+        }
+    }
+    // Consecutive tails of one split straight track are ordered along the same line; connect
+    // adjacent tails whose endcaps still physically touch across a short removed span.
+    for tails in split_tails.values() {
+        for pair in tails.windows(2) {
+            split_steps = split_steps.saturating_add(1);
+            if split_steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            if let [(na, a), (nb, b)] = pair
+                && surviving_uf.find(*na) != surviving_uf.find(*nb)
+                && a.touches(b)
+            {
+                surviving_uf.union(*na, *nb);
             }
         }
     }
@@ -3776,13 +3898,23 @@ async fn verify_surviving_connectivity_async(
                     }
                     Hit::Candidate(j) => {
                         tested = tested.saturating_add(1);
-                        if surviving.get(j).copied().unwrap_or(false)
-                            && surviving_uf.find(j) != surviving_uf.find(i)
-                            && !is_direct_pad_tie_pair(j, i, n_pads, pad_ties)
-                            && test_contact_pair(i, j, bi, ci, li, contours, bounds, layers)
-                            && (split_shapes.is_empty() || split_shapes_touch_async(i, j, contours, &split_shapes, &mut tested).await)
-                        {
-                            surviving_uf.union(j, i);
+                        if surviving.get(j).copied().unwrap_or(false) {
+                            connect_surviving_pair_async(
+                                i,
+                                j,
+                                bi,
+                                ci,
+                                li,
+                                n_pads,
+                                contours,
+                                bounds,
+                                layers,
+                                pad_ties,
+                                &split_tails,
+                                &mut surviving_uf,
+                                &mut tested,
+                            )
+                            .await;
                         }
                         if tested.is_multiple_of(WORK_CHUNK) {
                             yield_unit().await;
@@ -3794,13 +3926,23 @@ async fn verify_surviving_connectivity_async(
         } else {
             for j in 0..i {
                 tested = tested.saturating_add(1);
-                if surviving.get(j).copied().unwrap_or(false)
-                    && surviving_uf.find(j) != surviving_uf.find(i)
-                    && !is_direct_pad_tie_pair(j, i, n_pads, pad_ties)
-                    && test_contact_pair(i, j, bi, ci, li, contours, bounds, layers)
-                    && (split_shapes.is_empty() || split_shapes_touch_async(i, j, contours, &split_shapes, &mut tested).await)
-                {
-                    surviving_uf.union(j, i);
+                if surviving.get(j).copied().unwrap_or(false) {
+                    connect_surviving_pair_async(
+                        i,
+                        j,
+                        bi,
+                        ci,
+                        li,
+                        n_pads,
+                        contours,
+                        bounds,
+                        layers,
+                        pad_ties,
+                        &split_tails,
+                        &mut surviving_uf,
+                        &mut tested,
+                    )
+                    .await;
                 }
                 if tested.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
@@ -3809,10 +3951,11 @@ async fn verify_surviving_connectivity_async(
         }
     }
 
-    // Every surviving item that belonged to the same connected group before loop removal must
-    // remain in the same surviving connected component: pads and added copper, and also old
-    // copper outside the removed cycle (a spur that touched only a deleted end cap is caught
-    // here; one the new route touches directly stays connected and does not block removal).
+    // Every surviving item — and every surviving tail of a split track — that belonged to the
+    // same connected group before loop removal must remain in the same surviving connected
+    // component: pads and added copper, and also old copper outside the removed cycle (a spur
+    // that touched only a deleted end cap or a rounded-away split tail is caught here; one the
+    // new route touches directly stays connected and does not block removal).
     let mut group_surv_root: BTreeMap<usize, usize> = BTreeMap::new();
     for item in 0..n_items {
         if item > 0 && item.is_multiple_of(WORK_CHUNK) {
@@ -3823,6 +3966,20 @@ async fn verify_surviving_connectivity_async(
         }
         let pre_root = post_add_item_uf.find(item);
         let surv_root = surviving_uf.find(item);
+        match group_surv_root.entry(pre_root) {
+            Entry::Vacant(entry) => {
+                entry.insert(surv_root);
+            }
+            Entry::Occupied(entry) if *entry.get() != surv_root => return false,
+            Entry::Occupied(_) => {}
+        }
+    }
+    for (step, &(tail_node, orig_item)) in extra_tail_owners.iter().enumerate() {
+        if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        let pre_root = post_add_item_uf.find(orig_item);
+        let surv_root = surviving_uf.find(tail_node);
         match group_surv_root.entry(pre_root) {
             Entry::Vacant(entry) => {
                 entry.insert(surv_root);
