@@ -144,6 +144,44 @@ fn a_zero_measure_reference_can_become_driving_with_an_explicit_value() {
     assert_eq!(measured(&mut s, &dimension), authored.signum() * value);
 }
 
+/// Add a dimension through the public command, asking for it to be driving.
+fn add_driving(s: &mut Session, kind: &str, a: Value, b: Value) -> Result<Value, crate::CommandError> {
+    run(s, ADD, json!({"relation":{"kind":kind,"refs":[a,b]},"driving":true}))
+}
+
+/// Adding a dimension as driving gives the outcomes of making it driving, in one command and one
+/// undo step: a free axis is set at its current value, an implied one is added as a reference,
+/// and a second setter or a slanted one is refused with the existing dimension named and nothing added.
+#[test]
+fn adding_a_driving_dimension_sets_a_free_axis_or_keeps_an_implied_one_as_reference() {
+    let mut s = fixture(false);
+    let (a0, a1, a2) = (pick(&mut s, 0, "fp.origin", None), pick(&mut s, 1, "fp.origin", None), pick(&mut s, 2, "fp.origin", None));
+    let start = positions(&s);
+    let undo = s.undo.len();
+    let first = add_driving(&mut s, "horizontal", origin(), a0.clone()).unwrap();
+    assert_eq!(first["driving"], true);
+    assert_eq!((s.undo.len(), positions(&s)), (undo + 1, start.clone()));
+    assert_eq!(row(&mut s, &first["id"])["status"], "driving");
+    let plain = run(&mut s, ADD, json!({"relation":{"kind":"vertical","refs":[origin(),a2.clone()]}})).unwrap();
+    assert_eq!(plain["driving"], false);
+
+    // A second setter from another root is refused, naming the dimension that sets the axis.
+    let refused = unchanged(&mut s, |s| add_driving(s, "horizontal", a1.clone(), a0.clone()));
+    assert!(matches!(refused, crate::CommandError::RelationRefused { reason: "axis_already_set", .. }), "{refused:?}");
+    assert!(refused.to_string().contains(first["id"].as_str().unwrap()), "{refused}");
+
+    // Once both parts hang from the board origin, the same dimension is implied: a reference.
+    add_driving(&mut s, "horizontal", origin(), a1.clone()).unwrap();
+    let kept = add_driving(&mut s, "horizontal", a1, a0.clone()).unwrap();
+    assert_eq!(kept["driving"], false);
+    assert_eq!(row(&mut s, &kept["id"])["status"], "reference");
+
+    // A slanted distance only measures.
+    let slanted = unchanged(&mut s, |s| add_driving(s, "aligned", a0, a2));
+    assert!(matches!(slanted, crate::CommandError::RelationRefused { reason: "not_driving", .. }), "{slanted:?}");
+    assert_eq!(positions(&s), start);
+}
+
 #[test]
 fn a_second_driving_dimension_on_a_set_axis_is_refused_or_kept_as_reference() {
     let mut s = fixture(false);

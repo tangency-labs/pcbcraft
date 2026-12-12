@@ -37,8 +37,13 @@ const fn p(name: &'static str, kind: Parameter, required: bool) -> Param {
 pub(crate) const ADD_COMMAND: Command = Command {
     id: ADD,
     title: "Add Reference Relation",
-    summary: "Measure two ordered native features without moving either.",
-    params: &[crate::BOARD, crate::EXPECTED_REVISION, p("relation", Parameter::Draft, true)],
+    summary: "Measure two ordered native features without moving either. With driving, a horizontal or vertical one sets that axis of the second pick at its current value; one the existing driving dimensions already imply is added as a reference, and a second setter on a set axis or a slanted one is refused naming the existing dimension, with nothing added.",
+    params: &[
+        crate::BOARD,
+        crate::EXPECTED_REVISION,
+        p("relation", Parameter::Draft, true),
+        Param { name: "driving", required: false, summary: "Add the dimension as driving", kind: ParamKind::Flag },
+    ],
 };
 pub(crate) const EDIT_COMMAND: Command = Command {
     id: EDIT,
@@ -591,7 +596,8 @@ impl Session {
 
     /// Apply bounded relation CRUD through the ordinary immutable prepare/publish path. An edit
     /// that sets a driving value also moves the driven parts in the same undo step; its reply
-    /// names them, and `dry_run` reports the same reply without publishing.
+    /// names them, and `dry_run` reports the same reply without publishing. An add asked to be
+    /// driving takes the same driving outcome as an edit, and a refusal adds nothing.
     fn edit_relation(&mut self, command: &str, params: &Value, limit: usize) -> Result<Value, CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -611,6 +617,11 @@ impl Session {
                 }
                 let new = crate::fresh_id()?;
                 rows.push(picked(project, new, super::wire::object(params["relation"].clone()).map_err(invalid)?)?);
+                if params.get("driving").and_then(Value::as_bool) == Some(true) {
+                    // The current value is kept, so nothing moves; an implied row stays a reference.
+                    let index = rows.len() - 1;
+                    super::driving::drive(project, &mut rows, index, Some(true), None)?;
+                }
                 Some(new)
             }
             EDIT => {
@@ -646,9 +657,10 @@ impl Session {
         let moved: Vec<String> = motion.as_ref().map(|m| m.moved.iter().map(|id| format!("footprint-{id}")).collect()).unwrap_or_default();
         let reply = |revision: u64| {
             let mut reply = json!({"revision":revision,"id":response_id});
+            if command != DELETE {
+                reply["driving"] = json!(rows.iter().find(|r| Some(r.id) == response_id).is_some_and(|r| r.driving));
+            }
             if command == EDIT {
-                let driving = rows.iter().find(|r| Some(r.id) == response_id).is_some_and(|r| r.driving);
-                reply["driving"] = json!(driving);
                 reply["moved"] = json!(moved);
             }
             reply
