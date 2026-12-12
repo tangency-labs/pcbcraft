@@ -129,7 +129,8 @@ fn sweep_scale(mode: Mode, run: &super::Run) -> f64 {
 }
 
 impl Curve {
-    /// Paint the sampled curve and return a cursor position in the curve's underlying units.
+    /// Paint the sampled curve. Return the selected axis position in the curve's underlying units
+    /// when the cursor is enabled and the user clicks or drags inside the plot. Otherwise return None.
     fn paint(&self, ui: &mut Ui, height: f32, cursor: Option<f64>) -> Option<f64> {
         let &(first, _) = self.points.first()?;
         let &(last, _) = self.points.last()?;
