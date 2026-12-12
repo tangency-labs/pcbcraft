@@ -361,3 +361,61 @@ fn unavailable_counterparts_reveal_nothing_and_report_their_state() {
     assert_eq!(placement(&h, pcb), pcb_parked);
     h.get_by_label("Pin R2.1 counterpart: unassigned");
 }
+
+/// With Follow selection on, an added pad inspection shows the sheet holding that pad's exact
+/// pin even while the PCB pane keeps another footprint selected whose symbol is on the shown
+/// sheet. The kept edit selection does not hold the pane, and it stays selected.
+#[test]
+fn follow_shows_the_inspected_pin_beside_a_kept_board_selection() {
+    use crate::editor_view::DocumentTarget;
+    use pcbcraft_engine::{PLACE_FOOTPRINT, sheets::CREATE_SHEET};
+
+    let (mut h, sch, pcb) = fixture();
+    let ctx = h.ctx.clone();
+    edit(&mut h, CREATE_SHEET, json!({"name":"Power"}));
+    let power = h.state().session.snapshot().unwrap().sheets().nth(1).unwrap().target;
+    edit(&mut h, PLACE_SYMBOL, json!({"sheet":power.id(),"definition":"resistor","x_nm":0,"y_nm":0}));
+    let (symbol, pin_at) = {
+        let snapshot = h.state().session.snapshot().unwrap();
+        let scoped = snapshot.for_sheet(power).unwrap();
+        let symbol = scoped.symbols().last().unwrap();
+        let terminal = *symbol.terminals().iter().find(|terminal| terminal.number() == "1").unwrap();
+        (symbol.id(), scoped.terminal_position(terminal).unwrap())
+    };
+    edit(
+        &mut h,
+        PLACE_FOOTPRINT,
+        json!({"sheet":power.id(),"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":20_000_000,"y_nm":0}),
+    );
+    let (board, kept, other) = {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        let ids: Vec<_> = board.footprints().map(|footprint| footprint.id.clone()).collect();
+        (board.target, ids[0].clone(), ids[ids.len() - 1].clone())
+    };
+    assert_ne!(kept, other);
+    h.state_mut().set_selection_filters(pcb, &json!({"footprints":true,"pads":true})).unwrap();
+    h.state_mut().activate_editor(&ctx, pcb);
+    {
+        let app = h.state_mut();
+        app.views.select_board(std::collections::BTreeSet::from([kept.clone()]), &app.session, SelectionFollow::Off);
+    }
+    h.run();
+    let root = h.state().session.project().unwrap().sheet_target();
+    assert_eq!(h.state().views.view(sch).and_then(|view| view.target()), Some(DocumentTarget::Sheet(root)), "the pane shows R1's sheet");
+    park(&mut h, sch);
+
+    h.state_mut().preferences.selection_follow = SelectionFollow::Both;
+    let land = Source::Pad(PadTarget { board, pad: pcbcraft_engine::board::Pad::parse(&other, "1").unwrap().on_board(board.board) });
+    h.state_mut().select_inspection(pcb, vec![land], "add").unwrap();
+    h.run();
+    assert_eq!(h.state().views.view(pcb).unwrap().board.selection, std::collections::BTreeSet::from([kept]), "the edit selection is kept");
+    let (_, shown) = h.state().views.pane(sch);
+    assert_eq!(
+        h.state().views.view(shown).and_then(|view| view.target()),
+        Some(DocumentTarget::Sheet(power)),
+        "the pane shows the inspected pin's sheet"
+    );
+    let (center, _) = camera(&h, shown);
+    assert!(near(center, pin_at), "Follow centers the inspected pin at {pin_at:?}, not at {center:?}");
+    assert_eq!(h.state().views.active.id(), pcb);
+}

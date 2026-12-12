@@ -1118,7 +1118,7 @@ impl EditorViews {
                     && let Some(project) = view.snapshot(session)
                     && let Some(target) = view.board.target.and_then(|target| project.board_view(target))
                 {
-                    view.camera.reveal_board(target, &highlight, &pads);
+                    view.camera.reveal_board(target, &highlight, &pads, &view.board.hidden_layers);
                 }
                 false
             }
@@ -1167,6 +1167,8 @@ impl EditorViews {
     /// A sheet change shows that sheet's document in the same pane and reveals there on its next
     /// paint, once the pane has supplied geometry; the matching sheet then settles in place.
     /// Exact pins of an inspected pad match the same way: by their placed terminal on a sheet.
+    /// When the inspection resolves pins, they alone keep or choose the sheet, so an edit
+    /// selection kept beside an added inspection does not hold the pane on its own sheet.
     fn reveal_schematic(&mut self, id: ViewId, session: &Session, policy: SelectionFollow) -> bool {
         let Some((may_change_sheet, all)) = self.schematic_probe(id, session) else {
             return false;
@@ -1192,7 +1194,8 @@ impl EditorViews {
         });
         let mut matches = all.clone();
         matches.retain(&current);
-        if !matches.is_empty() || !on_sheet.is_empty() {
+        let keep = if pins.is_empty() { !matches.is_empty() } else { !on_sheet.is_empty() };
+        if keep {
             if let Some(view) = self.view_mut(id) {
                 view.camera.reveal_selection(&current, &matches, &on_sheet);
             }
@@ -1201,10 +1204,10 @@ impl EditorViews {
         if !may_change_sheet {
             return false;
         }
-        let sheet = if all.symbols.is_empty() {
-            current.sheets().map(|sheet| sheet.target).find(|sheet| pins.iter().any(|pin| pin.sheet == *sheet))
-        } else {
+        let sheet = if pins.is_empty() {
             current.first_sheet_for_symbols(&all)
+        } else {
+            current.sheets().map(|sheet| sheet.target).find(|sheet| pins.iter().any(|pin| pin.sheet == *sheet))
         };
         let Some(sheet) = sheet else {
             return false;
