@@ -39,7 +39,7 @@ pub enum Mode {
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 /// Authored analysis fields in the Simulation form's units.
 pub struct Setup {
     pub mode: Mode,
@@ -86,6 +86,7 @@ impl Default for Setup {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 /// A logical pin at a particular symbol placement.
 pub struct Pin {
     pub symbol: String,
@@ -93,6 +94,7 @@ pub struct Pin {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 /// A wire and the schematic point chosen for the probe.
 pub struct WirePoint {
     pub id: String,
@@ -117,6 +119,7 @@ pub enum Anchor {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 /// A saved probe and its optional dragged readout position.
 pub struct Probe {
     pub anchor: Anchor,

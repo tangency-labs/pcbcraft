@@ -286,6 +286,10 @@ desktop and headless sessions. Pass the sheet UUID, the current
 and `playback_speed` as needed. Omitted fields use defaults. For example,
 `"configuration": {"playback_speed": 2.0}` stores double-speed playback with
 the default analysis and no probes. An empty configuration clears the saved setup.
+To change one field while keeping the others, read the sheet's entry from
+`project.inspect` at `project.simulation_setups[<sheet UUID>]`, edit the returned
+configuration, and send it back with the revision from that inspection. Sheets
+with default settings have no entry.
 
 `parameter.set` sets, renames or removes (`value: null`) a project or sheet
 parameter, with `scope` `project` or `sheet`; a `rename` keeps the value unless

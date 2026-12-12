@@ -535,7 +535,39 @@ struct ProjectDocument {
 #[serde(deny_unknown_fields)]
 struct SimulationSetupDocument {
     format: String,
+    #[serde(deserialize_with = "unique_simulation_sheets")]
     sheets: crate::simulation_setup::Configurations,
+}
+
+/// Read a bounded sheet map and reject duplicate UUIDs even when their JSON spellings differ.
+fn unique_simulation_sheets<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<crate::simulation_setup::Configurations, D::Error> {
+    struct SheetConfigurations;
+
+    impl<'de> serde::de::Visitor<'de> for SheetConfigurations {
+        type Value = crate::simulation_setup::Configurations;
+
+        /// Describe the JSON shape used by the Simulation document.
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of distinct Simulation sheet UUIDs")
+        }
+
+        /// Test each parsed key before reading the corresponding configuration.
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut configurations = Self::Value::new();
+            while let Some(sheet) = map.next_key::<Uuid>()? {
+                if configurations.contains_key(&sheet) {
+                    return Err(serde::de::Error::custom(format_args!("duplicate Simulation sheet UUID {sheet}")));
+                }
+                if configurations.len() >= crate::sheets::MAX_SHEETS {
+                    return Err(serde::de::Error::custom("too many Simulation sheet configurations"));
+                }
+                configurations.insert(sheet, map.next_value()?);
+            }
+            Ok(configurations)
+        }
+    }
+
+    deserializer.deserialize_map(SheetConfigurations)
 }
 
 impl Versioned for SimulationSetupDocument {
@@ -917,7 +949,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             let doc: SimulationSetupDocument = parse_versioned(documents, SIMULATION_SETUP_PATH)?;
             let bytes = std::str::from_utf8(&documents[SIMULATION_SETUP_PATH]).map_err(|error| format!("{SIMULATION_SETUP_PATH}: {error}"))?;
             super::reject_duplicate_json_keys(bytes).map_err(|error| format!("{SIMULATION_SETUP_PATH}: {error}"))?;
-            if doc.format != SIMULATION_SETUP_FORMAT || doc.sheets.is_empty() || doc.sheets.len() > crate::sheets::MAX_SHEETS {
+            if doc.format != SIMULATION_SETUP_FORMAT || doc.sheets.is_empty() {
                 return Err(format!("{SIMULATION_SETUP_PATH}: invalid simulation setup document."));
             }
             doc.sheets

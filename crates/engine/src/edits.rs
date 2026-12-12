@@ -109,6 +109,34 @@ mod tests {
         assert!(persistence::encode(session.snapshot().unwrap()).unwrap_err().contains("Simulation setups"));
     }
 
+    /// A client can change playback from inspection without resetting analysis or probes.
+    #[test]
+    fn simulation_setup_inspection_supports_read_modify_write() {
+        use crate::simulation_setup::SET_SETUP;
+
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        session.apply(crate::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":session.revision()})).unwrap();
+        let snapshot = session.snapshot().unwrap();
+        let first = snapshot.sheet_target().id().to_string();
+        let second = snapshot.sheets().nth(1).unwrap().target.id().to_string();
+        let before = json!({"setup":{"stop_ms":50}, "probes":[{"anchor":{"Point":{"x_nm":0,"y_nm":0}},"reading":{"Expression":"V(out)"}}]});
+        session.apply(SET_SETUP, &json!({"sheet":second, "expected_revision":session.revision(), "configuration":before})).unwrap();
+
+        let mut reader = Session::with_scope(crate::SessionScope::ReadOnly);
+        reader.open_snapshot(session.snapshot().unwrap());
+        let state = reader.execute("project.inspect", &json!({})).unwrap();
+        let setups = &state["project"]["simulation_setups"];
+        assert!(setups.get(&first).is_none());
+        let mut configuration = setups[&second].clone();
+        assert_eq!(configuration["setup"]["stop_ms"], 50.0);
+        assert_eq!(configuration["probes"], before["probes"]);
+        configuration["playback_speed"] = json!(2.0);
+        let revision = session.inspect()["revision"].clone();
+        session.apply(SET_SETUP, &json!({"sheet":second, "expected_revision":revision, "configuration":configuration})).unwrap();
+        assert_eq!(session.inspect()["project"]["simulation_setups"][&second], configuration);
+    }
+
     /// Committed edits, undo and opens are reported in order with the revision they produced;
     /// refused commands, no-ops and queries are not, and detaching stops the reports.
     #[test]

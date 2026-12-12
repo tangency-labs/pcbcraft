@@ -608,6 +608,7 @@ impl PcbApp {
         Ok(())
     }
 
+    /// Restore the sheet's saved setup before starting analysis for the requested view.
     fn begin_circuit_flow(&mut self, ctx: &egui::Context, id: ViewId) {
         let Some(view) = self.views.view_mut(id) else { return };
         let Some(project) = view.snapshot(&self.session) else { return };
@@ -672,6 +673,8 @@ impl PcbApp {
         }
     }
 
+    /// Draw the controls and publish settled edits through the session. Return `Rect::NOTHING`
+    /// when the active view has no project snapshot or Simulation flow.
     pub(super) fn simulation_controls(&mut self, ui: &mut Ui, area: Rect) -> Rect {
         let view = &mut self.views.active;
         let snapshot = view.snapshot(&self.session);
