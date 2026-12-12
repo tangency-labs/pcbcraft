@@ -2024,6 +2024,8 @@ impl Command {
     /// `pcb.tune_track_length` takes either `add_length_nm` alone or `target_length_nm` with
     /// `target` (and optional `from`/`to`).
     /// `pcb.estimate_impedance` takes either `track` alone or `side` with `width_nm`.
+    /// `pcb.calculate_impedance` takes either a `cross_section` without the stackup inputs, or
+    /// `signal_layer`, `reference_layers` and `topology` without a `cross_section`.
     fn parameter_schema(&self, omit: Option<&str>) -> Value {
         let included = || self.params.iter().filter(|p| Some(p.name) != omit);
         let mut params: Map<String, Value> = included()
@@ -2062,6 +2064,11 @@ impl Command {
                 {"required":["track"],"properties":{"side":false,"width_nm":false}},
                 {"required":["side","width_nm"],"properties":{"track":false}}
             ]);
+        }
+        if self.id == board::impedance::CALCULATE_IMPEDANCE {
+            // A confirmed cross-section alone, or the stack inputs to resolve one; the handler refuses
+            // a mix, naming the stack input given with the cross-section.
+            schema["oneOf"] = board::impedance::request_forms();
         }
         if self.id == board::zones::ADD_ZONE {
             schema["oneOf"] = board::zones::add_layer_selector();

@@ -540,6 +540,36 @@ fn impedance_catalog_validates_topology_mode_reference_bounds_and_targets() {
     // A cross_section replaces the stack inputs, which are then optional at the catalog.
     let section_only = json!({"mode": "forward", "width_nm": 1, "cross_section": {"topology": "symmetric_stripline"}});
     assert!(crate::check_params(command, &section_only).is_ok());
+
+    // The published schema states the two exclusive forms the handler enforces, as does the snapshot.
+    let published = command.to_json();
+    let forms = &published["params"]["oneOf"];
+    assert_eq!(forms, &request_forms());
+    let snapshot: Value = serde_json::from_str(include_str!("../../../../../docs/schemas/command-contracts.json")).unwrap();
+    assert_eq!(&snapshot["commands"][CALCULATE_IMPEDANCE]["params"]["oneOf"], forms);
+    assert_eq!(forms[0]["required"], json!(["cross_section"]));
+    assert_eq!(forms[0]["properties"].as_object().unwrap().len(), STACK_INPUTS.len());
+    assert!(STACK_INPUTS.iter().all(|name| forms[0]["properties"][name] == json!(false)));
+    assert_eq!(forms[1], json!({"required": ["signal_layer", "reference_layers", "topology"], "properties": {"cross_section": false}}));
+    let matching_forms = |call: &Value| {
+        let call = call.as_object().unwrap();
+        let fits = |form: &Value| {
+            form["required"].as_array().unwrap().iter().all(|name| call.contains_key(name.as_str().unwrap()))
+                && form["properties"].as_object().unwrap().keys().all(|excluded| !call.contains_key(excluded))
+        };
+        forms.as_array().unwrap().iter().filter(|form| fits(form)).count()
+    };
+    assert_eq!(matching_forms(&params), 1);
+    assert_eq!(matching_forms(&section_only), 1);
+    assert_eq!(matching_forms(&json!({"mode": "forward", "width_nm": 1})), 0);
+    for name in STACK_INPUTS {
+        let mut mixed = section_only.clone();
+        mixed[name] = json!(true);
+        assert_eq!(matching_forms(&mixed), 0, "{name}");
+    }
+    let mut both = params.clone();
+    both["cross_section"] = section_only["cross_section"].clone();
+    assert_eq!(matching_forms(&both), 0);
     for (field, value) in [
         ("signal_layer", json!(Uuid::nil())),
         ("topology", json!("unknown")),
@@ -973,7 +1003,12 @@ fn cover_height_and_dk_report_their_source_and_missing_values_are_named() {
     assert_eq!(cover_of(&calculate_impedance(Some(setup), &back, &StubRangeSolver).unwrap()), coated(25_000, mask, 3_500_000, mask));
 
     let height_override = ImpedanceRequest { cover_height_nm: Some(15_000), ..front.clone() };
-    assert_eq!(cover_of(&calculate_impedance(Some(setup), &height_override, &StubRangeSolver).unwrap()), coated(15_000, request, 3_800_000, mask));
+    let overridden = calculate_impedance(Some(setup), &height_override, &StubRangeSolver).unwrap();
+    assert_eq!(cover_of(&overridden), coated(15_000, request, 3_800_000, mask));
+    let mixed_sources = CoverInputs { height_nm: Some(15_000), height_source: Some(request), dk_millionths: Some(3_800_000), dk_source: Some(mask) };
+    assert_eq!(overridden.inputs.as_ref().unwrap().cover.as_ref(), Some(&mixed_sources));
+    let bare = calculate_impedance(Some(setup), &ImpedanceRequest { uncoated: true, ..front.clone() }, &StubRangeSolver).unwrap();
+    assert_eq!(bare.inputs.as_ref().unwrap().cover, None);
     let both = ImpedanceRequest { cover_height_nm: Some(15_000), cover_dk_millionths: Some(3_300_000), ..front.clone() };
     assert_eq!(cover_of(&calculate_impedance(Some(setup), &both, &StubRangeSolver).unwrap()), coated(15_000, request, 3_300_000, request));
     let uncoated = ImpedanceRequest { uncoated: true, ..front.clone() };
@@ -996,8 +1031,25 @@ fn cover_height_and_dk_report_their_source_and_missing_values_are_named() {
     let kinds: Vec<_> = missing.unresolved.iter().map(|entry| entry.kind).collect();
     assert_eq!(kinds, [UnresolvedReason::MissingCoverHeight, UnresolvedReason::MissingCoverDk]);
     assert!(missing.unresolved.iter().all(|entry| entry.stratum_id == Some(layers[0])));
+    assert_eq!(missing.inputs.as_ref().unwrap().cover, None);
+    // A known cover value keeps its source on an unresolved result; the cross-section stays absent.
     let half = calculate_impedance(Some(unmasked), &ImpedanceRequest { cover_height_nm: Some(15_000), ..front.clone() }, &solver).unwrap();
+    assert_eq!(half.status, CalculationStatus::Unresolved);
     assert_eq!(half.unresolved.iter().map(|entry| entry.kind).collect::<Vec<_>>(), [UnresolvedReason::MissingCoverDk]);
+    assert!(half.cross_section.is_none());
+    let half_cover = CoverInputs { height_nm: Some(15_000), height_source: Some(request), dk_millionths: None, dk_source: None };
+    assert_eq!(half.inputs.as_ref().unwrap().cover.as_ref(), Some(&half_cover));
+    let half_json = serde_json::to_value(&half).unwrap();
+    assert_eq!(half_json["inputs"]["cover"], json!({"height_nm": 15_000, "height_source": "request"}));
+    let dk_only = calculate_impedance(Some(unmasked), &ImpedanceRequest { cover_dk_millionths: Some(3_300_000), ..front.clone() }, &solver).unwrap();
+    assert_eq!(dk_only.unresolved.iter().map(|entry| entry.kind).collect::<Vec<_>>(), [UnresolvedReason::MissingCoverHeight]);
+    assert!(dk_only.cross_section.is_none());
+    let dk_cover = CoverInputs { height_nm: None, height_source: None, dk_millionths: Some(3_300_000), dk_source: Some(request) };
+    assert_eq!(dk_only.inputs.as_ref().unwrap().cover.as_ref(), Some(&dk_cover));
+    // With no board setup, the request's own cover values are still reported.
+    let no_setup = calculate_impedance(None, &ImpedanceRequest { cover_height_nm: Some(15_000), ..front.clone() }, &solver).unwrap();
+    assert_eq!(no_setup.status, CalculationStatus::Unresolved);
+    assert_eq!(no_setup.inputs.as_ref().unwrap().cover.as_ref(), Some(&half_cover));
     assert!(solver.0.borrow().is_empty());
     let given = ImpedanceRequest { cover_height_nm: Some(15_000), cover_dk_millionths: Some(3_300_000), ..front.clone() };
     assert_eq!(cover_of(&calculate_impedance(Some(unmasked), &given, &solver).unwrap()), coated(15_000, request, 3_300_000, request));
@@ -1166,4 +1218,44 @@ fn result_states_are_distinct_and_unsupported_structures_never_reach_the_solver(
     let base = calculate_cross_section(&section, &trial, &UnimplementedModelSolver).unwrap();
     assert_eq!((base.status, base.z0_ohm, base.method.name.as_str()), (CalculationStatus::Unsupported, None, UNREGISTERED_METHOD));
     assert!(base.method.supported_structures.is_empty());
+}
+
+/// Compare `x * denominator` with `numerator` exactly, for a positive finite `x`.
+fn exact_scaled_cmp(x: f64, denominator: u128, numerator: u128) -> std::cmp::Ordering {
+    assert!(x.is_finite() && x > 0.0, "{x}");
+    let bits = x.to_bits();
+    let (exponent, fraction) = (((bits >> 52) & 0x7ff) as i32, u128::from(bits & ((1 << 52) - 1)));
+    let (mantissa, power) = if exponent == 0 { (fraction, -1074) } else { (fraction | 1 << 52, exponent - 1075) };
+    if power >= 0 { ((mantissa << power) * denominator).cmp(&numerator) } else { (mantissa * denominator).cmp(&(numerator << -power)) }
+}
+
+/// The interval from a method's error bound always contains the exact interval, so a bound that
+/// touches a band edge is too close to call; a zero bound is the exact point.
+#[test]
+fn error_limit_interval_is_rounded_outward_and_exact_at_zero_error() {
+    let limits = |ppm| ErrorLimits { max_relative_error_ppm: ppm, reference: "test".to_owned() };
+    // 123 ohm at 2.5%: the exact lower bound 123 / 1.025 is 120 ohm, the band's upper edge.
+    let touching = limits(25_000).interval(123.).unwrap();
+    let (lower, upper) = touching.endpoints();
+    assert!(lower <= 120. && upper >= 123. / 0.975, "{lower} {upper}");
+    assert_eq!(compare_to_band(touching, ImpedanceInterval::new(100., 120.).unwrap()), BandDecision::TooCloseToCall);
+    assert_eq!(limits(0).interval(123.).unwrap().endpoints(), (123., 123.));
+    assert_eq!(limits(0).interval(50.0_f64.next_up()).unwrap().endpoints(), (50.0_f64.next_up(), 50.0_f64.next_up()));
+    assert_eq!(limits(1_000_000).interval(123.), None);
+    assert_eq!(limits(25_000).interval(0.), None);
+    assert_eq!(limits(25_000).interval(f64::NAN), None);
+
+    for ohms in 1..=200_u32 {
+        for ppm in [1, 7, 333, 25_000, 50_000, 123_457, 500_000, 999_999] {
+            let (lower, upper) = limits(ppm).interval(f64::from(ohms)).unwrap().endpoints();
+            let numerator = u128::from(ohms) * 1_000_000;
+            // lower <= ohms / (1 + r) and upper >= ohms / (1 - r), exactly.
+            assert!(exact_scaled_cmp(lower, u128::from(1_000_000 + ppm), numerator).is_le(), "{ohms} {ppm} {lower}");
+            assert!(exact_scaled_cmp(upper, u128::from(1_000_000 - ppm), numerator).is_ge(), "{ohms} {ppm} {upper}");
+            // Outward rounding widens each endpoint by only a few units in the last place.
+            let r = f64::from(ppm) / 1_000_000.;
+            let (near_lower, near_upper) = (f64::from(ohms) / (1. + r), f64::from(ohms) / (1. - r));
+            assert!((lower - near_lower).abs() <= near_lower * 1e-14 && (upper - near_upper).abs() <= near_upper * 1e-14, "{ohms} {ppm}");
+        }
+    }
 }

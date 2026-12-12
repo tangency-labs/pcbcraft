@@ -107,8 +107,11 @@
   and `gap_nm` must be positive integer nanometers within the board coordinate range; `forward` requires
   `width_nm` (plus `gap_nm` for differential topologies), `inverse_width` requires `target_z0_milliohm` for
   single-ended topologies or `gap_nm` and `target_zdiff_milliohm` for differential topologies, and
-  `inverse_gap` requires a differential topology with `width_nm` and `target_zdiff_milliohm`. Missing or
-  ambiguous inputs return `unresolved`, with no number.
+  `inverse_gap` requires a differential topology with `width_nm` and `target_zdiff_milliohm`. A missing
+  or invalid request parameter, such as `width_nm` in `forward` mode or an inverse target, is refused
+  with an invalid-parameters error naming it. Missing or ambiguous stackup, material or cover inputs
+  return `unresolved`, with each one named and no number. A request gives either `cross_section` or
+  `signal_layer`, `reference_layers` and `topology`, never both; the published schema states the two forms.
   Surface microstrip requires an outer signal layer; stripline references must bracket the signal.
   Each reference must be separated from the signal by exactly one dielectric gap and no copper.
   Stripline provenance identifies each reference and gap by physical side, with separate heights;
@@ -122,7 +125,8 @@
   inputs, and a missing or invalid field is refused by name. Over a surface signal the cover height
   and Dk come from `cover_height_nm` and `cover_dk_millionths` when given (source `request`),
   otherwise from that side's solder mask recorded in the [stackup](../pcb/board-materials.md)
-  (source `stackup_mask_965`); an unrecorded mask is `unresolved`, never zero. Set `uncoated` to
+  (source `stackup_mask_965`); an unrecorded mask is `unresolved`, never zero. A cover value that is
+  known keeps its value and source in `inputs.cover` even while the other is missing. Set `uncoated` to
   declare a bare surface. Each result has one `status`: `calculated` (a built-in estimate),
   `qualified` (field-solved for this cross-section), `external` (an imported value), `unresolved` or
   `unsupported`; only the first three carry a number. Its `method` block lists the method's name,

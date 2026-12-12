@@ -227,6 +227,32 @@ pub struct Cover {
     pub dk_source: CoverSource,
 }
 
+/// The cover values known over a coated surface signal, each with its source. Stackup provenance
+/// keeps them even while the other value is missing and the result is `unresolved`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverInputs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_nm: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_source: Option<CoverSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dk_millionths: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dk_source: Option<CoverSource>,
+}
+
+impl CoverInputs {
+    /// The known values of a height and a Dk, each with its source.
+    fn known(height: Option<(i64, CoverSource)>, dk: Option<(u32, CoverSource)>) -> Self {
+        Self {
+            height_nm: height.map(|(value, _)| value),
+            height_source: height.map(|(_, source)| source),
+            dk_millionths: dk.map(|(value, _)| value),
+            dk_source: dk.map(|(_, source)| source),
+        }
+    }
+}
+
 /// The cover assumption of a surface cross-section: declared uncoated, or coated with a stated cover.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -339,12 +365,25 @@ pub struct ErrorLimits {
 impl ErrorLimits {
     /// The interval `[z / (1 + r), z / (1 - r)]` that holds the reference value when the method's
     /// relative error against it is at most `r`; `None` for a bound of 100% or more or a bad `z`.
+    ///
+    /// A zero bound gives the exact point `[z, z]`. A nonzero bound is rounded outward, so the
+    /// floating-point interval always contains the exact one: the denominators `1e6 ± ppm` are exact
+    /// integers, each endpoint takes two roundings (`z * 1e6` and the division, a relative error
+    /// below 2.000001 × 2^-53), and each endpoint is then moved three representable values outward
+    /// (at least 3 × 2^-53 relative).
     pub fn interval(&self, ohms: f64) -> Option<ImpedanceInterval> {
-        let r = f64::from(self.max_relative_error_ppm) / 1_000_000.;
-        if r >= 1. {
+        const SCALE: f64 = 1_000_000.;
+        let ppm = self.max_relative_error_ppm;
+        if f64::from(ppm) >= SCALE {
             return None;
         }
-        ImpedanceInterval::new(ohms / (1. + r), ohms / (1. - r))
+        if ppm == 0 {
+            return ImpedanceInterval::new(ohms, ohms);
+        }
+        let scaled = ohms * SCALE;
+        let lower = (scaled / (SCALE + f64::from(ppm))).next_down().next_down().next_down();
+        let upper = (scaled / (SCALE - f64::from(ppm))).next_up().next_up().next_up();
+        ImpedanceInterval::new(lower, upper)
     }
 }
 
@@ -417,6 +456,10 @@ pub struct ProvenanceInputs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dk_millionths: Option<u32>,
     pub selector: DielectricSelector,
+    /// The cover values known over a coated surface signal and their sources, also when the other
+    /// value is missing; absent for buried topologies and declared-uncoated surfaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<CoverInputs>,
 }
 
 /// Classification of a missing, unspecified or ambiguous stack input.
@@ -725,6 +768,23 @@ pub(crate) fn cross_section_schema() -> Value {
         "required":["topology","signal_copper_thickness_nm","dk_millionths","reference_spans"],
         "additionalProperties":false
     })
+}
+
+/// Stack inputs the command resolves a cross-section from; required (the first three) without a
+/// `cross_section`, refused with one.
+pub(crate) const STACK_INPUTS: [&str; 7] =
+    ["signal_layer", "reference_layers", "topology", "selector", "cover_height_nm", "cover_dk_millionths", "uncoated"];
+
+/// The command's two exclusive request forms, published as the parameter schema's top-level
+/// `oneOf`: a `cross_section` without any stack input, or the signal layer, reference layers and
+/// topology without a `cross_section`. The handler enforces the same rule for unvalidated callers.
+pub(crate) fn request_forms() -> Value {
+    let excluded: serde_json::Map<String, Value> = STACK_INPUTS.iter().map(|name| ((*name).to_owned(), Value::Bool(false))).collect();
+    let required = &STACK_INPUTS[..3];
+    json!([
+        {"required":["cross_section"],"properties":excluded},
+        {"required":required,"properties":{"cross_section":false}}
+    ])
 }
 
 /// Catalog check of the command's `cross_section` parameter: an object. The command decodes and
@@ -1190,17 +1250,30 @@ fn evaluate(
     }
 }
 
+/// The cover values a request gives for a coated surface topology, with source `request`; `None`
+/// for a buried topology, a declared-uncoated surface or a request that gives neither value.
+fn requested_cover(request: &ImpedanceRequest) -> Option<CoverInputs> {
+    let given = request.cover_height_nm.is_some() || request.cover_dk_millionths.is_some();
+    (request.topology.is_surface() && !request.uncoated && given).then(|| {
+        CoverInputs::known(
+            request.cover_height_nm.map(|height| (height, CoverSource::Request)),
+            request.cover_dk_millionths.map(|dk| (dk, CoverSource::Request)),
+        )
+    })
+}
+
 /// Resolve the cover over a surface signal from the request, else from the stackup's solder mask
-/// on that surface through [`LAMINATE_TO_COVER_RULE`]; name each missing value.
-fn resolve_cover(setup: &BoardSetup, request: &ImpedanceRequest, unresolved: &mut Vec<UnresolvedInput>) -> Option<CoverState> {
+/// on that surface through [`LAMINATE_TO_COVER_RULE`]; name each missing value. Also return the
+/// values that are known, with their sources, for the result's provenance even when one is missing.
+fn resolve_cover(setup: &BoardSetup, request: &ImpedanceRequest, unresolved: &mut Vec<UnresolvedInput>) -> (Option<CoverState>, Option<CoverInputs>) {
     if request.uncoated {
-        return Some(CoverState::Uncoated);
+        return (Some(CoverState::Uncoated), None);
     }
     let side = match copper_stratum_index(setup, request.signal_layer) {
         Some(0) => Side::Front,
         Some(index) if index + 1 == setup.stackup().strata.len() => Side::Back,
-        // An inner or unknown signal layer is already reported as unresolved.
-        _ => return None,
+        // An inner or unknown signal layer is already reported as unresolved; no mask applies.
+        _ => return (None, requested_cover(request)),
     };
     let side_name = if side == Side::Front { "front" } else { "back" };
     let mask = setup.solder_mask(side);
@@ -1232,8 +1305,11 @@ fn resolve_cover(setup: &BoardSetup, request: &ImpedanceRequest, unresolved: &mu
             ),
         });
     }
-    let ((height_nm, height_source), (dk_millionths, dk_source)) = (height?, dk?);
-    Some(CoverState::Coated(Cover { height_nm, height_source, dk_millionths, dk_source }))
+    let known = CoverInputs::known(height, dk);
+    let cover = height.zip(dk).map(|((height_nm, height_source), (dk_millionths, dk_source))| {
+        CoverState::Coated(Cover { height_nm, height_source, dk_millionths, dk_source })
+    });
+    (cover, (height.is_some() || dk.is_some()).then_some(known))
 }
 
 /// Resolve a [`CrossSection`] from the board stackup once and evaluate the request's trial on it.
@@ -1262,6 +1338,7 @@ pub fn calculate_impedance(
             dielectric_gaps: Vec::new(),
             dk_millionths: None,
             selector: request.selector.clone(),
+            cover: requested_cover(request),
         };
         unresolved.push(UnresolvedInput {
             kind: UnresolvedReason::MissingBoardSetup,
@@ -1331,7 +1408,7 @@ pub fn calculate_impedance(
     }
 
     let effective_dk = if unresolved.is_empty() { resolved_dk } else { None };
-    let cover = if request.topology.is_surface() { resolve_cover(setup, request, &mut unresolved) } else { None };
+    let (cover, cover_inputs) = if request.topology.is_surface() { resolve_cover(setup, request, &mut unresolved) } else { (None, None) };
     let provenance = ProvenanceInputs {
         signal_layer: request.signal_layer,
         signal_copper_thickness_nm,
@@ -1341,6 +1418,7 @@ pub fn calculate_impedance(
         dielectric_gaps,
         dk_millionths: effective_dk,
         selector: request.selector.clone(),
+        cover: cover_inputs,
     };
 
     let reference_spans: Option<Vec<_>> =
@@ -1432,16 +1510,16 @@ impl Session {
             target_zdiff_milliohm: parsed.target_zdiff_milliohm,
         };
         let result = if let Some(section) = parsed.cross_section {
-            let stack_inputs = [
-                ("signal_layer", parsed.signal_layer.is_some()),
-                ("reference_layers", parsed.reference_layers.is_some()),
-                ("topology", parsed.topology.is_some()),
-                ("selector", parsed.selector.is_some()),
-                ("cover_height_nm", parsed.cover_height_nm.is_some()),
-                ("cover_dk_millionths", parsed.cover_dk_millionths.is_some()),
-                ("uncoated", parsed.uncoated.is_some()),
+            let given = [
+                parsed.signal_layer.is_some(),
+                parsed.reference_layers.is_some(),
+                parsed.topology.is_some(),
+                parsed.selector.is_some(),
+                parsed.cover_height_nm.is_some(),
+                parsed.cover_dk_millionths.is_some(),
+                parsed.uncoated.is_some(),
             ];
-            if let Some((name, _)) = stack_inputs.iter().find(|(_, given)| *given) {
+            if let Some((name, _)) = STACK_INPUTS.iter().zip(given).find(|(_, given)| *given) {
                 return Err(CommandError::InvalidParams(format!(
                     "{name} cannot be combined with cross_section, which already fixes the stack inputs"
                 )));

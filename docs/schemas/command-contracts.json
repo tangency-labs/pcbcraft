@@ -9772,6 +9772,32 @@
     "pcb.calculate_impedance": {
       "params": {
         "additionalProperties": false,
+        "oneOf": [
+          {
+            "properties": {
+              "cover_dk_millionths": false,
+              "cover_height_nm": false,
+              "reference_layers": false,
+              "selector": false,
+              "signal_layer": false,
+              "topology": false,
+              "uncoated": false
+            },
+            "required": [
+              "cross_section"
+            ]
+          },
+          {
+            "properties": {
+              "cross_section": false
+            },
+            "required": [
+              "signal_layer",
+              "reference_layers",
+              "topology"
+            ]
+          }
+        ],
         "properties": {
           "board": {
             "format": "uuid",
