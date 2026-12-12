@@ -185,6 +185,10 @@ struct Part<'a> {
 pub(crate) struct Grid {
     pub(crate) header: Vec<String>,
     pub(crate) rows: Vec<Vec<String>>,
+    /// Column range holding custom component fields (candidates for numeric subtotals and totals).
+    pub(crate) custom_columns: std::ops::Range<usize>,
+    /// Index of the `DNP` column when present (per-part BOM only).
+    pub(crate) dnp_column: Option<usize>,
 }
 
 impl Grid {
@@ -323,8 +327,19 @@ impl<'a> Tables<'a> {
             .chain(self.custom.values().map(String::as_str))
     }
 
+    /// Column range of the custom field columns within [`Self::bom`] and [`Self::grouped`].
+    fn custom_columns(&self) -> std::ops::Range<usize> {
+        let start = 1 + 4 + NAMED.len() + usize::from(self.tolerance) + usize::from(self.required);
+        start..start + self.custom.len()
+    }
+
     fn bom(&self, parts: &[Part]) -> Grid {
-        let header = std::iter::once("Reference").chain(self.columns()).chain(["DNP", "Component ID", "Quantity"]).map(str::to_owned).collect();
+        let header: Vec<String> =
+            std::iter::once("Reference").chain(self.columns()).chain(["DNP", "Component ID", "Quantity"]).map(str::to_owned).collect();
+        let custom_columns = self.custom_columns();
+        let dnp_column = Some(custom_columns.end);
+        debug_assert_eq!(header.get(custom_columns.end).map(String::as_str), Some("DNP"));
+        debug_assert_eq!(header.last().map(String::as_str), Some("Quantity"));
         let rows = parts
             .iter()
             .map(|Part { part, cells }| {
@@ -332,7 +347,7 @@ impl<'a> Tables<'a> {
                 std::iter::once(part.reference().to_owned()).chain(cells.iter().cloned()).chain([dnp.to_owned(), part.id(), "1".to_owned()]).collect()
             })
             .collect();
-        Grid { header, rows }
+        Grid { header, rows, custom_columns, dnp_column }
     }
 
     /// Populated parts with equal cells share a row; references keep their natural order.
@@ -348,14 +363,16 @@ impl<'a> Tables<'a> {
                 }
             }
         }
-        let header = std::iter::once("References").chain(self.columns()).chain(["Quantity"]).map(str::to_owned).collect();
+        let header: Vec<String> = std::iter::once("References").chain(self.columns()).chain(["Quantity"]).map(str::to_owned).collect();
+        let custom_columns = self.custom_columns();
+        debug_assert_eq!(header.last().map(String::as_str), Some("Quantity"));
         let rows = groups
             .iter()
             .map(|(cells, references)| {
                 std::iter::once(references.join(",")).chain(cells.iter().cloned()).chain([references.len().to_string()]).collect()
             })
             .collect();
-        Grid { header, rows }
+        Grid { header, rows, custom_columns, dnp_column: None }
     }
 
     /// Placed, populated parts measured from the origin in millimeters, X right and Y up: the

@@ -1,9 +1,11 @@
-//! The BOM table from Analyze > Reports in both design workspaces. It shows the engine's
-//! `project.bom` rows from the schematic, so no board is needed: per part or grouped, for Base
-//! or one assembly variant, sortable like the component fields table. It saves the same table
-//! as a CSV, TSV, XLSX or HTML file, and, when a board exists, the BOM and placement ZIP, whose
-//! placement file can apply one of the board's adopted assembly profiles. Every file is captured
-//! from one engine snapshot and saved through the board output export slot.
+//! The live BOM view from Analyze > Reports in both design workspaces. It reads `project.bom`
+//! from the schematic on every frame, so no board is needed and schematic edits appear at once:
+//! per part or grouped, grouped by designator-prefix category with counts and numeric field
+//! subtotals and totals (or flat), for Base or one assembly variant, sortable like the component
+//! fields table. It saves the same table as a CSV, TSV, XLSX or HTML file, and, when a board
+//! exists, the BOM and placement ZIP, whose placement file can apply one of the board's adopted
+//! assembly profiles. Every file is captured from one engine snapshot and saved through the board
+//! output export slot.
 use crate::{Dialog, PcbApp, board_outputs, editor_view::Workspace};
 use pcbcraft_chrome::{
     controls,
@@ -13,9 +15,16 @@ use pcbcraft_chrome::{
 };
 use pcbcraft_engine::{
     BOM, Project,
-    board::{assembly::archive_name, view::BoardTarget},
+    board::{
+        assembly::{
+            archive_name,
+            bom::{BomCategory, BomView, FieldTotal},
+        },
+        view::BoardTarget,
+    },
 };
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The tool's description, which is also its accessible name.
 pub(super) const BOM_DESCRIPTION: &str = "Show the bill of materials and export it";
@@ -24,7 +33,7 @@ pub(super) const BOM_DESCRIPTION: &str = "Show the bill of materials and export 
 const FORMATS: [(&str, &str); 4] = [("csv", "CSV"), ("tsv", "TSV"), ("xlsx", "Excel (XLSX)"), ("html", "HTML")];
 
 /// Table state owned by the open dialog and kept for the session when it closes. The build, row
-/// mode, format, profile and sort never touch the project.
+/// mode, category grouping, collapsed sections, format, profile and sort never touch the project.
 #[derive(Clone, Debug)]
 pub(super) struct Table {
     /// Base (empty) or a variant ID.
@@ -33,13 +42,25 @@ pub(super) struct Table {
     profile: String,
     /// `parts` or `grouped`.
     rows: String,
+    /// `categories` (grouped by designator prefix) or `flat`.
+    view: String,
+    /// Collapsed category keys when `view == "categories"`.
+    collapsed: BTreeSet<String>,
     format: String,
     sort: ColumnSort,
 }
 
 impl Default for Table {
     fn default() -> Self {
-        Self { build: String::new(), profile: String::new(), rows: "parts".into(), format: "csv".into(), sort: ColumnSort::default() }
+        Self {
+            build: String::new(),
+            profile: String::new(),
+            rows: "parts".into(),
+            view: "categories".into(),
+            collapsed: BTreeSet::new(),
+            format: "csv".into(),
+            sort: ColumnSort::default(),
+        }
     }
 }
 
@@ -102,37 +123,41 @@ impl PcbApp {
         if !profiles.iter().any(|(id, _)| *id == table.profile) {
             table.profile.clear();
         }
-        let reply = self.session.execute(BOM, &table.params());
-        let (headers, mut rows): (Vec<String>, Vec<Vec<String>>) = match &reply {
-            Ok(reply) => (strings(&reply["columns"]), reply["rows"].as_array().map_or_else(Vec::new, |rows| rows.iter().map(strings).collect())),
-            Err(_) => (Vec::new(), Vec::new()),
+        let reply = self.session.bom_view(&table.params());
+        let (headers, entries, toggle_keys) = match &reply {
+            Ok(view) => {
+                let (entries, toggle_keys) = build_entries(view, &table);
+                (view.columns.clone(), entries, toggle_keys)
+            }
+            Err(_) => (Vec::new(), Vec::new(), Vec::new()),
         };
-        table.sort.apply(&mut rows, |cells, column| cells.get(column).map_or("", String::as_str));
-        let entries: Vec<TableEntry> = rows
-            .iter()
-            .enumerate()
-            .map(|(index, cells)| TableEntry { key: index.to_string(), cells: cells.clone(), selected: false, branch: None, nested: false })
-            .collect();
-        let quantity: usize = rows.iter().filter_map(|cells| cells.last()?.parse::<usize>().ok()).sum();
         let header_refs: Vec<&str> = headers.iter().map(String::as_str).collect();
         let build_options: Vec<(&str, String)> = builds.iter().map(|(id, name)| (id.as_str(), name.clone())).collect();
         let profile_options: Vec<(&str, String)> = profiles.iter().map(|(id, name)| (id.as_str(), name.clone())).collect();
         let row_options = [("parts", "Per part".to_owned()), ("grouped", "Grouped".to_owned())];
+        let view_options = [("categories", "By prefix".to_owned()), ("flat", "Flat".to_owned())];
         let format_options: Vec<(&str, String)> = FORMATS.iter().map(|(key, label)| (*key, (*label).to_owned())).collect();
         let (idle, board) = (self.bom_save_idle(), self.bom_board().is_some());
         let (mut export, mut assembly, mut close) = (false, false, false);
+        let mut clicked = None;
         let closing = shell::dialog_width(ctx, "bom", "Bill of materials", 1040., |ui| {
             properties::named_choice(ui, "Build", "bom_build", &mut table.build, &build_options, crate::dialog_target!("bom", "build"));
             properties::named_choice(ui, "Rows", "bom_rows", &mut table.rows, &row_options, crate::dialog_target!("bom", "rows"));
+            properties::named_choice(ui, "Categories", "bom_categories", &mut table.view, &view_options, crate::dialog_target!("bom", "categories"));
             match &reply {
-                Ok(_) => {
-                    ui.label(format!("{} rows · {quantity} parts", rows.len()));
+                Ok(view) => {
+                    ui.label(format!("{} rows · {} parts", view.totals.row_count, view.totals.quantity));
                 }
                 Err(error) => {
                     ui.label(shell::error(error.to_string()));
                 }
             }
-            tables::sortable_table(ui, "bom_table", &header_refs, &mut table.sort, &entries, "No parts", 360.);
+            clicked = tables::sortable_table(ui, "bom_table", &header_refs, &mut table.sort, &entries, "No parts", 360.);
+            if let Ok(view) = &reply
+                && !view.totals.fields.is_empty()
+            {
+                ui.label(totals_summary(&view.totals.fields));
+            }
             properties::named_choice(ui, "Format", "bom_format", &mut table.format, &format_options, crate::dialog_target!("bom", "format"));
             if board {
                 properties::named_choice(ui, "Profile", "bom_profile", &mut table.profile, &profile_options, crate::dialog_target!("bom", "profile"));
@@ -143,6 +168,11 @@ impl PcbApp {
             });
             close = controls::named_button(ui, true, "Close", crate::dialog_target!("bom", "close")).clicked();
         });
+        if let Some(Some(category)) = clicked.and_then(|index| toggle_keys.get(index))
+            && !table.collapsed.remove(category)
+        {
+            table.collapsed.insert(category.clone());
+        }
         if export {
             self.message = self.start_bom_file(ctx, &table).err();
         }
@@ -200,7 +230,93 @@ fn profile_choices(project: &Project, board: Option<BoardTarget>) -> Vec<(String
     choices
 }
 
-/// The string items of a JSON array; anything else is empty.
-fn strings(value: &Value) -> Vec<String> {
-    value.as_array().map_or_else(Vec::new, |items| items.iter().map(|item| item.as_str().unwrap_or_default().to_owned()).collect())
+/// Stable key for a category header row, distinct for prefix categories and the catch-all.
+fn category_key(category: &BomCategory) -> String {
+    format!("category:{}:{}", if category.catch_all { "other" } else { "prefix" }, category.category)
+}
+
+/// Label for a category header row: the category name and its row count.
+fn category_label(category: &BomCategory) -> String {
+    let unit = if category.row_count == 1 { "row" } else { "rows" };
+    format!("{} ({} {unit})", category.category, category.row_count)
+}
+
+/// Build the table entries and optional category toggle key per display row.
+fn build_entries(view: &BomView, table: &Table) -> (Vec<TableEntry>, Vec<Option<String>>) {
+    if table.view == "flat" {
+        let mut rows: Vec<(usize, &[String])> = view.rows.iter().enumerate().map(|(index, cells)| (index, cells.as_slice())).collect();
+        table.sort.apply(&mut rows, |(_, cells), column| cells.get(column).map_or("", String::as_str));
+        let entries = rows
+            .into_iter()
+            .map(|(index, cells)| TableEntry { key: format!("row:{index}"), cells: cells.to_vec(), selected: false, branch: None, nested: false })
+            .collect::<Vec<_>>();
+        let toggles = vec![None; entries.len()];
+        return (entries, toggles);
+    }
+
+    let mut entries = Vec::new();
+    let mut toggles = Vec::new();
+    for category in &view.categories {
+        let key = category_key(category);
+        let expanded = !table.collapsed.contains(&key);
+        let mut cells = vec![String::new(); view.columns.len()];
+        if let Some(first) = cells.first_mut() {
+            *first = category_label(category);
+        }
+        for (column, header) in view.columns.iter().enumerate() {
+            if let Some(subtotal) = category.subtotals.get(header) {
+                cells[column] = subtotal.value.clone();
+            }
+        }
+        if cells.len() > 1
+            && let Some(last) = cells.last_mut()
+        {
+            *last = category.quantity.to_string();
+        }
+        entries.push(TableEntry { key: key.clone(), cells, selected: false, branch: Some(expanded), nested: false });
+        toggles.push(Some(key));
+        if expanded {
+            let mut rows: Vec<(usize, &[String])> = category.rows.iter().map(|&index| (index, view.rows[index].as_slice())).collect();
+            table.sort.apply(&mut rows, |(_, cells), column| cells.get(column).map_or("", String::as_str));
+            for (index, cells) in rows {
+                entries.push(TableEntry { key: format!("row:{index}"), cells: cells.to_vec(), selected: false, branch: None, nested: true });
+                toggles.push(None);
+            }
+        }
+    }
+    if !view.rows.is_empty() && !view.totals.fields.is_empty() {
+        let mut cells = vec![String::new(); view.columns.len()];
+        if let Some(first) = cells.first_mut() {
+            *first = "Total".into();
+        }
+        for (column, header) in view.columns.iter().enumerate() {
+            if let Some(total) = view.totals.fields.get(header) {
+                cells[column] = total.value.clone();
+            }
+        }
+        if cells.len() > 1
+            && let Some(last) = cells.last_mut()
+        {
+            *last = view.totals.quantity.to_string();
+        }
+        entries.push(TableEntry { key: "bom:total".into(), cells, selected: false, branch: None, nested: false });
+        toggles.push(None);
+    }
+    (entries, toggles)
+}
+
+/// One-line summary of grand totals for all numeric custom fields, always visible below the table.
+fn totals_summary(fields: &BTreeMap<String, FieldTotal>) -> String {
+    let parts: Vec<String> =
+        fields
+            .iter()
+            .map(|(header, total)| {
+                if total.missing > 0 {
+                    format!("{header}: {} ({} missing)", total.value, total.missing)
+                } else {
+                    format!("{header}: {}", total.value)
+                }
+            })
+            .collect();
+    format!("Totals · {}", parts.join(" · "))
 }
