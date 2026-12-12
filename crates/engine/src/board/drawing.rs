@@ -11,6 +11,8 @@ use uuid::Uuid;
 
 pub mod corners;
 pub use corners::{CornerStyle, EDIT_OUTLINE_CORNERS, OutlineCornerPlan, eligible_corners};
+pub mod dimensions;
+pub use dimensions::SET_OUTLINE_DIMENSION;
 
 /// Add an open or closed graphic on a non-copper layer. Copper uses the conductive track commands.
 pub const ADD_DRAWING: &str = "pcb.add_drawing";
@@ -226,6 +228,17 @@ impl BoardView<'_> {
         self.legacy_outline_drawing().into_iter().collect()
     }
 
+    /// Project one drawing's text against this board's project context for rendering or
+    /// measurement. The returned copy must not replace authored command/persistence data.
+    pub fn resolved_drawing<'b>(self, drawing: &'b Drawing) -> std::borrow::Cow<'b, Drawing> {
+        drawing.resolved(self.project())
+    }
+
+    /// Physical text paths shared by Layout, picking, DRC, 3D and manufacturing output.
+    pub fn drawing_text_paths(self, drawing: &Drawing) -> Vec<Vec<Point>> {
+        self.resolved_drawing(drawing).text_paths()
+    }
+
     /// Copy only the drawings whose IDs are in `ids`, in board order, including the retained
     /// rectangle's compatibility ID. Unknown IDs are omitted; other drawings are not cloned.
     pub fn drawings_for_ids(self, ids: &BTreeSet<Uuid>) -> Vec<Drawing> {
@@ -265,6 +278,24 @@ impl BoardView<'_> {
 }
 
 impl Drawing {
+    /// Resolve a disposable text projection without replacing the authored expression used by
+    /// Properties, commands or persistence. Unknowns remain visible; invalid or excessive
+    /// single-line output retains the original text instead of creating unbounded geometry.
+    pub fn resolved<'a>(&'a self, project: &crate::Project) -> std::borrow::Cow<'a, Self> {
+        let Some(style) = self.text.as_ref().filter(|text| crate::parameters::needs_resolution(&text.content)) else {
+            return std::borrow::Cow::Borrowed(self);
+        };
+        let shown = project.resolve_text(None, &style.content).text;
+        if shown == style.content || shown.chars().count() > 128 || shown.chars().any(char::is_control) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut projected = self.clone();
+        if let Some(text) = &mut projected.text {
+            text.content = shown;
+        }
+        std::borrow::Cow::Owned(projected)
+    }
+
     /// Resolve the same board-space text strokes for hit testing, Layout, and Gerbers.
     pub fn text_paths(&self) -> Vec<Vec<Point>> {
         use crate::schematic::TextAlign;

@@ -3549,6 +3549,7 @@ version = "0.2.0"
 dependencies = [
  "egui",
  "egui_extras",
+ "pcbcraft-text",
  "pcbcraft-units",
  "serde",
  "serde_json",
@@ -3582,6 +3583,7 @@ dependencies = [
  "getrandom 0.3.4",
  "pcbcraft-geometry",
  "pcbcraft-kicad",
+ "pcbcraft-text",
  "pcbcraft-units",
  "png 0.18.1",
  "roxmltree",
@@ -3654,6 +3656,10 @@ dependencies = [
  "tempfile",
  "winapi-util",
 ]
+
+[[package]]
+name = "pcbcraft-text"
+version = "0.2.0"
 
 [[package]]
 name = "pcbcraft-units"
