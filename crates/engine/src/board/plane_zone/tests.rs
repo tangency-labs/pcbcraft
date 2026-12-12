@@ -801,9 +801,9 @@ fn tied_plane_with_pullback_tracks_outline_edits_in_same_undo_step_until_broken(
     let err = refuses(
         &mut s,
         PASTE,
-        &json!({"board":board,"expected_revision":rev,"text":copied["clipboard"]["text"],"x_nm":60_000_000,"y_nm":0}),
+        &json!({"board":board,"expected_revision":rev,"text":copied["clipboard"],"x_nm":60_000_000,"y_nm":0}),
     );
-    assert!(err.to_string().contains("multiple separate exteriors"));
+    assert!(err.to_string().contains("multiple separate exteriors"), "{err}");
 
     // 7. Updating pullback via pcb.set_zone regenerates the tied plane in one undo step.
     s.apply(SET_ZONE, &json!({"board":board,"expected_revision":s.revision(),"zone":zone_id,"outline_tie":{"pullback_nm":1_000_000}})).unwrap();
