@@ -50,8 +50,9 @@ these exact counterparts, not to their owner. With a pin inspected, a board view
 centers its mapped lands on its shown copper layers when they are off screen.
 With a pad inspected, a schematic pane keeps its sheet if that sheet shows the
 pad's pin; otherwise it shows the first sheet in project order that holds the
-pin, in the same pane, and centers the pin there. The pin decides the sheet even
-when an edit selection kept beside an added inspection is on another sheet. Zoom, keyboard focus and every edit selection stay as they
+pin, in the same pane, and centers the pin there. While an inspection is active,
+only its counterparts are framed and decide the sheet: an edit selection kept
+beside an added inspection is neither framed nor followed. Zoom, keyboard focus and every edit selection stay as they
 were. A pending reveal is dropped when the project revision, the source
 selection or the receiving view changes. When the counterpart is unavailable,
 nothing moves and no owner is framed instead; Reveal shows the state in the

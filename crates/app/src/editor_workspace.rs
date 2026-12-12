@@ -1094,7 +1094,8 @@ impl EditorViews {
     /// Reveal the counterpart without selecting it. PCB selections, inspected pads or report
     /// results may change the sheet a schematic pane displays. Report that change so the host
     /// paints the pane again. A board view frames the exact lands of an inspected pin, not their
-    /// footprint.
+    /// footprint, and no footprint selected beside the inspection; an inspection without lands
+    /// moves nothing.
     pub(super) fn reveal_highlight(&mut self, id: ViewId, session: &Session, policy: SelectionFollow) -> bool {
         if let Some(probe) = self.report_probe_for(id, session) {
             return self.reveal_report(id, session, probe.source.view());
@@ -1102,7 +1103,8 @@ impl EditorViews {
         match self.view(id).map(|view| view.workspace) {
             Some(Workspace::Schematic) => self.reveal_schematic(id, session, policy),
             Some(Workspace::Board) => {
-                let highlight = self.board_selection_highlight(id, session);
+                let highlight =
+                    if self.probe_inspection(id, session).is_empty() { self.board_selection_highlight(id, session) } else { Default::default() };
                 let pads: Vec<_> = self
                     .inspection_counterparts(id, session)
                     .into_iter()
@@ -1167,8 +1169,9 @@ impl EditorViews {
     /// A sheet change shows that sheet's document in the same pane and reveals there on its next
     /// paint, once the pane has supplied geometry; the matching sheet then settles in place.
     /// Exact pins of an inspected pad match the same way: by their placed terminal on a sheet.
-    /// When the inspection resolves pins, they alone keep or choose the sheet, so an edit
-    /// selection kept beside an added inspection does not hold the pane on its own sheet.
+    /// While the source has an inspection, its resolved pins alone are framed and keep or choose
+    /// the sheet: an edit selection kept beside an added inspection is neither framed nor
+    /// followed, and an inspection without pins moves nothing.
     fn reveal_schematic(&mut self, id: ViewId, session: &Session, policy: SelectionFollow) -> bool {
         let Some((may_change_sheet, all)) = self.schematic_probe(id, session) else {
             return false;
@@ -1192,9 +1195,10 @@ impl EditorViews {
                 })
                 .collect()
         });
-        let mut matches = all.clone();
+        let inspecting = !self.probe_inspection(id, session).is_empty();
+        let mut matches = if inspecting { Default::default() } else { all.clone() };
         matches.retain(&current);
-        let keep = if pins.is_empty() { !matches.is_empty() } else { !on_sheet.is_empty() };
+        let keep = if inspecting { !on_sheet.is_empty() } else { !matches.is_empty() };
         if keep {
             if let Some(view) = self.view_mut(id) {
                 view.camera.reveal_selection(&current, &matches, &on_sheet);
@@ -1204,10 +1208,10 @@ impl EditorViews {
         if !may_change_sheet {
             return false;
         }
-        let sheet = if pins.is_empty() {
-            current.first_sheet_for_symbols(&all)
-        } else {
+        let sheet = if inspecting {
             current.sheets().map(|sheet| sheet.target).find(|sheet| pins.iter().any(|pin| pin.sheet == *sheet))
+        } else {
+            current.first_sheet_for_symbols(&all)
         };
         let Some(sheet) = sheet else {
             return false;

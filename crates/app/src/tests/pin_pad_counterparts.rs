@@ -419,3 +419,68 @@ fn follow_shows_the_inspected_pin_beside_a_kept_board_selection() {
     assert!(near(center, pin_at), "Follow centers the inspected pin at {pin_at:?}, not at {center:?}");
     assert_eq!(h.state().views.active.id(), pcb);
 }
+
+/// Keep R1's footprint selected in the PCB pane, park the schematic pane and turn Follow
+/// selection on; returns the kept footprint.
+fn keep_board_selection(h: &mut Harness<'_, PcbApp>, sch: ViewId, pcb: ViewId) -> String {
+    let ctx = h.ctx.clone();
+    let footprint = h.state().session.project().unwrap().boards().next().unwrap().footprints().next().unwrap().id.clone();
+    h.state_mut().set_selection_filters(pcb, &json!({"footprints":true,"pads":true})).unwrap();
+    h.state_mut().activate_editor(&ctx, pcb);
+    {
+        let app = h.state_mut();
+        app.views.select_board(std::collections::BTreeSet::from([footprint.clone()]), &app.session, SelectionFollow::Off);
+    }
+    h.run();
+    park(h, sch);
+    h.state_mut().preferences.selection_follow = SelectionFollow::Both;
+    footprint
+}
+
+/// While a pad inspection is active, Follow frames only its exact pin: R1's footprint kept
+/// selected beside the added inspection of pad 3 is not framed with pin 1.
+#[test]
+fn follow_frames_only_the_inspected_pin_beside_a_kept_board_selection() {
+    let (mut h, sch, pcb) = fixture();
+    let (_, pin_1_at) = terminal(&h, "R1", "1");
+    let footprint = keep_board_selection(&mut h, sch, pcb);
+    let land = pad(&h, "3");
+    h.state_mut().select_inspection(pcb, vec![land], "add").unwrap();
+    h.run();
+    let (center, _) = camera(&h, sch);
+    assert!(near(center, pin_1_at), "Follow centers pin 1 at {pin_1_at:?}, not at {center:?}");
+    assert_eq!(h.state().views.view(pcb).unwrap().board.selection, std::collections::BTreeSet::from([footprint]));
+}
+
+/// An added inspection without counterparts moves nothing, even beside a kept edit selection:
+/// an unconnected pad does not follow R1's selected footprint to its symbol, and an unassigned
+/// pin does not follow R1's selected symbol to its footprint.
+#[test]
+fn an_unavailable_inspection_does_not_follow_a_kept_selection() {
+    let (mut h, sch, pcb) = fixture();
+    let ctx = h.ctx.clone();
+    keep_board_selection(&mut h, sch, pcb);
+    let parked = placement(&h, sch);
+    let unconnected = pad(&h, "4");
+    h.state_mut().select_inspection(pcb, vec![unconnected], "add").unwrap();
+    h.run();
+    assert_eq!(placement(&h, sch), parked, "R1's footprint is not followed to its symbol");
+
+    h.state_mut().preferences.selection_follow = SelectionFollow::Off;
+    let symbol = {
+        let project = h.state().session.project().unwrap();
+        project.symbols().iter().find(|symbol| project.reference(symbol) == "R1").unwrap().id()
+    };
+    h.state_mut().set_selection_filters(sch, &json!({"symbols":true,"pins":true})).unwrap();
+    h.state_mut().activate_editor(&ctx, sch);
+    h.state_mut().select(pcbcraft_engine::selection::Selection { symbols: [symbol].into(), ..Default::default() });
+    h.run();
+    park(&mut h, pcb);
+    let parked = placement(&h, pcb);
+    h.state_mut().preferences.selection_follow = SelectionFollow::Both;
+    let (unassigned, _) = terminal(&h, "R2", "1");
+    h.state_mut().select_inspection(sch, vec![unassigned], "add").unwrap();
+    h.run();
+    assert_eq!(placement(&h, pcb), parked, "R1's symbol is not followed to its footprint");
+    assert_eq!(h.state().views.view(sch).unwrap().schematic.selection.symbols.len(), 1);
+}
