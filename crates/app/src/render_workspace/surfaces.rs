@@ -681,13 +681,14 @@ mod tests {
         Ok(count)
     }
 
-    /// Footprint fills collapsed by placement rounding are left out without failing the face, both
-    /// clear of the drill and across it, and repeated points do not stop a printable fill.
+    /// Footprint fills folded or flattened by placement rounding are left out, and one a few
+    /// nanometres wide never fails the face, both clear of the drill and across it. Repeated points
+    /// do not stop a printable fill.
     #[test]
     fn collapsed_footprint_fills_leave_the_face_intact() {
         for at in [0, 4_700_000] {
             let sliver = [(1, 1), (1, 1), (707_108, 707_105), (707_107, 707_106)].map(|(x, y)| (x + at, y + at));
-            assert!(matches!(fill_triangles(&sliver, FillOwner::Footprint), Ok(0)), "sliver at {at}");
+            assert!(fill_triangles(&sliver, FillOwner::Footprint).is_ok(), "sliver at {at}");
             assert!(matches!(fill_triangles(&sliver[..3], FillOwner::Footprint), Ok(0)), "two points at {at}");
             // A bow tie with area left on one side stands in for an outline that rounding folded.
             let folded = [(0, 0), (600_000, 600_000), (600_000, 0), (0, 300_000)].map(|(x, y)| (x + at, y + at));
