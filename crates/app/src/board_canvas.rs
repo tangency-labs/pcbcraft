@@ -968,7 +968,7 @@ pub(super) fn show(
             }
         }
         let reference_overview = if pose.is_none() && reference.is_none() {
-            overview_reference(&p, &footprint, &graphics, camera, selected_footprint || emphasized)
+            overview_reference(&p, &footprint, &graphics, camera, selected_footprint || emphasized, project.silkscreen().text_readability)
         } else {
             None
         };
@@ -1157,6 +1157,7 @@ fn overview_reference(
     graphics: &[board::GraphicDrawing],
     camera: &Camera,
     emphasized: bool,
+    readability: pcbcraft_engine::board::silkscreen::TextReadability,
 ) -> Option<egui::Shape> {
     let appearance = &footprint.reference_appearance;
     let height = camera.unit_step() * appearance.size.height_nm as f32 / pcbcraft_engine::schematic::GRID_NM as f32;
@@ -1176,12 +1177,26 @@ fn overview_reference(
     let bounds = lettering.fold(first.bounds(), |bounds, graphic| bounds.union(graphic.bounds()));
     let base = first.color.unwrap_or_else(|| board::graphic_color(first.style));
     let color = base;
-    let view_rotation = f32::from(footprint.rotation) * if camera.mirrored() { 1. } else { -1. };
-    let angle = (view_rotation - f32::from(appearance.rotation)).to_radians();
+    let angle = overview_reference_angle(footprint.rotation, camera.mirrored(), appearance.rotation, footprint.bottom, readability);
     let font = egui::FontId::monospace(height.round().max(5.));
     let galley = pcbcraft_chrome::canvas_text::layout_no_wrap(painter, appearance.text.clone(), font, color);
     let at = bounds.center() - galley.rect.center().to_vec2();
     Some(egui::epaint::TextShape::new(at, galley, color).with_angle_and_anchor(angle, egui::Align2::CENTER_CENTER).into())
+}
+
+/// Screen angle (radians, egui clockwise) of overview reference text: the part's turn as seen
+/// through the camera, less the text's local turn, plus a half turn when the board's text
+/// readability setting flips this designator, exactly as Gerber and assembly drawings do.
+fn overview_reference_angle(
+    footprint_rotation: u16,
+    mirrored: bool,
+    local_rotation: u16,
+    bottom: bool,
+    readability: pcbcraft_engine::board::silkscreen::TextReadability,
+) -> f32 {
+    let view_rotation = f32::from(footprint_rotation) * if mirrored { 1. } else { -1. };
+    let flip = if readability.flips_footprint_text(footprint_rotation, bottom, local_rotation) { 180. } else { 0. };
+    (view_rotation - f32::from(local_rotation) + flip).to_radians()
 }
 
 /// Preview a new group using engine-resolved geometry. Until a click commits, cancellation,
@@ -2431,6 +2446,49 @@ fn combine_box(
         tracks: combine(&base.tracks, hits.tracks, add, toggle),
         vias: combine(&base.vias, hits.vias, add, toggle),
         arcs: combine(&base.arcs, hits.arcs, add, toggle),
+    }
+}
+
+#[cfg(test)]
+mod overview_reference_tests {
+    use pcbcraft_engine::board::silkscreen::TextReadability;
+
+    /// Screen direction (egui, Y down) the overview designator's baseline runs along.
+    fn direction(rotation: u16, bottom: bool, local: u16, readability: TextReadability) -> (i32, i32) {
+        // The overview label is drawn only when the camera looks at the part's own side.
+        let angle = super::overview_reference_angle(rotation, bottom, local, bottom, readability);
+        let (sin, cos) = angle.sin_cos();
+        (cos.round() as i32, sin.round() as i32)
+    }
+
+    const RIGHT: (i32, i32) = (1, 0);
+    const LEFT: (i32, i32) = (-1, 0);
+    const UP: (i32, i32) = (0, -1);
+    const DOWN: (i32, i32) = (0, 1);
+
+    /// At overview zoom the atlas label follows the board's readability setting like the
+    /// physical strokes, Gerber silkscreen and assembly drawing: 180 degree parts read from
+    /// the bottom, 90 degree parts from the right (or the left with the option), on both faces.
+    #[test]
+    fn overview_label_obeys_text_readability_on_both_faces() {
+        for bottom in [false, true] {
+            // Off keeps today's drawing: the label follows the part's turn.
+            assert_eq!(direction(0, bottom, 0, TextReadability::Off), RIGHT);
+            assert_eq!(direction(180, bottom, 0, TextReadability::Off), LEFT);
+            for readability in [TextReadability::BottomOrRight, TextReadability::BottomOrLeft] {
+                assert_eq!(direction(0, bottom, 0, readability), RIGHT, "{readability:?} bottom={bottom}");
+                assert_eq!(direction(180, bottom, 0, readability), RIGHT, "{readability:?} bottom={bottom}");
+                // A stored 180 degree text turn on a 0 degree part is also kept readable.
+                assert_eq!(direction(0, bottom, 180, readability), RIGHT, "{readability:?} bottom={bottom}");
+            }
+            for rotation in [90, 270] {
+                assert_eq!(direction(rotation, bottom, 0, TextReadability::BottomOrRight), UP, "right rotation={rotation} bottom={bottom}");
+                assert_eq!(direction(rotation, bottom, 0, TextReadability::BottomOrLeft), DOWN, "left rotation={rotation} bottom={bottom}");
+            }
+        }
+        // Off on the front: 90 degrees counterclockwise runs up the screen, 270 runs down.
+        assert_eq!(direction(90, false, 0, TextReadability::Off), UP);
+        assert_eq!(direction(270, false, 0, TextReadability::Off), DOWN);
     }
 }
 
