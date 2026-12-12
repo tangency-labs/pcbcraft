@@ -480,10 +480,7 @@ fn validate_rationalised_voltages(rows: Vec<RationalisedVoltageRow>) -> Result<V
                     prev,
                     format!(
                         "rationalised_line_to_line_v {} V at nominal {} V drops below {} V at nominal {} V",
-                        curr.row.rationalised_line_to_line_v,
-                        curr.row.nominal_rms_v,
-                        prev.row.rationalised_line_to_line_v,
-                        prev.row.nominal_rms_v
+                        curr.row.rationalised_line_to_line_v, curr.row.nominal_rms_v, prev.row.rationalised_line_to_line_v, prev.row.nominal_rms_v
                     ),
                 ));
             }

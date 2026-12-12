@@ -11,9 +11,9 @@ use crate::board::materials::{MaterialGroup, Source};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-mod validation;
 #[cfg(test)]
 mod tests;
+mod validation;
 
 /// Schema header for versioned user-supplied spacing table files.
 pub const FORMAT: &str = "pcbcraft-spacing-table/1";
@@ -54,14 +54,8 @@ pub enum TableKind {
 
 impl TableKind {
     /// All six table families in canonical field order.
-    pub const ALL: [Self; 6] = [
-        Self::RatedImpulse,
-        Self::ImpulseClearance,
-        Self::RationalisedVoltages,
-        Self::Creepage,
-        Self::SteadyStateClearance,
-        Self::AltitudeFactors,
-    ];
+    pub const ALL: [Self; 6] =
+        [Self::RatedImpulse, Self::ImpulseClearance, Self::RationalisedVoltages, Self::Creepage, Self::SteadyStateClearance, Self::AltitudeFactors];
 
     /// Stable JSON field name for this table family.
     pub const fn name(self) -> &'static str {
