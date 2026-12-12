@@ -39,7 +39,7 @@ pub(super) enum Outcome {
     Exported,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     ExportedWithWarning(String),
-    Imported(Saved),
+    Imported(Box<Saved>),
 }
 
 /// Run the dialog and versioned, 64 KiB file operation independently of the editor.
@@ -87,6 +87,7 @@ fn export(setup: Saved) -> Result<Outcome, String> {
     Ok(Outcome::Exported)
 }
 
+/// Read and validate a setup selected in the file picker. Cancellation leaves the current setup intact.
 fn import() -> Result<Outcome, String> {
     let Some(path) = rfd::FileDialog::new().set_title("Open simulation setup").add_filter("PCBcraft simulation setup", &["pcsim"]).pick_file() else {
         return Ok(Outcome::Cancelled);
@@ -110,5 +111,5 @@ fn import() -> Result<Outcome, String> {
     if setup.format == SHEET_FORMAT && setup.sheet.is_none() {
         return Err("The simulation setup is missing its schematic sheet.".into());
     }
-    Ok(Outcome::Imported(setup))
+    Ok(Outcome::Imported(Box::new(setup)))
 }
